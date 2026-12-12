@@ -10998,8 +10998,12 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// support thicknesses (flat/round caps and flat
 /// dashed-line cap, any PenAlignment,
 /// solid or dashed, plain or compound, miter,
-/// bevel or round join), custom
-/// caps only at GDI+ defaults),
+/// bevel or round join), a filled adjustable-arrow or
+/// Default fill-path custom cap; a dashed/custom-cap
+/// pen under a transform huge enough to clamp the
+/// device width keeps its dash runs/offset exact
+/// against the clamped width and its custom cap
+/// scaled into the same cap, instead of failing),
 /// path, region
 /// and bitmap image objects, uncompressed or compressed
 /// (64-slot object table, continued objects reassembled),
@@ -11979,7 +11983,8 @@ impl EmfPlusState {
                 // instead of rejecting the record. A pen
                 // whose own width is already past the cap
                 // at unit scale stays unsupported.
-                if width * scale > 0x10000 as f64 && scale <= 1.0 && !transform_width {
+                let clamped = width * scale > 0x10000 as f64;
+                if clamped && scale <= 1.0 && !transform_width {
                     return None;
                 }
                 let device = (width * scale).min(0x10000 as f64).round();
@@ -11988,7 +11993,15 @@ impl EmfPlusState {
                 // the width (a zero width is GDI+'s
                 // 1-device-pixel hairline). A run that
                 // rounds below one device pixel is not
-                // reproduced; fail cleanly instead.
+                // reproduced; fail cleanly instead. When
+                // the width clamp engages the runs and
+                // offset resolve exact against the clamped
+                // width (a run is at most 1e6 widths, so
+                // the device run fits an i64 and the phase
+                // arithmetic is modulo the period) rather
+                // than rejecting the record for passing
+                // the hostile-record cap; at unit scale a
+                // hostile run or offset still fails.
                 let multiplier = if *width == 0.0 {
                     1.0
                 } else {
@@ -11997,7 +12010,7 @@ impl EmfPlusState {
                 let mut runs = Vec::with_capacity(dash.len());
                 for run in dash.iter() {
                     let device_run = (run * multiplier).round();
-                    if !(1.0..=0x10_0000 as f64).contains(&device_run) {
+                    if device_run < 1.0 || (!clamped && device_run > 0x10_0000 as f64) {
                         return None;
                     }
                     runs.push(device_run as i64);
@@ -12005,7 +12018,7 @@ impl EmfPlusState {
                 // The dash offset scales with the width
                 // like the dash runs.
                 let offset = (dash_offset * multiplier).round();
-                if !offset.is_finite() || offset.abs() > 0x10_0000 as f64 {
+                if !offset.is_finite() || (!clamped && offset.abs() > 0x10_0000 as f64) {
                     return None;
                 }
                 // An anisotropic tip resolves against the
@@ -12037,44 +12050,72 @@ impl EmfPlusState {
                 };
                 // Custom-cap dimensions are multiples of
                 // the pen width (see the style field doc),
-                // so they resolve with the dash multiplier;
-                // a hostile size fails cleanly.
+                // so they resolve with the dash multiplier.
+                // When the width clamp engages, a cap past
+                // the hostile-record cap scales down into
+                // it as one shape -- preserving its ratios
+                // and an inset's order against the height,
+                // which saturating each dimension on its
+                // own would not -- and covers like the
+                // clamped width instead of rejecting the
+                // record; a hostile size at unit scale
+                // still fails cleanly.
                 let custom = |cap: &Option<MetafileCustomCap>| match cap {
                     None => Some(None),
                     Some(MetafileCustomCap::Arrow(w, h, inset)) => {
-                        let (w, h, inset) = (w * multiplier, h * multiplier, inset * multiplier);
-                        (w.is_finite()
-                            && h.is_finite()
-                            && inset.is_finite()
-                            && w <= 0x10000 as f64
-                            && h <= 0x10000 as f64
-                            && inset.abs() <= 0x10000 as f64)
-                            .then_some(Some(MetafileCustomCap::Arrow(w, h, inset)))
+                        let (mut w, mut h, mut inset) =
+                            (w * multiplier, h * multiplier, inset * multiplier);
+                        if ![w, h, inset].iter().all(|v| v.is_finite()) {
+                            return None;
+                        }
+                        let largest = w.max(h).max(inset.abs());
+                        if largest > 0x10000 as f64 {
+                            if !clamped {
+                                return None;
+                            }
+                            let factor = 0x10000 as f64 / largest;
+                            w *= factor;
+                            h *= factor;
+                            inset *= factor;
+                        }
+                        Some(Some(MetafileCustomCap::Arrow(w, h, inset)))
                     }
                     Some(MetafileCustomCap::Fill(polys, inset)) => {
                         // The BaseInset is in pen widths,
                         // like the cap coordinates, but
                         // WidthScale was already folded
-                        // into the polygons only.
-                        let inset = inset * multiplier;
-                        if !inset.is_finite() || inset > 0x10000 as f64 {
+                        // into the polygons only; it scales
+                        // down with them past the cap.
+                        let mut inset = inset * multiplier;
+                        if !inset.is_finite() {
                             return None;
                         }
+                        let mut largest = inset.abs();
                         let mut scaled = Vec::with_capacity(polys.len());
                         for poly in polys.iter() {
                             let mut points = Vec::with_capacity(poly.len());
                             for &(s, t) in poly {
                                 let (s, t) = (s * multiplier, t * multiplier);
-                                if !s.is_finite()
-                                    || !t.is_finite()
-                                    || s.abs() > 0x10000 as f64
-                                    || t.abs() > 0x10000 as f64
-                                {
+                                if !s.is_finite() || !t.is_finite() {
                                     return None;
                                 }
+                                largest = largest.max(s.abs()).max(t.abs());
                                 points.push((s, t));
                             }
                             scaled.push(points);
+                        }
+                        if largest > 0x10000 as f64 {
+                            if !clamped {
+                                return None;
+                            }
+                            let factor = 0x10000 as f64 / largest;
+                            inset *= factor;
+                            for points in &mut scaled {
+                                for point in points {
+                                    point.0 *= factor;
+                                    point.1 *= factor;
+                                }
+                            }
                         }
                         Some(Some(MetafileCustomCap::Fill(Arc::from(scaled), inset)))
                     }
@@ -31417,6 +31458,150 @@ mod tests {
             ),
             (red, red, green, red, green, green)
         );
+        // A dashed or custom-cap pen under a transform
+        // huge enough to clamp the device width: dash
+        // runs/offset and cap dimensions are multiples
+        // of the pen width (Microsoft Learn
+        // Pen.DashPattern; MS-EMFPLUS
+        // EmfPlusCustomLineCapArrowData Width/Height
+        // scaled by the pen width), so they resolve
+        // against the clamped width and saturate
+        // covering like it, instead of rejecting the
+        // whole decode once a dimension passes the
+        // hostile-record cap. The world scale 100000
+        // maps the tiny line onto (2,6)-(14,6) at a
+        // nominal width of 200000 for a width-2 pen.
+        let arrow = |w: f32, h: f32, inset: f32, filled: u32| {
+            let mut v = dwords(&[60, 0xDBC0_1002, 1]);
+            v.extend_from_slice(&floats(&[w, h, inset]));
+            v.extend_from_slice(&dwords(&[filled, 0, 0, 0]));
+            v.extend_from_slice(&floats(&[10.0, 1.0, 0.0, 0.0, 0.0, 0.0]));
+            v
+        };
+        let tiny = lines(&[(0.00002, 0.00006), (0.00014, 0.00006)]);
+        let huge_world = |record: &[u8]| {
+            let mut v = plus(0x402E, 0, &floats(&[100000.0, 100000.0]));
+            v.extend_from_slice(record);
+            v
+        };
+        // Filled arrow end cap (3x2 pen widths): the
+        // body covers from x 2 and the cap past x 14,
+        // every row; west of the flat start stays green.
+        let mut optional = dwords(&[0xFF]);
+        optional.extend_from_slice(&arrow(3.0, 2.0, 0.0, 1));
+        let img = draw(0x1004, 2.0, &optional, &huge_world(&tiny))
+            .unwrap_or_else(|| panic!("arrow cap under huge world transform"));
+        assert_eq!(
+            (
+                px(&img, 0, 0),
+                px(&img, 1, 6),
+                px(&img, 2, 0),
+                px(&img, 15, 0),
+                px(&img, 15, 11)
+            ),
+            (green, green, red, red, red)
+        );
+        // A middle inset just under the height: the
+        // cap's V notch is canvas-wide at this scale,
+        // so east of the endpoint stays green while
+        // the body still covers; the decode succeeds
+        // either way.
+        let mut optional = dwords(&[0xFF]);
+        optional.extend_from_slice(&arrow(3.0, 2.0, 1.9, 1));
+        let img = draw(0x1004, 2.0, &optional, &huge_world(&tiny))
+            .unwrap_or_else(|| panic!("inset arrow cap under huge world transform"));
+        assert_eq!(
+            (px(&img, 8, 6), px(&img, 15, 0), px(&img, 15, 6)),
+            (red, green, green)
+        );
+        // The same arrow through a huge pen transform
+        // instead of the world transform.
+        let mut optional = floats(&[1.0e7, 0.0, 0.0, 1.0e7, 0.0, 0.0]);
+        optional.extend_from_slice(&dwords(&[0xFF]));
+        optional.extend_from_slice(&arrow(3.0, 2.0, 0.0, 1));
+        let img = draw(0x1005, 2.0, &optional, &east)
+            .unwrap_or_else(|| panic!("arrow cap under huge pen transform"));
+        assert_eq!(
+            (px(&img, 1, 6), px(&img, 15, 0), px(&img, 15, 11)),
+            (green, red, red)
+        );
+        // A Default fill-path cap with a BaseInset of
+        // one pen width: the inset shortens the whole
+        // 12-pixel line away and the cap covers east
+        // of the endpoint.
+        let mut path = dwords(&[0xDBC0_1002, 3, 0]);
+        path.extend_from_slice(&floats(&[-1.5, 0.0, 1.0, 0.0, -0.25, -2.0]));
+        path.extend_from_slice(&[0, 1, 0x81, 0]);
+        let mut cap = dwords(&[0xDBC0_1002, 0, 1, 0]);
+        cap.extend_from_slice(&floats(&[1.0]));
+        cap.extend_from_slice(&dwords(&[0, 0, 0]));
+        cap.extend_from_slice(&floats(&[10.0, 1.0, 0.0, 0.0, 0.0, 0.0]));
+        cap.extend_from_slice(&dwords(&[path.len() as u32]));
+        cap.extend_from_slice(&path);
+        let mut optional = dwords(&[0xFF, cap.len() as u32]);
+        optional.extend_from_slice(&cap);
+        let img = draw(0x1004, 2.0, &optional, &huge_world(&tiny))
+            .unwrap_or_else(|| panic!("fill cap under huge world transform"));
+        assert_eq!(
+            (
+                px(&img, 1, 6),
+                px(&img, 8, 6),
+                px(&img, 15, 0),
+                px(&img, 15, 6)
+            ),
+            (green, green, red, red)
+        );
+        // A custom dash pattern of 100 pen widths on /
+        // 100 off: the phase is exact against the
+        // clamped width, so an offset of 150 widths
+        // lands inside an on run (covering) and 50
+        // inside an off run (nothing paints), rather
+        // than either rejecting the decode.
+        for (offset, want) in [(150.0, red), (50.0, green)] {
+            let mut optional = floats(&[offset]);
+            optional.extend_from_slice(&dwords(&[2]));
+            optional.extend_from_slice(&floats(&[100.0, 100.0]));
+            let img = draw(0x180, 2.0, &optional, &huge_world(&tiny))
+                .unwrap_or_else(|| panic!("dashed pen under huge world transform {offset}"));
+            assert_eq!(
+                (
+                    px(&img, 1, 6),
+                    px(&img, 8, 6),
+                    px(&img, 14, 11),
+                    px(&img, 15, 6)
+                ),
+                (green, want, want, green),
+                "dash offset {offset}"
+            );
+        }
+        // A singular world transform strokes nothing
+        // with a custom cap, like a singular pen
+        // transform, instead of rejecting the decode.
+        let mut optional = dwords(&[0xFF]);
+        optional.extend_from_slice(&arrow(3.0, 2.0, 0.0, 1));
+        let mut record = plus(0x402E, 0, &floats(&[0.0, 0.0]));
+        record.extend_from_slice(&tiny);
+        let img = draw(0x1004, 2.0, &optional, &record)
+            .unwrap_or_else(|| panic!("arrow cap under singular world transform"));
+        assert_eq!((px(&img, 8, 6), px(&img, 15, 6)), (green, green));
+        // Still failing cleanly: an unfilled arrow
+        // under the huge transform (unsupported subset),
+        // and a hostile cap dimension, dash run or dash
+        // offset at unit scale, where no width clamp
+        // engages.
+        let mut optional = dwords(&[0xFF]);
+        optional.extend_from_slice(&arrow(3.0, 2.0, 0.0, 0));
+        assert!(draw(0x1004, 2.0, &optional, &huge_world(&tiny)).is_none());
+        let mut optional = dwords(&[0xFF]);
+        optional.extend_from_slice(&arrow(100000.0, 2.0, 0.0, 1));
+        assert!(draw(0x1004, 2.0, &optional, &east).is_none());
+        let mut optional = dwords(&[2]);
+        optional.extend_from_slice(&floats(&[1.0e6, 1.0]));
+        assert!(draw(0x100, 2.0, &optional, &east).is_none());
+        let mut optional = floats(&[1.0e6]);
+        optional.extend_from_slice(&dwords(&[2]));
+        optional.extend_from_slice(&floats(&[1.0, 1.0]));
+        assert!(draw(0x180, 2.0, &optional, &east).is_none());
     }
 
     /// EMF+ pen transform, anisotropic subset (ENG-4): the
