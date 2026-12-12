@@ -12559,7 +12559,9 @@ impl EmfPlusState {
     /// clip) with `new` under a CombineMode value: Replace
     /// 0, Intersect 1, Union 2, Xor 3, Exclude 4 (current
     /// minus new), Complement 5 (new minus current).
-    /// Anything else fails cleanly.
+    /// Callers treat a mode outside 0..=5 as a failed
+    /// SetClip call keeping the previous clip, so any
+    /// other value reaching here fails cleanly.
     fn combine_clip(&mut self, mode: u16, new: MetafileClip) -> Option<()> {
         let and = |a: MetafileClip, b: MetafileClip| MetafileClip::And(Box::new(a), Box::new(b));
         let or = |a: MetafileClip, b: MetafileClip| MetafileClip::Or(Box::new(a), Box::new(b));
@@ -15587,25 +15589,35 @@ impl EmfPlusState {
                 }
                 // EmfPlusSetClipRect (2.3.1.4): combine mode
                 // in flag bits 8..11, then an EmfPlusRectF;
-                // DataSize MUST be 0x10.
+                // DataSize MUST be 0x10. A mode outside
+                // CombineMode (2.1.1.4, Replace 0 ..
+                // Complement 5) is a failed SetClip call:
+                // the previous clip stays in force and
+                // playback continues, as with the GDI
+                // clip-region records. The reserved X bits
+                // around the mode MUST be ignored.
                 0x4032 => {
                     if body.len() != 16 {
                         return None;
                     }
                     let mode = (flags >> 8) & 0xF;
-                    let rect = (
-                        emf_plus_f32(body, 0)?,
-                        emf_plus_f32(body, 4)?,
-                        emf_plus_f32(body, 8)?,
-                        emf_plus_f32(body, 12)?,
-                    );
-                    let m = self.xform()?;
-                    let clip = match Self::rect_geom(m, rect, false)? {
-                        MetafileGeom::Rect(l, t, r, b) => MetafileClip::Rects(vec![(l, t, r, b)]),
-                        MetafileGeom::Polygons(polys) => MetafileClip::Polys(polys),
-                        _ => return None,
-                    };
-                    self.combine_clip(mode, clip)?;
+                    if mode <= 5 {
+                        let rect = (
+                            emf_plus_f32(body, 0)?,
+                            emf_plus_f32(body, 4)?,
+                            emf_plus_f32(body, 8)?,
+                            emf_plus_f32(body, 12)?,
+                        );
+                        let m = self.xform()?;
+                        let clip = match Self::rect_geom(m, rect, false)? {
+                            MetafileGeom::Rect(l, t, r, b) => {
+                                MetafileClip::Rects(vec![(l, t, r, b)])
+                            }
+                            MetafileGeom::Polygons(polys) => MetafileClip::Polys(polys),
+                            _ => return None,
+                        };
+                        self.combine_clip(mode, clip)?;
+                    }
                 }
                 // EmfPlusSetClipPath (2.3.1.3): combine mode
                 // in flag bits 8..11, path object id in the
@@ -15619,17 +15631,22 @@ impl EmfPlusState {
                         return None;
                     }
                     let mode = (flags >> 8) & 0xF;
-                    let m = self.xform()?;
-                    let (figures, winding) = self.path_figures(flags, m)?;
-                    let polys: Vec<Vec<(i64, i64)>> =
-                        figures.into_iter().map(|figure| figure.points).collect();
-                    // Clip membership is evaluated per pixel;
-                    // cap the total figure points like the
-                    // other hostile-record limits.
-                    if polys.iter().map(|poly| poly.len()).sum::<usize>() > 0x10000 {
-                        return None;
+                    // An invalid CombineMode is a failed
+                    // call keeping the previous clip (see
+                    // EmfPlusSetClipRect above).
+                    if mode <= 5 {
+                        let m = self.xform()?;
+                        let (figures, winding) = self.path_figures(flags, m)?;
+                        let polys: Vec<Vec<(i64, i64)>> =
+                            figures.into_iter().map(|figure| figure.points).collect();
+                        // Clip membership is evaluated per pixel;
+                        // cap the total figure points like the
+                        // other hostile-record limits.
+                        if polys.iter().map(|poly| poly.len()).sum::<usize>() > 0x10000 {
+                            return None;
+                        }
+                        self.combine_clip(mode, MetafileClip::Path { polys, winding })?;
                     }
-                    self.combine_clip(mode, MetafileClip::Path { polys, winding })?;
                 }
                 // EmfPlusSetClipRegion (2.3.1.5): combine
                 // mode in flag bits 8..11, region object id
@@ -15642,9 +15659,14 @@ impl EmfPlusState {
                         return None;
                     }
                     let mode = (flags >> 8) & 0xF;
-                    let m = self.xform()?;
-                    let region = self.region_clip(flags, m)?;
-                    self.combine_clip(mode, region)?;
+                    // An invalid CombineMode is a failed
+                    // call keeping the previous clip (see
+                    // EmfPlusSetClipRect above).
+                    if mode <= 5 {
+                        let m = self.xform()?;
+                        let region = self.region_clip(flags, m)?;
+                        self.combine_clip(mode, region)?;
+                    }
                 }
                 // EmfPlusOffsetClip (2.3.1.1): dx, dy in
                 // world units; DataSize MUST be 8.
@@ -39166,9 +39188,10 @@ mod tests {
     /// exclude/complement), honouring the path's alternate
     /// vs winding fill rule (a nested figure is a hole only
     /// under alternate) and OffsetClip; SetClipRect takes
-    /// the same combine modes. An unknown mode, a missing
-    /// path object, and EmfPlusSetClipRegion naming no
-    /// region object fail cleanly.
+    /// the same combine modes. A missing path object and
+    /// EmfPlusSetClipRegion naming no region object fail
+    /// cleanly; an unknown combine mode keeps the clip
+    /// (see the combine-mode boundaries fixture).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_clip_path() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -39315,18 +39338,11 @@ mod tests {
         let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
         assert_eq!(px(&decoded, 0, 0), white);
         assert_eq!(px(&decoded, 3, 0), red);
-        // Outside the subset: unknown combine mode, a path id
-        // naming no path object, and a SetClipRegion id naming
-        // no region object.
-        for bad in [
-            {
-                let mut s = rect_path.clone();
-                s.extend_from_slice(&plus(0x4033, (6 << 8) | 2, &[]));
-                s
-            },
-            plus(0x4033, 2, &[]),
-            plus(0x4034, 2, &[]),
-        ] {
+        // Outside the subset: a path id naming no path
+        // object, and a SetClipRegion id naming no region
+        // object. (An unknown combine mode keeps the
+        // clip: see the combine-mode boundaries fixture.)
+        for bad in [plus(0x4033, 2, &[]), plus(0x4034, 2, &[])] {
             let mut stream = header.clone();
             stream.extend_from_slice(&bad);
             stream.extend_from_slice(&fill_all);
@@ -39659,8 +39675,9 @@ mod tests {
     /// in the low flag byte) and clip via EmfPlusSetClipRegion
     /// (0x4034, combine mode in flag bits 8..11, region id in
     /// the low byte, no body). Path nodes, unknown node types,
-    /// a node-count mismatch, missing region objects, and
-    /// unknown combine modes fail cleanly.
+    /// a node-count mismatch and missing region objects fail
+    /// cleanly; an unknown combine mode keeps the clip (see
+    /// the combine-mode boundaries fixture).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_region() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -39850,9 +39867,9 @@ mod tests {
         assert_eq!(px(&decoded, 2, 0), white);
         // Outside the subset / malformed: a path node whose
         // PathLength runs past the region object, an unknown
-        // node type, a node-count mismatch, a missing region
-        // object, and an unknown combine mode all fail
-        // cleanly. (Valid path nodes: see the path-region
+        // node type, a node-count mismatch and a missing
+        // region object all fail cleanly. (Valid path
+        // nodes: see the path-region
         // test below; reserved FillRegion flag bits are
         // ignored, see the reserved-X-bits fixture.)
         let path_node = dwords(&[0x1000_0001, 400, 0xDBC0_1002, 0, 0]);
@@ -39867,11 +39884,6 @@ mod tests {
             bad_region(&rect_node(0.0, 0.0, 2.0, 3.0), 2),
             plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8])),
             plus(0x4034, 2, &[]),
-            {
-                let mut s = left.clone();
-                s.extend_from_slice(&plus(0x4034, (6 << 8) | 2, &[]));
-                s
-            },
         ] {
             let mut stream = base();
             stream.extend_from_slice(&bad);
@@ -40225,6 +40237,202 @@ mod tests {
                 decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none(),
                 "kind {kind:#x}"
             );
+        }
+    }
+
+    /// EMF+ clip combine-mode boundaries (ENG-4,
+    /// MS-EMFPLUS 2.1.1.4 CombineMode Replace 0 ..
+    /// Complement 5; 2.3.1.3-2.3.1.5 SetClipPath /
+    /// SetClipRect / SetClipRegion carry the mode in flag
+    /// bits 8..11 under four reserved X bits, with the
+    /// object id -- or, for SetClipRect, reserved bits --
+    /// in the low byte): a mode outside the enumeration
+    /// is a failed SetClip call, not a malformed record:
+    /// playback continues with the previous clip, as a
+    /// GDI+ Graphics::SetClip returning InvalidParameter
+    /// leaves the clip unchanged (the GDI
+    /// EXTSELECTCLIPRGN / SELECTCLIPPATH records already
+    /// keep the clip on a bad mode). The valid boundary
+    /// Complement (5) still applies with every X bit set,
+    /// as do ResetClip / OffsetClip with all flag bits
+    /// set, and the world-transform records keep their
+    /// meaning with the X bits around the A
+    /// (MatrixOrder Append) bit set (2.3.9.1-2.3.9.4,
+    /// 2.3.9.6-2.3.9.7). A body of the wrong size is
+    /// still malformed framing, invalid mode or not.
+    /// Whether a non-finite or singular world transform
+    /// is a failed call or applies and degenerates later
+    /// draws is not pinned by the spec (Graphics
+    /// ScaleTransform documents no such failure), so
+    /// those keep failing cleanly (DOC-20).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_clip_combine_mode_boundaries() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        // Path 2 and region 3 are both the right half.
+        let mut path_data = dwords(&[0xDBC0_1002, 4, 0]);
+        path_data.extend_from_slice(&floats(&[2.0, 0.0, 4.0, 0.0, 4.0, 3.0, 2.0, 3.0]));
+        path_data.extend_from_slice(&[0, 1, 1, 0x81]);
+        let path = plus(0x4008, 0x0302, &path_data);
+        let mut region_data = dwords(&[0xDBC0_1002, 0, 0x1000_0000]);
+        region_data.extend_from_slice(&floats(&[2.0, 0.0, 2.0, 3.0]));
+        let region = plus(0x4008, 0x0403, &region_data);
+        let fill = |rect: [i16; 4]| {
+            let mut data = dwords(&[0xFFC8_0000, 1]);
+            for n in rect {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, 0xC000, &data)
+        };
+        let fill_all = fill([0, 0, 4, 3]);
+        let fill_one = fill([0, 0, 1, 1]);
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, white) = ([200, 0, 0], [255, 255, 255]);
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&path);
+            stream.extend_from_slice(&region);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // Invalid modes 6..=15 on all three SetClip
+        // records keep the asymmetric base clip (columns
+        // 0..3, rows 0..2); the right-half operand would
+        // paint column 3 / row 2 under any real mode.
+        let base_clip = plus(0x4032, 0, &floats(&[0.0, 0.0, 3.0, 2.0]));
+        for mode in 6u16..=15 {
+            for bad in [
+                plus(0x4032, mode << 8, &floats(&[2.0, 0.0, 2.0, 3.0])),
+                plus(0x4033, (mode << 8) | 2, &[]),
+                plus(0x4034, (mode << 8) | 3, &[]),
+            ] {
+                let img = scene(&[base_clip.clone(), bad, fill_all.clone()])
+                    .unwrap_or_else(|| panic!("invalid mode {mode} keeps clip"));
+                assert_eq!(px(&img, 2, 1), red, "mode {mode}");
+                assert_eq!(px(&img, 3, 0), white, "mode {mode}");
+                assert_eq!(px(&img, 0, 2), white, "mode {mode}");
+                assert_eq!(px(&img, 3, 2), white, "mode {mode}");
+            }
+        }
+        // With no clip yet, an invalid mode keeps the
+        // unbounded clip: the whole canvas paints.
+        let img = scene(&[
+            plus(0x4032, 6 << 8, &floats(&[2.0, 0.0, 2.0, 3.0])),
+            fill_all.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 0, 0), red);
+        assert_eq!(px(&img, 3, 2), red);
+        // Valid boundary Complement (5) with every X bit
+        // set, on all three records: base columns 0..3,
+        // operand columns 2..4, complement is column 3.
+        let base_cols = plus(0x4032, 0, &floats(&[0.0, 0.0, 3.0, 3.0]));
+        for record in [
+            plus(0x4032, 0xF5FF, &floats(&[2.0, 0.0, 2.0, 3.0])),
+            plus(0x4033, 0xF502, &[]),
+            plus(0x4034, 0xF503, &[]),
+        ] {
+            let img = scene(&[base_cols.clone(), record, fill_all.clone()]).unwrap();
+            assert_eq!(px(&img, 3, 1), red);
+            assert_eq!(px(&img, 2, 1), white);
+            assert_eq!(px(&img, 0, 0), white);
+        }
+        // ResetClip and OffsetClip ignore their flag bits.
+        let img = scene(&[
+            base_clip.clone(),
+            plus(0x4031, 0xFFFF, &[]),
+            fill_all.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 3, 2), red);
+        let img = scene(&[
+            plus(0x4032, 0, &floats(&[0.0, 0.0, 1.0, 3.0])),
+            plus(0x4035, 0xFFFF, &floats(&[3.0, 0.0])),
+            fill_all.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 3, 2), red);
+        assert_eq!(px(&img, 0, 0), white);
+        // World-transform X bits: Translate pre-multiplied
+        // (A clear, every X set) lands the unit square in
+        // the south-east corner; Scale post-multiplied
+        // (A set, every X set) after an x+1 translation
+        // lands it at columns 2..4; Reset and Set ignore
+        // their flag bits.
+        let img = scene(&[plus(0x402D, 0xDFFF, &floats(&[3.0, 2.0])), fill_one.clone()]).unwrap();
+        assert_eq!(px(&img, 3, 2), red);
+        assert_eq!(px(&img, 0, 0), white);
+        let img = scene(&[
+            plus(0x402D, 0, &floats(&[1.0, 0.0])),
+            plus(0x402E, 0xFFFF, &floats(&[2.0, 1.0])),
+            fill_one.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 2, 0), red);
+        assert_eq!(px(&img, 3, 0), red);
+        assert_eq!(px(&img, 1, 0), white);
+        let img = scene(&[
+            plus(0x402D, 0, &floats(&[3.0, 2.0])),
+            plus(0x402B, 0xFFFF, &[]),
+            fill_one.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 0, 0), red);
+        assert_eq!(px(&img, 3, 2), white);
+        let img = scene(&[
+            plus(0x402A, 0xFFFF, &floats(&[1.0, 0.0, 0.0, 1.0, 3.0, 2.0])),
+            fill_one.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 3, 2), red);
+        assert_eq!(px(&img, 0, 0), white);
+        // Wrong-size bodies stay malformed even with an
+        // invalid mode.
+        for bad in [
+            plus(0x4032, 6 << 8, &floats(&[2.0, 0.0, 2.0])),
+            plus(0x4033, (6 << 8) | 2, &dwords(&[0])),
+            plus(0x4034, (6 << 8) | 3, &dwords(&[0])),
+        ] {
+            assert!(scene(&[bad, fill_all.clone()]).is_none());
         }
     }
 
