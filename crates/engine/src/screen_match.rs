@@ -8787,7 +8787,10 @@ fn rasterize_metafile_shape(
                     (by + bh).min(cv.cy + cv.ch),
                 )?;
                 for (y, x0, x1) in spans {
-                    for fx in x0..x1 {
+                    // Spans can run far past the canvas
+                    // (a clamped huge rect); only canvas
+                    // pixels can paint.
+                    for fx in x0.max(cv.cx)..x1.min(cv.cx + cv.cw) {
                         if let Some((color, alpha)) = fill_at(fx, y) {
                             cv.fill_span(y, fx, fx + 1, color, alpha);
                         }
@@ -8814,7 +8817,10 @@ fn rasterize_metafile_shape(
                     (by + bh).min(cv.cy + cv.ch),
                 )?;
                 for (y, x0, x1) in spans {
-                    for fx in x0..x1 {
+                    // Spans can run far past the canvas
+                    // (a clamped huge rect); only canvas
+                    // pixels can paint.
+                    for fx in x0.max(cv.cx)..x1.min(cv.cx + cv.cw) {
                         if let Some((color, alpha)) = fill_at(fx, y) {
                             cv.fill_span(y, fx, fx + 1, color, alpha);
                         }
@@ -12103,6 +12109,12 @@ impl EmfPlusState {
     /// trailing field, so the data must be exactly Count
     /// rectangles -- a longer body, or a C bit that
     /// disagrees with the byte count, is malformed.
+    /// Float components read raw, non-finite included:
+    /// each caller decides what a non-finite rect means
+    /// (FillRects/DrawRects a failed call, the ellipse,
+    /// pie/arc and DrawImage geometry checks fail
+    /// cleanly), so the finite gate in `emf_plus_f32`
+    /// must not reject the record here.
     fn rects(flags: u16, data: &[u8], count: usize) -> Option<Vec<(f64, f64, f64, f64)>> {
         if count == 0 || count > 0x10000 {
             return None;
@@ -12124,10 +12136,10 @@ impl EmfPlusState {
                     ))
                 } else {
                     Some((
-                        emf_plus_f32(data, o)?,
-                        emf_plus_f32(data, o + 4)?,
-                        emf_plus_f32(data, o + 8)?,
-                        emf_plus_f32(data, o + 12)?,
+                        f32::from_bits(rd_u32(data, o)?) as f64,
+                        f32::from_bits(rd_u32(data, o + 4)?) as f64,
+                        f32::from_bits(rd_u32(data, o + 8)?) as f64,
+                        f32::from_bits(rd_u32(data, o + 12)?) as f64,
                     ))
                 }
             })
@@ -12275,30 +12287,39 @@ impl EmfPlusState {
             )]));
         }
         // Sheared/rotated: box-clip the corner polygon
-        // (Sutherland-Hodgman) so the stored points stay
-        // within the clamp. Corners pre-clamp to +/-2^50
-        // so the intersection arithmetic cannot overflow;
-        // at that magnitude float32 region coordinates in
-        // real GDI+ have no pixel precision left anyway.
-        const PRE: f64 = (1i64 << 50) as f64;
-        let mut poly: Vec<(f64, f64)> = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+        // so the stored points stay within the clamp.
+        let poly: Vec<(f64, f64)> = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
             .into_iter()
             .map(|(px, py)| (m[0] * px + m[2] * py + m[4], m[1] * px + m[3] * py + m[5]))
             .collect();
         if poly.iter().any(|(px, py)| px.is_nan() || py.is_nan()) {
             return None;
         }
+        Some(MetafileClip::Polys(vec![Self::box_clip(poly, CAP)
+            .into_iter()
+            .map(|(px, py)| (px.round() as i64, py.round() as i64))
+            .collect()]))
+    }
+
+    /// Box-clip a device polygon to +/-`cap`
+    /// (Sutherland-Hodgman). Corners pre-clamp to
+    /// +/-2^50 so the intersection arithmetic cannot
+    /// overflow; at that magnitude float32 coordinates
+    /// in real GDI+ have no pixel precision left
+    /// anyway.
+    fn box_clip(mut poly: Vec<(f64, f64)>, cap: f64) -> Vec<(f64, f64)> {
+        const PRE: f64 = (1i64 << 50) as f64;
         for point in &mut poly {
             point.0 = point.0.clamp(-PRE, PRE);
             point.1 = point.1.clamp(-PRE, PRE);
         }
-        // Half-planes x >= -CAP, x <= CAP, y >= -CAP,
-        // y <= CAP as (axis, bound, keep-below).
+        // Half-planes x >= -cap, x <= cap, y >= -cap,
+        // y <= cap as (axis, bound, keep-below).
         for (axis, bound, below) in [
-            (0usize, -CAP, false),
-            (0, CAP, true),
-            (1, -CAP, false),
-            (1, CAP, true),
+            (0usize, -cap, false),
+            (0, cap, true),
+            (1, -cap, false),
+            (1, cap, true),
         ] {
             let coord = |p: (f64, f64)| if axis == 0 { p.0 } else { p.1 };
             let inside = |p: (f64, f64)| {
@@ -12324,10 +12345,63 @@ impl EmfPlusState {
                 break;
             }
         }
-        Some(MetafileClip::Polys(vec![poly
+        poly
+    }
+
+    /// One FillRects/DrawRects rectangle in device
+    /// coordinates. The rect is a record argument, so
+    /// a non-finite component (or a device corner
+    /// gone NaN under a huge transform) is a failed
+    /// FillRectangles/DrawRectangles call: `None`,
+    /// and the caller draws nothing for the whole
+    /// record while playback continues, like a
+    /// non-finite OffsetClip/SetClipRect argument. A
+    /// huge finite rect is a valid drawing, so device
+    /// coordinates clamp to +/-2^40 like `clip_rect`
+    /// instead of hitting the drawing-geometry cap in
+    /// `point`; a mirroring scale covers the mirrored
+    /// span. A negative or zero width or height is an
+    /// empty rectangle, sheared or not -- never the
+    /// mirrored span the Rect rasterizer's min/max
+    /// normalization (kept for GDI shapes) would fill.
+    fn draw_rect_geom(m: [f64; 6], rect: (f64, f64, f64, f64)) -> Option<MetafileGeom> {
+        const CAP: f64 = (1i64 << 40) as f64;
+        let (x, y, w, h) = rect;
+        if ![x, y, w, h].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        if w <= 0.0 || h <= 0.0 {
+            return Some(MetafileGeom::Polygons(Vec::new()));
+        }
+        if m[1] == 0.0 && m[2] == 0.0 {
+            let edges = [
+                m[0] * x + m[4],
+                m[3] * y + m[5],
+                m[0] * (x + w) + m[4],
+                m[3] * (y + h) + m[5],
+            ];
+            if edges.iter().any(|v| v.is_nan()) {
+                return None;
+            }
+            let [l, t, r, b] = edges.map(|v| v.clamp(-CAP, CAP).round() as i64);
+            return Some(MetafileGeom::Rect(l.min(r), t.min(b), l.max(r), t.max(b)));
+        }
+        let poly: Vec<(f64, f64)> = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+            .into_iter()
+            .map(|(px, py)| (m[0] * px + m[2] * py + m[4], m[1] * px + m[3] * py + m[5]))
+            .collect();
+        if poly.iter().any(|(px, py)| px.is_nan() || py.is_nan()) {
+            return None;
+        }
+        let points: Vec<(i64, i64)> = Self::box_clip(poly, CAP)
             .into_iter()
             .map(|(px, py)| (px.round() as i64, py.round() as i64))
-            .collect()]))
+            .collect();
+        Some(if points.is_empty() {
+            MetafileGeom::Polygons(Vec::new())
+        } else {
+            MetafileGeom::Polygons(vec![points])
+        })
     }
 
     /// One pie/arc geometry in device coordinates from the
@@ -14982,33 +15056,52 @@ impl EmfPlusState {
                 // EmfPlusFillRects (2.3.4.20): BrushId,
                 // Count, RectData. Flags are S/C over
                 // fourteen X bits, reserved and MUST be
-                // ignored.
+                // ignored. A non-finite rect fails the
+                // whole call (see `draw_rect_geom`): the
+                // record draws nothing, playback
+                // continues.
                 0x400A => {
                     let count = rd_u32(body, 4)? as usize;
                     let m = self.xform()?;
                     let brush = self.brush(flags, rd_u32(body, 0)?, m)?;
-                    for rect in Self::rects(flags, body.get(8..)?, count)? {
-                        draws.push(self.shape(
-                            Self::rect_geom(m, rect, false)?,
-                            Some(brush.clone()),
-                            None,
-                        ));
+                    let rects = Self::rects(flags, body.get(8..)?, count)?;
+                    let mut geoms = Vec::with_capacity(rects.len());
+                    for rect in rects {
+                        match Self::draw_rect_geom(m, rect) {
+                            Some(geom) => geoms.push(geom),
+                            None => {
+                                geoms.clear();
+                                break;
+                            }
+                        }
+                    }
+                    for geom in geoms {
+                        draws.push(self.shape(geom, Some(brush.clone()), None));
                     }
                 }
                 // EmfPlusDrawRects (2.3.4.13): Count,
                 // RectData; pen ObjectId in the low flag
                 // byte, C compressed rect, the other
                 // high-byte bits X and MUST be ignored.
+                // A non-finite rect fails the whole call,
+                // as FillRects.
                 0x400B => {
                     let count = rd_u32(body, 0)? as usize;
                     let m = self.xform()?;
                     let pen = self.pen(flags, m)?;
-                    for rect in Self::rects(flags, body.get(4..)?, count)? {
-                        draws.push(self.shape(
-                            Self::rect_geom(m, rect, false)?,
-                            None,
-                            Some(pen.clone()),
-                        ));
+                    let rects = Self::rects(flags, body.get(4..)?, count)?;
+                    let mut geoms = Vec::with_capacity(rects.len());
+                    for rect in rects {
+                        match Self::draw_rect_geom(m, rect) {
+                            Some(geom) => geoms.push(geom),
+                            None => {
+                                geoms.clear();
+                                break;
+                            }
+                        }
+                    }
+                    for geom in geoms {
+                        draws.push(self.shape(geom, None, Some(pen.clone())));
                     }
                 }
                 // EmfPlusFillPolygon (2.3.4.19): BrushId, Count,
@@ -41391,6 +41484,308 @@ mod tests {
         .unwrap();
         assert_eq!(px(&img, 3, 2), red, "mirrored clip rect SE");
         assert_eq!(px(&img, 1, 0), white, "mirrored clip rect W");
+    }
+
+    /// EMF+ FillRects/DrawRects rect boundaries (ENG-4,
+    /// MS-EMFPLUS 2.3.4.20 EmfPlusFillRects / 2.3.4.13
+    /// EmfPlusDrawRects, RectData an array of
+    /// EmfPlusRectF 2.2.2.39 or compressed EmfPlusRect):
+    /// the rects are record arguments, so a non-finite
+    /// component is a failed Graphics::FillRectangles /
+    /// DrawRectangles call -- the record draws nothing,
+    /// state is kept and playback continues -- like a
+    /// non-finite OffsetClip/SetClipRect argument, not a
+    /// malformed metafile. One non-finite rect fails the
+    /// whole call, valid siblings included. A huge
+    /// finite rect is a valid drawing: covering the
+    /// canvas it paints everywhere (its stroke border
+    /// off-canvas paints nothing), entirely off-canvas
+    /// it paints nothing, and device coordinates clamp
+    /// like SetClipRect instead of hitting the
+    /// drawing-geometry cap. A negative or zero width
+    /// or height is an empty rectangle, axis-aligned,
+    /// sheared or mirrored alike -- never the mirrored
+    /// span; under a mirroring world transform a
+    /// positive rect covers the mirrored device span.
+    /// An undefined brush/pen object still fails
+    /// cleanly, and a body that disagrees with Count
+    /// stays malformed.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_fill_draw_rects_boundaries() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // Pen object 1: width 1, solid ARGB (200,0,0).
+        let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+        pen_data.extend_from_slice(&floats(&[1.0]));
+        pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+        let pen = plus(0x4008, 0x0201, &pen_data);
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green, white) = ([200, 0, 0], [0, 200, 0], [255, 255, 255]);
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&pen);
+            stream.extend_from_slice(&clear);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // Inline-brush FillRects in red; DrawRects with
+        // pen 1 (also red). The green marker at (3,2)
+        // proves playback continued past a failed call.
+        let fill = |rects: &[[f32; 4]]| {
+            let mut data = dwords(&[0xFFC8_0000, rects.len() as u32]);
+            for rect in rects {
+                data.extend_from_slice(&floats(rect));
+            }
+            plus(0x400A, 0x8000, &data)
+        };
+        let draw = |rects: &[[f32; 4]]| {
+            let mut data = dwords(&[rects.len() as u32]);
+            for rect in rects {
+                data.extend_from_slice(&floats(rect));
+            }
+            plus(0x400B, 0x0001, &data)
+        };
+        let marker = {
+            let mut data = dwords(&[0xFF00_C800, 1]);
+            data.extend_from_slice(&floats(&[3.0, 2.0, 1.0, 1.0]));
+            plus(0x400A, 0x8000, &data)
+        };
+        // Non-finite in any component: the record draws
+        // nothing and the marker still paints.
+        for rect in [
+            [f32::NAN, 0.0, 3.0, 2.0],
+            [0.0, f32::INFINITY, 3.0, 2.0],
+            [0.0, 0.0, f32::NEG_INFINITY, 2.0],
+            [0.0, 0.0, 3.0, f32::NAN],
+            [f32::INFINITY, f32::NAN, f32::INFINITY, f32::NAN],
+        ] {
+            for record in [fill(&[rect]), draw(&[rect])] {
+                let img = scene(&[record, marker.clone()])
+                    .unwrap_or_else(|| panic!("non-finite rect {rect:?} is a failed call"));
+                assert_eq!(px(&img, 0, 0), white, "rect {rect:?}");
+                assert_eq!(px(&img, 2, 1), white, "rect {rect:?}");
+                assert_eq!(px(&img, 3, 2), green, "rect {rect:?}");
+            }
+        }
+        // One non-finite rect fails the whole call: the
+        // valid sibling does not paint either way round.
+        for rects in [
+            [[0.0, 0.0, 2.0, 2.0], [f32::NAN, 0.0, 1.0, 1.0]],
+            [[0.0, 0.0, f32::INFINITY, 1.0], [0.0, 0.0, 2.0, 2.0]],
+        ] {
+            for record in [fill(&rects), draw(&rects)] {
+                let img = scene(&[record, marker.clone()]).unwrap();
+                assert_eq!(px(&img, 0, 0), white, "rects {rects:?}");
+                assert_eq!(px(&img, 1, 1), white, "rects {rects:?}");
+                assert_eq!(px(&img, 3, 2), green, "rects {rects:?}");
+            }
+        }
+        // State is kept across the failed call: the base
+        // clip still bounds the fill after it.
+        let base_clip = plus(0x4032, 0, &floats(&[0.0, 0.0, 3.0, 2.0]));
+        let img = scene(&[
+            base_clip,
+            fill(&[[f32::NAN, 0.0, 3.0, 2.0]]),
+            fill(&[[0.0, 0.0, 4.0, 3.0]]),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 2, 1), red);
+        assert_eq!(px(&img, 3, 0), white);
+        assert_eq!(px(&img, 0, 2), white);
+        // Huge finite rects: covering the canvas fills
+        // everywhere; entirely off-canvas on either axis
+        // or side paints nothing.
+        let img = scene(&[fill(&[[-1.0e30, -1.0e30, 2.0e30, 2.0e30]])])
+            .unwrap_or_else(|| panic!("huge covering fill rect"));
+        assert_eq!(px(&img, 0, 0), red);
+        assert_eq!(px(&img, 3, 2), red);
+        for rect in [
+            [1.0e30, 0.0, 1.0e30, 3.0],
+            [-2.0e30, 0.0, 1.0e30, 3.0],
+            [0.0, 1.0e30, 4.0, 1.0e30],
+            [0.0, -2.0e30, 4.0, 1.0e30],
+            [f32::MAX, f32::MAX, f32::MAX, f32::MAX],
+        ] {
+            for record in [fill(&[rect]), draw(&[rect])] {
+                let img =
+                    scene(&[record]).unwrap_or_else(|| panic!("huge off-canvas rect {rect:?}"));
+                assert_eq!(px(&img, 0, 0), white, "rect {rect:?}");
+                assert_eq!(px(&img, 2, 1), white, "rect {rect:?}");
+                assert_eq!(px(&img, 3, 2), white, "rect {rect:?}");
+            }
+        }
+        // Past the drawing-geometry cap but reaching the
+        // canvas: the fill lands pixel-exactly.
+        let img = scene(&[fill(&[[-2.0e7, 0.0, 20_000_004.0, 2.0]])]).unwrap();
+        assert_eq!(px(&img, 0, 0), red);
+        assert_eq!(px(&img, 3, 1), red);
+        assert_eq!(px(&img, 3, 2), white);
+        // A huge DrawRects border off-canvas paints
+        // nothing; one edge crossing the canvas paints
+        // exactly that edge.
+        let img = scene(&[draw(&[[-1.0e30, -1.0e30, 2.0e30, 2.0e30]])]).unwrap();
+        assert_eq!(px(&img, 0, 0), white);
+        assert_eq!(px(&img, 3, 2), white);
+        let img = scene(&[draw(&[[-1.0, -1.0, 1.0e30, 3.0]])]).unwrap();
+        assert_eq!(px(&img, 0, 0), white);
+        assert_eq!(px(&img, 0, 1), red);
+        assert_eq!(px(&img, 3, 1), red);
+        assert_eq!(px(&img, 3, 2), white);
+        // Negative or zero width/height is empty, never
+        // the mirrored span -- float and compressed
+        // forms alike.
+        for rect in [
+            [3.0, 0.0, -2.0, 2.0],
+            [0.0, 2.0, 3.0, -2.0],
+            [2.0, 1.0, -1.0, -1.0],
+            [0.0, 0.0, 0.0, 2.0],
+            [0.0, 0.0, 3.0, 0.0],
+        ] {
+            for record in [fill(&[rect]), draw(&[rect])] {
+                let img = scene(&[record, marker.clone()]).unwrap();
+                assert_eq!(px(&img, 0, 0), white, "rect {rect:?}");
+                assert_eq!(px(&img, 1, 0), white, "rect {rect:?}");
+                assert_eq!(px(&img, 2, 1), white, "rect {rect:?}");
+                assert_eq!(px(&img, 3, 2), green, "rect {rect:?}");
+            }
+        }
+        let compressed_fill = {
+            let mut data = dwords(&[0xFFC8_0000, 1]);
+            for n in [3i16, 0, -2, 2] {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, 0xC000, &data)
+        };
+        let compressed_draw = {
+            let mut data = dwords(&[1]);
+            for n in [3i16, 0, -2, 2] {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400B, 0x4001, &data)
+        };
+        for record in [compressed_fill, compressed_draw] {
+            let img = scene(&[record, marker.clone()]).unwrap();
+            assert_eq!(px(&img, 1, 0), white);
+            assert_eq!(px(&img, 2, 1), white);
+            assert_eq!(px(&img, 3, 2), green);
+        }
+        // Under a shear the same rules hold: huge
+        // covering fills everywhere, negative/zero is
+        // empty (not a polygon over the mirrored span
+        // or a stroked line), non-finite is a failed
+        // call.
+        let shear = plus(0x402A, 0, &floats(&[1.0, 0.0, 1.0, 1.0, 0.0, 0.0]));
+        let reset = plus(0x402B, 0, &[]);
+        let img = scene(&[
+            shear.clone(),
+            fill(&[[-1.0e30, -1.0, 2.0e30, 5.0]]),
+            reset.clone(),
+        ])
+        .unwrap_or_else(|| panic!("sheared huge covering fill rect"));
+        assert_eq!(px(&img, 0, 0), red);
+        assert_eq!(px(&img, 3, 2), red);
+        for record in [
+            fill(&[[3.0, 0.0, -2.0, 2.0]]),
+            draw(&[[3.0, 0.0, -2.0, 2.0]]),
+            draw(&[[1.0, 0.0, 0.0, 2.0]]),
+            fill(&[[f32::NAN, 0.0, 3.0, 2.0]]),
+        ] {
+            let img = scene(&[shear.clone(), record, reset.clone(), marker.clone()]).unwrap();
+            assert_eq!(px(&img, 1, 0), white);
+            assert_eq!(px(&img, 2, 1), white);
+            assert_eq!(px(&img, 3, 2), green);
+        }
+        // Under a mirroring transform a positive rect
+        // covers the mirrored span; a negative width
+        // stays empty.
+        let mirror = plus(0x402A, 0, &floats(&[-1.0, 0.0, 0.0, 1.0, 4.0, 0.0]));
+        for record in [fill(&[[0.0, 0.0, 2.0, 2.0]]), draw(&[[0.0, 0.0, 2.0, 2.0]])] {
+            let img = scene(&[mirror.clone(), record, reset.clone()]).unwrap();
+            assert_eq!(px(&img, 1, 0), white);
+            assert_eq!(px(&img, 2, 0), red);
+            assert_eq!(px(&img, 3, 1), red);
+            assert_eq!(px(&img, 3, 2), white);
+        }
+        let img = scene(&[
+            mirror,
+            fill(&[[2.0, 0.0, -2.0, 2.0]]),
+            reset,
+            marker.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 0, 0), white);
+        assert_eq!(px(&img, 1, 1), white);
+        assert_eq!(px(&img, 3, 2), green);
+        // An undefined brush/pen object still fails
+        // cleanly, non-finite rect or not.
+        let bad_brush = {
+            let mut data = dwords(&[5, 1]);
+            data.extend_from_slice(&floats(&[f32::NAN, 0.0, 3.0, 2.0]));
+            plus(0x400A, 0, &data)
+        };
+        let bad_pen = {
+            let mut data = dwords(&[1]);
+            data.extend_from_slice(&floats(&[f32::NAN, 0.0, 3.0, 2.0]));
+            plus(0x400B, 0x0007, &data)
+        };
+        for record in [bad_brush, bad_pen] {
+            assert!(scene(&[record, marker.clone()]).is_none());
+        }
+        // Bodies that disagree with Count stay
+        // malformed, non-finite or not.
+        let short = {
+            let mut data = dwords(&[0xFFC8_0000, 2]);
+            data.extend_from_slice(&floats(&[f32::NAN, 0.0, 3.0, 2.0]));
+            plus(0x400A, 0x8000, &data)
+        };
+        let zero_count = plus(0x400B, 0x0001, &dwords(&[0]));
+        let trailing = {
+            let mut data = dwords(&[1]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 3.0, 2.0]));
+            data.extend_from_slice(&floats(&[0.0, 0.0, 1.0, 1.0]));
+            plus(0x400B, 0x0001, &data)
+        };
+        for record in [short, zero_count, trailing] {
+            assert!(scene(&[record, marker.clone()]).is_none());
+        }
     }
 
     /// EMF+ property enum boundaries (ENG-4, MS-EMFPLUS
