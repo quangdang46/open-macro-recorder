@@ -11060,9 +11060,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// EmfPlusStrokeFillPath (0x4037, named in the
 /// MS-EMFPLUS 2.1.1.1 RecordType enumeration but with
 /// no record definition among the 21 drawing records
-/// of 2.3.4, so no layout is defined for it), or a
-/// terminal-server record outside its subset
-/// (EmfPlusSetTSGraphics 0x4039 inside a container) —
+/// of 2.3.4, so no layout is defined for it) —
 /// fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
 /// and pixel-offset modes are accepted but not reproduced:
@@ -14627,9 +14625,13 @@ impl EmfPlusState {
             // anisotropic, sheared or singular matrix (a
             // truly elliptical or degenerate tip) is kept
             // for the straight-figure subset (see the fn
-            // doc); a singular tip strokes nothing. Only
-            // transforming the zero-width hairline is not
-            // reproduced.
+            // doc); a singular tip strokes nothing. The
+            // zero-width hairline is always 1 device pixel
+            // and not affected by scale transforms
+            // (Microsoft Learn, Pen constructor), and its
+            // default circular tip has zero diameter, so a
+            // finite matrix of any shape leaves it a
+            // 1-pixel hairline: the transform is inert.
             let mut matrix = [0.0f64; 6];
             for (i, value) in matrix.iter_mut().enumerate() {
                 *value = f32::from_bits(rd_u32(data, off + i * 4)?) as f64;
@@ -14639,23 +14641,19 @@ impl EmfPlusState {
             if ![a, b, c, d].iter().all(|v| v.is_finite()) {
                 return None;
             }
-            let norm_a = a * a + b * b;
-            let norm_c = c * c + d * d;
-            let scale = norm_a.sqrt();
-            let similarity = 0.0 < scale
-                && (norm_a - norm_c).abs() <= 1.0e-5 * norm_a.max(norm_c)
-                && (a * c + b * d).abs() <= 1.0e-5 * norm_a;
-            if similarity {
-                if width == 0.0 && scale != 1.0 {
-                    return None;
+            if width != 0.0 {
+                let norm_a = a * a + b * b;
+                let norm_c = c * c + d * d;
+                let scale = norm_a.sqrt();
+                let similarity = 0.0 < scale
+                    && (norm_a - norm_c).abs() <= 1.0e-5 * norm_a.max(norm_c)
+                    && (a * c + b * d).abs() <= 1.0e-5 * norm_a;
+                if similarity {
+                    transform_width = scale > 1.0 && width <= 0x10000 as f64;
+                    width *= scale;
+                } else {
+                    tip = Some([a, b, c, d]);
                 }
-                transform_width = scale > 1.0 && width <= 0x10000 as f64;
-                width *= scale;
-            } else {
-                if width == 0.0 {
-                    return None;
-                }
-                tip = Some([a, b, c, d]);
             }
         }
         // StartCap / EndCap: LineCapType Flat/Square/
@@ -16789,24 +16787,28 @@ impl EmfPlusState {
                 // ARGB and indexed bitmaps carry their
                 // own palette (a halftone palette's
                 // dithering is the exact-halftone
-                // residual, DOC-20). The record inside a
-                // container stays unsupported (which
-                // level the state lands on is not
-                // pinned). At the top level WorldToDevice
-                // is the world-to-device matrix, so it
-                // replaces the world transform and resets
-                // the page transform to pixels; the
+                // residual, DOC-20). WorldToDevice is the
+                // world-to-device matrix, so it sets the
+                // total transform and resets the page
+                // transform to pixels: inside a container
+                // the innermost level takes the inverse of
+                // the composed outer levels times
+                // WorldToDevice, so the outer transform
+                // does not compose over it and
+                // EndContainer still restores the outer
+                // state; a singular or overflowing outer
+                // composition cannot compose to it, so the
+                // levels collapse to the TS state with the
+                // effective clip preserved. The
                 // compositing mode and rendering origin
-                // take effect and the other mode bytes are
-                // accepted inert like their property
-                // records. Windows does not generate the
-                // record; only GDI+ 1.1 supports it (spec
-                // product notes), so the level mapping is
+                // take effect on the innermost level and
+                // the other mode bytes are accepted inert
+                // like their property records. Windows
+                // does not generate the record; only
+                // GDI+ 1.1 supports it (spec product
+                // notes), so real-desktop confirmation is
                 // DOC-20.
                 0x4039 => {
-                    if self.levels.len() != 1 {
-                        return None;
-                    }
                     if flags & 0x0001 != 0 {
                         // Palette: style flags, count, then
                         // exactly count ARGB entries.
@@ -16834,12 +16836,76 @@ impl EmfPlusState {
                         // non-finite SetWorldTransform.
                         continue;
                     }
-                    let graphics = self.graphics_mut();
-                    graphics.world = m;
-                    graphics.page_unit = 2; // UnitTypePixel
-                    graphics.page_scale = 1.0;
-                    graphics.compositing_copy = body[2] == 1;
-                    graphics.origin = (rd_i16(body, 4)? as i64, rd_i16(body, 6)? as i64);
+                    let compositing_copy = body[2] == 1;
+                    let origin = (rd_i16(body, 4)? as i64, rd_i16(body, 6)? as i64);
+                    // Compose the outer levels (all but
+                    // the innermost) exactly as `xform`
+                    // does, then invert: the innermost
+                    // level must satisfy
+                    // outer . inner = WorldToDevice.
+                    let mut outer = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                    for level in &self.levels[..self.levels.len() - 1] {
+                        let sx =
+                            emf_plus_unit_scale(level.page_unit, self.dpi.0)? * level.page_scale;
+                        let sy =
+                            emf_plus_unit_scale(level.page_unit, self.dpi.1)? * level.page_scale;
+                        let w = level.world;
+                        outer = Self::compose(
+                            outer,
+                            [
+                                w[0] * sx,
+                                w[1] * sy,
+                                w[2] * sx,
+                                w[3] * sy,
+                                w[4] * sx,
+                                w[5] * sy,
+                            ],
+                        );
+                    }
+                    let det = outer[0] * outer[3] - outer[2] * outer[1];
+                    let inner = (det != 0.0 && det.is_finite()).then(|| {
+                        let inv = [
+                            outer[3] / det,
+                            -outer[1] / det,
+                            -outer[2] / det,
+                            outer[0] / det,
+                            -(outer[3] * outer[4] - outer[2] * outer[5]) / det,
+                            (outer[1] * outer[4] - outer[0] * outer[5]) / det,
+                        ];
+                        Self::compose(inv, m)
+                    });
+                    match inner {
+                        Some(world) if world.iter().all(|v| v.is_finite()) => {
+                            let graphics = self.graphics_mut();
+                            graphics.world = world;
+                            graphics.page_unit = 2; // UnitTypePixel
+                            graphics.page_scale = 1.0;
+                            graphics.compositing_copy = compositing_copy;
+                            graphics.origin = origin;
+                        }
+                        _ => {
+                            // No inner level composes
+                            // through a singular or
+                            // overflowing outer transform
+                            // to WorldToDevice: the total
+                            // state replaces the levels,
+                            // keeping the effective clip
+                            // and interpolation; saved
+                            // snapshots still restore on
+                            // EndContainer/Restore.
+                            let clip = self.effective_clip();
+                            let interpolation = self.graphics().interpolation;
+                            self.levels = vec![EmfPlusGraphics {
+                                world: m,
+                                page_unit: 2, // UnitTypePixel
+                                page_scale: 1.0,
+                                clip,
+                                origin,
+                                compositing_copy,
+                                interpolation,
+                            }];
+                        }
+                    }
                 }
                 // EmfPlusSetTSClip (2.3.8.1): NumRects in
                 // the low 15 flag bits, then that many
@@ -31122,8 +31188,8 @@ mod tests {
     /// anisotropic or sheared matrix (a truly elliptical
     /// tip) has its own straight-figure fixture below; a
     /// singular matrix strokes nothing, a huge scale
-    /// clamps covering, and scaling the zero-width
-    /// hairline fails cleanly if used (AC27).
+    /// clamps covering, and the zero-width hairline
+    /// stays 1 device pixel under any finite matrix.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_pen_transform() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -31307,8 +31373,8 @@ mod tests {
         // tip's support width (see the anisotropic
         // fixture); a singular matrix strokes nothing
         // and a huge scale clamps covering (their own
-        // boundary fixture below), while scaling the
-        // zero-width hairline still fails cleanly.
+        // boundary fixture below); the zero-width
+        // hairline cases follow.
         let img = draw(0x01, 2.0, &floats(&[0.0; 6]), &east).unwrap();
         assert_eq!((px(&img, 8, 5), px(&img, 8, 6)), (green, green));
         let img = draw(
@@ -31323,7 +31389,34 @@ mod tests {
             (px(&img, 2, 0), px(&img, 13, 11), px(&img, 0, 0)),
             (red, red, green)
         );
-        assert!(draw(0x01, 0.0, &floats(&[2.0, 0.0, 0.0, 2.0, 0.0, 0.0]), &east).is_none());
+        // The zero-width hairline is always 1 device pixel
+        // (Microsoft Learn, Pen constructor: width 0 is not
+        // affected by scale transforms), so a finite pen
+        // transform -- similarity scale 2 here -- does not
+        // scale it: row 6 only. Its dash runs stay
+        // multiples of the 1-pixel hairline (Dash 2 on /
+        // 1 off), not of the transform scale.
+        let img = draw(0x01, 0.0, &floats(&[2.0, 0.0, 0.0, 2.0, 0.0, 0.0]), &east)
+            .unwrap_or_else(|| panic!("zero-width hairline, pen scale 2"));
+        assert_eq!(
+            (px(&img, 8, 5), px(&img, 8, 6), px(&img, 8, 7)),
+            (green, red, green)
+        );
+        let mut optional = floats(&[2.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+        optional.extend_from_slice(&dwords(&[1]));
+        let img = draw(0x21, 0.0, &optional, &lines(&[(0.0, 6.0), (16.0, 6.0)]))
+            .unwrap_or_else(|| panic!("zero-width dashed hairline, pen scale 2"));
+        assert_eq!(
+            (
+                px(&img, 0, 6),
+                px(&img, 1, 6),
+                px(&img, 2, 6),
+                px(&img, 3, 6),
+                px(&img, 5, 6),
+                px(&img, 0, 5)
+            ),
+            (red, red, green, red, green, green)
+        );
     }
 
     /// EMF+ pen transform, anisotropic subset (ENG-4): the
@@ -31344,9 +31437,11 @@ mod tests {
     /// scalar commutes with the tip matrix, so the
     /// composition order cannot matter); anything else —
     /// caps/dashed-line-cap/alignment/join
-    /// combinations, a rotated/anisotropic world transform,
-    /// or the zero-width hairline — fails cleanly if used
-    /// (AC27); a singular matrix strokes nothing and a
+    /// combinations or a rotated/anisotropic world
+    /// transform — fails cleanly if used (AC27); the
+    /// zero-width hairline stays 1 device pixel under
+    /// any finite matrix, a singular matrix strokes
+    /// nothing and a
     /// huge one clamps covering (boundary fixture below).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_pen_transform_anisotropic() {
@@ -31659,8 +31754,7 @@ mod tests {
         optional.extend_from_slice(&dwords(&[3])); // join MiterClipped
         assert!(draw(0x09, 2.0, &optional, &east).is_some());
         // A rotated or anisotropic world transform does not
-        // commute with the tip and fails cleanly, as does
-        // the zero-width hairline; a singular matrix
+        // commute with the tip and fails cleanly; a singular matrix
         // strokes nothing and a huge one keeps its exact
         // small-axis support width.
         for world in [
@@ -31686,7 +31780,34 @@ mod tests {
             ),
             (green, red, red, green)
         );
-        assert!(draw(0x01, 0.0, &floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]), &east).is_none());
+        // The zero-width hairline stays 1 device pixel
+        // under any finite pen transform -- anisotropic,
+        // sheared or singular (the default circular tip
+        // has zero diameter, so the matrix cannot give it
+        // area; Microsoft Learn, Pen constructor and
+        // Pen.Transform): row 6 only in each case. A
+        // non-finite matrix still leaves the pen
+        // unsupported.
+        for matrix in [
+            [2.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0; 6],
+        ] {
+            let img = draw(0x01, 0.0, &floats(&matrix), &east)
+                .unwrap_or_else(|| panic!("zero-width hairline, pen transform {matrix:?}"));
+            assert_eq!(
+                (px(&img, 8, 5), px(&img, 8, 6), px(&img, 8, 7)),
+                (green, red, green),
+                "{matrix:?}"
+            );
+        }
+        assert!(draw(
+            0x01,
+            0.0,
+            &floats(&[f32::INFINITY, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            &east
+        )
+        .is_none());
     }
 
     /// EMF+ pen transform, anisotropic circular outline
@@ -45077,7 +45198,7 @@ mod tests {
     /// (2.3.8.1) carries NumRects (low 15 flag bits)
     /// clip rectangles, 8 bytes each with the C bit
     /// (0x8000) clear. The reproduced subset applies
-    /// SetTSGraphics at the top level only: WorldToDevice
+    /// SetTSGraphics as the total state: WorldToDevice
     /// replaces the world/page transform (it is the
     /// world-to-device matrix), CompositingMode and the
     /// rendering origin take effect, the remaining
@@ -45101,8 +45222,12 @@ mod tests {
     /// encoded points, so a two-byte point makes it
     /// longer than the 4-bytes-per-rectangle size the
     /// C-bit table states. A SetTSGraphics inside a
-    /// container, whose level mapping is not pinned,
-    /// stays fail-clean (DOC-20).
+    /// container sets the total state: WorldToDevice
+    /// is the world-to-device matrix, so the outer
+    /// container transform does not compose over it
+    /// (a singular outer composition collapses to the
+    /// TS state, clip preserved), and EndContainer
+    /// restores the outer state.
     /// Windows does not generate either record and only
     /// GDI+ 1.1 supports them (spec product notes).
     #[test]
@@ -45480,8 +45605,8 @@ mod tests {
         // no palette bytes, palette bytes without the T
         // flag), a truncated/trailing SetTSGraphics
         // body, CompositingMode past SourceCopy,
-        // TextContrast past 12, SetTSGraphics inside a
-        // container, a compressed SetTSClip body that is
+        // TextContrast past 12, a compressed SetTSClip
+        // body that is
         // not exactly NumRects encoded rectangles
         // (truncated two-byte point, a point missing, a
         // trailing byte, a second rectangle's bytes
@@ -45506,10 +45631,93 @@ mod tests {
             stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 1, 1]));
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         }
+        // SetTSGraphics inside a container sets the total
+        // graphics state: WorldToDevice is the
+        // world-to-device matrix (2.3.8.2), so the outer
+        // container transform does not compose over it,
+        // and EndContainer restores the outer state. Outer
+        // translate x+2, TS translate x+1 with SourceCopy:
+        // the alpha-128 unit fill lands unblended at
+        // (1, 0), not at (3, 0) (composed) or blended;
+        // after EndContainer the outer translate and
+        // SourceOver govern again, so the same fill at
+        // y=1 lands blended at (2, 1).
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&plus(0x402A, 0, &floats(&[1.0, 0.0, 0.0, 1.0, 2.0, 0.0])));
+        stream.extend_from_slice(&plus(0x4028, 0, &dwords(&[7])));
+        stream.extend_from_slice(&ts_graphics(
+            0,
+            1,
+            [0, 0],
+            4,
+            [1.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+        ));
+        stream.extend_from_slice(&fill(0x8000_0000, [0, 0, 1, 1]));
+        stream.extend_from_slice(&plus(0x4029, 0, &dwords(&[7])));
+        stream.extend_from_slice(&fill(0x8000_0000, [0, 1, 1, 1]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream)))
+            .unwrap_or_else(|| panic!("SetTSGraphics inside a container"));
+        assert_eq!(
+            [
+                px(&img, 0, 0),
+                px(&img, 1, 0),
+                px(&img, 3, 0),
+                px(&img, 1, 1),
+                px(&img, 2, 1)
+            ],
+            [white, [0, 0, 0], white, white, [127, 127, 127]]
+        );
+        // An outer scale does not compose over the TS
+        // identity either: the unit fill is one pixel at
+        // the origin inside the container, and 2x2 after
+        // EndContainer restores the scale.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&plus(0x402A, 0, &floats(&[2.0, 0.0, 0.0, 2.0, 0.0, 0.0])));
+        stream.extend_from_slice(&plus(0x4028, 0, &dwords(&[7])));
+        stream.extend_from_slice(&ts_graphics(0, 0, [0, 0], 4, identity));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 1, 1]));
+        stream.extend_from_slice(&plus(0x4029, 0, &dwords(&[7])));
+        stream.extend_from_slice(&fill(0xFF00_C800, [1, 1, 1, 1]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream)))
+            .unwrap_or_else(|| panic!("SetTSGraphics inside a scaled container"));
+        assert_eq!(
+            [px(&img, 0, 0), px(&img, 1, 0), px(&img, 1, 1)],
+            [red, white, white]
+        );
+        assert_eq!(
+            [px(&img, 2, 2), px(&img, 3, 2), px(&img, 3, 1)],
+            [[0, 200, 0], [0, 200, 0], white]
+        );
+        // A singular outer transform cannot compose to
+        // the TS matrix, so the total state replaces it
+        // outright (the clip is preserved): the unit fill
+        // lands at (1, 0) inside the container.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&plus(0x402A, 0, &floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0])));
+        stream.extend_from_slice(&plus(0x4028, 0, &dwords(&[7])));
+        stream.extend_from_slice(&ts_graphics(
+            0,
+            0,
+            [0, 0],
+            4,
+            [1.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+        ));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 1, 1]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream)))
+            .unwrap_or_else(|| panic!("SetTSGraphics inside a singular container"));
+        assert_eq!(
+            [px(&img, 0, 0), px(&img, 1, 0), px(&img, 2, 0)],
+            [white, red, white]
+        );
+        // A malformed SetTSGraphics inside a container
+        // still fails the decode.
         let mut stream = header.clone();
         stream.extend_from_slice(&clear);
         stream.extend_from_slice(&plus(0x4028, 0, &dwords(&[7])));
-        stream.extend_from_slice(&ts_graphics(0, 0, [0, 0], 4, identity));
+        stream.extend_from_slice(&ts_graphics(0, 2, [0, 0], 4, identity));
         assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         for record in [
             ts_clip_compressed(1, &[0x00]),
