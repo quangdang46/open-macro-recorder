@@ -6559,26 +6559,29 @@ fn miter_clipped_bevel_certain(
 }
 
 /// Inverse of an anisotropic tip matrix (row-major),
-/// for the tip-ellipse test in the join/cap cuts.
+/// for the tip-ellipse test in the join/cap cuts,
+/// normalised like `emf_plus_inverse` so a huge tip
+/// inverts without the determinant overflowing. A
+/// singular tip never reaches here (it strokes
+/// nothing, resolved in `pen_by_id`).
 fn tip_inverse(tip: [f64; 4]) -> Option<[f64; 4]> {
-    let [a, b, c, d] = tip;
-    let det = a * d - b * c;
-    if det == 0.0 || !det.is_finite() {
-        return None;
-    }
-    Some([d / det, -c / det, -b / det, a / det])
+    let inv = emf_plus_inverse([tip[0], tip[1], tip[2], tip[3], 0.0, 0.0])?;
+    Some([inv[0], inv[2], inv[1], inv[3]])
 }
 
 /// Width an anisotropic tip strokes perpendicular to
 /// the unit travel direction `u`: the ellipse's
 /// support width `|tip^T n|` for the unit normal `n`,
-/// rounded as `segment` rounds its stamp width.
+/// rounded as `segment` rounds its stamp width and
+/// clamped to the hostile-record cap like a huge pen
+/// width, so a huge tip strokes covering across its
+/// huge axis and exact across its small one.
 fn tip_support_width(tip: [f64; 4], u: (f64, f64)) -> i64 {
     let (nx, ny) = (-u.1, u.0);
     (tip[0] * nx + tip[1] * ny)
         .hypot(tip[2] * nx + tip[3] * ny)
         .round()
-        .max(1.0) as i64
+        .clamp(1.0, 0x10000 as f64) as i64
 }
 
 /// End-cap cut of one open polyline figure under an
@@ -6769,7 +6772,7 @@ impl MetafileCapCut {
                 .fold(0.0, f64::max),
             None => 0.0,
         };
-        self.half.max(custom).ceil() as i64 + 1
+        self.half.max(custom).ceil().clamp(0.0, 0x10000 as f64) as i64 + 1
     }
 }
 
@@ -6957,11 +6960,7 @@ impl MetafileCanvas<'_> {
             // A degenerate segment keeps the nominal width;
             // the polyline caller never stamps one.
             if seg_len > 0.0 {
-                let (nx, ny) = (-dy / seg_len, dx / seg_len);
-                width = (tip[0] * nx + tip[1] * ny)
-                    .hypot(tip[2] * nx + tip[3] * ny)
-                    .round()
-                    .max(1.0) as i64;
+                width = tip_support_width(tip, (dx / seg_len, dy / seg_len));
             }
         }
         let pad = (width / 2 + 1) as f64;
@@ -7190,14 +7189,7 @@ impl MetafileCanvas<'_> {
                         ((0.0, 0.0), (paint.width / 2) as f64)
                     } else {
                         let half = match paint.style.tip {
-                            Some(tip) => {
-                                let (nx, ny) = (-dy / len, dx / len);
-                                let width = (tip[0] * nx + tip[1] * ny)
-                                    .hypot(tip[2] * nx + tip[3] * ny)
-                                    .round()
-                                    .max(1.0) as i64;
-                                (width / 2) as f64
-                            }
+                            Some(tip) => (tip_support_width(tip, (dx / len, dy / len)) / 2) as f64,
                             None => (paint.width / 2) as f64,
                         };
                         ((side * dy / len, -side * dx / len), half)
@@ -7357,14 +7349,7 @@ impl MetafileCanvas<'_> {
                 // half the tip's support width rounded as
                 // `segment` rounds its stamp width.
                 let seg_half = |dir: (f64, f64)| match paint.style.tip {
-                    Some(tip) => {
-                        let (nx, ny) = (-dir.1, dir.0);
-                        (tip[0] * nx + tip[1] * ny)
-                            .hypot(tip[2] * nx + tip[3] * ny)
-                            .round()
-                            .max(1.0)
-                            / 2.0
-                    }
+                    Some(tip) => tip_support_width(tip, dir) as f64 / 2.0,
                     None => half,
                 };
                 let corners = [
@@ -7516,8 +7501,12 @@ impl MetafileCanvas<'_> {
         }
         for cut in cap_paints {
             let reach = cut.reach();
-            for y in cut.endpoint.1 - reach..=cut.endpoint.1 + reach {
-                for x in cut.endpoint.0 - reach..=cut.endpoint.0 + reach {
+            for y in (cut.endpoint.1 - reach).max(self.cy)
+                ..=(cut.endpoint.1 + reach).min(self.cy + self.ch - 1)
+            {
+                for x in (cut.endpoint.0 - reach).max(self.cx)
+                    ..=(cut.endpoint.0 + reach).min(self.cx + self.cw - 1)
+                {
                     let (dx, dy) = ((x - cut.endpoint.0) as f64, (y - cut.endpoint.1) as f64);
                     // The cap extension paints only the
                     // compound line stripes, fraction from
@@ -7768,11 +7757,12 @@ fn ellipse_contains(l: i64, t: i64, r: i64, b: i64, x: i64, y: i64) -> bool {
 /// top/bottom (the tip matrix already carries the
 /// nominal width, as in `segment`), reducing to the
 /// plain `radii - width` ring for a circular tip. A tip
-/// at least a radius thick on either axis leaves no
-/// positive inner ellipse and is not reproduced.
-fn tip_ring_inner_radii(tip: [f64; 4], rx: f64, ry: f64) -> Option<(f64, f64)> {
-    let inner = (rx - tip[0].hypot(tip[2]), ry - tip[1].hypot(tip[3]));
-    (inner.0 > 0.0 && inner.1 > 0.0).then_some(inner)
+/// at least a radius thick on either axis leaves a
+/// non-positive inner radius, which contains nothing:
+/// the ring is the whole outer ellipse, as for a plain
+/// pen at least a radius wide.
+fn tip_ring_inner_radii(tip: [f64; 4], rx: f64, ry: f64) -> (f64, f64) {
+    (rx - tip[0].hypot(tip[2]), ry - tip[1].hypot(tip[3]))
 }
 
 /// Pixel-centre inclusion for an ellipse given by centre
@@ -8560,7 +8550,7 @@ fn rasterize_metafile_shape(
                         (rx + tip[0].hypot(tip[2]), ry + tip[1].hypot(tip[3])),
                         (rx, ry),
                     )),
-                    Some(tip) => Some(((rx, ry), tip_ring_inner_radii(tip, rx, ry)?)),
+                    Some(tip) => Some(((rx, ry), tip_ring_inner_radii(tip, rx, ry))),
                     None => None,
                 };
                 let dash_cap_on = !paint.dash.is_empty() && paint.style.dash_cap != 0;
@@ -8577,8 +8567,8 @@ fn rasterize_metafile_shape(
                 let pad = match tip_radii {
                     Some((outer_radii, _)) => {
                         width
-                            .max((outer_radii.0 - rx).ceil() as i64)
-                            .max((outer_radii.1 - ry).ceil() as i64)
+                            .max((outer_radii.0 - rx).ceil().clamp(0.0, 0x10000 as f64) as i64)
+                            .max((outer_radii.1 - ry).ceil().clamp(0.0, 0x10000 as f64) as i64)
                             + 1
                     }
                     None => width + 1,
@@ -9150,7 +9140,7 @@ fn rasterize_metafile_shape(
                         (rx + tip[0].hypot(tip[2]), ry + tip[1].hypot(tip[3])),
                         (rx, ry),
                     ),
-                    Some(tip) => ((rx, ry), tip_ring_inner_radii(tip, rx, ry)?),
+                    Some(tip) => ((rx, ry), tip_ring_inner_radii(tip, rx, ry)),
                     None if ring_outside => ((rx + width as f64, ry + width as f64), (rx, ry)),
                     None => ((rx, ry), (rx - width as f64, ry - width as f64)),
                 };
@@ -9600,8 +9590,8 @@ fn rasterize_metafile_shape(
                 // covers the outside ring's growth, which
                 // can exceed the nominal width under a tip.
                 let pad = width
-                    .max((outer_radii.0 - rx).ceil() as i64)
-                    .max((outer_radii.1 - ry).ceil() as i64)
+                    .max((outer_radii.0 - rx).ceil().clamp(0.0, 0x10000 as f64) as i64)
+                    .max((outer_radii.1 - ry).ceil().clamp(0.0, 0x10000 as f64) as i64)
                     + 1;
                 for y in (t - pad).max(cv.cy)..(b + pad).min(cv.cy + cv.ch) {
                     for x in (l - pad).max(cv.cx)..(r + pad).min(cv.cx + cv.cw) {
@@ -9725,14 +9715,7 @@ fn rasterize_metafile_shape(
                             return ((0.0, 0.0), (0.0, 0.0), 0.0);
                         }
                         let half = match paint.style.tip {
-                            Some(tip) => {
-                                let (nx, ny) = (-dy / len, dx / len);
-                                let width = (tip[0] * nx + tip[1] * ny)
-                                    .hypot(tip[2] * nx + tip[3] * ny)
-                                    .round()
-                                    .max(1.0) as i64;
-                                (width / 2) as f64
-                            }
+                            Some(tip) => (tip_support_width(tip, (dx / len, dy / len)) / 2) as f64,
                             None => (paint.width / 2) as f64,
                         };
                         let normal = (side * dy / len, -side * dx / len);
@@ -9852,8 +9835,12 @@ fn rasterize_metafile_shape(
                         continue;
                     }
                     let reach = cut.reach();
-                    for y in cut.endpoint.1 - reach..=cut.endpoint.1 + reach {
-                        for x in cut.endpoint.0 - reach..=cut.endpoint.0 + reach {
+                    for y in (cut.endpoint.1 - reach).max(cv.cy)
+                        ..=(cut.endpoint.1 + reach).min(cv.cy + cv.ch - 1)
+                    {
+                        for x in (cut.endpoint.0 - reach).max(cv.cx)
+                            ..=(cut.endpoint.0 + reach).min(cv.cx + cv.cw - 1)
+                        {
                             let (dx, dy) =
                                 ((x - cut.endpoint.0) as f64, (y - cut.endpoint.1) as f64);
                             if cut.contains(dx, dy) {
@@ -9984,8 +9971,12 @@ fn rasterize_metafile_shape(
                             local: false,
                         };
                         let reach = cut.reach();
-                        for y in cut.endpoint.1 - reach..=cut.endpoint.1 + reach {
-                            for x in cut.endpoint.0 - reach..=cut.endpoint.0 + reach {
+                        for y in (cut.endpoint.1 - reach).max(cv.cy)
+                            ..=(cut.endpoint.1 + reach).min(cv.cy + cv.ch - 1)
+                        {
+                            for x in (cut.endpoint.0 - reach).max(cv.cx)
+                                ..=(cut.endpoint.0 + reach).min(cv.cx + cv.cw - 1)
+                            {
                                 let (dx, dy) =
                                     ((x - cut.endpoint.0) as f64, (y - cut.endpoint.1) as f64);
                                 // The cap extension paints
@@ -11111,8 +11102,17 @@ enum EmfPlusObject {
         /// Anisotropic pen-transform matrix (m11/m12/m21/
         /// m22, translation ignored), unscaled; a
         /// similarity transform folds into `width` instead
-        /// and leaves this `None`.
+        /// and leaves this `None`. A singular matrix is
+        /// stored here and strokes nothing at resolve
+        /// time, like a singular world transform.
         tip: Option<[f64; 4]>,
+        /// A similarity pen transform scaled `width` up
+        /// past the hostile-record cap from a width that
+        /// was itself within it: the effective width
+        /// clamps covering at resolve time, like a pen
+        /// under a huge world transform, instead of the
+        /// pen staying unsupported for its own width.
+        transform_width: bool,
     },
     Path {
         points: Vec<(f64, f64)>,
@@ -11361,6 +11361,155 @@ fn emf_plus_f32(b: &[u8], off: usize) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
+/// Saturate a sampling coefficient at a huge finite
+/// magnitude: past it every WrapMode decision (clamp to
+/// an end/edge colour, tile by a saturated index, or
+/// outside a path boundary) is the same as at the true
+/// value, and the pixel arithmetic stays finite. A NaN
+/// here can only come from opposing saturated products
+/// cancelling, whose true sign is unpinned (DOC-20); it
+/// saturates to zero rather than poisoning the sample.
+fn emf_plus_saturate(v: f64) -> f64 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(-1.0e300, 1.0e300)
+    }
+}
+
+/// `v * 2^e`, scaled in chunks so the power itself
+/// never overflows; exact barring subnormal underflow.
+fn emf_plus_scale_pow2(mut v: f64, mut e: i32) -> f64 {
+    while e > 0 {
+        let step = e.min(500);
+        v *= 2f64.powi(step);
+        e -= step;
+    }
+    while e < 0 {
+        let step = (-e).min(500);
+        v /= 2f64.powi(step);
+        e += step;
+    }
+    v
+}
+
+/// Inverse of an affine transform in GDI+ matrix order
+/// (m11, m12, m21, m22, dx, dy), computed on the
+/// matrix normalised by its largest linear component so
+/// a huge or tiny finite transform inverts without the
+/// determinant overflowing or underflowing. `None` for
+/// a singular or non-finite matrix; entries past the
+/// f64 sampling range saturate (see
+/// `emf_plus_saturate`).
+fn emf_plus_inverse(m: [f64; 6]) -> Option<[f64; 6]> {
+    if !m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let k = m[..4].iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    if k == 0.0 {
+        return None;
+    }
+    let n = [m[0] / k, m[1] / k, m[2] / k, m[3] / k];
+    let det = n[0] * n[3] - n[1] * n[2];
+    if det == 0.0 || !det.is_finite() {
+        return None;
+    }
+    // One inverse entry: adj / (det * k), with the
+    // division scaled by powers of two so neither the
+    // determinant nor k over/underflows it.
+    let entry = |adj: f64| -> f64 {
+        if adj == 0.0 {
+            return 0.0;
+        }
+        let approx = adj.abs().log2() - det.abs().log2() - k.log2();
+        if approx > 997.0 {
+            return emf_plus_saturate(adj.signum() * det.signum() * f64::INFINITY);
+        }
+        if approx < -1074.0 {
+            return 0.0;
+        }
+        let f = det.abs().log2().floor() as i32;
+        let g = k.log2().floor() as i32;
+        let scaled = emf_plus_scale_pow2(adj, -f - g);
+        emf_plus_saturate(scaled / (emf_plus_scale_pow2(det, -f) * emf_plus_scale_pow2(k, -g)))
+    };
+    let inv = [entry(n[3]), entry(-n[1]), entry(-n[2]), entry(n[0])];
+    let tx =
+        emf_plus_saturate(-(emf_plus_saturate(inv[0] * m[4]) + emf_plus_saturate(inv[2] * m[5])));
+    let ty =
+        emf_plus_saturate(-(emf_plus_saturate(inv[1] * m[4]) + emf_plus_saturate(inv[3] * m[5])));
+    Some([inv[0], inv[1], inv[2], inv[3], tx, ty])
+}
+
+/// Inverse of a brush transform composed inside the
+/// world/page transform `world`: the device-to-brush
+/// sampling transform. The direct composed inverse is
+/// used whenever it is finite (the ordinary case, bit
+/// for bit); when the composition overflows or its
+/// determinant under/overflows, the inverses compose
+/// instead, each normalised, so a huge world transform
+/// with a huge brush transform (or a tiny one with a
+/// tiny brush transform) still samples the true
+/// brush-space point. `None` when either transform is
+/// singular: the pattern collapses to zero area and
+/// paints nothing, like a singular world transform.
+fn emf_plus_brush_inverse(world: [f64; 6], transform: Option<[f64; 6]>) -> Option<[f64; 6]> {
+    let t = transform.unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    let m = EmfPlusState::compose(world, t);
+    let det = m[0] * m[3] - m[1] * m[2];
+    if m.iter().all(|v| v.is_finite()) && det != 0.0 && det.is_finite() {
+        let inv = [
+            m[3] / det,
+            -m[1] / det,
+            -m[2] / det,
+            m[0] / det,
+            (-m[3] * m[4] + m[2] * m[5]) / det,
+            (m[1] * m[4] - m[0] * m[5]) / det,
+        ];
+        if inv.iter().all(|v| v.is_finite()) {
+            return Some(inv);
+        }
+    }
+    let inv_world = emf_plus_inverse(world)?;
+    let inv_brush = emf_plus_inverse(t)?;
+    // inv_brush after inv_world, saturating each product
+    // so opposing huge terms cannot poison the sample.
+    let mul = |a: f64, b: f64| emf_plus_saturate(a * b);
+    let add = |a: f64, b: f64| emf_plus_saturate(a + b);
+    Some([
+        add(
+            mul(inv_brush[0], inv_world[0]),
+            mul(inv_brush[2], inv_world[1]),
+        ),
+        add(
+            mul(inv_brush[1], inv_world[0]),
+            mul(inv_brush[3], inv_world[1]),
+        ),
+        add(
+            mul(inv_brush[0], inv_world[2]),
+            mul(inv_brush[2], inv_world[3]),
+        ),
+        add(
+            mul(inv_brush[1], inv_world[2]),
+            mul(inv_brush[3], inv_world[3]),
+        ),
+        add(
+            add(
+                mul(inv_brush[0], inv_world[4]),
+                mul(inv_brush[2], inv_world[5]),
+            ),
+            inv_brush[4],
+        ),
+        add(
+            add(
+                mul(inv_brush[1], inv_world[4]),
+                mul(inv_brush[3], inv_world[5]),
+            ),
+            inv_brush[5],
+        ),
+    ])
+}
+
 /// Device pixels per unit of a UnitType value at `dpi`
 /// (the header LogicalDpi, 96 when absent). World units are
 /// scaled by the world transform instead, so they report 1.
@@ -11596,48 +11745,37 @@ impl EmfPlusState {
                 let (rx, ry, w, h) = *rect;
                 // The brush transform maps brush-local
                 // coordinates into world space, inside the
-                // fill's world/page transform.
-                let m = match transform {
-                    Some(t) => Self::compose(m, *t),
-                    None => m,
-                };
-                let det = m[0] * m[3] - m[1] * m[2];
-                if det == 0.0 {
-                    // Singular world transform: the fill
-                    // geometry collapses to zero area, so
-                    // a transparent brush paints the same
-                    // nothing without rejecting the record.
+                // fill's world/page transform; a singular
+                // composed transform collapses the pattern
+                // to zero area, so a transparent brush
+                // paints the same nothing without
+                // rejecting the record.
+                let Some(inv) = emf_plus_brush_inverse(m, *transform) else {
                     return Some(MetafileBrush::Solid {
                         color: [0, 0, 0],
                         alpha: 0,
                     });
-                }
-                if !det.is_finite() {
-                    return None;
-                }
+                };
                 // Brush-space point of a device point is
-                // M^-1 (p - d); s/r normalise it by the rect.
+                // inv (p); s/r normalise it by the rect.
                 let s = if w != 0.0 {
                     [
-                        m[3] / (det * w),
-                        -m[2] / (det * w),
-                        (-m[3] * m[4] + m[2] * m[5]) / (det * w) - rx / w,
+                        emf_plus_saturate(inv[0] / w),
+                        emf_plus_saturate(inv[2] / w),
+                        emf_plus_saturate(inv[4] / w - rx / w),
                     ]
                 } else {
                     [0.0; 3]
                 };
                 let r = if h != 0.0 {
                     [
-                        -m[1] / (det * h),
-                        m[0] / (det * h),
-                        (m[1] * m[4] - m[0] * m[5]) / (det * h) - ry / h,
+                        emf_plus_saturate(inv[1] / h),
+                        emf_plus_saturate(inv[3] / h),
+                        emf_plus_saturate(inv[5] / h - ry / h),
                     ]
                 } else {
                     [0.0; 3]
                 };
-                if !s.iter().chain(r.iter()).all(|v| v.is_finite()) {
-                    return None;
-                }
                 Some(MetafileBrush::LinearGradient {
                     s,
                     r,
@@ -11663,43 +11801,30 @@ impl EmfPlusState {
                 // As the gradient: the brush transform maps
                 // image coordinates into world space, inside
                 // the fill's world/page transform; a device
-                // point samples the image at M^-1 (p - d).
+                // point samples the image at inv (p).
                 // BrushDataDoNotTransform (MS-EMFPLUS
                 // 2.1.2.1) drops the world transform, leaving
                 // the texture anchored to the device under
-                // only its own brush transform.
+                // only its own brush transform. A singular
+                // composed transform paints nothing, as the
+                // linear gradient above.
                 let m = if *do_not_transform {
                     [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
                 } else {
                     m
                 };
-                let m = match transform {
-                    Some(t) => Self::compose(m, *t),
-                    None => m,
-                };
-                let det = m[0] * m[3] - m[1] * m[2];
-                if det == 0.0 {
-                    // Singular transform, as the linear
-                    // gradient above: zero-area fill.
+                let Some(inv) = emf_plus_brush_inverse(m, *transform) else {
                     return Some(MetafileBrush::Solid {
                         color: [0, 0, 0],
                         alpha: 0,
                     });
-                }
-                if !det.is_finite() {
-                    return None;
-                }
-                let u = [m[3] / det, -m[2] / det, (-m[3] * m[4] + m[2] * m[5]) / det];
-                let v = [-m[1] / det, m[0] / det, (m[1] * m[4] - m[0] * m[5]) / det];
-                if !u.iter().chain(v.iter()).all(|value| value.is_finite()) {
-                    return None;
-                }
+                };
                 Some(MetafileBrush::Texture {
                     pixels: pixels.clone(),
                     width: *width,
                     height: *height,
-                    u,
-                    v,
+                    u: [inv[0], inv[2], inv[4]],
+                    v: [inv[1], inv[3], inv[5]],
                     wrap: *wrap,
                     copy,
                 })
@@ -11721,34 +11846,15 @@ impl EmfPlusState {
                 // As the other brushes: the brush transform
                 // maps brush space into world space, inside
                 // the fill's world/page transform; a device
-                // point samples the gradient at M^-1 (p - d).
-                let m = match transform {
-                    Some(t) => Self::compose(m, *t),
-                    None => m,
-                };
-                let det = m[0] * m[3] - m[1] * m[2];
-                if det == 0.0 {
-                    // Singular transform, as the linear
-                    // gradient above: zero-area fill.
+                // point samples the gradient at inv (p). A
+                // singular composed transform paints
+                // nothing, as the linear gradient above.
+                let Some(inv) = emf_plus_brush_inverse(m, *transform) else {
                     return Some(MetafileBrush::Solid {
                         color: [0, 0, 0],
                         alpha: 0,
                     });
-                }
-                if !det.is_finite() {
-                    return None;
-                }
-                let inv = [
-                    m[3] / det,
-                    -m[2] / det,
-                    (-m[3] * m[4] + m[2] * m[5]) / det,
-                    -m[1] / det,
-                    m[0] / det,
-                    (m[1] * m[4] - m[0] * m[5]) / det,
-                ];
-                if !inv.iter().all(|value| value.is_finite()) {
-                    return None;
-                }
+                };
                 Some(MetafileBrush::PathGradient {
                     boundary: boundary.clone(),
                     boundary_colors: boundary_colors.clone(),
@@ -11761,7 +11867,7 @@ impl EmfPlusState {
                     focus: *focus,
                     gamma: *gamma,
                     wrap: *wrap,
-                    inv,
+                    inv: [inv[0], inv[2], inv[4], inv[1], inv[3], inv[5]],
                     copy,
                 })
             }
@@ -11819,11 +11925,16 @@ impl EmfPlusState {
                 custom_start,
                 custom_end,
                 tip,
+                transform_width,
             }) => {
-                if *unit == 0 && *width > 0.0 && m[0] * m[3] - m[1] * m[2] == 0.0 {
+                if (*unit == 0 && *width > 0.0 && m[0] * m[3] - m[1] * m[2] == 0.0)
+                    || tip.is_some_and(|[a, b, c, d]| a * d - b * c == 0.0)
+                {
                     // A world-unit pen under a singular
-                    // transform has a degenerate (zero-area)
-                    // tip, so its stroke paints nothing --
+                    // transform, or a pen whose own tip
+                    // transform is singular, has a
+                    // degenerate (zero-area) tip, so its
+                    // stroke paints nothing --
                     // not the 1-device-pixel hairline a
                     // zero-width pen definition means. A
                     // transparent pen reproduces that
@@ -11871,7 +11982,7 @@ impl EmfPlusState {
                 // instead of rejecting the record. A pen
                 // whose own width is already past the cap
                 // at unit scale stays unsupported.
-                if width * scale > 0x10000 as f64 && scale <= 1.0 {
+                if width * scale > 0x10000 as f64 && scale <= 1.0 && !transform_width {
                     return None;
                 }
                 let device = (width * scale).min(0x10000 as f64).round();
@@ -11906,23 +12017,24 @@ impl EmfPlusState {
                 // reproduced, as the scalar commutes with
                 // the tip matrix so the composition order
                 // cannot matter. A rotated, mirrored or
-                // anisotropic world transform, or a tip
-                // whose widest effective width (bounded by
-                // the Frobenius norm) is hostile, fails
-                // cleanly.
+                // anisotropic world transform fails
+                // cleanly. A huge tip (its own, or composed
+                // with a huge world scale) saturates: the
+                // support width clamps covering across the
+                // huge axis and stays exact across the
+                // small one (`tip_support_width`).
                 let tip = match tip {
                     Some([a, b, c, d]) => {
                         if m[1] != 0.0 || m[2] != 0.0 || m[0] != m[3] || m[0] <= 0.0 {
                             return None;
                         }
-                        let k = width * scale;
-                        let scaled = [a * k, b * k, c * k, d * k];
-                        if !scaled.iter().all(|v| v.is_finite())
-                            || scaled.iter().map(|v| v * v).sum::<f64>().sqrt() > 0x10000 as f64
-                        {
-                            return None;
-                        }
-                        Some(scaled)
+                        let k = emf_plus_saturate(width * scale);
+                        Some([
+                            emf_plus_saturate(a * k),
+                            emf_plus_saturate(b * k),
+                            emf_plus_saturate(c * k),
+                            emf_plus_saturate(d * k),
+                        ])
                     }
                     None => None,
                 };
@@ -13403,7 +13515,7 @@ impl EmfPlusState {
     /// unverified, DOC-20), preset colours with blend
     /// factors (MUST NOT, 2.2.2.25), an unknown or
     /// irrelevant flag or WrapMode, a degenerate rect, a
-    /// singular transform, a malformed table, or trailing
+    /// malformed table, or trailing
     /// optional bytes returns `None`, stored unsupported
     /// and failing cleanly if the brush is used. Table
     /// validation follows the spec's MUSTs: blend-factor
@@ -13447,10 +13559,10 @@ impl EmfPlusState {
                 *value = emf_plus_f32(data, off + i * 4)?;
             }
             off += 24;
-            let det = matrix[0] * matrix[3] - matrix[1] * matrix[2];
-            if det == 0.0 || !det.is_finite() {
-                return None;
-            }
+            // A singular finite transform is stored and
+            // paints nothing at resolve time; a
+            // non-finite component already returned
+            // `None` above, inert until the brush is used.
             Some(matrix)
         } else {
             None
@@ -13549,7 +13661,7 @@ impl EmfPlusState {
     /// row-major RGBA. Another pixel
     /// format (premultiplied, 16bpp, 48/64bpp),
     /// a negative stride, an unknown flag or WrapMode, a
-    /// singular transform, hostile dimensions, or pixel
+    /// hostile dimensions, or pixel
     /// data short of / longer than the stride rows (bar
     /// exactly the alignment padding, present or
     /// absent) returns `None`, stored
@@ -13579,10 +13691,10 @@ impl EmfPlusState {
                 *value = emf_plus_f32(data, off + i * 4)?;
             }
             off += 24;
-            let det = matrix[0] * matrix[3] - matrix[1] * matrix[2];
-            if det == 0.0 || !det.is_finite() {
-                return None;
-            }
+            // A singular finite transform is stored and
+            // paints nothing at resolve time; a
+            // non-finite component already returned
+            // `None` above, inert until the brush is used.
             Some(matrix)
         } else {
             None
@@ -13916,7 +14028,7 @@ impl EmfPlusState {
     /// reproduced; an unknown WrapMode, no surrounding
     /// colour, preset colours with
     /// blend factors, an unknown flag, a malformed table
-    /// or focus scale, a singular transform, or trailing
+    /// or focus scale, or trailing
     /// optional bytes returns `None`, stored unsupported
     /// and failing cleanly if the brush is used. Colours
     /// may carry alpha.
@@ -14232,10 +14344,10 @@ impl EmfPlusState {
                 *value = emf_plus_f32(data, off + i * 4)?;
             }
             off += 24;
-            let det = matrix[0] * matrix[3] - matrix[1] * matrix[2];
-            if det == 0.0 || !det.is_finite() {
-                return None;
-            }
+            // A singular finite transform is stored and
+            // paints nothing at resolve time; a
+            // non-finite component already returned
+            // `None` above, inert until the brush is used.
             Some(matrix)
         } else {
             None
@@ -14486,6 +14598,7 @@ impl EmfPlusState {
             return None;
         }
         let mut tip = None;
+        let mut transform_width = false;
         let mut off = 20usize;
         fn dword(data: &[u8], off: &mut usize, present: bool) -> Option<Option<u32>> {
             if !present {
@@ -14500,46 +14613,46 @@ impl EmfPlusState {
             // Pen.Transform defines an elliptical pen tip
             // obtained by applying the matrix to the
             // default circular tip, the translation
-            // portion ignored. A similarity matrix
-            // (uniform scale with rotation/reflection:
-            // orthogonal columns of equal norm) keeps the
-            // tip circular, so it only scales the
-            // effective width — dash runs, cap extensions
-            // and compound stripes are width-relative and
-            // follow. An anisotropic or sheared matrix
-            // (a truly elliptical tip) is kept for the
-            // straight-figure subset (see the fn doc); a
-            // singular or huge one, or transforming the
-            // zero-width hairline, is not reproduced.
+            // portion ignored -- so dx/dy are read raw and
+            // may be anything, while a non-finite linear
+            // component makes the pen unsupported, inert
+            // until used. A similarity matrix (uniform
+            // scale with rotation/reflection: orthogonal
+            // columns of equal norm) keeps the tip
+            // circular, so it only scales the effective
+            // width -- dash runs, cap extensions and
+            // compound stripes are width-relative and
+            // follow; a huge scale clamps covering at
+            // resolve time (`transform_width`). An
+            // anisotropic, sheared or singular matrix (a
+            // truly elliptical or degenerate tip) is kept
+            // for the straight-figure subset (see the fn
+            // doc); a singular tip strokes nothing. Only
+            // transforming the zero-width hairline is not
+            // reproduced.
             let mut matrix = [0.0f64; 6];
             for (i, value) in matrix.iter_mut().enumerate() {
-                *value = emf_plus_f32(data, off + i * 4)?;
+                *value = f32::from_bits(rd_u32(data, off + i * 4)?) as f64;
             }
             off += 24;
             let (a, b, c, d) = (matrix[0], matrix[1], matrix[2], matrix[3]);
+            if ![a, b, c, d].iter().all(|v| v.is_finite()) {
+                return None;
+            }
             let norm_a = a * a + b * b;
             let norm_c = c * c + d * d;
             let scale = norm_a.sqrt();
             let similarity = 0.0 < scale
-                && scale <= 1.0e6
                 && (norm_a - norm_c).abs() <= 1.0e-5 * norm_a.max(norm_c)
                 && (a * c + b * d).abs() <= 1.0e-5 * norm_a;
             if similarity {
                 if width == 0.0 && scale != 1.0 {
                     return None;
                 }
+                transform_width = scale > 1.0 && width <= 0x10000 as f64;
                 width *= scale;
             } else {
-                // Anisotropic/sheared: bounded column
-                // norms and a non-singular matrix, on a
-                // non-zero width.
-                let det = a * d - b * c;
-                if width == 0.0
-                    || det == 0.0
-                    || !det.is_finite()
-                    || !(0.0 < norm_a.sqrt() && norm_a.sqrt() <= 1.0e6)
-                    || !(0.0 < norm_c.sqrt() && norm_c.sqrt() <= 1.0e6)
-                {
+                if width == 0.0 {
                     return None;
                 }
                 tip = Some([a, b, c, d]);
@@ -14989,6 +15102,7 @@ impl EmfPlusState {
             custom_start,
             custom_end,
             tip,
+            transform_width,
         })
     }
 
@@ -27332,9 +27446,9 @@ mod tests {
         // Malformed / unsupported optional data fails
         // cleanly: unknown Join or PenAlignment, a
         // non-positive MiterLimit, an infinite DashOffset,
-        // an anchor StartCap, an unknown DashedLineCap, a
-        // singular pen transform (an anisotropic one is
-        // covered by its own fixture).
+        // an anchor StartCap, an unknown DashedLineCap.
+        // A singular pen transform strokes nothing (an
+        // anisotropic one is covered by its own fixture).
         assert!(draw(0x08, 1.0, &dwords(&[4]), &east).is_none());
         assert!(draw(0x200, 1.0, &dwords(&[5]), &east).is_none());
         assert!(draw(0x10, 1.0, &floats(&[0.0]), &east).is_none());
@@ -27344,7 +27458,7 @@ mod tests {
         assert!(draw(0xA0, 1.0, &optional, &east).is_none());
         assert!(draw(0x02, 1.0, &dwords(&[0x12]), &east).is_none());
         assert!(draw(0x60, 1.0, &dwords(&[1, 1]), &east).is_none());
-        assert!(draw(0x01, 1.0, &floats(&[1.0, 0.0, 2.0, 0.0, 0.0, 0.0]), &east).is_none());
+        assert!(draw(0x01, 1.0, &floats(&[1.0, 0.0, 2.0, 0.0, 0.0, 0.0]), &east).is_some());
     }
 
     /// EMF+ pen-data exactness (ENG-4): MS-EMFPLUS
@@ -30964,8 +31078,9 @@ mod tests {
     /// stripes, which are all width-relative. An
     /// anisotropic or sheared matrix (a truly elliptical
     /// tip) has its own straight-figure fixture below; a
-    /// singular matrix or scaling the zero-width hairline
-    /// fails cleanly if used (AC27).
+    /// singular matrix strokes nothing, a huge scale
+    /// clamps covering, and scaling the zero-width
+    /// hairline fails cleanly if used (AC27).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_pen_transform() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -31147,17 +31262,24 @@ mod tests {
         // Anisotropic, sheared and near-similarity
         // matrices stroke the straight east line at the
         // tip's support width (see the anisotropic
-        // fixture); singular and huge matrices, and
-        // scaling the zero-width hairline, fail cleanly.
-        for matrix in [
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [1.0e7, 0.0, 0.0, 1.0e7, 0.0, 0.0],
-        ] {
-            assert!(
-                draw(0x01, 2.0, &floats(&matrix), &east).is_none(),
-                "{matrix:?}"
-            );
-        }
+        // fixture); a singular matrix strokes nothing
+        // and a huge scale clamps covering (their own
+        // boundary fixture below), while scaling the
+        // zero-width hairline still fails cleanly.
+        let img = draw(0x01, 2.0, &floats(&[0.0; 6]), &east).unwrap();
+        assert_eq!((px(&img, 8, 5), px(&img, 8, 6)), (green, green));
+        let img = draw(
+            0x01,
+            2.0,
+            &floats(&[1.0e7, 0.0, 0.0, 1.0e7, 0.0, 0.0]),
+            &east,
+        )
+        .unwrap();
+        // Flat caps still trim past the endpoints.
+        assert_eq!(
+            (px(&img, 2, 0), px(&img, 13, 11), px(&img, 0, 0)),
+            (red, red, green)
+        );
         assert!(draw(0x01, 0.0, &floats(&[2.0, 0.0, 0.0, 2.0, 0.0, 0.0]), &east).is_none());
     }
 
@@ -31180,8 +31302,9 @@ mod tests {
     /// composition order cannot matter); anything else —
     /// caps/dashed-line-cap/alignment/join
     /// combinations, a rotated/anisotropic world transform,
-    /// a singular or huge matrix, the zero-width hairline —
-    /// fails cleanly if used (AC27).
+    /// or the zero-width hairline — fails cleanly if used
+    /// (AC27); a singular matrix strokes nothing and a
+    /// huge one clamps covering (boundary fixture below).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_pen_transform_anisotropic() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -31493,8 +31616,10 @@ mod tests {
         optional.extend_from_slice(&dwords(&[3])); // join MiterClipped
         assert!(draw(0x09, 2.0, &optional, &east).is_some());
         // A rotated or anisotropic world transform does not
-        // commute with the tip; singular and huge matrices
-        // and the zero-width hairline fail cleanly.
+        // commute with the tip and fails cleanly, as does
+        // the zero-width hairline; a singular matrix
+        // strokes nothing and a huge one keeps its exact
+        // small-axis support width.
         for world in [
             [0.0, 1.0, -1.0, 0.0, 0.0, 0.0],
             [2.0, 0.0, 0.0, 1.0, 0.0, 0.0],
@@ -31506,15 +31631,18 @@ mod tests {
                 "{world:?}"
             );
         }
-        for matrix in [
-            [1.0, 0.0, 2.0, 0.0, 0.0, 0.0],
-            [1.0e7, 0.0, 0.0, 1.0, 0.0, 0.0],
-        ] {
-            assert!(
-                draw(0x01, 2.0, &floats(&matrix), &east).is_none(),
-                "{matrix:?}"
-            );
-        }
+        let img = draw(0x01, 2.0, &floats(&[1.0, 0.0, 2.0, 0.0, 0.0, 0.0]), &east).unwrap();
+        assert_eq!((px(&img, 8, 5), px(&img, 8, 6)), (green, green));
+        let img = draw(0x01, 2.0, &floats(&[1.0e7, 0.0, 0.0, 1.0, 0.0, 0.0]), &east).unwrap();
+        assert_eq!(
+            (
+                px(&img, 8, 4),
+                px(&img, 8, 5),
+                px(&img, 8, 6),
+                px(&img, 8, 7)
+            ),
+            (green, red, red, green)
+        );
         assert!(draw(0x01, 0.0, &floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]), &east).is_none());
     }
 
@@ -31536,8 +31664,10 @@ mod tests {
     /// — inset/outset ellipse and inset arc in the
     /// fixture below — miter join, uniform positive
     /// world scale; dash has the fixture below)
-    /// plus positive inner radii; a tip at least a radius
-    /// thick on either axis still fails cleanly (AC27).
+    /// a tip at least a radius thick on either axis
+    /// leaves a non-positive inner radius and the ring
+    /// is the whole outer ellipse, as for a plain pen
+    /// at least a radius wide.
     /// Pie closing segments
     /// stroke through `segment` at their support width.
     #[test]
@@ -31723,10 +31853,25 @@ mod tests {
         );
         // A tip at least a radius thick on either axis
         // (side thickness 6 >= rx 5, top thickness 8 >=
-        // ry 4) fails cleanly.
-        assert!(draw(2.0, [3.0, 0.0, 0.0, 1.0, 0.0, 0.0], &ellipse).is_none());
-        assert!(draw(2.0, [1.0, 0.0, 0.0, 4.0, 0.0, 0.0], &ellipse).is_none());
-        assert!(draw(2.0, [3.0, 0.0, 0.0, 1.0, 0.0, 0.0], &arc).is_none());
+        // ry 4) leaves no inner ellipse: the ring is
+        // the whole outer ellipse (the arc's lower half
+        // for the arc), centre included.
+        for matrix in [
+            [3.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 4.0, 0.0, 0.0],
+        ] {
+            let img = draw(2.0, matrix, &ellipse).unwrap();
+            assert_eq!(
+                (px(&img, 7, 6), px(&img, 11, 6), px(&img, 12, 6)),
+                (red, red, green),
+                "{matrix:?}"
+            );
+        }
+        let img = draw(2.0, [3.0, 0.0, 0.0, 1.0, 0.0, 0.0], &arc).unwrap();
+        assert_eq!(
+            (px(&img, 7, 2), px(&img, 7, 6), px(&img, 7, 8)),
+            (green, red, red)
+        );
     }
 
     /// EMF+ pen transform, anisotropic curved figures
@@ -33451,7 +33596,7 @@ mod tests {
     /// LinearGradientBrush::SetBlend defines them and
     /// GDI+ records them. Preset+blend together, H+V
     /// with one table, unknown flags, malformed tables,
-    /// and a singular transform stay unsupported and
+    /// stay unsupported and
     /// fail cleanly if used (AC27); H+V exactness has
     /// its own fixture below.
     #[test]
@@ -33545,7 +33690,6 @@ mod tests {
             gradient(0x08 | 0x10, &blend),               // H + V, one table only
             gradient(0x20, &[]),                         // unknown flag
             gradient(0x04, &preset[..preset.len() - 4]), // truncated
-            gradient(0x02, &floats(&[0.0; 6])),          // singular transform
             gradient(0x80, &dwords(&[0])),               // trailing data
         ] {
             let mut stream = header.clone();
@@ -33999,7 +34143,7 @@ mod tests {
     /// sampled nearest), alpha compositing source-over.
     /// A malformed metafile image, another
     /// pixel format, a negative stride, an unknown flag or
-    /// WrapMode, a singular transform, or truncated pixel
+    /// WrapMode, or truncated pixel
     /// data stays unsupported and fails cleanly if used
     /// (AC27).
     #[test]
@@ -34227,7 +34371,6 @@ mod tests {
             texture(0, 0, None, 1, 0x000E_200B, 0, 8, &argb), // premultiplied
             texture(0, 0, None, 1, 0x0026_200A, 0, -8, &argb), // negative stride
             texture(0, 0, None, 1, 0x0026_200A, 0, 8, &argb[..8]), // truncated
-            good(0, Some([0.0; 6])),                          // singular transform
         ] {
             assert!(scene(&bad).is_none());
         }
@@ -34620,8 +34763,6 @@ mod tests {
             good(0x40, &bad_focus),
             // Trailing optional bytes.
             good(0, &dwords(&[0])),
-            // Singular transform.
-            good(0x02, &floats(&[0.0; 6])),
         ] {
             assert!(scene(&bad).is_none());
         }
@@ -35592,10 +35733,9 @@ mod tests {
             good(0x40, &focus(2, [0.5, f32::NAN])),
             good(0x40, &focus(2, [0.5, 0.5])[..8]),
             // Optional data out of order, trailing dword,
-            // singular/NaN/truncated transform.
+            // NaN/truncated transform.
             good(0x08 | 0x40, &focus_first),
             good(0x08, &extra),
-            good(0x02, &floats(&[0.0; 6])),
             good(0x02, &floats(&[f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0])),
             good(0x02, &floats(&[1.0, 0.0, 0.0, 1.0, 0.0])),
             // Flags not relevant to a path gradient
@@ -43396,6 +43536,489 @@ mod tests {
         ] {
             assert!(scene(&[record]).is_none(), "transform body size");
         }
+    }
+
+    /// EMF+ brush/pen object-transform boundaries
+    /// (ENG-4, MS-EMFPLUS EmfPlusTransformMatrix
+    /// 2.2.2.47 in EmfPlusLinearGradientBrushOptionalData
+    /// 2.2.2.25 / EmfPlusTextureBrushOptionalData 2.2.2.46
+    /// / EmfPlusPathGradientBrushOptionalData 2.2.2.30 /
+    /// EmfPlusPenOptionalData 2.2.2.34, with no finite or
+    /// invertible constraint in the spec; Microsoft Learn
+    /// LinearGradientBrush/TextureBrush/PathGradientBrush
+    /// Transform is a local geometric transform and
+    /// Pen.Transform defines the elliptical tip with the
+    /// translation portion ignored): a non-finite matrix
+    /// component makes the object definition invalid --
+    /// inert while unused, failing cleanly when named,
+    /// like every other malformed graphics object --
+    /// except a pen's ignored translation, which may be
+    /// anything. A singular finite brush transform
+    /// paints nothing (the pattern collapses to zero
+    /// area) and a singular pen tip strokes nothing,
+    /// like a singular world transform. A huge finite
+    /// transform samples/strokes at its true clamped
+    /// geometry (covering, edge-clamped, or the exact
+    /// reciprocal under a tiny world transform), and a
+    /// composition with a huge world transform that
+    /// overflows the composed matrix still samples by
+    /// the composed inverse. Real GDI+ behaviour at
+    /// these boundaries is unverified (DOC-20).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_object_transform_boundaries() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        // Linear-gradient brush object 0: black -> white
+        // over x 0.5..3.5, Clamp, with a brush transform.
+        let linear = |matrix: [f32; 6]| {
+            let mut data = dwords(&[0xDBC0_1002, 4, 0x02, 4]);
+            data.extend_from_slice(&floats(&[0.5, 0.0, 3.0, 0.0]));
+            data.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF, 0, 0]));
+            data.extend_from_slice(&floats(&matrix));
+            plus(0x4008, 0x0100, &data)
+        };
+        // Texture brush object 0: 2x2 red, green / blue,
+        // half-alpha white, Clamp, with a brush transform.
+        let texture = |matrix: [f32; 6]| {
+            let mut data = dwords(&[0xDBC0_1002, 2, 0x02, 4]);
+            data.extend_from_slice(&floats(&matrix));
+            data.extend_from_slice(&dwords(&[0xDBC0_1002, 1, 2, 2, 8, 0x0026_200A, 0]));
+            data.extend_from_slice(&dwords(&[
+                0xFFFF_0000,
+                0xFF00_FF00,
+                0xFF00_00FF,
+                0x80FF_FFFF,
+            ]));
+            plus(0x4008, 0x0100, &data)
+        };
+        // Path-gradient brush object 0: white centre
+        // (2, 1.5), black surround, boundary the 4x3
+        // canvas rect, Clamp, with a brush transform.
+        let path_gradient = |matrix: [f32; 6]| {
+            let mut path = dwords(&[0xDBC0_1002, 4, 0]);
+            path.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 0.0, 4.0, 3.0, 0.0, 3.0]));
+            path.extend_from_slice(&[0, 1, 1, 0x81]);
+            let mut data = dwords(&[0xDBC0_1002, 3, 0x03, 4, 0xFFFF_FFFF]);
+            data.extend_from_slice(&floats(&[2.0, 1.5]));
+            data.extend_from_slice(&dwords(&[1, 0xFF00_0000, path.len() as u32]));
+            data.extend_from_slice(&path);
+            data.extend_from_slice(&floats(&matrix));
+            plus(0x4008, 0x0100, &data)
+        };
+        // Pen object 1 with a transform and a solid red
+        // embedded brush; `extra` optional data follows
+        // the matrix (caps etc. in optional-data order).
+        let pen = |flags: u32, width: f32, matrix: [f32; 6], extra: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, 0, flags, 0]);
+            data.extend_from_slice(&floats(&[width]));
+            data.extend_from_slice(&floats(&matrix));
+            data.extend_from_slice(extra);
+            data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            plus(0x4008, 0x0201, &data)
+        };
+        let fill_brush = {
+            let mut data = dwords(&[0, 1]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+            plus(0x400A, 0, &data)
+        };
+        let fill_inline = |color: u32, rect: [f32; 4]| {
+            let mut data = dwords(&[color, 1]);
+            data.extend_from_slice(&floats(&rect));
+            plus(0x400A, 0x8000, &data)
+        };
+        let ground = fill_inline(0xFF00_0000, [0.0, 0.0, 4.0, 3.0]);
+        let marker = fill_inline(0xFF00_C800, [3.0, 2.0, 1.0, 1.0]);
+        let line = |pts: [(f32, f32); 2]| {
+            let mut data = dwords(&[2]);
+            for (x, y) in pts {
+                data.extend_from_slice(&floats(&[x, y]));
+            }
+            plus(0x400D, 0x0001, &data)
+        };
+        let ellipse = plus(0x400F, 0x0001, &floats(&[0.0, 0.0, 4.0, 3.0]));
+        let scale_world = |s: f32| plus(0x402E, 0, &floats(&[s, s]));
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green, white, black, gray) = (
+            [200, 0, 0],
+            [0, 200, 0],
+            [255, 255, 255],
+            [0, 0, 0],
+            [128, 128, 128],
+        );
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let brushes: [(&str, &dyn Fn([f32; 6]) -> Vec<u8>); 3] = [
+            ("linear", &linear),
+            ("texture", &texture),
+            ("path", &path_gradient),
+        ];
+        // Non-finite in any brush-transform component:
+        // inert while unused (the marker paints), failing
+        // cleanly when the brush is named.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for i in 0..6 {
+                let mut matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                matrix[i] = bad;
+                for (name, brush) in &brushes {
+                    let img = scene(&[brush(matrix), marker.clone()])
+                        .unwrap_or_else(|| panic!("{name} non-finite {bad} inert"));
+                    assert_eq!(px(&img, 3, 2), green, "{name} {bad} unused");
+                    assert!(
+                        scene(&[brush(matrix), fill_brush.clone()]).is_none(),
+                        "{name} non-finite {bad} component {i} used"
+                    );
+                }
+            }
+        }
+        // Singular finite brush transforms paint nothing
+        // over the ground, whichever axis or shear
+        // degenerates; playback continues.
+        for matrix in [
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 2.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0, 0.0, 0.0],
+            [-1.0, -1.0, 1.0, 1.0, 0.0, 0.0],
+        ] {
+            for (name, brush) in &brushes {
+                let img = scene(&[
+                    ground.clone(),
+                    brush(matrix),
+                    fill_brush.clone(),
+                    marker.clone(),
+                ])
+                .unwrap_or_else(|| panic!("{name} singular {matrix:?}"));
+                assert_eq!(px(&img, 0, 0), black, "{name} singular NW");
+                assert_eq!(px(&img, 1, 1), black, "{name} singular centre");
+                assert_eq!(px(&img, 3, 0), black, "{name} singular NE");
+                assert_eq!(px(&img, 3, 2), green, "{name} singular continues");
+            }
+        }
+        // Huge finite brush transforms sample the true
+        // brush-space point: the linear gradient at its
+        // midpoint (brush x = 2), the texture at texel
+        // (1, 1) (half white over the black ground), the
+        // path gradient at its centre.
+        let img = scene(&[
+            linear([1.0e30, 0.0, 0.0, 1.0e30, -2.0e30, 0.0]),
+            fill_brush.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 0, 0), gray, "linear huge NW");
+        assert_eq!(px(&img, 3, 2), gray, "linear huge SE");
+        let img = scene(&[
+            ground.clone(),
+            texture([1.0e30, 0.0, 0.0, 1.0e30, -1.0e30, -1.0e30]),
+            fill_brush.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 0, 0), gray, "texture huge NW");
+        assert_eq!(px(&img, 3, 2), gray, "texture huge SE");
+        let img = scene(&[
+            ground.clone(),
+            path_gradient([1.0e30, 0.0, 0.0, 1.0e30, -2.0e30, -1.5e30]),
+            fill_brush.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 0, 0), white, "path huge NW");
+        assert_eq!(px(&img, 3, 2), white, "path huge SE");
+        // A huge brush translation moves the pattern
+        // entirely off the canvas: clamped end colours
+        // for the linear gradient and texture, nothing
+        // for the path gradient.
+        let img = scene(&[
+            linear([1.0, 0.0, 0.0, 1.0, 1.0e30, 0.0]),
+            fill_brush.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 3, 2), black, "linear huge dx+");
+        let img = scene(&[
+            linear([1.0, 0.0, 0.0, 1.0, -1.0e30, 0.0]),
+            fill_brush.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 0, 0), white, "linear huge dx-");
+        let img = scene(&[
+            ground.clone(),
+            texture([1.0, 0.0, 0.0, 1.0, 1.0e30, 0.0]),
+            fill_brush.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 3, 0), [255, 0, 0], "texture huge dx row 0");
+        assert_eq!(px(&img, 3, 2), [0, 0, 255], "texture huge dx row 2");
+        let img = scene(&[
+            ground.clone(),
+            path_gradient([1.0, 0.0, 0.0, 1.0, 1.0e30, 0.0]),
+            fill_brush.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 1, 1), black, "path huge dx empty");
+        // Tiny (reciprocal) brush transforms sample far
+        // past the pattern: clamped end/edge colours, and
+        // outside the path boundary nothing.
+        let img = scene(&[
+            linear([1.0e-30, 0.0, 0.0, 1.0e-30, 0.0, 0.0]),
+            fill_brush.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 0, 0), white, "linear tiny");
+        let img = scene(&[
+            linear([1.0e-30, 0.0, 0.0, 1.0e-30, 10.0, 0.0]),
+            fill_brush.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 3, 2), black, "linear tiny dx");
+        let img = scene(&[
+            ground.clone(),
+            texture([1.0e-30, 0.0, 0.0, 1.0e-30, 0.0, 0.0]),
+            fill_brush.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 0, 0), gray, "texture tiny edge");
+        let img = scene(&[
+            ground.clone(),
+            texture([1.0e-30, 0.0, 0.0, 1.0e-30, 10.0, 10.0]),
+            fill_brush.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 3, 2), [255, 0, 0], "texture tiny dx edge");
+        let img = scene(&[
+            ground.clone(),
+            path_gradient([1.0e-30, 0.0, 0.0, 1.0e-30, 0.0, 0.0]),
+            fill_brush.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 1, 1), black, "path tiny outside");
+        // Composition overflow: a world scale of 1e300
+        // (ten 1e30 scalings) composed with a 1e30 brush
+        // transform overflows the composed matrix, but
+        // the composed inverse still samples the same
+        // brush-space point as the huge case above.
+        let mut records = vec![ground.clone()];
+        records.extend((0..10).map(|_| scale_world(1.0e30)));
+        records.push(linear([1.0e30, 0.0, 0.0, 1.0e30, -2.0e30, 0.0]));
+        records.push(fill_inline(0xFF00_0000, [0.0, 0.0, 1.0, 1.0]));
+        // The inline fill above only proves covering
+        // geometry; the brush fill is the assertion.
+        records.pop();
+        let mut brush_fill = dwords(&[0, 1]);
+        brush_fill.extend_from_slice(&floats(&[0.0, 0.0, 1.0, 1.0]));
+        records.push(plus(0x400A, 0, &brush_fill));
+        let img = scene(&records).unwrap_or_else(|| panic!("brush composition overflow"));
+        assert_eq!(px(&img, 0, 0), gray, "linear composition overflow NW");
+        assert_eq!(px(&img, 3, 2), gray, "linear composition overflow SE");
+        // Pen transform: non-finite in the linear part is
+        // inert unused and fails cleanly used; the
+        // ignored translation may be non-finite or huge
+        // and the stroke is the plain width-2 body.
+        let east = line([(0.0, 1.0), (4.0, 1.0)]);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for i in 0..4 {
+                let mut matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                matrix[i] = bad;
+                let img = scene(&[pen(0x01, 2.0, matrix, &[]), marker.clone()])
+                    .unwrap_or_else(|| panic!("pen non-finite {bad} inert"));
+                assert_eq!(px(&img, 3, 2), green, "pen {bad} unused");
+                assert!(
+                    scene(&[pen(0x01, 2.0, matrix, &[]), east.clone()]).is_none(),
+                    "pen non-finite {bad} component {i} used"
+                );
+            }
+            for matrix in [
+                [1.0, 0.0, 0.0, 1.0, bad, 0.0],
+                [1.0, 0.0, 0.0, 1.0, 0.0, bad],
+                [1.0, 0.0, 0.0, 1.0, f32::MAX, -f32::MAX],
+            ] {
+                let img = scene(&[pen(0x01, 2.0, matrix, &[]), east.clone()])
+                    .unwrap_or_else(|| panic!("pen translation {matrix:?} ignored"));
+                assert_eq!(px(&img, 1, 0), red, "pen translation row 0");
+                assert_eq!(px(&img, 1, 1), red, "pen translation row 1");
+                assert_eq!(px(&img, 1, 2), white, "pen translation row 2");
+            }
+        }
+        // Singular pen tips stroke nothing on any figure.
+        for matrix in [
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0, 1.0, 0.0, 0.0],
+        ] {
+            for draw in [
+                east.clone(),
+                line([(1.0, 0.0), (1.0, 3.0)]),
+                ellipse.clone(),
+            ] {
+                let img = scene(&[pen(0x01, 2.0, matrix, &[]), draw, marker.clone()])
+                    .unwrap_or_else(|| panic!("pen singular {matrix:?}"));
+                assert_eq!(px(&img, 0, 0), white, "pen singular NW");
+                assert_eq!(px(&img, 1, 1), white, "pen singular centre");
+                assert_eq!(px(&img, 3, 2), green, "pen singular continues");
+            }
+        }
+        // Huge similarity scale: the effective width is
+        // clamped covering, and under a reciprocal tiny
+        // world scale it lands back at width 1 exactly.
+        for huge in [1.0e30, f32::MAX] {
+            let img = scene(&[
+                pen(0x01, 1.0, [huge, 0.0, 0.0, huge, 0.0, 0.0], &[]),
+                east.clone(),
+            ])
+            .unwrap_or_else(|| panic!("pen huge similarity {huge}"));
+            assert_eq!(px(&img, 0, 0), red, "pen huge {huge} NW");
+            assert_eq!(px(&img, 3, 2), red, "pen huge {huge} SE");
+        }
+        let img = scene(&[
+            scale_world(1.0e-30),
+            pen(0x01, 1.0, [1.0e30, 0.0, 0.0, 1.0e30, 0.0, 0.0], &[]),
+            line([(0.0, 1.0e30), (4.0e30, 1.0e30)]),
+        ])
+        .unwrap_or_else(|| panic!("pen reciprocal world"));
+        assert_eq!(px(&img, 1, 0), white, "pen reciprocal row 0");
+        assert_eq!(px(&img, 1, 1), red, "pen reciprocal row 1");
+        assert_eq!(px(&img, 1, 2), white, "pen reciprocal row 2");
+        // Huge anisotropic tip: the support width is
+        // clamped covering across the huge axis and
+        // stays exact across the small one; a round cap
+        // is the huge tip ellipse; an ellipse ring whose
+        // tip is thicker than a radius is the whole
+        // outer ellipse.
+        let img = scene(&[
+            pen(0x01, 1.0, [1.0e30, 0.0, 0.0, 2.0, 0.0, 0.0], &[]),
+            east.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 1, 0), red, "tip huge-x east row 0");
+        assert_eq!(px(&img, 1, 1), red, "tip huge-x east row 1");
+        assert_eq!(px(&img, 1, 2), white, "tip huge-x east row 2");
+        let img = scene(&[
+            pen(0x01, 1.0, [1.0e30, 0.0, 0.0, 2.0, 0.0, 0.0], &[]),
+            line([(1.0, 0.0), (1.0, 3.0)]),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 0, 0), red, "tip huge-x north NW");
+        assert_eq!(px(&img, 3, 2), red, "tip huge-x north SE");
+        let img = scene(&[
+            pen(0x01, 1.0, [2.0, 0.0, 0.0, 1.0e30, 0.0, 0.0], &[]),
+            east.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 0, 0), red, "tip huge-y east NW");
+        assert_eq!(px(&img, 3, 2), red, "tip huge-y east SE");
+        let img = scene(&[
+            pen(
+                0x07,
+                1.0,
+                [1.0e30, 0.0, 0.0, 2.0, 0.0, 0.0],
+                &dwords(&[2, 2]),
+            ),
+            line([(1.0, 1.0), (2.0, 1.0)]),
+        ])
+        .unwrap_or_else(|| panic!("tip huge round cap"));
+        assert_eq!(px(&img, 0, 0), red, "tip round cap NW");
+        assert_eq!(px(&img, 3, 0), red, "tip round cap NE");
+        assert_eq!(px(&img, 3, 1), red, "tip round cap E");
+        assert_eq!(px(&img, 3, 2), white, "tip round cap row 2");
+        let img = scene(&[
+            pen(0x01, 1.0, [1.0e30, 0.0, 0.0, 2.0, 0.0, 0.0], &[]),
+            ellipse.clone(),
+        ])
+        .unwrap_or_else(|| panic!("tip huge ellipse ring"));
+        assert_eq!(px(&img, 1, 1), red, "tip ellipse centre");
+        assert_eq!(px(&img, 1, 0), red, "tip ellipse top");
+        assert_eq!(px(&img, 0, 0), white, "tip ellipse corner");
+        assert_eq!(px(&img, 3, 2), white, "tip ellipse SE corner");
+        // Composition overflow for a tip: a 1e300 world
+        // scale with an anisotropic tip strokes covering.
+        let mut records: Vec<Vec<u8>> = (0..10).map(|_| scale_world(1.0e30)).collect();
+        records.push(pen(0x01, 1.0, [2.0, 0.0, 0.0, 1.0, 0.0, 0.0], &[]));
+        records.push(line([(0.0, 0.0), (1.0e-30, 0.0)]));
+        let img = scene(&records).unwrap_or_else(|| panic!("tip composition overflow"));
+        assert_eq!(px(&img, 0, 0), red, "tip overflow NW");
+        assert_eq!(px(&img, 3, 2), red, "tip overflow SE");
+        // A pen's embedded brush transform follows the
+        // brush rules: singular strokes nothing,
+        // non-finite is inert unused and fails used.
+        let embedded_pen = |matrix: [f32; 6]| {
+            let mut data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+            data.extend_from_slice(&floats(&[2.0]));
+            data.extend_from_slice(&dwords(&[4, 0x02, 4]));
+            data.extend_from_slice(&floats(&[0.5, 0.0, 3.0, 0.0]));
+            data.extend_from_slice(&dwords(&[0xFFC8_0000, 0xFFC8_0000, 0, 0]));
+            data.extend_from_slice(&floats(&matrix));
+            plus(0x4008, 0x0201, &data)
+        };
+        let img = scene(&[embedded_pen([0.0; 6]), east.clone(), marker.clone()]).unwrap();
+        assert_eq!(px(&img, 1, 1), white, "embedded singular empty");
+        assert_eq!(px(&img, 3, 2), green, "embedded singular continues");
+        let img = scene(&[
+            embedded_pen([f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            marker.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 3, 2), green, "embedded non-finite unused");
+        assert!(
+            scene(&[
+                embedded_pen([f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]),
+                east.clone(),
+            ])
+            .is_none(),
+            "embedded non-finite used"
+        );
+        // A truncated transform matrix stays a malformed
+        // object: inert unused, failing cleanly used.
+        let mut data = dwords(&[0xDBC0_1002, 4, 0x02, 4]);
+        data.extend_from_slice(&floats(&[0.5, 0.0, 3.0, 0.0]));
+        data.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF, 0, 0]));
+        data.extend_from_slice(&floats(&[1.0, 0.0, 0.0, 1.0, 0.0]));
+        let truncated = plus(0x4008, 0x0100, &data);
+        let img = scene(&[truncated.clone(), marker.clone()]).unwrap();
+        assert_eq!(px(&img, 3, 2), green, "truncated transform unused");
+        assert!(
+            scene(&[truncated, fill_brush]).is_none(),
+            "truncated transform used"
+        );
     }
 
     /// EMF+ FillRects/DrawRects rect boundaries (ENG-4,
