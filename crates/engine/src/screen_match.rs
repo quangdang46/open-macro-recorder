@@ -11061,10 +11061,11 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// EmfPlusStrokeFillPath (0x4037, named in the
 /// MS-EMFPLUS 2.1.1.1 RecordType enumeration but with
 /// no record definition among the 21 drawing records
-/// of 2.3.4, so no layout is defined for it) or the
-/// terminal-server
-/// EmfPlusSetTSGraphics/EmfPlusSetTSClip records
-/// (0x4039/0x403A) —
+/// of 2.3.4, so no layout is defined for it), or a
+/// terminal-server record outside its subset
+/// (EmfPlusSetTSGraphics 0x4039 with a palette or
+/// inside a container, EmfPlusSetTSClip 0x403A in its
+/// compressed form) —
 /// fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
 /// and pixel-offset modes are accepted but not reproduced:
@@ -14154,7 +14155,19 @@ impl EmfPlusState {
                     // arrow's shape does not depend on
                     // them, and MS-EMFPLUS states no range
                     // for the miter limit, so none of them
-                    // is validated here.
+                    // is validated here. The unfilled
+                    // outline itself stays unsupported:
+                    // MS-EMFPLUS 2.2.2.12 and Microsoft
+                    // Learn AdjustableArrowCap pin the
+                    // triangle (MiddleInset affects only a
+                    // filled arrow) but neither the outline
+                    // stroke thickness (pen width, or scaled
+                    // by WidthScale) nor how far the line
+                    // body is shortened into it (Wine's
+                    // arrow cap carries a base inset of
+                    // height/width), so no subset is
+                    // reproduced rather than guessed
+                    // (DOC-20).
                     let width_scale = emf_plus_f32(data, base + 40)?;
                     let hot_spots = [
                         emf_plus_f32(data, base + 44)?,
@@ -15805,6 +15818,72 @@ impl EmfPlusState {
                         EmfPlusEffect::Other
                     });
                 }
+
+                // EmfPlusSetTSGraphics (2.3.8.2): the
+                // graphics state in 36 body bytes --
+                // AntiAliasMode, TextRenderHint,
+                // CompositingMode, CompositingQuality,
+                // RenderOriginX/Y (i16), TextContrast
+                // (u16, 0..=12), FilterType, PixelOffset,
+                // then the 24-byte WorldToDevice matrix.
+                // The T flag bit (0x0001) adds a palette
+                // after the state, which stays unsupported,
+                // as does the record inside a container
+                // (which level the state lands on is not
+                // pinned). At the top level WorldToDevice
+                // is the world-to-device matrix, so it
+                // replaces the world transform and resets
+                // the page transform to pixels; the
+                // compositing mode and rendering origin
+                // take effect and the other mode bytes are
+                // accepted inert like their property
+                // records. Windows does not generate the
+                // record; only GDI+ 1.1 supports it (spec
+                // product notes), so the level mapping is
+                // DOC-20.
+                0x4039 => {
+                    if body.len() != 36 || flags & 0x0001 != 0 || self.levels.len() != 1 {
+                        return None;
+                    }
+                    if body[2] > 1 || rd_u16(body, 8)? > 12 {
+                        return None;
+                    }
+                    let mut m = [0.0; 6];
+                    for (i, slot) in m.iter_mut().enumerate() {
+                        *slot = emf_plus_f32(body, 12 + i * 4)?;
+                    }
+                    let graphics = self.graphics_mut();
+                    graphics.world = m;
+                    graphics.page_unit = 2; // UnitTypePixel
+                    graphics.page_scale = 1.0;
+                    graphics.compositing_copy = body[2] == 1;
+                    graphics.origin = (rd_i16(body, 4)? as i64, rd_i16(body, 6)? as i64);
+                }
+                // EmfPlusSetTSClip (2.3.8.1): NumRects in
+                // the low 15 flag bits, then that many
+                // clipping rectangles. With the C bit
+                // (0x8000) clear each rectangle is 8 bytes
+                // of i16 left/top/right/bottom in device
+                // space (the compression text names the
+                // top/bottom points), replacing the current
+                // clip; zero rectangles clip everything
+                // away. The C-set compressed form stays
+                // fail-clean: its 4-bytes-per-rectangle
+                // size contradicts the variable 1/2-byte
+                // point encoding and the signed 7-bit
+                // value form is not pinned (DOC-20).
+                0x403A => {
+                    let count = (flags & 0x7FFF) as usize;
+                    if flags & 0x8000 != 0 || count > 1024 || body.len() != count * 8 {
+                        return None;
+                    }
+                    let mut rects = Vec::with_capacity(count);
+                    for i in 0..count {
+                        let at = |j: usize| rd_i16(body, i * 8 + j * 2).map(i64::from);
+                        rects.push((at(0)?, at(1)?, at(2)?, at(3)?));
+                    }
+                    self.graphics_mut().clip = Some(MetafileClip::Rects(rects));
+                }
                 // Everything else draws or states in ways this
                 // subset does not reproduce: the reserved
                 // MultiFormat records (0x4005..0x4007,
@@ -15818,11 +15897,10 @@ impl EmfPlusState {
                 // BrushId / PenId / ObjectId layout exists
                 // to decode; the defined fill/stroke pair
                 // is FillPath 2.3.4.17 + DrawPath 2.3.4.11)
-                // and the terminal-server records
-                // EmfPlusSetTSGraphics / EmfPlusSetTSClip
-                // (0x4039/0x403A, 2.3.8: the rect layout and
-                // the graphics-state mapping onto page/world
-                // state are not pinned by the spec).
+                // (the terminal-server records
+                // EmfPlusSetTSGraphics / EmfPlusSetTSClip,
+                // 0x4039/0x403A, are handled above in the
+                // subset their layouts pin).
                 _ => return None,
             }
         }
@@ -39811,10 +39889,11 @@ mod tests {
     /// not commute) and RotateWorldTransform (0x402F:
     /// +90 degrees is clockwise in y-down space, applied
     /// before the existing translation when pre-multiplied).
-    /// StrokeFillPath (0x4037) and the terminal-server
-    /// SetTSGraphics/SetTSClip (0x4039/0x403A) stay
-    /// fail-clean, as do the undefined neighbours
-    /// 0x4000/0x403B.
+    /// StrokeFillPath (0x4037) stays fail-clean, as do
+    /// the undefined neighbours 0x4000/0x403B; the
+    /// terminal-server SetTSGraphics/SetTSClip
+    /// (0x4039/0x403A) have their own fixture, and the
+    /// 16-byte bodies below are malformed for both.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_record_type_inventory() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -40087,6 +40166,257 @@ mod tests {
         stream.extend_from_slice(&draw_path);
         stream.extend_from_slice(&plus(0x4037, 2, &dwords(&[0, 1])));
         assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+    }
+
+    /// EMF+ terminal-server records (ENG-4):
+    /// EmfPlusSetTSGraphics (MS-EMFPLUS 2.3.8.2) carries
+    /// the graphics state in 36 body bytes (mode bytes,
+    /// RenderOriginX/Y, TextContrast, FilterType,
+    /// PixelOffset, then the 24-byte WorldToDevice
+    /// matrix; the T flag bit 0x0001 adds a palette,
+    /// which stays unsupported) and EmfPlusSetTSClip
+    /// (2.3.8.1) carries NumRects (low 15 flag bits)
+    /// clip rectangles, 8 bytes each with the C bit
+    /// (0x8000) clear. The reproduced subset applies
+    /// SetTSGraphics at the top level only: WorldToDevice
+    /// replaces the world/page transform (it is the
+    /// world-to-device matrix), CompositingMode and the
+    /// rendering origin take effect, and the remaining
+    /// mode bytes are accepted inert like their property
+    /// records. SetTSClip replaces the clip with its
+    /// device-space left/top/right/bottom rectangles
+    /// (the compression text names top/bottom points;
+    /// the C-set compressed form, whose sign encoding
+    /// the spec does not pin, stays fail-clean, as does
+    /// a palette or a SetTSGraphics inside a container,
+    /// whose level mapping is not pinned; DOC-20).
+    /// Windows does not generate either record and only
+    /// GDI+ 1.1 supports them (spec product notes).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_set_ts() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, white) = ([200, 0, 0], [255, 255, 255]);
+        let fill = |color: u32, rect: [i16; 4]| {
+            let mut data = dwords(&[color, 1]);
+            for n in rect {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, 0xC000, &data)
+        };
+        let ts_graphics =
+            |flags: u16, compositing: u8, origin: [i16; 2], contrast: u16, m: [f32; 6]| {
+                let mut data = vec![0u8, 0, compositing, 0];
+                for n in origin {
+                    data.extend_from_slice(&n.to_le_bytes());
+                }
+                data.extend_from_slice(&contrast.to_le_bytes());
+                data.extend_from_slice(&[0, 0]);
+                data.extend_from_slice(&floats(&m));
+                plus(0x4039, flags, &data)
+            };
+        let identity = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        // WorldToDevice replaces both the world transform
+        // (translate y+2) and the page transform (scale
+        // 2): the unit fill at the origin lands at (1, 0)
+        // under a translate-x+1 matrix, nowhere else.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&plus(0x4030, 2, &floats(&[2.0])));
+        stream.extend_from_slice(&plus(0x402A, 0, &floats(&[1.0, 0.0, 0.0, 1.0, 0.0, 2.0])));
+        stream.extend_from_slice(&ts_graphics(
+            0,
+            0,
+            [0, 0],
+            4,
+            [1.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+        ));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 1, 1]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(
+            [
+                px(&img, 0, 0),
+                px(&img, 1, 0),
+                px(&img, 2, 0),
+                px(&img, 1, 2)
+            ],
+            [white, red, white, white]
+        );
+        // CompositingMode rides in the record: SourceCopy
+        // (1) overwrites with the alpha-128 black instead
+        // of blending it to 127, and a later SourceOver
+        // (0) record restores blending even after a
+        // SetCompositingMode copy.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&ts_graphics(0, 1, [0, 0], 4, identity));
+        stream.extend_from_slice(&fill(0x8000_0000, [0, 0, 1, 1]));
+        stream.extend_from_slice(&plus(0x4023, 1, &[]));
+        stream.extend_from_slice(&ts_graphics(0, 0, [0, 0], 4, identity));
+        stream.extend_from_slice(&fill(0x8000_0000, [1, 0, 1, 1]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(
+            [px(&img, 0, 0), px(&img, 1, 0)],
+            [[0, 0, 0], [127, 127, 127]]
+        );
+        // RenderOrigin anchors the hatch pattern: origin
+        // (1, 0) moves the LargeGrid column line to x=1
+        // while its row line stays at y=0.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&plus(
+            0x4008,
+            0x0100,
+            &dwords(&[0xDBC0_1002, 1, 4, 0xFF00_0000, 0xFFFF_FFFF]),
+        ));
+        stream.extend_from_slice(&ts_graphics(0, 0, [1, 0], 4, identity));
+        let mut data = dwords(&[0, 1]);
+        data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+        stream.extend_from_slice(&plus(0x400A, 0, &data));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(
+            [
+                px(&img, 0, 0),
+                px(&img, 0, 1),
+                px(&img, 1, 1),
+                px(&img, 2, 1)
+            ],
+            [[0, 0, 0], white, [0, 0, 0], white]
+        );
+        // SetTSClip replaces the clip with its device
+        // rectangles: (1,0)-(3,2) plus (3,2)-(4,3) over a
+        // full-canvas fill (left/top/right/bottom, right
+        // and bottom exclusive).
+        let ts_clip = |flags: u16, rects: &[[i16; 4]]| {
+            let mut data = Vec::new();
+            for rect in rects {
+                for n in rect {
+                    data.extend_from_slice(&n.to_le_bytes());
+                }
+            }
+            plus(0x403A, flags, &data)
+        };
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&ts_clip(2, &[[1, 0, 3, 2], [3, 2, 4, 3]]));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 4, 3]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(
+            [
+                px(&img, 0, 0),
+                px(&img, 1, 0),
+                px(&img, 2, 1),
+                px(&img, 3, 0)
+            ],
+            [white, red, red, white]
+        );
+        assert_eq!([px(&img, 1, 2), px(&img, 3, 2)], [white, red]);
+        // Replace, not intersect: a prior clip over column
+        // 0 does not narrow the TS clip over columns 2..4.
+        // The rects are device-space: under a world
+        // translate x+1 the fill covers device x=1..5 and
+        // a (0,0)-(2,3) TS clip leaves only column 1.
+        // Zero rectangles clip everything away.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&plus(0x4032, 0, &floats(&[0.0, 0.0, 1.0, 3.0])));
+        stream.extend_from_slice(&ts_clip(1, &[[2, 0, 4, 3]]));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 4, 3]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(
+            [px(&img, 0, 0), px(&img, 2, 0), px(&img, 3, 2)],
+            [white, red, red]
+        );
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&plus(0x402D, 0, &floats(&[1.0, 0.0])));
+        stream.extend_from_slice(&ts_clip(1, &[[0, 0, 2, 3]]));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 4, 3]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(
+            [px(&img, 0, 0), px(&img, 1, 0), px(&img, 2, 0)],
+            [white, red, white]
+        );
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&ts_clip(0, &[]));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 4, 3]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&img, 1, 1), white);
+        // Unsupported or malformed forms fail cleanly: a
+        // palette (T flag), a truncated/trailing
+        // SetTSGraphics body, CompositingMode past
+        // SourceCopy, TextContrast past 12, a non-finite
+        // matrix, SetTSGraphics inside a container, the
+        // compressed (C) SetTSClip form, and a NumRects
+        // that disagrees with the body length.
+        let bad_graphics = [
+            ts_graphics(1, 0, [0, 0], 4, identity),
+            ts_graphics(0, 2, [0, 0], 4, identity),
+            ts_graphics(0, 0, [0, 0], 13, identity),
+            ts_graphics(0, 0, [0, 0], 4, [f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            plus(0x4039, 0, &[0u8; 32]),
+            plus(0x4039, 0, &[0u8; 40]),
+        ];
+        for record in bad_graphics {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&record);
+            stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 1, 1]));
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&plus(0x4028, 0, &dwords(&[7])));
+        stream.extend_from_slice(&ts_graphics(0, 0, [0, 0], 4, identity));
+        assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        for record in [
+            plus(0x403A, 0x8001, &[0x80, 0x80, 0x82, 0x82]),
+            ts_clip(2, &[[0, 0, 2, 2]]),
+            ts_clip(0, &[[0, 0, 2, 2]]),
+        ] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&record);
+            stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 1, 1]));
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
     }
 
     /// EMF+ reserved X flag bits (ENG-4): EmfPlusFillPath
