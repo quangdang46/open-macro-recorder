@@ -11313,6 +11313,13 @@ struct EmfPlusState {
     /// each holds the levels snapshot to restore, and
     /// restoring a block discards every block above it.
     saved: Vec<EmfPlusSaved>,
+    /// StackIndexes of BeginContainer records whose
+    /// PageUnit was outside UnitType (2.1.1.32): the
+    /// begin is a failed GDI+ call and pushes no
+    /// container, so each matching EndContainer is
+    /// inert instead of unknown. A multiset, because
+    /// repeated failed begins may reuse an id.
+    failed_containers: Vec<u32>,
     /// Effect defined by the most recent
     /// EmfPlusSerializableObject record, if any; not
     /// graphics state, so Save/Restore and containers
@@ -11374,6 +11381,7 @@ impl EmfPlusState {
             pending: None,
             levels: vec![EmfPlusGraphics::default()],
             saved: Vec::new(),
+            failed_containers: Vec::new(),
             effect: None,
             canvas,
         }
@@ -15360,9 +15368,6 @@ impl EmfPlusState {
                         return None;
                     }
                     let unit = flags as u32 & 0xFF;
-                    if emf_plus_unit_scale(unit, self.dpi.0).is_none() {
-                        return None;
-                    }
                     let dest = (
                         emf_plus_f32(body, 0)?,
                         emf_plus_f32(body, 4)?,
@@ -15378,19 +15383,41 @@ impl EmfPlusState {
                     if src.2 == 0.0 || src.3 == 0.0 || dest.2 == 0.0 || dest.3 == 0.0 {
                         return None;
                     }
-                    let (sx, sy) = (dest.2 / src.2, dest.3 / src.3);
-                    let level = EmfPlusGraphics {
-                        world: [sx, 0.0, 0.0, sy, dest.0 - src.0 * sx, dest.1 - src.1 * sy],
-                        page_unit: unit,
-                        page_scale: 1.0,
-                        clip: None,
-                        origin: (0, 0),
-                        // A container inherits the
-                        // compositing mode.
-                        compositing_copy: self.graphics().compositing_copy,
-                        interpolation: self.graphics().interpolation,
-                    };
-                    self.begin_container(rd_u32(body, 32)?, level)?;
+                    if emf_plus_unit_scale(unit, self.dpi.0).is_none() {
+                        // A PageUnit outside UnitType
+                        // (2.1.1.32) is a failed
+                        // BeginContainer call: no container
+                        // is pushed, drawing stays in the
+                        // outer state, and the matching
+                        // EndContainer is inert. An id that
+                        // is already open needs no marker;
+                        // its EndContainer closes the real
+                        // container.
+                        let id = rd_u32(body, 32)?;
+                        let open = self.saved.iter().any(|saved| {
+                            matches!(saved, EmfPlusSaved::Container(saved_id, _) if *saved_id == id)
+                        });
+                        if !open {
+                            if self.failed_containers.len() >= 1024 {
+                                return None;
+                            }
+                            self.failed_containers.push(id);
+                        }
+                    } else {
+                        let (sx, sy) = (dest.2 / src.2, dest.3 / src.3);
+                        let level = EmfPlusGraphics {
+                            world: [sx, 0.0, 0.0, sy, dest.0 - src.0 * sx, dest.1 - src.1 * sy],
+                            page_unit: unit,
+                            page_scale: 1.0,
+                            clip: None,
+                            origin: (0, 0),
+                            // A container inherits the
+                            // compositing mode.
+                            compositing_copy: self.graphics().compositing_copy,
+                            interpolation: self.graphics().interpolation,
+                        };
+                        self.begin_container(rd_u32(body, 32)?, level)?;
+                    }
                 }
                 // EmfPlusBeginContainerNoParams (2.3.7.2):
                 // StackIndex only (DataSize MUST be 4);
@@ -15419,13 +15446,28 @@ impl EmfPlusState {
                         return None;
                     }
                     let id = rd_u32(body, 0)?;
-                    let pos = self.saved.iter().position(
+                    match self.saved.iter().position(
                         |saved| matches!(saved, EmfPlusSaved::Container(saved_id, _) if *saved_id == id),
-                    )?;
-                    if let EmfPlusSaved::Container(_, levels) = &self.saved[pos] {
-                        self.levels = levels.clone();
+                    ) {
+                        Some(pos) => {
+                            if let EmfPlusSaved::Container(_, levels) = &self.saved[pos] {
+                                self.levels = levels.clone();
+                            }
+                            self.saved.truncate(pos);
+                        }
+                        // The matching begin failed on an
+                        // invalid PageUnit and pushed
+                        // nothing, so this end is inert
+                        // and discards no save or container
+                        // opened inside the failed pair.
+                        None => {
+                            let pos = self
+                                .failed_containers
+                                .iter()
+                                .position(|failed_id| *failed_id == id)?;
+                            self.failed_containers.remove(pos);
+                        }
                     }
-                    self.saved.truncate(pos);
                 }
                 // World transform records (MS-EMFPLUS
                 // 2.3.9.1-2.3.9.4, 2.3.9.6-2.3.9.7): DataSize
@@ -15510,21 +15552,30 @@ impl EmfPlusState {
                 }
                 // EmfPlusSetPageTransform (2.3.9.5): unit in
                 // the low flag byte, page scale in the body;
-                // DataSize MUST be 4.
+                // DataSize MUST be 4. A unit outside
+                // UnitType (2.1.1.32) or a zero, negative or
+                // non-finite scale is a failed setter: the
+                // previous page transform stays in force
+                // and playback continues. A finite scale
+                // past the hostile-record cap still fails
+                // cleanly.
                 0x4030 => {
                     if body.len() != 4 {
                         return None;
                     }
                     let unit = flags as u32 & 0xFF;
-                    let scale = emf_plus_f32(body, 0)?;
+                    let scale = f32::from_bits(rd_u32(body, 0)?) as f64;
                     if emf_plus_unit_scale(unit, self.dpi.0).is_none()
+                        || !scale.is_finite()
                         || scale <= 0.0
-                        || scale > 1.0e6
                     {
+                        // Failed setter; keep state.
+                    } else if scale > 1.0e6 {
                         return None;
+                    } else {
+                        self.graphics_mut().page_unit = unit;
+                        self.graphics_mut().page_scale = scale;
                     }
-                    self.graphics_mut().page_unit = unit;
-                    self.graphics_mut().page_scale = scale;
                 }
                 // EmfPlusResetClip (2.3.1.2): DataSize MUST
                 // be 0; Flags are reserved and ignored.
@@ -44067,7 +44118,6 @@ mod tests {
         for bad in [
             end(1),
             begin(2, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0], 5),
-            begin(7, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], 5),
         ] {
             let mut stream = base();
             stream.extend_from_slice(&bad);
@@ -44079,6 +44129,181 @@ mod tests {
         stream.extend_from_slice(&begin_no_params(9));
         assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         assert!(decode_to_rgb24(&wrap_emf(&comment(&discarded_save))).is_none());
+    }
+
+    /// EMF+ page-unit boundaries (ENG-4): UnitType
+    /// (MS-EMFPLUS 2.1.1.32) runs World 0 through
+    /// Millimeter 6. EmfPlusSetPageTransform (2.3.9.5,
+    /// 0x4030) carries the unit in the low flag byte and
+    /// the page scale in its 4-byte body;
+    /// EmfPlusBeginContainer (2.3.7.1, 0x4027) carries
+    /// the PageUnit the same way over DestRect/SrcRect/
+    /// StackIndex, and BeginContainerNoParams (2.3.7.2,
+    /// 0x4028) has no unit at all. A unit outside 0..=6,
+    /// or a page scale that is zero, negative or
+    /// non-finite, is a failed GDI+ call: the previous
+    /// page transform stays in force, no container is
+    /// pushed (so the matching EndContainer is inert and
+    /// discards nothing), and playback continues instead
+    /// of rejecting the whole decode. Unit 6 and the
+    /// reserved high flag byte of SetPageTransform still
+    /// apply; a page scale past the hostile-record cap
+    /// still fails cleanly.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_page_unit_boundaries() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        let fill = |color: u32, rect: [i16; 4]| {
+            let mut data = dwords(&[color, 1]);
+            for n in rect {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, 0xC000, &data)
+        };
+        let page = |unit: u16, scale: f32| plus(0x4030, unit, &floats(&[scale]));
+        let begin = |unit: u16, dest: [f32; 4], src: [f32; 4], id: u32| {
+            let mut data = floats(&dest);
+            data.extend_from_slice(&floats(&src));
+            data.extend_from_slice(&dwords(&[id]));
+            plus(0x4027, unit, &data)
+        };
+        let end = |id: u32| plus(0x4029, 0, &dwords(&[id]));
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green, blue, white) = ([200, 0, 0], [0, 200, 0], [0, 0, 200], [255, 255, 255]);
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // SetPageTransform retention: Pixel at scale 2 is
+        // in force, then every invalid unit/scale form is
+        // a failed setter, so the unit square still lands
+        // on the 2x2 block at the origin -- not reset to
+        // scale 1, and the decode is not rejected.
+        let mut records = vec![page(2, 2.0)];
+        for (unit, scale) in [
+            (7, 1.0),
+            (0xFF, 1.0),
+            (2, 0.0),
+            (2, -1.0),
+            (2, f32::NAN),
+            (2, f32::INFINITY),
+            (2, f32::NEG_INFINITY),
+            (7, f32::NAN),
+        ] {
+            records.push(page(unit, scale));
+        }
+        records.push(fill(0xFFC8_0000, [0, 0, 1, 1]));
+        let decoded = scene(&records).expect("invalid page transform keeps state");
+        assert_eq!(px(&decoded, 0, 0), red);
+        assert_eq!(px(&decoded, 1, 1), red);
+        assert_eq!(px(&decoded, 2, 0), white);
+        assert_eq!(px(&decoded, 0, 2), white);
+        assert_eq!(px(&decoded, 3, 2), white);
+        // Unit 6 (Millimeter) is valid: at 96 dpi and
+        // scale 0.5 a unit square spans about 1.89 device
+        // pixels. The reserved high flag byte is ignored.
+        let decoded =
+            scene(&[page(6, 0.5), fill(0xFFC8_0000, [0, 0, 1, 1])]).expect("millimeter page unit");
+        assert_eq!(px(&decoded, 1, 1), red);
+        assert_eq!(px(&decoded, 2, 0), white);
+        assert_eq!(px(&decoded, 0, 2), white);
+        let decoded = scene(&[page(0xFF02, 2.0), fill(0xFF00_00C8, [0, 0, 1, 1])])
+            .expect("reserved page-transform flag bits");
+        assert_eq!(px(&decoded, 1, 1), blue);
+        assert_eq!(px(&decoded, 3, 2), white);
+        // A finite scale past the hostile-record cap
+        // still fails cleanly rather than applying.
+        assert!(scene(&[page(2, 2.0e6), fill(0xFFC8_0000, [0, 0, 1, 1])]).is_none());
+        // BeginContainer with an invalid unit pushes no
+        // container: drawing stays in the outer state
+        // (translated by 1, not container-mapped onto
+        // DestRect), the matching EndContainer is inert
+        // (the outer translate survives it), and a second
+        // failed pair with the same id balances too.
+        let translate = plus(0x402A, 0, &floats(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0]));
+        let decoded = scene(&[
+            translate.clone(),
+            begin(7, [0.0, 0.0, 2.0, 3.0], [0.0, 0.0, 1.0, 3.0], 5),
+            fill(0xFFC8_0000, [0, 0, 1, 1]),
+            begin(0xFF, [0.0, 0.0, 2.0, 3.0], [0.0, 0.0, 1.0, 3.0], 5),
+            fill(0xFF00_C800, [2, 2, 1, 1]),
+            end(5),
+            end(5),
+            fill(0xFF00_00C8, [0, 2, 1, 1]),
+        ])
+        .expect("invalid container unit is a failed begin");
+        assert_eq!(px(&decoded, 1, 0), red);
+        assert_eq!(px(&decoded, 2, 0), white);
+        assert_eq!(px(&decoded, 0, 0), white);
+        assert_eq!(px(&decoded, 3, 2), green);
+        assert_eq!(px(&decoded, 1, 2), blue);
+        // A failed begin/end pair discards no save made
+        // inside it: Restore still finds the save and
+        // returns to the single outer translate.
+        let decoded = scene(&[
+            translate.clone(),
+            plus(0x4025, 0, &dwords(&[2])), // Save id 2
+            begin(7, [0.0, 0.0, 2.0, 3.0], [0.0, 0.0, 1.0, 3.0], 5),
+            plus(0x402D, 0, &floats(&[1.0, 0.0])), // TranslateWorldTransform
+            end(5),
+            plus(0x4026, 0, &dwords(&[2])), // Restore id 2
+            fill(0xFFC8_0000, [0, 1, 1, 1]),
+        ])
+        .expect("failed container keeps inner save");
+        assert_eq!(px(&decoded, 1, 1), red);
+        assert_eq!(px(&decoded, 2, 1), white);
+        assert_eq!(px(&decoded, 0, 1), white);
+        // Unit 6 is a valid container PageUnit.
+        let decoded = scene(&[
+            begin(6, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], 5),
+            fill(0xFFC8_0000, [0, 0, 1, 1]),
+            end(5),
+            fill(0xFF00_00C8, [3, 2, 1, 1]),
+        ])
+        .expect("millimeter container unit");
+        assert_eq!(px(&decoded, 2, 2), red);
+        assert_eq!(px(&decoded, 3, 0), red);
+        assert_eq!(px(&decoded, 3, 2), blue);
     }
 
     /// EMF+ path/region/font/string-format exactness
