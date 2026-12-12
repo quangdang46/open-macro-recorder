@@ -11030,10 +11030,11 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// (BeginContainer/BeginContainerNoParams/EndContainer:
 /// a nested world transform and clip inside the outer
 /// ones, sharing the Save stack), zero-character
-/// DrawString/DrawDriverString records naming a
-/// well-formed font (and, for DrawString, string-format)
-/// object — no glyphs, so nothing paints, as with the
-/// GDI zero-character text records — the inert
+/// DrawString/DrawDriverString and space-only DrawString
+/// records naming a well-formed font (and, for
+/// DrawString, string-format) object — no glyph ink, so
+/// nothing paints, as with the GDI zero-character text
+/// records — the inert
 /// property records (including text-rendering hint and
 /// text contrast) and a well-formed
 /// EmfPlusSerializableObject image-effects parameter
@@ -11129,13 +11130,14 @@ enum EmfPlusObject {
     /// cleanly when named and is inert otherwise.
     ImageAttributes(Option<(u32, ([u8; 3], u8))>),
     /// EmfPlusFont (MS-EMFPLUS 2.2.1.3) validated as
-    /// well-formed; glyphs are not reproduced, so it is
-    /// only ever named by a zero-character text record.
-    Font,
+    /// well-formed, carrying its FontStyleFlags; glyphs
+    /// are not reproduced, so it is only ever named by a
+    /// zero-character or space-only text record.
+    Font(u32),
     /// EmfPlusStringFormat (MS-EMFPLUS 2.2.1.9) validated
-    /// as well-formed; likewise only named by a
-    /// zero-character DrawString.
-    StringFormat,
+    /// as well-formed, carrying its StringTrimming mode;
+    /// likewise only named by such a DrawString.
+    StringFormat(u32),
     Unsupported,
 }
 
@@ -14521,7 +14523,7 @@ impl EmfPlusState {
                         data.len() == (name + 3) & !3
                     });
                 if well_formed {
-                    EmfPlusObject::Font
+                    EmfPlusObject::Font(rd_u32(data, 12).unwrap_or(0))
                 } else {
                     EmfPlusObject::Unsupported
                 }
@@ -14576,7 +14578,7 @@ impl EmfPlusState {
                         _ => false,
                     };
                 if well_formed {
-                    EmfPlusObject::StringFormat
+                    EmfPlusObject::StringFormat(rd_u32(data, 48).unwrap_or(0))
                 } else {
                     EmfPlusObject::Unsupported
                 }
@@ -14602,13 +14604,15 @@ impl EmfPlusState {
         })
     }
 
-    /// The brush and font a zero-character text record
-    /// names must exist with those types: the S flag makes
-    /// BrushId an inline ARGB, otherwise it indexes a brush
-    /// object; the low flag byte indexes the font object
-    /// (MS-EMFPLUS 2.3.4.6 / 2.3.4.14, ObjectID 0..=63).
-    /// Nothing paints, so the brush itself is not resolved.
-    fn empty_text_refs(&self, flags: u16, brush_id: u32) -> Option<()> {
+    /// The brush and font a zero-character or space-only
+    /// text record names must exist with those types: the
+    /// S flag makes BrushId an inline ARGB, otherwise it
+    /// indexes a brush object; the low flag byte indexes
+    /// the font object (MS-EMFPLUS 2.3.4.6 / 2.3.4.14,
+    /// ObjectID 0..=63). Nothing paints, so the brush
+    /// itself is not resolved. Returns the font's
+    /// FontStyleFlags.
+    fn empty_text_refs(&self, flags: u16, brush_id: u32) -> Option<u32> {
         if flags & 0x8000 == 0
             && !matches!(
                 self.objects.get(brush_id as usize),
@@ -14618,10 +14622,10 @@ impl EmfPlusState {
             return None;
         }
         let font_id = (flags & 0xFF) as usize;
-        if font_id > 63 || !matches!(self.objects.get(font_id), Some(Some(EmfPlusObject::Font))) {
-            return None;
+        match self.objects.get(font_id) {
+            Some(Some(EmfPlusObject::Font(style))) if font_id <= 63 => Some(*style),
+            _ => None,
         }
-        Some(())
     }
 
     /// Play one EMR_GDICOMMENT EMF+ payload (the bytes after
@@ -15220,25 +15224,42 @@ impl EmfPlusState {
                 // font ObjectId byte over BrushId,
                 // FormatID, Length, LayoutRect, StringData.
                 // Glyphs are not reproduced, so a record with
-                // characters fails; a zero Length paints
-                // nothing (BrushId paints only the glyphs
-                // themselves) once the named brush, font and
-                // string-format objects check out and the
-                // layout rect is finite. DataSize is
+                // characters fails, with one exception: a
+                // zero Length, or a string of U+0020 spaces
+                // alone (the space glyph has no contours --
+                // Microsoft OpenType recommendations -- and
+                // BrushId paints only the glyphs
+                // themselves), paints nothing once the named
+                // brush, font and string-format objects
+                // check out and the layout rect is finite.
+                // Spaces still fail under an underline or
+                // strikeout font style (FontStyleFlags 4/8
+                // draw a line under/through the characters)
+                // or an ellipsis trimming mode
+                // (StringTrimming 3..=5 inserts an ellipsis
+                // when the string overflows the layout
+                // rect); none/character/word trimming only
+                // breaks the string. DataSize is
                 // 28 + 2*Length plus the AlignmentPadding
-                // that makes it a multiple of 4, so a zero
-                // Length is exactly 28 with no padding;
-                // 29..=31 is not a padded form of it.
+                // (indeterminate, ignored) that makes it a
+                // multiple of 4, so a zero Length is exactly
+                // 28 with no padding; 29..=31 is not a padded
+                // form of it.
                 0x401C => {
-                    self.empty_text_refs(flags, rd_u32(body, 0)?)?;
+                    let style = self.empty_text_refs(flags, rd_u32(body, 0)?)?;
                     let format_id = rd_u32(body, 4)? as usize;
-                    if format_id > 63
-                        || !matches!(
-                            self.objects.get(format_id),
-                            Some(Some(EmfPlusObject::StringFormat))
-                        )
-                        || rd_u32(body, 8)? != 0
-                        || body.len() != 28
+                    let trimming = match self.objects.get(format_id) {
+                        Some(Some(EmfPlusObject::StringFormat(trimming))) if format_id <= 63 => {
+                            *trimming
+                        }
+                        _ => return None,
+                    };
+                    let length = rd_u32(body, 8)? as usize;
+                    let data_size = 28usize.checked_add(2 * length).map(|n| (n + 3) & !3);
+                    if data_size != Some(body.len())
+                        || (length > 0 && (style & 0xC != 0 || trimming > 2))
+                        || !(0..length)
+                            .all(|i| body.get(28 + 2 * i..30 + 2 * i) == Some(&[0x20, 0x00][..]))
                     {
                         return None;
                     }
@@ -44156,9 +44177,12 @@ mod tests {
     /// named brush/font/string-format objects are
     /// well-formed (MS-EMFPLUS 2.2.1.3 font, 2.2.1.9 string
     /// format, 2.3.4.14 / 2.3.4.6 records), matching the GDI
-    /// zero-character text records. Any characters, a
-    /// malformed or wrong-type referenced object, or a
-    /// malformed record still fails the decode.
+    /// zero-character text records. A space-only DrawString
+    /// (U+0020, a glyph with no contours) likewise paints
+    /// nothing, unless the font style underlines/strikes
+    /// out or the format trims with an ellipsis. Any other
+    /// characters, a malformed or wrong-type referenced
+    /// object, or a malformed record still fails the decode.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_empty_text() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -44232,6 +44256,24 @@ mod tests {
         let mut inline_data = dwords(&[0xFF00_C800, 2, 0]);
         inline_data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
         let draw_string_inline = plus(0x401C, 0x8001, &inline_data);
+        // Space-only strings (U+0020 maps to a glyph with
+        // no contours, Microsoft OpenType recommendations)
+        // paint nothing either: 3 spaces with odd-length
+        // alignment padding (indeterminate, ignored), and
+        // inline-brush 1-, 2- and 5-space forms covering
+        // both padding parities.
+        let spaces = |brush: u32, count: u32| {
+            let mut d = dwords(&[brush, 2, count]);
+            d.extend_from_slice(&floats(&[1.0, 0.0, 2.0, 3.0]));
+            for _ in 0..count {
+                d.extend_from_slice(&0x0020u16.to_le_bytes());
+            }
+            if count % 2 == 1 {
+                d.extend_from_slice(&[0xA5, 0xA5]);
+            }
+            d
+        };
+        let draw_spaces = plus(0x401C, 0x0001, &spaces(0, 3));
         // DrawDriverString: brush 0, CmapLookup, no matrix,
         // GlyphCount 0; and a matrix-present variant.
         let driver = plus(0x4036, 0x0001, &dwords(&[0, 1, 0, 0]));
@@ -44250,6 +44292,10 @@ mod tests {
         };
         let mut stream = base(&draw_string);
         stream.extend_from_slice(&draw_string_inline);
+        stream.extend_from_slice(&draw_spaces);
+        for count in [1, 2, 5] {
+            stream.extend_from_slice(&plus(0x401C, 0x8001, &spaces(0xFF00_C800, count)));
+        }
         stream.extend_from_slice(&driver);
         stream.extend_from_slice(&driver_matrix);
         // Rebuild in order: the extra records above landed
@@ -44283,8 +44329,27 @@ mod tests {
         glyphs_data.extend_from_slice(&0x0041u16.to_le_bytes());
         glyphs_data.extend_from_slice(&[0, 0]);
         glyphs_data.extend_from_slice(&floats(&[0.0, 0.0]));
+        // A space beside a real glyph, other no-contour
+        // characters (tab, no-break space: not reproduced),
+        // and Length/body mismatches in both directions
+        // still fail.
+        let mut mixed_data = spaces(0, 2);
+        mixed_data[30..32].copy_from_slice(&0x0041u16.to_le_bytes());
+        let mut nbsp_data = spaces(0, 1);
+        nbsp_data[28..30].copy_from_slice(&0x00A0u16.to_le_bytes());
+        let mut tab_data = spaces(0, 1);
+        tab_data[28..30].copy_from_slice(&0x0009u16.to_le_bytes());
+        let mut short_data = spaces(0, 2);
+        short_data[8..12].copy_from_slice(&3u32.to_le_bytes());
+        let mut long_data = spaces(0, 3);
+        long_data[8..12].copy_from_slice(&1u32.to_le_bytes());
         for bad in [
             plus(0x401C, 0x0001, &chars_data),
+            plus(0x401C, 0x0001, &mixed_data),
+            plus(0x401C, 0x0001, &nbsp_data),
+            plus(0x401C, 0x0001, &tab_data),
+            plus(0x401C, 0x0001, &short_data),
+            plus(0x401C, 0x0001, &long_data),
             plus(0x4036, 0x0001, &glyphs_data),
             // Wrong-type references: format naming the font,
             // font naming the brush, brush naming the font.
@@ -44401,6 +44466,61 @@ mod tests {
             assert_eq!(decoded.is_some(), well_formed);
             if well_formed {
                 assert_eq!(&decoded.unwrap().rgb24[0..3], &[200, 0, 0]);
+            }
+        }
+        // Spaces under an underline/strikeout font style
+        // (FontStyleFlags 4/8: a line under/through the
+        // characters) or an ellipsis trimming mode
+        // (StringTrimming 3..=5 inserts an ellipsis) could
+        // paint, so they stay unsupported; the same font
+        // and format with a zero Length still paint
+        // nothing. Character/word trimming (1/2) only
+        // breaks the string, so spaces still paint nothing.
+        for (font_obj, format_obj, spaces_ok) in [
+            (
+                plus(0x4008, 0x0601, &with_dword(&font_data, 12, 4)),
+                format.clone(),
+                false,
+            ),
+            (
+                plus(0x4008, 0x0601, &with_dword(&font_data, 12, 8)),
+                format.clone(),
+                false,
+            ),
+            (
+                plus(0x4008, 0x0601, &with_dword(&font_data, 12, 3)),
+                format.clone(),
+                true,
+            ),
+            (
+                font.clone(),
+                plus(0x4008, 0x0702, &with_dword(&format_data, 48, 3)),
+                false,
+            ),
+            (
+                font.clone(),
+                plus(0x4008, 0x0702, &with_dword(&format_data, 48, 5)),
+                false,
+            ),
+            (
+                font.clone(),
+                plus(0x4008, 0x0702, &with_dword(&format_data, 48, 2)),
+                true,
+            ),
+        ] {
+            for (record, ok) in [(&draw_spaces, spaces_ok), (&draw_string, true)] {
+                let mut stream = header.clone();
+                stream.extend_from_slice(&clear);
+                stream.extend_from_slice(&brush);
+                stream.extend_from_slice(&font_obj);
+                stream.extend_from_slice(&format_obj);
+                stream.extend_from_slice(record);
+                stream.extend_from_slice(&fill);
+                let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream)));
+                assert_eq!(decoded.is_some(), ok);
+                if ok {
+                    assert_eq!(&decoded.unwrap().rgb24[0..3], &[200, 0, 0]);
+                }
             }
         }
     }
