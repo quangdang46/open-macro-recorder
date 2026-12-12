@@ -16555,8 +16555,15 @@ impl EmfPlusState {
                 // does any other character. Vertical,
                 // RealizedAdvance and LimitSubpixel only
                 // position/cache glyphs and create no ink
-                // for a space; glyph positions and a present
-                // matrix must be finite.
+                // for a space. GlyphPos (EmfPlusPointF,
+                // 2.2.2.36) and the optional TransformMatrix
+                // (2.2.2.47) carry no finite/invertible
+                // constraint, and a space has no contours
+                // wherever it is positioned and under any
+                // matrix, so their raw floats are ignored:
+                // non-finite, huge and singular values paint
+                // nothing and playback continues, as for a
+                // zero GlyphCount with a present matrix.
                 0x4036 => {
                     let style = self.empty_text_refs(flags, rd_u32(body, 0)?)?;
                     let options = rd_u32(body, 4)?;
@@ -16576,14 +16583,6 @@ impl EmfPlusState {
                             })
                         {
                             return None;
-                        }
-                        for i in 0..2 * count {
-                            emf_plus_f32(body, 16 + 2 * count + 4 * i)?;
-                        }
-                    }
-                    if matrix == 1 {
-                        for i in 0..6 {
-                            emf_plus_f32(body, 16 + 10 * count + 4 * i)?;
                         }
                     }
                 }
@@ -49580,6 +49579,75 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (4, 3));
         assert_eq!(&decoded.rgb24[0..3], &[200, 0, 0]);
         assert!(decoded.rgb24[3..].iter().all(|&b| b == 255));
+        // GlyphPos is an array of EmfPlusPointF (2.2.2.36)
+        // and the optional TransformMatrix an
+        // EmfPlusTransformMatrix (2.2.2.47); neither object
+        // constrains its floats to be finite or invertible
+        // (2.3.4.6). A space has no contours wherever it is
+        // positioned and under any matrix, and a zero
+        // GlyphCount has no glyphs at all, so non-finite,
+        // huge and singular positions/matrices still paint
+        // nothing and playback continues to the fill --
+        // they must not reject the whole decode. Patch each
+        // position coordinate and each matrix component in
+        // turn (record offsets: positions at 32.., matrix
+        // at 48.. for two glyphs), plus combined extremes.
+        let patch_f32 = |record: &mut [u8], offset: usize, value: f32| {
+            record[offset..offset + 4].copy_from_slice(&value.to_bits().to_le_bytes());
+        };
+        let mut driver_boundaries = Vec::new();
+        for offset in (32..48).step_by(4).chain((48..72).step_by(4)) {
+            for value in [
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::MAX,
+                f32::MIN,
+            ] {
+                let mut record = driver_spaces(0x0001, 0, 0xF, 2, true);
+                patch_f32(&mut record, offset, value);
+                driver_boundaries.push(record);
+            }
+        }
+        // All-extreme positions under a singular matrix,
+        // all-non-finite matrix, and a zero-count record
+        // whose present matrix is non-finite/huge/singular.
+        let mut record = driver_spaces(0x8001, 0xFF00_C800, 0xF, 2, true);
+        for (offset, value) in [
+            (32, f32::NAN),
+            (36, f32::INFINITY),
+            (40, f32::NEG_INFINITY),
+            (44, f32::MAX),
+        ] {
+            patch_f32(&mut record, offset, value);
+        }
+        for offset in (48..72).step_by(4) {
+            patch_f32(&mut record, offset, 0.0);
+        }
+        driver_boundaries.push(record);
+        let mut record = driver_spaces(0x0001, 0, 1, 1, true);
+        patch_f32(&mut record, 30, f32::MAX);
+        patch_f32(&mut record, 34, f32::MIN);
+        for (i, offset) in (38..62).step_by(4).enumerate() {
+            patch_f32(
+                &mut record,
+                offset,
+                [f32::NAN, f32::INFINITY, f32::NEG_INFINITY][i % 3],
+            );
+        }
+        driver_boundaries.push(record);
+        for value in [f32::NAN, f32::INFINITY, f32::MAX, 0.0] {
+            let mut data = dwords(&[0, 0, 1, 0]);
+            data.extend_from_slice(&floats(&[value; 6]));
+            driver_boundaries.push(plus(0x4036, 0x0001, &data));
+        }
+        for record in &driver_boundaries {
+            let stream = base(record);
+            let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+            assert_eq!((decoded.width, decoded.height), (4, 3));
+            assert_eq!(&decoded.rgb24[0..3], &[200, 0, 0]);
+            assert!(decoded.rgb24[3..].iter().all(|&b| b == 255));
+        }
         // Every defined StringFormat flag together
         // (MS-EMFPLUS 2.1.2.8), including
         // StringFormatBypassGDI 0x80000000, is well-formed.
@@ -49635,10 +49703,17 @@ mod tests {
             }),
             plus(0x401C, 0x0000, &draw_string_data),
             plus(0x4036, 0x0001, &dwords(&[1, 0, 0, 0])),
-            // Undefined driver-string option bit, and a
-            // matrix-present record missing its matrix.
+            // Undefined driver-string option bit, a
+            // matrix-present record missing its matrix, and
+            // a MatrixPresent other than 0/1 (2.3.4.6) even
+            // when the body is sized for two matrices.
             plus(0x4036, 0x0001, &dwords(&[0, 0x10, 0, 0])),
             plus(0x4036, 0x0001, &dwords(&[0, 0, 1, 0])),
+            plus(0x4036, 0x0001, &{
+                let mut d = dwords(&[0, 1, 2, 0]);
+                d.extend_from_slice(&floats(&[f32::NAN; 12]));
+                d
+            }),
             // Without CmapLookup the Glyphs values are
             // glyph indexes, and index 0x0020 is not a
             // space in any particular font.
@@ -49646,8 +49721,8 @@ mod tests {
             driver_spaces(0x0001, 0, 0xE, 2, false),
             // A real glyph / NBSP / tab beside spaces, a
             // GlyphCount/body mismatch in both directions,
-            // a non-finite glyph position, and a DataSize
-            // padded past the 16 + 10*GlyphCount formula.
+            // and a DataSize padded past the
+            // 16 + 10*GlyphCount formula.
             {
                 let mut r = driver_spaces(0x0001, 0, 1, 2, false);
                 r[30..32].copy_from_slice(&0x0041u16.to_le_bytes());
@@ -49671,11 +49746,6 @@ mod tests {
             {
                 let mut r = driver_spaces(0x0001, 0, 1, 3, false);
                 r[24..28].copy_from_slice(&1u32.to_le_bytes());
-                r
-            },
-            {
-                let mut r = driver_spaces(0x0001, 0, 1, 1, false);
-                r[30..34].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
                 r
             },
             {
