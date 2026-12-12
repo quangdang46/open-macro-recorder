@@ -1973,6 +1973,19 @@ struct MetafilePenWiden {
     device_width: bool,
 }
 
+/// A custom line cap (cap value 4 internally) in
+/// pen-width multiples, already scaled by WidthScale:
+/// a filled adjustable arrow as (width, height, middle
+/// inset), or a Default cap's fill path as polygons in
+/// cap coordinates `(s, t)` -- `s` past the endpoint
+/// along the outward direction, `t` to the right of
+/// travel -- filled under the winding rule.
+#[derive(Clone, PartialEq)]
+enum MetafileCustomCap {
+    Arrow(f64, f64, f64),
+    Fill(Arc<[Vec<(f64, f64)>]>),
+}
+
 /// EMF+ optional pen data as resolved to device units:
 /// the dash offset (device pixels; a positive offset
 /// shifts the first dash forward along the figure), the
@@ -2026,9 +2039,25 @@ struct MetafilePenStyle {
     /// MS-EMFPLUS's "pixels" for the field is the
     /// scaled result). Only FillState filled is
     /// reproduced; the unfilled outline (its stroke
-    /// width/join) stays unsupported.
-    custom_start: Option<(f64, f64, f64)>,
-    custom_end: Option<(f64, f64, f64)>,
+    /// width/join) stays unsupported. A Default
+    /// (CustomLineCapDataType 0) cap is reproduced only
+    /// as a fill path (CustomLineCapDataFillPath alone,
+    /// flat BaseCap, zero BaseInset): the path origin
+    /// sits at the endpoint, its negative y-axis points
+    /// outward (Microsoft Learn CustomLineCap
+    /// constructor: a fill path should intercept the
+    /// negative y-axis, and the fill mode is winding
+    /// regardless of the path's), x to the right of
+    /// travel, and its units are pen widths scaled by
+    /// WidthScale (Microsoft Learn
+    /// CustomLineCap.WidthScale). The stroke path (its
+    /// outline width/join/caps), a non-flat BaseCap and
+    /// a nonzero BaseInset (whose unit and anchor the
+    /// official sources do not pin) stay unsupported, as
+    /// does the x-axis mirror, which no official source
+    /// pins (DOC-20).
+    custom_start: Option<MetafileCustomCap>,
+    custom_end: Option<MetafileCustomCap>,
     /// Anisotropic EMF+ pen tip (Pen.Transform with a
     /// non-similarity matrix): the tip matrix scaled by
     /// the exact nominal device width, so a straight
@@ -6550,7 +6579,7 @@ fn tip_support_width(tip: [f64; 4], u: (f64, f64)) -> i64 {
 /// perpendicular offset `t` is measured from the stamp
 /// centre, so the cap spans the same rows as the line
 /// body; `lo..=hi` is the stamp's perpendicular range.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct MetafileCapCut {
     endpoint: (i64, i64),
     outward: (f64, f64),
@@ -6584,10 +6613,11 @@ struct MetafileCapCut {
     /// (a parallelogram for Square) are all consistent
     /// with the cited text (DOC-20).
     tip_inv: Option<[f64; 4]>,
-    /// Device (width, height, middle inset) of a filled
-    /// adjustable arrow custom cap (cap 4); `None`
-    /// otherwise.
-    arrow: Option<(f64, f64, f64)>,
+    /// Device-space custom cap (cap 4): a filled
+    /// adjustable arrow's (width, height, middle inset)
+    /// or a Default cap's fill polygons in `(s, t)`
+    /// device coordinates; `None` otherwise.
+    custom: Option<MetafileCustomCap>,
     /// Limit the cut to the cap's neighbourhood (the
     /// GDI arc caps): the rest of the figure can lie
     /// past an end's tangent plane -- the connecting
@@ -6622,7 +6652,36 @@ impl MetafileCapCut {
             // the endpoint. An inset at or past the
             // height makes the cap not appear at all
             // (Microsoft Learn AdjustableArrowCap).
-            let Some((width, height, inset)) = self.arrow else {
+            if let Some(MetafileCustomCap::Fill(polys)) = &self.custom {
+                // Winding fill (Microsoft Learn
+                // CustomLineCap constructor), boundary
+                // inclusive like the arrow below.
+                let mut winding = 0i32;
+                for poly in polys.iter() {
+                    for i in 0..poly.len() {
+                        let a = poly[i];
+                        let b = poly[(i + 1) % poly.len()];
+                        let cross = (b.0 - a.0) * (t - a.1) - (b.1 - a.1) * (s - a.0);
+                        if cross == 0.0
+                            && s >= a.0.min(b.0)
+                            && s <= a.0.max(b.0)
+                            && t >= a.1.min(b.1)
+                            && t <= a.1.max(b.1)
+                        {
+                            return true;
+                        }
+                        if a.1 <= t {
+                            if b.1 > t && cross > 0.0 {
+                                winding += 1;
+                            }
+                        } else if b.1 <= t && cross < 0.0 {
+                            winding -= 1;
+                        }
+                    }
+                }
+                return winding != 0;
+            }
+            let Some(MetafileCustomCap::Arrow(width, height, inset)) = self.custom else {
                 return false;
             };
             if inset >= height {
@@ -6676,11 +6735,18 @@ impl MetafileCapCut {
     }
 
     fn reach(&self) -> i64 {
-        let arrow = self
-            .arrow
-            .map(|(width, height, inset)| (width / 2.0).max(height).max(inset.abs()))
-            .unwrap_or(0.0);
-        self.half.max(arrow).ceil() as i64 + 1
+        let custom = match &self.custom {
+            Some(MetafileCustomCap::Arrow(width, height, inset)) => {
+                (width / 2.0).max(*height).max(inset.abs())
+            }
+            Some(MetafileCustomCap::Fill(polys)) => polys
+                .iter()
+                .flatten()
+                .map(|&(s, t)| s.abs().max(t.abs()))
+                .fold(0.0, f64::max),
+            None => 0.0,
+        };
+        self.half.max(custom).ceil() as i64 + 1
     }
 }
 
@@ -7356,7 +7422,7 @@ impl MetafileCanvas<'_> {
                     points[0],
                     first.map(|u| (-u.0, -u.1)),
                     paint.style.start_cap,
-                    paint.style.custom_start,
+                    paint.style.custom_start.clone(),
                     0.0,
                     true,
                 ),
@@ -7364,12 +7430,12 @@ impl MetafileCanvas<'_> {
                     *points.last().unwrap(),
                     last,
                     paint.style.end_cap,
-                    paint.style.custom_end,
+                    paint.style.custom_end.clone(),
                     total,
                     false,
                 ),
             ];
-            for (endpoint, outward, cap, arrow, at, start) in ends {
+            for (endpoint, outward, cap, custom, at, start) in ends {
                 let Some(outward) = outward else { continue };
                 // Under an anisotropic tip the cap spans
                 // the end segment's support width (its
@@ -7402,10 +7468,10 @@ impl MetafileCanvas<'_> {
                         Some(tip) if cap == 2 => Some(tip_inverse(tip)?),
                         _ => None,
                     },
-                    arrow,
+                    custom,
                     local: false,
                 };
-                self.cap_cuts.push(cut);
+                self.cap_cuts.push(cut.clone());
                 if cap != 0
                     && (paint.dash.is_empty()
                         || dash_on(
@@ -9464,7 +9530,7 @@ fn rasterize_metafile_shape(
                             hi: (lo + width - 1) as f64,
                             width: width as f64,
                             tip_inv: None,
-                            arrow: None,
+                            custom: None,
                             local: true,
                         };
                     let start_tangent = tangent(arc.start);
@@ -9485,8 +9551,8 @@ fn rasterize_metafile_shape(
                         tangent(arc.start + arc.sweep),
                         false,
                     );
-                    cv.cap_cuts.push(start_cut);
-                    cv.cap_cuts.push(end_cut);
+                    cv.cap_cuts.push(start_cut.clone());
+                    cv.cap_cuts.push(end_cut.clone());
                     gdi_caps = vec![start_cut, end_cut];
                 }
                 // One dash phase for the whole figure: an
@@ -9792,19 +9858,19 @@ fn rasterize_metafile_shape(
                         (
                             arc.start,
                             paint.style.start_cap,
-                            paint.style.custom_start,
+                            paint.style.custom_start.clone(),
                             true,
                             0.0,
                         ),
                         (
                             arc.start + arc.sweep,
                             paint.style.end_cap,
-                            paint.style.custom_end,
+                            paint.style.custom_end.clone(),
                             false,
                             EllipseArcLength::new(rx, ry).traversed(arc.start, arc.sweep),
                         ),
                     ];
-                    for (angle, cap, arrow, start, at) in ends {
+                    for (angle, cap, custom, start, at) in ends {
                         if cap == 0
                             || !(paint.dash.is_empty()
                                 || dash_on(
@@ -9878,7 +9944,7 @@ fn rasterize_metafile_shape(
                                 }
                                 _ => None,
                             },
-                            arrow,
+                            custom,
                             local: false,
                         };
                         let reach = cut.reach();
@@ -10948,7 +11014,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// path-gradient brushes outside that subset (an
 /// unknown WrapMode, no surrounding colour),
 /// anchor caps, custom caps outside the filled
-/// adjustable-arrow subset, an
+/// adjustable-arrow / Default fill-path subset, an
 /// anisotropic/sheared pen transform combined with
 /// caps/a dashed-line cap (their shapes are sized by
 /// the line width, which the tip makes
@@ -10999,11 +11065,11 @@ enum EmfPlusObject {
         dash_cap: u32,
         /// Compound-line fractions (empty for a plain pen).
         compound: Arc<[f64]>,
-        /// Filled adjustable-arrow custom caps as
-        /// (width, height, middle inset) multiples of
-        /// the pen width (already scaled by WidthScale).
-        custom_start: Option<(f64, f64, f64)>,
-        custom_end: Option<(f64, f64, f64)>,
+        /// Custom caps (filled adjustable arrow, or a
+        /// Default fill path) in pen-width multiples,
+        /// already scaled by WidthScale.
+        custom_start: Option<MetafileCustomCap>,
+        custom_end: Option<MetafileCustomCap>,
         /// Anisotropic pen-transform matrix (m11/m12/m21/
         /// m22, translation ignored), unscaled; a
         /// similarity transform folds into `width` instead
@@ -11710,13 +11776,13 @@ impl EmfPlusState {
                     }
                     None => None,
                 };
-                // Arrow dimensions are multiples of the
-                // pen width (see the style field doc), so
-                // they resolve with the dash multiplier; a
-                // hostile size fails cleanly.
-                let arrow = |cap: &Option<(f64, f64, f64)>| match cap {
+                // Custom-cap dimensions are multiples of
+                // the pen width (see the style field doc),
+                // so they resolve with the dash multiplier;
+                // a hostile size fails cleanly.
+                let custom = |cap: &Option<MetafileCustomCap>| match cap {
                     None => Some(None),
-                    Some((w, h, inset)) => {
+                    Some(MetafileCustomCap::Arrow(w, h, inset)) => {
                         let (w, h, inset) = (w * multiplier, h * multiplier, inset * multiplier);
                         (w.is_finite()
                             && h.is_finite()
@@ -11724,11 +11790,30 @@ impl EmfPlusState {
                             && w <= 0x10000 as f64
                             && h <= 0x10000 as f64
                             && inset.abs() <= 0x10000 as f64)
-                            .then_some(Some((w, h, inset)))
+                            .then_some(Some(MetafileCustomCap::Arrow(w, h, inset)))
+                    }
+                    Some(MetafileCustomCap::Fill(polys)) => {
+                        let mut scaled = Vec::with_capacity(polys.len());
+                        for poly in polys.iter() {
+                            let mut points = Vec::with_capacity(poly.len());
+                            for &(s, t) in poly {
+                                let (s, t) = (s * multiplier, t * multiplier);
+                                if !s.is_finite()
+                                    || !t.is_finite()
+                                    || s.abs() > 0x10000 as f64
+                                    || t.abs() > 0x10000 as f64
+                                {
+                                    return None;
+                                }
+                                points.push((s, t));
+                            }
+                            scaled.push(points);
+                        }
+                        Some(Some(MetafileCustomCap::Fill(Arc::from(scaled))))
                     }
                 };
-                let custom_start = arrow(custom_start)?;
-                let custom_end = arrow(custom_end)?;
+                let custom_start = custom(custom_start)?;
+                let custom_end = custom(custom_end)?;
                 // A solid embedded brush paints as the
                 // plain colour/alpha (SourceCopy forcing
                 // alpha 255, as for a fill); a non-solid
@@ -13772,10 +13857,10 @@ impl EmfPlusState {
     /// centred on the vertex, tangent to both walls --
     /// Microsoft Learn LineJoin.Round, a circular arc,
     /// under the Pen.Transform ellipse);
-    /// a filled adjustable-arrow custom cap (centre
-    /// alignment, no compound line; the Default
-    /// fill/stroke-path custom cap and an unfilled
-    /// arrow stay unsupported), and anything else — the wider-than-the-line anchor caps
+    /// a filled adjustable-arrow or Default fill-path
+    /// custom cap (centre alignment, no compound line;
+    /// a Default stroke-path cap and an unfilled arrow
+    /// stay unsupported), and anything else — the wider-than-the-line anchor caps
     /// (round/diamond/arrow, whose size the spec leaves
     /// at SHOULD), NoAnchor, an unknown cap/join/
     /// alignment/dashed-line cap, a non-positive miter
@@ -13988,16 +14073,19 @@ impl EmfPlusState {
         // CustomStartCapData / CustomEndCapData
         // (MS-EMFPLUS EmfPlusPenOptionalData order): a
         // size dword then an EmfPlusCustomLineCap object
-        // (version, CustomLineCapDataType, data). Only
-        // the AdjustableArrow type (1) filled is
-        // reproduced (see the style field doc); the
-        // Default type (fill/stroke paths, whose
-        // coordinate origin/scale the official sources
-        // do not pin) and an unfilled arrow fail
-        // cleanly.
-        // A custom cap does not combine with a non-centre
-        // alignment or a compound line in this subset.
-        let mut custom_cap = |present: bool| -> Option<Option<(f64, f64, f64)>> {
+        // (2.2.1.2: version, CustomLineCapDataType
+        // 2.1.1.9, data). Reproduced (see the style
+        // field doc): the AdjustableArrow type (1)
+        // filled, and the Default type (0) as a fill
+        // path alone. Everything else -- an unfilled
+        // arrow, a Default stroke path (alone or with a
+        // fill path, which GDI+ then ignores: Microsoft
+        // Learn CustomLineCap constructor), no path, a
+        // non-flat BaseCap, a nonzero BaseInset -- fails
+        // cleanly. A custom cap does not combine with a
+        // non-centre alignment or a compound line in
+        // this subset.
+        let mut custom_cap = |present: bool| -> Option<Option<MetafileCustomCap>> {
             if !present {
                 return Some(None);
             }
@@ -14005,50 +14093,189 @@ impl EmfPlusState {
                 return None;
             }
             let size = rd_u32(data, off)? as usize;
-            // Version + Type + EmfPlusCustomLineCapArrowData
-            // (9 dwords + two EmfPlusPointF hot spots).
-            if size != 60 {
-                return None;
-            }
             let base = off + 4;
-            if !emf_plus_version_ok(data, base) {
+            if size < 8 || data.len() < base + size || !emf_plus_version_ok(data, base) {
                 return None;
             }
-            if rd_u32(data, base + 4)? != 1 {
-                return None; // not AdjustableArrow
-            }
-            let width = emf_plus_f32(data, base + 8)?;
-            let height = emf_plus_f32(data, base + 12)?;
-            let middle_inset = emf_plus_f32(data, base + 16)?;
-            let filled = rd_u32(data, base + 20)?;
-            // LineStartCap/LineEndCap/LineJoin/
-            // LineMiterLimit (base + 24..40) stroke the
-            // unfilled outline only; a filled arrow's
-            // shape does not depend on them, and
-            // MS-EMFPLUS states no range for the miter
-            // limit, so none of them is validated here.
-            let width_scale = emf_plus_f32(data, base + 40)?;
-            let hot_spots = [
-                emf_plus_f32(data, base + 44)?,
-                emf_plus_f32(data, base + 48)?,
-                emf_plus_f32(data, base + 52)?,
-                emf_plus_f32(data, base + 56)?,
-            ];
-            if !(0.0 < width && width <= 1.0e6)
-                || !(0.0 < height && height <= 1.0e6)
-                || middle_inset.abs() > 1.0e6
-                || filled == 0
-                || !(0.0 < width_scale && width_scale <= 1.0e6)
-                || hot_spots.iter().any(|v| *v != 0.0)
-            {
-                return None;
-            }
+            let cap = match rd_u32(data, base + 4)? {
+                1 => {
+                    // Version + Type +
+                    // EmfPlusCustomLineCapArrowData (9
+                    // dwords + two EmfPlusPointF hot
+                    // spots) is exactly 60 bytes.
+                    if size != 60 {
+                        return None;
+                    }
+                    let width = emf_plus_f32(data, base + 8)?;
+                    let height = emf_plus_f32(data, base + 12)?;
+                    let middle_inset = emf_plus_f32(data, base + 16)?;
+                    let filled = rd_u32(data, base + 20)?;
+                    // LineStartCap/LineEndCap/LineJoin/
+                    // LineMiterLimit (base + 24..40) stroke
+                    // the unfilled outline only; a filled
+                    // arrow's shape does not depend on
+                    // them, and MS-EMFPLUS states no range
+                    // for the miter limit, so none of them
+                    // is validated here.
+                    let width_scale = emf_plus_f32(data, base + 40)?;
+                    let hot_spots = [
+                        emf_plus_f32(data, base + 44)?,
+                        emf_plus_f32(data, base + 48)?,
+                        emf_plus_f32(data, base + 52)?,
+                        emf_plus_f32(data, base + 56)?,
+                    ];
+                    if !(0.0 < width && width <= 1.0e6)
+                        || !(0.0 < height && height <= 1.0e6)
+                        || middle_inset.abs() > 1.0e6
+                        || filled == 0
+                        || !(0.0 < width_scale && width_scale <= 1.0e6)
+                        || hot_spots.iter().any(|v| *v != 0.0)
+                    {
+                        return None;
+                    }
+                    MetafileCustomCap::Arrow(
+                        width * width_scale,
+                        height * width_scale,
+                        middle_inset * width_scale,
+                    )
+                }
+                0 => {
+                    // EmfPlusCustomLineCapData (2.2.2.13):
+                    // 48 fixed bytes (CustomLineCapDataFlags,
+                    // BaseCap, BaseInset, StrokeStartCap,
+                    // StrokeEndCap, StrokeJoin,
+                    // StrokeMiterLimit, WidthScale,
+                    // FillHotSpot, StrokeHotSpot) then
+                    // EmfPlusCustomLineCapOptionalData
+                    // (2.2.2.14: FillData then OutlineData,
+                    // each present per the flags 2.1.2.2:
+                    // FillPath 0x1, LinePath 0x2). Only the
+                    // fill path alone is reproduced; the
+                    // stroke fields describe the outline
+                    // only and are not validated, as with a
+                    // filled arrow.
+                    if size < 56 || rd_u32(data, base + 8)? != 1 {
+                        return None;
+                    }
+                    if rd_u32(data, base + 12)? != 0 || emf_plus_f32(data, base + 16)? != 0.0 {
+                        return None; // BaseCap / BaseInset
+                    }
+                    let width_scale = emf_plus_f32(data, base + 36)?;
+                    let hot_spots = [
+                        emf_plus_f32(data, base + 40)?,
+                        emf_plus_f32(data, base + 44)?,
+                        emf_plus_f32(data, base + 48)?,
+                        emf_plus_f32(data, base + 52)?,
+                    ];
+                    if !(0.0 < width_scale && width_scale <= 1.0e6)
+                        || hot_spots.iter().any(|v| *v != 0.0)
+                    {
+                        return None;
+                    }
+                    // EmfPlusFillPath (2.2.2.17):
+                    // FillPathLength, then that many bytes
+                    // of EmfPlusPath, exactly filling the
+                    // cap object.
+                    let path_len = rd_u32(data, base + 56)? as usize;
+                    if size != 60 + path_len {
+                        return None;
+                    }
+                    let Some(EmfPlusObject::Path { points, types, .. }) =
+                        Self::parse_path(data.get(base + 60..base + size)?)
+                    else {
+                        return None;
+                    };
+                    // Figures in cap coordinates (s, t) =
+                    // (-y, x) * WidthScale, winding-filled
+                    // with implicit closure; Bezier
+                    // segments flatten at 32 steps.
+                    let at = |i: usize| {
+                        let (x, y) = points[i];
+                        (-y * width_scale, x * width_scale)
+                    };
+                    if points
+                        .iter()
+                        .any(|&(x, y)| x.abs() > 1.0e6 || y.abs() > 1.0e6)
+                    {
+                        return None;
+                    }
+                    let mut polys: Vec<Vec<(f64, f64)>> = Vec::new();
+                    let mut current: Option<Vec<(f64, f64)>> = None;
+                    let mut i = 0;
+                    while i < types.len() {
+                        let kind = types[i];
+                        if kind & 0x40 != 0 {
+                            return None;
+                        }
+                        match kind & 0x0F {
+                            0 => {
+                                if let Some(poly) = current.take() {
+                                    polys.push(poly);
+                                }
+                                if kind & 0x80 != 0 {
+                                    polys.push(vec![at(i)]);
+                                } else {
+                                    current = Some(vec![at(i)]);
+                                }
+                                i += 1;
+                            }
+                            1 => {
+                                current.as_mut()?.push(at(i));
+                                if kind & 0x80 != 0 {
+                                    polys.push(current.take()?);
+                                }
+                                i += 1;
+                            }
+                            3 => {
+                                if kind & 0x80 != 0
+                                    || i + 2 >= types.len()
+                                    || types[i + 1] & 0xCF != 3
+                                    || types[i + 2] & 0x4F != 3
+                                {
+                                    return None;
+                                }
+                                let poly = current.as_mut()?;
+                                let p0 = *poly.last()?;
+                                let (p1, p2, p3) = (at(i), at(i + 1), at(i + 2));
+                                for step in 1..=32 {
+                                    let t = step as f64 / 32.0;
+                                    let u = 1.0 - t;
+                                    poly.push((
+                                        u * u * u * p0.0
+                                            + 3.0 * u * u * t * p1.0
+                                            + 3.0 * u * t * t * p2.0
+                                            + t * t * t * p3.0,
+                                        u * u * u * p0.1
+                                            + 3.0 * u * u * t * p1.1
+                                            + 3.0 * u * t * t * p2.1
+                                            + t * t * t * p3.1,
+                                    ));
+                                }
+                                if types[i + 2] & 0x80 != 0 {
+                                    polys.push(current.take()?);
+                                }
+                                i += 3;
+                            }
+                            _ => return None,
+                        }
+                        let total = polys.iter().map(Vec::len).sum::<usize>()
+                            + current.as_ref().map_or(0, Vec::len);
+                        if total > 0x40000 {
+                            return None;
+                        }
+                    }
+                    if let Some(poly) = current.take() {
+                        polys.push(poly);
+                    }
+                    if polys.is_empty() {
+                        return None;
+                    }
+                    MetafileCustomCap::Fill(Arc::from(polys))
+                }
+                _ => return None,
+            };
             off += 4 + size;
-            Some(Some((
-                width * width_scale,
-                height * width_scale,
-                middle_inset * width_scale,
-            )))
+            Some(Some(cap))
         };
         let custom_start = custom_cap(flags & 0x800 != 0)?;
         let custom_end = custom_cap(flags & 0x1000 != 0)?;
@@ -26827,8 +27054,9 @@ mod tests {
     /// WidthScale, non-finite MiddleInset, unfilled
     /// arrow, a hot spot other than the MUST-be-{0,0}
     /// value (2.2.2.12), a cap truncated inside the
-    /// pen, or a Default cap (outside the filled-arrow
-    /// subset) all leave the pen unsupported.
+    /// pen, or a Default cap with no fill path (outside
+    /// the fill-path subset) all leave the pen
+    /// unsupported.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_custom_line_cap_exactness() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -27169,6 +27397,255 @@ mod tests {
         data.truncate(data.len() - 4);
         assert!(scene(&[plus(0x4008, 0x0200, &data), line.clone()]).is_none());
         assert!(scene(&[plus(0x4008, 0x0200, &data), fill_inline]).is_some());
+    }
+
+    /// EMF+ Default custom line cap fill path (ENG-4):
+    /// a pen-embedded EmfPlusCustomLineCap of type
+    /// Default (CustomLineCapDataType 0, MS-EMFPLUS
+    /// 2.1.1.9) whose EmfPlusCustomLineCapData
+    /// (2.2.2.13) carries only the FillPath flag (0x1,
+    /// 2.1.2.2), a flat BaseCap and a zero BaseInset
+    /// paints its EmfPlusFillPath (2.2.2.17) at the line
+    /// end: origin at the endpoint, negative y outward
+    /// (Microsoft Learn CustomLineCap constructor: a
+    /// fill path should intercept the negative y-axis,
+    /// filled winding regardless of the path fill mode),
+    /// x to the right of travel, units pen widths
+    /// scaled by WidthScale (Microsoft Learn
+    /// CustomLineCap.WidthScale). A stroke path (alone
+    /// or with a fill path, which GDI+ then ignores), no
+    /// path, a non-flat BaseCap, a nonzero BaseInset, a
+    /// bad WidthScale or hot spot, and a FillPathLength
+    /// not exactly filling the cap object stay
+    /// unsupported: inert unused, failing drawn (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_custom_line_cap_default_fill() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let ver = 0xDBC0_1002u32;
+        // Header, green Clear, then the given records,
+        // on a 16x12 canvas.
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = plus(0x4001, 0, &dwords(&[ver, 1, 96, 96]));
+            stream.extend_from_slice(&plus(0x4009, 0, &dwords(&[0xFF00_C800])));
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes());
+            img[20..24].copy_from_slice(&11i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (16, 12));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green, blue) = ([200, 0, 0], [0, 200, 0], [0, 0, 200]);
+        let mut fill_inline = dwords(&[0xFF00_00C8, 1]);
+        fill_inline.extend_from_slice(&floats(&[2.0, 1.0, 1.0, 1.0]));
+        let fill_inline = plus(0x400A, 0x8000, &fill_inline);
+        let line = {
+            let mut data = dwords(&[2]);
+            data.extend_from_slice(&floats(&[4.0, 6.0, 10.0, 6.0]));
+            plus(0x400D, 0, &data)
+        };
+        // An EmfPlusPath of float points, plain types.
+        let path = |points: &[(f32, f32)], types: &[u8]| {
+            let mut v = dwords(&[ver, points.len() as u32, 0]);
+            for &(x, y) in points {
+                v.extend_from_slice(&floats(&[x, y]));
+            }
+            v.extend_from_slice(types);
+            while v.len() % 4 != 0 {
+                v.push(0);
+            }
+            v
+        };
+        // Asymmetric triangle (-1.5,0)-(1,0)-(-0.25,-2):
+        // at pen width 2 and WidthScale 1 it spans s
+        // 0..4 past the endpoint, t -3..2 across.
+        let triangle = path(&[(-1.5, 0.0), (1.0, 0.0), (-0.25, -2.0)], &[0, 1, 0x81]);
+        // A Default cap object wrapping the given path
+        // bytes as FillData; the fixed fields are
+        // parameterised for the malformed cases.
+        let cap = |flags: u32, base_cap: u32, base_inset: f32, scale: f32, path: &[u8]| {
+            let mut v = dwords(&[ver, 0, flags, base_cap]);
+            v.extend_from_slice(&floats(&[base_inset]));
+            v.extend_from_slice(&dwords(&[0, 0, 0]));
+            v.extend_from_slice(&floats(&[10.0, scale, 0.0, 0.0, 0.0, 0.0]));
+            v.extend_from_slice(&dwords(&[path.len() as u32]));
+            v.extend_from_slice(path);
+            v
+        };
+        let good = cap(1, 0, 0.0, 1.0, &triangle);
+        // Pen of the given width with the cap embedded
+        // per flags (0x1004 end, 0x0802 start), drawn on
+        // (4,6)-(10,6) or left unused.
+        let pen_scene = |flags: u32, width: f32, cap: &[u8], draw: bool| {
+            let mut optional = dwords(&[0xFF, cap.len() as u32]);
+            optional.extend_from_slice(cap);
+            let mut pen = dwords(&[ver, 0, flags, 0]);
+            pen.extend_from_slice(&floats(&[width]));
+            pen.extend_from_slice(&optional);
+            pen.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let records = vec![
+                plus(0x4008, 0x0200, &pen),
+                if draw {
+                    line.clone()
+                } else {
+                    fill_inline.clone()
+                },
+            ];
+            scene(&records)
+        };
+        // End cap: x 11 paints rows 4..6 (the wide side
+        // toward smaller t), not row 3 or 7 -- a mirrored
+        // x-axis would paint row 7 instead of row 4, and
+        // positive-y-outward would paint nothing past
+        // x 10. x 13 paints row 5 only; x 14 nothing on
+        // row 6; the start side stays green.
+        let img = pen_scene(0x1004, 2.0, &good, true).unwrap();
+        assert_eq!(
+            (
+                px(&img, 11, 4),
+                px(&img, 11, 5),
+                px(&img, 11, 6),
+                px(&img, 11, 3),
+                px(&img, 11, 7),
+                px(&img, 13, 5),
+                px(&img, 13, 6),
+                px(&img, 14, 6),
+                px(&img, 3, 6)
+            ),
+            (red, red, red, green, green, red, green, green, green)
+        );
+        // Start cap: the same shape pointing west from
+        // (4,6), t still to the right of travel (south),
+        // and nothing past the end.
+        let img = pen_scene(0x0802, 2.0, &good, true).unwrap();
+        assert_eq!(
+            (
+                px(&img, 3, 4),
+                px(&img, 3, 7),
+                px(&img, 1, 5),
+                px(&img, 1, 6),
+                px(&img, 11, 6)
+            ),
+            (red, green, red, green, green)
+        );
+        // WidthScale 0.5 halves the cap: x 11 row 4 and
+        // x 12 row 5 stay green, x 11 row 5 still paints.
+        let img = pen_scene(0x1004, 2.0, &cap(1, 0, 0.0, 0.5, &triangle), true).unwrap();
+        assert_eq!(
+            (px(&img, 11, 5), px(&img, 11, 4), px(&img, 12, 5)),
+            (red, green, green)
+        );
+        // WidthScale 2 on a half-size triangle is the
+        // same cap as the baseline.
+        let half = path(&[(-0.75, 0.0), (0.5, 0.0), (-0.125, -1.0)], &[0, 1, 0x81]);
+        let img = pen_scene(0x1004, 2.0, &cap(1, 0, 0.0, 2.0, &half), true).unwrap();
+        assert_eq!(
+            (px(&img, 11, 4), px(&img, 13, 5), px(&img, 11, 7)),
+            (red, red, green)
+        );
+        // Pen width scales the cap too: width 4 with
+        // WidthScale 0.5 paints the baseline cap (and a
+        // 4-wide body).
+        let img = pen_scene(0x1004, 4.0, &cap(1, 0, 0.0, 0.5, &triangle), true).unwrap();
+        assert_eq!(
+            (px(&img, 11, 4), px(&img, 13, 5), px(&img, 7, 4)),
+            (red, red, red)
+        );
+        // Winding fill regardless of the path fill mode
+        // (flags 0, alternate): a nested same-orientation
+        // subpath is not a hole.
+        let nested = path(
+            &[
+                (-1.5, 0.0),
+                (1.0, 0.0),
+                (-0.25, -2.0),
+                (-0.75, -0.25),
+                (0.75, -0.25),
+                (0.0, -1.75),
+            ],
+            &[0, 1, 0x81, 0, 1, 0x81],
+        );
+        let img = pen_scene(0x1004, 2.0, &cap(1, 0, 0.0, 1.0, &nested), true).unwrap();
+        assert_eq!((px(&img, 12, 5), px(&img, 12, 6)), (red, red));
+        // Unsupported or malformed Default caps fail
+        // drawn and stay inert unused.
+        let mut bad: Vec<(&str, Vec<u8>)> = vec![
+            ("no path", cap(0, 0, 0.0, 1.0, &triangle)),
+            ("stroke path", cap(2, 0, 0.0, 1.0, &triangle)),
+            ("both paths", cap(3, 0, 0.0, 1.0, &triangle)),
+            ("unknown flag", cap(5, 0, 0.0, 1.0, &triangle)),
+            ("square base cap", cap(1, 1, 0.0, 1.0, &triangle)),
+            ("round base cap", cap(1, 2, 0.0, 1.0, &triangle)),
+            ("base inset", cap(1, 0, 1.0, 1.0, &triangle)),
+            ("base inset negative", cap(1, 0, -0.5, 1.0, &triangle)),
+            ("width scale zero", cap(1, 0, 0.0, 0.0, &triangle)),
+            ("width scale negative", cap(1, 0, 0.0, -1.0, &triangle)),
+            ("width scale NaN", cap(1, 0, 0.0, f32::NAN, &triangle)),
+            ("empty path", cap(1, 0, 0.0, 1.0, &path(&[], &[]))),
+        ];
+        // A nonzero hot spot (offset 40 in the cap
+        // object), a FillPathLength four short or long,
+        // and a path with a bad version.
+        let mut hot = good.clone();
+        hot[40..44].copy_from_slice(&1.0f32.to_bits().to_le_bytes());
+        bad.push(("hot spot", hot));
+        for delta in [-4i64, 4] {
+            let mut data = good.clone();
+            let len = (triangle.len() as i64 + delta) as u32;
+            data[56..60].copy_from_slice(&len.to_le_bytes());
+            bad.push(("fill path length", data));
+        }
+        let mut bad_path = triangle.clone();
+        bad_path[0..4].copy_from_slice(&0u32.to_le_bytes());
+        bad.push(("path bad version", cap(1, 0, 0.0, 1.0, &bad_path)));
+        for (name, data) in &bad {
+            assert!(pen_scene(0x1004, 2.0, data, true).is_none(), "{name} drawn");
+            let img = pen_scene(0x1004, 2.0, data, false)
+                .unwrap_or_else(|| panic!("{name} unused inert"));
+            assert_eq!(
+                (px(&img, 2, 1), px(&img, 11, 4)),
+                (blue, green),
+                "{name} unused"
+            );
+        }
     }
 
     /// EMF+ pen caps (ENG-4): StartCap/EndCap
@@ -27532,8 +28009,9 @@ mod tests {
             (px(&img, 11, 4), px(&img, 13, 6), px(&img, 14, 6)),
             (red, red, green)
         );
-        // Still unsupported, failing cleanly: the
-        // Default (fill/stroke path) custom cap, an
+        // Still unsupported, failing cleanly: a Default
+        // cap in arrow layout (its CustomLineCapDataFlags
+        // read the Width bits, not the FillPath flag), an
         // unfilled arrow, and custom data under a
         // non-Custom EndCap field.
         for (cap_field, data) in [
