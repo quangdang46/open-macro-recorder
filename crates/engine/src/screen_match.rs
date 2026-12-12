@@ -11062,8 +11062,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// no record definition among the 21 drawing records
 /// of 2.3.4, so no layout is defined for it), or a
 /// terminal-server record outside its subset
-/// (EmfPlusSetTSGraphics 0x4039 inside a container,
-/// EmfPlusSetTSClip 0x403A in its compressed form) —
+/// (EmfPlusSetTSGraphics 0x4039 inside a container) —
 /// fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
 /// and pixel-offset modes are accepted but not reproduced:
@@ -13183,16 +13182,17 @@ impl EmfPlusState {
 
     /// Open a graphics container: snapshot the current
     /// levels on the shared Save/container stack under
-    /// `id`, then push the container's fresh level. A
-    /// duplicate open id, nesting past the cap, or a full
-    /// stack fails cleanly.
+    /// `id`, then push the container's fresh level. The
+    /// record definitions (MS-EMFPLUS 2.3.7.1/2.3.7.2)
+    /// state no uniqueness requirement for the
+    /// StackIndex -- each begin adds a block to the
+    /// stack -- so a duplicate open id opens a real
+    /// nested container; EndContainer closes the first
+    /// block under the id, discarding the duplicate
+    /// inside it. Nesting past the cap or a full stack
+    /// fails cleanly.
     fn begin_container(&mut self, id: u32, level: EmfPlusGraphics) -> Option<()> {
-        if self.levels.len() >= 64
-            || self.saved.len() >= 1024
-            || self.saved.iter().any(
-                |saved| matches!(saved, EmfPlusSaved::Container(saved_id, _) if *saved_id == id),
-            )
-        {
+        if self.levels.len() >= 64 || self.saved.len() >= 1024 {
             return None;
         }
         self.saved
@@ -16843,26 +16843,70 @@ impl EmfPlusState {
                 }
                 // EmfPlusSetTSClip (2.3.8.1): NumRects in
                 // the low 15 flag bits, then that many
-                // clipping rectangles. With the C bit
-                // (0x8000) clear each rectangle is 8 bytes
-                // of i16 left/top/right/bottom in device
-                // space (the compression text names the
-                // top/bottom points), replacing the current
-                // clip; zero rectangles clip everything
-                // away. The C-set compressed form stays
-                // fail-clean: its 4-bytes-per-rectangle
-                // size contradicts the variable 1/2-byte
-                // point encoding and the signed 7-bit
-                // value form is not pinned (DOC-20).
+                // clipping rectangles in device space,
+                // replacing the current clip; zero
+                // rectangles clip everything away. With
+                // the C bit (0x8000) clear each rectangle
+                // is 8 bytes of i16 left/top/right/bottom.
+                // With C set the rectangles are compressed
+                // by the spec's algorithm: each point is a
+                // signed value in one byte (high bit set,
+                // the lower 7 bits sign-extended) or two
+                // (high bit clear, the 7 lower bits of the
+                // first byte are the high-order bits of a
+                // 15-bit sign-extended value whose
+                // low-order byte is the second); left, top
+                // and right are deltas from the same point
+                // of the previous rectangle -- the first
+                // rectangle's base is the origin -- and
+                // bottom is the delta from the current
+                // top. The body must be exactly the
+                // encoded points: the C-bit table's
+                // 4-bytes-per-rectangle DataSize is the
+                // all-one-byte case, and a two-byte point
+                // makes the body longer, so a truncated
+                // point or trailing bytes are malformed.
                 0x403A => {
                     let count = (flags & 0x7FFF) as usize;
-                    if flags & 0x8000 != 0 || count > 1024 || body.len() != count * 8 {
+                    if count > 1024 {
                         return None;
                     }
                     let mut rects = Vec::with_capacity(count);
-                    for i in 0..count {
-                        let at = |j: usize| rd_i16(body, i * 8 + j * 2).map(i64::from);
-                        rects.push((at(0)?, at(1)?, at(2)?, at(3)?));
+                    if flags & 0x8000 == 0 {
+                        if body.len() != count * 8 {
+                            return None;
+                        }
+                        for i in 0..count {
+                            let at = |j: usize| rd_i16(body, i * 8 + j * 2).map(i64::from);
+                            rects.push((at(0)?, at(1)?, at(2)?, at(3)?));
+                        }
+                    } else {
+                        let mut at = 0usize;
+                        let mut point = || -> Option<i64> {
+                            let first = *body.get(at)?;
+                            at += 1;
+                            if first & 0x80 != 0 {
+                                // 7-bit sign extension.
+                                Some(i64::from((first << 1) as i8) >> 1)
+                            } else {
+                                let second = *body.get(at)?;
+                                at += 1;
+                                // 15-bit sign extension.
+                                let value = (u16::from(first & 0x7F) << 8) | u16::from(second);
+                                Some(i64::from((value << 1) as i16) >> 1)
+                            }
+                        };
+                        let (mut left, mut top, mut right) = (0i64, 0i64, 0i64);
+                        for _ in 0..count {
+                            left += point()?;
+                            top += point()?;
+                            right += point()?;
+                            let bottom = top + point()?;
+                            rects.push((left, top, right, bottom));
+                        }
+                        if at != body.len() {
+                            return None;
+                        }
                     }
                     self.graphics_mut().clip = Some(MetafileClip::Rects(rects));
                 }
@@ -45044,13 +45088,21 @@ mod tests {
     /// on this true-colour canvas. SetTSClip replaces
     /// the current level's clip with its device-space
     /// left/top/right/bottom rectangles, intersected
-    /// with any outer container clip (the compression
-    /// text names top/bottom points; the C-set
-    /// compressed form, whose sign encoding and
-    /// first-rectangle delta base the spec does not
-    /// pin, stays fail-clean, as does a SetTSGraphics
-    /// inside a container, whose level mapping is not
-    /// pinned; DOC-20).
+    /// with any outer container clip. The C-set
+    /// compressed form decodes by the spec's algorithm:
+    /// each of a rectangle's left/top/right/bottom
+    /// points is a signed value in one byte (high bit
+    /// set, lower 7 bits sign-extended) or two (high
+    /// bit clear, a 15-bit sign-extended value), left,
+    /// top and right are deltas from the same point of
+    /// the previous rectangle (the first rectangle's
+    /// base is the origin) and bottom is the delta
+    /// from the current top; the body is exactly the
+    /// encoded points, so a two-byte point makes it
+    /// longer than the 4-bytes-per-rectangle size the
+    /// C-bit table states. A SetTSGraphics inside a
+    /// container, whose level mapping is not pinned,
+    /// stays fail-clean (DOC-20).
     /// Windows does not generate either record and only
     /// GDI+ 1.1 supports them (spec product notes).
     #[test]
@@ -45299,6 +45351,128 @@ mod tests {
             [px(&img, 0, 0), px(&img, 1, 0), px(&img, 2, 0)],
             [white, red, white]
         );
+        // Compressed (C-set) SetTSClip: one rectangle
+        // (1,0)-(3,2) from the origin base -- left +1,
+        // top +0, right +3, bottom top+2 -- over a
+        // full-canvas fill.
+        // A compressed body need not be a multiple of
+        // four (a two-byte point), so Size is the
+        // 32-bit-aligned record size with padding after
+        // the DataSize bytes.
+        let ts_clip_compressed = |count: u16, bytes: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&0x403Au16.to_le_bytes());
+            v.extend_from_slice(&(0x8000 | count).to_le_bytes());
+            v.extend_from_slice(&(((12 + bytes.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            v.extend_from_slice(bytes);
+            v.resize((12 + bytes.len() + 3) & !3, 0);
+            v
+        };
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&ts_clip_compressed(1, &[0x81, 0x80, 0x83, 0x82]));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 4, 3]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream)))
+            .unwrap_or_else(|| panic!("compressed SetTSClip one rect"));
+        assert_eq!(
+            [
+                px(&img, 0, 0),
+                px(&img, 1, 0),
+                px(&img, 2, 1),
+                px(&img, 3, 0),
+                px(&img, 1, 2)
+            ],
+            [white, red, red, white, white]
+        );
+        // A second rectangle's left/top/right are deltas
+        // from the first rectangle's, its bottom is
+        // top+delta: (1,1)-(3,3) then left -1, top -1,
+        // right +1, bottom top+1 gives (0,0)-(4,1), so
+        // row 0 is fully clipped in and rows 1..3 only
+        // in columns 1..3. Negative one-byte values are
+        // 7-bit sign-extended (-1 is 0xFF).
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&ts_clip_compressed(
+            2,
+            &[0x81, 0x81, 0x83, 0x82, 0xFF, 0xFF, 0x81, 0x81],
+        ));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 4, 3]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream)))
+            .unwrap_or_else(|| panic!("compressed SetTSClip deltas"));
+        assert_eq!(
+            [
+                px(&img, 0, 0),
+                px(&img, 3, 0),
+                px(&img, 0, 1),
+                px(&img, 3, 1),
+                px(&img, 1, 2)
+            ],
+            [red, red, white, white, red]
+        );
+        // Two-byte points (high bit clear, 15-bit
+        // sign-extended): left +2 in two bytes gives the
+        // clip (2,0)-(4,3); top -1 in two bytes (0x7FFF)
+        // gives (1,-1)-(3,3). Both bodies are 5 bytes,
+        // past the 4-byte table size.
+        for (bytes, inside, outside) in [
+            (
+                &[0x00, 0x02, 0x80, 0x84, 0x83][..],
+                [(2, 0), (3, 2)],
+                [(1, 0), (1, 2)],
+            ),
+            (
+                &[0x81, 0x7F, 0xFF, 0x83, 0x84][..],
+                [(1, 0), (2, 2)],
+                [(0, 0), (3, 2)],
+            ),
+        ] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&ts_clip_compressed(1, bytes));
+            stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 4, 3]));
+            let img = decode_to_rgb24(&wrap_emf(&comment(&stream)))
+                .unwrap_or_else(|| panic!("compressed SetTSClip two-byte point {bytes:02X?}"));
+            for (x, y) in inside {
+                assert_eq!(px(&img, x, y), red, "two-byte {bytes:02X?} inside");
+            }
+            for (x, y) in outside {
+                assert_eq!(px(&img, x, y), white, "two-byte {bytes:02X?} outside");
+            }
+        }
+        // The one-byte range ends: left +64 in two bytes
+        // (an empty first rectangle (64,0)-(2,1)), then
+        // left -64 in one byte (0xC0, the 7-bit minimum)
+        // brings the second rectangle back to
+        // (0,1)-(4,2); reading 0xC0 as +64 would leave
+        // row 1 unpainted.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&ts_clip_compressed(
+            2,
+            &[0x00, 0x40, 0x80, 0x82, 0x81, 0xC0, 0x81, 0x82, 0x81],
+        ));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 4, 3]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream)))
+            .unwrap_or_else(|| panic!("compressed SetTSClip 7-bit minimum"));
+        assert_eq!(
+            [
+                px(&img, 0, 0),
+                px(&img, 0, 1),
+                px(&img, 3, 1),
+                px(&img, 0, 2)
+            ],
+            [white, red, red, white]
+        );
+        // Zero compressed rectangles clip everything
+        // away, like the uncompressed form.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&ts_clip_compressed(0, &[]));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 4, 3]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&img, 1, 1), white);
         // Unsupported or malformed forms fail cleanly: a
         // malformed palette (an unknown PaletteStyle
         // flag, a PaletteCount that disagrees with the
@@ -45307,9 +45481,12 @@ mod tests {
         // flag), a truncated/trailing SetTSGraphics
         // body, CompositingMode past SourceCopy,
         // TextContrast past 12, SetTSGraphics inside a
-        // container, the
-        // compressed (C) SetTSClip form, and a NumRects
-        // that disagrees with the body length.
+        // container, a compressed SetTSClip body that is
+        // not exactly NumRects encoded rectangles
+        // (truncated two-byte point, a point missing, a
+        // trailing byte, a second rectangle's bytes
+        // under a count of one), and a NumRects that
+        // disagrees with the uncompressed body length.
         let bad_graphics = [
             ts_palette(0x0001, 0x0000_0008, 1, &[0xFF10_2030]),
             ts_palette(0x0001, 0, 2, &[0xFF10_2030]),
@@ -45335,7 +45512,12 @@ mod tests {
         stream.extend_from_slice(&ts_graphics(0, 0, [0, 0], 4, identity));
         assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         for record in [
-            plus(0x403A, 0x8001, &[0x80, 0x80, 0x82, 0x82]),
+            ts_clip_compressed(1, &[0x00]),
+            ts_clip_compressed(1, &[0x81, 0x80, 0x83]),
+            ts_clip_compressed(1, &[0x81, 0x80, 0x83, 0x82, 0x80]),
+            ts_clip_compressed(1, &[0x81, 0x80, 0x83, 0x82, 0x81, 0x80, 0x83, 0x82]),
+            ts_clip_compressed(2, &[0x81, 0x80, 0x83, 0x82]),
+            ts_clip_compressed(0, &[0x80, 0x80, 0x80, 0x80]),
             ts_clip(2, &[[0, 0, 2, 2]]),
             ts_clip(0, &[[0, 0, 2, 2]]),
         ] {
@@ -48440,8 +48622,13 @@ mod tests {
     /// discards saves made inside it. FillPolygon has no
     /// winding flag in MS-EMFPLUS (S/C/P only; the rest is
     /// reserved and must be ignored), so it always fills
-    /// alternate. A duplicate open container id and a
-    /// zero-size SrcRect fail cleanly; unknown Restore /
+    /// alternate. A duplicate open container id still
+    /// opens a real nested container (each begin adds a
+    /// block to the stack; the matching EndContainer
+    /// closes the first block under that id, discarding
+    /// the duplicate inside it, and a second end is
+    /// inert); a zero-size SrcRect is a failed begin;
+    /// unknown Restore /
     /// EndContainer indexes are failed calls that keep the
     /// current state (the save/restore boundary fixture).
     #[test]
@@ -48575,8 +48762,7 @@ mod tests {
         // call: no container is pushed, the fill draws in
         // the outer state and the matching EndContainer
         // is inert (the world-transform boundaries
-        // fixture pins the full matrix). A duplicate
-        // nested id still fails cleanly. (Ending an
+        // fixture pins the full matrix). (Ending an
         // unknown container and restoring a save
         // EndContainer discarded are failed calls that
         // keep the state; the save/restore boundary
@@ -48588,10 +48774,61 @@ mod tests {
         let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
         assert_eq!(px(&decoded, 0, 0), red);
         assert_eq!(px(&decoded, 1, 0), white);
+        // A duplicate open id (MS-EMFPLUS 2.3.7.1/2.3.7.2
+        // state no uniqueness requirement; each begin
+        // adds a block to the stack) opens a real nested
+        // container: the two translates compose, so the
+        // red unit lands at x=2. The matching
+        // EndContainer closes the first block under the
+        // id, discarding the duplicate inside it, so the
+        // green unit draws untranslated; a second end
+        // under the same id is then inert.
         let mut stream = base();
         stream.extend_from_slice(&begin_no_params(9));
+        stream.extend_from_slice(&plus(0x402D, 0, &floats(&[1.0, 0.0])));
         stream.extend_from_slice(&begin_no_params(9));
-        assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        stream.extend_from_slice(&plus(0x402D, 0, &floats(&[1.0, 0.0])));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 1, 1]));
+        stream.extend_from_slice(&end(9));
+        stream.extend_from_slice(&fill(0xFF00_C800, [0, 1, 1, 1]));
+        stream.extend_from_slice(&end(9));
+        stream.extend_from_slice(&fill(0xFF00_00C8, [3, 1, 1, 1]));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream)))
+            .unwrap_or_else(|| panic!("duplicate container id opens nested"));
+        assert_eq!(px(&decoded, 2, 0), red);
+        assert_eq!(px(&decoded, 1, 0), white);
+        assert_eq!(px(&decoded, 0, 1), green);
+        assert_eq!(px(&decoded, 1, 1), white);
+        assert_eq!(px(&decoded, 3, 1), blue);
+        // The same for a duplicate BeginContainer with
+        // parameters inside a NoParams container of the
+        // same id: its DestRect mapping applies, and the
+        // end closes the outer block.
+        let mut stream = base();
+        stream.extend_from_slice(&begin_no_params(9));
+        stream.extend_from_slice(&begin(2, [2.0, 0.0, 1.0, 3.0], [0.0, 0.0, 1.0, 3.0], 9));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 1, 1]));
+        stream.extend_from_slice(&end(9));
+        stream.extend_from_slice(&fill(0xFF00_C800, [0, 2, 1, 1]));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream)))
+            .unwrap_or_else(|| panic!("duplicate parameterised container id"));
+        assert_eq!(px(&decoded, 2, 0), red);
+        assert_eq!(px(&decoded, 0, 0), white);
+        assert_eq!(px(&decoded, 0, 2), green);
+        // A container id equal to an open save id is a
+        // different kind of block: Restore under the id
+        // returns to the save, discarding the container
+        // opened after it.
+        let mut stream = base();
+        stream.extend_from_slice(&plus(0x4025, 0, &dwords(&[9]))); // Save
+        stream.extend_from_slice(&begin_no_params(9));
+        stream.extend_from_slice(&plus(0x402D, 0, &floats(&[1.0, 0.0])));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 1, 1]));
+        stream.extend_from_slice(&plus(0x4026, 0, &dwords(&[9]))); // Restore
+        stream.extend_from_slice(&fill(0xFF00_C800, [0, 1, 1, 1]));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 1, 0), red);
+        assert_eq!(px(&decoded, 0, 1), green);
     }
 
     /// EMF+ Save/Restore stack-index boundaries (ENG-4):
@@ -48614,10 +48851,9 @@ mod tests {
     /// block, so Restore returns to the most recent save
     /// under that index. A body of the wrong size is
     /// still malformed, whatever the index. A duplicate
-    /// open container index stays fail-clean (the
-    /// container fixture pins it): GDI+ always mints a
-    /// fresh identifier, so the spec does not say what
-    /// playback does with a reused one. SetRenderingOrigin
+    /// open container index opens a real nested block
+    /// and its end closes the first block under the id
+    /// (the container fixture pins it). SetRenderingOrigin
     /// (2.3.6.6, 0x401D) X/Y are signed 32-bit values with
     /// no invalid value; extreme origins anchor the hatch
     /// pattern by their value modulo the 8-pixel cell.
