@@ -12674,7 +12674,22 @@ impl EmfPlusState {
     /// limits; a path node's PathLength bounds its inline
     /// EmfPlusPath data (trailing alignment padding inside
     /// PathLength is ignored), an unknown node type (whose
-    /// length cannot be known) fails cleanly.
+    /// length cannot be known) fails cleanly. The
+    /// RegionNodeDataType enumeration (MS-EMFPLUS 2.1.1.26)
+    /// is closed -- combine ops And/Or/Xor/Exclude/
+    /// Complement are 1..5 and the terminal types are
+    /// 0x10000000..0x10000003 -- so 0 (not a Replace op:
+    /// that value belongs to the separate CombineMode
+    /// enumeration a SetClip record carries), 6 and above,
+    /// and unknown terminal types make the whole region
+    /// object malformed however well-formed the children
+    /// and node count are, stored unsupported and inert
+    /// until a FillRegion/SetClipRegion names it, like
+    /// every other graphics-object malformation. The spec
+    /// defines no playback failure mode for such an
+    /// object, so it is not a failed draw call retaining
+    /// state the way an invalid CombineMode in the
+    /// SetClipRegion record itself is.
     fn region_node(
         data: &[u8],
         off: &mut usize,
@@ -39694,7 +39709,18 @@ mod tests {
     /// the low byte, no body). Path nodes, unknown node types,
     /// a node-count mismatch and missing region objects fail
     /// cleanly; an unknown combine mode keeps the clip (see
-    /// the combine-mode boundaries fixture).
+    /// the combine-mode boundaries fixture). An invalid
+    /// combine op (RegionNodeDataType outside 1..5, including
+    /// 0, which is CombineModeReplace only in the separate
+    /// SetClip CombineMode enumeration) with otherwise
+    /// well-formed children and node count, at the root or
+    /// nested, is a malformed object: inert while unused,
+    /// failing cleanly when FillRegion/SetClipRegion names
+    /// it, and replaced by a later valid definition of the
+    /// same id. A SetClipRegion whose own CombineMode is
+    /// invalid is the failed call instead and never
+    /// consults the malformed region, while a wrong-size
+    /// body stays malformed framing either way.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_region() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -39907,6 +39933,126 @@ mod tests {
             stream.extend_from_slice(&fill_all);
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         }
+        // Invalid combine ops with well-formed children and
+        // node count (3 nodes, count 2): 0 is not Replace
+        // here, and 6/7/u32::MAX are outside
+        // RegionNodeDataType. Unused, the malformed object
+        // is inert and the clip/fill after it paint exactly
+        // (red left half only); named by FillRegion or
+        // SetClipRegion it fails cleanly.
+        for op in [0u32, 6, 7, u32::MAX] {
+            let bad = region(
+                2,
+                2,
+                &combine_node(
+                    op,
+                    &rect_node(0.0, 0.0, 2.0, 3.0),
+                    &rect_node(3.0, 0.0, 1.0, 1.0),
+                ),
+            );
+            let mut stream = base();
+            stream.extend_from_slice(&bad);
+            stream.extend_from_slice(&plus(0x4032, 0, &floats(&[0.0, 0.0, 2.0, 3.0])));
+            stream.extend_from_slice(&fill_all);
+            let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream)))
+                .unwrap_or_else(|| panic!("op {op} unused inert"));
+            assert_eq!(px(&decoded, 0, 2), red, "op {op} unused SW");
+            assert_eq!(px(&decoded, 1, 0), red, "op {op} unused N");
+            assert_eq!(px(&decoded, 3, 0), white, "op {op} unused NE");
+            assert_eq!(px(&decoded, 2, 1), white, "op {op} unused centre");
+            for use_record in [
+                plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8])),
+                plus(0x4034, 2, &[]),
+                // Wrong-size bodies stay malformed framing
+                // even though the region is malformed too.
+                plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8, 0])),
+                plus(0x4034, 2, &dwords(&[0])),
+            ] {
+                let mut stream = base();
+                stream.extend_from_slice(&bad);
+                stream.extend_from_slice(&use_record);
+                stream.extend_from_slice(&fill_all);
+                assert!(
+                    decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none(),
+                    "op {op} used"
+                );
+            }
+            // A SetClipRegion with an invalid CombineMode
+            // of its own is the failed call: it keeps the
+            // previous clip (columns 0..3) and never
+            // consults the malformed region, so playback
+            // continues; a wrong-size body is still
+            // malformed framing.
+            for mode in [6u16, 15] {
+                let mut stream = base();
+                stream.extend_from_slice(&bad);
+                stream.extend_from_slice(&plus(0x4032, 0, &floats(&[0.0, 0.0, 3.0, 3.0])));
+                stream.extend_from_slice(&plus(0x4034, (mode << 8) | 2, &[]));
+                stream.extend_from_slice(&fill_all);
+                let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream)))
+                    .unwrap_or_else(|| panic!("op {op} mode {mode} failed call"));
+                assert_eq!(px(&decoded, 2, 2), red, "op {op} mode {mode} kept clip");
+                assert_eq!(px(&decoded, 3, 0), white, "op {op} mode {mode} NE");
+                let mut stream = base();
+                stream.extend_from_slice(&bad);
+                stream.extend_from_slice(&plus(0x4034, (mode << 8) | 2, &dwords(&[0])));
+                stream.extend_from_slice(&fill_all);
+                assert!(
+                    decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none(),
+                    "op {op} mode {mode} wrong-size body"
+                );
+            }
+        }
+        // An invalid op nested inside a valid combine node
+        // (5 nodes, count 4) malforms the whole object the
+        // same way.
+        for op in [0u32, 6] {
+            let bad = region(
+                2,
+                4,
+                &combine_node(
+                    2,
+                    &rect_node(0.0, 0.0, 1.0, 3.0),
+                    &combine_node(
+                        op,
+                        &rect_node(3.0, 0.0, 1.0, 1.0),
+                        &rect_node(3.0, 2.0, 1.0, 1.0),
+                    ),
+                ),
+            );
+            let mut stream = base();
+            stream.extend_from_slice(&bad);
+            stream.extend_from_slice(&fill_all);
+            let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream)))
+                .unwrap_or_else(|| panic!("nested op {op} unused inert"));
+            assert_eq!(px(&decoded, 0, 0), red, "nested op {op} unused NW");
+            assert_eq!(px(&decoded, 3, 2), red, "nested op {op} unused SE");
+            let mut stream = base();
+            stream.extend_from_slice(&bad);
+            stream.extend_from_slice(&plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8])));
+            assert!(
+                decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none(),
+                "nested op {op} used"
+            );
+        }
+        // Redefining the id with a valid region replaces
+        // the malformed one, so FillRegion paints the left
+        // half blue and leaves the right half white.
+        let mut stream = base();
+        stream.extend_from_slice(&region(
+            2,
+            2,
+            &combine_node(
+                0,
+                &rect_node(0.0, 0.0, 2.0, 3.0),
+                &rect_node(3.0, 0.0, 1.0, 1.0),
+            ),
+        ));
+        stream.extend_from_slice(&left);
+        stream.extend_from_slice(&plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8])));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 1, 2), blue);
+        assert_eq!(px(&decoded, 3, 0), white);
     }
 
     /// EMF+ path-node region (ENG-4): a region terminal node
