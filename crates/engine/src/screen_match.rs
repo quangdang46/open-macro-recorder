@@ -31602,6 +31602,158 @@ mod tests {
         optional.extend_from_slice(&dwords(&[2]));
         optional.extend_from_slice(&floats(&[1.0, 1.0]));
         assert!(draw(0x180, 2.0, &optional, &east).is_none());
+        // A compound line and a non-centre PenAlignment
+        // under the same clamped width: the compound
+        // fractions are fractions of the distance across
+        // the pen width (Microsoft Learn
+        // Pen.CompoundArray) and the alignment positions
+        // the pen inside/outside/to the left/right of
+        // the theoretical line distributing that width
+        // orthogonal to it (MS-EMFPLUS PenAlignment), so
+        // neither carries a width-multiple dimension
+        // that could pass the hostile-record cap on its
+        // own: the stripes resolve across the clamped
+        // width like the dash runs above, and the
+        // alignment shift is half the clamped width, so
+        // the stroke's aligned edge stays exact on the
+        // theoretical line. Fractions {0, .25, .75, 1}
+        // put the canvas at the centre of the width,
+        // inside the space stripe: nothing paints, but
+        // the decode succeeds.
+        let compound = |fractions: &[f32]| {
+            let mut v = dwords(&[fractions.len() as u32]);
+            v.extend_from_slice(&floats(fractions));
+            v
+        };
+        let img = draw(
+            0x400,
+            2.0,
+            &compound(&[0.0, 0.25, 0.75, 1.0]),
+            &huge_world(&tiny),
+        )
+        .unwrap_or_else(|| panic!("compound pen under huge world transform"));
+        assert_eq!(
+            (px(&img, 8, 0), px(&img, 8, 6), px(&img, 8, 11)),
+            (green, green, green)
+        );
+        // A narrow stripe centred on the width
+        // ({.49999, .50001} of the clamped 65536) paints
+        // only the two rows straddling the centreline;
+        // the flat caps still trim past the endpoints.
+        let img = draw(
+            0x400,
+            2.0,
+            &compound(&[0.49999, 0.50001]),
+            &huge_world(&tiny),
+        )
+        .unwrap_or_else(|| panic!("narrow compound stripe under huge world transform"));
+        assert_eq!(
+            (
+                px(&img, 8, 4),
+                px(&img, 8, 5),
+                px(&img, 8, 6),
+                px(&img, 8, 7),
+                px(&img, 1, 6),
+                px(&img, 15, 6)
+            ),
+            (green, red, red, green, green, green)
+        );
+        // The same stripe through a huge pen transform
+        // instead of the world transform.
+        let mut optional = floats(&[1.0e7, 0.0, 0.0, 1.0e7, 0.0, 0.0]);
+        optional.extend_from_slice(&compound(&[0.49999, 0.50001]));
+        let img = draw(0x401, 2.0, &optional, &east)
+            .unwrap_or_else(|| panic!("compound pen under huge pen transform"));
+        assert_eq!(
+            (px(&img, 8, 4), px(&img, 8, 5), px(&img, 8, 7)),
+            (green, red, green)
+        );
+        // Left alignment strokes entirely north of the
+        // eastbound line and Right entirely south, the
+        // aligned edge on the line itself (row 6 is the
+        // first row south of it).
+        let img = draw(0x200, 2.0, &dwords(&[2]), &huge_world(&tiny))
+            .unwrap_or_else(|| panic!("left-aligned pen under huge world transform"));
+        assert_eq!(
+            (
+                px(&img, 8, 0),
+                px(&img, 8, 5),
+                px(&img, 8, 6),
+                px(&img, 1, 3)
+            ),
+            (red, red, green, green)
+        );
+        let img = draw(0x200, 2.0, &dwords(&[4]), &huge_world(&tiny))
+            .unwrap_or_else(|| panic!("right-aligned pen under huge world transform"));
+        assert_eq!(
+            (px(&img, 8, 5), px(&img, 8, 6), px(&img, 8, 11)),
+            (green, red, red)
+        );
+        // Compound fractions measure across the shifted
+        // width: under Left the canvas sits at fraction
+        // ~1 (the line edge), under Right at fraction
+        // ~0, so the half of the compound array naming
+        // that edge paints and the other half does not.
+        for (alignment, fractions, want) in [
+            (2, [0.0, 0.5], green),
+            (2, [0.5, 1.0], red),
+            (4, [0.0, 0.5], red),
+            (4, [0.5, 1.0], green),
+        ] {
+            let mut optional = dwords(&[alignment]);
+            optional.extend_from_slice(&compound(&fractions));
+            let img = draw(0x600, 2.0, &optional, &huge_world(&tiny)).unwrap_or_else(|| {
+                panic!("compound alignment {alignment} under huge world transform")
+            });
+            let y = if alignment == 2 { 3 } else { 8 };
+            assert_eq!(px(&img, 8, y), want, "alignment {alignment} {fractions:?}");
+        }
+        // An ellipse mapped onto the canvas by the huge
+        // world transform, its ring clamped far past
+        // the smaller diameter: the compound fraction
+        // at the centre is the radial distance from the
+        // outer edge over the clamped width (~0), so
+        // the first stripe paints the whole ellipse and
+        // a stripe at the far side of the width paints
+        // nothing. Outset grows the ring outside the
+        // outline by the clamped width, putting the
+        // canvas at fraction ~1 instead.
+        let ellipse = plus(0x400F, 0, &floats(&[0.0, 0.0, 0.00016, 0.00012]));
+        let img = draw(
+            0x400,
+            2.0,
+            &compound(&[0.0, 0.25, 0.75, 1.0]),
+            &huge_world(&ellipse),
+        )
+        .unwrap_or_else(|| panic!("compound ellipse under huge world transform"));
+        assert_eq!((px(&img, 8, 6), px(&img, 0, 0)), (red, green));
+        let img = draw(0x400, 2.0, &compound(&[0.75, 1.0]), &huge_world(&ellipse))
+            .unwrap_or_else(|| panic!("far compound stripe ellipse under huge world transform"));
+        assert_eq!(px(&img, 8, 6), green);
+        for (fractions, want) in [([0.75, 1.0], red), ([0.0, 0.25], green)] {
+            let mut optional = dwords(&[3]);
+            optional.extend_from_slice(&compound(&fractions));
+            let img = draw(0x600, 2.0, &optional, &huge_world(&ellipse))
+                .unwrap_or_else(|| panic!("outset compound ellipse under huge world transform"));
+            assert_eq!(
+                (px(&img, 0, 0), px(&img, 8, 6)),
+                (want, green),
+                "outset {fractions:?}"
+            );
+        }
+        // Still failing cleanly under the huge
+        // transform: Inset with a compound line
+        // (Microsoft Learn Pen.CompoundArray forbids
+        // the combination), an unknown alignment, and
+        // compound fractions outside 0..=1 or not
+        // increasing -- the width clamp does not bypass
+        // the pen's own validation.
+        let mut optional = dwords(&[1]);
+        optional.extend_from_slice(&compound(&[0.0, 0.5]));
+        assert!(draw(0x600, 2.0, &optional, &huge_world(&tiny)).is_none());
+        assert!(draw(0x200, 2.0, &dwords(&[5]), &huge_world(&tiny)).is_none());
+        assert!(draw(0x400, 2.0, &compound(&[0.5, 0.25]), &huge_world(&tiny)).is_none());
+        assert!(draw(0x400, 2.0, &compound(&[0.0, 1.5]), &huge_world(&tiny)).is_none());
     }
 
     /// EMF+ pen transform, anisotropic subset (ENG-4): the
