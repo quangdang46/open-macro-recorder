@@ -15701,42 +15701,64 @@ impl EmfPlusState {
                     }
                 }
                 // EmfPlusOffsetClip (2.3.1.1): dx, dy in
-                // world units; DataSize MUST be 8.
+                // world units; DataSize MUST be 8, flags
+                // reserved. A non-finite dx or dy is a
+                // failed Graphics::TranslateClip call:
+                // the previous clip stays in force and
+                // playback continues, like a failed
+                // SetClip above. A finite offset whose
+                // device-space result is NaN (opposing
+                // infinities under a huge world
+                // transform) likewise cannot move the
+                // clip; a merely huge finite offset moves
+                // it off-canvas, clamped so the device
+                // clip coordinates cannot overflow and
+                // the opposite offset still brings the
+                // clip back.
                 0x4035 => {
                     if body.len() != 8 {
                         return None;
                     }
-                    let m = self.xform()?;
-                    let (dx, dy) = (emf_plus_f32(body, 0)?, emf_plus_f32(body, 4)?);
-                    let ox = (m[0] * dx + m[2] * dy).round() as i64;
-                    let oy = (m[1] * dx + m[3] * dy).round() as i64;
-                    fn offset(clip: &mut MetafileClip, ox: i64, oy: i64) {
-                        match clip {
-                            MetafileClip::Rects(rects) => {
-                                for rect in rects {
-                                    rect.0 += ox;
-                                    rect.1 += oy;
-                                    rect.2 += ox;
-                                    rect.3 += oy;
-                                }
-                            }
-                            MetafileClip::Polys(polys) | MetafileClip::Path { polys, .. } => {
-                                for poly in polys {
-                                    for point in poly {
-                                        point.0 += ox;
-                                        point.1 += oy;
+                    let dx = f32::from_bits(rd_u32(body, 0)?) as f64;
+                    let dy = f32::from_bits(rd_u32(body, 4)?) as f64;
+                    if dx.is_finite() && dy.is_finite() {
+                        let m = self.xform()?;
+                        let ox = (m[0] * dx + m[2] * dy).round();
+                        let oy = (m[1] * dx + m[3] * dy).round();
+                        if !ox.is_nan() && !oy.is_nan() {
+                            const CAP: f64 = (1i64 << 62) as f64;
+                            let ox = ox.clamp(-CAP, CAP) as i64;
+                            let oy = oy.clamp(-CAP, CAP) as i64;
+                            fn offset(clip: &mut MetafileClip, ox: i64, oy: i64) {
+                                match clip {
+                                    MetafileClip::Rects(rects) => {
+                                        for rect in rects {
+                                            rect.0 = rect.0.saturating_add(ox);
+                                            rect.1 = rect.1.saturating_add(oy);
+                                            rect.2 = rect.2.saturating_add(ox);
+                                            rect.3 = rect.3.saturating_add(oy);
+                                        }
                                     }
+                                    MetafileClip::Polys(polys)
+                                    | MetafileClip::Path { polys, .. } => {
+                                        for poly in polys {
+                                            for point in poly {
+                                                point.0 = point.0.saturating_add(ox);
+                                                point.1 = point.1.saturating_add(oy);
+                                            }
+                                        }
+                                    }
+                                    MetafileClip::And(a, b) | MetafileClip::Or(a, b) => {
+                                        offset(a, ox, oy);
+                                        offset(b, ox, oy);
+                                    }
+                                    MetafileClip::Not(a) => offset(a, ox, oy),
                                 }
                             }
-                            MetafileClip::And(a, b) | MetafileClip::Or(a, b) => {
-                                offset(a, ox, oy);
-                                offset(b, ox, oy);
+                            if let Some(clip) = &mut self.graphics_mut().clip {
+                                offset(clip, ox, oy);
                             }
-                            MetafileClip::Not(a) => offset(a, ox, oy),
                         }
-                    }
-                    if let Some(clip) = &mut self.graphics_mut().clip {
-                        offset(clip, ox, oy);
                     }
                 }
                 // EmfPlusDrawDriverString (2.3.4.6): S
@@ -40596,6 +40618,147 @@ mod tests {
             plus(0x4034, (6 << 8) | 3, &dwords(&[0])),
         ] {
             assert!(scene(&[bad, fill_all.clone()]).is_none());
+        }
+    }
+
+    /// EMF+ OffsetClip boundaries (ENG-4, MS-EMFPLUS
+    /// 2.3.1.1: EmfPlusOffsetClip carries dx/dy REALs,
+    /// DataSize MUST be 8, flags reserved): a non-finite
+    /// dx or dy is a failed Graphics::TranslateClip call
+    /// (Status-returning, like the failed SetClip /
+    /// property setters above), so the previous clip
+    /// stays in force and playback continues instead of
+    /// rejecting the whole metafile. A finite but huge
+    /// offset moves the clip off the canvas without
+    /// overflowing the device-space clip coordinates,
+    /// and the opposite huge offset brings it back. A
+    /// body of the wrong size is still malformed
+    /// framing, non-finite or not. (World-transform
+    /// records keep their DOC-20 fail-clean behaviour
+    /// for non-finite/singular matrices; see the
+    /// combine-mode fixture.)
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_offset_clip_boundaries() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        let fill_all = {
+            let mut data = dwords(&[0xFFC8_0000, 1]);
+            for n in [0i16, 0, 4, 3] {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, 0xC000, &data)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, white) = ([200, 0, 0], [255, 255, 255]);
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // Asymmetric base clip: columns 0..3, rows 0..2.
+        let base_clip = plus(0x4032, 0, &floats(&[0.0, 0.0, 3.0, 2.0]));
+        let offset = |dx: f32, dy: f32| plus(0x4035, 0xFFFF, &floats(&[dx, dy]));
+        // Non-finite in either component (flags all set:
+        // reserved bits ignored) keeps the base clip.
+        for (dx, dy) in [
+            (f32::NAN, 0.0),
+            (0.0, f32::NAN),
+            (f32::INFINITY, 1.0),
+            (1.0, f32::NEG_INFINITY),
+            (f32::NAN, f32::INFINITY),
+        ] {
+            let img = scene(&[base_clip.clone(), offset(dx, dy), fill_all.clone()])
+                .unwrap_or_else(|| panic!("non-finite offset {dx} {dy} keeps clip"));
+            assert_eq!(px(&img, 2, 1), red, "offset {dx} {dy}");
+            assert_eq!(px(&img, 3, 0), white, "offset {dx} {dy}");
+            assert_eq!(px(&img, 0, 2), white, "offset {dx} {dy}");
+            assert_eq!(px(&img, 3, 2), white, "offset {dx} {dy}");
+        }
+        // With no clip yet, a non-finite offset keeps the
+        // unbounded clip: the whole canvas paints.
+        let img = scene(&[offset(f32::NAN, f32::NEG_INFINITY), fill_all.clone()]).unwrap();
+        assert_eq!(px(&img, 0, 0), red);
+        assert_eq!(px(&img, 3, 2), red);
+        // A valid offset still shifts the clip exactly:
+        // columns 1..4, rows 1..3.
+        let img = scene(&[base_clip.clone(), offset(1.0, 1.0), fill_all.clone()]).unwrap();
+        assert_eq!(px(&img, 3, 2), red);
+        assert_eq!(px(&img, 0, 0), white);
+        assert_eq!(px(&img, 3, 0), white);
+        assert_eq!(px(&img, 0, 2), white);
+        // Huge finite offsets move the clip off-canvas
+        // (nothing paints) and the opposite offset
+        // restores it pixel-exactly, in both directions
+        // and on both axes.
+        for (dx, dy) in [
+            (1.0e30f32, 0.0f32),
+            (-1.0e30, 0.0),
+            (0.0, 1.0e30),
+            (0.0, -1.0e30),
+        ] {
+            let img = scene(&[base_clip.clone(), offset(dx, dy), fill_all.clone()])
+                .unwrap_or_else(|| panic!("huge offset {dx} {dy}"));
+            assert_eq!(px(&img, 0, 0), white, "huge {dx} {dy}");
+            assert_eq!(px(&img, 2, 1), white, "huge {dx} {dy}");
+            assert_eq!(px(&img, 3, 2), white, "huge {dx} {dy}");
+            let img = scene(&[
+                base_clip.clone(),
+                offset(dx, dy),
+                offset(-dx, -dy),
+                fill_all.clone(),
+            ])
+            .unwrap_or_else(|| panic!("huge offset back {dx} {dy}"));
+            assert_eq!(px(&img, 2, 1), red, "huge back {dx} {dy}");
+            assert_eq!(px(&img, 3, 0), white, "huge back {dx} {dy}");
+            assert_eq!(px(&img, 0, 2), white, "huge back {dx} {dy}");
+        }
+        // Wrong-size bodies stay malformed, non-finite
+        // or not.
+        for bad in [
+            plus(0x4035, 0, &floats(&[f32::NAN])),
+            plus(0x4035, 0, &floats(&[f32::INFINITY, 0.0, 0.0])),
+            plus(0x4035, 0, &[]),
+        ] {
+            assert!(scene(&[base_clip.clone(), bad, fill_all.clone()]).is_none());
         }
     }
 
