@@ -17528,6 +17528,28 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     return None;
                 }
             }
+            // EMR_STARTDOC (107): EmfStartDoc in the .NET
+            // EmfPlusRecordType enumeration, in the gap
+            // MS-EMF's RecordType enumeration leaves between
+            // EMR_EXTESCAPE (106) and EMR_SMALLTEXTOUT (108),
+            // so no MS-EMF layout defines it. StartDoc starts
+            // a print job from a DOCINFO (document/output
+            // names, datatype, print-job flags); on this
+            // image playback DC it paints nothing, exactly
+            // like the STARTDOC escape in
+            // metafile_escape_inert. Only the fixed 20-byte
+            // DOCINFO form is skipped -- cbSize 20 with the
+            // whole structure present; the name fields and
+            // any trailing name bytes are never read, as
+            // print-job names cannot affect the raster. A
+            // truncated record or another cbSize is a form
+            // no spec pins and fails cleanly (DOC-20), as do
+            // the reserved neighbours 69 and 117.
+            107 => {
+                if rec.len() < 28 || rd_u32(rec, 8)? != 20 {
+                    return None;
+                }
+            }
             // EMR_NAMEDESCAPE (110, MS-EMF 2.3.6.3): iEscape,
             // cjDriver (MUST be even), cjIn, a null-terminated
             // Unicode DriverName of cjDriver bytes, then cjIn
@@ -20597,6 +20619,16 @@ mod tests {
     /// only with cbData == 0 (no OpenGL function data
     /// attached) — a GLS record carrying data specifies an
     /// OpenGL function that may draw and still fails.
+    /// EMR_STARTDOC (107, EmfStartDoc in the .NET
+    /// EmfPlusRecordType enumeration; MS-EMF's RecordType
+    /// enumeration jumps 106 -> 108 and defines no layout)
+    /// starts a print job from a DOCINFO (document/output
+    /// names and print-job flags), so on the image playback
+    /// DC it paints nothing, like the STARTDOC escape
+    /// above; only the fixed 20-byte DOCINFO form
+    /// (cbSize 20, name fields never read) is skipped, and
+    /// a truncated record, another cbSize, or the reserved
+    /// neighbours 69/117 fail cleanly.
     #[test]
     fn decode_to_rgb24_metafile_escapes() {
         // WMF META_ESCAPE (0x0626): escape function, byte
@@ -20759,6 +20791,24 @@ mod tests {
             v[4..8].copy_from_slice(&size.to_le_bytes());
             v
         };
+        // EMR_STARTDOC (107): the fixed 20-byte DOCINFO
+        // (cbSize, doc-name/output/datatype fields, fwType)
+        // plus any trailing name bytes, never read.
+        let emf_start_doc = |kind: u32, cb_size: u32, tail: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            for n in [cb_size, 28, 0, 0, 1] {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v.extend_from_slice(tail);
+            while v.len() % 4 != 0 {
+                v.push(0);
+            }
+            let size = v.len() as u32;
+            v[4..8].copy_from_slice(&size.to_le_bytes());
+            v
+        };
         let driver: Vec<u16> = "winspool\0".encode_utf16().collect();
         let mut records = emf_stretch_dibits(&dib_2x1());
         records.extend_from_slice(&emf_comment(b"plain comment\0\0\0"));
@@ -20789,7 +20839,14 @@ mod tests {
         records.extend_from_slice(&emf_named_escape(8, &driver, &[25, 0, 0, 0]));
         records.extend_from_slice(&emf_gls(false, &[]));
         records.extend_from_slice(&emf_gls(true, &[]));
+        // STARTDOC before and after the blit (the second
+        // with trailing document-name bytes) paints
+        // nothing; the asymmetric 2x1 blit on the 4x3
+        // canvas is unchanged.
+        records.extend_from_slice(&emf_start_doc(107, 20, &[]));
+        records.extend_from_slice(&emf_start_doc(107, 20, b"d\0o\0c\0\0\0"));
         let decoded = decode_to_rgb24(&wrap_emf(&records)).unwrap();
+        assert_eq!(decoded.rgb24[15..21], [10, 20, 30, 200, 100, 50]);
         assert_eq!((decoded.width, decoded.height), (4, 3));
         // A bare embedded-WMF public comment (no Version/WMF
         // buffer) and a bare multiformats comment (no
@@ -20808,6 +20865,9 @@ mod tests {
         named_overrun[16..20].copy_from_slice(&100u32.to_le_bytes());
         let mut gls_overrun = emf_gls(false, &[1, 2, 3, 4]);
         gls_overrun[8..12].copy_from_slice(&100u32.to_le_bytes());
+        let mut start_doc_truncated = emf_start_doc(107, 20, &[]);
+        start_doc_truncated.truncate(24);
+        start_doc_truncated[4..8].copy_from_slice(&24u32.to_le_bytes());
         for escape in [
             public_comment(0x8000_0001), // WINDOWS_METAFILE
             public_comment(0x4000_0004), // MULTIFORMATS
@@ -20832,6 +20892,17 @@ mod tests {
             named_no_nul,
             named_overrun,
             gls_overrun,
+            // STARTDOC with a cbSize other than the fixed
+            // 20-byte DOCINFO, a record truncated inside
+            // that DOCINFO, and the reserved neighbours
+            // 69/117 carrying the same body.
+            emf_start_doc(107, 0, &[]),
+            emf_start_doc(107, 19, &[]),
+            emf_start_doc(107, 21, &[]),
+            emf_start_doc(107, 40, &[0; 20]),
+            start_doc_truncated,
+            emf_start_doc(69, 20, &[]),
+            emf_start_doc(117, 20, &[]),
         ] {
             let mut mixed = emf_stretch_dibits(&dib_2x1());
             mixed.extend_from_slice(&escape);
