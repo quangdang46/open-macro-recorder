@@ -12184,8 +12184,12 @@ impl EmfPlusState {
     /// is undefined). CloseSubpath ends the figure -- on a
     /// start point it ends a one-point figure, and on a
     /// bezier control point it is malformed; the dash and
-    /// marker bits do not move geometry. Anything else
-    /// fails cleanly.
+    /// marker bits do not move geometry -- DashMode is
+    /// descriptive metadata with no pattern of its own
+    /// (2.1.2.6), so it neither dashes a segment under a
+    /// solid pen nor shifts a dashed pen's phase (pinned
+    /// by the dash-mode fixture; real GDI+ is DOC-20).
+    /// Anything else fails cleanly.
     fn path_figures(&self, flags: u16, m: [f64; 6]) -> Option<(Vec<MetafilePathFigure>, bool)> {
         let id = (flags & 0xFF) as usize;
         if id > 63 {
@@ -38002,6 +38006,143 @@ mod tests {
         let mut extra = rle_bad;
         extra.extend_from_slice(&fill_path);
         assert!(scene(&extra).is_none(), "used: RLE type 9");
+    }
+
+    /// EMF+ PathPointType DashMode (ENG-4): the flag bit
+    /// (MS-EMFPLUS 2.1.2.6 PathPointTypeDashMode 0x01 in
+    /// the 4-bit Flags field of EmfPlusPathPointType
+    /// 2.2.2.31, byte 0x10) is descriptive metadata --
+    /// "a line segment that passes through the point is
+    /// dashed" -- with no dash pattern, offset or cap
+    /// defined anywhere for it; the pen's LineStyle /
+    /// DashedLineData is the only dash definition in
+    /// EMF+, and the .NET GraphicsPath.PathTypes remarks
+    /// table lists only the marker (0x20) and close
+    /// (0x80) flags. So DashMode does not dash a segment
+    /// under a solid pen, nor alter the phase under a
+    /// dashed pen, on any figures_from caller (DrawPath,
+    /// FillPath, clip path, region path; the last three
+    /// are also covered by the point-types fixture).
+    /// Real-GDI+ confirmation is DOC-20.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_path_dash_mode() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        // Pen object 1: width 1, (200,0,0); `dashed` adds
+        // LineStyle Dash (2 on, 1 gap at width 1).
+        let pen = |dashed: bool| {
+            let mut data = dwords(&[0xDBC0_1002, 0, if dashed { 0x20 } else { 0 }, 0]);
+            data.extend_from_slice(&floats(&[1.0]));
+            if dashed {
+                data.extend_from_slice(&dwords(&[1]));
+            }
+            data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            plus(0x4008, 0x0201, &data)
+        };
+        // Path object 2 on a 12x3 canvas: the asymmetric
+        // open figure (0,1)-(6,1)-(6,2)-(11,2).
+        let path_obj = |types: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, types.len() as u32, 0]);
+            data.extend_from_slice(&floats(&[0.0, 1.0, 6.0, 1.0, 6.0, 2.0, 11.0, 2.0]));
+            data.extend_from_slice(types);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            plus(0x4008, 0x0302, &data)
+        };
+        let scene = |dashed: bool, types: &[u8], draw: bool| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&pen(dashed));
+            stream.extend_from_slice(&path_obj(types));
+            if draw {
+                stream.extend_from_slice(&plus(0x4015, 2, &dwords(&[1])));
+            } else {
+                stream.extend_from_slice(&plus(0x4014, 0x8002, &dwords(&[0xFF00_00C8])));
+            }
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&11i32.to_le_bytes()); // rclBounds right
+            decode_to_rgb24(&img).unwrap()
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 12 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, white) = ([200, 0, 0], [255, 255, 255]);
+        // DashMode on no point, on every point, and on
+        // single segments (start / middle / last) all
+        // render identically, solid and dashed alike.
+        let variants: [&[u8]; 5] = [
+            &[0, 1, 1, 1],
+            &[0x10, 0x11, 0x11, 0x11],
+            &[0x10, 1, 1, 1],
+            &[0, 1, 0x11, 1],
+            &[0, 1, 1, 0x11],
+        ];
+        for dashed in [false, true] {
+            let baseline = scene(dashed, variants[0], true);
+            assert_eq!((baseline.width, baseline.height), (12, 3));
+            for types in &variants[1..] {
+                assert_eq!(scene(dashed, types, true).rgb24, baseline.rgb24);
+            }
+            if dashed {
+                // Pen pattern alone: 2 on / 1 gap along the
+                // figure, so (2,1) is a gap and (0,1)/(4,1)
+                // are dash-on.
+                assert_eq!(px(&baseline, 0, 1), red);
+                assert_eq!(px(&baseline, 2, 1), white);
+                assert_eq!(px(&baseline, 4, 1), red);
+            } else {
+                // Solid pen: no gap anywhere on the figure,
+                // DashMode or not.
+                for x in 0..6 {
+                    assert_eq!(px(&baseline, x, 1), red, "x {x}");
+                }
+                assert_eq!(px(&baseline, 6, 2), red);
+                assert_eq!(px(&baseline, 10, 2), red);
+                assert_eq!(px(&baseline, 11, 2), white); // open end
+                assert_eq!(px(&baseline, 0, 0), white);
+            }
+        }
+        // FillPath (same figures_from) is likewise
+        // unaffected by DashMode on every point.
+        assert_eq!(
+            scene(false, &[0x10, 0x11, 0x11, 0x91], false).rgb24,
+            scene(false, &[0, 1, 1, 0x81], false).rgb24
+        );
     }
 
     /// EMF+ EmfPlusPath PathPointFlags layouts (ENG-4):
