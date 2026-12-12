@@ -12228,6 +12228,93 @@ impl EmfPlusState {
         Some(MetafileGeom::Polygons(vec![poly]))
     }
 
+    /// One SetClipRect rectangle in device coordinates.
+    /// Unlike drawing geometry, a clip rect is not
+    /// rejected for leaving the hostile-record coordinate
+    /// cap: a huge finite rect is a valid GDI+ clip, so
+    /// device coordinates clamp to +/-2^40 (far past any
+    /// canvas, and small enough that a later OffsetClip
+    /// at its +/-2^62 clamp still adds and subtracts
+    /// exactly). A negative width or height is an empty
+    /// rectangle, sheared or not. `None` only when the
+    /// device rect is NaN (opposing infinities under a
+    /// huge transform), which the caller treats as a
+    /// failed SetClip call keeping the previous clip.
+    fn clip_rect(m: [f64; 6], rect: (f64, f64, f64, f64)) -> Option<MetafileClip> {
+        const CAP: f64 = (1i64 << 40) as f64;
+        let (x, y, w, h) = rect;
+        if w < 0.0 || h < 0.0 {
+            return Some(MetafileClip::Rects(Vec::new()));
+        }
+        if m[1] == 0.0 && m[2] == 0.0 {
+            let edges = [
+                m[0] * x + m[4],
+                m[3] * y + m[5],
+                m[0] * (x + w) + m[4],
+                m[3] * (y + h) + m[5],
+            ];
+            if edges.iter().any(|v| v.is_nan()) {
+                return None;
+            }
+            let [l, t, r, b] = edges.map(|v| v.clamp(-CAP, CAP).round() as i64);
+            return Some(MetafileClip::Rects(vec![(l, t, r, b)]));
+        }
+        // Sheared/rotated: box-clip the corner polygon
+        // (Sutherland-Hodgman) so the stored points stay
+        // within the clamp. Corners pre-clamp to +/-2^50
+        // so the intersection arithmetic cannot overflow;
+        // at that magnitude float32 region coordinates in
+        // real GDI+ have no pixel precision left anyway.
+        const PRE: f64 = (1i64 << 50) as f64;
+        let mut poly: Vec<(f64, f64)> = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+            .into_iter()
+            .map(|(px, py)| (m[0] * px + m[2] * py + m[4], m[1] * px + m[3] * py + m[5]))
+            .collect();
+        if poly.iter().any(|(px, py)| px.is_nan() || py.is_nan()) {
+            return None;
+        }
+        for point in &mut poly {
+            point.0 = point.0.clamp(-PRE, PRE);
+            point.1 = point.1.clamp(-PRE, PRE);
+        }
+        // Half-planes x >= -CAP, x <= CAP, y >= -CAP,
+        // y <= CAP as (axis, bound, keep-below).
+        for (axis, bound, below) in [
+            (0usize, -CAP, false),
+            (0, CAP, true),
+            (1, -CAP, false),
+            (1, CAP, true),
+        ] {
+            let coord = |p: (f64, f64)| if axis == 0 { p.0 } else { p.1 };
+            let inside = |p: (f64, f64)| {
+                if below {
+                    coord(p) <= bound
+                } else {
+                    coord(p) >= bound
+                }
+            };
+            let mut clipped = Vec::new();
+            for i in 0..poly.len() {
+                let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                if inside(a) {
+                    clipped.push(a);
+                }
+                if inside(a) != inside(b) {
+                    let t = (bound - coord(a)) / (coord(b) - coord(a));
+                    clipped.push((a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1)));
+                }
+            }
+            poly = clipped;
+            if poly.is_empty() {
+                break;
+            }
+        }
+        Some(MetafileClip::Polys(vec![poly
+            .into_iter()
+            .map(|(px, py)| (px.round() as i64, py.round() as i64))
+            .collect()]))
+    }
+
     /// One pie/arc geometry in device coordinates from the
     /// GDI+ angles (degrees clockwise from the x-axis in
     /// y-down space, start modulo 360, sweep clamped to
@@ -15620,35 +15707,40 @@ impl EmfPlusState {
                     self.graphics_mut().clip = None;
                 }
                 // EmfPlusSetClipRect (2.3.1.4): combine mode
-                // in flag bits 8..11, then an EmfPlusRectF;
-                // DataSize MUST be 0x10. A mode outside
-                // CombineMode (2.1.1.4, Replace 0 ..
+                // in flag bits 8..11, then an EmfPlusRectF
+                // (2.2.2.39); DataSize MUST be 0x10. A mode
+                // outside CombineMode (2.1.1.4, Replace 0 ..
                 // Complement 5) is a failed SetClip call:
                 // the previous clip stays in force and
                 // playback continues, as with the GDI
                 // clip-region records. The reserved X bits
-                // around the mode MUST be ignored.
+                // around the mode MUST be ignored. A rect
+                // with a non-finite component is likewise a
+                // failed Graphics::SetClip(RectF, ...) call
+                // keeping the previous clip, like a
+                // non-finite OffsetClip below; a huge
+                // finite rect clamps in clip_rect instead
+                // of rejecting the metafile.
                 0x4032 => {
                     if body.len() != 16 {
                         return None;
                     }
                     let mode = (flags >> 8) & 0xF;
-                    if mode <= 5 {
-                        let rect = (
-                            emf_plus_f32(body, 0)?,
-                            emf_plus_f32(body, 4)?,
-                            emf_plus_f32(body, 8)?,
-                            emf_plus_f32(body, 12)?,
-                        );
+                    let rect = (
+                        f32::from_bits(rd_u32(body, 0)?) as f64,
+                        f32::from_bits(rd_u32(body, 4)?) as f64,
+                        f32::from_bits(rd_u32(body, 8)?) as f64,
+                        f32::from_bits(rd_u32(body, 12)?) as f64,
+                    );
+                    if mode <= 5
+                        && [rect.0, rect.1, rect.2, rect.3]
+                            .iter()
+                            .all(|v| v.is_finite())
+                    {
                         let m = self.xform()?;
-                        let clip = match Self::rect_geom(m, rect, false)? {
-                            MetafileGeom::Rect(l, t, r, b) => {
-                                MetafileClip::Rects(vec![(l, t, r, b)])
-                            }
-                            MetafileGeom::Polygons(polys) => MetafileClip::Polys(polys),
-                            _ => return None,
-                        };
-                        self.combine_clip(mode, clip)?;
+                        if let Some(clip) = Self::clip_rect(m, rect) {
+                            self.combine_clip(mode, clip)?;
+                        }
                     }
                 }
                 // EmfPlusSetClipPath (2.3.1.3): combine mode
@@ -40757,6 +40849,211 @@ mod tests {
             plus(0x4035, 0, &floats(&[f32::NAN])),
             plus(0x4035, 0, &floats(&[f32::INFINITY, 0.0, 0.0])),
             plus(0x4035, 0, &[]),
+        ] {
+            assert!(scene(&[base_clip.clone(), bad, fill_all.clone()]).is_none());
+        }
+    }
+
+    /// EMF+ SetClipRect boundaries (ENG-4, MS-EMFPLUS
+    /// 2.3.1.4, record 0x4032, EmfPlusRectF 2.2.2.39):
+    /// Graphics::SetClip(RectF, CombineMode) returns a
+    /// Status, so a rect with a non-finite component is
+    /// a failed call keeping the previous clip, like an
+    /// invalid CombineMode or a non-finite OffsetClip --
+    /// it does not reject the whole metafile. A huge
+    /// finite rect is a valid clip: one covering the
+    /// canvas paints everywhere, one entirely off-canvas
+    /// paints nothing, and a moderately huge origin
+    /// still offsets back exactly. A negative width or
+    /// height is an empty rectangle (RectangleF.IsEmpty
+    /// semantics), axis-aligned or sheared alike.
+    /// Wrong-size bodies stay malformed.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_set_clip_rect_boundaries() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        let fill_all = {
+            let mut data = dwords(&[0xFFC8_0000, 1]);
+            for n in [0i16, 0, 4, 3] {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, 0xC000, &data)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, white) = ([200, 0, 0], [255, 255, 255]);
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // Asymmetric base clip: columns 0..3, rows 0..2.
+        let base_clip = plus(0x4032, 0, &floats(&[0.0, 0.0, 3.0, 2.0]));
+        let clip_rect =
+            |mode: u16, rect: [f32; 4]| plus(0x4032, (mode << 8) | 0xF00F, &floats(&rect));
+        // Non-finite in any component (Replace, reserved
+        // flag bits set) keeps the base clip.
+        for rect in [
+            [f32::NAN, 0.0, 3.0, 2.0],
+            [0.0, f32::INFINITY, 3.0, 2.0],
+            [0.0, 0.0, f32::NEG_INFINITY, 2.0],
+            [0.0, 0.0, 3.0, f32::NAN],
+            [f32::INFINITY, f32::NAN, f32::INFINITY, f32::NAN],
+        ] {
+            let img = scene(&[base_clip.clone(), clip_rect(0, rect), fill_all.clone()])
+                .unwrap_or_else(|| panic!("non-finite clip rect {rect:?} keeps clip"));
+            assert_eq!(px(&img, 2, 1), red, "rect {rect:?}");
+            assert_eq!(px(&img, 3, 0), white, "rect {rect:?}");
+            assert_eq!(px(&img, 0, 2), white, "rect {rect:?}");
+            assert_eq!(px(&img, 3, 2), white, "rect {rect:?}");
+        }
+        // Intersect with a non-finite rect likewise keeps
+        // the base clip, and with no clip yet the failed
+        // call keeps the unbounded clip.
+        let img = scene(&[
+            base_clip.clone(),
+            clip_rect(1, [f32::NAN, 0.0, 1.0, 1.0]),
+            fill_all.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 2, 1), red);
+        assert_eq!(px(&img, 3, 2), white);
+        let img = scene(&[
+            clip_rect(0, [0.0, 0.0, f32::INFINITY, 2.0]),
+            fill_all.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 0, 0), red);
+        assert_eq!(px(&img, 3, 2), red);
+        // Huge finite rects: covering the canvas paints
+        // everywhere; entirely off-canvas on either axis
+        // or side paints nothing.
+        let img = scene(&[
+            clip_rect(0, [-1.0e30, -1.0e30, 2.0e30, 2.0e30]),
+            fill_all.clone(),
+        ])
+        .unwrap_or_else(|| panic!("huge covering clip rect"));
+        assert_eq!(px(&img, 0, 0), red);
+        assert_eq!(px(&img, 3, 2), red);
+        for rect in [
+            [1.0e30, 0.0, 1.0e30, 3.0],
+            [-2.0e30, 0.0, 1.0e30, 3.0],
+            [0.0, 1.0e30, 4.0, 1.0e30],
+            [0.0, -2.0e30, 4.0, 1.0e30],
+            [f32::MAX, f32::MAX, f32::MAX, f32::MAX],
+        ] {
+            let img = scene(&[clip_rect(0, rect), fill_all.clone()])
+                .unwrap_or_else(|| panic!("huge off-canvas clip rect {rect:?}"));
+            assert_eq!(px(&img, 0, 0), white, "rect {rect:?}");
+            assert_eq!(px(&img, 2, 1), white, "rect {rect:?}");
+            assert_eq!(px(&img, 3, 2), white, "rect {rect:?}");
+        }
+        // A moderately huge origin (past the drawing
+        // geometry cap) is off-canvas, and OffsetClip
+        // brings it back pixel-exactly.
+        let far_clip = clip_rect(0, [2.0e7, 0.0, 3.0, 2.0]);
+        let img = scene(&[far_clip.clone(), fill_all.clone()]).unwrap();
+        assert_eq!(px(&img, 2, 1), white);
+        let img = scene(&[
+            far_clip,
+            plus(0x4035, 0, &floats(&[-2.0e7, 0.0])),
+            fill_all.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 2, 1), red);
+        assert_eq!(px(&img, 3, 0), white);
+        assert_eq!(px(&img, 0, 2), white);
+        // Negative or zero width/height is an empty clip.
+        for rect in [
+            [3.0, 0.0, -2.0, 2.0],
+            [0.0, 2.0, 3.0, -2.0],
+            [0.0, 0.0, 0.0, 2.0],
+            [0.0, 0.0, 3.0, 0.0],
+        ] {
+            let img = scene(&[clip_rect(0, rect), fill_all.clone()])
+                .unwrap_or_else(|| panic!("empty clip rect {rect:?}"));
+            assert_eq!(px(&img, 0, 0), white, "rect {rect:?}");
+            assert_eq!(px(&img, 2, 1), white, "rect {rect:?}");
+        }
+        // Under a shear the same rules hold: a huge rect
+        // covering the canvas paints everywhere, a
+        // negative-width rect is empty (not a polygon
+        // covering the mirrored span), and a non-finite
+        // rect keeps the previous clip.
+        let shear = plus(0x402A, 0, &floats(&[1.0, 0.0, 1.0, 1.0, 0.0, 0.0]));
+        let reset = plus(0x402B, 0, &[]);
+        let img = scene(&[
+            shear.clone(),
+            clip_rect(0, [-1.0e30, -1.0, 2.0e30, 5.0]),
+            reset.clone(),
+            fill_all.clone(),
+        ])
+        .unwrap_or_else(|| panic!("sheared huge covering clip rect"));
+        assert_eq!(px(&img, 0, 0), red);
+        assert_eq!(px(&img, 3, 2), red);
+        let img = scene(&[
+            shear.clone(),
+            clip_rect(0, [3.0, 0.0, -2.0, 2.0]),
+            reset.clone(),
+            fill_all.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 1, 0), white);
+        assert_eq!(px(&img, 2, 1), white);
+        let img = scene(&[
+            base_clip.clone(),
+            shear,
+            clip_rect(0, [f32::NAN, 0.0, 3.0, 2.0]),
+            reset,
+            fill_all.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 2, 1), red);
+        assert_eq!(px(&img, 3, 2), white);
+        // Wrong-size bodies stay malformed, non-finite
+        // or not.
+        for bad in [
+            plus(0x4032, 0, &floats(&[f32::NAN, 0.0, 3.0])),
+            plus(0x4032, 0, &floats(&[0.0, 0.0, 3.0, 2.0, 0.0])),
+            plus(0x4032, 0, &[]),
         ] {
             assert!(scene(&[base_clip.clone(), bad, fill_all.clone()]).is_none());
         }
