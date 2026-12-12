@@ -6635,11 +6635,14 @@ struct MetafileCapCut {
     /// or a Default cap's fill polygons in `(s, t)`
     /// device coordinates; `None` otherwise.
     custom: Option<MetafileCustomCap>,
-    /// Limit the cut to the cap's neighbourhood (the
-    /// GDI arc caps): the rest of the figure can lie
-    /// past an end's tangent plane -- the connecting
-    /// line west of the arc end, say -- and must not
-    /// be trimmed by that end's cap.
+    /// Limit the cut to the cap's neighbourhood: the
+    /// rest of the figure can lie past an end's tangent
+    /// plane -- a polyline looping back west of its
+    /// start point, the connecting line west of a GDI
+    /// arc end -- and must not be trimmed by that end's
+    /// cap, which shapes only its own endpoint
+    /// (MS-EMFPLUS LineCapType: centred on the last
+    /// point of the line).
     local: bool,
 }
 
@@ -6745,9 +6748,6 @@ impl MetafileCapCut {
 
     fn cuts(&self, x: i64, y: i64) -> bool {
         let (dx, dy) = ((x - self.endpoint.0) as f64, (y - self.endpoint.1) as f64);
-        if self.local && dx.hypot(dy) > self.half + 1.0 {
-            return false;
-        }
         // A Default fill cap's BaseInset (device pixels
         // here) moves the cut plane back from the
         // endpoint: body pixels past the shortened line
@@ -6757,7 +6757,41 @@ impl MetafileCapCut {
             Some(MetafileCustomCap::Fill(_, inset)) => *inset,
             _ => 0.0,
         };
-        dx * self.outward.0 + dy * self.outward.1 > -inset && !self.contains(dx, dy)
+        let s = dx * self.outward.0 + dy * self.outward.1;
+        if self.local {
+            // Only stamp overshoot near the endpoint is
+            // trimmed: a square stamp's corner reaches
+            // width / sqrt(2) along either cap axis from
+            // the centreline, and a custom cap extends
+            // the neighbourhood to its own extent along
+            // each axis. Past that bound the pixel
+            // belongs to another part of the figure (a
+            // BaseInset gap pixel is on the body side,
+            // s <= 0, so it needs no s bound of its own).
+            let mut t = -dx * self.outward.1 + dy * self.outward.0;
+            if self.start {
+                t = -t;
+            }
+            let (custom_s, custom_t) = match &self.custom {
+                Some(MetafileCustomCap::Arrow(width, height, arrow_inset)) => {
+                    (height.max(arrow_inset.abs()), width / 2.0)
+                }
+                Some(MetafileCustomCap::Fill(polys, _)) => polys
+                    .iter()
+                    .flatten()
+                    .fold((0.0f64, 0.0f64), |(s, t), &(ps, pt)| {
+                        (s.max(ps.abs()), t.max(pt.abs()))
+                    }),
+                None => (0.0, 0.0),
+            };
+            let stamp = (self.width * std::f64::consts::FRAC_1_SQRT_2).max(self.half);
+            if s > stamp.max(custom_s)
+                || (t - (self.lo + self.hi) / 2.0).abs() > stamp.max(custom_t)
+            {
+                return false;
+            }
+        }
+        s > -inset && !self.contains(dx, dy)
     }
 
     fn reach(&self) -> i64 {
@@ -7477,7 +7511,7 @@ impl MetafileCanvas<'_> {
                         _ => None,
                     },
                     custom,
-                    local: false,
+                    local: true,
                 };
                 self.cap_cuts.push(cut.clone());
                 if cap != 0
@@ -29060,9 +29094,13 @@ mod tests {
     /// width, triangle the isosceles triangle of base the
     /// width — and a Round/Triangle DashedLineCap paints
     /// that shape into the gap at both ends of each dash.
-    /// The wider anchor caps, NoAnchor, Custom and unknown
-    /// cap values stay unsupported and fail cleanly if
-    /// used (AC27; caps on an
+    /// The wider anchor caps, NoAnchor, Custom without
+    /// its data and values outside the LineCapType
+    /// enumeration stay unsupported and fail cleanly if
+    /// used at either end, and a cap shapes only its own
+    /// endpoint: a figure looping back past an endpoint's
+    /// tangent plane far from that endpoint still paints
+    /// (AC27; caps on an
     /// arc are covered by
     /// `decode_to_rgb24_metafile_emf_plus_pen_arc_caps`
     /// and
@@ -29169,6 +29207,90 @@ mod tests {
         // SquareAnchor start, Flat end.
         let img = capped(0x11, 0);
         assert_eq!((px(&img, 2, 6), px(&img, 13, 6)), (red, green));
+        // SquareAnchor end, Flat start: the anchor square
+        // is centred on the last point with the line
+        // width (MS-EMFPLUS LineCapType), exactly the
+        // Square shape at the end too.
+        let img = capped(0, 0x11);
+        assert_eq!(
+            (
+                px(&img, 3, 6),
+                px(&img, 14, 6),
+                px(&img, 15, 6),
+                px(&img, 14, 3)
+            ),
+            (green, red, green, green)
+        );
+        // A cap shapes only its own endpoint (LineCap:
+        // the shape at the end of a line, centred on the
+        // last point): the rest of an open figure that
+        // loops back past an endpoint's tangent plane,
+        // far from that endpoint, still paints. Width 3.
+        // Start square at (8, 9) heading east; the top
+        // segment at y 2 runs west of x 8 and must paint,
+        // while the flat end at (2, 2) still trims its
+        // own stamp overshoot at (1, 2).
+        let img = draw(
+            0x06,
+            3.0,
+            &dwords(&[1, 0]),
+            &lines(&[(8.0, 9.0), (14.0, 9.0), (14.0, 2.0), (2.0, 2.0)]),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                px(&img, 2, 2),
+                px(&img, 5, 1),
+                px(&img, 1, 2),
+                px(&img, 2, 0),
+                px(&img, 7, 9),
+                px(&img, 6, 9)
+            ),
+            (red, red, green, green, red, green)
+        );
+        // Mirror at the end: end square at (8, 9) heading
+        // west; the top segment west of x 8 must paint,
+        // the flat start at (2, 2) trims (1, 2).
+        let img = draw(
+            0x06,
+            3.0,
+            &dwords(&[0, 1]),
+            &lines(&[(2.0, 2.0), (14.0, 2.0), (14.0, 9.0), (8.0, 9.0)]),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                px(&img, 2, 2),
+                px(&img, 5, 1),
+                px(&img, 1, 2),
+                px(&img, 2, 0),
+                px(&img, 7, 9),
+                px(&img, 6, 9)
+            ),
+            (red, red, green, green, red, green)
+        );
+        // Diagonal start cap trimming still reaches the
+        // square stamp's corner: width 10 heading
+        // northeast from (9, 7), the square cap reaches
+        // half the width (5) southwest, so (5, 10) at
+        // s = 4.95 paints and the stamp corners (4, 10)
+        // at s = 5.66 and (4, 11) at s = 6.36 do not.
+        let img = draw(
+            0x06,
+            10.0,
+            &dwords(&[1, 0]),
+            &lines(&[(9.0, 7.0), (15.0, 1.0)]),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                px(&img, 6, 9),
+                px(&img, 5, 10),
+                px(&img, 4, 10),
+                px(&img, 4, 11)
+            ),
+            (red, red, green, green)
+        );
         // Round: disc of diameter the width at each end.
         let img = capped(2, 2);
         assert_eq!(
@@ -29427,16 +29549,48 @@ mod tests {
             optional.extend_from_slice(&data);
             assert!(draw(0x1004, 2.0, &optional, &east2).is_none());
         }
-        // Unsupported caps fail cleanly: NoAnchor, the
-        // wider anchors, Custom, an unknown value, an
-        // unknown DashedLineCap.
-        for cap in [0x10, 0x12, 0x13, 0x14, 0xFF, 4] {
+        // Unsupported caps fail cleanly at either end:
+        // NoAnchor, the wider anchors (whose size
+        // MS-EMFPLUS leaves at SHOULD), Custom without
+        // its custom-cap data, the AnchorMask value
+        // itself, and every value outside the LineCapType
+        // enumeration (4..15, 21.., negative as a signed
+        // field). An unknown DashedLineCap likewise.
+        for cap in [
+            4,
+            5,
+            15,
+            0x10,
+            0x12,
+            0x13,
+            0x14,
+            0x15,
+            0xF0,
+            0xFE,
+            0xFF,
+            0x100,
+            0xFFFF_FFFF,
+        ] {
             assert!(
                 draw(0x02, 5.0, &dwords(&[cap]), &east).is_none(),
-                "cap {cap:#x}"
+                "start cap {cap:#x}"
+            );
+            assert!(
+                draw(0x04, 5.0, &dwords(&[cap]), &east).is_none(),
+                "end cap {cap:#x}"
             );
         }
-        assert!(draw(0x04, 5.0, &dwords(&[0x12]), &east).is_none());
+        // Custom at one end with only the other end's
+        // CustomStart/EndCapData, and a non-Custom start
+        // cap field with CustomStartCapData, likewise.
+        for (flags, cap_field) in [(0x1002, 0xFF), (0x0804, 0xFF), (0x0802, 1)] {
+            let mut optional = dwords(&[cap_field]);
+            optional.extend_from_slice(&arrow(1, 3.0, 2.0, 0.0, 1, 1.0));
+            assert!(
+                draw(flags, 2.0, &optional, &east2).is_none(),
+                "flags {flags:#x} cap {cap_field:#x}"
+            );
+        }
         assert!(draw(0x40, 5.0, &dwords(&[1]), &east).is_none());
         assert!(draw(0x40, 5.0, &dwords(&[4]), &east).is_none());
         // A square cap on a non-circular DrawArc outline
