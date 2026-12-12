@@ -1983,7 +1983,7 @@ struct MetafilePenWiden {
 #[derive(Clone, PartialEq)]
 enum MetafileCustomCap {
     Arrow(f64, f64, f64),
-    Fill(Arc<[Vec<(f64, f64)>]>),
+    Fill(Arc<[Vec<(f64, f64)>]>, f64),
 }
 
 /// EMF+ optional pen data as resolved to device units:
@@ -2042,7 +2042,7 @@ struct MetafilePenStyle {
     /// width/join) stays unsupported. A Default
     /// (CustomLineCapDataType 0) cap is reproduced only
     /// as a fill path (CustomLineCapDataFillPath alone,
-    /// flat BaseCap, zero BaseInset): the path origin
+    /// flat BaseCap): the path origin
     /// sits at the endpoint, its negative y-axis points
     /// outward (Microsoft Learn CustomLineCap
     /// constructor: a fill path should intercept the
@@ -2050,10 +2050,24 @@ struct MetafilePenStyle {
     /// regardless of the path's), x to the right of
     /// travel, and its units are pen widths scaled by
     /// WidthScale (Microsoft Learn
-    /// CustomLineCap.WidthScale). The stroke path (its
-    /// outline width/join/caps), a non-flat BaseCap and
-    /// a nonzero BaseInset (whose unit and anchor the
-    /// official sources do not pin) stay unsupported, as
+    /// CustomLineCap.WidthScale). A nonnegative
+    /// BaseInset (the second Fill field, in pen widths
+    /// before device resolution) is the distance
+    /// between the beginning of the cap and the end of
+    /// the line (Microsoft Learn
+    /// CustomLineCap.BaseInset; GetBaseInset: between
+    /// the base cap and the start of the line), so the
+    /// line is shortened by BaseInset pen widths --
+    /// not scaled by WidthScale, which scales the cap
+    /// object itself -- while the cap stays anchored
+    /// at the endpoint. The stroke path (its outline
+    /// width/join/caps), a non-flat BaseCap (Microsoft
+    /// Learn SetBaseCap says it appears as part of the
+    /// custom cap, but no source pins its anchor or
+    /// size beside the custom path), a negative
+    /// BaseInset, and an inset combined with a dashed
+    /// pen or an open arc (whose dash phase / arc
+    /// shortening no source pins) stay unsupported, as
     /// does the x-axis mirror, which no official source
     /// pins (DOC-20).
     custom_start: Option<MetafileCustomCap>,
@@ -6652,7 +6666,7 @@ impl MetafileCapCut {
             // the endpoint. An inset at or past the
             // height makes the cap not appear at all
             // (Microsoft Learn AdjustableArrowCap).
-            if let Some(MetafileCustomCap::Fill(polys)) = &self.custom {
+            if let Some(MetafileCustomCap::Fill(polys, _)) = &self.custom {
                 // Winding fill (Microsoft Learn
                 // CustomLineCap constructor), boundary
                 // inclusive like the arrow below.
@@ -6731,7 +6745,16 @@ impl MetafileCapCut {
         if self.local && dx.hypot(dy) > self.half + 1.0 {
             return false;
         }
-        dx * self.outward.0 + dy * self.outward.1 > 0.0 && !self.contains(dx, dy)
+        // A Default fill cap's BaseInset (device pixels
+        // here) moves the cut plane back from the
+        // endpoint: body pixels past the shortened line
+        // end paint only inside the fill path, leaving
+        // the inset gap where the path does not cover.
+        let inset = match &self.custom {
+            Some(MetafileCustomCap::Fill(_, inset)) => *inset,
+            _ => 0.0,
+        };
+        dx * self.outward.0 + dy * self.outward.1 > -inset && !self.contains(dx, dy)
     }
 
     fn reach(&self) -> i64 {
@@ -6739,7 +6762,7 @@ impl MetafileCapCut {
             Some(MetafileCustomCap::Arrow(width, height, inset)) => {
                 (width / 2.0).max(*height).max(inset.abs())
             }
-            Some(MetafileCustomCap::Fill(polys)) => polys
+            Some(MetafileCustomCap::Fill(polys, _)) => polys
                 .iter()
                 .flatten()
                 .map(|&(s, t)| s.abs().max(t.abs()))
@@ -9871,6 +9894,13 @@ fn rasterize_metafile_shape(
                         ),
                     ];
                     for (angle, cap, custom, start, at) in ends {
+                        if matches!(&custom, Some(MetafileCustomCap::Fill(_, inset)) if *inset > 0.0)
+                        {
+                            // Shortening an open arc by a
+                            // BaseInset is not reproduced
+                            // (see the style field doc).
+                            return None;
+                        }
                         if cap == 0
                             || !(paint.dash.is_empty()
                                 || dash_on(
@@ -11792,7 +11822,15 @@ impl EmfPlusState {
                             && inset.abs() <= 0x10000 as f64)
                             .then_some(Some(MetafileCustomCap::Arrow(w, h, inset)))
                     }
-                    Some(MetafileCustomCap::Fill(polys)) => {
+                    Some(MetafileCustomCap::Fill(polys, inset)) => {
+                        // The BaseInset is in pen widths,
+                        // like the cap coordinates, but
+                        // WidthScale was already folded
+                        // into the polygons only.
+                        let inset = inset * multiplier;
+                        if !inset.is_finite() || inset > 0x10000 as f64 {
+                            return None;
+                        }
                         let mut scaled = Vec::with_capacity(polys.len());
                         for poly in polys.iter() {
                             let mut points = Vec::with_capacity(poly.len());
@@ -11809,7 +11847,7 @@ impl EmfPlusState {
                             }
                             scaled.push(points);
                         }
-                        Some(Some(MetafileCustomCap::Fill(Arc::from(scaled))))
+                        Some(Some(MetafileCustomCap::Fill(Arc::from(scaled), inset)))
                     }
                 };
                 let custom_start = custom(custom_start)?;
@@ -14081,7 +14119,7 @@ impl EmfPlusState {
         // arrow, a Default stroke path (alone or with a
         // fill path, which GDI+ then ignores: Microsoft
         // Learn CustomLineCap constructor), no path, a
-        // non-flat BaseCap, a nonzero BaseInset -- fails
+        // non-flat BaseCap, a negative BaseInset -- fails
         // cleanly. A custom cap does not combine with a
         // non-centre alignment or a compound line in
         // this subset.
@@ -14157,7 +14195,8 @@ impl EmfPlusState {
                     if size < 56 || rd_u32(data, base + 8)? != 1 {
                         return None;
                     }
-                    if rd_u32(data, base + 12)? != 0 || emf_plus_f32(data, base + 16)? != 0.0 {
+                    let base_inset = emf_plus_f32(data, base + 16)?;
+                    if rd_u32(data, base + 12)? != 0 || !(0.0..=1.0e6).contains(&base_inset) {
                         return None; // BaseCap / BaseInset
                     }
                     let width_scale = emf_plus_f32(data, base + 36)?;
@@ -14270,7 +14309,7 @@ impl EmfPlusState {
                     if polys.is_empty() {
                         return None;
                     }
-                    MetafileCustomCap::Fill(Arc::from(polys))
+                    MetafileCustomCap::Fill(Arc::from(polys), base_inset)
                 }
                 _ => return None,
             };
@@ -14290,6 +14329,16 @@ impl EmfPlusState {
             // GDI+), or no LineStyle field at all.
             _ => Arc::default(),
         };
+        if !dash.is_empty()
+            && [&custom_start, &custom_end]
+                .iter()
+                .any(|cap| matches!(cap, Some(MetafileCustomCap::Fill(_, inset)) if *inset > 0.0))
+        {
+            // A BaseInset's line shortening against a
+            // dash pattern's phase is not reproduced
+            // (see the style field doc).
+            return None;
+        }
         if tip.is_some()
             && (!matches!(start_cap, 0 | 2) || !matches!(end_cap, 0 | 2) || dash_cap != 0)
         {
@@ -27412,10 +27461,19 @@ mod tests {
     /// filled winding regardless of the path fill mode),
     /// x to the right of travel, units pen widths
     /// scaled by WidthScale (Microsoft Learn
-    /// CustomLineCap.WidthScale). A stroke path (alone
-    /// or with a fill path, which GDI+ then ignores), no
-    /// path, a non-flat BaseCap, a nonzero BaseInset, a
-    /// bad WidthScale or hot spot, and a FillPathLength
+    /// CustomLineCap.WidthScale). A nonnegative
+    /// BaseInset -- the distance between the beginning
+    /// of the cap and the end of the line (Microsoft
+    /// Learn CustomLineCap.BaseInset), in pen widths
+    /// like the cap coordinates but not scaled by
+    /// WidthScale -- shortens the line by that much
+    /// while the cap stays anchored at the endpoint,
+    /// leaving a gap the fill path does not cover. A
+    /// stroke path (alone or with a fill path, which
+    /// GDI+ then ignores), no path, a non-flat BaseCap
+    /// (whose anchor beside the custom path no source
+    /// pins), a negative or hostile BaseInset, a bad
+    /// WidthScale or hot spot, and a FillPathLength
     /// not exactly filling the cap object stay
     /// unsupported: inert unused, failing drawn (AC27).
     #[test]
@@ -27589,6 +27647,54 @@ mod tests {
             (px(&img, 11, 4), px(&img, 13, 5), px(&img, 7, 4)),
             (red, red, red)
         );
+        // BaseInset 1 at pen width 2 shortens the line
+        // by 2: the body stops at x 8, x 9 is the gap,
+        // and the cap still paints from the endpoint
+        // x 10 eastward exactly as the baseline.
+        let img = pen_scene(0x1004, 2.0, &cap(1, 0, 1.0, 1.0, &triangle), true).unwrap();
+        assert_eq!(
+            (
+                px(&img, 8, 6),
+                px(&img, 9, 6),
+                px(&img, 9, 5),
+                px(&img, 11, 4),
+                px(&img, 13, 5)
+            ),
+            (red, green, green, red, red)
+        );
+        // A start cap's inset shortens from the start:
+        // the body begins at x 6, x 5 is the gap, and
+        // the cap still paints west of x 4.
+        let img = pen_scene(0x0802, 2.0, &cap(1, 0, 1.0, 1.0, &triangle), true).unwrap();
+        assert_eq!(
+            (
+                px(&img, 6, 6),
+                px(&img, 5, 6),
+                px(&img, 3, 4),
+                px(&img, 1, 5),
+                px(&img, 11, 6)
+            ),
+            (red, green, red, red, green)
+        );
+        // WidthScale does not scale the inset: scale 2
+        // on the half triangle with inset 1 still
+        // shortens by 2 (x 8 body, x 9 gap), not 4.
+        let img = pen_scene(0x1004, 2.0, &cap(1, 0, 1.0, 2.0, &half), true).unwrap();
+        assert_eq!(
+            (px(&img, 8, 6), px(&img, 9, 6), px(&img, 11, 4)),
+            (red, green, red)
+        );
+        // The pen width does: width 4, WidthScale 0.5
+        // (baseline cap) and inset 0.5 shortens by 2.
+        let img = pen_scene(0x1004, 4.0, &cap(1, 0, 0.5, 0.5, &triangle), true).unwrap();
+        assert_eq!(
+            (px(&img, 8, 6), px(&img, 9, 6), px(&img, 11, 4)),
+            (red, green, red)
+        );
+        // A fractional inset under half a pixel of
+        // shortening (0.25 x width 2) leaves x 9 body.
+        let img = pen_scene(0x1004, 2.0, &cap(1, 0, 0.25, 1.0, &triangle), true).unwrap();
+        assert_eq!((px(&img, 9, 6), px(&img, 11, 4)), (red, red));
         // Winding fill regardless of the path fill mode
         // (flags 0, alternate): a nested same-orientation
         // subpath is not a hole.
@@ -27614,8 +27720,12 @@ mod tests {
             ("unknown flag", cap(5, 0, 0.0, 1.0, &triangle)),
             ("square base cap", cap(1, 1, 0.0, 1.0, &triangle)),
             ("round base cap", cap(1, 2, 0.0, 1.0, &triangle)),
-            ("base inset", cap(1, 0, 1.0, 1.0, &triangle)),
+            ("triangle base cap", cap(1, 3, 0.0, 1.0, &triangle)),
+            ("anchor base cap", cap(1, 0x11, 0.0, 1.0, &triangle)),
+            ("custom base cap", cap(1, 0xFF, 0.0, 1.0, &triangle)),
             ("base inset negative", cap(1, 0, -0.5, 1.0, &triangle)),
+            ("base inset NaN", cap(1, 0, f32::NAN, 1.0, &triangle)),
+            ("base inset huge", cap(1, 0, 1.0e7, 1.0, &triangle)),
             ("width scale zero", cap(1, 0, 0.0, 0.0, &triangle)),
             ("width scale negative", cap(1, 0, 0.0, -1.0, &triangle)),
             ("width scale NaN", cap(1, 0, 0.0, f32::NAN, &triangle)),
