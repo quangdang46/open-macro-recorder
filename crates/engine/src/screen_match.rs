@@ -11317,8 +11317,8 @@ struct EmfPlusState {
     /// PageUnit was outside UnitType (2.1.1.32): the
     /// begin is a failed GDI+ call and pushes no
     /// container, so each matching EndContainer is
-    /// inert instead of unknown. A multiset, because
-    /// repeated failed begins may reuse an id.
+    /// inert. A multiset, because repeated failed
+    /// begins may reuse an id.
     failed_containers: Vec<u32>,
     /// Effect defined by the most recent
     /// EmfPlusSerializableObject record, if any; not
@@ -15331,7 +15331,14 @@ impl EmfPlusState {
                 // StackIndex alone; Flags are not used and
                 // MUST be ignored. Save and container blocks
                 // share the stack, so restoring either discards
-                // every block pushed after it.
+                // every block pushed after it. A repeated Save
+                // index replaces the earlier block. Restore
+                // naming no open save -- never saved, already
+                // restored, discarded by an outer restore or
+                // EndContainer, or an open container's index --
+                // is a failed Graphics::Restore call: it has
+                // no effect, the current state and stack stay
+                // in force, and playback continues.
                 0x4025 => {
                     if body.len() != 4 {
                         return None;
@@ -15349,13 +15356,14 @@ impl EmfPlusState {
                         return None;
                     }
                     let id = rd_u32(body, 0)?;
-                    let pos = self.saved.iter().position(
+                    if let Some(pos) = self.saved.iter().position(
                         |saved| matches!(saved, EmfPlusSaved::Save(saved_id, _) if *saved_id == id),
-                    )?;
-                    if let EmfPlusSaved::Save(_, levels) = &self.saved[pos] {
-                        self.levels = levels.clone();
+                    ) {
+                        if let EmfPlusSaved::Save(_, levels) = &self.saved[pos] {
+                            self.levels = levels.clone();
+                        }
+                        self.saved.truncate(pos);
                     }
-                    self.saved.truncate(pos);
                 }
                 // EmfPlusBeginContainer (2.3.7.1): DestRect,
                 // SrcRect, StackIndex (DataSize MUST be
@@ -15442,7 +15450,11 @@ impl EmfPlusState {
                 // of the container to close (DataSize MUST
                 // be 4); flags must be ignored.
                 // Restores the levels from before it opened
-                // and discards blocks pushed inside it.
+                // and discards blocks pushed inside it. An
+                // index naming no open container is a failed
+                // Graphics::EndContainer call, like a failed
+                // Restore: no effect, state and stack stay
+                // in force, playback continues.
                 0x4029 => {
                     if body.len() != 4 {
                         return None;
@@ -15461,13 +15473,18 @@ impl EmfPlusState {
                         // invalid PageUnit and pushed
                         // nothing, so this end is inert
                         // and discards no save or container
-                        // opened inside the failed pair.
+                        // opened inside the failed pair. An
+                        // end with no begin at all is the
+                        // same failed call, minus the entry
+                        // to consume.
                         None => {
-                            let pos = self
+                            if let Some(pos) = self
                                 .failed_containers
                                 .iter()
-                                .position(|failed_id| *failed_id == id)?;
-                            self.failed_containers.remove(pos);
+                                .position(|failed_id| *failed_id == id)
+                            {
+                                self.failed_containers.remove(pos);
+                            }
                         }
                     }
                 }
@@ -44184,9 +44201,10 @@ mod tests {
     /// discards saves made inside it. FillPolygon has no
     /// winding flag in MS-EMFPLUS (S/C/P only; the rest is
     /// reserved and must be ignored), so it always fills
-    /// alternate. Unknown/duplicate container ids, a
-    /// zero-size SrcRect, and restoring a discarded save fail
-    /// cleanly.
+    /// alternate. A duplicate open container id and a
+    /// zero-size SrcRect fail cleanly; unknown Restore /
+    /// EndContainer indexes are failed calls that keep the
+    /// current state (the save/restore boundary fixture).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_container() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -44314,29 +44332,264 @@ mod tests {
         stream.extend_from_slice(&plus(0x400C, 0xA000, &polygon));
         let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
         assert_eq!(px(&decoded, 1, 1), red);
-        // Malformed container use fails cleanly: ending an
-        // unknown or already-ended container, a zero-size
-        // SrcRect, a duplicate nested id, and restoring a
-        // save that EndContainer discarded.
-        let mut discarded_save = base();
-        discarded_save.extend_from_slice(&begin_no_params(9));
-        discarded_save.extend_from_slice(&plus(0x4025, 0, &dwords(&[2]))); // Save id 2
-        discarded_save.extend_from_slice(&end(9));
-        discarded_save.extend_from_slice(&plus(0x4026, 0, &dwords(&[2]))); // Restore id 2
-        for bad in [
-            end(1),
-            begin(2, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0], 5),
-        ] {
-            let mut stream = base();
-            stream.extend_from_slice(&bad);
-            stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 1, 1]));
-            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
-        }
+        // Malformed container use fails cleanly: a
+        // zero-size SrcRect and a duplicate nested id.
+        // (Ending an unknown container and restoring a
+        // save EndContainer discarded are failed calls
+        // that keep the state; the save/restore boundary
+        // fixture pins those.)
+        let mut stream = base();
+        stream.extend_from_slice(&begin(2, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0], 5));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 1, 1]));
+        assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         let mut stream = base();
         stream.extend_from_slice(&begin_no_params(9));
         stream.extend_from_slice(&begin_no_params(9));
         assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
-        assert!(decode_to_rgb24(&wrap_emf(&comment(&discarded_save))).is_none());
+    }
+
+    /// EMF+ Save/Restore stack-index boundaries (ENG-4):
+    /// EmfPlusSave (MS-EMFPLUS 2.3.7.5, 0x4025),
+    /// EmfPlusRestore (2.3.7.4, 0x4026) and
+    /// EmfPlusEndContainer (2.3.7.3, 0x4029) carry only a
+    /// StackIndex (DataSize MUST be 4, flags MUST be
+    /// ignored). Graphics::Restore and
+    /// Graphics::EndContainer return a Status: restoring
+    /// an identifier that is no longer on the shared
+    /// Save/container stack -- never saved, already
+    /// restored/ended, discarded by restoring an outer
+    /// block, or naming the other kind of block -- fails
+    /// with no effect, the current state and stack stay
+    /// in force, and playback continues (Microsoft Learn,
+    /// Graphics::Restore: the attempt to restore a lost
+    /// state "fails", "has no effect", and the object
+    /// "is still in" the previously restored state).
+    /// A repeated EmfPlusSave index replaces the earlier
+    /// block, so Restore returns to the most recent save
+    /// under that index. A body of the wrong size is
+    /// still malformed, whatever the index. A duplicate
+    /// open container index stays fail-clean (the
+    /// container fixture pins it): GDI+ always mints a
+    /// fresh identifier, so the spec does not say what
+    /// playback does with a reused one. SetRenderingOrigin
+    /// (2.3.6.6, 0x401D) X/Y are signed 32-bit values with
+    /// no invalid value; extreme origins anchor the hatch
+    /// pattern by their value modulo the 8-pixel cell.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_save_restore_boundaries() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        // FillRects, inline ARGB, one compressed rect.
+        let fill = |color: u32, rect: [i16; 4]| {
+            let mut data = dwords(&[color, 1]);
+            for n in rect {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, 0xC000, &data)
+        };
+        let save = |id: u32| plus(0x4025, 0xFFFF, &dwords(&[id]));
+        let restore = |id: u32| plus(0x4026, 0xFFFF, &dwords(&[id]));
+        let begin_no_params = |id: u32| plus(0x4028, 0xFFFF, &dwords(&[id]));
+        let end = |id: u32| plus(0x4029, 0xFFFF, &dwords(&[id]));
+        // SetWorldTransform to a pure x translation.
+        let shift = |x: f32| plus(0x402A, 0, &floats(&[1.0, 0.0, 0.0, 1.0, x, 0.0]));
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green, blue, white) = ([200, 0, 0], [0, 200, 0], [0, 0, 200], [255, 255, 255]);
+        // Unknown Restore keeps the current state and the
+        // stack: the fill still lands at x = 2, Restore 7
+        // still finds its save, and restoring 7 a second
+        // time is likewise inert.
+        let img = scene(&[
+            shift(1.0),
+            save(7),
+            shift(2.0),
+            restore(99),
+            fill(0xFFC8_0000, [0, 0, 1, 1]),
+            restore(7),
+            fill(0xFF00_00C8, [0, 1, 1, 1]),
+            restore(7),
+            fill(0xFF00_C800, [0, 2, 1, 1]),
+        ])
+        .expect("unknown restore is a failed call");
+        assert_eq!(px(&img, 2, 0), red);
+        assert_eq!(px(&img, 1, 0), white);
+        assert_eq!(px(&img, 1, 1), blue);
+        assert_eq!(px(&img, 2, 1), white);
+        assert_eq!(px(&img, 1, 2), green);
+        assert_eq!(px(&img, 0, 2), white);
+        // The Microsoft Learn example: restoring the outer
+        // save discards the inner one, and restoring the
+        // lost inner save afterwards has no effect.
+        let img = scene(&[
+            save(1),
+            shift(1.0),
+            save(2),
+            shift(3.0),
+            restore(1),
+            restore(2),
+            fill(0xFFC8_0000, [0, 0, 1, 1]),
+        ])
+        .expect("discarded restore is a failed call");
+        assert_eq!(px(&img, 0, 0), red);
+        assert_eq!(px(&img, 1, 0), white);
+        assert_eq!(px(&img, 3, 0), white);
+        // A save discarded by EndContainer is likewise a
+        // failed Restore, not a malformed metafile.
+        let img = scene(&[
+            shift(1.0),
+            begin_no_params(9),
+            shift(2.0),
+            save(2),
+            end(9),
+            restore(2),
+            fill(0xFFC8_0000, [0, 0, 1, 1]),
+        ])
+        .expect("save discarded by end container");
+        assert_eq!(px(&img, 1, 0), red);
+        assert_eq!(px(&img, 2, 0), white);
+        // Restore naming an open container does not close
+        // it; the matching EndContainer still does.
+        let img = scene(&[
+            begin_no_params(9),
+            shift(2.0),
+            restore(9),
+            fill(0xFFC8_0000, [0, 0, 1, 1]),
+            end(9),
+            fill(0xFF00_00C8, [0, 1, 1, 1]),
+        ])
+        .expect("restore of container index is inert");
+        assert_eq!(px(&img, 2, 0), red);
+        assert_eq!(px(&img, 0, 0), white);
+        assert_eq!(px(&img, 0, 1), blue);
+        assert_eq!(px(&img, 2, 1), white);
+        // Unknown EndContainer keeps the current state and
+        // the stack, and EndContainer naming an open save
+        // neither restores nor discards it.
+        let img = scene(&[
+            shift(1.0),
+            save(8),
+            shift(2.0),
+            end(99),
+            end(8),
+            fill(0xFFC8_0000, [0, 0, 1, 1]),
+            restore(8),
+            fill(0xFF00_00C8, [0, 1, 1, 1]),
+            end(8),
+            fill(0xFF00_C800, [0, 2, 1, 1]),
+        ])
+        .expect("unknown end container is a failed call");
+        assert_eq!(px(&img, 2, 0), red);
+        assert_eq!(px(&img, 1, 0), white);
+        assert_eq!(px(&img, 1, 1), blue);
+        assert_eq!(px(&img, 2, 1), white);
+        assert_eq!(px(&img, 1, 2), green);
+        assert_eq!(px(&img, 0, 2), white);
+        // A repeated Save index replaces the earlier block:
+        // Restore returns to the second save (x = 2), and a
+        // second Restore of the same index is inert.
+        let img = scene(&[
+            shift(1.0),
+            save(5),
+            shift(2.0),
+            save(5),
+            shift(3.0),
+            restore(5),
+            fill(0xFFC8_0000, [0, 0, 1, 1]),
+            restore(5),
+            fill(0xFF00_00C8, [0, 1, 1, 1]),
+        ])
+        .expect("duplicate save index replaces");
+        assert_eq!(px(&img, 2, 0), red);
+        assert_eq!(px(&img, 1, 0), white);
+        assert_eq!(px(&img, 3, 0), white);
+        assert_eq!(px(&img, 2, 1), blue);
+        assert_eq!(px(&img, 1, 1), white);
+        // A wrong-size body is malformed even when the
+        // index would not have matched anything.
+        for bad in [
+            plus(0x4025, 0, &dwords(&[1, 2])),
+            plus(0x4026, 0, &dwords(&[99, 2])),
+            plus(0x4026, 0, &[]),
+            plus(0x4029, 0, &dwords(&[99, 2])),
+            plus(0x4029, 0, &[]),
+        ] {
+            assert!(scene(&[bad, fill(0xFFC8_0000, [0, 0, 1, 1])]).is_none());
+        }
+        // SetRenderingOrigin extremes: (i32::MIN, i32::MAX)
+        // anchors a LargeGrid hatch exactly as (0, 7) does
+        // (the values modulo the 8-pixel cell), flags are
+        // ignored, and (-1, -1) anchors as (7, 7). Both
+        // differ from the default (0, 0) anchoring.
+        let hatch = plus(
+            0x4008,
+            0x0100,
+            &dwords(&[0xDBC0_1002, 1, 4, 0xFF00_0000, 0xFFFF_FFFF]),
+        );
+        let hatch_fill = {
+            let mut data = dwords(&[0, 1]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+            plus(0x400A, 0, &data)
+        };
+        let origin_scene = |flags: u16, x: u32, y: u32| {
+            scene(&[
+                hatch.clone(),
+                plus(0x401D, flags, &dwords(&[x, y])),
+                hatch_fill.clone(),
+            ])
+            .expect("rendering origin scene")
+        };
+        let extreme = origin_scene(0xFFFF, i32::MIN as u32, i32::MAX as u32);
+        assert_eq!(extreme.rgb24, origin_scene(0, 0, 7).rgb24);
+        assert_ne!(extreme.rgb24, origin_scene(0, 0, 0).rgb24);
+        assert_eq!(px(&extreme, 0, 0), [0, 0, 0]);
+        assert_eq!(px(&extreme, 1, 0), white);
+        let negative = origin_scene(0xFFFF, (-1i32) as u32, (-1i32) as u32);
+        assert_eq!(negative.rgb24, origin_scene(0, 7, 7).rgb24);
+        assert_ne!(negative.rgb24, origin_scene(0, 0, 0).rgb24);
     }
 
     /// EMF+ page-unit boundaries (ENG-4): UnitType
