@@ -12228,21 +12228,29 @@ impl EmfPlusState {
         Some(MetafileGeom::Polygons(vec![poly]))
     }
 
-    /// One SetClipRect rectangle in device coordinates.
-    /// Unlike drawing geometry, a clip rect is not
-    /// rejected for leaving the hostile-record coordinate
-    /// cap: a huge finite rect is a valid GDI+ clip, so
-    /// device coordinates clamp to +/-2^40 (far past any
-    /// canvas, and small enough that a later OffsetClip
-    /// at its +/-2^62 clamp still adds and subtracts
-    /// exactly). A negative width or height is an empty
-    /// rectangle, sheared or not. `None` only when the
-    /// device rect is NaN (opposing infinities under a
-    /// huge transform), which the caller treats as a
-    /// failed SetClip call keeping the previous clip.
+    /// One SetClipRect / region-node rectangle in device
+    /// coordinates. Unlike drawing geometry, a clip rect
+    /// is not rejected for leaving the hostile-record
+    /// coordinate cap: a huge finite rect is a valid
+    /// GDI+ clip/region, so device coordinates clamp to
+    /// +/-2^40 (far past any canvas, and small enough
+    /// that a later OffsetClip at its +/-2^62 clamp
+    /// still adds and subtracts exactly). A negative
+    /// width or height is an empty rectangle, sheared
+    /// or not; a mirroring transform maps a positive
+    /// rect to the mirrored device span. `None` when
+    /// the rect itself is non-finite or the device rect
+    /// is NaN (opposing infinities under a huge
+    /// transform): the SetClipRect caller treats that
+    /// as a failed call keeping the previous clip,
+    /// while a region rect node makes its object
+    /// invalid, failing cleanly when named.
     fn clip_rect(m: [f64; 6], rect: (f64, f64, f64, f64)) -> Option<MetafileClip> {
         const CAP: f64 = (1i64 << 40) as f64;
         let (x, y, w, h) = rect;
+        if ![x, y, w, h].iter().all(|v| v.is_finite()) {
+            return None;
+        }
         if w < 0.0 || h < 0.0 {
             return Some(MetafileClip::Rects(Vec::new()));
         }
@@ -12257,7 +12265,14 @@ impl EmfPlusState {
                 return None;
             }
             let [l, t, r, b] = edges.map(|v| v.clamp(-CAP, CAP).round() as i64);
-            return Some(MetafileClip::Rects(vec![(l, t, r, b)]));
+            // A mirroring scale swaps the edges; the
+            // covered span is the same either way.
+            return Some(MetafileClip::Rects(vec![(
+                l.min(r),
+                t.min(b),
+                l.max(r),
+                t.max(b),
+            )]));
         }
         // Sheared/rotated: box-clip the corner polygon
         // (Sutherland-Hodgman) so the stored points stay
@@ -12685,9 +12700,15 @@ impl EmfPlusState {
 
     /// Device-space clip predicate of the region object
     /// named by a FillRegion/SetClipRegion record's low flag
-    /// byte, under transform `m`. Rect nodes convert like
-    /// SetClipRect (rotated/sheared ones become polygons);
-    /// combine nodes fold through the same And/Or/Not
+    /// byte, under transform `m`. Rect nodes convert
+    /// exactly like SetClipRect via `clip_rect` (huge
+    /// finite rects clamp instead of hitting the
+    /// drawing-geometry cap, negative sizes are empty,
+    /// rotated/sheared ones become polygons, and a
+    /// non-finite rect makes the object invalid, so
+    /// naming it fails cleanly while leaving it unused
+    /// is inert); combine nodes fold through the same
+    /// And/Or/Not
     /// algebra as `combine_clip` (Exclude is left minus
     /// right, Complement right minus left); a path node
     /// converts to its filled area like SetClipPath. An
@@ -12709,11 +12730,7 @@ impl EmfPlusState {
             let not = |a: MetafileClip| MetafileClip::Not(Box::new(a));
             Some(match node {
                 EmfPlusRegionNode::Rect(x, y, w, h) => {
-                    match EmfPlusState::rect_geom(m, (*x, *y, *w, *h), false)? {
-                        MetafileGeom::Rect(l, t, r, b) => MetafileClip::Rects(vec![(l, t, r, b)]),
-                        MetafileGeom::Polygons(polys) => MetafileClip::Polys(polys),
-                        _ => return None,
-                    }
+                    EmfPlusState::clip_rect(m, (*x, *y, *w, *h))?
                 }
                 EmfPlusRegionNode::Path {
                     points,
@@ -41057,6 +41074,323 @@ mod tests {
         ] {
             assert!(scene(&[base_clip.clone(), bad, fill_all.clone()]).is_none());
         }
+    }
+
+    /// EMF+ region rect-node boundaries (ENG-4,
+    /// MS-EMFPLUS 2.2.2.40 EmfPlusRegionNode rect terminal
+    /// carrying an EmfPlusRectF 2.2.2.39, used by
+    /// EmfPlusFillRegion 2.3.4.21 / EmfPlusSetClipRegion
+    /// 2.3.1.5): the rect lives inside a graphics-object
+    /// definition, so a non-finite component makes the
+    /// region object itself invalid -- inert while unused
+    /// and failing cleanly when FillRegion/SetClipRegion
+    /// names it, like an invalid RegionNodeDataType
+    /// combine op -- not a failed SetClip call keeping
+    /// the previous clip the way a non-finite
+    /// EmfPlusSetClipRect rect (a record argument) is.
+    /// A huge finite rect is a valid region: covering
+    /// the canvas it fills/clips everywhere, entirely
+    /// off-canvas it fills/clips nothing, and combine
+    /// nodes fold it like any rect. A negative or zero
+    /// width/height is an empty rectangle
+    /// (RectangleF.IsEmpty), axis-aligned or sheared
+    /// alike -- never the mirrored span. Under a
+    /// mirroring world transform a positive rect covers
+    /// the mirrored device span, as SetClipRect does.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_region_rect_boundaries() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let region = |id: u16, count: u32, nodes: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, count]);
+            data.extend_from_slice(nodes);
+            plus(0x4008, 0x0400 | id, &data)
+        };
+        let rect_node = |rect: [f32; 4]| {
+            let mut v = dwords(&[0x1000_0000]);
+            v.extend_from_slice(&floats(&rect));
+            v
+        };
+        let combine_node = |op: u32, left: &[u8], right: &[u8]| {
+            let mut v = dwords(&[op]);
+            v.extend_from_slice(left);
+            v.extend_from_slice(right);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        let mut fill_data = dwords(&[0xFFC8_0000, 1]);
+        for n in [0i16, 0, 4, 3] {
+            fill_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let fill_all = plus(0x400A, 0xC000, &fill_data);
+        let fill_region = plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8]));
+        let clip_region = |mode: u16| plus(0x4034, (mode << 8) | 2, &[]);
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, blue, white) = ([200, 0, 0], [0, 0, 200], [255, 255, 255]);
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // Non-finite in any component: inert unused,
+        // failing cleanly when named, never consulted by
+        // a SetClipRegion whose own CombineMode is
+        // invalid, and replaced by a valid redefinition.
+        for rect in [
+            [f32::NAN, 0.0, 2.0, 3.0],
+            [0.0, f32::INFINITY, 2.0, 3.0],
+            [0.0, 0.0, f32::NEG_INFINITY, 3.0],
+            [0.0, 0.0, 2.0, f32::NAN],
+            [f32::INFINITY, f32::NAN, f32::INFINITY, f32::NAN],
+        ] {
+            let bad = region(2, 0, &rect_node(rect));
+            let img = scene(&[bad.clone(), fill_all.clone()])
+                .unwrap_or_else(|| panic!("non-finite region rect {rect:?} unused inert"));
+            assert_eq!(px(&img, 0, 0), red, "rect {rect:?} unused NW");
+            assert_eq!(px(&img, 3, 2), red, "rect {rect:?} unused SE");
+            for use_record in [fill_region.clone(), clip_region(0)] {
+                assert!(
+                    scene(&[bad.clone(), use_record, fill_all.clone()]).is_none(),
+                    "rect {rect:?} used"
+                );
+            }
+            // Base clip columns 0..3; invalid mode 6 keeps
+            // it and never consults the invalid region.
+            let img = scene(&[
+                bad.clone(),
+                plus(0x4032, 0, &floats(&[0.0, 0.0, 3.0, 3.0])),
+                clip_region(6),
+                fill_all.clone(),
+            ])
+            .unwrap_or_else(|| panic!("rect {rect:?} invalid mode failed call"));
+            assert_eq!(px(&img, 2, 2), red, "rect {rect:?} kept clip");
+            assert_eq!(px(&img, 3, 0), white, "rect {rect:?} kept clip NE");
+            let img = scene(&[
+                bad,
+                region(2, 0, &rect_node([0.0, 0.0, 2.0, 3.0])),
+                fill_region.clone(),
+            ])
+            .unwrap_or_else(|| panic!("rect {rect:?} redefined"));
+            assert_eq!(px(&img, 1, 2), blue, "rect {rect:?} redefined SW");
+            assert_eq!(px(&img, 3, 0), white, "rect {rect:?} redefined NE");
+        }
+        // A non-finite rect nested in a combine node
+        // invalidates the whole object the same way.
+        let bad = region(
+            2,
+            2,
+            &combine_node(
+                2,
+                &rect_node([0.0, 0.0, 1.0, 3.0]),
+                &rect_node([f32::NAN, 0.0, 1.0, 1.0]),
+            ),
+        );
+        let img = scene(&[bad.clone(), fill_all.clone()]).unwrap();
+        assert_eq!(px(&img, 3, 2), red);
+        assert!(scene(&[bad, fill_region.clone()]).is_none());
+        // Huge finite rects: covering fills/clips
+        // everywhere; off-canvas on either axis or side
+        // fills/clips nothing.
+        let covering = region(2, 0, &rect_node([-1.0e30, -1.0e30, 2.0e30, 2.0e30]));
+        let img = scene(&[covering.clone(), fill_region.clone()])
+            .unwrap_or_else(|| panic!("huge covering region fill"));
+        assert_eq!(px(&img, 0, 0), blue);
+        assert_eq!(px(&img, 3, 2), blue);
+        let img = scene(&[covering.clone(), clip_region(0), fill_all.clone()])
+            .unwrap_or_else(|| panic!("huge covering region clip"));
+        assert_eq!(px(&img, 0, 0), red);
+        assert_eq!(px(&img, 3, 2), red);
+        for rect in [
+            [1.0e30, 0.0, 1.0e30, 3.0],
+            [-2.0e30, 0.0, 1.0e30, 3.0],
+            [0.0, 1.0e30, 4.0, 1.0e30],
+            [0.0, -2.0e30, 4.0, 1.0e30],
+            [f32::MAX, f32::MAX, f32::MAX, f32::MAX],
+        ] {
+            let off = region(2, 0, &rect_node(rect));
+            let img = scene(&[off.clone(), fill_region.clone()])
+                .unwrap_or_else(|| panic!("huge off-canvas region fill {rect:?}"));
+            assert_eq!(px(&img, 0, 0), white, "rect {rect:?} fill NW");
+            assert_eq!(px(&img, 3, 2), white, "rect {rect:?} fill SE");
+            let img = scene(&[off, clip_region(0), fill_all.clone()])
+                .unwrap_or_else(|| panic!("huge off-canvas region clip {rect:?}"));
+            assert_eq!(px(&img, 2, 1), white, "rect {rect:?} clip centre");
+        }
+        // A moderately huge origin (past the drawing
+        // geometry cap) clips off-canvas, and OffsetClip
+        // brings it back pixel-exactly (columns 0..3,
+        // rows 0..2).
+        let far = region(2, 0, &rect_node([2.0e7, 0.0, 3.0, 2.0]));
+        let img = scene(&[far.clone(), clip_region(0), fill_all.clone()]).unwrap();
+        assert_eq!(px(&img, 2, 1), white);
+        let img = scene(&[
+            far,
+            clip_region(0),
+            plus(0x4035, 0, &floats(&[-2.0e7, 0.0])),
+            fill_all.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 2, 1), red);
+        assert_eq!(px(&img, 3, 0), white);
+        assert_eq!(px(&img, 0, 2), white);
+        // Combine nodes fold huge rects: And(covering,
+        // left half) is the left half; Or(off-canvas,
+        // top-right pixel) is that pixel alone.
+        let img = scene(&[
+            region(
+                2,
+                2,
+                &combine_node(
+                    1,
+                    &rect_node([-1.0e30, -1.0e30, 2.0e30, 2.0e30]),
+                    &rect_node([0.0, 0.0, 2.0, 3.0]),
+                ),
+            ),
+            fill_region.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 1, 2), blue);
+        assert_eq!(px(&img, 2, 0), white);
+        let img = scene(&[
+            region(
+                2,
+                2,
+                &combine_node(
+                    2,
+                    &rect_node([1.0e30, 0.0, 1.0e30, 3.0]),
+                    &rect_node([3.0, 0.0, 1.0, 1.0]),
+                ),
+            ),
+            fill_region.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 3, 0), blue);
+        assert_eq!(px(&img, 3, 1), white);
+        assert_eq!(px(&img, 0, 0), white);
+        // Negative or zero width/height is an empty
+        // region, and folds as empty in combine nodes:
+        // Exclude(left half, negative) stays the left
+        // half; Or(negative, top-right pixel) is the
+        // pixel alone.
+        for rect in [
+            [3.0, 0.0, -2.0, 2.0],
+            [0.0, 2.0, 3.0, -2.0],
+            [0.0, 0.0, 0.0, 2.0],
+            [0.0, 0.0, 3.0, 0.0],
+        ] {
+            let empty = region(2, 0, &rect_node(rect));
+            let img = scene(&[empty.clone(), fill_region.clone()])
+                .unwrap_or_else(|| panic!("empty region fill {rect:?}"));
+            assert_eq!(px(&img, 1, 0), white, "rect {rect:?} fill");
+            assert_eq!(px(&img, 2, 1), white, "rect {rect:?} fill centre");
+            let img = scene(&[empty, clip_region(0), fill_all.clone()])
+                .unwrap_or_else(|| panic!("empty region clip {rect:?}"));
+            assert_eq!(px(&img, 1, 1), white, "rect {rect:?} clip");
+        }
+        let img = scene(&[
+            region(
+                2,
+                2,
+                &combine_node(
+                    4,
+                    &rect_node([0.0, 0.0, 2.0, 3.0]),
+                    &rect_node([3.0, 0.0, -2.0, 3.0]),
+                ),
+            ),
+            fill_region.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 1, 2), blue);
+        assert_eq!(px(&img, 2, 0), white);
+        // Under a shear the same rules hold: a huge rect
+        // covering the canvas fills everywhere, and a
+        // negative-width rect is empty rather than a
+        // polygon over the mirrored span.
+        let shear = plus(0x402A, 0, &floats(&[1.0, 0.0, 1.0, 1.0, 0.0, 0.0]));
+        let reset = plus(0x402B, 0, &[]);
+        let img = scene(&[
+            region(2, 0, &rect_node([-1.0e30, -1.0, 2.0e30, 5.0])),
+            shear.clone(),
+            fill_region.clone(),
+        ])
+        .unwrap_or_else(|| panic!("sheared huge covering region"));
+        assert_eq!(px(&img, 0, 0), blue);
+        assert_eq!(px(&img, 3, 2), blue);
+        let img = scene(&[
+            region(2, 0, &rect_node([3.0, 0.0, -2.0, 2.0])),
+            shear,
+            fill_region.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 1, 0), white);
+        assert_eq!(px(&img, 2, 1), white);
+        // A mirroring world transform maps a positive
+        // rect to the mirrored device span (columns
+        // 2..4), for FillRegion, SetClipRegion, and
+        // SetClipRect alike.
+        let mirror = plus(0x402A, 0, &floats(&[-1.0, 0.0, 0.0, 1.0, 4.0, 0.0]));
+        let left = region(2, 0, &rect_node([0.0, 0.0, 2.0, 3.0]));
+        let img = scene(&[left.clone(), mirror.clone(), fill_region.clone()]).unwrap();
+        assert_eq!(px(&img, 3, 2), blue, "mirrored fill SE");
+        assert_eq!(px(&img, 2, 0), blue, "mirrored fill N");
+        assert_eq!(px(&img, 1, 0), white, "mirrored fill W");
+        let img = scene(&[
+            left,
+            mirror.clone(),
+            clip_region(0),
+            reset.clone(),
+            fill_all.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 3, 2), red, "mirrored region clip SE");
+        assert_eq!(px(&img, 1, 0), white, "mirrored region clip W");
+        let img = scene(&[
+            mirror,
+            plus(0x4032, 0, &floats(&[0.0, 0.0, 2.0, 3.0])),
+            reset,
+            fill_all.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 3, 2), red, "mirrored clip rect SE");
+        assert_eq!(px(&img, 1, 0), white, "mirrored clip rect W");
     }
 
     /// EMF+ property enum boundaries (ENG-4, MS-EMFPLUS
