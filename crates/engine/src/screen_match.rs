@@ -15282,29 +15282,37 @@ impl EmfPlusState {
                 }
                 // Property records (MS-EMFPLUS 2.3.6.1-
                 // 2.3.6.5, 2.3.6.7-2.3.6.8): the mode rides
-                // in Flags and DataSize MUST be 0, so any
-                // body bytes are malformed. Anti-alias,
-                // text hint/contrast, pixel offset and
-                // compositing quality are accepted (see the
-                // subset note); compositing mode must be
-                // SourceOver (0) or SourceCopy (1) and is
-                // tracked, as it decides whether an alpha
-                // solid colour blends or overwrites, and
-                // interpolation mode is tracked, as
-                // DrawImage sampling is nearest only.
+                // in Flags (the low byte, TextContrast in
+                // the low 12 bits, AntiAliasMode as a
+                // 7-bit SmoothingMode over the A bit; the
+                // reserved X bits MUST be ignored) and
+                // DataSize MUST be 0, so any body bytes
+                // are malformed. Anti-alias, text
+                // hint/contrast, pixel offset and
+                // compositing quality are accepted inert
+                // (see the subset note); compositing mode
+                // (SourceOver 0 / SourceCopy 1) is tracked,
+                // as it decides whether an alpha solid
+                // colour blends or overwrites, and
+                // interpolation mode (0..=7) is tracked,
+                // as DrawImage sampling is nearest only.
+                // A value outside its enumeration
+                // (SmoothingMode/TextRenderingHint 0..=5,
+                // TextContrast 1000..=2200, PixelOffsetMode
+                // 0..=4, CompositingQuality 1..=5) is a
+                // failed setter, not a malformed record:
+                // playback continues with the previous
+                // state, as a GDI+ Graphics setter
+                // returning InvalidParameter leaves the
+                // property unchanged.
                 0x401E..=0x4024 => {
                     if !body.is_empty() {
                         return None;
                     }
-                    if kind == 0x4023 {
-                        if flags & 0xFF > 1 {
-                            return None;
-                        }
+                    if kind == 0x4023 && flags & 0xFF <= 1 {
                         self.graphics_mut().compositing_copy = flags & 0xFF == 1;
                     }
-                    // EmfPlusSetInterpolationMode: tracked,
-                    // as DrawImage sampling is nearest only.
-                    if kind == 0x4021 {
+                    if kind == 0x4021 && flags & 0xFF <= 7 {
                         self.graphics_mut().interpolation = Some(flags as u32 & 0xFF);
                     }
                 }
@@ -40167,6 +40175,197 @@ mod tests {
                 "kind {kind:#x}"
             );
         }
+    }
+
+    /// EMF+ property enum boundaries (ENG-4, MS-EMFPLUS
+    /// 2.3.6.1-2.3.6.5, 2.3.6.7-2.3.6.8): the mode rides
+    /// in the low flag byte (TextContrast in the low 12
+    /// bits, AntiAliasMode as a 7-bit SmoothingMode over
+    /// the A bit) and the reserved X bits MUST be
+    /// ignored. Valid ranges are SmoothingMode 0..=5,
+    /// TextRenderingHint 0..=5, TextContrast
+    /// 1000..=2200, InterpolationMode 0..=7,
+    /// PixelOffsetMode 0..=4, CompositingMode 0..=1 and
+    /// CompositingQuality 1..=5 (0 is not a member). A
+    /// value outside its enumeration is a failed setter:
+    /// playback continues with the previous state, as a
+    /// GDI+ Graphics setter returning InvalidParameter
+    /// leaves the property unchanged -- it does not
+    /// reject the whole metafile. That is observable for
+    /// the two tracked modes: an invalid
+    /// SetCompositingMode keeps SourceOver/SourceCopy,
+    /// and an invalid SetInterpolationMode keeps the
+    /// previous mode (NearestNeighbor still draws, a
+    /// non-nearest mode still fails the draw cleanly).
+    /// The other five are inert in this subset, so their
+    /// boundary and invalid values alike are accepted
+    /// and the fill after them paints.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_property_enum_boundaries() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF])); // white
+        let fill = |color: u32, rect: [i16; 4]| {
+            let mut data = dwords(&[color, 1]);
+            for n in rect {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, 0xC000, &data) // FillRects, inline ARGB, compressed
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, white) = ([200, 0, 0], [255, 255, 255]);
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // Inert modes: valid extremes, the first invalid
+        // value past each range (and 0 for
+        // CompositingQuality, whose enumeration starts at
+        // 1), a far-out value, and a valid value under
+        // reserved X bits all leave the asymmetric fill
+        // at column 2, rows 0..2 painting exactly.
+        for (kind, flags) in [
+            // SetAntiAliasMode: (mode << 1) | A.
+            (0x401Eu16, 0x0000u16),
+            (0x401E, 0x000B), // mode 5, A set
+            (0x401E, 0x000C), // mode 6: invalid
+            (0x401E, 0x00FF), // mode 127: invalid
+            (0x401E, 0xFF0B), // X bits over mode 5, A set
+            (0x401F, 0),
+            (0x401F, 5),
+            (0x401F, 6),
+            (0x401F, 0x00FF),
+            (0x401F, 0xFF05),
+            // SetTextContrast: 12-bit gamma x1000.
+            (0x4020, 1000),
+            (0x4020, 2200),
+            (0x4020, 999),
+            (0x4020, 2201),
+            (0x4020, 0),
+            (0x4020, 0x0FFF),
+            (0x4020, 0xF3E8), // X bits over 1000
+            (0x4022, 0),
+            (0x4022, 4),
+            (0x4022, 5),
+            (0x4022, 0x00FF),
+            (0x4022, 0xFF04),
+            (0x4024, 1),
+            (0x4024, 5),
+            (0x4024, 0), // not a CompositingQuality member
+            (0x4024, 6),
+            (0x4024, 0x00FF),
+            (0x4024, 0xFF05),
+        ] {
+            let img = scene(&[plus(kind, flags, &[]), fill(0xFFC8_0000, [2, 0, 1, 2])])
+                .unwrap_or_else(|| panic!("kind {kind:#x} flags {flags:#x}"));
+            assert_eq!(px(&img, 2, 1), red, "kind {kind:#x} flags {flags:#x}");
+            assert_eq!(px(&img, 0, 0), white, "kind {kind:#x} flags {flags:#x}");
+            assert_eq!(px(&img, 3, 2), white, "kind {kind:#x} flags {flags:#x}");
+        }
+        // SetCompositingMode retention: half-alpha black
+        // over white blends to 127 under SourceOver and
+        // overwrites to 0 under SourceCopy. An invalid
+        // value (2, or 0xFF under the X bits) keeps
+        // whichever mode was in effect; X bits over a
+        // valid low byte are ignored.
+        let alpha_fill = fill(0x8000_0000, [2, 0, 1, 2]);
+        for (modes, want) in [
+            (vec![2u16], [127, 127, 127]),
+            (vec![0xFF02], [127, 127, 127]),
+            (vec![1, 2], [0, 0, 0]),
+            (vec![1, 0x00FF], [0, 0, 0]),
+            (vec![1, 0, 3], [127, 127, 127]),
+            (vec![0xFF01], [0, 0, 0]),
+            (vec![1, 0xFF00], [127, 127, 127]),
+        ] {
+            let mut records: Vec<Vec<u8>> = modes
+                .iter()
+                .map(|&flags| plus(0x4023, flags, &[]))
+                .collect();
+            records.push(alpha_fill.clone());
+            let img = scene(&records).unwrap_or_else(|| panic!("compositing modes {modes:#x?}"));
+            assert_eq!(px(&img, 2, 1), want, "compositing modes {modes:#x?}");
+            assert_eq!(px(&img, 3, 2), white, "compositing modes {modes:#x?}");
+        }
+        // SetInterpolationMode retention, observed
+        // through DrawImage (nearest sampling only): an
+        // invalid value leaves the previous mode in
+        // effect, so unset/NearestNeighbor still draw the
+        // 2x2 image exactly and the valid non-nearest
+        // extreme 7 still fails the draw cleanly.
+        let argb = dwords(&[0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0x80FF_FFFF]);
+        let mut image_data = dwords(&[0xDBC0_1002, 1, 2, 2, 8, 0x0026_200A, 0]);
+        image_data.extend_from_slice(&argb);
+        let image = plus(0x4008, 0x0500, &image_data);
+        let draw = {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0, 0.0, 0.0, 2.0, 2.0]));
+            plus(0x401A, 0, &data)
+        };
+        let draw_scene = |modes: &[u16]| {
+            let mut records = vec![image.clone()];
+            records.extend(modes.iter().map(|&flags| plus(0x4021, flags, &[])));
+            records.push(draw.clone());
+            scene(&records)
+        };
+        for modes in [
+            vec![8u16],
+            vec![0x00FF],
+            vec![5, 8],
+            vec![5, 0xFF08],
+            vec![0xFF05],
+            vec![8, 5],
+        ] {
+            let img =
+                draw_scene(&modes).unwrap_or_else(|| panic!("interpolation modes {modes:#x?}"));
+            assert_eq!(px(&img, 0, 0), [255, 0, 0], "modes {modes:#x?}");
+            assert_eq!(px(&img, 1, 0), [0, 255, 0], "modes {modes:#x?}");
+            assert_eq!(px(&img, 0, 1), [0, 0, 255], "modes {modes:#x?}");
+            // Half-alpha white blends over the white clear.
+            assert_eq!(px(&img, 1, 1), white, "modes {modes:#x?}");
+            assert_eq!(px(&img, 3, 2), white, "modes {modes:#x?}");
+        }
+        assert!(draw_scene(&[7, 8]).is_none());
+        assert!(draw_scene(&[8, 7]).is_none());
     }
 
     /// EMF+ StrokeFillPath (ENG-4): MS-EMFPLUS 2.1.1.1
