@@ -11927,10 +11927,20 @@ impl EmfPlusState {
     /// specified in an earlier EmfPlusSerializableObject
     /// record, 2.3.4.9), and nearest (or unset)
     /// interpolation are reproduced, sampled nearest at
-    /// pixel centres under
-    /// the world transform and clip; anything else
-    /// returns `None` and fails the decode cleanly.
-    fn draw_image(&self, kind: u16, flags: u16, body: &[u8]) -> Option<MetafileDraw> {
+    /// pixel centres under the world transform and
+    /// clip; anything else returns `None` and fails the
+    /// decode cleanly. The SrcRect and destination are
+    /// record arguments, though: a non-finite component
+    /// or a zero width/height (or a degenerate
+    /// parallelogram) is a failed DrawImage call --
+    /// `Some(None)`, nothing drawn, playback continues,
+    /// like a non-finite FillRects rect -- while a
+    /// negative destination or SrcRect size flips the
+    /// image around that axis, the GDI+ DrawImage
+    /// reflection, and a huge finite destination
+    /// clamps to the device like `draw_rect_geom`
+    /// instead of hitting the drawing-geometry cap.
+    fn draw_image(&self, kind: u16, flags: u16, body: &[u8]) -> Option<Option<MetafileDraw>> {
         let attributes = rd_u32(body, 0)?;
         if rd_u32(body, 4)? != 2 {
             return None; // SrcUnit must be UnitTypePixel
@@ -11949,11 +11959,14 @@ impl EmfPlusState {
         if self.graphics().interpolation.is_some_and(|mode| mode != 5) {
             return None; // only NearestNeighbor sampling
         }
+        // Read raw, non-finite included: the SrcRect is
+        // a record argument, so a non-finite component
+        // is a failed call below, not malformed.
         let src = (
-            emf_plus_f32(body, 8)?,
-            emf_plus_f32(body, 12)?,
-            emf_plus_f32(body, 16)?,
-            emf_plus_f32(body, 20)?,
+            f32::from_bits(rd_u32(body, 8)?) as f64,
+            f32::from_bits(rd_u32(body, 12)?) as f64,
+            f32::from_bits(rd_u32(body, 16)?) as f64,
+            f32::from_bits(rd_u32(body, 20)?) as f64,
         );
         let id = (flags & 0xFF) as usize;
         if id > 63 {
@@ -11993,16 +12006,143 @@ impl EmfPlusState {
                 _ => return None,
             }
         }
+        // Parse the destination structurally first: a
+        // body that disagrees with the fixed DataSize
+        // (DrawImage) or the exactly-3 Count
+        // (DrawImagePoints) is malformed, whatever the
+        // argument values. Float points read raw,
+        // non-finite included, like the destination
+        // rect; the compressed/relative forms are
+        // always finite.
+        enum Dest {
+            Rect((f64, f64, f64, f64)),
+            Points([(f64, f64); 3]),
+        }
+        let dest = if kind == 0x401A {
+            let rect_size = if flags & 0x4000 != 0 { 8 } else { 16 };
+            if body.len() != 24 + rect_size {
+                return None;
+            }
+            Dest::Rect(Self::rects(flags, body.get(24..)?, 1)?[0])
+        } else {
+            if rd_u32(body, 24)? != 3 {
+                return None; // not three points
+            }
+            let data = body.get(28..)?;
+            let points = if flags & 0x0800 == 0 && flags & 0x4000 == 0 {
+                if data.len() != 24 {
+                    return None;
+                }
+                (0..3)
+                    .map(|i| {
+                        Some((
+                            f32::from_bits(rd_u32(data, i * 8)?) as f64,
+                            f32::from_bits(rd_u32(data, i * 8 + 4)?) as f64,
+                        ))
+                    })
+                    .collect::<Option<Vec<_>>>()?
+            } else {
+                Self::points(flags, data, 3)?
+            };
+            Dest::Points([points[0], points[1], points[2]])
+        };
+        // Argument boundaries are a failed call: a
+        // non-finite or zero-size SrcRect, a non-finite
+        // or zero-size destination rect, non-finite
+        // parallelogram points, or a degenerate
+        // (collinear/coincident) parallelogram draws
+        // nothing and playback continues. A finite
+        // SrcRect outside the image without attributes
+        // stays outside the reproduced subset and fails
+        // cleanly, as before.
+        if ![src.0, src.1, src.2, src.3].iter().all(|v| v.is_finite())
+            || src.2 == 0.0
+            || src.3 == 0.0
+        {
+            return Some(None);
+        }
         let inside = |start: f64, size: f64, limit: i64| {
             size != 0.0 && start.min(start + size) >= 0.0 && start.max(start + size) <= limit as f64
         };
-        if src.2 == 0.0 || src.3 == 0.0 {
-            return None;
-        }
         if wrap.is_none() && (!inside(src.0, src.2, width) || !inside(src.1, src.3, height)) {
             return None;
         }
-        let m = self.xform()?;
+        let (m, geom, u_of, v_of) = match dest {
+            Dest::Rect(dest) => {
+                if ![dest.0, dest.1, dest.2, dest.3]
+                    .iter()
+                    .all(|v| v.is_finite())
+                    || dest.2 == 0.0
+                    || dest.3 == 0.0
+                {
+                    return Some(None);
+                }
+                // A negative width/height flips the
+                // image: the covered span is the
+                // normalized rect, and the signed
+                // source ratio below mirrors the
+                // sampling within it.
+                let span = (
+                    dest.0.min(dest.0 + dest.2),
+                    dest.1.min(dest.1 + dest.3),
+                    dest.2.abs(),
+                    dest.3.abs(),
+                );
+                let m = self.xform()?;
+                let Some(geom) = Self::image_dest_geom(m, span) else {
+                    return Some(None);
+                };
+                let (au, bu) = (src.2 / dest.2, src.3 / dest.3);
+                (
+                    m,
+                    geom,
+                    (au, 0.0, src.0 - au * dest.0),
+                    (0.0, bu, src.1 - bu * dest.1),
+                )
+            }
+            Dest::Points(points) => {
+                if !points.iter().all(|p| p.0.is_finite() && p.1.is_finite()) {
+                    return Some(None);
+                }
+                let (p0, p1, p2) = (points[0], points[1], points[2]);
+                let e1 = (p1.0 - p0.0, p1.1 - p0.1);
+                let e2 = (p2.0 - p0.0, p2.1 - p0.1);
+                let basis = e1.0 * e2.1 - e1.1 * e2.0;
+                if basis == 0.0 || !basis.is_finite() {
+                    return Some(None);
+                }
+                let m = self.xform()?;
+                let corners = [p0, p1, (p1.0 + e2.0, p1.1 + e2.1), p2];
+                let poly: Vec<(f64, f64)> = corners
+                    .iter()
+                    .map(|&(x, y)| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]))
+                    .collect();
+                if poly.iter().any(|(px, py)| px.is_nan() || py.is_nan()) {
+                    return Some(None);
+                }
+                // Parallelogram parameters s (along e1)
+                // and t (along e2) of a world point.
+                let s = (e2.1 / basis, -e2.0 / basis);
+                let t = (-e1.1 / basis, e1.0 / basis);
+                (
+                    m,
+                    MetafileGeom::Polygons(vec![Self::box_clip(poly, (1i64 << 40) as f64)
+                        .into_iter()
+                        .map(|(px, py)| (px.round() as i64, py.round() as i64))
+                        .collect()]),
+                    (
+                        src.2 * s.0,
+                        src.2 * s.1,
+                        src.0 - src.2 * (s.0 * p0.0 + s.1 * p0.1),
+                    ),
+                    (
+                        src.3 * t.0,
+                        src.3 * t.1,
+                        src.1 - src.3 * (t.0 * p0.0 + t.1 * p0.1),
+                    ),
+                )
+            }
+        };
         // World coordinates of a device point, as affine
         // coefficients (the inverse transform, as in the
         // texture brush resolution).
@@ -12013,66 +12153,6 @@ impl EmfPlusState {
         let wx = [m[3] / det, -m[2] / det, (-m[3] * m[4] + m[2] * m[5]) / det];
         let wy = [-m[1] / det, m[0] / det, (m[1] * m[4] - m[0] * m[5]) / det];
         // Source coordinates as alpha*wx + beta*wy + gamma.
-        let (geom, u_of, v_of) = if kind == 0x401A {
-            let rect_size = if flags & 0x4000 != 0 { 8 } else { 16 };
-            if body.len() != 24 + rect_size {
-                return None;
-            }
-            let dest = Self::rects(flags, body.get(24..)?, 1)?[0];
-            if dest.2 == 0.0 || dest.3 == 0.0 {
-                return None;
-            }
-            let geom = Self::rect_geom(
-                m,
-                (
-                    dest.0.min(dest.0 + dest.2),
-                    dest.1.min(dest.1 + dest.3),
-                    dest.2.abs(),
-                    dest.3.abs(),
-                ),
-                false,
-            )?;
-            let (au, bu) = (src.2 / dest.2, src.3 / dest.3);
-            (
-                geom,
-                (au, 0.0, src.0 - au * dest.0),
-                (0.0, bu, src.1 - bu * dest.1),
-            )
-        } else {
-            if rd_u32(body, 24)? != 3 {
-                return None; // not three points
-            }
-            let points = Self::points(flags, body.get(28..)?, 3)?;
-            let (p0, p1, p2) = (points[0], points[1], points[2]);
-            let e1 = (p1.0 - p0.0, p1.1 - p0.1);
-            let e2 = (p2.0 - p0.0, p2.1 - p0.1);
-            let basis = e1.0 * e2.1 - e1.1 * e2.0;
-            if basis == 0.0 || !basis.is_finite() {
-                return None;
-            }
-            let corners = [p0, p1, (p1.0 + e2.0, p1.1 + e2.1), p2];
-            let poly = corners
-                .iter()
-                .map(|&(x, y)| Self::point(m, x, y))
-                .collect::<Option<Vec<_>>>()?;
-            // Parallelogram parameters s (along e1) and t
-            // (along e2) of a world point.
-            let s = (e2.1 / basis, -e2.0 / basis);
-            let t = (-e1.1 / basis, e1.0 / basis);
-            (
-                MetafileGeom::Polygons(vec![poly]),
-                (
-                    src.2 * s.0,
-                    src.2 * s.1,
-                    src.0 - src.2 * (s.0 * p0.0 + s.1 * p0.1),
-                ),
-                (
-                    src.3 * t.0,
-                    src.3 * t.1,
-                    src.1 - src.3 * (t.0 * p0.0 + t.1 * p0.1),
-                ),
-            )
-        };
         let compose = |(alpha, beta, gamma): (f64, f64, f64)| {
             [
                 alpha * wx[0] + beta * wy[0],
@@ -12082,9 +12162,13 @@ impl EmfPlusState {
         };
         let (u, v) = (compose(u_of), compose(v_of));
         if !u.iter().chain(v.iter()).all(|value| value.is_finite()) {
-            return None;
+            // Sampling coefficients overflowed (a
+            // vanishing destination far from the
+            // origin): the call draws nothing rather
+            // than rejecting the metafile.
+            return Some(None);
         }
-        Some(self.shape(
+        Some(Some(self.shape(
             geom,
             Some(MetafileBrush::Image {
                 pixels,
@@ -12097,7 +12181,7 @@ impl EmfPlusState {
                 copy: self.graphics().compositing_copy,
             }),
             None,
-        ))
+        )))
     }
 
     /// Rectangles of a FillRects/DrawRects record (data after
@@ -12111,10 +12195,9 @@ impl EmfPlusState {
     /// disagrees with the byte count, is malformed.
     /// Float components read raw, non-finite included:
     /// each caller decides what a non-finite rect means
-    /// (the rect, ellipse and pie/arc records a failed
-    /// call, the DrawImage geometry check fails
-    /// cleanly), so the finite gate in `emf_plus_f32`
-    /// must not reject the record here.
+    /// (the rect, ellipse, pie/arc and DrawImage
+    /// records a failed call), so the finite gate in
+    /// `emf_plus_f32` must not reject the record here.
     fn rects(flags: u16, data: &[u8], count: usize) -> Option<Vec<(f64, f64, f64, f64)>> {
         if count == 0 || count > 0x10000 {
             return None;
@@ -12201,43 +12284,44 @@ impl EmfPlusState {
         Some(points)
     }
 
-    /// One rect/ellipse geometry in device coordinates:
-    /// axis-aligned transforms keep the exact Rect/Ellipse
-    /// rasterizer, rotated/sheared ones become a polygon
-    /// (ellipse sampled at ~1 point per device pixel).
-    fn rect_geom(m: [f64; 6], rect: (f64, f64, f64, f64), ellipse: bool) -> Option<MetafileGeom> {
+    /// One DrawImage destination span (already
+    /// normalized: a negative width/height flips the
+    /// sampling, not the span) in device coordinates.
+    /// A huge finite destination is a valid drawing,
+    /// so device coordinates clamp to +/-2^40 like
+    /// `draw_rect_geom` instead of hitting the
+    /// drawing-geometry cap in `point`; a mirroring
+    /// scale covers the mirrored span. `None` when a
+    /// device corner is NaN (opposing infinities under
+    /// a huge transform): the caller treats that as a
+    /// failed DrawImage call.
+    fn image_dest_geom(m: [f64; 6], rect: (f64, f64, f64, f64)) -> Option<MetafileGeom> {
+        const CAP: f64 = (1i64 << 40) as f64;
         let (x, y, w, h) = rect;
-        if ![x, y, w, h].iter().all(|v| v.is_finite()) {
+        if m[1] == 0.0 && m[2] == 0.0 {
+            let edges = [
+                m[0] * x + m[4],
+                m[3] * y + m[5],
+                m[0] * (x + w) + m[4],
+                m[3] * (y + h) + m[5],
+            ];
+            if edges.iter().any(|v| v.is_nan()) {
+                return None;
+            }
+            let [l, t, r, b] = edges.map(|v| v.clamp(-CAP, CAP).round() as i64);
+            return Some(MetafileGeom::Rect(l.min(r), t.min(b), l.max(r), t.max(b)));
+        }
+        let poly: Vec<(f64, f64)> = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+            .into_iter()
+            .map(|(px, py)| (m[0] * px + m[2] * py + m[4], m[1] * px + m[3] * py + m[5]))
+            .collect();
+        if poly.iter().any(|(px, py)| px.is_nan() || py.is_nan()) {
             return None;
         }
-        if m[1] == 0.0 && m[2] == 0.0 {
-            let (l, t) = Self::point(m, x, y)?;
-            let (r, b) = Self::point(m, x + w, y + h)?;
-            return Some(if ellipse {
-                MetafileGeom::Ellipse(l, t, r, b)
-            } else {
-                MetafileGeom::Rect(l, t, r, b)
-            });
-        }
-        let corners = if ellipse {
-            let steps = 64usize;
-            (0..steps)
-                .map(|i| {
-                    let t = i as f64 / steps as f64 * std::f64::consts::TAU;
-                    (
-                        x + w / 2.0 + w / 2.0 * t.cos(),
-                        y + h / 2.0 + h / 2.0 * t.sin(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        } else {
-            vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
-        };
-        let poly = corners
+        Some(MetafileGeom::Polygons(vec![Self::box_clip(poly, CAP)
             .into_iter()
-            .map(|(px, py)| Self::point(m, px, py))
-            .collect::<Option<Vec<_>>>()?;
-        Some(MetafileGeom::Polygons(vec![poly]))
+            .map(|(px, py)| (px.round() as i64, py.round() as i64))
+            .collect()]))
     }
 
     /// One SetClipRect / region-node rectangle in device
@@ -15565,9 +15649,14 @@ impl EmfPlusState {
                 // EmfPlusDrawImagePoints (2.3.4.9): an
                 // uncompressed-bitmap image object scaled
                 // from SrcRect into the destination rect or
-                // parallelogram (see draw_image).
+                // parallelogram (see draw_image). A
+                // non-finite or zero-size argument is a
+                // failed call: nothing drawn, playback
+                // continues.
                 0x401A | 0x401B => {
-                    draws.push(self.draw_image(kind, flags, body)?);
+                    if let Some(draw) = self.draw_image(kind, flags, body)? {
+                        draws.push(draw);
+                    }
                 }
                 // EmfPlusDrawString (2.3.4.14): S flag,
                 // seven X bits (MUST be ignored) and the
@@ -37023,10 +37112,13 @@ mod tests {
         extra.extend_from_slice(&draw(1, 2, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0]));
         assert!(scene(&extra).is_none());
         // Non-pixel SrcUnit, SrcRect outside the image,
-        // degenerate destination, unknown image id.
+        // unknown image id. A degenerate destination
+        // draws nothing instead (see the boundaries
+        // fixture).
         assert!(scene(&draw(0, 4, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0])).is_none());
         assert!(scene(&draw(0, 2, [0.0, 0.0, 3.0, 2.0], [0.0, 0.0, 2.0, 2.0])).is_none());
-        assert!(scene(&draw(0, 2, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 0.0, 2.0])).is_none());
+        let img = scene(&draw(0, 2, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 0.0, 2.0])).unwrap();
+        assert_eq!(row(&img, 0), [black; 4]);
         let mut data = dwords(&[0, 2]);
         data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
         data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
@@ -37037,6 +37129,361 @@ mod tests {
         let mut extra = plus(0x4021, 3, &[]);
         extra.extend_from_slice(&full);
         assert!(scene(&extra).is_none());
+    }
+
+    /// EMF+ DrawImage / DrawImagePoints destination
+    /// boundaries (ENG-4, MS-EMFPLUS 2.3.4.8
+    /// EmfPlusDrawImage 0x401A, DataSize 0x20 compressed
+    /// / 0x28 float, RectData an EmfPlusRect or
+    /// EmfPlusRectF 2.2.2.39 scaled to fit SrcRect;
+    /// 2.3.4.9 EmfPlusDrawImagePoints 0x401B, exactly 3
+    /// PointData points naming the upper-left,
+    /// upper-right and lower-left parallelogram corners,
+    /// the fourth extrapolated): the destination and
+    /// SrcRect are record arguments, so a non-finite
+    /// component is a failed Graphics::DrawImage call
+    /// (it returns a Status) -- the record draws
+    /// nothing, state is kept and playback continues --
+    /// like FillRects/ellipse, not a malformed metafile.
+    /// A huge finite destination is a valid drawing:
+    /// covering the canvas it samples the image centre
+    /// everywhere, entirely off-canvas it paints
+    /// nothing, and device coordinates clamp like
+    /// SetClipRect instead of hitting the
+    /// drawing-geometry cap. Unlike the shape records,
+    /// a negative destination width or height flips the
+    /// image (the GDI+ DrawImage reflection: negative
+    /// width mirrors around the vertical axis, negative
+    /// height around the horizontal), float and
+    /// compressed alike, and a negative SrcRect size
+    /// flips the source the same way; zero width or
+    /// height, in destination or source, draws nothing.
+    /// A degenerate parallelogram (collinear or
+    /// coincident points) likewise draws nothing. An
+    /// undefined image object, a non-pixel SrcUnit, or
+    /// an E flag with no earlier effect still fails
+    /// cleanly, and a body that disagrees with the
+    /// fixed DataSize or Count stays malformed.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_draw_image_boundaries() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // Image object 0: 2x2 32bppARGB (stored BGRA):
+        // red, green / blue, half-alpha white.
+        let image = {
+            let mut data = dwords(&[0xDBC0_1002, 1]);
+            data.extend_from_slice(&dwords(&[2, 2, 8, 0x0026_200A, 0]));
+            data.extend_from_slice(&dwords(&[
+                0xFFFF_0000,
+                0xFF00_FF00,
+                0xFF00_00FF,
+                0x80FF_FFFF,
+            ]));
+            plus(0x4008, 0x0500, &data)
+        };
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_0000]));
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green, blue, half, black, magenta) = (
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [128, 128, 128],
+            [0, 0, 0],
+            [255, 0, 255],
+        );
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&image);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let row = |img: &Rgb24Image, y: usize| {
+            [px(img, 0, y), px(img, 1, y), px(img, 2, y), px(img, 3, y)]
+        };
+        let draw_src = |src: [f32; 4], dest: [f32; 4]| {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&src));
+            data.extend_from_slice(&floats(&dest));
+            plus(0x401A, 0, &data)
+        };
+        let draw = |dest: [f32; 4]| draw_src([0.0, 0.0, 2.0, 2.0], dest);
+        let draw_c = |dest: [i16; 4]| {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+            for n in dest {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x401A, 0x4000, &data)
+        };
+        let points = |pts: [[f32; 2]; 3]| {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+            data.extend_from_slice(&dwords(&[3]));
+            data.extend_from_slice(&floats(&[
+                pts[0][0], pts[0][1], pts[1][0], pts[1][1], pts[2][0], pts[2][1],
+            ]));
+            plus(0x401B, 0, &data)
+        };
+        // The magenta marker at (3,2) proves playback
+        // continued past a failed call.
+        let marker = {
+            let mut data = dwords(&[0xFFFF_00FF, 1]);
+            data.extend_from_slice(&floats(&[3.0, 2.0, 1.0, 1.0]));
+            plus(0x400A, 0x8000, &data)
+        };
+        let nothing_but_marker = |record: Vec<u8>, what: &str| {
+            let img = scene(&[record, marker.clone()])
+                .unwrap_or_else(|| panic!("{what} is a failed call, not malformed"));
+            assert_eq!(row(&img, 0), [black; 4], "{what}");
+            assert_eq!(row(&img, 1), [black; 4], "{what}");
+            assert_eq!(row(&img, 2), [black, black, black, magenta], "{what}");
+        };
+        // Non-finite in any destination component, or
+        // any parallelogram point: draws nothing.
+        for dest in [
+            [f32::NAN, 0.0, 2.0, 2.0],
+            [0.0, f32::INFINITY, 2.0, 2.0],
+            [0.0, 0.0, f32::NEG_INFINITY, 2.0],
+            [0.0, 0.0, 2.0, f32::NAN],
+            [f32::INFINITY, f32::NAN, f32::INFINITY, f32::NAN],
+        ] {
+            nothing_but_marker(draw(dest), &format!("non-finite dest {dest:?}"));
+        }
+        for pts in [
+            [[f32::NAN, 0.0], [2.0, 0.0], [0.0, 2.0]],
+            [[0.0, 0.0], [2.0, f32::INFINITY], [0.0, 2.0]],
+            [[0.0, 0.0], [2.0, 0.0], [f32::NEG_INFINITY, 2.0]],
+            [[0.0, 0.0], [2.0, 0.0], [0.0, f32::NAN]],
+        ] {
+            nothing_but_marker(points(pts), &format!("non-finite points {pts:?}"));
+        }
+        // Non-finite or zero-size SrcRect likewise.
+        for src in [
+            [f32::NAN, 0.0, 2.0, 2.0],
+            [0.0, 0.0, f32::INFINITY, 2.0],
+            [0.0, 0.0, 0.0, 2.0],
+            [0.0, 0.0, 2.0, 0.0],
+        ] {
+            nothing_but_marker(
+                draw_src(src, [0.0, 0.0, 2.0, 2.0]),
+                &format!("bad src {src:?}"),
+            );
+        }
+        // Zero destination width/height, float and
+        // compressed, and a degenerate parallelogram
+        // draw nothing.
+        for dest in [
+            [0.0, 0.0, 0.0, 2.0],
+            [0.0, 0.0, 2.0, 0.0],
+            [1.0, 1.0, 0.0, 0.0],
+        ] {
+            nothing_but_marker(draw(dest), &format!("zero dest {dest:?}"));
+        }
+        nothing_but_marker(draw_c([0, 0, 0, 2]), "compressed zero dest");
+        for pts in [
+            [[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]],
+            [[0.0, 0.0], [0.0, 0.0], [0.0, 2.0]],
+            [[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]],
+        ] {
+            nothing_but_marker(points(pts), &format!("degenerate points {pts:?}"));
+        }
+        // State is kept across the failed call: the base
+        // clip still bounds the draw after it.
+        let base_clip = plus(0x4032, 0, &floats(&[0.0, 0.0, 3.0, 2.0]));
+        let img = scene(&[
+            base_clip,
+            draw([f32::NAN, 0.0, 2.0, 2.0]),
+            draw([0.0, 0.0, 4.0, 3.0]),
+        ])
+        .unwrap();
+        assert_eq!(row(&img, 0), [red, red, green, black]);
+        assert_eq!(px(&img, 2, 1), half);
+        assert_eq!(row(&img, 2), [black; 4]);
+        // Negative destination width/height flips the
+        // image around that axis, float and compressed;
+        // a negative SrcRect size flips the source.
+        let img = scene(&[draw([2.0, 0.0, -2.0, 2.0])]).unwrap();
+        assert_eq!(row(&img, 0), [green, red, black, black]);
+        assert_eq!(row(&img, 1), [half, blue, black, black]);
+        let img = scene(&[draw([0.0, 2.0, 2.0, -2.0])]).unwrap();
+        assert_eq!(row(&img, 0), [blue, half, black, black]);
+        assert_eq!(row(&img, 1), [red, green, black, black]);
+        let img = scene(&[draw([2.0, 2.0, -2.0, -2.0])]).unwrap();
+        assert_eq!(row(&img, 0), [half, blue, black, black]);
+        assert_eq!(row(&img, 1), [green, red, black, black]);
+        let img = scene(&[draw_c([2, 0, -2, 2])]).unwrap();
+        assert_eq!(row(&img, 0), [green, red, black, black]);
+        assert_eq!(row(&img, 1), [half, blue, black, black]);
+        let img = scene(&[draw_src([2.0, 0.0, -2.0, 2.0], [0.0, 0.0, 2.0, 2.0])]).unwrap();
+        assert_eq!(row(&img, 0), [green, red, black, black]);
+        assert_eq!(row(&img, 1), [half, blue, black, black]);
+        // A flipped parallelogram flips the sampling.
+        let img = scene(&[points([[2.0, 0.0], [0.0, 0.0], [2.0, 2.0]])]).unwrap();
+        assert_eq!(row(&img, 0), [green, red, black, black]);
+        assert_eq!(row(&img, 1), [half, blue, black, black]);
+        // Huge finite destinations: covering the canvas
+        // samples the centre pixel everywhere; one huge
+        // axis samples the edge column; past the
+        // drawing-geometry cap but reaching the canvas
+        // the sampling stays pixel-exact.
+        let img = scene(&[draw([-1.0e30, -1.0e30, 2.0e30, 2.0e30])]).unwrap();
+        assert_eq!(row(&img, 0), [half; 4]);
+        assert_eq!(row(&img, 2), [half; 4]);
+        let img = scene(&[draw([-1.0e30, 0.0, f32::MAX, 2.0])]).unwrap();
+        assert_eq!(row(&img, 0), [red; 4]);
+        assert_eq!(row(&img, 1), [blue; 4]);
+        assert_eq!(row(&img, 2), [black; 4]);
+        let img = scene(&[draw([-1.0e7, 0.0, 20_000_004.0, 2.0])]).unwrap();
+        assert_eq!(row(&img, 0), [red, red, green, green]);
+        assert_eq!(row(&img, 1), [blue, blue, half, half]);
+        // Entirely off-canvas paints nothing, flipped
+        // and f32::MAX included.
+        for dest in [
+            [1.0e30, 0.0, 2.0, 2.0],
+            [-1.0e30, 0.0, 2.0, 2.0],
+            [0.0, 1.0e30, 2.0, 2.0],
+            [1.0e30, 0.0, -2.0, 2.0],
+            [f32::MAX, f32::MAX, f32::MAX, f32::MAX],
+        ] {
+            nothing_but_marker(draw(dest), &format!("off-canvas dest {dest:?}"));
+        }
+        // Huge parallelogram points: covering samples
+        // the centre, one huge axis the edge column, a
+        // huge shear misses the canvas, and entirely
+        // off-canvas paints nothing.
+        let img = scene(&[points([
+            [-1.0e30, -1.0e30],
+            [1.0e30, -1.0e30],
+            [-1.0e30, 1.0e30],
+        ])])
+        .unwrap();
+        assert_eq!(row(&img, 0), [half; 4]);
+        assert_eq!(row(&img, 2), [half; 4]);
+        let img = scene(&[points([[0.0, 0.0], [1.0e30, 0.0], [0.0, 2.0]])]).unwrap();
+        assert_eq!(row(&img, 0), [red; 4]);
+        assert_eq!(row(&img, 1), [blue; 4]);
+        assert_eq!(row(&img, 2), [black; 4]);
+        nothing_but_marker(
+            points([[0.0, 0.0], [2.0, 0.0], [1.0e30, 2.0]]),
+            "huge shear points",
+        );
+        nothing_but_marker(
+            points([[1.0e30, 0.0], [2.0e30, 0.0], [1.0e30, 2.0]]),
+            "off-canvas points",
+        );
+        // Under a shear the same rules hold: a huge
+        // covering destination samples across the
+        // canvas, non-finite/zero is a failed call.
+        let shear = plus(0x402A, 0, &floats(&[1.0, 0.0, 1.0, 1.0, 0.0, 0.0]));
+        let reset = plus(0x402B, 0, &[]);
+        let img = scene(&[
+            shear.clone(),
+            draw([-1.0e30, -1.0, 2.0e30, 5.0]),
+            reset.clone(),
+        ])
+        .unwrap();
+        assert_eq!(row(&img, 0), [green; 4]);
+        assert_eq!(row(&img, 1), [half; 4]);
+        assert_eq!(row(&img, 2), [half; 4]);
+        for record in [draw([f32::NAN, 0.0, 2.0, 2.0]), draw([0.0, 0.0, 0.0, 2.0])] {
+            let img = scene(&[shear.clone(), record, reset.clone(), marker.clone()]).unwrap();
+            assert_eq!(row(&img, 0), [black; 4]);
+            assert_eq!(px(&img, 3, 2), magenta);
+        }
+        // Under a mirroring transform a positive
+        // destination covers the mirrored span with
+        // mirrored sampling, and a negative width flips
+        // it back.
+        let mirror = plus(0x402A, 0, &floats(&[-1.0, 0.0, 0.0, 1.0, 4.0, 0.0]));
+        let img = scene(&[mirror.clone(), draw([0.0, 0.0, 2.0, 2.0]), reset.clone()]).unwrap();
+        assert_eq!(row(&img, 0), [black, black, green, red]);
+        assert_eq!(row(&img, 1), [black, black, half, blue]);
+        let img = scene(&[mirror, draw([2.0, 0.0, -2.0, 2.0]), reset]).unwrap();
+        assert_eq!(row(&img, 0), [black, black, red, green]);
+        assert_eq!(row(&img, 1), [black, black, blue, half]);
+        // An undefined image object, a non-pixel
+        // SrcUnit, or an E flag with no earlier effect
+        // still fails cleanly, non-finite destination
+        // or not.
+        let bad_image = {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+            data.extend_from_slice(&floats(&[f32::NAN, 0.0, 2.0, 2.0]));
+            plus(0x401A, 5, &data)
+        };
+        let bad_unit = {
+            let mut data = dwords(&[0, 4]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+            data.extend_from_slice(&floats(&[f32::NAN, 0.0, 2.0, 2.0]));
+            plus(0x401A, 0, &data)
+        };
+        let bad_effect = {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+            data.extend_from_slice(&dwords(&[3]));
+            data.extend_from_slice(&floats(&[f32::NAN, 0.0, 2.0, 0.0, 0.0, 2.0]));
+            plus(0x401B, 0x2000, &data)
+        };
+        for record in [bad_image, bad_unit, bad_effect] {
+            assert!(scene(&[record, marker.clone()]).is_none());
+        }
+        // Bodies that disagree with the fixed DataSize
+        // or the exactly-3 Count stay malformed,
+        // non-finite or not.
+        let trailing = {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+            data.extend_from_slice(&floats(&[f32::NAN, 0.0, 2.0, 2.0, 0.0]));
+            plus(0x401A, 0, &data)
+        };
+        let bad_count = {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+            data.extend_from_slice(&dwords(&[2]));
+            data.extend_from_slice(&floats(&[f32::NAN, 0.0, 2.0, 0.0]));
+            plus(0x401B, 0, &data)
+        };
+        for record in [trailing, bad_count] {
+            assert!(scene(&[record, marker.clone()]).is_none());
+        }
     }
 
     /// EMF+ DrawImagePoints image effect (ENG-4,
@@ -37756,11 +38203,13 @@ mod tests {
             assert!(scene(&extra).is_none());
         }
         // A malformed attributes object that no draw names
-        // is inert; a degenerate SrcRect still fails.
+        // is inert; a degenerate SrcRect draws nothing
+        // (see the DrawImage boundaries fixture).
         let mut extra = attrs(5, 0, 0);
         extra.extend_from_slice(&draw(0, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0]));
         assert!(scene(&extra).is_some());
-        assert!(with_attrs(0, 0, [0.0, 0.0, 0.0, 2.0], [0.0, 0.0, 2.0, 2.0]).is_none());
+        let img = with_attrs(0, 0, [0.0, 0.0, 0.0, 2.0], [0.0, 0.0, 2.0, 2.0]).unwrap();
+        assert_eq!(row(&img, 0), [black; 4]);
     }
 
     /// EMF+ image-attributes object exactness (ENG-4,
