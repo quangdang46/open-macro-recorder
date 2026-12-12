@@ -11057,8 +11057,9 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// is a multiple of the line width, except a
 /// miter-clipped limit low enough that every reading
 /// of the ratio triggers the bevel; within the limit
-/// both keep the sharp corner), compound lines with
-/// Inset alignment, EMF+ caps on a
+/// both keep the sharp corner), compound lines or a
+/// triangle dashed-line cap with Inset alignment,
+/// EMF+ caps on a
 /// connecting-line arc outline, the reserved
 /// MultiFormat records (0x4005..0x4007),
 /// EmfPlusStrokeFillPath (0x4037, named in the
@@ -15057,6 +15058,17 @@ impl EmfPlusState {
             // GDI+), or no LineStyle field at all.
             _ => Arc::default(),
         };
+        if dash_cap == 3 && alignment == 1 && !dash.is_empty() {
+            // Microsoft Learn Pen.DashCap / DashCap: do
+            // not set the dashed-line cap to Triangle
+            // when the pen alignment is Inset -- an inset
+            // pen cannot draw triangular dash caps, so
+            // the combination's geometry is not pinned
+            // and it fails cleanly if used, like compound
+            // lines under Inset. A solid pen draws no
+            // dash cap, so it stays accepted.
+            return None;
+        }
         if !dash.is_empty()
             && [&custom_start, &custom_end]
                 .iter()
@@ -31754,6 +31766,205 @@ mod tests {
         assert!(draw(0x200, 2.0, &dwords(&[5]), &huge_world(&tiny)).is_none());
         assert!(draw(0x400, 2.0, &compound(&[0.5, 0.25]), &huge_world(&tiny)).is_none());
         assert!(draw(0x400, 2.0, &compound(&[0.0, 1.5]), &huge_world(&tiny)).is_none());
+        // A line join / miter limit and a dashed-line cap
+        // under the same clamped width: the miter limit
+        // is the maximum allowed ratio of miter length
+        // (inside wall intersection to outside wall
+        // intersection) to line width (MS-EMFPLUS
+        // EmfPlusPenOptionalData; Microsoft Learn
+        // Pen.MiterLimit, default 10), a dimensionless
+        // ratio, and a round/triangle dash cap is the
+        // semicircle / isosceles triangle whose diameter
+        // / base is the line thickness (Microsoft Learn
+        // DashCap / PenDashCap), so neither carries a
+        // width-multiple dimension that could pass the
+        // hostile-record cap on its own: the ratio
+        // triggers against the turn alone and every
+        // boundary distance resolves against the clamped
+        // width. A near-reversal turn makes that
+        // observable on the canvas: east into the vertex
+        // (8, 6), then back west-northwest to
+        // (-99992, -14), a turn whose miter ratio is
+        // 10000.00014... and whose bevel diagonal --
+        // through the outer wall corners, each half the
+        // clamped width from the vertex (Microsoft Learn
+        // LineJoin.Bevel) -- crosses the row through the
+        // vertex between x 10 and x 11 (the plane sits
+        // 3.2768 east of the vertex: half the clamped
+        // width times cos of half the turn). East of the
+        // vertex is the join quadrant; west of it the
+        // segment walls paint regardless.
+        let turn = lines(&[(-1.0, 0.00006), (0.00008, 0.00006), (-0.99992, -0.00014)]);
+        let joined = |join: u32, limit: f32| {
+            let mut optional = dwords(&[join]);
+            optional.extend_from_slice(&floats(&[limit]));
+            draw(0x18, 2.0, &optional, &huge_world(&turn))
+        };
+        // Explicit bevel and a miter-clipped join past
+        // its limit bevel at the same diagonal, every
+        // row; the walls west of the vertex still paint.
+        for (join, limit) in [(1, 10.0), (3, 10.0), (3, 10000.0)] {
+            let img = joined(join, limit)
+                .unwrap_or_else(|| panic!("join {join} limit {limit} under huge world transform"));
+            assert_eq!(
+                (
+                    px(&img, 7, 6),
+                    px(&img, 10, 0),
+                    px(&img, 10, 6),
+                    px(&img, 11, 6),
+                    px(&img, 15, 0),
+                    px(&img, 11, 11)
+                ),
+                (red, red, red, green, green, green),
+                "join {join} limit {limit}"
+            );
+        }
+        // Within the limit -- the ratio is just over
+        // 10000, so 10001 clears it -- miter and
+        // miter-clipped keep the sharp corner, as does
+        // a round join at any limit (its disc radius is
+        // half the clamped width). A miter join past
+        // its limit clips instead of bevelling
+        // (Microsoft Learn LineJoin): at limit
+        // 5000.0005 the clip plane, limit times the
+        // clamped width of miter length, sits 27.4 east
+        // of the vertex, past the canvas edge, where a
+        // miter-clipped join at the same limit bevels
+        // at the diagonal above.
+        for (join, limit) in [(0, 10001.0), (3, 10001.0), (2, 10.0), (0, 5000.0005)] {
+            let img = joined(join, limit)
+                .unwrap_or_else(|| panic!("join {join} limit {limit} under huge world transform"));
+            assert_eq!(
+                (px(&img, 11, 6), px(&img, 15, 0), px(&img, 15, 11)),
+                (red, red, red),
+                "join {join} limit {limit}"
+            );
+        }
+        let img = joined(3, 5000.0005)
+            .unwrap_or_else(|| panic!("miter-clipped limit 5000.0005 under huge world transform"));
+        assert_eq!((px(&img, 10, 6), px(&img, 11, 6)), (red, green));
+        // The same bevel through a huge pen transform
+        // instead of the world transform (the turn at
+        // device coordinates, width 2 scaled by 1e7).
+        let mut optional = floats(&[1.0e7, 0.0, 0.0, 1.0e7, 0.0, 0.0]);
+        optional.extend_from_slice(&dwords(&[3]));
+        optional.extend_from_slice(&floats(&[10.0]));
+        let img = draw(
+            0x19,
+            2.0,
+            &optional,
+            &lines(&[(-100000.0, 6.0), (8.0, 6.0), (-99992.0, -14.0)]),
+        )
+        .unwrap_or_else(|| panic!("miter-clipped join under huge pen transform"));
+        assert_eq!(
+            (px(&img, 10, 6), px(&img, 11, 6), px(&img, 15, 0)),
+            (red, green, green)
+        );
+        // A dashed-line cap under the clamped width,
+        // made observable by a Left alignment: the
+        // stroke lies north of the eastbound line with
+        // its aligned edge on it, so the canvas rows sit
+        // at the south edge of the clamped width, where
+        // the triangle cap (base the line thickness)
+        // reaches only half - |t| into the gap -- 0.5
+        // on row 5, 5.5 on row 0 -- and the round cap
+        // (diameter the line thickness) reaches
+        // sqrt(half^2 - t^2), past the canvas on both
+        // rows. The custom pattern is 8 device pixels
+        // on / 100 off against the clamped width
+        // (8/65536 and 100/65536 pen widths), so the
+        // first gap starts at x 8 and no following dash
+        // cap reaches back into the canvas.
+        let capped = |dash_cap: u32, alignment: u32| {
+            let mut optional = dwords(&[dash_cap, 2]);
+            optional.extend_from_slice(&floats(&[8.0 / 65536.0, 100.0 / 65536.0]));
+            optional.extend_from_slice(&dwords(&[alignment]));
+            draw(
+                0x340,
+                2.0,
+                &optional,
+                &huge_world(&lines(&[(0.0, 0.00006), (0.00016, 0.00006)])),
+            )
+        };
+        let img = capped(3, 2).unwrap_or_else(|| panic!("triangle dash cap, huge world"));
+        assert_eq!(
+            (
+                px(&img, 7, 5),
+                px(&img, 8, 5),
+                px(&img, 9, 5),
+                px(&img, 13, 0),
+                px(&img, 14, 0),
+                px(&img, 8, 6)
+            ),
+            (red, red, green, red, green, green)
+        );
+        // Right alignment mirrors it south of the line:
+        // row 6 is the triangle's 0.5 reach and row 11
+        // its 5.5 reach.
+        let img = capped(3, 4).unwrap_or_else(|| panic!("triangle dash cap right, huge world"));
+        assert_eq!(
+            (
+                px(&img, 8, 5),
+                px(&img, 8, 6),
+                px(&img, 9, 6),
+                px(&img, 13, 11),
+                px(&img, 14, 11)
+            ),
+            (green, red, green, red, green)
+        );
+        // Round paints the whole gap on both edge rows;
+        // flat paints none of it.
+        let img = capped(2, 2).unwrap_or_else(|| panic!("round dash cap, huge world"));
+        assert_eq!(
+            (px(&img, 9, 5), px(&img, 15, 0), px(&img, 8, 6)),
+            (red, red, green)
+        );
+        let img = capped(0, 2).unwrap_or_else(|| panic!("flat dash cap, huge world"));
+        assert_eq!(
+            (px(&img, 7, 5), px(&img, 8, 5), px(&img, 8, 0)),
+            (red, green, green)
+        );
+        // The same triangle cap through a huge pen
+        // transform instead of the world transform.
+        let mut optional = floats(&[1.0e7, 0.0, 0.0, 1.0e7, 0.0, 0.0]);
+        optional.extend_from_slice(&dwords(&[3, 2]));
+        optional.extend_from_slice(&floats(&[8.0 / 65536.0, 100.0 / 65536.0]));
+        optional.extend_from_slice(&dwords(&[2]));
+        let img = draw(0x341, 2.0, &optional, &lines(&[(0.0, 6.0), (16.0, 6.0)]))
+            .unwrap_or_else(|| panic!("triangle dash cap under huge pen transform"));
+        assert_eq!(
+            (
+                px(&img, 8, 5),
+                px(&img, 9, 5),
+                px(&img, 13, 0),
+                px(&img, 14, 0)
+            ),
+            (red, green, red, green)
+        );
+        // Still failing cleanly under the huge
+        // transform: an unknown join, a non-positive /
+        // over-cap / non-finite miter limit, an unknown
+        // dashed-line cap, and a triangle dashed-line
+        // cap on an Inset-aligned dashed pen (Microsoft
+        // Learn Pen.DashCap / DashCap: an inset pen
+        // cannot draw triangular dash caps, so the
+        // combination is not reproduced, like compound
+        // lines under Inset above) -- the width clamp
+        // does not bypass the pen's own validation. A
+        // solid pen's triangle dash cap draws no dash,
+        // so it stays accepted.
+        assert!(draw(0x08, 2.0, &dwords(&[4]), &huge_world(&turn)).is_none());
+        for limit in [0.0, -1.0, 2.0e6, f32::NAN, f32::INFINITY] {
+            assert!(
+                draw(0x10, 2.0, &floats(&[limit]), &huge_world(&turn)).is_none(),
+                "miter limit {limit}"
+            );
+        }
+        assert!(draw(0x40, 2.0, &dwords(&[1]), &huge_world(&tiny)).is_none());
+        assert!(capped(3, 1).is_none());
+        let mut optional = dwords(&[3]);
+        optional.extend_from_slice(&dwords(&[1]));
+        assert!(draw(0x240, 2.0, &optional, &huge_world(&tiny)).is_some());
     }
 
     /// EMF+ pen transform, anisotropic subset (ENG-4): the
