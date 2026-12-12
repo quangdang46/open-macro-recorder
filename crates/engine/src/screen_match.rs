@@ -11063,9 +11063,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// no record definition among the 21 drawing records
 /// of 2.3.4, so no layout is defined for it), or a
 /// terminal-server record outside its subset
-/// (EmfPlusSetTSGraphics 0x4039 with a palette or
-/// inside a container, EmfPlusSetTSClip 0x403A in its
-/// compressed form) —
+/// (EmfPlusSetTSGraphics 0x4039 inside a container,
+/// EmfPlusSetTSClip 0x403A in its compressed form) —
 /// fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
 /// and pixel-offset modes are accepted but not reproduced:
@@ -15826,10 +15825,20 @@ impl EmfPlusState {
                 // RenderOriginX/Y (i16), TextContrast
                 // (u16, 0..=12), FilterType, PixelOffset,
                 // then the 24-byte WorldToDevice matrix.
-                // The T flag bit (0x0001) adds a palette
-                // after the state, which stays unsupported,
-                // as does the record inside a container
-                // (which level the state lands on is not
+                // The T flag bit (0x0001) adds an
+                // EmfPlusPalette (2.2.2.28:
+                // PaletteStyleFlags composed of the
+                // PaletteStyle flags 0x01/0x02/0x04 of
+                // 2.1.2.5, PaletteCount, that many
+                // EmfPlusARGB entries) after the state;
+                // it is validated and inert on this
+                // true-colour canvas, as EMF+ colours are
+                // ARGB and indexed bitmaps carry their
+                // own palette (a halftone palette's
+                // dithering is the exact-halftone
+                // residual, DOC-20). The record inside a
+                // container stays unsupported (which
+                // level the state lands on is not
                 // pinned). At the top level WorldToDevice
                 // is the world-to-device matrix, so it
                 // replaces the world transform and resets
@@ -15842,7 +15851,20 @@ impl EmfPlusState {
                 // product notes), so the level mapping is
                 // DOC-20.
                 0x4039 => {
-                    if body.len() != 36 || flags & 0x0001 != 0 || self.levels.len() != 1 {
+                    if self.levels.len() != 1 {
+                        return None;
+                    }
+                    if flags & 0x0001 != 0 {
+                        // Palette: style flags, count, then
+                        // exactly count ARGB entries.
+                        let count = rd_u32(body, 40)? as usize;
+                        if rd_u32(body, 36)? & !0x07 != 0
+                            || count == 0
+                            || body.len() != 44usize.checked_add(count.checked_mul(4)?)?
+                        {
+                            return None;
+                        }
+                    } else if body.len() != 36 {
                         return None;
                     }
                     if body[2] > 1 || rd_u16(body, 8)? > 12 {
@@ -40173,23 +40195,29 @@ mod tests {
     /// the graphics state in 36 body bytes (mode bytes,
     /// RenderOriginX/Y, TextContrast, FilterType,
     /// PixelOffset, then the 24-byte WorldToDevice
-    /// matrix; the T flag bit 0x0001 adds a palette,
-    /// which stays unsupported) and EmfPlusSetTSClip
+    /// matrix; the T flag bit 0x0001 adds an
+    /// EmfPlusPalette, 2.2.2.28) and EmfPlusSetTSClip
     /// (2.3.8.1) carries NumRects (low 15 flag bits)
     /// clip rectangles, 8 bytes each with the C bit
     /// (0x8000) clear. The reproduced subset applies
     /// SetTSGraphics at the top level only: WorldToDevice
     /// replaces the world/page transform (it is the
     /// world-to-device matrix), CompositingMode and the
-    /// rendering origin take effect, and the remaining
+    /// rendering origin take effect, the remaining
     /// mode bytes are accepted inert like their property
-    /// records. SetTSClip replaces the clip with its
-    /// device-space left/top/right/bottom rectangles
-    /// (the compression text names top/bottom points;
-    /// the C-set compressed form, whose sign encoding
-    /// the spec does not pin, stays fail-clean, as does
-    /// a palette or a SetTSGraphics inside a container,
-    /// whose level mapping is not pinned; DOC-20).
+    /// records, and a well-formed palette (PaletteStyle
+    /// flags of 2.1.2.5, PaletteCount ARGB entries
+    /// exactly filling the body) is validated and inert
+    /// on this true-colour canvas. SetTSClip replaces
+    /// the current level's clip with its device-space
+    /// left/top/right/bottom rectangles, intersected
+    /// with any outer container clip (the compression
+    /// text names top/bottom points; the C-set
+    /// compressed form, whose sign encoding and
+    /// first-rectangle delta base the spec does not
+    /// pin, stays fail-clean, as does a SetTSGraphics
+    /// inside a container, whose level mapping is not
+    /// pinned; DOC-20).
     /// Windows does not generate either record and only
     /// GDI+ 1.1 supports them (spec product notes).
     #[test]
@@ -40379,15 +40407,83 @@ mod tests {
         stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 4, 3]));
         let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
         assert_eq!(px(&img, 1, 1), white);
+        // SetTSClip inside a container replaces the
+        // container level's clip, still intersected with
+        // the outer clip: the outer clip allows columns
+        // 0..3, the container TS clip columns 1..4, so
+        // the red fill lands in columns 1..3 only; after
+        // EndContainer the outer clip alone governs the
+        // green row (columns 0..3).
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&plus(0x4032, 0, &floats(&[0.0, 0.0, 3.0, 3.0])));
+        stream.extend_from_slice(&plus(0x4028, 0, &dwords(&[7])));
+        stream.extend_from_slice(&ts_clip(1, &[[1, 0, 4, 3]]));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 4, 2]));
+        stream.extend_from_slice(&plus(0x4029, 0, &dwords(&[7])));
+        stream.extend_from_slice(&fill(0xFF00_C800, [0, 2, 4, 1]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(
+            [
+                px(&img, 0, 0),
+                px(&img, 1, 0),
+                px(&img, 2, 1),
+                px(&img, 3, 0)
+            ],
+            [white, red, red, white]
+        );
+        assert_eq!(
+            [px(&img, 0, 2), px(&img, 2, 2), px(&img, 3, 2)],
+            [[0, 200, 0], [0, 200, 0], white]
+        );
+        // SetTSGraphics with a palette (T flag): the
+        // EmfPlusPalette after the 36-byte state
+        // (PaletteStyleFlags, PaletteCount, that many
+        // ARGB entries) is validated and inert on this
+        // true-colour canvas -- EMF+ colours are ARGB
+        // and indexed bitmaps carry their own palette --
+        // while the state itself still applies: the
+        // translate-x+1 WorldToDevice moves the unit
+        // fill to (1, 0).
+        let ts_palette = |flags: u16, style: u32, count: u32, entries: &[u32]| {
+            let mut data = vec![0u8; 12];
+            data.extend_from_slice(&floats(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0]));
+            data.extend_from_slice(&dwords(&[style, count]));
+            data.extend_from_slice(&dwords(entries));
+            plus(0x4039, flags, &data)
+        };
+        let mut stream = header.clone();
+        stream.extend_from_slice(&clear);
+        stream.extend_from_slice(&ts_palette(
+            0x0001,
+            0x0000_0005,
+            3,
+            &[0xFF10_2030, 0x8040_5060, 0xFF70_8090],
+        ));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 1, 1]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(
+            [px(&img, 0, 0), px(&img, 1, 0), px(&img, 2, 0)],
+            [white, red, white]
+        );
         // Unsupported or malformed forms fail cleanly: a
-        // palette (T flag), a truncated/trailing
-        // SetTSGraphics body, CompositingMode past
-        // SourceCopy, TextContrast past 12, a non-finite
-        // matrix, SetTSGraphics inside a container, the
+        // malformed palette (an unknown PaletteStyle
+        // flag, a PaletteCount that disagrees with the
+        // body either way, a zero count, the T flag with
+        // no palette bytes, palette bytes without the T
+        // flag), a truncated/trailing SetTSGraphics
+        // body, CompositingMode past SourceCopy,
+        // TextContrast past 12, a non-finite matrix,
+        // SetTSGraphics inside a container, the
         // compressed (C) SetTSClip form, and a NumRects
         // that disagrees with the body length.
         let bad_graphics = [
+            ts_palette(0x0001, 0x0000_0008, 1, &[0xFF10_2030]),
+            ts_palette(0x0001, 0, 2, &[0xFF10_2030]),
+            ts_palette(0x0001, 0, 1, &[0xFF10_2030, 0xFF40_5060]),
+            ts_palette(0x0001, 0, 0, &[]),
             ts_graphics(1, 0, [0, 0], 4, identity),
+            ts_palette(0, 0, 1, &[0xFF10_2030]),
             ts_graphics(0, 2, [0, 0], 4, identity),
             ts_graphics(0, 0, [0, 0], 13, identity),
             ts_graphics(0, 0, [0, 0], 4, [f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]),
