@@ -11031,7 +11031,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// a nested world transform and clip inside the outer
 /// ones, sharing the Save stack), zero-character
 /// DrawString/DrawDriverString and space-only DrawString
-/// records naming a well-formed font (and, for
+/// and CmapLookup DrawDriverString records naming a
+/// well-formed font (and, for
 /// DrawString, string-format) object — no glyph ink, so
 /// nothing paints, as with the GDI zero-character text
 /// records — the inert
@@ -15630,27 +15631,52 @@ impl EmfPlusState {
                 // the font ObjectId byte over BrushId,
                 // DriverStringOptionsFlags, MatrixPresent,
                 // GlyphCount, Glyphs, GlyphPos, optional
-                // TransformMatrix. As with DrawString, only
-                // a zero GlyphCount is reproduced (nothing
-                // paints); the option flags must be composed
-                // of the defined bits (CmapLookup, Vertical,
-                // RealizedAdvance, LimitSubpixel) and a
-                // present matrix must be finite. The body is
-                // then exactly the fixed fields plus the
-                // optional 24-byte matrix.
+                // TransformMatrix. DataSize is exactly
+                // 16 + 10*GlyphCount, plus 24 with a matrix
+                // (Glyphs is 2 bytes and GlyphPos one
+                // EmfPlusPointF per glyph, RealizedAdvance
+                // included). As with DrawString, a zero
+                // GlyphCount paints nothing; so does a
+                // CmapLookup string of U+0020 spaces alone,
+                // because CmapLookup makes each Glyphs value
+                // a Unicode character and the space glyph
+                // has no contours -- unless the font style
+                // underlines/strikes out (FontStyleFlags
+                // 4/8). Without CmapLookup the values are
+                // glyph indexes, where 0x0020 is no
+                // particular glyph, so they still fail, as
+                // does any other character. Vertical,
+                // RealizedAdvance and LimitSubpixel only
+                // position/cache glyphs and create no ink
+                // for a space; glyph positions and a present
+                // matrix must be finite.
                 0x4036 => {
-                    self.empty_text_refs(flags, rd_u32(body, 0)?)?;
+                    let style = self.empty_text_refs(flags, rd_u32(body, 0)?)?;
+                    let options = rd_u32(body, 4)?;
                     let matrix = rd_u32(body, 8)?;
-                    if rd_u32(body, 4)? & !0xF != 0
-                        || matrix > 1
-                        || rd_u32(body, 12)? != 0
-                        || body.len() != 16 + 24 * matrix as usize
-                    {
+                    let count = rd_u32(body, 12)? as usize;
+                    let data_size = count
+                        .checked_mul(10)
+                        .and_then(|n| n.checked_add(16 + 24 * matrix as usize));
+                    if options & !0xF != 0 || matrix > 1 || data_size != Some(body.len()) {
                         return None;
+                    }
+                    if count > 0 {
+                        if options & 1 == 0
+                            || style & 0xC != 0
+                            || !(0..count).all(|i| {
+                                body.get(16 + 2 * i..18 + 2 * i) == Some(&[0x20, 0x00][..])
+                            })
+                        {
+                            return None;
+                        }
+                        for i in 0..2 * count {
+                            emf_plus_f32(body, 16 + 2 * count + 4 * i)?;
+                        }
                     }
                     if matrix == 1 {
                         for i in 0..6 {
-                            emf_plus_f32(body, 16 + 4 * i)?;
+                            emf_plus_f32(body, 16 + 10 * count + 4 * i)?;
                         }
                     }
                 }
@@ -44183,6 +44209,9 @@ mod tests {
     /// out or the format trims with an ellipsis. Any other
     /// characters, a malformed or wrong-type referenced
     /// object, or a malformed record still fails the decode.
+    /// A CmapLookup DrawDriverString of U+0020 spaces alone
+    /// likewise paints nothing (without CmapLookup the
+    /// values are glyph indexes, not characters).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_empty_text() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -44280,6 +44309,34 @@ mod tests {
         let mut driver_matrix_data = dwords(&[0, 0, 1, 0]);
         driver_matrix_data.extend_from_slice(&floats(&[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
         let driver_matrix = plus(0x4036, 0x0001, &driver_matrix_data);
+        // Space-only DrawDriverString: with CmapLookup set
+        // each Glyphs value is a Unicode character
+        // (MS-EMFPLUS 2.3.4.6), so U+0020 spaces paint
+        // nothing as in DrawString. DataSize is exactly
+        // 16 + 10*GlyphCount (+24 with a matrix) -- not
+        // 32-bit aligned for odd counts -- while Size is
+        // the aligned record size, leaving indeterminate
+        // padding after DataSize.
+        let driver_spaces = |flags: u16, brush: u32, options: u32, count: u32, matrix: bool| {
+            let mut d = dwords(&[brush, options, u32::from(matrix), count]);
+            for _ in 0..count {
+                d.extend_from_slice(&0x0020u16.to_le_bytes());
+            }
+            for i in 0..count {
+                d.extend_from_slice(&floats(&[1.0 + i as f32, 0.5 * i as f32]));
+            }
+            if matrix {
+                d.extend_from_slice(&floats(&[1.0, 0.0, 0.0, 1.0, 0.5, 0.0]));
+            }
+            let mut v = Vec::new();
+            v.extend_from_slice(&0x4036u16.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&(((12 + d.len() + 3) & !3) as u32).to_le_bytes());
+            v.extend_from_slice(&(d.len() as u32).to_le_bytes());
+            v.extend_from_slice(&d);
+            v.resize((12 + d.len() + 3) & !3, 0xA5);
+            v
+        };
         let base = |extra: &[u8]| {
             let mut stream = header.clone();
             stream.extend_from_slice(&clear);
@@ -44298,6 +44355,21 @@ mod tests {
         }
         stream.extend_from_slice(&driver);
         stream.extend_from_slice(&driver_matrix);
+        // CmapLookup space-only driver strings: odd/even
+        // counts, every other option bit (Vertical,
+        // RealizedAdvance, LimitSubpixel -- none creates
+        // ink for a space), a transform matrix, and an
+        // inline brush.
+        for (options, count, matrix) in [
+            (1, 1, false),
+            (1, 2, false),
+            (3, 3, false),
+            (5, 5, false),
+            (0xF, 2, true),
+        ] {
+            stream.extend_from_slice(&driver_spaces(0x0001, 0, options, count, matrix));
+        }
+        stream.extend_from_slice(&driver_spaces(0x8001, 0xFF00_C800, 9, 1, false));
         // Rebuild in order: the extra records above landed
         // after the fill, which is fine — they paint
         // nothing either way.
@@ -44364,6 +44436,50 @@ mod tests {
             // matrix-present record missing its matrix.
             plus(0x4036, 0x0001, &dwords(&[0, 0x10, 0, 0])),
             plus(0x4036, 0x0001, &dwords(&[0, 0, 1, 0])),
+            // Without CmapLookup the Glyphs values are
+            // glyph indexes, and index 0x0020 is not a
+            // space in any particular font.
+            driver_spaces(0x0001, 0, 0, 2, false),
+            driver_spaces(0x0001, 0, 0xE, 2, false),
+            // A real glyph / NBSP / tab beside spaces, a
+            // GlyphCount/body mismatch in both directions,
+            // a non-finite glyph position, and a DataSize
+            // padded past the 16 + 10*GlyphCount formula.
+            {
+                let mut r = driver_spaces(0x0001, 0, 1, 2, false);
+                r[30..32].copy_from_slice(&0x0041u16.to_le_bytes());
+                r
+            },
+            {
+                let mut r = driver_spaces(0x0001, 0, 1, 1, false);
+                r[28..30].copy_from_slice(&0x00A0u16.to_le_bytes());
+                r
+            },
+            {
+                let mut r = driver_spaces(0x0001, 0, 1, 1, false);
+                r[28..30].copy_from_slice(&0x0009u16.to_le_bytes());
+                r
+            },
+            {
+                let mut r = driver_spaces(0x0001, 0, 1, 2, false);
+                r[24..28].copy_from_slice(&3u32.to_le_bytes());
+                r
+            },
+            {
+                let mut r = driver_spaces(0x0001, 0, 1, 3, false);
+                r[24..28].copy_from_slice(&1u32.to_le_bytes());
+                r
+            },
+            {
+                let mut r = driver_spaces(0x0001, 0, 1, 1, false);
+                r[30..34].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
+                r
+            },
+            {
+                let mut r = driver_spaces(0x0001, 0, 1, 1, false);
+                r[8..12].copy_from_slice(&28u32.to_le_bytes());
+                r
+            },
         ] {
             let stream = base(&bad);
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
@@ -44521,6 +44637,24 @@ mod tests {
                 if ok {
                     assert_eq!(&decoded.unwrap().rgb24[0..3], &[200, 0, 0]);
                 }
+            }
+        }
+        // The same underline/strikeout guard applies to
+        // CmapLookup space-only driver strings; bold+italic
+        // (style 3, the fixture font) paints nothing.
+        for (style, ok) in [(4u32, false), (8, false), (3, true)] {
+            let font_obj = plus(0x4008, 0x0601, &with_dword(&font_data, 12, style));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&brush);
+            stream.extend_from_slice(&font_obj);
+            stream.extend_from_slice(&format);
+            stream.extend_from_slice(&driver_spaces(0x0001, 0, 1, 2, false));
+            stream.extend_from_slice(&fill);
+            let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream)));
+            assert_eq!(decoded.is_some(), ok);
+            if ok {
+                assert_eq!(&decoded.unwrap().rgb24[0..3], &[200, 0, 0]);
             }
         }
     }
