@@ -11438,7 +11438,13 @@ impl EmfPlusState {
                 ],
             );
         }
-        (m.iter().all(|v| v.is_finite()) && m[0] * m[3] - m[1] * m[2] != 0.0).then_some(m)
+        // A singular finite transform is a valid state:
+        // geometry under it collapses to zero area (the
+        // brush/pen/image resolvers treat their inverse
+        // or width accordingly), so only a non-finite
+        // composition -- nested levels overflowing --
+        // fails here.
+        m.iter().all(|v| v.is_finite()).then_some(m)
     }
 
     /// Effective clip: the intersection of every level's
@@ -11596,7 +11602,17 @@ impl EmfPlusState {
                     None => m,
                 };
                 let det = m[0] * m[3] - m[1] * m[2];
-                if det == 0.0 || !det.is_finite() {
+                if det == 0.0 {
+                    // Singular world transform: the fill
+                    // geometry collapses to zero area, so
+                    // a transparent brush paints the same
+                    // nothing without rejecting the record.
+                    return Some(MetafileBrush::Solid {
+                        color: [0, 0, 0],
+                        alpha: 0,
+                    });
+                }
+                if !det.is_finite() {
                     return None;
                 }
                 // Brush-space point of a device point is
@@ -11662,7 +11678,15 @@ impl EmfPlusState {
                     None => m,
                 };
                 let det = m[0] * m[3] - m[1] * m[2];
-                if det == 0.0 || !det.is_finite() {
+                if det == 0.0 {
+                    // Singular transform, as the linear
+                    // gradient above: zero-area fill.
+                    return Some(MetafileBrush::Solid {
+                        color: [0, 0, 0],
+                        alpha: 0,
+                    });
+                }
+                if !det.is_finite() {
                     return None;
                 }
                 let u = [m[3] / det, -m[2] / det, (-m[3] * m[4] + m[2] * m[5]) / det];
@@ -11703,7 +11727,15 @@ impl EmfPlusState {
                     None => m,
                 };
                 let det = m[0] * m[3] - m[1] * m[2];
-                if det == 0.0 || !det.is_finite() {
+                if det == 0.0 {
+                    // Singular transform, as the linear
+                    // gradient above: zero-area fill.
+                    return Some(MetafileBrush::Solid {
+                        color: [0, 0, 0],
+                        alpha: 0,
+                    });
+                }
+                if !det.is_finite() {
                     return None;
                 }
                 let inv = [
@@ -11788,22 +11820,72 @@ impl EmfPlusState {
                 custom_end,
                 tip,
             }) => {
+                if *unit == 0 && *width > 0.0 && m[0] * m[3] - m[1] * m[2] == 0.0 {
+                    // A world-unit pen under a singular
+                    // transform has a degenerate (zero-area)
+                    // tip, so its stroke paints nothing --
+                    // not the 1-device-pixel hairline a
+                    // zero-width pen definition means. A
+                    // transparent pen reproduces that
+                    // without rejecting the record; dash,
+                    // caps and the embedded brush cannot
+                    // paint either.
+                    return Some((
+                        None,
+                        ([0, 0, 0], 0),
+                        1,
+                        Arc::from([] as [i64; 0]),
+                        MetafilePenStyle {
+                            dash_offset: 0,
+                            join: *join,
+                            miter_limit: *miter_limit,
+                            alignment: *alignment,
+                            start_cap: *start_cap,
+                            end_cap: *end_cap,
+                            dash_cap: *dash_cap,
+                            compound: compound.clone(),
+                            custom_start: None,
+                            custom_end: None,
+                            tip: None,
+                        },
+                    ));
+                }
                 let scale = if *unit == 0 {
-                    (m[0] * m[3] - m[1] * m[2]).abs().sqrt()
+                    let scale = (m[0] * m[3] - m[1] * m[2]).abs().sqrt();
+                    // Opposing infinities in the determinant
+                    // of a huge composed transform: the
+                    // geometry itself fails as a NaN device
+                    // point, so treat the width as huge
+                    // rather than rejecting here first.
+                    if scale.is_nan() {
+                        f64::INFINITY
+                    } else {
+                        scale
+                    }
                 } else {
                     emf_plus_unit_scale(*unit, self.dpi.0)?
                 };
-                let device = (width * scale).round();
-                if !device.is_finite() || device > 0x10000 as f64 {
+                // A huge finite world transform gives a
+                // huge device pen width: clamp it to the
+                // hostile-record cap like device geometry
+                // instead of rejecting the record. A pen
+                // whose own width is already past the cap
+                // at unit scale stays unsupported.
+                if width * scale > 0x10000 as f64 && scale <= 1.0 {
                     return None;
                 }
+                let device = (width * scale).min(0x10000 as f64).round();
                 // Dash runs are multiples of the pen width
                 // in the pen's units, so they scale with
                 // the width (a zero width is GDI+'s
                 // 1-device-pixel hairline). A run that
                 // rounds below one device pixel is not
                 // reproduced; fail cleanly instead.
-                let multiplier = if *width == 0.0 { 1.0 } else { width * scale };
+                let multiplier = if *width == 0.0 {
+                    1.0
+                } else {
+                    (width * scale).min(0x10000 as f64)
+                };
                 let mut runs = Vec::with_capacity(dash.len());
                 for run in dash.iter() {
                     let device_run = (run * multiplier).round();
@@ -12166,13 +12248,32 @@ impl EmfPlusState {
         };
         // World coordinates of a device point, as affine
         // coefficients (the inverse transform, as in the
-        // texture brush resolution).
-        let det = m[0] * m[3] - m[1] * m[2];
-        if det == 0.0 || !det.is_finite() {
-            return None;
+        // texture brush resolution). A singular world
+        // transform collapses the destination to zero
+        // area: the call draws nothing and playback
+        // continues. The inverse is computed on the
+        // linear part scaled by its largest component,
+        // so a huge finite transform does not overflow
+        // the determinant to infinity.
+        let norm = m[0].abs().max(m[1].abs()).max(m[2].abs()).max(m[3].abs());
+        if norm == 0.0 {
+            return Some(None);
         }
-        let wx = [m[3] / det, -m[2] / det, (-m[3] * m[4] + m[2] * m[5]) / det];
-        let wy = [-m[1] / det, m[0] / det, (m[1] * m[4] - m[0] * m[5]) / det];
+        let (a, b, c, d) = (m[0] / norm, m[1] / norm, m[2] / norm, m[3] / norm);
+        let det = a * d - b * c;
+        if det == 0.0 || !det.is_finite() {
+            return Some(None);
+        }
+        let wx = [
+            d / (det * norm),
+            -c / (det * norm),
+            (-d * m[4] + c * m[5]) / (det * norm),
+        ];
+        let wy = [
+            -b / (det * norm),
+            a / (det * norm),
+            (b * m[4] - a * m[5]) / (det * norm),
+        ];
         // Source coordinates as alpha*wx + beta*wy + gamma.
         let compose = |(alpha, beta, gamma): (f64, f64, f64)| {
             [
@@ -15901,33 +16002,61 @@ impl EmfPlusState {
                 // SrcRect onto DestRect (drawing in SrcRect
                 // coordinates lands in DestRect), in that page
                 // unit; its clip starts unbounded, still
-                // intersected with the outer clip.
+                // intersected with the outer clip. The
+                // rects read raw: a non-finite component, a
+                // zero dest/src size, or a composition with
+                // outer levels overflowing to a non-finite
+                // matrix is a failed BeginContainer call
+                // like an invalid
+                // PageUnit below, while a huge finite ratio
+                // is stored and drawing clamps as usual.
                 0x4027 => {
                     if flags >> 8 != 0 || body.len() != 36 {
                         return None;
                     }
                     let unit = flags as u32 & 0xFF;
-                    let dest = (
-                        emf_plus_f32(body, 0)?,
-                        emf_plus_f32(body, 4)?,
-                        emf_plus_f32(body, 8)?,
-                        emf_plus_f32(body, 12)?,
-                    );
-                    let src = (
-                        emf_plus_f32(body, 16)?,
-                        emf_plus_f32(body, 20)?,
-                        emf_plus_f32(body, 24)?,
-                        emf_plus_f32(body, 28)?,
-                    );
-                    if src.2 == 0.0 || src.3 == 0.0 || dest.2 == 0.0 || dest.3 == 0.0 {
-                        return None;
-                    }
-                    if emf_plus_unit_scale(unit, self.dpi.0).is_none() {
+                    let raw =
+                        |off: usize| rd_u32(body, off).map(|bits| f32::from_bits(bits) as f64);
+                    let dest = (raw(0)?, raw(4)?, raw(8)?, raw(12)?);
+                    let src = (raw(16)?, raw(20)?, raw(24)?, raw(28)?);
+                    let (sx, sy) = (dest.2 / src.2, dest.3 / src.3);
+                    let world = [sx, 0.0, 0.0, sy, dest.0 - src.0 * sx, dest.1 - src.1 * sy];
+                    let level = EmfPlusGraphics {
+                        world,
+                        page_unit: unit,
+                        page_scale: 1.0,
+                        clip: None,
+                        origin: (0, 0),
+                        // A container inherits the
+                        // compositing mode.
+                        compositing_copy: self.graphics().compositing_copy,
+                        interpolation: self.graphics().interpolation,
+                    };
+                    // The ratio of two finite f32 rects is
+                    // always finite in f64, but composing
+                    // it inside already-huge outer levels
+                    // can overflow the effective transform;
+                    // that begin fails like the others.
+                    self.levels.push(level.clone());
+                    let effective_finite = self.xform().is_some();
+                    self.levels.pop();
+                    if emf_plus_unit_scale(unit, self.dpi.0).is_none()
+                        || ![dest.0, dest.1, dest.2, dest.3, src.0, src.1, src.2, src.3]
+                            .iter()
+                            .all(|v| v.is_finite())
+                        || src.2 == 0.0
+                        || src.3 == 0.0
+                        || dest.2 == 0.0
+                        || dest.3 == 0.0
+                        || !world.iter().all(|v| v.is_finite())
+                        || !effective_finite
+                    {
                         // A PageUnit outside UnitType
-                        // (2.1.1.32) is a failed
-                        // BeginContainer call: no container
-                        // is pushed, drawing stays in the
-                        // outer state, and the matching
+                        // (2.1.1.32), or a dest/src pair that
+                        // cannot define a finite transform,
+                        // is a failed BeginContainer call: no
+                        // container is pushed, drawing stays
+                        // in the outer state, and the matching
                         // EndContainer is inert. An id that
                         // is already open needs no marker;
                         // its EndContainer closes the real
@@ -15943,18 +16072,6 @@ impl EmfPlusState {
                             self.failed_containers.push(id);
                         }
                     } else {
-                        let (sx, sy) = (dest.2 / src.2, dest.3 / src.3);
-                        let level = EmfPlusGraphics {
-                            world: [sx, 0.0, 0.0, sy, dest.0 - src.0 * sx, dest.1 - src.1 * sy],
-                            page_unit: unit,
-                            page_scale: 1.0,
-                            clip: None,
-                            origin: (0, 0),
-                            // A container inherits the
-                            // compositing mode.
-                            compositing_copy: self.graphics().compositing_copy,
-                            interpolation: self.graphics().interpolation,
-                        };
                         self.begin_container(rd_u32(body, 32)?, level)?;
                     }
                 }
@@ -16026,15 +16143,29 @@ impl EmfPlusState {
                 // bodies are malformed. The A flag (0x2000)
                 // post-multiplies; without it the new transform
                 // is pre-multiplied (applied to points first).
+                // The arguments read raw: a non-finite
+                // component, or a composition overflowing
+                // to a non-finite matrix, is a failed
+                // Graphics transform setter keeping the
+                // previous transform (and clip), like a
+                // non-finite SetClipRect argument, while a
+                // singular or huge finite matrix is stored
+                // and drawing under it collapses or clamps.
                 0x402A => {
                     if body.len() != 24 {
                         return None;
                     }
                     let mut m = [0.0; 6];
                     for (i, slot) in m.iter_mut().enumerate() {
-                        *slot = emf_plus_f32(body, i * 4)?;
+                        *slot = f32::from_bits(rd_u32(body, i * 4)?) as f64;
                     }
-                    self.graphics_mut().world = m;
+                    if m.iter().all(|v| v.is_finite()) {
+                        let previous = self.graphics().world;
+                        self.graphics_mut().world = m;
+                        if self.xform().is_none() {
+                            self.graphics_mut().world = previous;
+                        }
+                    }
                 }
                 0x402B => {
                     if !body.is_empty() {
@@ -16051,36 +16182,32 @@ impl EmfPlusState {
                     if body.len() != exact {
                         return None;
                     }
+                    let raw =
+                        |off: usize| rd_u32(body, off).map(|bits| f32::from_bits(bits) as f64);
                     let m = match kind {
                         0x402C => {
                             let mut m = [0.0; 6];
                             for (i, slot) in m.iter_mut().enumerate() {
-                                *slot = emf_plus_f32(body, i * 4)?;
+                                *slot = raw(i * 4)?;
                             }
                             m
                         }
-                        0x402D => [
-                            1.0,
-                            0.0,
-                            0.0,
-                            1.0,
-                            emf_plus_f32(body, 0)?,
-                            emf_plus_f32(body, 4)?,
-                        ],
-                        0x402E => [
-                            emf_plus_f32(body, 0)?,
-                            0.0,
-                            0.0,
-                            emf_plus_f32(body, 4)?,
-                            0.0,
-                            0.0,
-                        ],
+                        0x402D => [1.0, 0.0, 0.0, 1.0, raw(0)?, raw(4)?],
+                        0x402E => [raw(0)?, 0.0, 0.0, raw(4)?, 0.0, 0.0],
                         _ => {
-                            let angle = emf_plus_f32(body, 0)?.to_radians();
-                            let (sin, cos) = angle.sin_cos();
+                            let angle = raw(0)?;
+                            if !angle.is_finite() {
+                                // Failed setter; keep state.
+                                continue;
+                            }
+                            let (sin, cos) = angle.to_radians().sin_cos();
                             [cos, sin, -sin, cos, 0.0, 0.0]
                         }
                     };
+                    if !m.iter().all(|v| v.is_finite()) {
+                        // Failed setter; keep state.
+                        continue;
+                    }
                     let compose = |outer: [f64; 6], inner: [f64; 6]| {
                         [
                             outer[0] * inner[0] + outer[2] * inner[1],
@@ -16092,11 +16219,18 @@ impl EmfPlusState {
                         ]
                     };
                     let world = self.graphics().world;
-                    self.graphics_mut().world = if flags & 0x2000 != 0 {
+                    let composed = if flags & 0x2000 != 0 {
                         compose(m, world)
                     } else {
                         compose(world, m)
                     };
+                    if composed.iter().all(|v| v.is_finite()) {
+                        let previous = self.graphics().world;
+                        self.graphics_mut().world = composed;
+                        if self.xform().is_none() {
+                            self.graphics_mut().world = previous;
+                        }
+                    }
                 }
                 // EmfPlusSetPageTransform (2.3.9.5): unit in
                 // the low flag byte, page scale in the body;
@@ -16121,8 +16255,13 @@ impl EmfPlusState {
                     } else if scale > 1.0e6 {
                         return None;
                     } else {
+                        let previous = (self.graphics().page_unit, self.graphics().page_scale);
                         self.graphics_mut().page_unit = unit;
                         self.graphics_mut().page_scale = scale;
+                        if self.xform().is_none() {
+                            self.graphics_mut().page_unit = previous.0;
+                            self.graphics_mut().page_scale = previous.1;
+                        }
                     }
                 }
                 // EmfPlusResetClip (2.3.1.2): DataSize MUST
@@ -16573,7 +16712,14 @@ impl EmfPlusState {
                     }
                     let mut m = [0.0; 6];
                     for (i, slot) in m.iter_mut().enumerate() {
-                        *slot = emf_plus_f32(body, 12 + i * 4)?;
+                        *slot = f32::from_bits(rd_u32(body, 12 + i * 4)?) as f64;
+                    }
+                    if !m.iter().all(|v| v.is_finite()) {
+                        // A non-finite WorldToDevice matrix
+                        // is a failed setter keeping the
+                        // previous graphics state, like a
+                        // non-finite SetWorldTransform.
+                        continue;
                     }
                     let graphics = self.graphics_mut();
                     graphics.world = m;
@@ -42773,6 +42919,485 @@ mod tests {
         );
     }
 
+    /// EMF+ world-transform boundaries (ENG-4,
+    /// MS-EMFPLUS 2.3.9.6 EmfPlusSetWorldTransform
+    /// 0x402A / 2.3.9.2 Reset 0x402B / 2.3.9.1 Multiply
+    /// 0x402C / 2.3.9.7 Translate 0x402D / 2.3.9.4 Scale
+    /// 0x402E / 2.3.9.3 Rotate 0x402F, the matrix an
+    /// EmfPlusTransformMatrix 2.2.2.47 with no finite
+    /// or invertible constraint in the record spec;
+    /// the records map to the GDI+ Graphics transform
+    /// setters, which return a Status): a non-finite
+    /// argument, or a composition that overflows to a
+    /// non-finite matrix, is a failed setter -- the
+    /// previous transform and clip stay in force and
+    /// playback continues -- like a non-finite
+    /// SetClipRect/OffsetClip argument, not a malformed
+    /// metafile. A singular finite transform is stored:
+    /// fills, strokes, gradient fills and clips under it
+    /// collapse to zero area and paint nothing, and a
+    /// later ResetTransform draws normally again. A
+    /// huge finite transform maps ordinary geometry to
+    /// covering or off-canvas device geometry with the
+    /// usual device clamp, pen width included. An
+    /// undefined brush/pen object still fails cleanly,
+    /// and a body of the wrong size stays malformed.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_world_transform_boundaries() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        // Pen object 1: width 1 world unit, solid (200,0,0).
+        let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+        pen_data.extend_from_slice(&floats(&[1.0]));
+        pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+        let pen = plus(0x4008, 0x0201, &pen_data);
+        // Linear-gradient brush object 0: black -> white
+        // over x 0.5..3.5, Clamp.
+        let mut gradient_data = dwords(&[0xDBC0_1002, 4, 0, 4]);
+        gradient_data.extend_from_slice(&floats(&[0.5, 0.0, 3.0, 0.0]));
+        gradient_data.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF, 0, 0xFFFF_FFFF]));
+        let gradient = plus(0x4008, 0x0100, &gradient_data);
+        let fill = |color: u32, rect: [f32; 4]| {
+            let mut data = dwords(&[color, 1]);
+            data.extend_from_slice(&floats(&rect));
+            plus(0x400A, 0x8000, &data)
+        };
+        let fill_red = |rect: [f32; 4]| fill(0xFFC8_0000, rect);
+        let fill_all = fill_red([0.0, 0.0, 4.0, 3.0]);
+        let fill_gradient = |rect: [f32; 4]| {
+            let mut data = dwords(&[0, 1]);
+            data.extend_from_slice(&floats(&rect));
+            plus(0x400A, 0, &data)
+        };
+        let draw_rect = |rect: [f32; 4]| {
+            let mut data = dwords(&[1]);
+            data.extend_from_slice(&floats(&rect));
+            plus(0x400B, 0x0001, &data)
+        };
+        let draw_line = |pts: [(f32, f32); 2]| {
+            let mut data = dwords(&[2]);
+            for (x, y) in pts {
+                data.extend_from_slice(&floats(&[x, y]));
+            }
+            plus(0x400D, 0x0001, &data)
+        };
+        let set = |m: [f32; 6]| plus(0x402A, 0, &floats(&m));
+        let reset = plus(0x402B, 0, &[]);
+        let multiply =
+            |m: [f32; 6], append: bool| plus(0x402C, if append { 0x2000 } else { 0 }, &floats(&m));
+        let translate = |x: f32, y: f32, append: bool| {
+            plus(0x402D, if append { 0x2000 } else { 0 }, &floats(&[x, y]))
+        };
+        let scale = |x: f32, y: f32, append: bool| {
+            plus(0x402E, if append { 0x2000 } else { 0 }, &floats(&[x, y]))
+        };
+        let rotate = |angle: f32, append: bool| {
+            plus(0x402F, if append { 0x2000 } else { 0 }, &floats(&[angle]))
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green, white, black) = ([200, 0, 0], [0, 200, 0], [255, 255, 255], [0, 0, 0]);
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&pen);
+            stream.extend_from_slice(&gradient);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // Non-finite in any component of any transform
+        // record: a failed setter. The base transform
+        // (x + 1) and its clip (world x 0..3, device
+        // x 1..4) stay in force, so the fill lands at
+        // device x = 1 only, and playback continues.
+        let base = set([1.0, 0.0, 0.0, 1.0, 1.0, 0.0]);
+        let base_clip = plus(0x4032, 0, &floats(&[0.0, 0.0, 3.0, 3.0]));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut records = Vec::new();
+            for i in 0..6 {
+                let mut m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                m[i] = bad;
+                records.push(set(m));
+                records.push(multiply(m, false));
+                records.push(multiply(m, true));
+            }
+            for record in [
+                translate(bad, 0.0, false),
+                translate(0.0, bad, true),
+                scale(bad, 1.0, false),
+                scale(1.0, bad, true),
+                rotate(bad, false),
+                rotate(bad, true),
+            ] {
+                records.push(record);
+            }
+            for record in records {
+                let img = scene(&[
+                    base.clone(),
+                    base_clip.clone(),
+                    record,
+                    fill_red([0.0, 0.0, 1.0, 2.0]),
+                ])
+                .unwrap_or_else(|| panic!("non-finite transform {bad} is a failed call"));
+                assert_eq!(px(&img, 1, 0), red, "transform {bad} kept");
+                assert_eq!(px(&img, 1, 1), red, "transform {bad} kept");
+                assert_eq!(px(&img, 0, 0), white, "transform {bad} clip W");
+                assert_eq!(px(&img, 2, 0), white, "transform {bad} fill E");
+                assert_eq!(px(&img, 3, 2), white, "transform {bad} SE");
+            }
+        }
+        // Singular finite transforms collapse drawing to
+        // zero area: solid and gradient fills, rect and
+        // line strokes all paint nothing, whichever axis
+        // or shear degenerates, and ResetTransform
+        // recovers normal drawing.
+        for transform in [
+            set([0.0, 0.0, 0.0, 1.0, 2.0, 0.0]),
+            set([1.0, 0.0, 0.0, 0.0, 0.0, 1.0]),
+            set([0.0, 0.0, 0.0, 0.0, 2.0, 1.0]),
+            set([1.0, 1.0, 1.0, 1.0, 0.0, 0.0]),
+            scale(0.0, 1.0, false),
+            scale(1.0, 0.0, true),
+            multiply([0.0, 0.0, 0.0, 1.0, 2.0, 0.0], false),
+        ] {
+            for draw in [
+                fill_all.clone(),
+                fill_gradient([0.0, 0.0, 4.0, 3.0]),
+                draw_rect([0.0, 0.0, 4.0, 3.0]),
+                draw_line([(0.0, 1.0), (4.0, 1.0)]),
+                draw_line([(1.0, 0.0), (1.0, 3.0)]),
+            ] {
+                let img = scene(&[transform.clone(), draw])
+                    .unwrap_or_else(|| panic!("singular transform draws empty"));
+                assert_eq!(px(&img, 0, 0), white, "singular NW");
+                assert_eq!(px(&img, 1, 1), white, "singular centre");
+                assert_eq!(px(&img, 2, 1), white, "singular collapsed");
+                assert_eq!(px(&img, 3, 2), white, "singular SE");
+            }
+            let img = scene(&[
+                transform,
+                fill_all.clone(),
+                reset.clone(),
+                fill(0xFF00_C800, [3.0, 2.0, 1.0, 1.0]),
+            ])
+            .unwrap_or_else(|| panic!("singular then reset"));
+            assert_eq!(px(&img, 0, 0), white, "singular before reset");
+            assert_eq!(px(&img, 3, 2), green, "reset recovers");
+        }
+        // A clip set under a singular transform is the
+        // collapsed (empty) region: it still bounds the
+        // fill after ResetTransform, until ResetClip.
+        let clip_singular = plus(0x4032, 0, &floats(&[0.0, 0.0, 4.0, 3.0]));
+        let img = scene(&[
+            set([0.0, 0.0, 0.0, 1.0, 2.0, 0.0]),
+            clip_singular.clone(),
+            reset.clone(),
+            fill_all.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 1, 1), white, "singular clip empty");
+        assert_eq!(px(&img, 3, 2), white, "singular clip SE");
+        let img = scene(&[
+            set([0.0, 0.0, 0.0, 1.0, 2.0, 0.0]),
+            clip_singular,
+            reset.clone(),
+            plus(0x4031, 0, &[]),
+            fill_all.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 0, 0), red, "reset clip recovers");
+        assert_eq!(px(&img, 3, 2), red, "reset clip SE");
+        // Huge finite transforms: an ordinary rect maps
+        // to covering device geometry, an off-canvas one
+        // paints nothing, and a huge translation can be
+        // undone exactly. A huge scale composed with its
+        // reciprocal lands back on the canvas.
+        for huge in [1.0e30, f32::MAX] {
+            for transform in [
+                set([huge, 0.0, 0.0, huge, 0.0, 0.0]),
+                scale(huge, huge, false),
+                multiply([huge, 0.0, 0.0, huge, 0.0, 0.0], false),
+            ] {
+                let img = scene(&[transform.clone(), fill_red([0.0, 0.0, 1.0, 1.0])])
+                    .unwrap_or_else(|| panic!("huge transform {huge} covering"));
+                assert_eq!(px(&img, 0, 0), red, "huge {huge} NW");
+                assert_eq!(px(&img, 3, 2), red, "huge {huge} SE");
+                let img = scene(&[transform, fill_red([-1.0, -1.0, 1.0, 1.0])])
+                    .unwrap_or_else(|| panic!("huge transform {huge} off-canvas"));
+                assert_eq!(px(&img, 0, 0), white, "huge {huge} off NW");
+                assert_eq!(px(&img, 3, 2), white, "huge {huge} off SE");
+            }
+            for transform in [
+                set([1.0, 0.0, 0.0, 1.0, huge, 0.0]),
+                translate(huge, 0.0, false),
+                translate(0.0, -huge, true),
+            ] {
+                let img = scene(&[transform, fill_all.clone()])
+                    .unwrap_or_else(|| panic!("huge translation {huge}"));
+                assert_eq!(px(&img, 0, 0), white, "huge translate {huge} NW");
+                assert_eq!(px(&img, 3, 2), white, "huge translate {huge} SE");
+            }
+            // The gradient under a huge scale samples its
+            // clamped start colour across the canvas.
+            let img = scene(&[
+                scale(huge, huge, false),
+                fill_gradient([0.0, 0.0, 1.0, 1.0]),
+            ])
+            .unwrap_or_else(|| panic!("huge transform {huge} gradient"));
+            assert_eq!(px(&img, 0, 0), black, "huge {huge} gradient NW");
+            assert_eq!(px(&img, 3, 2), black, "huge {huge} gradient SE");
+            // A stroke under a huge scale has a huge pen
+            // width: the segment along y = 0 covers the
+            // whole canvas.
+            let img = scene(&[
+                scale(huge, huge, false),
+                draw_line([(0.0, 0.0), (1.0, 0.0)]),
+            ])
+            .unwrap_or_else(|| panic!("huge transform {huge} stroke"));
+            assert_eq!(px(&img, 0, 0), red, "huge {huge} stroke NW");
+            assert_eq!(px(&img, 3, 2), red, "huge {huge} stroke SE");
+        }
+        let img = scene(&[
+            translate(1.0e30, 0.0, false),
+            translate(-1.0e30, 0.0, false),
+            fill_red([0.0, 0.0, 2.0, 2.0]),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 1, 1), red, "huge translate undone");
+        assert_eq!(px(&img, 3, 2), white, "huge translate undone SE");
+        let img = scene(&[
+            scale(1.0e30, 1.0e30, false),
+            scale(1.0e-30, 1.0e-30, false),
+            fill_red([0.0, 0.0, 2.0, 2.0]),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 1, 1), red, "huge scale reciprocal");
+        assert_eq!(px(&img, 3, 2), white, "huge scale reciprocal SE");
+        // Repeated huge scaling eventually overflows the
+        // composed matrix: that composition is a failed
+        // setter keeping the previous (still covering)
+        // transform, not a poisoned state.
+        let mut records = vec![scale(f32::MAX, f32::MAX, false); 8];
+        records.push(fill_red([0.0, 0.0, 1.0, 1.0]));
+        let img = scene(&records).unwrap_or_else(|| panic!("scale overflow failed call"));
+        assert_eq!(px(&img, 0, 0), red, "scale overflow NW");
+        assert_eq!(px(&img, 3, 2), red, "scale overflow SE");
+        // A huge finite rotation angle is a rotation:
+        // a covering rect still covers, and a full turn
+        // is the identity.
+        for angle in [1.0e30, f32::MAX, -1.0e30] {
+            let img = scene(&[rotate(angle, false), fill_red([-10.0, -10.0, 20.0, 20.0])])
+                .unwrap_or_else(|| panic!("huge rotation {angle}"));
+            assert_eq!(px(&img, 0, 0), red, "huge rotation {angle} NW");
+            assert_eq!(px(&img, 3, 2), red, "huge rotation {angle} SE");
+        }
+        let img = scene(&[rotate(360.0, false), fill_red([0.0, 0.0, 2.0, 2.0])]).unwrap();
+        assert_eq!(px(&img, 1, 1), red, "full turn");
+        assert_eq!(px(&img, 3, 2), white, "full turn SE");
+        // A clip set under a huge transform covers the
+        // canvas after ResetTransform.
+        let img = scene(&[
+            scale(1.0e30, 1.0e30, false),
+            plus(0x4032, 0, &floats(&[0.0, 0.0, 1.0, 1.0])),
+            reset.clone(),
+            fill_all.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 0, 0), red, "huge clip NW");
+        assert_eq!(px(&img, 3, 2), red, "huge clip SE");
+        // BeginContainer (0x4027) DestRect/SrcRect define
+        // the container transform the same way: a
+        // non-finite component or a zero dest/src size
+        // is a failed BeginContainer call -- no
+        // container is pushed, drawing stays in the outer
+        // state and the matching EndContainer is inert --
+        // like an invalid PageUnit. A huge finite ratio
+        // maps the unit rect over the whole canvas.
+        let begin = |dest: [f32; 4], src: [f32; 4], id: u32| {
+            let mut data = floats(&dest);
+            data.extend_from_slice(&floats(&src));
+            data.extend_from_slice(&dwords(&[id]));
+            plus(0x4027, 2, &data)
+        };
+        let end = |id: u32| plus(0x4029, 0, &dwords(&[id]));
+        let mut failed_begins = Vec::new();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for i in 0..4 {
+                let mut dest = [0.0, 0.0, 4.0, 3.0];
+                dest[i] = bad;
+                failed_begins.push(begin(dest, [0.0, 0.0, 4.0, 3.0], 7));
+                let mut src = [0.0, 0.0, 4.0, 3.0];
+                src[i] = bad;
+                failed_begins.push(begin([0.0, 0.0, 4.0, 3.0], src, 7));
+            }
+        }
+        for dest in [[0.0, 0.0, 0.0, 3.0], [0.0, 0.0, 4.0, 0.0]] {
+            failed_begins.push(begin(dest, [0.0, 0.0, 4.0, 3.0], 7));
+        }
+        for src in [[0.0, 0.0, 0.0, 3.0], [0.0, 0.0, 4.0, 0.0]] {
+            failed_begins.push(begin([0.0, 0.0, 4.0, 3.0], src, 7));
+        }
+        for (case, record) in failed_begins.into_iter().enumerate() {
+            let img = scene(&[
+                record,
+                fill_red([0.0, 0.0, 2.0, 2.0]),
+                end(7),
+                fill(0xFF00_C800, [3.0, 2.0, 1.0, 1.0]),
+            ])
+            .unwrap_or_else(|| panic!("failed BeginContainer keeps outer state"));
+            assert_eq!(px(&img, 1, 1), red, "failed container {case} outer fill");
+            assert_eq!(px(&img, 3, 0), white, "failed container NE");
+            assert_eq!(px(&img, 3, 2), green, "failed container end inert");
+        }
+        let img = scene(&[
+            begin([0.0, 0.0, 1.0e30, 1.0e30], [0.0, 0.0, 1.0, 1.0], 7),
+            fill_red([0.0, 0.0, 1.0, 1.0]),
+            end(7),
+            fill(0xFF00_C800, [3.0, 2.0, 1.0, 1.0]),
+        ])
+        .unwrap_or_else(|| panic!("huge container ratio"));
+        assert_eq!(px(&img, 0, 0), red, "huge container NW");
+        assert_eq!(px(&img, 3, 0), red, "huge container NE");
+        assert_eq!(px(&img, 3, 2), green, "huge container end");
+        // Nested huge ratios eventually overflow the
+        // composed effective transform: that begin is a
+        // failed call (its EndContainer inert), drawing
+        // stays in the still-covering outer container,
+        // and a transform setter inside a huge container
+        // whose composition would overflow likewise
+        // keeps the previous transform.
+        let huge_begin = |id: u32| {
+            begin(
+                [0.0, 0.0, f32::MAX, f32::MAX],
+                [0.0, 0.0, 1.0e-45, 1.0e-45],
+                id,
+            )
+        };
+        let img = scene(&[
+            huge_begin(1),
+            huge_begin(2),
+            huge_begin(3),
+            huge_begin(4),
+            fill_red([0.0, 0.0, 1.0, 1.0]),
+            end(4),
+            end(3),
+            end(2),
+            end(1),
+            fill(0xFF00_C800, [3.0, 2.0, 1.0, 1.0]),
+        ])
+        .unwrap_or_else(|| panic!("nested container overflow failed call"));
+        assert_eq!(px(&img, 0, 0), red, "nested overflow NW");
+        assert_eq!(px(&img, 3, 0), red, "nested overflow NE");
+        assert_eq!(px(&img, 3, 2), green, "nested overflow ends");
+        let img = scene(&[
+            huge_begin(1),
+            huge_begin(2),
+            huge_begin(3),
+            set([1.0e30, 0.0, 0.0, 1.0e30, 0.0, 0.0]),
+            fill_red([0.0, 0.0, 1.0, 1.0]),
+            end(3),
+            end(2),
+            end(1),
+            fill(0xFF00_C800, [3.0, 2.0, 1.0, 1.0]),
+        ])
+        .unwrap_or_else(|| panic!("setter overflow inside container"));
+        assert_eq!(px(&img, 0, 0), red, "setter overflow NW");
+        assert_eq!(px(&img, 3, 2), green, "setter overflow ends");
+        // SetTSGraphics (0x4039) carries a WorldToDevice
+        // matrix in the same role: a non-finite matrix
+        // is a failed setter keeping the previous
+        // transform, and a singular one collapses
+        // drawing like SetWorldTransform.
+        let set_ts = |m: [f32; 6]| {
+            let mut data = vec![0u8; 12];
+            data.extend_from_slice(&floats(&m));
+            plus(0x4039, 0, &data)
+        };
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let img = scene(&[
+                base.clone(),
+                set_ts([bad, 0.0, 0.0, 1.0, 0.0, 0.0]),
+                fill_red([0.0, 0.0, 1.0, 2.0]),
+            ])
+            .unwrap_or_else(|| panic!("non-finite SetTSGraphics {bad} failed call"));
+            assert_eq!(px(&img, 1, 0), red, "SetTS {bad} kept transform");
+            assert_eq!(px(&img, 0, 0), white, "SetTS {bad} W");
+        }
+        let img = scene(&[
+            set_ts([0.0, 0.0, 0.0, 1.0, 2.0, 0.0]),
+            fill_all.clone(),
+            reset.clone(),
+            fill(0xFF00_C800, [3.0, 2.0, 1.0, 1.0]),
+        ])
+        .unwrap_or_else(|| panic!("singular SetTSGraphics"));
+        assert_eq!(px(&img, 1, 1), white, "singular SetTS empty");
+        assert_eq!(px(&img, 3, 2), green, "singular SetTS reset");
+        // An undefined brush/pen still fails cleanly
+        // under a singular or huge transform, and a
+        // wrong-size body stays malformed.
+        let mut data = dwords(&[9, 1]);
+        data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+        assert!(
+            scene(&[scale(0.0, 1.0, false), plus(0x400A, 0, &data)]).is_none(),
+            "undefined brush singular"
+        );
+        let mut data = dwords(&[1]);
+        data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+        assert!(
+            scene(&[scale(1.0e30, 1.0e30, false), plus(0x400B, 0x0009, &data)]).is_none(),
+            "undefined pen huge"
+        );
+        for record in [
+            plus(0x402A, 0, &floats(&[1.0; 5])),
+            plus(0x402A, 0, &floats(&[1.0; 7])),
+            plus(0x402B, 0, &floats(&[1.0])),
+            plus(0x402C, 0, &floats(&[1.0; 5])),
+            plus(0x402D, 0, &floats(&[1.0])),
+            plus(0x402E, 0, &floats(&[1.0; 3])),
+            plus(0x402F, 0, &[]),
+            plus(0x402F, 0, &floats(&[1.0, 2.0])),
+        ] {
+            assert!(scene(&[record]).is_none(), "transform body size");
+        }
+    }
+
     /// EMF+ FillRects/DrawRects rect boundaries (ENG-4,
     /// MS-EMFPLUS 2.3.4.20 EmfPlusFillRects / 2.3.4.13
     /// EmfPlusDrawRects, RectData an array of
@@ -44059,8 +44684,8 @@ mod tests {
         // no palette bytes, palette bytes without the T
         // flag), a truncated/trailing SetTSGraphics
         // body, CompositingMode past SourceCopy,
-        // TextContrast past 12, a non-finite matrix,
-        // SetTSGraphics inside a container, the
+        // TextContrast past 12, SetTSGraphics inside a
+        // container, the
         // compressed (C) SetTSClip form, and a NumRects
         // that disagrees with the body length.
         let bad_graphics = [
@@ -44072,7 +44697,6 @@ mod tests {
             ts_palette(0, 0, 1, &[0xFF10_2030]),
             ts_graphics(0, 2, [0, 0], 4, identity),
             ts_graphics(0, 0, [0, 0], 13, identity),
-            ts_graphics(0, 0, [0, 0], 4, [f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]),
             plus(0x4039, 0, &[0u8; 32]),
             plus(0x4039, 0, &[0u8; 40]),
         ];
@@ -47325,16 +47949,23 @@ mod tests {
         stream.extend_from_slice(&plus(0x400C, 0xA000, &polygon));
         let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
         assert_eq!(px(&decoded, 1, 1), red);
-        // Malformed container use fails cleanly: a
-        // zero-size SrcRect and a duplicate nested id.
-        // (Ending an unknown container and restoring a
-        // save EndContainer discarded are failed calls
-        // that keep the state; the save/restore boundary
+        // A zero-size SrcRect is a failed BeginContainer
+        // call: no container is pushed, the fill draws in
+        // the outer state and the matching EndContainer
+        // is inert (the world-transform boundaries
+        // fixture pins the full matrix). A duplicate
+        // nested id still fails cleanly. (Ending an
+        // unknown container and restoring a save
+        // EndContainer discarded are failed calls that
+        // keep the state; the save/restore boundary
         // fixture pins those.)
         let mut stream = base();
         stream.extend_from_slice(&begin(2, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0], 5));
         stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 1, 1]));
-        assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        stream.extend_from_slice(&end(5));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 0, 0), red);
+        assert_eq!(px(&decoded, 1, 0), white);
         let mut stream = base();
         stream.extend_from_slice(&begin_no_params(9));
         stream.extend_from_slice(&begin_no_params(9));
