@@ -12913,8 +12913,14 @@ impl EmfPlusState {
     /// `closed` wraps the neighbours and the last segment;
     /// otherwise segments `offset..offset + segments` of
     /// the array draw, with tangents still taken from the
-    /// whole array. Exact GDI+ curve flattening/edges are
-    /// unverified (DOC-20), like the rest of the subset.
+    /// whole array. A non-finite or negative tension
+    /// (GDI+ takes a tension greater than or equal to 0)
+    /// fails here and the caller treats the record as a
+    /// failed call; a huge finite tension is valid, its
+    /// control points overshooting into the sample clamp
+    /// in `bezier_line`. Exact GDI+ curve
+    /// flattening/edges are unverified (DOC-20), like the
+    /// rest of the subset.
     fn cardinal_line(
         points: &[(f64, f64)],
         tension: f64,
@@ -12922,7 +12928,7 @@ impl EmfPlusState {
         offset: usize,
         segments: usize,
     ) -> Option<Vec<(i64, i64)>> {
-        if !tension.is_finite() || !(0.0..=1.0e6).contains(&tension) {
+        if !tension.is_finite() || tension < 0.0 {
             return None;
         }
         let n = points.len();
@@ -15593,10 +15599,11 @@ impl EmfPlusState {
                 // PointData. Flags: S inline brush, C
                 // compressed, W (0x2000) winding fill, P
                 // relative points; the X bits MUST be
-                // ignored. A non-finite point fails the
+                // ignored. A non-finite point or a
+                // non-finite/negative tension fails the
                 // whole call, as FillPolygon.
                 0x4016 => {
-                    let tension = emf_plus_f32(body, 4)?;
+                    let tension = f32::from_bits(rd_u32(body, 4)?) as f64;
                     let count = rd_u32(body, 8)? as usize;
                     if count < 3 {
                         return None;
@@ -15608,7 +15615,10 @@ impl EmfPlusState {
                     else {
                         continue;
                     };
-                    let mut poly = Self::cardinal_line(&points, tension, true, 0, count)?;
+                    let Some(mut poly) = Self::cardinal_line(&points, tension, true, 0, count)
+                    else {
+                        continue;
+                    };
                     // The closing segment ends back at the
                     // start; the polygon fill closes itself.
                     if poly.len() > 1 && poly.first() == poly.last() {
@@ -15625,9 +15635,11 @@ impl EmfPlusState {
                 }
                 // EmfPlusDrawClosedCurve (2.3.4.4): Tension, Count,
                 // PointData; pen in flags (C/P as DrawLines).
-                // A non-finite point fails the whole call.
+                // A non-finite point or a
+                // non-finite/negative tension fails the
+                // whole call.
                 0x4017 => {
-                    let tension = emf_plus_f32(body, 0)?;
+                    let tension = f32::from_bits(rd_u32(body, 0)?) as f64;
                     let count = rd_u32(body, 4)? as usize;
                     if count < 3 {
                         return None;
@@ -15642,7 +15654,10 @@ impl EmfPlusState {
                     else {
                         continue;
                     };
-                    let mut line = Self::cardinal_line(&points, tension, true, 0, count)?;
+                    let Some(mut line) = Self::cardinal_line(&points, tension, true, 0, count)
+                    else {
+                        continue;
+                    };
                     // A closed figure, not an open line
                     // returning to its start: stroke it
                     // closed so no line cap cuts the seam
@@ -15663,9 +15678,11 @@ impl EmfPlusState {
                 // EmfPlusDrawCurve (2.3.4.5): Tension, Offset,
                 // NumSegments, Count, PointData; pen in
                 // flags. No relative point form (only C).
-                // A non-finite point fails the whole call.
+                // A non-finite point or a
+                // non-finite/negative tension fails the
+                // whole call.
                 0x4018 => {
-                    let tension = emf_plus_f32(body, 0)?;
+                    let tension = f32::from_bits(rd_u32(body, 0)?) as f64;
                     let offset = rd_i32(body, 4)?;
                     let segments = rd_i32(body, 8)?;
                     let count = rd_u32(body, 12)? as usize;
@@ -15691,13 +15708,15 @@ impl EmfPlusState {
                     ) else {
                         continue;
                     };
-                    let line = Self::cardinal_line(
+                    let Some(line) = Self::cardinal_line(
                         &points,
                         tension,
                         false,
                         offset as usize,
                         segments as usize,
-                    )?;
+                    ) else {
+                        continue;
+                    };
                     draws.push(self.shape(MetafileGeom::Lines(vec![line]), None, Some(pen)));
                 }
                 // EmfPlusDrawBeziers (2.3.4.3): Count, PointData; pen
@@ -40273,7 +40292,9 @@ mod tests {
     /// form). Cardinal splines convert to Bezier segments with
     /// control offset tension/3 of the neighbour difference
     /// (tension 0 is straight lines, 0.5 the Catmull-Rom
-    /// default); malformed counts/tension/flags fail cleanly.
+    /// default); malformed counts/flags fail cleanly and a
+    /// negative tension is a failed call (see the tension
+    /// boundaries fixture).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_curves() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -40405,16 +40426,12 @@ mod tests {
         assert_eq!(px(&decoded, 0, 1), white);
         assert_eq!(px(&decoded, 0, 2), white);
         // Outside the subset / malformed: a Bezier count that
-        // is not 3n+1, negative tension, a DrawCurve range
-        // past the points, and a closed curve of two points
-        // all fail cleanly. (The 0x2000 flag bit here is X,
-        // reserved and ignored; see the reserved-X fixture.)
+        // is not 3n+1, a DrawCurve range past the points, and
+        // a closed curve of two points all fail cleanly. (The
+        // 0x2000 flag bit here is X, reserved and ignored; see
+        // the reserved-X fixture.)
         let mut bad_beziers = dwords(&[5]);
         bad_beziers.extend_from_slice(&floats(&[0.0; 10]));
-        let mut bad_tension = dwords(&[0xFF00_00C8]);
-        bad_tension.extend_from_slice(&floats(&[-1.0]));
-        bad_tension.extend_from_slice(&dwords(&[3]));
-        bad_tension.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 0.0, 2.0, 3.0]));
         let mut bad_range = floats(&[0.0]);
         bad_range.extend_from_slice(&dwords(&[1, 3, 4]));
         bad_range.extend_from_slice(&floats(&[0.0, 2.0, 1.0, 0.0, 3.0, 0.0, 3.0, 2.0]));
@@ -40423,7 +40440,6 @@ mod tests {
         bad_closed.extend_from_slice(&floats(&[0.0, 0.0, 3.0, 0.0]));
         for bad in [
             plus(0x4019, 0x0001, &bad_beziers),
-            plus(0x4016, 0x8000, &bad_tension),
             plus(0x4018, 0x0001, &bad_range),
             plus(0x4017, 0x0001, &bad_closed),
         ] {
@@ -42541,6 +42557,218 @@ mod tests {
         data.extend_from_slice(&dwords(&[0]));
         assert!(
             scene(&[plus(0x400C, 0x8000, &data)]).is_none(),
+            "trailing points"
+        );
+    }
+
+    /// EMF+ cardinal-spline tension boundaries (ENG-4,
+    /// MS-EMFPLUS 2.3.4.15 EmfPlusFillClosedCurve /
+    /// 2.3.4.4 EmfPlusDrawClosedCurve / 2.3.4.5
+    /// EmfPlusDrawCurve, Tension a float with no range
+    /// in the record spec; GDI+ Graphics::DrawCurve
+    /// takes a tension greater than or equal to 0, 0
+    /// straight lines, usually at most 1 with values
+    /// over 1 producing unusual results): the tension
+    /// is a record argument, so a non-finite or
+    /// negative tension is a failed Graphics call --
+    /// the record draws nothing and playback continues
+    /// -- like a non-finite point, not a malformed
+    /// metafile. A huge finite tension is a valid
+    /// drawing: its control points overshoot and the
+    /// flattened samples clamp to the device range
+    /// like huge points instead of hitting a tension
+    /// cap. An undefined brush/pen object still fails
+    /// cleanly, and a body that disagrees with Count
+    /// stays malformed.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_curve_tension_boundaries() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        // Pen object 1: width 1 world unit, solid (200,0,0).
+        let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+        pen_data.extend_from_slice(&floats(&[1.0]));
+        pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+        let pen = plus(0x4008, 0x0201, &pen_data);
+        // Fill the whole 4x3 canvas inline (200,0,0).
+        let mut fill_data = dwords(&[0xFFC8_0000, 1]);
+        for n in [0i16, 0, 4, 3] {
+            fill_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let fill_all = plus(0x400A, 0xC000, &fill_data);
+        let flat = |pts: &[(f32, f32)]| {
+            let mut v = Vec::new();
+            for &(x, y) in pts {
+                v.extend_from_slice(&floats(&[x, y]));
+            }
+            v
+        };
+        // Inline blue brush; pen object 1.
+        let fill_closed = |tension: f32, pts: &[(f32, f32)]| {
+            let mut data = dwords(&[0xFF00_00C8]);
+            data.extend_from_slice(&floats(&[tension]));
+            data.extend_from_slice(&dwords(&[pts.len() as u32]));
+            data.extend_from_slice(&flat(pts));
+            plus(0x4016, 0x8000, &data)
+        };
+        let draw_closed = |tension: f32, pts: &[(f32, f32)]| {
+            let mut data = floats(&[tension]);
+            data.extend_from_slice(&dwords(&[pts.len() as u32]));
+            data.extend_from_slice(&flat(pts));
+            plus(0x4017, 0x0001, &data)
+        };
+        let draw_curve = |tension: f32, pts: &[(f32, f32)]| {
+            let mut data = floats(&[tension]);
+            data.extend_from_slice(&dwords(&[0, (pts.len() - 1) as u32, pts.len() as u32]));
+            data.extend_from_slice(&flat(pts));
+            plus(0x4018, 0x0001, &data)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, blue, white) = ([200, 0, 0], [0, 0, 200], [255, 255, 255]);
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&pen);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // Non-finite or negative tension in any of the
+        // three records: the call draws nothing and
+        // playback continues (the marker fill after it
+        // paints everywhere).
+        let triangle = [(0.0, 0.0), (4.0, 0.0), (0.0, 3.0)];
+        for bad in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -1.0,
+            -1.0e30,
+            -1.0e-30,
+        ] {
+            for record in [
+                fill_closed(bad, &triangle),
+                draw_closed(bad, &triangle),
+                draw_curve(bad, &triangle),
+            ] {
+                let img = scene(&[record.clone()])
+                    .unwrap_or_else(|| panic!("tension {bad} is a failed call"));
+                assert_eq!(px(&img, 0, 0), white, "tension {bad} NW");
+                assert_eq!(px(&img, 3, 2), white, "tension {bad} SE");
+                let img = scene(&[record, fill_all.clone()])
+                    .unwrap_or_else(|| panic!("tension {bad} playback continues"));
+                assert_eq!(px(&img, 0, 0), red, "tension {bad} marker NW");
+                assert_eq!(px(&img, 3, 2), red, "tension {bad} marker SE");
+            }
+        }
+        // Tension -0.0 is 0: straight lines, the
+        // triangle fills exactly its half.
+        let img = scene(&[fill_closed(-0.0, &triangle)]).unwrap();
+        assert_eq!(px(&img, 0, 0), blue, "tension -0 NW");
+        assert_eq!(px(&img, 3, 2), white, "tension -0 SE");
+        // Tension over 1 is unusual, not invalid: at
+        // tension 2 the top segment of (0,2), (4,2),
+        // (2,8) bows to y=-1 at x=2, filling row 0 in
+        // the middle where the 0.5 default stays out.
+        let bow = [(0.0, 2.0), (4.0, 2.0), (2.0, 8.0)];
+        let img = scene(&[fill_closed(2.0, &bow)]).unwrap();
+        assert_eq!(px(&img, 1, 0), blue, "tension 2 row 0 W");
+        assert_eq!(px(&img, 2, 0), blue, "tension 2 row 0 E");
+        // Huge finite tension draws: the closed curve
+        // through the covering triangle bows far past
+        // every canvas edge and fills the canvas, and
+        // collinear curves stay on their row exactly
+        // (the tangent is horizontal, so y never moves
+        // however far the controls overshoot).
+        for huge in [2.0e6, 1.0e30, f32::MAX] {
+            let img = scene(&[fill_closed(huge, &triangle)])
+                .unwrap_or_else(|| panic!("huge tension {huge} fill"));
+            assert_eq!(px(&img, 0, 0), blue, "huge {huge} fill NW");
+            assert_eq!(px(&img, 3, 0), blue, "huge {huge} fill NE");
+            assert_eq!(px(&img, 0, 2), blue, "huge {huge} fill SW");
+            assert_eq!(px(&img, 3, 2), blue, "huge {huge} fill SE");
+            for record in [
+                draw_curve(huge, &[(0.0, 1.0), (4.0, 1.0)]),
+                draw_closed(huge, &[(0.0, 1.0), (2.0, 1.0), (4.0, 1.0)]),
+            ] {
+                let img = scene(&[record]).unwrap_or_else(|| panic!("huge tension {huge} row"));
+                assert_eq!(px(&img, 0, 1), red, "huge {huge} row W");
+                assert_eq!(px(&img, 3, 1), red, "huge {huge} row E");
+                assert_eq!(px(&img, 0, 0), white, "huge {huge} row NW");
+                assert_eq!(px(&img, 3, 2), white, "huge {huge} row SE");
+            }
+        }
+        // An undefined brush/pen still fails cleanly
+        // even with a bad tension, and structural
+        // malformations stay malformed.
+        let mut data = dwords(&[9]);
+        data.extend_from_slice(&floats(&[f32::NAN]));
+        data.extend_from_slice(&dwords(&[3]));
+        data.extend_from_slice(&flat(&triangle));
+        assert!(
+            scene(&[plus(0x4016, 0, &data)]).is_none(),
+            "undefined brush"
+        );
+        let mut data = floats(&[f32::NAN]);
+        data.extend_from_slice(&dwords(&[3]));
+        data.extend_from_slice(&flat(&triangle));
+        assert!(
+            scene(&[plus(0x4017, 0x0009, &data)]).is_none(),
+            "undefined pen closed"
+        );
+        let mut data = floats(&[-1.0]);
+        data.extend_from_slice(&dwords(&[0, 2, 3]));
+        data.extend_from_slice(&flat(&triangle));
+        assert!(
+            scene(&[plus(0x4018, 0x0009, &data)]).is_none(),
+            "undefined pen curve"
+        );
+        assert!(
+            scene(&[fill_closed(f32::NAN, &[(0.0, 0.0), (4.0, 0.0)])]).is_none(),
+            "closed count 2"
+        );
+        let mut data = floats(&[f32::NAN]);
+        data.extend_from_slice(&dwords(&[3]));
+        data.extend_from_slice(&flat(&triangle));
+        data.extend_from_slice(&dwords(&[0]));
+        assert!(
+            scene(&[plus(0x4017, 0x0001, &data)]).is_none(),
             "trailing points"
         );
     }
