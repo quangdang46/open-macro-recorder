@@ -11459,13 +11459,34 @@ impl EmfPlusState {
         clip
     }
 
+    /// One point in device coordinates. A huge finite
+    /// point is a valid drawing/clip vertex, so device
+    /// coordinates clamp to +/-2^40 like `clip_rect`
+    /// instead of hitting a drawing-geometry cap; the
+    /// rasterizers canvas-clip spans and segments, so
+    /// covering geometry paints the canvas and
+    /// off-canvas geometry paints nothing. `None` when
+    /// the point itself is non-finite or the device
+    /// point is NaN (opposing infinities under a huge
+    /// transform): a point-array drawing record treats
+    /// that as a failed call drawing nothing, while a
+    /// path object (whose stored points are finite by
+    /// construction, see `parse_path`) fails cleanly
+    /// when named.
     fn point(m: [f64; 6], x: f64, y: f64) -> Option<(i64, i64)> {
-        let dx = m[0] * x + m[2] * y + m[4];
-        let dy = m[1] * x + m[3] * y + m[5];
-        if !dx.is_finite() || !dy.is_finite() || dx.abs() > 1.0e7 || dy.abs() > 1.0e7 {
+        const CAP: f64 = (1i64 << 40) as f64;
+        if !x.is_finite() || !y.is_finite() {
             return None;
         }
-        Some((dx.round() as i64, dy.round() as i64))
+        let dx = m[0] * x + m[2] * y + m[4];
+        let dy = m[1] * x + m[3] * y + m[5];
+        if dx.is_nan() || dy.is_nan() {
+            return None;
+        }
+        Some((
+            dx.clamp(-CAP, CAP).round() as i64,
+            dy.clamp(-CAP, CAP).round() as i64,
+        ))
     }
 
     fn shape(
@@ -12250,7 +12271,12 @@ impl EmfPlusState {
     /// winding, L close, E effect, the ObjectId byte),
     /// so no mask is checked here; a caller whose record
     /// has no P form clears that bit position, where it
-    /// is X, before calling.
+    /// is X, before calling. Float components read raw,
+    /// non-finite included, like `rects`: each caller
+    /// decides what a non-finite point means (the
+    /// point-array drawing records a failed call), so
+    /// the finite gate in `emf_plus_f32` must not reject
+    /// the record here.
     fn points(flags: u16, data: &[u8], count: usize) -> Option<Vec<(f64, f64)>> {
         if count == 0 || count > 0x10000 {
             return None;
@@ -12270,7 +12296,10 @@ impl EmfPlusState {
         for i in 0..count {
             let o = i * per;
             let point = match per {
-                8 => (emf_plus_f32(data, o)?, emf_plus_f32(data, o + 4)?),
+                8 => (
+                    f32::from_bits(rd_u32(data, o)?) as f64,
+                    f32::from_bits(rd_u32(data, o + 4)?) as f64,
+                ),
                 4 => (rd_i16(data, o)? as f64, rd_i16(data, o + 2)? as f64),
                 2 => {
                     at.0 += *data.get(o)? as i8 as f64;
@@ -12796,11 +12825,18 @@ impl EmfPlusState {
 
     /// Device-space point without rounding, for curve
     /// control points (flattening rounds the samples).
+    /// Clamps and fails exactly like `point`.
     fn point_f(m: [f64; 6], x: f64, y: f64) -> Option<(f64, f64)> {
+        const CAP: f64 = (1i64 << 40) as f64;
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
         let dx = m[0] * x + m[2] * y + m[4];
         let dy = m[1] * x + m[3] * y + m[5];
-        (dx.is_finite() && dy.is_finite() && dx.abs() <= 1.0e7 && dy.abs() <= 1.0e7)
-            .then_some((dx, dy))
+        if dx.is_nan() || dy.is_nan() {
+            return None;
+        }
+        Some((dx.clamp(-CAP, CAP), dy.clamp(-CAP, CAP)))
     }
 
     fn device_points(m: [f64; 6], points: Vec<(f64, f64)>) -> Option<Vec<(f64, f64)>> {
@@ -12818,13 +12854,26 @@ impl EmfPlusState {
     fn bezier_line(segments: &[[(f64, f64); 4]]) -> Option<Vec<(i64, i64)>> {
         let mut line: Vec<(i64, i64)> = Vec::new();
         for [p0, p1, p2, p3] in segments {
-            if ![p0, p1, p2, p3].iter().all(|p| {
-                p.0.is_finite() && p.1.is_finite() && p.0.abs() <= 1.0e7 && p.1.abs() <= 1.0e7
-            }) {
+            // Control points arrive clamped to +/-2^40
+            // (`point_f`), except a cardinal spline's
+            // tangent offsets, which may overshoot that
+            // bound by the tension factor; samples clamp
+            // back to it below, so the flattened line
+            // stays in the same device range as every
+            // other geometry. Only a non-finite control
+            // point fails here.
+            const CAP: f64 = (1i64 << 40) as f64;
+            if ![p0, p1, p2, p3]
+                .iter()
+                .all(|p| p.0.is_finite() && p.1.is_finite())
+            {
                 return None;
             }
             if line.is_empty() {
-                line.push((p0.0.round() as i64, p0.1.round() as i64));
+                line.push((
+                    p0.0.clamp(-CAP, CAP).round() as i64,
+                    p0.1.clamp(-CAP, CAP).round() as i64,
+                ));
             }
             let dist = |a: (f64, f64), b: (f64, f64)| (b.0 - a.0).hypot(b.1 - a.1);
             let length = dist(*p0, *p1) + dist(*p1, *p2) + dist(*p2, *p3);
@@ -12840,7 +12889,10 @@ impl EmfPlusState {
                     + 3.0 * u * u * t * p1.1
                     + 3.0 * u * t * t * p2.1
                     + t * t * t * p3.1;
-                let point = (x.round() as i64, y.round() as i64);
+                let point = (
+                    x.clamp(-CAP, CAP).round() as i64,
+                    y.clamp(-CAP, CAP).round() as i64,
+                );
                 if line.last() != Some(&point) {
                     line.push(point);
                     if line.len() > 0x40000 {
@@ -15308,7 +15360,9 @@ impl EmfPlusState {
                 // Flags are S/C/P only; unlike FillClosedCurve
                 // there is no winding flag, the fill is always
                 // alternate, and the reserved bits must be
-                // ignored.
+                // ignored. A non-finite point fails the
+                // whole call (see `point`): the record
+                // draws nothing, playback continues.
                 0x400C => {
                     let count = rd_u32(body, 4)? as usize;
                     if count < 3 {
@@ -15316,11 +15370,17 @@ impl EmfPlusState {
                     }
                     let m = self.xform()?;
                     let brush = self.brush(flags, rd_u32(body, 0)?, m)?;
-                    let poly = Self::points(flags, body.get(8..)?, count)?
+                    let poly: Option<Vec<_>> = Self::points(flags, body.get(8..)?, count)?
                         .into_iter()
                         .map(|(x, y)| Self::point(m, x, y))
-                        .collect::<Option<Vec<_>>>()?;
-                    draws.push(self.shape(MetafileGeom::Polygons(vec![poly]), Some(brush), None));
+                        .collect();
+                    if let Some(poly) = poly {
+                        draws.push(self.shape(
+                            MetafileGeom::Polygons(vec![poly]),
+                            Some(brush),
+                            None,
+                        ));
+                    }
                 }
                 // EmfPlusDrawLines (MS-EMFPLUS 2.3.4.10):
                 // Count (at least 2), PointData; pen in the
@@ -15337,7 +15397,8 @@ impl EmfPlusState {
                 // the end is the seam itself, so it is
                 // dropped rather than stroked as a
                 // zero-length segment that would suppress
-                // the seam join.
+                // the seam join. A non-finite point fails
+                // the whole call, as FillPolygon.
                 0x400D => {
                     let count = rd_u32(body, 0)? as usize;
                     if count < 2 {
@@ -15345,24 +15406,30 @@ impl EmfPlusState {
                     }
                     let m = self.xform()?;
                     let pen = self.pen(flags, m)?;
-                    let mut line = Self::points(flags, body.get(4..)?, count)?
+                    let line: Option<Vec<_>> = Self::points(flags, body.get(4..)?, count)?
                         .into_iter()
                         .map(|(x, y)| Self::point(m, x, y))
-                        .collect::<Option<Vec<_>>>()?;
-                    if flags & 0x2000 != 0 {
-                        if line.len() > 2 && line.first() == line.last() {
-                            line.pop();
+                        .collect();
+                    if let Some(mut line) = line {
+                        if flags & 0x2000 != 0 {
+                            if line.len() > 2 && line.first() == line.last() {
+                                line.pop();
+                            }
+                            draws.push(self.shape(
+                                MetafileGeom::Path(vec![MetafilePathFigure {
+                                    points: line,
+                                    closed: true,
+                                }]),
+                                None,
+                                Some(pen),
+                            ));
+                        } else {
+                            draws.push(self.shape(
+                                MetafileGeom::Lines(vec![line]),
+                                None,
+                                Some(pen),
+                            ));
                         }
-                        draws.push(self.shape(
-                            MetafileGeom::Path(vec![MetafilePathFigure {
-                                points: line,
-                                closed: true,
-                            }]),
-                            None,
-                            Some(pen),
-                        ));
-                    } else {
-                        draws.push(self.shape(MetafileGeom::Lines(vec![line]), None, Some(pen)));
                     }
                 }
                 // EmfPlusFillEllipse (2.3.4.16) /
@@ -15526,7 +15593,8 @@ impl EmfPlusState {
                 // PointData. Flags: S inline brush, C
                 // compressed, W (0x2000) winding fill, P
                 // relative points; the X bits MUST be
-                // ignored.
+                // ignored. A non-finite point fails the
+                // whole call, as FillPolygon.
                 0x4016 => {
                     let tension = emf_plus_f32(body, 4)?;
                     let count = rd_u32(body, 8)? as usize;
@@ -15535,8 +15603,11 @@ impl EmfPlusState {
                     }
                     let m = self.xform()?;
                     let brush = self.brush(flags, rd_u32(body, 0)?, m)?;
-                    let points =
-                        Self::device_points(m, Self::points(flags, body.get(12..)?, count)?)?;
+                    let Some(points) =
+                        Self::device_points(m, Self::points(flags, body.get(12..)?, count)?)
+                    else {
+                        continue;
+                    };
                     let mut poly = Self::cardinal_line(&points, tension, true, 0, count)?;
                     // The closing segment ends back at the
                     // start; the polygon fill closes itself.
@@ -15554,6 +15625,7 @@ impl EmfPlusState {
                 }
                 // EmfPlusDrawClosedCurve (2.3.4.4): Tension, Count,
                 // PointData; pen in flags (C/P as DrawLines).
+                // A non-finite point fails the whole call.
                 0x4017 => {
                     let tension = emf_plus_f32(body, 0)?;
                     let count = rd_u32(body, 4)? as usize;
@@ -15565,8 +15637,11 @@ impl EmfPlusState {
                     // flattened curve segment by segment
                     // at each segment's support width.
                     let pen = self.pen(flags, m)?;
-                    let points =
-                        Self::device_points(m, Self::points(flags, body.get(8..)?, count)?)?;
+                    let Some(points) =
+                        Self::device_points(m, Self::points(flags, body.get(8..)?, count)?)
+                    else {
+                        continue;
+                    };
                     let mut line = Self::cardinal_line(&points, tension, true, 0, count)?;
                     // A closed figure, not an open line
                     // returning to its start: stroke it
@@ -15588,6 +15663,7 @@ impl EmfPlusState {
                 // EmfPlusDrawCurve (2.3.4.5): Tension, Offset,
                 // NumSegments, Count, PointData; pen in
                 // flags. No relative point form (only C).
+                // A non-finite point fails the whole call.
                 0x4018 => {
                     let tension = emf_plus_f32(body, 0)?;
                     let offset = rd_i32(body, 4)?;
@@ -15605,14 +15681,16 @@ impl EmfPlusState {
                     // flattened curve segment by segment
                     // at each segment's support width.
                     let pen = self.pen(flags, m)?;
-                    let points = Self::device_points(
+                    let Some(points) = Self::device_points(
                         m,
                         // DrawCurve has no P form
                         // (2.3.4.5): the P position is
                         // an X bit there, so clear it
                         // before the form check.
                         Self::points(flags & !0x0800, body.get(16..)?, count)?,
-                    )?;
+                    ) else {
+                        continue;
+                    };
                     let line = Self::cardinal_line(
                         &points,
                         tension,
@@ -15624,7 +15702,8 @@ impl EmfPlusState {
                 }
                 // EmfPlusDrawBeziers (2.3.4.3): Count, PointData; pen
                 // in flags. Count is 3n+1 (start, then
-                // control/control/end per segment).
+                // control/control/end per segment). A
+                // non-finite point fails the whole call.
                 0x4019 => {
                     let count = rd_u32(body, 0)? as usize;
                     if count < 4 || (count - 1) % 3 != 0 {
@@ -15635,8 +15714,11 @@ impl EmfPlusState {
                     // flattened curve segment by segment
                     // at each segment's support width.
                     let pen = self.pen(flags, m)?;
-                    let points =
-                        Self::device_points(m, Self::points(flags, body.get(4..)?, count)?)?;
+                    let Some(points) =
+                        Self::device_points(m, Self::points(flags, body.get(4..)?, count)?)
+                    else {
+                        continue;
+                    };
                     let segments: Vec<[(f64, f64); 4]> = (0..count - 1)
                         .step_by(3)
                         .map(|i| [points[i], points[i + 1], points[i + 2], points[i + 3]])
@@ -42061,6 +42143,406 @@ mod tests {
         .unwrap();
         assert_eq!(px(&img, 3, 2), red, "mirrored clip rect SE");
         assert_eq!(px(&img, 1, 0), white, "mirrored clip rect W");
+    }
+
+    /// EMF+ point-array boundaries (ENG-4, MS-EMFPLUS
+    /// 2.3.4.19 EmfPlusFillPolygon / 2.3.4.10
+    /// EmfPlusDrawLines / 2.3.4.15 FillClosedCurve /
+    /// 2.3.4.4 DrawClosedCurve / 2.3.4.5 DrawCurve /
+    /// 2.3.4.3 DrawBeziers, PointData an array of
+    /// EmfPlusPointF or compressed/relative points; and
+    /// EmfPlusPath 2.2.1.6 points named by FillPath
+    /// 2.3.4.17 / DrawPath 2.3.4.11 / SetClipPath
+    /// 2.3.1.3 and by a region path node under
+    /// FillRegion 2.3.4.21 / SetClipRegion 2.3.1.5):
+    /// the drawing records' points are record
+    /// arguments, so a non-finite component (or a
+    /// device point gone NaN under a huge transform)
+    /// is a failed Graphics call -- the record draws
+    /// nothing, state is kept and playback continues --
+    /// like a non-finite FillRects rect, not a malformed
+    /// metafile. A huge finite point is a valid
+    /// drawing: covering geometry paints the canvas,
+    /// entirely off-canvas geometry paints nothing, and
+    /// device coordinates clamp like SetClipRect
+    /// instead of hitting the drawing-geometry cap.
+    /// Points inside a path/region object definition
+    /// follow the object rule instead: a non-finite
+    /// component makes the object invalid -- inert
+    /// while unused, failing cleanly when named, like
+    /// a non-finite region rect node -- while a huge
+    /// finite path fills, strokes and clips exactly.
+    /// An undefined brush/pen object still fails
+    /// cleanly, and a body that disagrees with Count
+    /// stays malformed.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_points_boundaries() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        // Pen object 1: width 1 world unit, solid (200,0,0).
+        let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+        pen_data.extend_from_slice(&floats(&[1.0]));
+        pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+        let pen = plus(0x4008, 0x0201, &pen_data);
+        // Fill the whole 4x3 canvas inline (200,0,0).
+        let mut fill_data = dwords(&[0xFFC8_0000, 1]);
+        for n in [0i16, 0, 4, 3] {
+            fill_data.extend_from_slice(&n.to_le_bytes());
+        }
+        let fill_all = plus(0x400A, 0xC000, &fill_data);
+        let flat = |pts: &[(f32, f32)]| {
+            let mut v = Vec::new();
+            for &(x, y) in pts {
+                v.extend_from_slice(&floats(&[x, y]));
+            }
+            v
+        };
+        // Inline blue brush; pen object 1.
+        let fill_polygon = |pts: &[(f32, f32)]| {
+            let mut data = dwords(&[0xFF00_00C8, pts.len() as u32]);
+            data.extend_from_slice(&flat(pts));
+            plus(0x400C, 0x8000, &data)
+        };
+        let draw_lines = |flags: u16, pts: &[(f32, f32)]| {
+            let mut data = dwords(&[pts.len() as u32]);
+            data.extend_from_slice(&flat(pts));
+            plus(0x400D, flags, &data)
+        };
+        let fill_closed = |pts: &[(f32, f32)]| {
+            let mut data = dwords(&[0xFF00_00C8]);
+            data.extend_from_slice(&floats(&[0.0]));
+            data.extend_from_slice(&dwords(&[pts.len() as u32]));
+            data.extend_from_slice(&flat(pts));
+            plus(0x4016, 0x8000, &data)
+        };
+        let draw_closed = |pts: &[(f32, f32)]| {
+            let mut data = floats(&[0.0]);
+            data.extend_from_slice(&dwords(&[pts.len() as u32]));
+            data.extend_from_slice(&flat(pts));
+            plus(0x4017, 0x0001, &data)
+        };
+        let draw_curve = |pts: &[(f32, f32)]| {
+            let mut data = floats(&[0.0]);
+            data.extend_from_slice(&dwords(&[0, (pts.len() - 1) as u32, pts.len() as u32]));
+            data.extend_from_slice(&flat(pts));
+            plus(0x4018, 0x0001, &data)
+        };
+        let draw_beziers = |pts: &[(f32, f32)]| {
+            let mut data = dwords(&[pts.len() as u32]);
+            data.extend_from_slice(&flat(pts));
+            plus(0x4019, 0x0001, &data)
+        };
+        // EmfPlusPath data: version, count, point flags,
+        // float points, then the type bytes (padded).
+        let path_data = |pts: &[(f32, f32)], types: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, types.len() as u32, 0]);
+            data.extend_from_slice(&flat(pts));
+            data.extend_from_slice(types);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            data
+        };
+        let path_obj =
+            |pts: &[(f32, f32)], types: &[u8]| plus(0x4008, 0x0302, &path_data(pts, types));
+        // Region object 2 holding one inline path node.
+        let region_obj = |pts: &[(f32, f32)], types: &[u8]| {
+            let path = path_data(pts, types);
+            let mut node = dwords(&[0x1000_0001, path.len() as u32]);
+            node.extend_from_slice(&path);
+            let mut data = dwords(&[0xDBC0_1002, 0]);
+            data.extend_from_slice(&node);
+            plus(0x4008, 0x0402, &data)
+        };
+        let fill_path = plus(0x4014, 0x8002, &dwords(&[0xFF00_00C8]));
+        let draw_path = plus(0x4015, 2, &dwords(&[1]));
+        let clip_path = |mode: u16| plus(0x4033, (mode << 8) | 2, &[]);
+        let fill_region = plus(0x4013, 0x8002, &dwords(&[0xFF00_00C8]));
+        let clip_region = plus(0x4034, 2, &[]);
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, blue, white) = ([200, 0, 0], [0, 0, 200], [255, 255, 255]);
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&pen);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        // Non-finite in any point component of any
+        // point-array drawing record: the call draws
+        // nothing (white alone, valid siblings
+        // included) and playback continues (the marker
+        // fill after it paints everywhere).
+        let triangle = [(0.0, 0.0), (4.0, 0.0), (0.0, 3.0)];
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for at in 0..3 {
+                let mut pts = triangle;
+                pts[at].0 = bad;
+                let mut pts_y = triangle;
+                pts_y[at].1 = bad;
+                for record in [
+                    fill_polygon(&pts),
+                    fill_polygon(&pts_y),
+                    draw_lines(0x0001, &pts),
+                    draw_lines(0x2001, &pts_y),
+                    fill_closed(&pts),
+                    draw_closed(&pts_y),
+                    draw_curve(&pts),
+                ] {
+                    let img = scene(&[record.clone()])
+                        .unwrap_or_else(|| panic!("non-finite {bad} at {at} failed call"));
+                    assert_eq!(px(&img, 0, 0), white, "non-finite {bad} at {at} NW");
+                    assert_eq!(px(&img, 3, 2), white, "non-finite {bad} at {at} SE");
+                    let img = scene(&[record, fill_all.clone()])
+                        .unwrap_or_else(|| panic!("non-finite {bad} at {at} continues"));
+                    assert_eq!(px(&img, 0, 0), red, "non-finite {bad} at {at} marker NW");
+                    assert_eq!(px(&img, 3, 2), red, "non-finite {bad} at {at} marker SE");
+                }
+            }
+            let beziers = [(0.0, 1.0), (bad, 1.0), (3.0, 1.0), (4.0, 1.0)];
+            let img = scene(&[draw_beziers(&beziers), fill_all.clone()])
+                .unwrap_or_else(|| panic!("non-finite bezier control {bad}"));
+            assert_eq!(px(&img, 0, 1), red, "bezier {bad} marker");
+            assert_eq!(px(&img, 3, 1), red, "bezier {bad} marker E");
+        }
+        // The compressed and relative point forms are
+        // always finite and keep drawing: a compressed
+        // triangle fills, relative lines stroke row 1.
+        let mut data = dwords(&[0xFF00_00C8, 3]);
+        for n in [0i16, 0, 4, 0, 0, 3] {
+            data.extend_from_slice(&n.to_le_bytes());
+        }
+        let img = scene(&[plus(0x400C, 0xC000, &data)]).unwrap();
+        assert_eq!(px(&img, 0, 0), blue, "compressed polygon NW");
+        assert_eq!(px(&img, 3, 2), white, "compressed polygon SE");
+        let mut data = dwords(&[2]);
+        data.extend_from_slice(&[0u8, 1, 4, 0]);
+        let img = scene(&[plus(0x400D, 0x0801, &data)]).unwrap();
+        assert_eq!(px(&img, 0, 1), red, "relative lines W");
+        assert_eq!(px(&img, 3, 1), red, "relative lines E");
+        assert_eq!(px(&img, 0, 0), white, "relative lines NW");
+        // Huge finite points: a covering polygon/curve
+        // fills the canvas, an off-canvas one paints
+        // nothing, and a huge line through the canvas
+        // strokes exactly its canvas span.
+        let covering = [(-1.0e30, -1.0e30), (1.0e30, -1.0e30), (0.0, 1.0e30)];
+        for record in [fill_polygon(&covering), fill_closed(&covering)] {
+            let img = scene(&[record]).unwrap_or_else(|| panic!("huge covering fill"));
+            assert_eq!(px(&img, 0, 0), blue, "covering NW");
+            assert_eq!(px(&img, 3, 0), blue, "covering NE");
+            assert_eq!(px(&img, 0, 2), blue, "covering SW");
+            assert_eq!(px(&img, 3, 2), blue, "covering SE");
+        }
+        for pts in [
+            [(1.0e30, 0.0), (2.0e30, 0.0), (1.0e30, 3.0)],
+            [(0.0, 0.0), (4.0, 0.0), (1.0e30, 3.0)],
+            [(f32::MAX, f32::MAX), (f32::MAX, 0.0), (0.0, f32::MAX)],
+        ] {
+            let img = scene(&[fill_polygon(&pts)])
+                .unwrap_or_else(|| panic!("huge off-canvas polygon {pts:?}"));
+            assert_eq!(px(&img, 0, 0), white, "off-canvas {pts:?} NW");
+            assert_eq!(px(&img, 3, 2), white, "off-canvas {pts:?} SE");
+        }
+        let img = scene(&[draw_lines(0x0001, &[(-1.0e30, 1.0), (1.0e30, 1.0)])]).unwrap();
+        assert_eq!(px(&img, 0, 1), red, "huge line W");
+        assert_eq!(px(&img, 3, 1), red, "huge line E");
+        assert_eq!(px(&img, 0, 0), white, "huge line NW");
+        assert_eq!(px(&img, 3, 2), white, "huge line SE");
+        let img = scene(&[draw_lines(0x0001, &[(-1.0e30, -1.0e30), (1.0e30, 1.0e30)])]).unwrap();
+        assert_eq!(px(&img, 0, 0), red, "huge diagonal NW");
+        assert_eq!(px(&img, 2, 2), red, "huge diagonal SE");
+        assert_eq!(px(&img, 3, 0), white, "huge diagonal NE");
+        assert_eq!(px(&img, 0, 2), white, "huge diagonal SW");
+        let img = scene(&[draw_lines(0x0001, &[(1.0e30, 1.0), (2.0e30, 1.0)])]).unwrap();
+        assert_eq!(px(&img, 1, 1), white, "huge off-canvas line");
+        // Huge curve endpoints/controls on row 1 stroke
+        // the row; the closed curve's covering triangle
+        // outline stays off-canvas.
+        for record in [
+            draw_curve(&[(-1.0e30, 1.0), (1.0e30, 1.0)]),
+            draw_beziers(&[(-1.0e30, 1.0), (0.0, 1.0), (4.0, 1.0), (1.0e30, 1.0)]),
+            draw_beziers(&[(0.0, 1.0), (1.0e30, 1.0), (-1.0e30, 1.0), (4.0, 1.0)]),
+            draw_closed(&[(-1.0e30, 1.0), (1.0e30, 1.0), (1.0e30, 2.0)]),
+        ] {
+            let img = scene(&[record]).unwrap_or_else(|| panic!("huge curve row"));
+            assert_eq!(px(&img, 0, 1), red, "huge curve W");
+            assert_eq!(px(&img, 3, 1), red, "huge curve E");
+            assert_eq!(px(&img, 0, 0), white, "huge curve NW");
+        }
+        // A huge world transform maps ordinary points to
+        // covering device geometry; opposing infinities
+        // under it make a device point NaN, a failed
+        // call keeping playback going.
+        let scale = plus(0x402A, 0, &floats(&[1.0e30, 0.0, 0.0, 1.0e30, 0.0, 0.0]));
+        let img = scene(&[scale, fill_polygon(&triangle)]).unwrap();
+        assert_eq!(px(&img, 0, 0), blue, "huge transform NW");
+        assert_eq!(px(&img, 3, 2), blue, "huge transform SE");
+        let oppose = plus(0x402A, 0, &floats(&[1.0e30, 0.0, -1.0e30, 1.0, 0.0, 0.0]));
+        let img = scene(&[
+            oppose,
+            fill_polygon(&[(1.0e30, 1.0e30), (0.0, 0.0), (4.0, 0.0)]),
+            plus(0x402B, 0, &[]),
+            fill_all.clone(),
+        ])
+        .unwrap_or_else(|| panic!("device NaN failed call"));
+        assert_eq!(px(&img, 0, 0), red, "device NaN marker NW");
+        assert_eq!(px(&img, 3, 2), red, "device NaN marker SE");
+        // Huge finite path/region points: covering fills
+        // and clips everywhere, off-canvas fills and
+        // clips nothing, and the covering outline
+        // strokes nothing on-canvas.
+        let types = [0u8, 1, 0x81];
+        let img = scene(&[path_obj(&covering, &types), fill_path.clone()]).unwrap();
+        assert_eq!(px(&img, 0, 0), blue, "huge path fill NW");
+        assert_eq!(px(&img, 3, 2), blue, "huge path fill SE");
+        let img = scene(&[path_obj(&covering, &types), draw_path.clone()]).unwrap();
+        assert_eq!(px(&img, 1, 1), white, "huge path outline off-canvas");
+        let img = scene(&[path_obj(&covering, &types), clip_path(0), fill_all.clone()]).unwrap();
+        assert_eq!(px(&img, 0, 0), red, "huge clip path NW");
+        assert_eq!(px(&img, 3, 2), red, "huge clip path SE");
+        let img = scene(&[region_obj(&covering, &types), fill_region.clone()]).unwrap();
+        assert_eq!(px(&img, 0, 0), blue, "huge region path fill NW");
+        assert_eq!(px(&img, 3, 2), blue, "huge region path fill SE");
+        let img = scene(&[
+            region_obj(&covering, &types),
+            clip_region.clone(),
+            fill_all.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 3, 2), red, "huge region path clip SE");
+        let off = [(1.0e30, 0.0), (2.0e30, 0.0), (1.0e30, 3.0)];
+        for records in [
+            vec![path_obj(&off, &types), fill_path.clone()],
+            vec![path_obj(&off, &types), clip_path(0), fill_all.clone()],
+            vec![region_obj(&off, &types), fill_region.clone()],
+            vec![
+                region_obj(&off, &types),
+                clip_region.clone(),
+                fill_all.clone(),
+            ],
+        ] {
+            let img = scene(&records).unwrap_or_else(|| panic!("huge off-canvas path"));
+            assert_eq!(px(&img, 0, 0), white, "off-canvas path NW");
+            assert_eq!(px(&img, 3, 2), white, "off-canvas path SE");
+        }
+        // A huge Bezier control in a path strokes row 1
+        // exactly like the DrawBeziers form.
+        let img = scene(&[
+            path_obj(
+                &[(0.0, 1.0), (1.0e30, 1.0), (-1.0e30, 1.0), (4.0, 1.0)],
+                &[0, 3, 3, 3],
+            ),
+            draw_path.clone(),
+        ])
+        .unwrap();
+        assert_eq!(px(&img, 0, 1), red, "huge path bezier W");
+        assert_eq!(px(&img, 3, 1), red, "huge path bezier E");
+        assert_eq!(px(&img, 0, 0), white, "huge path bezier NW");
+        // Non-finite path/region points make the object
+        // invalid: inert unused, failing cleanly when
+        // named, never consulted by a SetClipPath whose
+        // own CombineMode is invalid, and replaced by a
+        // valid redefinition.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let pts = [(0.0, 0.0), (bad, 0.0), (0.0, 3.0)];
+            for object in [path_obj(&pts, &types), region_obj(&pts, &types)] {
+                let img = scene(&[object.clone(), fill_all.clone()])
+                    .unwrap_or_else(|| panic!("non-finite path {bad} unused inert"));
+                assert_eq!(px(&img, 0, 0), red, "non-finite path {bad} unused NW");
+                assert_eq!(px(&img, 3, 2), red, "non-finite path {bad} unused SE");
+                let _ = object;
+            }
+            for records in [
+                vec![path_obj(&pts, &types), fill_path.clone()],
+                vec![path_obj(&pts, &types), draw_path.clone()],
+                vec![path_obj(&pts, &types), clip_path(0), fill_all.clone()],
+                vec![region_obj(&pts, &types), fill_region.clone()],
+                vec![
+                    region_obj(&pts, &types),
+                    clip_region.clone(),
+                    fill_all.clone(),
+                ],
+            ] {
+                assert!(scene(&records).is_none(), "non-finite path {bad} used");
+            }
+            let img = scene(&[path_obj(&pts, &types), clip_path(6), fill_all.clone()])
+                .unwrap_or_else(|| panic!("non-finite path {bad} invalid mode failed call"));
+            assert_eq!(px(&img, 3, 2), red, "non-finite path {bad} kept clip");
+            let img = scene(&[
+                path_obj(&pts, &types),
+                path_obj(&triangle, &types),
+                fill_path.clone(),
+            ])
+            .unwrap_or_else(|| panic!("non-finite path {bad} redefined"));
+            assert_eq!(px(&img, 0, 0), blue, "non-finite path {bad} redefined NW");
+            assert_eq!(px(&img, 3, 2), white, "non-finite path {bad} redefined SE");
+        }
+        // An undefined brush/pen still fails cleanly
+        // even with non-finite points, and structural
+        // malformations stay malformed.
+        let mut data = dwords(&[9, 3]);
+        data.extend_from_slice(&flat(&[(f32::NAN, 0.0), (4.0, 0.0), (0.0, 3.0)]));
+        assert!(
+            scene(&[plus(0x400C, 0, &data)]).is_none(),
+            "undefined brush"
+        );
+        assert!(
+            scene(&[draw_lines(0x0009, &[(f32::NAN, 0.0), (4.0, 0.0)])]).is_none(),
+            "undefined pen"
+        );
+        assert!(
+            scene(&[fill_polygon(&[(0.0, 0.0), (4.0, 0.0)])]).is_none(),
+            "polygon count 2"
+        );
+        assert!(
+            scene(&[draw_lines(0x0001, &[(0.0, 0.0)])]).is_none(),
+            "lines count 1"
+        );
+        let mut data = dwords(&[0xFF00_00C8, 3]);
+        data.extend_from_slice(&flat(&triangle));
+        data.extend_from_slice(&dwords(&[0]));
+        assert!(
+            scene(&[plus(0x400C, 0x8000, &data)]).is_none(),
+            "trailing points"
+        );
     }
 
     /// EMF+ FillRects/DrawRects rect boundaries (ENG-4,
