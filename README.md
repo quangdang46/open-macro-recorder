@@ -56,7 +56,10 @@ macOS, and Linux.
   `.mcr` format, including file association and double-click playback
 - **Cross-platform backends** — Windows (Win32 low-level hooks), macOS
   (event taps), and Linux/X11 (XInput2 recording, EWMH window control,
-  screen capture); Wayland sessions are detected and reported honestly
+  screen capture); on Wayland-native sessions input injection goes
+  through the xdg-desktop-portal RemoteDesktop interface (one consent
+  dialog, then a saved restore token), while recording/capture there
+  are still in progress
 
 ## Screenshots
 
@@ -137,7 +140,9 @@ compatibility; `RUN CSHARP` via `dotnet`.
 
 Still in progress: final pixel-level UI verification (screenshots above are
 from Linux/X11), real-desktop smoke tests on Windows/macOS, native Wayland
-input/capture (portal/libei), and metafile glyph-text rendering.
+recording/capture/hotkeys (portal InputCapture/GlobalShortcuts + PipeWire;
+input injection via the RemoteDesktop portal works), and metafile
+glyph-text rendering.
 
 ## Contributing
 

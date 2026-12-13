@@ -7,9 +7,11 @@
 //! Scope, honestly: this is an X11 backend (via `enigo`'s x11rb
 //! transport, `arboard`'s X11 clipboard, and a direct x11rb
 //! `GetImage` on the root window for capture). On a Wayland session
-//! it reaches XWayland clients only — native Wayland windows cannot
-//! be injected into or read without the portal/libei path, which
-//! stays out of scope (docs/internal design notes B1/BJ1). The session is
+//! it reaches XWayland clients only. On a Wayland-native session
+//! (no XWayland) input injection goes through the xdg-desktop-portal
+//! RemoteDesktop interface instead (`linux_wayland.rs`: consent
+//! dialog once, restore token after); recording, hotkeys, capture,
+//! clipboard and window ops still have no native path there. The session is
 //! classified up front ([`linux_session`]: X11 / Wayland+XWayland /
 //! Wayland-native / headless) and every degraded or partial mode
 //! says so once on stderr at first backend use — in particular a
@@ -38,6 +40,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 
 use super::headless::HeadlessHost;
+use super::linux_wayland::{PortalInjector, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use super::screen_iface::capture_rect_within_limits;
 use crate::host::{InputWatch, PlatformHost, ScreenCapture, ScreenCaptureRgb24};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
@@ -71,6 +74,13 @@ pub struct LinuxHost {
     /// `block_input(false)` is then a no-op success, like the
     /// unconditional `BlockInput(false)` at finish/pause/stop).
     block: Mutex<Option<BlockClient>>,
+    /// Lazily-established portal RemoteDesktop session for
+    /// Wayland-native injection, cached like `enigo` (outer `None` =
+    /// not tried / dropped after a revoke, `Some(None)` = tried and
+    /// unavailable). Establishing it can show the compositor consent
+    /// dialog, so it happens on first injected event, never at
+    /// startup or for a mere geometry query.
+    portal: Mutex<Option<Option<PortalInjector>>>,
     last_injected_ms: AtomicI64,
 }
 
@@ -84,6 +94,7 @@ impl LinuxHost {
             wheel_residual: Mutex::new((0, 0)),
             hotkeys: Mutex::new(None),
             block: Mutex::new(None),
+            portal: Mutex::new(None),
             last_injected_ms: AtomicI64::new(0),
         }
     }
@@ -127,6 +138,74 @@ impl LinuxHost {
             *slot = Some(connect_x11());
         }
         slot.as_ref().and_then(|o| o.as_ref()).map(f)
+    }
+
+    /// Run `f` against the portal injector, establishing the
+    /// session (consent dialog) on first use. `None` when the portal
+    /// path is unavailable (warned once, cached) or the session was
+    /// revoked mid-call — a revoke drops the cached session so the
+    /// next command re-establishes it, normally silently via the
+    /// restore token.
+    fn with_portal<T>(
+        &self,
+        f: impl FnOnce(&mut PortalInjector) -> Result<T, String>,
+    ) -> Option<T> {
+        let mut slot = self.portal.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            let token_path =
+                crate::settings_store::config_dir().map(|d| d.join("wayland-portal-restore-token"));
+            *slot = Some(match PortalInjector::connect(token_path) {
+                Ok(injector) => Some(injector),
+                Err(e) => {
+                    warn_once(&format!(
+                        "openrecorder: warning: Wayland portal input injection \
+                         unavailable ({e}) — input commands will be no-ops; \
+                         enable XWayland or use an X11 session for full function"
+                    ));
+                    None
+                }
+            });
+        }
+        let injector = slot.as_mut().and_then(|o| o.as_mut())?;
+        match f(injector) {
+            Ok(value) => Some(value),
+            Err(e) => {
+                eprintln!(
+                    "openrecorder: warning: Wayland portal session lost ({e}) — \
+                     will re-establish on the next input command"
+                );
+                *slot = None;
+                None
+            }
+        }
+    }
+
+    /// The already-established portal session, if any — for queries
+    /// (cursor position, screen size) that must not trigger the
+    /// consent dialog on their own.
+    fn portal_if_established<T>(&self, f: impl FnOnce(&PortalInjector) -> T) -> Option<T> {
+        let slot = self.portal.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_ref().and_then(|o| o.as_ref()).map(f)
+    }
+}
+
+/// Whether input injection should go through the portal instead of
+/// X11: by default exactly on Wayland-native (where X11 injection is
+/// a no-op); `OPENRECORDER_WAYLAND_PORTAL=1` forces it in an
+/// XWayland session too (reaches native windows, at the cost of the
+/// consent dialog), `=0` disables it everywhere.
+fn portal_injection_enabled() -> bool {
+    portal_injection_decision(
+        std::env::var("OPENRECORDER_WAYLAND_PORTAL").ok().as_deref(),
+        linux_session(),
+    )
+}
+
+fn portal_injection_decision(env: Option<&str>, session: LinuxSession) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "yes") => true,
+        Some("0" | "false" | "no") => false,
+        _ => session == LinuxSession::WaylandNative,
     }
 }
 
@@ -981,11 +1060,13 @@ pub fn linux_session_diagnostic(session: LinuxSession) -> Option<&'static str> {
         }
         LinuxSession::WaylandNative => {
             "openrecorder: warning: native Wayland session without XWayland \
-             (no X11 DISPLAY) — Linux input injection, recording, global \
-             hotkeys, screen capture, window operations, clipboard and dialog \
-             modality are unavailable; the GUI itself still runs. Enable \
-             XWayland or use an X11 session; native Wayland needs portal/libei \
-             support, which is not implemented (see internal notes B1/BJ1)"
+             (no X11 DISPLAY) — input injection goes through the \
+             xdg-desktop-portal RemoteDesktop interface (consent dialog on \
+             first playback, restore token after), but recording, global \
+             hotkeys, screen capture, window operations, clipboard and \
+             dialog modality are unavailable; the GUI itself still runs. \
+             Enable XWayland or use an X11 session for full function \
+             (see internal notes B1/BJ1)"
         }
         LinuxSession::Headless => {
             "openrecorder: warning: no X11 DISPLAY — Linux input injection, \
@@ -1471,6 +1552,15 @@ fn keysym_to_vk(ks: u32) -> Option<i32> {
         0xFFAD => 0x6D,                                 // KP_Subtract
         0xFFAE => 0x6E,                                 // KP_Decimal
         0xFFAF => 0x6F,                                 // KP_Divide
+        0xFF0B => 0x0C,                                 // Clear
+        0xFFAC => 0x6C,                                 // KP_Separator
+        0x1008FF12 => 0xAD,                             // XF86AudioMute
+        0x1008FF11 => 0xAE,                             // XF86AudioLowerVolume
+        0x1008FF13 => 0xAF,                             // XF86AudioRaiseVolume
+        0x1008FF17 => 0xB0,                             // XF86AudioNext
+        0x1008FF16 => 0xB1,                             // XF86AudioPrev
+        0x1008FF15 => 0xB2,                             // XF86AudioStop
+        0x1008FF14 => 0xB3,                             // XF86AudioPlay
         _ => return None,
     })
 }
@@ -1529,6 +1619,17 @@ fn vk_to_keysym(vk: i32) -> Option<u32> {
         0x6D => 0xFFAD,
         0x6E => 0xFFAE,
         0x6F => 0xFFAF,
+        0x0C => 0xFF0B, // VK_CLEAR
+        0x6C => 0xFFAC, // VK_SEPARATOR -> KP_Separator
+        // Media keys -> XF86 keysyms (portal injection; the X11
+        // hotkey grab simply never resolves these on most layouts).
+        0xAD => 0x1008FF12, // VolumeMute
+        0xAE => 0x1008FF11, // VolumeDown
+        0xAF => 0x1008FF13, // VolumeUp
+        0xB0 => 0x1008FF17, // MediaNextTrack
+        0xB1 => 0x1008FF16, // MediaPrevTrack
+        0xB2 => 0x1008FF15, // MediaStop
+        0xB3 => 0x1008FF14, // MediaPlayPause
         _ => return None,
     })
 }
@@ -2437,11 +2538,27 @@ impl PlatformHost for LinuxHost {
     // ---- cursor / mouse ----
     fn set_cursor_pos(&self, x: i32, y: i32) {
         self.stamp_injected();
+        if portal_injection_enabled() {
+            self.with_portal(|p| {
+                if p.has_pointer() {
+                    p.pointer_move_absolute(x, y)
+                } else {
+                    Ok(())
+                }
+            });
+            return;
+        }
         self.with_enigo(|e| {
             let _ = e.move_mouse(x, y, Coordinate::Abs);
         });
     }
     fn get_cursor_pos(&self) -> Option<(i32, i32)> {
+        if portal_injection_enabled() {
+            // The portal has no cursor query; report the last
+            // position we injected (None until the first move, and
+            // never establish a session just to answer this).
+            return self.portal_if_established(|p| p.last_pos()).flatten();
+        }
         self.with_enigo(|e| e.location().ok()).flatten()
     }
     fn send_mouse_button(&self, code: MouseEventCodes, delta: i32) {
@@ -2465,6 +2582,21 @@ impl PlatformHost for LinuxHost {
                 // Windows: positive vertical delta = wheel up/away;
                 // enigo: positive = scroll down. Horizontal agrees
                 // (positive = right) on both.
+                if portal_injection_enabled() {
+                    // Portal discrete steps: positive = down/right.
+                    // Windows vertical delta positive = up, horizontal
+                    // positive = right.
+                    let steps = if vertical { -clicks } else { clicks };
+                    let axis = if vertical { 0 } else { 1 };
+                    self.with_portal(|p| {
+                        if p.has_pointer() {
+                            p.pointer_axis_discrete(axis, steps)
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    return;
+                }
                 let (length, axis) = if vertical {
                     (-clicks, Axis::Vertical)
                 } else {
@@ -2487,6 +2619,28 @@ impl PlatformHost for LinuxHost {
                     MouseEventCodes::RightClick => (Button::Right, Direction::Click),
                     _ => unreachable!("wheel/move/other handled above"),
                 };
+                if portal_injection_enabled() {
+                    let btn = match button {
+                        Button::Left => BTN_LEFT,
+                        Button::Right => BTN_RIGHT,
+                        Button::Middle => BTN_MIDDLE,
+                        _ => return,
+                    };
+                    self.with_portal(|p| {
+                        if !p.has_pointer() {
+                            return Ok(());
+                        }
+                        match direction {
+                            Direction::Press => p.pointer_button(btn, true),
+                            Direction::Release => p.pointer_button(btn, false),
+                            Direction::Click => {
+                                p.pointer_button(btn, true)?;
+                                p.pointer_button(btn, false)
+                            }
+                        }
+                    });
+                    return;
+                }
                 self.with_enigo(|e| {
                     let _ = e.button(button, direction);
                 });
@@ -2496,6 +2650,26 @@ impl PlatformHost for LinuxHost {
 
     // ---- keyboard ----
     fn send_key(&self, vk: i32, event: KeyboardEventType) {
+        if portal_injection_enabled() {
+            let Some(keysym) = vk_to_keysym(vk) else {
+                return;
+            };
+            self.stamp_injected();
+            self.with_portal(|p| {
+                if !p.has_keyboard() {
+                    return Ok(());
+                }
+                match event {
+                    KeyboardEventType::KeyDown => p.key_keysym(keysym, true),
+                    KeyboardEventType::KeyUp => p.key_keysym(keysym, false),
+                    KeyboardEventType::KeyPress => {
+                        p.key_keysym(keysym, true)?;
+                        p.key_keysym(keysym, false)
+                    }
+                }
+            });
+            return;
+        }
         let Some(key) = vk_to_key(vk) else {
             return;
         };
@@ -2605,10 +2779,22 @@ impl PlatformHost for LinuxHost {
 
     // ---- screen geometry + capture ----
     fn screen_width(&self) -> i32 {
+        if portal_injection_enabled() {
+            // Only from an established session: a geometry query
+            // must not pop the consent dialog by itself.
+            return self
+                .portal_if_established(|p| p.streams().first().map(|s| s.width).unwrap_or(0))
+                .unwrap_or(0);
+        }
         self.with_enigo(|e| e.main_display().map(|(w, _)| w).unwrap_or(0))
             .unwrap_or(0)
     }
     fn screen_height(&self) -> i32 {
+        if portal_injection_enabled() {
+            return self
+                .portal_if_established(|p| p.streams().first().map(|s| s.height).unwrap_or(0))
+                .unwrap_or(0);
+        }
         self.with_enigo(|e| e.main_display().map(|(_, h)| h).unwrap_or(0))
             .unwrap_or(0)
     }
@@ -2858,6 +3044,25 @@ mod tests {
     }
 
     #[test]
+    fn portal_injection_decision_matrix() {
+        use LinuxSession::*;
+        // Default: portal exactly where X11 injection is a no-op.
+        assert!(portal_injection_decision(None, WaylandNative));
+        assert!(!portal_injection_decision(None, WaylandXWayland));
+        assert!(!portal_injection_decision(None, X11));
+        assert!(!portal_injection_decision(None, Headless));
+        // Explicit override wins both ways (force in XWayland
+        // sessions to reach native windows; opt out on native).
+        assert!(portal_injection_decision(Some("1"), WaylandXWayland));
+        assert!(portal_injection_decision(Some(" true "), X11));
+        assert!(!portal_injection_decision(Some("0"), WaylandNative));
+        assert!(!portal_injection_decision(Some("no"), WaylandNative));
+        // Garbage falls back to the session default.
+        assert!(portal_injection_decision(Some("banana"), WaylandNative));
+        assert!(!portal_injection_decision(Some(""), X11));
+    }
+
+    #[test]
     fn linux_session_diagnostics_name_the_limitation() {
         // Full function stays silent; every degraded/partial mode
         // explains itself and points at the divergence record.
@@ -2867,6 +3072,7 @@ mod tests {
         assert!(xwayland.contains("native Wayland"), "{xwayland}");
         let native = linux_session_diagnostic(LinuxSession::WaylandNative).unwrap();
         assert!(native.contains("without XWayland"), "{native}");
+        assert!(native.contains("RemoteDesktop"), "{native}");
         assert!(native.contains("Enable XWayland"), "{native}");
         let headless = linux_session_diagnostic(LinuxSession::Headless).unwrap();
         assert!(headless.contains("headless"), "{headless}");
@@ -3210,7 +3416,12 @@ mod tests {
         assert_eq!(keysym_to_vk(0xFFEA), Some(0xA5)); // Alt_R
         assert_eq!(keysym_to_vk(0x21), None); // '!' shifted: base key wins
         assert_eq!(keysym_to_vk(0), None); // NoSymbol
-        assert_eq!(vk_to_keysym(0xAD), None); // volume: no grab keysym here
+        // Media VKs round-trip through their XF86 keysyms (portal
+        // injection + X11 recording both use the pair).
+        for vk in [0xAD, 0xAE, 0xAF, 0xB0, 0xB1, 0xB2, 0xB3, 0x0C, 0x6C] {
+            let ks = vk_to_keysym(vk).unwrap();
+            assert_eq!(keysym_to_vk(ks), Some(vk), "vk {vk:#x}");
+        }
     }
 
     #[test]

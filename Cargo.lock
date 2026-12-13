@@ -4221,6 +4221,7 @@ dependencies = [
  "winreg",
  "x11rb",
  "xcap",
+ "zbus",
 ]
 
 [[package]]

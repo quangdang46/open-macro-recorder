@@ -74,3 +74,7 @@ arboard = "3.7"
 enigo = "0.6"
 arboard = { version = "3.7", default-features = false }
 x11rb = { version = "0.13", features = ["xinput", "xtest"] }
+# Wayland-native input injection via the xdg-desktop-portal
+# RemoteDesktop interface (backends/linux_wayland.rs). Pure-Rust
+# D-Bus; already in the workspace lockfile via the UI's rfd/accesskit.
+zbus = "5"
