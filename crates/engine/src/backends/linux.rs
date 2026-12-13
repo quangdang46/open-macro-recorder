@@ -15,9 +15,11 @@
 //! dialog, compositor-chosen triggers), and recording goes through
 //! the InputCapture portal + libei (`linux_wayland_input_capture.rs`:
 //! consent dialog, barrier-triggered capture that diverts input
-//! from the desktop while active — not X11-equivalent recording);
-//! capture, clipboard and window ops still have no native path
-//! there. The session is
+//! from the desktop while active — not X11-equivalent recording),
+//! and screen capture reads PipeWire frames from that same
+//! RemoteDesktop+ScreenCast session (`linux_wayland_capture.rs`,
+//! no second consent); clipboard and window ops still have no
+//! native path there. The session is
 //! classified up front ([`linux_session`]: X11 / Wayland+XWayland /
 //! Wayland-native / headless) and every degraded or partial mode
 //! says so once on stderr at first backend use — in particular a
@@ -46,7 +48,8 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 
 use super::headless::HeadlessHost;
-use super::linux_wayland::{PortalInjector, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
+use super::linux_wayland::{PortalInjector, PortalStream, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
+use super::linux_wayland_capture::{PortalScreenCapture, PortalScreenCaptureStatus};
 use super::linux_wayland_hotkeys::PortalHotkeyClient;
 use super::linux_wayland_input_capture::{PortalCaptureStatus, PortalInputCapture};
 use super::screen_iface::capture_rect_within_limits;
@@ -94,6 +97,13 @@ pub struct LinuxHost {
     /// Spawned on first hotkey registration; the manager itself
     /// connects and binds (consent dialog) asynchronously.
     portal_hotkeys: Mutex<Option<PortalHotkeyClient>>,
+    /// PipeWire capture stream on the portal session, keyed by
+    /// session path. A slot with `capture: None` is a session whose
+    /// capture failed or was revoked: capture commands then return
+    /// `None` without re-popping consent, until injection
+    /// re-establishes a *new* session (different path), which may
+    /// capture again. Outer `None` = not tried yet.
+    portal_capture: Mutex<Option<PortalCaptureSlot>>,
     last_injected_ms: AtomicI64,
 }
 
@@ -109,6 +119,7 @@ impl LinuxHost {
             block: Mutex::new(None),
             portal: Mutex::new(None),
             portal_hotkeys: Mutex::new(None),
+            portal_capture: Mutex::new(None),
             last_injected_ms: AtomicI64::new(0),
         }
     }
@@ -201,10 +212,82 @@ impl LinuxHost {
         let slot = self.portal.lock().unwrap_or_else(|e| e.into_inner());
         slot.as_ref().and_then(|o| o.as_ref()).map(f)
     }
+
+    /// Portal screen capture (Wayland-native): ensure the combined
+    /// RemoteDesktop+ScreenCast session (consent dialog on first
+    /// use, exactly like first injection — a FIND PIXEL macro must
+    /// not silently no-op), then crop from the PipeWire stream's
+    /// latest frame. Deny is cached by `with_portal`; a capture
+    /// stream that dies (revoke, monitor gone, format refused) is
+    /// cached dead for that session and never re-pops consent from
+    /// a capture poll.
+    fn portal_capture(&self, rect: Rect) -> Option<ScreenCapture> {
+        let (session, stream) = self.with_portal(|p| {
+            Ok::<_, String>((p.session_path().to_owned(), p.streams().first().copied()))
+        })?;
+        let mut slot = self
+            .portal_capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_none_or(|s| s.session != session) {
+            let capture = stream.and_then(|stream| self.start_portal_capture(stream));
+            if capture.is_none() {
+                warn_once(
+                    "openrecorder: warning: Wayland portal screen capture unavailable \
+                     (no granted stream, PipeWire missing, or stream refused) — \
+                     FIND/IF PIXEL/IMAGE will not match; enable XWayland or use \
+                     an X11 session for full function",
+                );
+            }
+            *slot = Some(PortalCaptureSlot { session, capture });
+        }
+        let capture = slot.as_ref().and_then(|s| s.capture.as_ref())?;
+        // First frame may need format negotiation; later captures
+        // crop the cached frame immediately.
+        capture.capture(rect, std::time::Duration::from_secs(3))
+    }
+
+    fn start_portal_capture(&self, stream: PortalStream) -> Option<PortalScreenCapture> {
+        // Not `with_portal`: a failed OpenPipeWireRemote must not
+        // drop the injection session with it.
+        let fd = match self.portal_if_established(|p| p.open_pipewire_remote())? {
+            Ok(fd) => fd,
+            Err(e) => {
+                eprintln!("openrecorder: warning: portal OpenPipeWireRemote failed ({e})");
+                return None;
+            }
+        };
+        match PortalScreenCapture::start(fd, stream) {
+            Ok(capture) => Some(capture),
+            Err(e) => {
+                eprintln!("openrecorder: warning: PipeWire capture start failed ({e})");
+                None
+            }
+        }
+    }
+
+    /// Portal capture status when capturing through PipeWire
+    /// (starting/streaming/dead + last error), for diagnostics.
+    pub fn portal_screen_capture_status(&self) -> Option<PortalScreenCaptureStatus> {
+        let slot = self
+            .portal_capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        slot.as_ref()
+            .and_then(|s| s.capture.as_ref())
+            .map(|c| c.status())
+    }
 }
 
-/// Whether portal paths (RemoteDesktop injection, GlobalShortcuts
-/// hotkeys, InputCapture recording) should be used instead of X11:
+/// See `LinuxHost::portal_capture`.
+struct PortalCaptureSlot {
+    session: String,
+    capture: Option<PortalScreenCapture>,
+}
+
+/// Whether portal paths (RemoteDesktop injection + PipeWire
+/// capture, GlobalShortcuts hotkeys, InputCapture recording)
+/// should be used instead of X11:
 /// by default exactly on
 /// Wayland-native (where the X11 paths are no-ops);
 /// `OPENRECORDER_WAYLAND_PORTAL=1` forces them in an XWayland
@@ -1085,7 +1168,8 @@ pub fn linux_session_diagnostic(session: LinuxSession) -> Option<&'static str> {
              is barrier-triggered — push the pointer against a screen \
              edge to start, and input is diverted from the desktop \
              while capture is active, so it is not equivalent to X11 \
-             recording), but screen capture, window operations, \
+             recording), and screen capture reads PipeWire frames \
+             from the granted monitor stream, but window operations, \
              clipboard and dialog modality are unavailable; the GUI \
              itself still runs. Enable XWayland or use an X11 session \
              for full function (see internal notes B1/BJ1)"
@@ -2898,9 +2982,23 @@ impl PlatformHost for LinuxHost {
     fn screen_width(&self) -> i32 {
         if portal_enabled() {
             // Only from an established session: a geometry query
-            // must not pop the consent dialog by itself.
+            // must not pop the consent dialog by itself. Logical
+            // stream width; frame width when the portal omitted
+            // geometry but capture is already streaming.
             return self
-                .portal_if_established(|p| p.streams().first().map(|s| s.width).unwrap_or(0))
+                .portal_if_established(|p| {
+                    p.streams()
+                        .first()
+                        .filter(|s| s.has_geometry)
+                        .map(|s| s.width)
+                        .unwrap_or(0)
+                })
+                .filter(|w| *w > 0)
+                .or_else(|| {
+                    self.portal_screen_capture_status()
+                        .and_then(|s| s.frame_size)
+                        .map(|(w, _)| w as i32)
+                })
                 .unwrap_or(0);
         }
         self.with_enigo(|e| e.main_display().map(|(w, _)| w).unwrap_or(0))
@@ -2909,7 +3007,19 @@ impl PlatformHost for LinuxHost {
     fn screen_height(&self) -> i32 {
         if portal_enabled() {
             return self
-                .portal_if_established(|p| p.streams().first().map(|s| s.height).unwrap_or(0))
+                .portal_if_established(|p| {
+                    p.streams()
+                        .first()
+                        .filter(|s| s.has_geometry)
+                        .map(|s| s.height)
+                        .unwrap_or(0)
+                })
+                .filter(|h| *h > 0)
+                .or_else(|| {
+                    self.portal_screen_capture_status()
+                        .and_then(|s| s.frame_size)
+                        .map(|(_, h)| h as i32)
+                })
                 .unwrap_or(0);
         }
         self.with_enigo(|e| e.main_display().map(|(_, h)| h).unwrap_or(0))
@@ -2928,6 +3038,9 @@ impl PlatformHost for LinuxHost {
         .then_some(cap.image)
     }
     fn capture_screen_rgb24_located(&self, rect: Rect) -> Option<ScreenCapture> {
+        if portal_enabled() {
+            return self.portal_capture(rect);
+        }
         self.with_x11(|x| x.capture(rect)).flatten()
     }
     /// 1x1 capture -> 0xRRGGBB, like the macOS backend. Off-screen

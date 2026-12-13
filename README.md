@@ -63,8 +63,9 @@ macOS, and Linux.
   portal + libei (consent dialog; capture is barrier-triggered —
   push the pointer against a screen edge to start, and input is
   diverted from the desktop while capture is active, so it is not
-  equivalent to X11 recording), while screen capture there is still
-  in progress
+  equivalent to X11 recording), and screen capture reads PipeWire
+  frames from the granted monitor stream (same consent as input
+  injection, no second dialog)
 
 ## Screenshots
 
@@ -146,9 +147,9 @@ compatibility; `RUN CSHARP` via `dotnet`.
 Still in progress: final pixel-level UI verification (screenshots above are
 from Linux/X11), real-desktop smoke tests on Windows/macOS (including
 verifying the Wayland portal paths — RemoteDesktop injection,
-GlobalShortcuts hotkeys, InputCapture recording — against real
-GNOME/KDE consent dialogs), native Wayland screen capture (PipeWire),
-and metafile glyph-text rendering.
+GlobalShortcuts hotkeys, InputCapture recording, PipeWire screen
+capture — against real GNOME/KDE consent dialogs), and metafile
+glyph-text rendering.
 
 ## Contributing
 

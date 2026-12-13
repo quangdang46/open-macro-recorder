@@ -11,12 +11,18 @@
 //! * One combined RemoteDesktop + ScreenCast session (the documented
 //!   combined flow: `RemoteDesktop.CreateSession`, then
 //!   `SelectDevices` + `ScreenCast.SelectSources` on the same session
-//!   handle, then `RemoteDesktop.Start`). The ScreenCast half is not
-//!   for capture (PipeWire frame reading is a later slice) — it is
-//!   what makes absolute pointer motion possible at all:
-//!   `NotifyPointerMotionAbsolute` addresses a stream and stream-local
+//!   handle, then `RemoteDesktop.Start`). The ScreenCast half makes
+//!   absolute pointer motion possible at all
+//!   (`NotifyPointerMotionAbsolute` addresses a stream and stream-local
 //!   coordinates, and the `Start` results carry each stream's
-//!   position/size, which also gives honest screen geometry.
+//!   position/size, which also gives honest screen geometry) and is
+//!   the screen-capture source: `ScreenCast.OpenPipeWireRemote` on
+//!   this same session hands the PipeWire remote to
+//!   `linux_wayland_capture.rs`, so capture reuses this consent
+//!   instead of popping a second dialog (the Screenshot portal was
+//!   rejected for macro use: one file per shot, permission-store
+//!   semantics that vary by desktop, and no stream to poll cheaply
+//!   from FIND PIXEL/IMAGE loops).
 //! * `persist_mode = 2` (persistent) with the restore token saved
 //!   under the app config dir, so consent is a one-time dialog per
 //!   machine instead of one per macro run. The token is a bearer
@@ -33,12 +39,12 @@
 //!
 //! Honest limits: the portal cannot report the cursor position (we
 //! remember the last position we injected and report that), cannot
-//! block physical input, and says nothing about windows — recording
-//! (InputCapture portal), capture (PipeWire), clipboard
+//! block physical input, and says nothing about windows — clipboard
 //! (RemoteDesktop v2 selection) and window ops stay unavailable on
 //! Wayland-native and keep their diagnostics. Global hotkeys have
 //! their own client in `linux_wayland_hotkeys.rs`
-//! (GlobalShortcuts portal).
+//! (GlobalShortcuts portal), recording in
+//! `linux_wayland_input_capture.rs` (InputCapture portal).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -46,7 +52,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use zbus::blocking::{Connection, MessageIterator};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 use zbus::MatchRule;
 
 pub(crate) const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
@@ -70,14 +76,23 @@ pub const BTN_MIDDLE: i32 = 0x112;
 
 /// One screencast stream from the `Start` results: the node id
 /// absolute motion addresses, plus its position/size in the
-/// compositor's global coordinate space.
+/// compositor's global (logical) coordinate space. `position`/`size`
+/// are optional in the spec (monitor streams only, and the size is
+/// logical, not pixels — a scaled monitor's PipeWire frames differ),
+/// so `has_geometry` records whether they were present; a stream
+/// without geometry can still be captured, just not addressed by
+/// absolute motion. `pipewire_serial` (ScreenCast v6) is the
+/// never-reused `object.serial` capture should target via
+/// `PW_KEY_TARGET_OBJECT` when present, since node ids are recycled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortalStream {
     pub node_id: u32,
+    pub pipewire_serial: Option<u64>,
     pub x: i32,
     pub y: i32,
     pub width: i32,
     pub height: i32,
+    pub has_geometry: bool,
 }
 
 /// A live portal RemoteDesktop session ready to inject input.
@@ -240,19 +255,26 @@ impl PortalInjector {
         )?;
 
         // SelectSources on the same session (combined flow): one
-        // monitor stream, so absolute pointer motion has a target.
-        // cursor_mode 1 = embedded (irrelevant until capture lands,
-        // but some portals reject the default 0 = hidden for
-        // remote-desktop sessions).
+        // monitor stream, so absolute pointer motion has a target
+        // and capture has a PipeWire node. No persist_mode /
+        // restore_token here: for a combined session persistence is
+        // managed exclusively through RemoteDesktop.SelectDevices
+        // above, and the ScreenCast spec says those options must
+        // not be used with a remote-desktop session.
+        // cursor_mode is a bitmask value (1 = hidden, 2 = embedded,
+        // 4 = metadata), not an index; setting a mode the portal
+        // does not advertise closes the session, so query
+        // AvailableCursorModes and prefer hidden — an embedded
+        // cursor would pollute FIND PIXEL/IMAGE captures. When the
+        // property cannot be read (older portal), omit the option:
+        // the spec default is hidden.
         let mut options: HashMap<&str, Value<'_>> = HashMap::new();
         let token = handle_token("sources");
         options.insert("handle_token", Value::from(token.as_str()));
         options.insert("types", Value::from(SOURCE_MONITOR));
         options.insert("multiple", Value::from(false));
-        options.insert("cursor_mode", Value::from(1u32));
-        options.insert("persist_mode", Value::from(PERSIST_PERSISTENT));
-        if let Some(token) = &restore_token {
-            options.insert("restore_token", Value::from(token.as_str()));
+        if let Some(mode) = available_cursor_modes(&conn).and_then(pick_cursor_mode) {
+            options.insert("cursor_mode", Value::from(mode));
         }
         portal_request(
             &conn,
@@ -344,6 +366,37 @@ impl PortalInjector {
         self.last_pos
     }
 
+    /// Session object path, as an identity for state tied to this
+    /// session (the PipeWire capture stream): a re-established
+    /// session has a different path, which is how capture knows it
+    /// may retry after a revoke instead of re-popping consent.
+    pub fn session_path(&self) -> &str {
+        self.session.as_str()
+    }
+
+    /// `ScreenCast.OpenPipeWireRemote` on this session: the fd to
+    /// the PipeWire remote where the granted stream node lives.
+    /// Only the screencast nodes are visible through it. This is
+    /// what lets capture reuse the injection consent.
+    pub fn open_pipewire_remote(&self) -> PortalResult<std::os::fd::OwnedFd> {
+        let options: HashMap<&str, Value<'_>> = HashMap::new();
+        let reply = self
+            .conn
+            .call_method(
+                Some(PORTAL_DEST),
+                PORTAL_PATH,
+                Some(SCREENCAST_IFACE),
+                "OpenPipeWireRemote",
+                &(self.session.clone(), options),
+            )
+            .map_err(|e| err("portal OpenPipeWireRemote call", e))?;
+        let fd: OwnedFd = reply
+            .body()
+            .deserialize()
+            .map_err(|e| err("portal OpenPipeWireRemote reply", e))?;
+        Ok(std::os::fd::OwnedFd::from(fd))
+    }
+
     /// Inject a keysym press (`state` 1) or release (`state` 0).
     pub fn key_keysym(&self, keysym: u32, pressed: bool) -> PortalResult<()> {
         let options: HashMap<&str, Value<'_>> = HashMap::new();
@@ -410,36 +463,71 @@ impl PortalInjector {
 /// clamps into it — a macro aiming off-monitor lands on the nearest
 /// edge of the granted monitor rather than nowhere).
 fn pick_stream(streams: &[PortalStream], x: i32, y: i32) -> Option<PortalStream> {
-    streams
+    let placed: Vec<&PortalStream> = streams.iter().filter(|s| s.has_geometry).collect();
+    placed
         .iter()
         .find(|s| x >= s.x && x < s.x + s.width && y >= s.y && y < s.y + s.height)
-        .or_else(|| streams.first())
-        .copied()
+        .or_else(|| placed.first())
+        .map(|s| **s)
 }
 
-/// Parse the `streams` result: `a(ua{sv})` with `position` `(ii)` and
-/// `size` `(ii)` properties. Entries missing either are dropped —
-/// geometry we cannot place cannot take absolute motion.
+/// `AvailableCursorModes` bitmask from the ScreenCast interface, or
+/// `None` when the property cannot be read (portal older than
+/// ScreenCast v2, no ScreenCast implementation, …).
+fn available_cursor_modes(conn: &Connection) -> Option<u32> {
+    let reply = conn
+        .call_method(
+            Some(PORTAL_DEST),
+            PORTAL_PATH,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(SCREENCAST_IFACE, "AvailableCursorModes"),
+        )
+        .ok()?;
+    let value: OwnedValue = reply.body().deserialize().ok()?;
+    u32::try_from(value).ok()
+}
+
+/// Cursor mode to request from an `AvailableCursorModes` bitmask:
+/// hidden (1) so captures are cursor-free, else metadata (4, also
+/// cursor-free in the buffers), else embedded (2) as the last
+/// resort. `None` for an empty/unknown mask — omit the option and
+/// take the spec default (hidden) rather than risk the portal
+/// closing the session over an unadvertised mode.
+fn pick_cursor_mode(available: u32) -> Option<u32> {
+    [1u32, 4, 2].into_iter().find(|mode| available & mode != 0)
+}
+
+/// Parse the `streams` result: `a(ua{sv})` with optional `position`
+/// `(ii)`, `size` `(ii)` and `pipewire-serial` `t` properties.
+/// Entries are kept even without geometry (the node is still
+/// capturable); only a malformed top-level value yields empty.
 fn parse_streams(value: &OwnedValue) -> Vec<PortalStream> {
     let Ok(entries) = Vec::<(u32, HashMap<String, OwnedValue>)>::try_from(value.clone()) else {
         return Vec::new();
     };
     entries
         .into_iter()
-        .filter_map(|(node_id, props)| {
-            let (x, y) = props
+        .map(|(node_id, props)| {
+            let position = props
                 .get("position")
-                .and_then(|v| <(i32, i32)>::try_from(v.clone()).ok())?;
-            let (width, height) = props
+                .and_then(|v| <(i32, i32)>::try_from(v.clone()).ok());
+            let size = props
                 .get("size")
-                .and_then(|v| <(i32, i32)>::try_from(v.clone()).ok())?;
-            Some(PortalStream {
+                .and_then(|v| <(i32, i32)>::try_from(v.clone()).ok());
+            let (x, y) = position.unwrap_or((0, 0));
+            let (width, height) = size.unwrap_or((0, 0));
+            PortalStream {
                 node_id,
+                pipewire_serial: props
+                    .get("pipewire-serial")
+                    .and_then(|v| u64::try_from(v.clone()).ok()),
                 x,
                 y,
                 width,
                 height,
-            })
+                has_geometry: position.is_some() && size.is_some(),
+            }
         })
         .collect()
 }
@@ -483,17 +571,21 @@ mod tests {
         let streams = [
             PortalStream {
                 node_id: 1,
+                pipewire_serial: None,
                 x: 0,
                 y: 0,
                 width: 1920,
                 height: 1080,
+                has_geometry: true,
             },
             PortalStream {
                 node_id: 2,
+                pipewire_serial: Some(99),
                 x: 1920,
                 y: 0,
                 width: 1280,
                 height: 1024,
+                has_geometry: true,
             },
         ];
         assert_eq!(pick_stream(&streams, 2000, 10).unwrap().node_id, 2);
@@ -501,6 +593,12 @@ mod tests {
         // Off every monitor: first stream (caller clamps).
         assert_eq!(pick_stream(&streams, -50, 5000).unwrap().node_id, 1);
         assert_eq!(pick_stream(&[], 0, 0), None);
+        // A stream without geometry cannot take absolute motion.
+        let unplaced = [PortalStream {
+            has_geometry: false,
+            ..streams[0]
+        }];
+        assert_eq!(pick_stream(&unplaced, 0, 0), None);
     }
 
     #[test]
@@ -518,20 +616,50 @@ mod tests {
             "source_type".to_owned(),
             OwnedValue::try_from(Value::from(1u32)).unwrap(),
         );
-        let value = OwnedValue::try_from(Value::from(vec![(7u32, props)])).unwrap();
+        props.insert(
+            "pipewire-serial".to_owned(),
+            OwnedValue::try_from(Value::from(12345u64)).unwrap(),
+        );
+        // Second entry without geometry: kept (capturable), flagged.
+        let value = OwnedValue::try_from(Value::from(vec![
+            (7u32, props),
+            (8u32, HashMap::<String, OwnedValue>::new()),
+        ]))
+        .unwrap();
         assert_eq!(
             parse_streams(&value),
-            vec![PortalStream {
-                node_id: 7,
-                x: 1920,
-                y: 0,
-                width: 1280,
-                height: 1024
-            }]
+            vec![
+                PortalStream {
+                    node_id: 7,
+                    pipewire_serial: Some(12345),
+                    x: 1920,
+                    y: 0,
+                    width: 1280,
+                    height: 1024,
+                    has_geometry: true,
+                },
+                PortalStream {
+                    node_id: 8,
+                    pipewire_serial: None,
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                    has_geometry: false,
+                },
+            ]
         );
         // Garbage in, empty out — never a panic on portal data.
         let junk = OwnedValue::try_from(Value::from("nope")).unwrap();
         assert!(parse_streams(&junk).is_empty());
+    }
+
+    #[test]
+    fn pick_cursor_mode_prefers_hidden_then_metadata() {
+        assert_eq!(pick_cursor_mode(0b111), Some(1)); // hidden
+        assert_eq!(pick_cursor_mode(0b110), Some(4)); // metadata over embedded
+        assert_eq!(pick_cursor_mode(0b010), Some(2)); // embedded only
+        assert_eq!(pick_cursor_mode(0), None);
     }
 
     // ---- fake portal over a private bus -------------------------
@@ -661,6 +789,10 @@ mod tests {
                 "source_type".to_owned(),
                 OwnedValue::try_from(Value::from(1u32)).unwrap(),
             );
+            props.insert(
+                "pipewire-serial".to_owned(),
+                OwnedValue::try_from(Value::from(4242u64)).unwrap(),
+            );
             let mut results: HashMap<String, OwnedValue> = HashMap::new();
             results.insert(
                 "devices".to_owned(),
@@ -726,6 +858,11 @@ mod tests {
 
     #[zbus::interface(name = "org.freedesktop.portal.ScreenCast")]
     impl FakeScreenCast {
+        #[zbus(property, name = "AvailableCursorModes")]
+        fn available_cursor_modes(&self) -> u32 {
+            0b111 // hidden | embedded | metadata
+        }
+
         async fn select_sources(
             &self,
             #[zbus(header)] header: zbus::message::Header<'_>,
@@ -738,9 +875,33 @@ mod tests {
                 .get("types")
                 .and_then(|v| u32::try_from(v.clone()).ok())
                 .unwrap_or(0);
-            self.0.push(format!("SelectSources types={types}"));
+            let cursor = options
+                .get("cursor_mode")
+                .and_then(|v| u32::try_from(v.clone()).ok())
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "-".to_owned());
+            // Combined-session persistence belongs to RemoteDesktop:
+            // SelectSources must carry neither persist_mode nor
+            // restore_token.
+            let persist =
+                options.contains_key("persist_mode") || options.contains_key("restore_token");
+            self.0.push(format!(
+                "SelectSources types={types} cursor={cursor} persist_opts={persist}"
+            ));
             fake_respond(conn, &sender, &path, HashMap::new()).await;
             OwnedObjectPath::try_from(path.as_str()).unwrap()
+        }
+
+        fn open_pipe_wire_remote(
+            &self,
+            _session: OwnedObjectPath,
+            _options: HashMap<String, OwnedValue>,
+        ) -> OwnedFd {
+            self.0.push("OpenPipeWireRemote".to_owned());
+            // A pipe read end stands in for the PipeWire remote fd;
+            // the capture module's real-daemon test covers the rest.
+            let (read, _write) = std::os::unix::net::UnixStream::pair().unwrap();
+            OwnedFd::from(std::os::fd::OwnedFd::from(read))
         }
     }
 
@@ -794,10 +955,12 @@ mod tests {
             injector.streams(),
             &[PortalStream {
                 node_id: 42,
+                pipewire_serial: Some(4242),
                 x: 0,
                 y: 0,
                 width: 1920,
-                height: 1080
+                height: 1080,
+                has_geometry: true,
             }]
         );
         // Restore token persisted, owner-only.
@@ -817,6 +980,9 @@ mod tests {
         injector.pointer_move_absolute(2000, 500).unwrap();
         assert_eq!(injector.last_pos(), Some((1919, 500)));
         injector.pointer_axis_discrete(0, -3).unwrap();
+        // Capture reuses this session's consent via the PipeWire fd.
+        let pw_fd = injector.open_pipewire_remote().unwrap();
+        assert!(std::os::fd::AsRawFd::as_raw_fd(&pw_fd) >= 0);
 
         // Second session presents the saved restore token.
         let client2 = zbus::blocking::connection::Builder::address(address.as_str())
@@ -831,7 +997,7 @@ mod tests {
             vec![
                 "CreateSession",
                 "SelectDevices types=3 restore=-",
-                "SelectSources types=1",
+                "SelectSources types=1 cursor=1 persist_opts=false",
                 "Start",
                 "Keysym 0x61 1",
                 "Keysym 0x61 0",
@@ -839,9 +1005,10 @@ mod tests {
                 "Button 272 0",
                 "MotionAbs stream=42 x=1919 y=500",
                 "AxisDiscrete axis=0 steps=-3",
+                "OpenPipeWireRemote",
                 "CreateSession",
                 "SelectDevices types=3 restore=fake-token-1",
-                "SelectSources types=1",
+                "SelectSources types=1 cursor=1 persist_opts=false",
                 "Start",
             ]
         );
