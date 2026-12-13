@@ -310,6 +310,36 @@ fn modal_dialog_close(ctx: &ShellCtx) {
     owner_disable_release(ctx);
 }
 
+/// TrialForm Register-`Ok` exit (U4, audit pivot 2026-12-13): the
+/// form is still VISIBLE while `exit` runs — `Application.Exit`
+/// first runs `MainForm_FormClosing`, whose dirty prompt can be
+/// Cancelled, refusing the quit. The modal count must be released
+/// before the exit attempt or `pending_dialog_blocks` refuses it
+/// outright, but a refused (or panicking) exit leaves the form up,
+/// so the count — and the owner-disable — must be restored;
+/// otherwise the form sits modeless over a live owner and its later
+/// Evaluate/X close decrements some OTHER dialog's count. Returns
+/// whether the exit actually initiated. Generic over the three
+/// steps so the release/restore pairing is unit-testable headlessly.
+fn release_modal_for_exit(
+    close: impl FnOnce(),
+    open: impl FnOnce(),
+    exit: impl FnOnce() -> bool,
+) -> bool {
+    close();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(exit)) {
+        Ok(true) => true,
+        Ok(false) => {
+            open();
+            false
+        }
+        Err(payload) => {
+            open();
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // OS-level owner-disable (UI-1 remainder)
 // ---------------------------------------------------------------------------
@@ -2645,12 +2675,15 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
 /// number is invalid"; `Expired` shows nothing inside `Register` —
 /// `show_expired_prompt` adds the `TrialForm.btnRegister_Click`
 /// upgrade Yes/No (the UpdateFailForm path discards the result, so it
-/// passes `false`).
+/// passes `false`). Returns `true` only when the `Ok` exit actually
+/// initiated — a Cancel at the dirty prompt refuses it (U4), and the
+/// still-visible TrialForm's modal count must then be restored by
+/// the caller (see [`release_modal_for_exit`]).
 fn apply_register_result(
     ctx: &ShellCtx,
     result: dialogs_misc::LicenseVerify,
     show_expired_prompt: bool,
-) {
+) -> bool {
     use crate::licensing;
     match result {
         dialogs_misc::LicenseVerify::Ok => {
@@ -2660,12 +2693,13 @@ fn apply_register_result(
             // `LicenseChecker.Register` calls `Application.Exit`,
             // which runs `MainForm_FormClosing` — dirty prompt +
             // geometry write-back — before the app quits.
-            exit_app(ctx);
+            exit_app(ctx)
         }
         dialogs_misc::LicenseVerify::Invalid => {
             message_dialog()
                 .set_description(licensing::REGISTER_INVALID_MESSAGE)
                 .show();
+            false
         }
         dialogs_misc::LicenseVerify::Expired
             if show_expired_prompt
@@ -2677,8 +2711,9 @@ fn apply_register_result(
             ctx.recorder
                 .host()
                 .open_url(dialogs_misc::TRIAL_UPGRADE_URL);
+            false
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -2792,11 +2827,18 @@ fn open_register_dialog(ctx: &ShellCtx) {
                 };
                 // `Ok` exits the app via `close_app` — release the modal
                 // count first or `pending_dialog_blocks` would refuse
-                // the quit. `Invalid`/`Expired` keep the form open.
+                // the quit, and restore it if the exit is refused
+                // (dirty-prompt Cancel): the form is still up (U4).
+                // `Invalid`/`Expired` keep the form open, count held.
                 if result == dialogs_misc::LicenseVerify::Ok {
-                    modal_dialog_close(&ctx2);
+                    release_modal_for_exit(
+                        || modal_dialog_close(&ctx2),
+                        || modal_dialog_open(&ctx2),
+                        || apply_register_result(&ctx2, result, true),
+                    );
+                } else {
+                    apply_register_result(&ctx2, result, true);
                 }
-                apply_register_result(&ctx2, result, true);
             })
         });
     }
@@ -2924,11 +2966,18 @@ fn open_startup_trial_gate(ctx: &ShellCtx) {
                 };
                 // `Ok` exits the app via `close_app` — release the modal
                 // count first or `pending_dialog_blocks` would refuse
-                // the quit. `Invalid`/`Expired` keep the form open.
+                // the quit, and restore it if the exit is refused
+                // (dirty-prompt Cancel): the form is still up (U4).
+                // `Invalid`/`Expired` keep the form open, count held.
                 if result == dialogs_misc::LicenseVerify::Ok {
-                    modal_dialog_close(&ctx2);
+                    release_modal_for_exit(
+                        || modal_dialog_close(&ctx2),
+                        || modal_dialog_open(&ctx2),
+                        || apply_register_result(&ctx2, result, true),
+                    );
+                } else {
+                    apply_register_result(&ctx2, result, true);
                 }
-                apply_register_result(&ctx2, result, true);
             })
         });
     }
@@ -3186,7 +3235,9 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
                             // prompt — that's TrialForm-only).
                             if choice == UpdateFailChoice::EnterSerial {
                                 // `Ok` exits via `close_app` — the modal count
-                                // is already released above.
+                                // is already released above and the form is
+                                // hidden, so a refused exit (U4) has no
+                                // modal state to restore here.
                                 match crate::licensing::LicenseState::load()
                                     .register(&username, &serial)
                                 {
@@ -4627,14 +4678,18 @@ pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window, component_ma
 /// pending-dialog gate as `close_app` — without it a quit could kill a
 /// pending edit dialog and serialize its uncommitted insert row, which
 /// the specified modal owner-disable made unreachable (AD12).
-fn exit_app(ctx: &ShellCtx) {
+/// Returns whether the exit actually initiated — `false` when a
+/// pending dialog or a dirty-prompt Cancel refused it (U4: callers
+/// that pre-released modal state for the attempt must restore it).
+fn exit_app(ctx: &ShellCtx) -> bool {
     match ctx.window.upgrade() {
-        Some(w) => {
-            let _ = close_app(ctx, w.window(), ctx.autoclose);
-        }
+        Some(w) => close_app(ctx, w.window(), ctx.autoclose),
         None => {
             if !ctx.state.borrow_mut().pending_dialog_blocks() && confirm_app_close(ctx) {
                 let _ = slint::quit_event_loop();
+                true
+            } else {
+                false
             }
         }
     }
@@ -5120,6 +5175,56 @@ mod tests {
         assert_eq!(clamp_saved_window_origin(-5), -5);
         assert_eq!(clamp_saved_window_origin(0), 0);
         assert_eq!(clamp_saved_window_origin(640), 640);
+    }
+
+    /// U4: a successful Register-`Ok` exit releases the TrialForm's
+    /// modal count exactly once and never restores it.
+    #[test]
+    fn release_modal_for_exit_success_keeps_count_released() {
+        let closes = Cell::new(0);
+        let opens = Cell::new(0);
+        let exited = release_modal_for_exit(
+            || closes.set(closes.get() + 1),
+            || opens.set(opens.get() + 1),
+            || true,
+        );
+        assert!(exited);
+        assert_eq!(closes.get(), 1);
+        assert_eq!(opens.get(), 0);
+    }
+
+    /// U4: a refused exit (dirty-prompt Cancel) restores the modal
+    /// count — the TrialForm is still up, so its later Evaluate/X
+    /// close must decrement its OWN count, not another dialog's.
+    #[test]
+    fn release_modal_for_exit_refused_restores_count() {
+        let closes = Cell::new(0);
+        let opens = Cell::new(0);
+        let exited = release_modal_for_exit(
+            || closes.set(closes.get() + 1),
+            || opens.set(opens.get() + 1),
+            || false,
+        );
+        assert!(!exited);
+        assert_eq!(closes.get(), 1);
+        assert_eq!(opens.get(), 1);
+    }
+
+    /// U4: a panic mid-exit also restores the count before the panic
+    /// propagates to `guard_dialog_action`'s reporting.
+    #[test]
+    fn release_modal_for_exit_panic_restores_count() {
+        let opens = Rc::new(Cell::new(0));
+        let opens2 = opens.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            release_modal_for_exit(
+                || {},
+                move || opens2.set(opens2.get() + 1),
+                || panic!("exit blew up"),
+            )
+        }));
+        assert!(result.is_err());
+        assert_eq!(opens.get(), 1);
     }
 
     /// The wedge guard's happy path: `show()`'s answer is forwarded on the

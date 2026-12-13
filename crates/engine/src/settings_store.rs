@@ -310,13 +310,61 @@ fn settings_snapshots() -> std::sync::MutexGuard<'static, Option<HashMap<PathBuf
     SETTINGS_SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Canonicalize when possible so `load_settings_from`/`save_settings_to`
-/// callers passing different spellings of the same file still share a
-/// snapshot; fall back to the given path (first save before the file
-/// exists cannot canonicalize, but both sides then use the same raw
-/// path anyway).
+/// Stable identity for the snapshot map, independent of whether the
+/// file exists yet. The previous `canonicalize(path).unwrap_or(raw)`
+/// split the key across the file's creation: a first-run load (file
+/// absent) recorded the snapshot under the raw path, but once another
+/// process created the file the save looked it up under the
+/// canonical path — always different on Windows (`\\?\` prefix), and
+/// different anywhere the config dir is reached through a symlink —
+/// missed, and fell back to a whole-document overwrite that reverted
+/// the other process's edits (U3, audit pivot 2026-12-13).
+///
+/// So canonicalize only the PARENT chain (its nearest existing
+/// ancestor, with the not-yet-created tail appended lexically) and
+/// append the file name verbatim: the key is the same before and
+/// after creation, and different spellings of the same directory
+/// still share one snapshot. The final component is never resolved,
+/// so a symlinked `settings.json` also keeps one key.
 fn snapshot_key(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => return path.to_path_buf(),
+        }
+    };
+    let Some(file_name) = absolute.file_name().map(|n| n.to_os_string()) else {
+        return absolute;
+    };
+    let parent = absolute.parent().unwrap_or_else(|| Path::new(""));
+    // Walk up to the nearest ancestor that exists and canonicalize
+    // that; the missing tail (config dir not created yet) is appended
+    // back lexically, resolving `.`/`..` against the accumulated path.
+    let mut ancestor = parent;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut key = loop {
+        match fs::canonicalize(ancestor) {
+            Ok(canon) => break canon,
+            Err(_) => match (ancestor.parent(), ancestor.file_name()) {
+                (Some(up), Some(name)) => {
+                    tail.push(name.to_os_string());
+                    ancestor = up;
+                }
+                _ => break parent.to_path_buf(),
+            },
+        }
+    };
+    for component in tail.iter().rev() {
+        if component == ".." {
+            key.pop();
+        } else if component != "." {
+            key.push(component);
+        }
+    }
+    key.push(file_name);
+    key
 }
 
 /// Record `settings` as this process's last-known document for `path`.
@@ -1355,6 +1403,50 @@ mod tests {
         let doc: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(doc["PlaybackSpeed"], serde_json::json!(5));
+    }
+
+    /// U3 (audit pivot 2026-12-13): first run — `settings.json` does
+    /// not exist when this process loads, the launcher creates it with
+    /// its own edits, then this process saves a stale in-memory copy.
+    /// The per-key merge must still find the load snapshot: the
+    /// snapshot key used to be the raw path while the file was absent
+    /// and the canonicalized path once it existed, so the lookup
+    /// missed and the save fell back to a whole-document overwrite,
+    /// silently reverting the launcher's `AbortPlayKey`/`HidePlayWnd`.
+    /// A symlinked config dir reproduces the raw-vs-canonical split
+    /// on unix (on Windows `canonicalize` always adds the `\\?\`
+    /// prefix, so the split happens for every first-run load there).
+    #[cfg(unix)]
+    #[test]
+    fn save_after_foreign_create_preserves_foreign_keys_first_run() {
+        let real = temp_file("merge-first-run").parent().unwrap().to_path_buf();
+        let link = real.with_file_name(format!(
+            "{}-link",
+            real.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let path = link.join("data.json");
+        assert!(!path.exists());
+
+        // Recorder first run: load defaults, snapshot recorded.
+        let mut ours = load_settings_from(&path);
+        assert_eq!(ours.abort_play_key, Settings::default().abort_play_key);
+
+        // Launcher creates the file with its trio edits.
+        fs::write(&path, br#"{"AbortPlayKey":999,"HidePlayWnd":true}"#).unwrap();
+
+        // Recorder changes ONE unrelated key and saves its stale copy
+        // (Settings OK / window-geometry close both take this path).
+        ours.pause_on_mouse = true;
+        save_settings_to(&path, &ours).unwrap();
+
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["PauseOnMouse"], serde_json::json!(true));
+        assert_eq!(doc["AbortPlayKey"], serde_json::json!(999));
+        assert_eq!(doc["HidePlayWnd"], serde_json::json!(true));
+        let _ = fs::remove_file(&link);
     }
 
     #[test]
