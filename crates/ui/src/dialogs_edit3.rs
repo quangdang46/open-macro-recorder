@@ -171,8 +171,11 @@ pub fn if_test_result_text(ok: bool) -> &'static str {
 // ---------------------------------------------------------------------------
 
 /// `Convert.ToUInt32(text, 16)`: trims surrounding whitespace, accepts
-/// mixed-case hex AND an optional `0x`/`0X` prefix, rejects empty,
-/// signs and >u32 values.
+/// mixed-case hex AND an optional `0x`/`0X` prefix, rejects empty and
+/// signs. Values above `0xFFFFFF` also reject: a colour is `0xRRGGBB`,
+/// so e.g. `FFFFFFFF` could never equal a screen pixel while the
+/// swatch masked it to white — accepting it stored a never-matching
+/// colour behind a valid-looking preview.
 pub fn parse_color_hex(text: &str) -> Option<u32> {
     let t = text.trim();
     let digits = t
@@ -182,7 +185,9 @@ pub fn parse_color_hex(text: &str) -> Option<u32> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    u32::from_str_radix(digits, 16).ok()
+    u32::from_str_radix(digits, 16)
+        .ok()
+        .filter(|&v| v <= 0xFF_FFFF)
 }
 
 /// `color.ToString("X6")` — the dialog's hex text format.
@@ -3037,11 +3042,21 @@ mod tests {
                                                         // TextChanged gate is stricter).
         assert_eq!(parse_color_hex("FFF"), Some(0xFFF));
         assert_eq!(parse_color_hex("1"), Some(1));
-        assert_eq!(parse_color_hex("FFFFFFFF"), Some(u32::MAX));
+        assert_eq!(parse_color_hex("FFFFFFFF"), None); // > 0xRRGGBB, never matches
         assert_eq!(parse_color_hex("1FF800000"), None); // 9 digits > u32
         assert_eq!(format_color_hex(0xFF8000), "FF8000");
         assert_eq!(format_color_hex(0), "000000");
         assert_eq!(format_color_hex(0xABC), "000ABC");
+    }
+
+    #[test]
+    fn color_hex_rejects_beyond_rrggbb() {
+        // >0xFFFFFF can never equal a 0xRRGGBB pixel; the swatch masks
+        // it, so accepting it silently stores a never-matching colour.
+        assert_eq!(parse_color_hex("FFFFFF"), Some(0xFF_FFFF));
+        assert_eq!(parse_color_hex("1FF8000"), None);
+        assert_eq!(parse_color_hex("FFFFFFFF"), None);
+        assert_eq!(parse_color_hex("0x1000000"), None);
     }
 
     #[test]

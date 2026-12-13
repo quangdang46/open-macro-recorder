@@ -422,6 +422,20 @@ impl MouseDraft {
             Some(EditDialogFields::Mouse(f)) => f,
             _ => return Err(DialogReject::WrongCommand),
         };
+        // The event combo is editable: an unknown name used to fall
+        // through `from_event_name`'s catch arm and silently store
+        // LeftButtonDown (a press with no release) for a typo like
+        // "Clik". Reject anything that is not a known event name, a
+        // numeric discriminant, or a comma list of those (the forms
+        // `Enum.Parse` genuinely accepts).
+        if !self.event_text.split(',').all(|part| {
+            let part = part.trim();
+            part.parse::<i32>().is_ok()
+                || MOUSE_EVENT_NAMES.contains(&part)
+                || part == "LeftButtonDown"
+        }) {
+            return Err(DialogReject::Message("Enter a valid mouse event please"));
+        }
         let wheel_delta = if self.event_text == "Wheel" {
             parse_clamped(
                 &self.wheel_delta_text,
@@ -469,12 +483,9 @@ impl MouseDraft {
         let fields = MouseDialogFields {
             mouse_x,
             mouse_y,
-            // `GetMouseCodeByEventName`: an
-            // unknown event name is an `ArgumentException` caught and
-            // mapped to `LeftButtonDown` — `from_event_name` already
-            // does that internally. The combo is user-editable
-            // (`EditableCombo` in edit1_mouse.slint), so free text can
-            // reach this. The only `Err` left is an out-of-i32-range
+            // `GetMouseCodeByEventName` — unknown names were rejected
+            // above instead of taking the catch arm to LeftButtonDown.
+            // The only `Err` left is an out-of-i32-range
             // numeric, which is an `OverflowException` the specified does NOT
             // catch (dialog crash) — rejecting is the closest
             // representable behavior.
@@ -741,8 +752,29 @@ impl KeyboardDraft {
         } else {
             self.key_text.clone()
         };
+        // Both combos are editable: an unknown key name used to store
+        // vk 0 and an unknown event silently became KeyUp, so a typo
+        // saved a different command than the one on screen. Reject
+        // instead. "none" (the load display for a stored vk 0) and an
+        // explicit in-range "KeyCode<n>" stay valid.
+        let key_code = vk_by_key_name(&key);
+        let typed_keycode = key
+            .trim()
+            .strip_prefix("KeyCode")
+            .and_then(|tail| tail.trim().parse::<i32>().ok());
+        if !(0..=1000).contains(&key_code)
+            || (key_code == 0 && key.trim() != "none" && typed_keycode != Some(0))
+        {
+            return Err(DialogReject::Message("Enter a valid key please"));
+        }
+        if !matches!(
+            self.event_text.trim(),
+            "KeyUp" | "KeyDown" | "KeyPress" | "SystemKeyDown"
+        ) {
+            return Err(DialogReject::Message("Enter a valid key event please"));
+        }
         let fields = KeyboardDialogFields {
-            key_code: vk_by_key_name(&key),
+            key_code,
             key_event_type: KeyboardEventType::from_event_name(&self.event_text),
         };
         cmd.apply_edit_dialog_fields(&EditDialogFields::Keyboard(fields));
@@ -1992,13 +2024,47 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_apply_unknown_name_is_zero() {
-        let mut cmd = KeyboardCommand::default();
+    fn keyboard_apply_unknown_name_rejects() {
+        let mut cmd = KeyboardCommand {
+            key_code: 65,
+            ..Default::default()
+        };
         let mut draft = KeyboardDraft::load(&cmd).unwrap();
         draft.key_index = -1;
         draft.key_text = "not-a-key".to_string();
+        assert!(draft.apply(&mut cmd).is_err());
+        assert_eq!(cmd.key_code, 65);
+    }
+
+    #[test]
+    fn mouse_keyboard_apply_reject_unknown_combo_text() {
+        // Editable combos: a typo must not silently store a different
+        // action (mouse LeftButtonDown / keyboard vk 0 / KeyUp).
+        let mut cmd = MouseCommand::default();
+        let mut draft = MouseDraft::load(&cmd).unwrap();
+        for bad in ["Clik", "", "  ", "Click, Bogus"] {
+            draft.event_text = bad.to_string();
+            assert!(draft.apply(&mut cmd).is_err(), "mouse event {bad:?}");
+        }
+        draft.event_text = "LeftButtonDown".to_string();
         draft.apply(&mut cmd).unwrap();
-        assert_eq!(cmd.key_code, 0);
+        assert_eq!(cmd.mouse_event_code, MouseEventCodes::LeftButtonDown);
+
+        let mut kcmd = KeyboardCommand {
+            key_code: 65,
+            key_event_type: KeyboardEventType::KeyDown,
+        };
+        let mut kdraft = KeyboardDraft::load(&kcmd).unwrap();
+        kdraft.key_index = -1;
+        for bad in ["not-a-key", "", "KeyCode-5", "KeyCode99999"] {
+            kdraft.key_text = bad.to_string();
+            assert!(kdraft.apply(&mut kcmd).is_err(), "key {bad:?}");
+            assert_eq!(kcmd.key_code, 65, "rejected key {bad:?} mutated cmd");
+        }
+        kdraft.key_text = "B".to_string();
+        kdraft.event_text = "KeyPresss".to_string();
+        assert!(kdraft.apply(&mut kcmd).is_err());
+        assert_eq!(kcmd.key_code, 65);
     }
 
     #[test]

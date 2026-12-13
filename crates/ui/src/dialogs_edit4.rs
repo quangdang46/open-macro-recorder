@@ -1246,10 +1246,15 @@ impl RasDraft {
         })
     }
 
-    /// `SaveCommand` — NO validation; the combo text stored verbatim.
+    /// `SaveCommand` — the combo text stored verbatim; a blank name
+    /// rejects (it dials nothing at playback, and every other
+    /// name/path dialog gates blank input the same way).
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Ras(_))) {
             return Err(DialogReject::WrongCommand);
+        }
+        if self.connection_name.trim().is_empty() {
+            return Err(DialogReject::Message("Enter a connection name please"));
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Ras(RasDialogFields {
             connection_name: self.connection_name.clone(),
@@ -1356,12 +1361,11 @@ impl RepeatDraft {
         } else {
             self.random_upper_limit
         };
-        // `EditRepeatForm.SaveCommand` rejects on the NumericUpDown's
-        // raw `.Text == "0"` string, so "0.0"/"00" PASS its validation
-        // (and store 0). The verbatim text is exposed now (E1), so
-        // keep that quirk instead of checking the parsed value.
-        if (self.repeat_mode == 0 && self.repeat_count_text == "0")
-            || (self.repeat_mode == 3 && self.random_upper_limit_text == "0")
+        // Zero gate on the PARSED value: checking the raw text
+        // (`Text == "0"`) let "0.0"/"00"/" 0 "/"-5" slip through and
+        // store 0 — the exact value the gate exists to reject.
+        if (self.repeat_mode == 0 && repeat_count == 0)
+            || (self.repeat_mode == 3 && random_upper_limit == 0)
         {
             // C# focuses txtRepeatCount for rbNumber and
             // txtRandomRepeatNumberUpperLimit for rbRandom.
@@ -3366,7 +3370,7 @@ mod tests {
     // -- RAS -----------------------------------------------------------------
 
     #[test]
-    fn ras_stores_verbatim_no_validation() {
+    fn ras_stores_verbatim_and_rejects_blank() {
         let cmd = shared(RasCommand {
             connection_name: "VPN".into(),
         });
@@ -3374,16 +3378,23 @@ mod tests {
         assert_eq!(d.connection_name, "VPN");
         assert_eq!(d.connection_index, -1);
 
-        // Even a blank name commits — the specified SaveCommand has no gate.
-        RasDraft {
+        // A blank name rejects instead of storing a no-op dial target;
+        // a non-blank name still stores verbatim (spaces included).
+        assert!(RasDraft {
             connection_name: "  ".into(),
+            connection_index: 2,
+        }
+        .commit(&cmd)
+        .is_err());
+        RasDraft {
+            connection_name: " VPN ".into(),
             connection_index: 2,
         }
         .commit(&cmd)
         .unwrap();
         assert!(matches!(
             fields(&cmd),
-            EditDialogFields::Ras(ref f) if f.connection_name == "  "
+            EditDialogFields::Ras(ref f) if f.connection_name == " VPN "
         ));
     }
 
@@ -3530,6 +3541,44 @@ mod tests {
     }
 
     #[test]
+    fn repeat_rejects_zero_variants_and_ras_rejects_blank() {
+        let shared_cmd = shared(RepeatCommand::new());
+        for text in ["0.0", "00", " 0 ", "-5", "0.5"] {
+            assert!(
+                RepeatDraft {
+                    repeat_mode: 0,
+                    repeat_count_text: text.into(),
+                    ..Default::default()
+                }
+                .commit(&shared_cmd)
+                .is_err(),
+                "repeat count {text:?} must reject like \"0\""
+            );
+            assert!(
+                RepeatDraft {
+                    repeat_mode: 3,
+                    random_upper_limit_text: text.into(),
+                    ..Default::default()
+                }
+                .commit(&shared_cmd)
+                .is_err(),
+                "random upper {text:?} must reject like \"0\""
+            );
+        }
+        let ras = shared(RasCommand {
+            connection_name: "VPN".into(),
+        });
+        for bad in ["", "  "] {
+            assert!(RasDraft {
+                connection_name: bad.into(),
+                connection_index: -1,
+            }
+            .commit(&ras)
+            .is_err());
+        }
+    }
+
+    #[test]
     fn spin_text_invalid_rejects_instead_of_stale_value() {
         // E1: Repeat/IF Iteration bound only the int `value`, so
         // cleared/garbage text silently kept the old number on OK.
@@ -3560,19 +3609,15 @@ mod tests {
             fields(&shared_cmd),
             EditDialogFields::Repeat(ref f) if f.repeat_count == 1000
         ));
-        // C# Text == "0" quirk: "0.0" passes the zero gate (stores 0).
-        RepeatDraft {
+        // "0.0" parses to 0 and hits the same zero gate as "0".
+        assert!(RepeatDraft {
             repeat_mode: 0,
             repeat_count: 5,
             repeat_count_text: "0.0".into(),
             ..Default::default()
         }
         .commit(&shared_cmd)
-        .unwrap();
-        assert!(matches!(
-            fields(&shared_cmd),
-            EditDialogFields::Repeat(ref f) if f.repeat_count == 0
-        ));
+        .is_err());
         // Invalid text in the DISABLED mode's field must not wedge OK.
         RepeatDraft {
             repeat_mode: 1,
