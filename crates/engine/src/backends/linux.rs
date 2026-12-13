@@ -1732,20 +1732,40 @@ fn keysym_to_vk(ks: u32) -> Option<i32> {
         0xFF67 => 0x5D,                                 // Menu
         0xFFBE..=0xFFD5 => 0x70 + (ks - 0xFFBE) as i32, // F1..F24
         0xFFB0..=0xFFB9 => 0x60 + (ks - 0xFFB0) as i32, // KP_0..KP_9
-        0xFFAA => 0x6A,                                 // KP_Multiply
-        0xFFAB => 0x6B,                                 // KP_Add
-        0xFFAD => 0x6D,                                 // KP_Subtract
-        0xFFAE => 0x6E,                                 // KP_Decimal
-        0xFFAF => 0x6F,                                 // KP_Divide
-        0xFF0B => 0x0C,                                 // Clear
-        0xFFAC => 0x6C,                                 // KP_Separator
-        0x1008FF12 => 0xAD,                             // XF86AudioMute
-        0x1008FF11 => 0xAE,                             // XF86AudioLowerVolume
-        0x1008FF13 => 0xAF,                             // XF86AudioRaiseVolume
-        0x1008FF17 => 0xB0,                             // XF86AudioNext
-        0x1008FF16 => 0xB1,                             // XF86AudioPrev
-        0x1008FF15 => 0xB2,                             // XF86AudioStop
-        0x1008FF14 => 0xB3,                             // XF86AudioPlay
+        // Keypad navigation keysyms: in the standard X11 keymap these
+        // are the FIRST keysym of each numpad digit key
+        // ([KP_Home, KP_7, ...] — the NumLock-off identity), so
+        // without these arms `fetch_keymap` resolves every numpad
+        // digit keycode to no VK and numpad input never records.
+        // The physical key is the numpad digit either way; playback
+        // injects the same keycode, so the NumLock state at playback
+        // decides digit-vs-navigation exactly as it did live.
+        0xFF9E => 0x60,     // KP_Insert -> NUMPAD0
+        0xFF9C => 0x61,     // KP_End -> NUMPAD1
+        0xFF99 => 0x62,     // KP_Down -> NUMPAD2
+        0xFF9B => 0x63,     // KP_Next -> NUMPAD3
+        0xFF96 => 0x64,     // KP_Left -> NUMPAD4
+        0xFF9D => 0x65,     // KP_Begin -> NUMPAD5
+        0xFF98 => 0x66,     // KP_Right -> NUMPAD6
+        0xFF95 => 0x67,     // KP_Home -> NUMPAD7
+        0xFF97 => 0x68,     // KP_Up -> NUMPAD8
+        0xFF9A => 0x69,     // KP_Prior -> NUMPAD9
+        0xFF9F => 0x6E,     // KP_Delete -> DECIMAL
+        0xFFBD => 0xBB,     // KP_Equal -> OEM_PLUS
+        0xFFAA => 0x6A,     // KP_Multiply
+        0xFFAB => 0x6B,     // KP_Add
+        0xFFAD => 0x6D,     // KP_Subtract
+        0xFFAE => 0x6E,     // KP_Decimal
+        0xFFAF => 0x6F,     // KP_Divide
+        0xFF0B => 0x0C,     // Clear
+        0xFFAC => 0x6C,     // KP_Separator
+        0x1008FF12 => 0xAD, // XF86AudioMute
+        0x1008FF11 => 0xAE, // XF86AudioLowerVolume
+        0x1008FF13 => 0xAF, // XF86AudioRaiseVolume
+        0x1008FF17 => 0xB0, // XF86AudioNext
+        0x1008FF16 => 0xB1, // XF86AudioPrev
+        0x1008FF15 => 0xB2, // XF86AudioStop
+        0x1008FF14 => 0xB3, // XF86AudioPlay
         _ => return None,
     })
 }
@@ -1902,6 +1922,15 @@ struct Keymap {
     keycode_by_keysym: std::collections::HashMap<u32, u8>,
 }
 
+/// VK for one keycode's keysym chunk: the first keysym that maps.
+/// The unshifted identity normally comes first and wins ([a, A] ->
+/// VK_A, [1, exclam] -> VK_1); scanning past unmapped entries covers
+/// layouts whose first keysym has no VK but a later level does
+/// (dead-key-first international layouts, keypad variants).
+fn vk_for_keysym_chunk(chunk: &[u32]) -> Option<i32> {
+    chunk.iter().copied().find_map(keysym_to_vk)
+}
+
 fn fetch_keymap(conn: &RustConnection) -> Option<Keymap> {
     let setup = conn.setup();
     let (min, max) = (setup.min_keycode, setup.max_keycode);
@@ -1919,7 +1948,7 @@ fn fetch_keymap(conn: &RustConnection) -> Option<Keymap> {
         // keycode whose first slot is NoSymbol but later slots are
         // populated (some modifier/keypad layouts) still resolves.
         let base = chunk.iter().copied().find(|&ks| ks != 0);
-        vk_by_keycode.push(base.and_then(keysym_to_vk));
+        vk_by_keycode.push(vk_for_keysym_chunk(chunk));
         if let Some(ks) = base {
             keycode_by_keysym.entry(ks).or_insert(keycode);
         }
@@ -3802,6 +3831,25 @@ mod tests {
         }
         assert_eq!(keysym_to_vk(0x61), Some(0x41)); // a
         assert_eq!(keysym_to_vk(0xFFEA), Some(0xA5)); // Alt_R
+                                                      // Keypad navigation keysyms are the FIRST keysym of every
+                                                      // numpad digit key in the standard X11 keymap
+                                                      // ([KP_Home, KP_7, ...]), so they must resolve to the numpad
+                                                      // VK or numpad digits never record at all.
+        assert_eq!(keysym_to_vk(0xFF95), Some(0x67)); // KP_Home -> NUMPAD7
+        assert_eq!(keysym_to_vk(0xFF9D), Some(0x65)); // KP_Begin -> NUMPAD5
+        assert_eq!(keysym_to_vk(0xFF9E), Some(0x60)); // KP_Insert -> NUMPAD0
+        assert_eq!(keysym_to_vk(0xFF9F), Some(0x6E)); // KP_Delete -> DECIMAL
+                                                      // Chunk resolution: first mappable keysym wins, unmapped
+                                                      // leading levels are skipped.
+        assert_eq!(
+            vk_for_keysym_chunk(&[0xFF95, 0xFFB7, 0xFF95, 0xFFB7]),
+            Some(0x67)
+        );
+        assert_eq!(vk_for_keysym_chunk(&[0x61, 0x41]), Some(0x41)); // [a, A]
+        assert_eq!(vk_for_keysym_chunk(&[0x31, 0x21]), Some(0x31)); // [1, !]
+        assert_eq!(vk_for_keysym_chunk(&[0, 0, 0xFFB0]), Some(0x60));
+        assert_eq!(vk_for_keysym_chunk(&[0xFE03, 0]), None); // ISO_Level3_Shift
+        assert_eq!(vk_for_keysym_chunk(&[]), None);
         assert_eq!(keysym_to_vk(0x21), None); // '!' shifted: base key wins
         assert_eq!(keysym_to_vk(0), None); // NoSymbol
                                            // Media VKs round-trip through their XF86 keysyms (portal
