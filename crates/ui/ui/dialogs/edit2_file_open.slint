@@ -13,6 +13,12 @@ export component EditFileOpenForm inherits EditDialogBase {
     callback cancel-pressed();
     ok => { root.ok-pressed(); }
     cancel => { root.cancel-pressed(); }
+    mnemonic-enabled: true;
+    mnemonic(k) => {
+        if (k == "c") {
+            params-edit.focus-input();
+        }
+    }
 
     title-text: "This command executes a program or opens a file.";
 
@@ -34,6 +40,14 @@ export component EditFileOpenForm inherits EditDialogBase {
         // Capture runs outermost-first: an open dropdown /
         // focused button owns Enter, not the AcceptButton.
         enter-commits: !btn-browse.has-focus && !btn-test-launch.has-focus;
+        // "Optional &command-line parameters..." label mnemonic:
+        // Alt+C focuses the parameters field (next control).
+        mnemonic-enabled: true;
+        mnemonic(k) => {
+            if (k == "c") {
+                params-edit.focus-input();
+            }
+        }
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
     Text {
@@ -47,6 +61,7 @@ export component EditFileOpenForm inherits EditDialogBase {
         x: 15px;
         y: 97px;
         width: 396px;
+        field-label: "File/Program path";
         text <=> root.path-text;
     }
 
@@ -75,6 +90,7 @@ export component EditFileOpenForm inherits EditDialogBase {
         x: 15px;
         y: 159px;
         width: 395px;
+        field-label: "Optional command-line parameters";
         text <=> root.parameters-text;
     }
 

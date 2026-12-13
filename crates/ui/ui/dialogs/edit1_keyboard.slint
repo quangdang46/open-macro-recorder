@@ -50,6 +50,7 @@ export component EditKeyboardForm inherits EditDialogBase {
         y: 128px;
         width: 173px;
         values: ["KeyUp", "KeyDown", "KeyPress"];
+        field-label: "Keyboard event type";
         read-only: true;
         external-popup: true;
         text <=> root.event-text;
@@ -70,6 +71,7 @@ export component EditKeyboardForm inherits EditDialogBase {
         width: 121px;
         read-only: true;
         external-popup: true;
+        field-label: "Key";
         values: [
             "key by keycode...", "Back", "Tab", "Clear", "Enter",
             "ShiftLeft", "ControlLeft", "ShiftRight", "ControlRight",

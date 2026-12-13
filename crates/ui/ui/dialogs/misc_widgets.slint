@@ -18,6 +18,9 @@ export component WinSpinInt inherits Rectangle {
     in property <int> min-value: -1000000;
     in property <int> max-value: 1000000;
     in property <bool> enabled: true;
+    /// Accessible name for screen readers (adjacent label text);
+    /// forwarded to the inner field's `accessible-label`.
+    in property <string> field-label: "";
     height: 20px;
 
     background: root.enabled ? #ffffff : #f0f0f0;
@@ -115,6 +118,7 @@ export component WinSpinInt inherits Rectangle {
 
         field := TextInput {
             accessible-role: spinbox;
+            accessible-label: root.field-label;
             accessible-value: root.text;
             accessible-value-minimum: root.min-value;
             accessible-value-maximum: root.max-value;

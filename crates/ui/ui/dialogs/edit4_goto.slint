@@ -13,6 +13,12 @@ export component EditGotoForm inherits EditDialogBase {
     callback cancel-pressed();
     ok => { root.ok-pressed(); }
     cancel => { root.cancel-pressed(); }
+    mnemonic-enabled: true;
+    mnemonic(k) => {
+        if (k == "w") {
+            label-combo.focus-input();
+        }
+    }
     title-text: "The GOTO statement transfers the macro execution control directly to the specified label.";
 
     // LabelName (combo, sorted, editable in the desktop UI DropDown style).
@@ -30,6 +36,13 @@ export component EditGotoForm inherits EditDialogBase {
         // focused button owns Enter, not the AcceptButton.
         enter-commits: !label-combo.open;
         esc-cancels: !label-combo.open;
+        // "&Where to jump..." label mnemonic: Alt+W focuses the combo.
+        mnemonic-enabled: true;
+        mnemonic(k) => {
+            if (k == "w") {
+                label-combo.focus-input();
+            }
+        }
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
     Text {
@@ -47,6 +60,7 @@ export component EditGotoForm inherits EditDialogBase {
         height: 21px;
         external-popup: true;
         values: root.label-values;
+        field-label: "Where to jump (label name)";
         text <=> root.label-name;
         current-index <=> root.label-index;
     }

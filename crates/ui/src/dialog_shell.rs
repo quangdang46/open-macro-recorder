@@ -5917,4 +5917,38 @@ mod tests {
             );
         }
     }
+
+    /// Keyboard-parity residuals: combo selection keys + type-ahead,
+    /// calendar day-grid navigation, known Alt+letter mnemonics and
+    /// multiline caret-follow must stay wired in the primitives.
+    /// (Behaviour itself is probe-verified under Xvfb; this scan
+    /// guards against a primitive rewrite silently dropping it.)
+    #[test]
+    fn keyboard_parity_primitives_wired() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let base = std::fs::read_to_string(root.join("edit_dialog_base.slint")).unwrap();
+        for needle in [
+            "function type-ahead",
+            "Key.PageDown",
+            "mnemonic-enabled",
+            "cursor-position-changed",
+            "ensure-highlight-visible",
+            "field-label",
+        ] {
+            assert!(base.contains(needle), "edit_dialog_base missing {needle}");
+        }
+        let picker =
+            std::fs::read_to_string(root.join("dialogs/win_datetime_picker.slint")).unwrap();
+        for needle in ["move-days", "move-months", "focus-day", "field-label"] {
+            assert!(picker.contains(needle), "datetime picker missing {needle}");
+        }
+        // Only mnemonics documented in the dialog sources are wired.
+        for f in ["edit4_goto.slint", "edit2_file_open.slint"] {
+            let slint = std::fs::read_to_string(root.join("dialogs").join(f)).unwrap();
+            assert!(
+                slint.contains("mnemonic-enabled: true"),
+                "{f}: known mnemonic must stay enabled"
+            );
+        }
+    }
 }

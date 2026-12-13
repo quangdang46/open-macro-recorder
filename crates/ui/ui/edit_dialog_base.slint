@@ -308,6 +308,9 @@ export component DlgEdit inherits Rectangle {
     in property <bool> show-scrollbar: false;
     in property <InputType> input-type: InputType.text;
     in property <color> text-color: #000000;
+    /// Accessible name for screen readers (adjacent label text);
+    /// forwarded to the inner text field's `accessible-label`.
+    in property <string> field-label: "";
     // Mirrors the inner TextInput's has-focus so dialogs can tell whether
     // a multiline editor currently owns the keyboard (Enter must insert a
     // newline there instead of committing — see DialogKeyScope).
@@ -360,7 +363,27 @@ export component DlgEdit inherits Rectangle {
         vertical-alignment: root.single-line ? center : top;
         selection-background-color: #3e89f3;
         selection-foreground-color: #ffffff;
+        accessible-label: root.field-label;
         accessible-read-only: root.read-only;
+        accessible-enabled: root.enabled;
+
+        // Multiline caret-follow: the desktop UI TextBox scrolls the caret
+        // into view on typing / arrow movement (even with
+        // ScrollBars.None). `pos` is in TextInput (full-content)
+        // coordinates, so compare it against the scroll window.
+        cursor-position-changed(pos) => {
+            if (!root.single-line) {
+                let view = root.height - 2px;
+                // ~11px font line height; a little slack keeps the
+                // caret line fully inside the viewport.
+                let line-h = 14px;
+                if (pos.y < root.scroll-pos) {
+                    root.scroll-pos = max(0px, pos.y);
+                } else if (pos.y + line-h > root.scroll-pos + view) {
+                    root.scroll-pos = pos.y + line-h - view;
+                }
+            }
+        }
     }
 
     // Vertical scrollbar — the desktop UI ScrollBars.Vertical: drawn only when
@@ -632,6 +655,9 @@ export component EditableCombo inherits Rectangle {
     // When true the in-place dropdown is suppressed and the dialog must
     // render a `ComboPopup` overlay instead (see ComboPopup below).
     in property <bool> external-popup: false;
+    /// Accessible name for screen readers (adjacent label text);
+    /// forwarded to the inner field's `accessible-label`.
+    in property <string> field-label: "";
     height: 21px;
 
     in-out property <bool> open: false;
@@ -646,6 +672,29 @@ export component EditableCombo inherits Rectangle {
     changed open => {
         if (root.open) {
             root.highlighted-index = root.current-index;
+            root.ensure-highlight-visible();
+        }
+    }
+    // Keyboard highlight must stay inside the dropdown viewport
+    // (112-item lists overflow the 200px cap): scroll just enough.
+    private property <length> dd-viewport-y: 0px;
+    changed highlighted-index => {
+        if (root.open) {
+            root.ensure-highlight-visible();
+        }
+    }
+    function ensure-highlight-visible() {
+        let h = root.highlighted-index;
+        if (h < 0) {
+            return;
+        }
+        let top = -root.dd-viewport-y;
+        let item-top = h * 22px;
+        let item-bottom = item-top + 22px;
+        if (item-top < top) {
+            root.dd-viewport-y = -item-top;
+        } else if (item-bottom > top + root.dd-height) {
+            root.dd-viewport-y = -(item-bottom - root.dd-height);
         }
     }
     // the desktop UI SelectedIndex displays the item text — programmatic
@@ -657,6 +706,138 @@ export component EditableCombo inherits Rectangle {
             && root.current-index < root.values.length) {
             root.text = root.values[root.current-index];
         }
+    }
+
+    // ---- keyboard selection (the desktop UI ComboBox contract) --------------
+    // Closed: Up/Down change the selection (clamped, no wrap),
+    // Alt+Down/F4 open the dropdown. DropDownList (`read-only`) also
+    // takes Home/End/PageUp/PageDown and type-ahead; the editable
+    // style keeps those keys for caret movement / text entry.
+    // Open: arrows/Home/End/Page move the highlight (clamped),
+    // Enter picks, Esc/Alt+Up/F4 close without picking.
+    private property <int> page-size:
+        max(1, Math.floor(root.dropdown-max-height / 22px));
+
+    function select-index(idx: int) {
+        if (idx >= 0 && idx < root.values.length
+            && idx != root.current-index) {
+            root.current-index = idx;
+            root.text = root.values[idx];
+            root.activated(root.text);
+        }
+    }
+
+    // Move by `delta` from `from` (highlight when open, selection when
+    // closed), clamped to the list ends like the native listbox.
+    function move-by(delta: int) {
+        let n = root.values.length;
+        if (n == 0) {
+            return;
+        }
+        if (root.open) {
+            let h = root.highlighted-index;
+            root.highlighted-index = h < 0
+                ? (delta > 0 ? 0 : n - 1)
+                : min(max(h + delta, 0), n - 1);
+        } else {
+            let c = root.current-index;
+            root.select-index(c < 0
+                ? (delta > 0 ? 0 : n - 1)
+                : min(max(c + delta, 0), n - 1));
+        }
+    }
+
+    // Type-ahead (DropDownList only): characters typed within ~1s
+    // build a prefix; repeating the same character cycles through the
+    // items starting with it — the native incremental-search rules.
+    private property <string> type-buffer: "";
+    type-timer := Timer {
+        interval: 1000ms;
+        running: false;
+        triggered => {
+            root.type-buffer = "";
+            type-timer.running = false;
+        }
+    }
+
+    // Slint functions have no loops/recursion, so the prefix scan
+    // is unrolled: 8 blocks of 16 = 128 entries from `start`
+    // (wrapping). That covers every DropDownList in the app
+    // (largest is the 112-item key list); type-ahead only runs
+    // on read-only combos, whose lists are fixed and short.
+    function scan16(prefix: string, start: int, base: int,
+                    remaining: int) -> int {
+        if (base + 0 < remaining && root.values[Math.mod(start + base + 0, root.values.length)].to-lowercase().starts-with(prefix)) { return Math.mod(start + base + 0, root.values.length); }
+        if (base + 1 < remaining && root.values[Math.mod(start + base + 1, root.values.length)].to-lowercase().starts-with(prefix)) { return Math.mod(start + base + 1, root.values.length); }
+        if (base + 2 < remaining && root.values[Math.mod(start + base + 2, root.values.length)].to-lowercase().starts-with(prefix)) { return Math.mod(start + base + 2, root.values.length); }
+        if (base + 3 < remaining && root.values[Math.mod(start + base + 3, root.values.length)].to-lowercase().starts-with(prefix)) { return Math.mod(start + base + 3, root.values.length); }
+        if (base + 4 < remaining && root.values[Math.mod(start + base + 4, root.values.length)].to-lowercase().starts-with(prefix)) { return Math.mod(start + base + 4, root.values.length); }
+        if (base + 5 < remaining && root.values[Math.mod(start + base + 5, root.values.length)].to-lowercase().starts-with(prefix)) { return Math.mod(start + base + 5, root.values.length); }
+        if (base + 6 < remaining && root.values[Math.mod(start + base + 6, root.values.length)].to-lowercase().starts-with(prefix)) { return Math.mod(start + base + 6, root.values.length); }
+        if (base + 7 < remaining && root.values[Math.mod(start + base + 7, root.values.length)].to-lowercase().starts-with(prefix)) { return Math.mod(start + base + 7, root.values.length); }
+        if (base + 8 < remaining && root.values[Math.mod(start + base + 8, root.values.length)].to-lowercase().starts-with(prefix)) { return Math.mod(start + base + 8, root.values.length); }
+        if (base + 9 < remaining && root.values[Math.mod(start + base + 9, root.values.length)].to-lowercase().starts-with(prefix)) { return Math.mod(start + base + 9, root.values.length); }
+        if (base + 10 < remaining && root.values[Math.mod(start + base + 10, root.values.length)].to-lowercase().starts-with(prefix)) { return Math.mod(start + base + 10, root.values.length); }
+        if (base + 11 < remaining && root.values[Math.mod(start + base + 11, root.values.length)].to-lowercase().starts-with(prefix)) { return Math.mod(start + base + 11, root.values.length); }
+        if (base + 12 < remaining && root.values[Math.mod(start + base + 12, root.values.length)].to-lowercase().starts-with(prefix)) { return Math.mod(start + base + 12, root.values.length); }
+        if (base + 13 < remaining && root.values[Math.mod(start + base + 13, root.values.length)].to-lowercase().starts-with(prefix)) { return Math.mod(start + base + 13, root.values.length); }
+        if (base + 14 < remaining && root.values[Math.mod(start + base + 14, root.values.length)].to-lowercase().starts-with(prefix)) { return Math.mod(start + base + 14, root.values.length); }
+        if (base + 15 < remaining && root.values[Math.mod(start + base + 15, root.values.length)].to-lowercase().starts-with(prefix)) { return Math.mod(start + base + 15, root.values.length); }
+        return -1;
+    }
+    function find-prefix(prefix: string, start: int, remaining: int) -> int {
+        if (remaining <= 0 || root.values.length == 0) { return -1; }
+        let r0 = root.scan16(prefix, start, 0, remaining); if (r0 >= 0) { return r0; }
+        let r1 = root.scan16(prefix, start, 16, remaining); if (r1 >= 0) { return r1; }
+        let r2 = root.scan16(prefix, start, 32, remaining); if (r2 >= 0) { return r2; }
+        let r3 = root.scan16(prefix, start, 48, remaining); if (r3 >= 0) { return r3; }
+        let r4 = root.scan16(prefix, start, 64, remaining); if (r4 >= 0) { return r4; }
+        let r5 = root.scan16(prefix, start, 80, remaining); if (r5 >= 0) { return r5; }
+        let r6 = root.scan16(prefix, start, 96, remaining); if (r6 >= 0) { return r6; }
+        let r7 = root.scan16(prefix, start, 112, remaining); if (r7 >= 0) { return r7; }
+        return -1;
+    }
+
+    function apply-type-ahead(idx: int) {
+        if (root.open) {
+            root.highlighted-index = idx;
+        } else {
+            root.select-index(idx);
+        }
+    }
+
+    function type-ahead(ch: string) {
+        let lower = ch.to-lowercase();
+        let cur = root.open ? root.highlighted-index : root.current-index;
+        if (root.type-buffer != ""
+            && root.type-buffer.replace-all(lower, "") == "") {
+            // Same character repeated: cycle single-char matches.
+            let found = root.find-prefix(
+                lower, cur + 1, root.values.length);
+            if (found >= 0) {
+                root.apply-type-ahead(found);
+                root.type-buffer = lower;
+            }
+        } else {
+            let prefix = root.type-buffer + lower;
+            let found = root.find-prefix(
+                prefix, max(cur, 0), root.values.length);
+            if (found >= 0) {
+                root.apply-type-ahead(found);
+                root.type-buffer = prefix;
+            } else {
+                // Extended prefix matches nothing: fall back to a
+                // fresh single-character search after the current item.
+                let f2 = root.find-prefix(
+                    lower, cur + 1, root.values.length);
+                if (f2 >= 0) {
+                    root.apply-type-ahead(f2);
+                    root.type-buffer = lower;
+                }
+            }
+        }
+        type-timer.running = false;
+        type-timer.running = true;
     }
 
     // Themed ComboBox: sunken white field, ~#7a7a7a 1px border.
@@ -689,12 +870,25 @@ export component EditableCombo inherits Rectangle {
         // item (ti is the tab stop), so this watches ti.has-focus below.
 
         capture-key-pressed(event) => {
+            if (!root.enabled) {
+                return reject;
+            }
+            let bare = !event.modifiers.control && !event.modifiers.alt
+                && !event.modifiers.shift && !event.modifiers.meta;
             if (root.open) {
-                if (event.text == Key.Escape) {
+                if (bare && event.text == Key.Escape) {
                     root.open = false;
                     return accept;
                 }
-                if (event.text == Key.Return) {
+                // Alt+Up / Alt+Down / F4 close without picking.
+                if (event.text == Key.F4
+                    || (event.modifiers.alt
+                        && (event.text == Key.UpArrow
+                            || event.text == Key.DownArrow))) {
+                    root.open = false;
+                    return accept;
+                }
+                if (bare && event.text == Key.Return) {
                     if (root.highlighted-index >= 0
                         && root.highlighted-index < root.values.length) {
                         root.text = root.values[root.highlighted-index];
@@ -704,25 +898,80 @@ export component EditableCombo inherits Rectangle {
                     root.open = false;
                     return accept;
                 }
-                if (event.text == Key.UpArrow || event.text == Key.DownArrow) {
+                if (bare && (event.text == Key.UpArrow
+                    || event.text == Key.DownArrow)) {
+                    root.move-by(event.text == Key.DownArrow ? 1 : -1);
+                    return accept;
+                }
+                if (bare && event.text == Key.Home) {
                     if (root.values.length > 0) {
-                        let n = root.values.length;
-                        let delta = event.text == Key.DownArrow ? 1 : -1;
-                        let h = root.highlighted-index;
-                        root.highlighted-index =
-                            h < 0 ? (delta > 0 ? 0 : n - 1)
-                                  : Math.mod(h + delta + n, n);
+                        root.highlighted-index = 0;
                     }
+                    return accept;
+                }
+                if (bare && event.text == Key.End) {
+                    if (root.values.length > 0) {
+                        root.highlighted-index = root.values.length - 1;
+                    }
+                    return accept;
+                }
+                if (bare && (event.text == Key.PageUp
+                    || event.text == Key.PageDown)) {
+                    root.move-by(event.text == Key.PageDown
+                        ? root.page-size : -root.page-size);
+                    return accept;
+                }
+                // DropDownList type-ahead moves the highlight; the
+                // editable style keeps typed text for the field.
+                if (root.read-only && !event.modifiers.control
+                    && !event.modifiers.alt && !event.modifiers.meta
+                    && event.text.character-count == 1
+                    && event.text >= " " && event.text <= "~") {
+                    root.type-ahead(event.text);
                     return accept;
                 }
                 return reject;
             }
-            // Closed: Down / Alt+Down / F4 open the dropdown (the desktop UI).
-            if (event.text == Key.DownArrow || event.text == Key.F4) {
+            // Closed: Alt+Down / F4 open the dropdown (the desktop UI).
+            if (event.text == Key.F4
+                || (event.modifiers.alt
+                    && event.text == Key.DownArrow)) {
                 if (root.values.length > 0) {
                     root.open = true;
                     return accept;
                 }
+                return reject;
+            }
+            // Bare Up/Down change the selection without opening.
+            if (bare && (event.text == Key.UpArrow
+                || event.text == Key.DownArrow)) {
+                root.move-by(event.text == Key.DownArrow ? 1 : -1);
+                return accept;
+            }
+            // DropDownList-only keys: the editable style keeps
+            // Home/End for the caret and characters for the text.
+            if (root.read-only && bare) {
+                if (event.text == Key.Home) {
+                    root.select-index(0);
+                    return accept;
+                }
+                if (event.text == Key.End) {
+                    root.select-index(root.values.length - 1);
+                    return accept;
+                }
+                if (event.text == Key.PageUp
+                    || event.text == Key.PageDown) {
+                    root.move-by(event.text == Key.PageDown
+                        ? root.page-size : -root.page-size);
+                    return accept;
+                }
+            }
+            if (root.read-only && !event.modifiers.control
+                && !event.modifiers.alt && !event.modifiers.meta
+                && event.text.character-count == 1
+                && event.text >= " " && event.text <= "~") {
+                root.type-ahead(event.text);
+                return accept;
             }
             reject
         }
@@ -741,6 +990,7 @@ export component EditableCombo inherits Rectangle {
             selection-background-color: #3e89f3;
             selection-foreground-color: #ffffff;
             accessible-role: combobox;
+            accessible-label: root.field-label;
             accessible-value: root.text;
             accessible-expandable: true;
             accessible-expanded: root.open;
@@ -824,6 +1074,7 @@ export component EditableCombo inherits Rectangle {
             width: 100%;
             height: 100%;
             content-height: max(0, root.values.length) * 22px;
+            content-y <=> root.dd-viewport-y;
 
             for item[i] in root.values : Rectangle {
                 x: 0px;
@@ -899,6 +1150,29 @@ export component ComboPopup inherits Rectangle {
     changed open => {
         if (root.open) {
             root.highlighted-index = root.current-index;
+            root.ensure-highlight-visible();
+        }
+    }
+    // Same highlight-visibility scrolling as EditableCombo's internal
+    // dropdown; two-way viewport-y keeps mouse-wheel scrolling live.
+    private property <length> dd-viewport-y: 0px;
+    changed highlighted-index => {
+        if (root.open) {
+            root.ensure-highlight-visible();
+        }
+    }
+    function ensure-highlight-visible() {
+        let h = root.highlighted-index;
+        if (h < 0) {
+            return;
+        }
+        let top = -root.dd-viewport-y;
+        let item-top = h * 22px;
+        let item-bottom = item-top + 22px;
+        if (item-top < top) {
+            root.dd-viewport-y = -item-top;
+        } else if (item-bottom > top + root.height) {
+            root.dd-viewport-y = -(item-bottom - root.height);
         }
     }
 
@@ -906,6 +1180,7 @@ export component ComboPopup inherits Rectangle {
         width: 100%;
         height: 100%;
         content-height: max(0, root.values.length) * 22px;
+        content-y <=> root.dd-viewport-y;
 
         for item[i] in root.values : Rectangle {
             x: 0px;
@@ -1059,6 +1334,13 @@ export component DialogKeyScope inherits FocusScope {
     /// performs the commit after the chord is stored. Dialogs bind this
     /// to `hotkey-control.has-focus`.
     in property <bool> hotkey-focused: false;
+    /// Opt-in Alt+letter mnemonics (the desktop UI `&X` label/button
+    /// markers): when true, Alt+<letter> fires `mnemonic` with the
+    /// lowercase letter and is consumed. Default off so dialogs where
+    /// Alt+letter is chord input (HotkeyControl) or unclaimed keep
+    /// the key. Only enable where the original mnemonic is known.
+    in property <bool> mnemonic-enabled: false;
+    callback mnemonic(string);
     // Set by a dialog's `focus-primary()` when `ActiveControl` points at
     // an editable field: the scope must not reclaim focus on open.
     in-out property <bool> field-focus-claimed: false;
@@ -1096,6 +1378,15 @@ export component DialogKeyScope inherits FocusScope {
                 return reject;
             }
             root.ok();
+            return accept;
+        }
+        // Alt+letter mnemonic (opt-in, see `mnemonic-enabled`).
+        if (root.mnemonic-enabled && event.modifiers.alt
+            && !event.modifiers.control && !event.modifiers.meta
+            && event.text.character-count == 1
+            && ((event.text >= "a" && event.text <= "z")
+                || (event.text >= "A" && event.text <= "Z"))) {
+            root.mnemonic(event.text.to-lowercase());
             return accept;
         }
         reject
@@ -1158,6 +1449,12 @@ export component EditDialogBase inherits DialogWindow {
     callback cancel();
     callback test();
     callback help();
+    /// Alt+letter mnemonic (see DialogKeyScope): dialogs that know
+    /// their original `&X` markers set `mnemonic-enabled: true` and
+    /// bind this. Fired from both the content scope (dialog-side)
+    /// and the OK/Cancel scope below, so it works wherever focus is.
+    in property <bool> mnemonic-enabled: false;
+    callback mnemonic(string);
 
     // C# non-client X yields DialogResult.Cancel — same as btnCancel.
     caption-close => { root.cancel(); }
@@ -1214,6 +1511,8 @@ export component EditDialogBase inherits DialogWindow {
         // ok() — Enter on Cancel cancels, Enter on Test tests.
         enter-commits: !(btnOk.has-focus || btnCancel.has-focus
             || btnTest.has-focus);
+        mnemonic-enabled: root.mnemonic-enabled;
+        mnemonic(k) => { root.mnemonic(k); }
         ok => { root.ok(); }
         cancel => { root.cancel(); }
 

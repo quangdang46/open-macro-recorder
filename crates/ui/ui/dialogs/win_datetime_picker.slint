@@ -18,7 +18,11 @@
 // (en-US `DayName` abbreviations); 6x7 grid; today and the selected day
 // highlighted; adjacent-month days greyed. Clicking a day commits it
 // and closes; clicking an adjacent-month day navigates first, like
-// the desktop UI. Known gap: no keyboard navigation inside the popup.
+// the desktop UI. Keyboard inside the popup (MonthCalendar contract):
+// arrows move the focus day by 1/7, PageUp/PageDown change month,
+// Home/End go to the week's Sunday/Saturday, Ctrl+Home jumps to
+// today, Enter commits the focus day and closes, Esc closes without
+// changing the value.
 
 export component WinDateTimePicker inherits Rectangle {
     // `dateTimePicker1.Value` parts. `month` is 1..=12.
@@ -28,6 +32,9 @@ export component WinDateTimePicker inherits Rectangle {
     in-out property <int> hour: 0;
     in-out property <int> minute: 0;
     in property <bool> enabled: true;
+    /// Accessible name for screen readers (adjacent label text);
+    /// forwarded to the inner field's `accessible-label`.
+    in property <string> field-label: "";
     // "Today" marker for the calendar — the real MonthCalendar asks the
     // OS; Slint has no clock, so the host passes the local date in (the
     // dialog sets it once from `FirstRunDateTime::now()`). 0 = unset.
@@ -106,18 +113,106 @@ export component WinDateTimePicker inherits Rectangle {
     // Month the popup is displaying — reset to the value's month on open.
     private property <int> view-year: root.year;
     private property <int> view-month: root.month;
+    // Keyboard focus day inside the popup: arrows move it, Enter
+    // commits it to the value, Esc discards it. Kept separate from
+    // the value so Esc / click-away leave the value untouched.
+    private property <int> focus-year: root.year;
+    private property <int> focus-month: root.month;
+    private property <int> focus-day: root.day;
     changed popup-open => {
         if (root.popup-open) {
             root.view-year = root.year;
             root.view-month = root.month;
+            root.focus-year = root.year;
+            root.focus-month = root.month;
+            root.focus-day = root.day;
         }
+    }
+
+    function sync-view-to-focus() {
+        root.view-year = root.focus-year;
+        root.view-month = root.focus-month;
+    }
+
+    // One-day step with month/year rollover, clamped to
+    // MinDate/MaxDate (1753-01-01 .. 9998-12-31).
+    function step-day(dir: int) {
+        if (dir < 0 && root.focus-year == 1753
+            && root.focus-month == 1 && root.focus-day == 1) {
+            return;
+        }
+        if (dir > 0 && root.focus-year == 9998
+            && root.focus-month == 12 && root.focus-day == 31) {
+            return;
+        }
+        root.focus-day += dir;
+        if (root.focus-day < 1) {
+            root.focus-month -= 1;
+            if (root.focus-month < 1) {
+                root.focus-month = 12;
+                root.focus-year -= 1;
+            }
+            root.focus-day = days-in-month(
+                root.focus-year, root.focus-month);
+        } else if (root.focus-day
+            > days-in-month(root.focus-year, root.focus-month)) {
+            root.focus-day = 1;
+            root.focus-month += 1;
+            if (root.focus-month > 12) {
+                root.focus-month = 1;
+                root.focus-year += 1;
+            }
+        }
+    }
+
+    // |delta| <= 7 for every caller (arrows/Home/End); Slint has no
+    // recursion, so the steps are unrolled.
+    function move-days(delta: int) {
+        let dir = delta > 0 ? 1 : -1;
+        let n = Math.abs(delta);
+        if (n >= 1) { root.step-day(dir); }
+        if (n >= 2) { root.step-day(dir); }
+        if (n >= 3) { root.step-day(dir); }
+        if (n >= 4) { root.step-day(dir); }
+        if (n >= 5) { root.step-day(dir); }
+        if (n >= 6) { root.step-day(dir); }
+        if (n >= 7) { root.step-day(dir); }
+        root.sync-view-to-focus();
+    }
+
+    // PageUp/PageDown: same day-of-month in the adjacent month,
+    // clamped to that month's length and the Min/MaxDate years.
+    function move-months(delta: int) {
+        let raw-m = root.focus-month + delta;
+        let m = raw-m < 1 ? raw-m + 12
+            : raw-m > 12 ? raw-m - 12 : raw-m;
+        let y = root.focus-year
+            + (raw-m < 1 ? -1 : raw-m > 12 ? 1 : 0);
+        if (y < 1753 || y > 9998) {
+            return;
+        }
+        root.focus-year = y;
+        root.focus-month = m;
+        root.focus-day = min(
+            root.focus-day, days-in-month(y, m));
+        root.sync-view-to-focus();
+    }
+
+    // Sunday-first weekday of the focus day (0=Sunday..6=Saturday).
+    function focus-dow() -> int {
+        return Math.mod(
+            days-from-civil(
+                root.focus-year, root.focus-month, root.focus-day)
+                + 4 + 3999996,
+            7);
     }
 
     // Sunday-first weekday of the viewed month's 1st (0=Sunday..6=Saturday,
     // matching the Su..Sa header): 1970-01-01 was a Thursday (=4).
-    // +4000000 keeps the Math.mod argument positive for year 1753.
+    // +3999996 (a multiple of 7) keeps the Math.mod argument
+    // positive for year 1753 without shifting the weekday.
     private property <int> start-offset: Math.mod(
-        days-from-civil(root.view-year, root.view-month, 1) + 4 + 4000000, 7);
+        days-from-civil(root.view-year, root.view-month, 1) + 4 + 3999996, 7);
     private property <int> dim: days-in-month(root.view-year, root.view-month);
     private property <int> prev-dim: days-in-month(
         root.view-month == 1 ? root.view-year - 1 : root.view-year,
@@ -214,22 +309,80 @@ export component WinDateTimePicker inherits Rectangle {
         // commits too (clicking the dropdown button or tabbing away).
         accepted => { root.commit-edit(root.edit-text); }
         accessible-role: combobox;
+        accessible-label: root.field-label;
         accessible-value: root.display-text;
         accessible-expandable: true;
         accessible-expanded: root.popup-open;
         accessible-enabled: root.enabled;
-        // Alt+Down / F4 opens the calendar, Esc closes it — the
-        // desktop UI DateTimePicker keyboard contract. Rejecting leaves
-        // normal text editing untouched.
+        // Alt+Down / F4 toggles the calendar, Esc closes it — the
+        // desktop UI DateTimePicker keyboard contract. While open,
+        // MonthCalendar keys move the focus day and Enter commits
+        // it. Rejecting leaves normal text editing untouched.
         key-pressed(event) => {
-            if (root.enabled && event.text == Key.Escape && root.popup-open) {
+            if (!root.enabled) {
+                return reject;
+            }
+            if ((event.text == Key.DownArrow && event.modifiers.alt)
+                || event.text == Key.F4) {
+                root.popup-open = !root.popup-open;
+                return accept;
+            }
+            if (!root.popup-open) {
+                return reject;
+            }
+            let bare = !event.modifiers.control && !event.modifiers.alt
+                && !event.modifiers.shift && !event.modifiers.meta;
+            if (bare && event.text == Key.Escape) {
+                // Discard the focus day; the value is untouched.
                 root.popup-open = false;
                 return accept;
             }
-            if (root.enabled && !root.popup-open
-                && ((event.text == Key.DownArrow && event.modifiers.alt)
-                    || event.text == Key.F4)) {
-                root.popup-open = true;
+            if (bare && event.text == Key.Return) {
+                root.year = root.focus-year;
+                root.month = root.focus-month;
+                root.day = root.focus-day;
+                root.popup-open = false;
+                return accept;
+            }
+            if (bare && event.text == Key.LeftArrow) {
+                root.move-days(-1);
+                return accept;
+            }
+            if (bare && event.text == Key.RightArrow) {
+                root.move-days(1);
+                return accept;
+            }
+            if (bare && event.text == Key.UpArrow) {
+                root.move-days(-7);
+                return accept;
+            }
+            if (bare && event.text == Key.DownArrow) {
+                root.move-days(7);
+                return accept;
+            }
+            if (bare && event.text == Key.PageUp) {
+                root.move-months(-1);
+                return accept;
+            }
+            if (bare && event.text == Key.PageDown) {
+                root.move-months(1);
+                return accept;
+            }
+            if (bare && event.text == Key.Home) {
+                root.move-days(-root.focus-dow());
+                return accept;
+            }
+            if (bare && event.text == Key.End) {
+                root.move-days(6 - root.focus-dow());
+                return accept;
+            }
+            if (event.modifiers.control && !event.modifiers.alt
+                && event.text == Key.Home
+                && root.today-year >= 1753 && root.today-year <= 9998) {
+                root.focus-year = root.today-year;
+                root.focus-month = root.today-month;
+                root.focus-day = root.today-day;
+                root.sync-view-to-focus();
                 return accept;
             }
             reject
@@ -477,8 +630,13 @@ export component WinDateTimePicker inherits Rectangle {
                 property <bool> today-mark:
                     cy == root.today-year && cm == root.today-month
                     && cd == root.today-day;
+                // Keyboard focus day (arrows move it, Enter commits).
+                property <bool> foc:
+                    cy == root.focus-year && cm == root.focus-month
+                    && cd == root.focus-day;
 
-                background: sel ? #0078d7
+                background: foc ? #0078d7
+                    : sel ? #cce4f7
                     : cell-touch.has-hover && root.enabled ? #dcebfa
                     : today-mark ? #ffe1a8
                     : transparent;
@@ -487,7 +645,7 @@ export component WinDateTimePicker inherits Rectangle {
                     width: 100%;
                     height: 100%;
                     text: day-cell.cd.to-string-unlocalized();
-                    color: day-cell.sel ? #ffffff
+                    color: day-cell.foc ? #ffffff
                         : !day-cell.in-month ? #8f8f8f
                         : #000000;
                     font-size: 10px;
