@@ -23,10 +23,11 @@
 //! the desktop UI references fail to compile with a clear `Line N` error
 //! instead of silently doing something else.
 //!
-//! The build is bounded (5 minutes — a stuck NuGet restore must not hang
-//! playback forever) and both phases poll the playback stop flag, killing
-//! the child when playback stops, mirroring the specified synchronous
-//! `Main` invocation on the playback thread.
+//! The probe and build are bounded (30 seconds / 5 minutes — a stuck
+//! SDK or NuGet restore must not hang playback forever) and every phase
+//! polls the playback stop flag, killing the child when playback stops,
+//! mirroring the specified synchronous `Main` invocation on the
+//! playback thread.
 
 use std::fs::File;
 use std::path::PathBuf;
@@ -45,6 +46,11 @@ pub const DOTNET_ENV_VAR: &str = "OPENRECORDER_DOTNET";
 /// `Main` call, a user script may run as long as it likes, and playback
 /// stop still kills it.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Upper bound for the `dotnet --list-runtimes` probe. Normally
+/// sub-second; a broken/hung SDK must not wedge playback (and the
+/// probe polls the stop flag like the other phases).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Poll interval while waiting on a `dotnet` child.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -129,21 +135,36 @@ fn csproj(tfm: &str, use_windows_forms: bool) -> String {
 /// `"Line N: msg"` form the specified behaviour reports. Lines that do not match
 /// are kept verbatim (first 10) so nothing is silently swallowed.
 fn parse_compile_errors(build_output: &str) -> Vec<String> {
-    let mut errors = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
     for line in build_output.lines() {
         if errors.len() >= 10 {
             break;
         }
-        if let Some(rest) = line.split_once("): error ") {
+        let parsed = if let Some(rest) = line.split_once("): error ") {
             let line_no = rest
                 .0
                 .rsplit_once('(')
                 .and_then(|(_, after)| after.split(',').next())
                 .unwrap_or("?");
             let msg = rest.1.split_once(": ").map(|(_, m)| m).unwrap_or(rest.1);
-            errors.push(format!("Line {line_no}: {msg}"));
+            // MSBuild appends ` [<project path>]` to each diagnostic —
+            // the throwaway temp-project path is noise for the user.
+            let msg = match msg.rsplit_once(" [") {
+                Some((head, tail)) if tail.ends_with(".csproj]") => head,
+                _ => msg,
+            };
+            Some(format!("Line {line_no}: {msg}"))
         } else if line.contains("error") {
-            errors.push(line.trim().to_string());
+            Some(line.trim().to_string())
+        } else {
+            None
+        };
+        // `dotnet build` repeats every diagnostic in its failure
+        // summary; show each distinct error once.
+        if let Some(parsed) = parsed {
+            if !errors.contains(&parsed) {
+                errors.push(parsed);
+            }
         }
     }
     errors
@@ -216,14 +237,43 @@ fn dotnet_base(cmd: &str) -> Command {
 
 /// Execute one `RUN CSHARP` payload. See the module docs for the design.
 pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome {
+    // Stop may have landed between the engine's command-boundary check
+    // and this command — build/run nothing in that case.
+    if is_stopped() {
+        return RunCSharpOutcome::Stopped;
+    }
     // 1. Probe runtimes — also proves `dotnet` exists and is runnable.
+    // Spawn + poll (not `output()`): a hung probe must honour playback
+    // stop and the probe timeout instead of wedging the worker thread.
+    // `--list-runtimes` output is a few short lines, far under the pipe
+    // buffer, so reading it after exit cannot deadlock in practice; a
+    // spewing child is killed by the timeout.
     let mut probe = dotnet_base("--list-runtimes");
     probe.stdout(Stdio::piped()).stderr(Stdio::null());
-    let probe_out = match probe.output() {
-        Ok(out) if out.status.success() => out,
-        _ => return RunCSharpOutcome::DotnetMissing,
+    let mut probe_child = match probe.spawn() {
+        Ok(child) => child,
+        Err(_) => return RunCSharpOutcome::DotnetMissing,
     };
-    let runtimes: Vec<Runtime> = String::from_utf8_lossy(&probe_out.stdout)
+    let probe_stdout = match wait_child(&mut probe_child, is_stopped, Some(PROBE_TIMEOUT)) {
+        WaitOutcome::Stopped => return RunCSharpOutcome::Stopped,
+        WaitOutcome::TimedOut => {
+            return RunCSharpOutcome::Error(
+                "RUN CSHARP: dotnet probe timed out after 30 seconds".to_string(),
+            )
+        }
+        WaitOutcome::Finished(status) if !status.success() => {
+            return RunCSharpOutcome::DotnetMissing
+        }
+        WaitOutcome::Finished(_) => {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            if let Some(mut stdout) = probe_child.stdout.take() {
+                let _ = stdout.read_to_end(&mut buf);
+            }
+            buf
+        }
+    };
+    let runtimes: Vec<Runtime> = String::from_utf8_lossy(&probe_stdout)
         .lines()
         .filter_map(parse_runtime_line)
         .collect();
@@ -416,6 +466,23 @@ mod tests {
     }
 
     #[test]
+    fn parse_compile_errors_dedupes_and_strips_project_suffix() {
+        // Real `dotnet build -v q` prints each diagnostic once inline and
+        // again in the failure summary, with a trailing ` [<project>]`
+        // suffix — the user must see each error once, without the
+        // throwaway temp-project path.
+        let out = "  /tmp/x/Program.cs(3,5): error CS1002: ; expected [/tmp/x/run.csproj]\n\
+                   Build FAILED.\n\
+                   /tmp/x/Program.cs(3,5): error CS1002: ; expected [/tmp/x/run.csproj]\n\
+                       0 Warning(s)\n\
+                       1 Error(s)\n";
+        assert_eq!(
+            parse_compile_errors(out),
+            vec!["Line 3: ; expected".to_string()]
+        );
+    }
+
+    #[test]
     fn csproj_plain_and_winforms_shapes() {
         let plain = csproj("net8.0", false);
         assert!(plain.contains("<TargetFramework>net8.0</TargetFramework>"));
@@ -443,6 +510,12 @@ mod tests {
 case "$1" in
   --list-runtimes)
     case "$STUB_MODE" in
+      probe-sleep)
+        sleep 8
+        echo "Microsoft.NETCore.App 8.0.0 [/fake/shared/Microsoft.NETCore.App]"
+        ;;
+    esac
+    case "$STUB_MODE" in
       windowsdesktop)
         echo "Microsoft.NETCore.App 9.0.0 [/fake/shared/Microsoft.NETCore.App]"
         echo "Microsoft.WindowsDesktop.App 9.0.0 [/fake/shared/Microsoft.WindowsDesktop.App]"
@@ -453,7 +526,9 @@ case "$1" in
   build)
     case "$STUB_MODE" in
       compile-error)
-        echo "Program.cs(3,5): error CS1002: ; expected" >&2
+        echo "Program.cs(3,5): error CS1002: ; expected [$PWD/run.csproj]" >&2
+        echo "Build FAILED." >&2
+        echo "Program.cs(3,5): error CS1002: ; expected [$PWD/run.csproj]" >&2
         exit 1
         ;;
     esac
@@ -558,6 +633,43 @@ esac
                 start.elapsed() < Duration::from_secs(10),
                 "stop did not kill the child promptly"
             );
+        }
+
+        #[test]
+        fn stub_dotnet_stop_kills_hung_runtime_probe() {
+            // A hung `dotnet --list-runtimes` (broken SDK, first-run
+            // stall) must not wedge playback: stop kills the probe just
+            // like the build/run phases.
+            let _stub = StubDotnet::new("probe-sleep");
+            let stopped = std::sync::Arc::new(AtomicBool::new(false));
+            let stopper = {
+                let stopped = std::sync::Arc::clone(&stopped);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    stopped.store(true, Ordering::SeqCst);
+                })
+            };
+            let start = Instant::now();
+            let stopped_flag = std::sync::Arc::clone(&stopped);
+            let out = run_csharp("class Program { static void Main() {} }", &|| {
+                stopped_flag.load(Ordering::SeqCst)
+            });
+            let _ = stopper.join();
+            assert_eq!(out, RunCSharpOutcome::Stopped);
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "stop did not kill the hung probe promptly"
+            );
+        }
+
+        #[test]
+        fn already_stopped_playback_never_runs_script() {
+            // Stop landed between the engine's boundary check and this
+            // command: nothing may build or run.
+            let stub = StubDotnet::new("ok");
+            let out = run_csharp("class Program { static void Main() {} }", &|| true);
+            assert_eq!(out, RunCSharpOutcome::Stopped);
+            assert!(stub.marker_contents().is_empty());
         }
 
         #[test]
