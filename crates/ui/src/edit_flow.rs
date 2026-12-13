@@ -2754,7 +2754,7 @@ impl AppState {
             w.end_self_write();
         }
         written?;
-        self.file_path = Some(path.to_string());
+        self.file_path = Some(absolutize_path(path));
         self.title_set = true;
         self.dirty = false;
         Ok(())
@@ -2767,10 +2767,16 @@ impl AppState {
     /// title even when the subsequent write fails, so the flag clears
     /// up front here too.
     pub fn save_as_file(&mut self, path: &str) -> io::Result<()> {
-        self.file_path = Some(path.to_string());
+        // The native picker returns an absolute `FileName`, but the
+        // typed-path fallback passes whatever was typed — absolutize
+        // like `open_file`'s `resolve_path` so `_strCurrentFile` (and
+        // the title, scheduler and edit-in-notepad paths derived from
+        // it) never carry a cwd-relative spelling.
+        let path = absolutize_path(path);
+        self.file_path = Some(path.clone());
         self.title_set = true;
         self.title_license_suffix = false;
-        self.save_file(path)
+        self.save_file(&path)
     }
 
     /// `InitFileSystemWatcher` — (re)arm on `path`; a watcher already on
@@ -3663,6 +3669,21 @@ pub struct MenuState {
 /// `NewMacro`, `OpenFileDialog`, `LoadFile` callers and recent-file clicks.
 fn requires_discard_confirm(action: &str) -> bool {
     action == "file.new" || action == "file.open" || action.starts_with("file.open-recent:")
+}
+
+/// Absolutize a save path for `_strCurrentFile` storage — lexical
+/// only (no symlink resolution, so the title keeps the spelling the
+/// user picked). Falls back to the raw path when absolutizing fails
+/// or the result is not valid UTF-8 (a non-UTF-8 cwd): a lossy
+/// spelling would point at a different file.
+fn absolutize_path(path: &str) -> String {
+    match std::path::absolute(path) {
+        Ok(abs) => match abs.to_str() {
+            Some(s) => s.to_string(),
+            None => path.to_string(),
+        },
+        Err(_) => path.to_string(),
+    }
 }
 
 /// `LoadFile` path handling: colon-less paths resolve against
@@ -5427,6 +5448,36 @@ mod tests {
         assert!(!state.menu_state().title_license_suffix);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_as_relative_path_is_stored_absolute() {
+        // The native save picker always returns an absolute path, but
+        // the typed-path fallback (Linux without portal/zenity) passes
+        // whatever was typed. `open_file` absolutizes via
+        // `resolve_path`; Save As stored the relative spelling as
+        // `_strCurrentFile`, so the title, scheduler and
+        // edit-in-notepad all carried a cwd-relative path that breaks
+        // outside this process's cwd.
+        let name = format!("orw-rel-save-{}.mcr", std::process::id());
+        let mut state = state_with_commands(&["DELAY : 1"]);
+        let result = state.save_as_file(&name);
+        let stored = state.file_path().map(str::to_string);
+        let dirty = state.dirty();
+        // Clean up before asserting so a failure leaves no litter in
+        // the crate directory (the test cwd).
+        let _ = std::fs::remove_file(&name);
+        if let Some(p) = &stored {
+            let _ = std::fs::remove_file(p);
+        }
+        result.unwrap();
+        let stored = stored.expect("file_path set after save-as");
+        assert!(
+            std::path::Path::new(&stored).is_absolute(),
+            "save-as stored relative path {stored:?}"
+        );
+        assert!(stored.ends_with(&name), "stored {stored:?}");
+        assert!(!dirty);
     }
 
     #[test]

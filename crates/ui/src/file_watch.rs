@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use notify::event::ModifyKind;
+use notify::event::{ModifyKind, RenameMode};
 use notify::{EventKind, RecursiveMode, Watcher};
 
 /// Canonicalize so watcher event paths, `begin_self_write` keys and the
@@ -85,12 +85,23 @@ pub struct FileWatch {
 /// notify watcher body — extracted so `watch` can wrap it in
 /// `catch_unwind` (the callback may run on FSEvents' C-callback
 /// thread). Mirrors `MainForm.InitFileSystemWatcher` subscribing
-/// ONLY `Changed`: Created/Deleted/Renamed produce no prompt, so an
-/// atomic delete+recreate or rename-over is silently missed there
-/// too. Within Modify, FSW `Changed` covers data/size/timestamp
-/// writes; notify's `Name` (rename-to/from) and `Metadata`
-/// (chmod/attrib) kinds have no FSW `Changed` counterpart — a
-/// rename-over or attribute touch must not prompt.
+/// ONLY `Changed`: Created/Deleted produce no prompt. Within Modify,
+/// FSW `Changed` covers data/size/timestamp writes; notify's
+/// `Metadata` (chmod/attrib) kind has no FSW `Changed` counterpart —
+/// an attribute touch must not prompt.
+///
+/// Rename-OVER the watched file DOES prompt (`Name(To)` on
+/// inotify/Windows, `Name(Any)` on FSEvents, which cannot tell the
+/// two sides apart): that is the atomic-save shape (`sed -i`, git
+/// checkout, atomic-save editors — and this app's own
+/// `write_file_atomic`), so filtering it out silently missed every
+/// external atomic save and a later Save overwrote it with the stale
+/// document. Our own atomic save stays suppressed by the
+/// content-keyed self-write entry below. Renaming the file AWAY
+/// (`Name(From)`, plus inotify's `Name(Both)` companion whose `To`
+/// twin already queued) must not prompt; on macOS a rename-away
+/// also arrives as `Name(Any)` and prompts once, with Yes reloading
+/// a now-missing file as a silent no-op.
 #[allow(clippy::too_many_arguments)]
 fn notify_cb(
     res: notify::Result<notify::Event>,
@@ -102,7 +113,12 @@ fn notify_cb(
     let Ok(event) = res else { return };
     if !matches!(
         event.kind,
-        EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any | ModifyKind::Other)
+        EventKind::Modify(
+            ModifyKind::Data(_)
+                | ModifyKind::Any
+                | ModifyKind::Other
+                | ModifyKind::Name(RenameMode::To | RenameMode::Any)
+        )
     ) {
         return;
     }
@@ -376,6 +392,95 @@ mod tests {
         for p in drain_until_quiet(&w, Duration::from_millis(500), Duration::from_secs(5)) {
             assert_eq!(&p, &canon_file, "event for non-watched file queued");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// External atomic save (write tmp + rename over the watched file —
+    /// `sed -i`, git checkout, atomic-save editors, and this app's own
+    /// `write_file_atomic` shape) must queue a reload prompt: on
+    /// inotify/Windows it arrives as `Modify(Name(To))`, on FSEvents as
+    /// `Modify(Name(Any))`. Our OWN atomic save must stay suppressed by
+    /// the content-keyed self-write entry, and the external rename
+    /// afterwards proves the watcher was delivering all along.
+    #[test]
+    fn watch_reports_external_atomic_rename_over() {
+        let dir = std::env::temp_dir().join(format!("orw-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("atomic.mcr");
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+
+        let w = FileWatch::watch(&file).expect("watcher");
+        let _ = w.take_pending();
+
+        // Our own atomic save: tmp + rename over, suppression armed.
+        let tmp = dir.join("atomic.mcr.tmp.ours");
+        w.begin_self_write(&file, b"DELAY : 2\n");
+        std::fs::write(&tmp, "DELAY : 2\n").unwrap();
+        std::fs::rename(&tmp, &file).unwrap();
+        w.end_self_write();
+        assert!(
+            drain_until_quiet(&w, Duration::from_millis(500), Duration::from_secs(5)).is_empty(),
+            "own atomic save echoed as external change"
+        );
+
+        // External atomic save: same shape, different bytes — must queue.
+        let tmp = dir.join("atomic.mcr.tmp.theirs");
+        std::fs::write(&tmp, "DELAY : 3\n").unwrap();
+        std::fs::rename(&tmp, &file).unwrap();
+        let pending = wait_pending(&w, Duration::from_secs(5));
+        assert!(
+            !pending.is_empty(),
+            "external atomic rename-over never delivered"
+        );
+        assert!(pending.iter().all(|p| p == &canon(&file)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `notify_cb` rename-mode matrix, driven directly: rename-OVER the
+    /// watched file (`To`, FSEvents `Any`) queues; renaming it AWAY
+    /// (`From`) and the inotify `Both` companion event (paths
+    /// `[from, to]`, already covered by its `To` twin) must not.
+    #[test]
+    fn notify_cb_rename_modes() {
+        use notify::event::RenameMode;
+        let dir = std::env::temp_dir().join(format!("orw-renmodes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("modes.mcr");
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+
+        let pending: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let self_writes: Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>> =
+            Mutex::new(HashMap::new());
+        let writing = AtomicBool::new(false);
+        let file_name = file.file_name().unwrap();
+        let fire = |mode: RenameMode, paths: Vec<PathBuf>| {
+            let mut ev = notify::Event::new(EventKind::Modify(ModifyKind::Name(mode)));
+            for p in paths {
+                ev = ev.add_path(p);
+            }
+            notify_cb(Ok(ev), file_name, &pending, &self_writes, &writing);
+        };
+
+        fire(RenameMode::To, vec![canon(&file)]);
+        fire(RenameMode::Any, vec![canon(&file)]);
+        assert_eq!(
+            pending.lock().unwrap().len(),
+            2,
+            "rename-over (To/Any) must queue"
+        );
+
+        fire(RenameMode::From, vec![canon(&file)]);
+        fire(
+            RenameMode::Both,
+            vec![canon(&file), dir.join("elsewhere.mcr")],
+        );
+        assert_eq!(
+            pending.lock().unwrap().len(),
+            2,
+            "rename-away (From/Both) must not queue"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
