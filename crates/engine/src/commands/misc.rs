@@ -226,6 +226,30 @@ impl MacroCommand for DeleteFileCommand {
     }
 }
 
+/// True when both paths resolve to the same existing file — via a
+/// different spelling (`./a.txt` vs `a.txt`, `dir/../a.txt`), a symlink
+/// destination pointing back at the source, or (Unix) a hard link.
+/// A plain string comparison misses all of those, and `fs::copy` onto
+/// the same inode truncates it before reading, silently emptying the
+/// file and reporting success.
+fn same_existing_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// `CopyFileCommand` — overwrites the destination when source != dest and
 /// the source exists. Like DELETE FILE, copy failures surface through
 /// the H1 catch-all instead of being swallowed silently.
@@ -236,8 +260,11 @@ pub struct CopyFileCommand {
 
 impl MacroCommand for CopyFileCommand {
     fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
-        if self.from_filename != self.to_filename && Path::new(&self.from_filename).is_file() {
-            std::fs::copy(&self.from_filename, &self.to_filename).unwrap_or_else(|e| panic!("{e}"));
+        let from = Path::new(&self.from_filename);
+        let to = Path::new(&self.to_filename);
+        if self.from_filename != self.to_filename && from.is_file() && !same_existing_file(from, to)
+        {
+            std::fs::copy(from, to).unwrap_or_else(|e| panic!("{e}"));
         }
         None
     }
@@ -1555,6 +1582,40 @@ mod tests {
             to_filename: src.to_string_lossy().into_owned(),
         };
         run(&mut same, &host, &mut pb);
+        assert_eq!(std::fs::read(&src).unwrap(), b"data");
+
+        // Same file via a different spelling must also be a no-op:
+        // fs::copy onto the same inode truncates before reading and
+        // would silently empty the file.
+        let mut dotted = CopyFileCommand {
+            from_filename: src.to_string_lossy().into_owned(),
+            to_filename: dir.join("./src.txt").to_string_lossy().into_owned(),
+        };
+        run(&mut dotted, &host, &mut pb);
+        assert_eq!(std::fs::read(&src).unwrap(), b"data");
+
+        #[cfg(unix)]
+        {
+            // Destination symlink pointing back at the source.
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&src, &link).unwrap();
+            let mut via_link = CopyFileCommand {
+                from_filename: src.to_string_lossy().into_owned(),
+                to_filename: link.to_string_lossy().into_owned(),
+            };
+            run(&mut via_link, &host, &mut pb);
+            assert_eq!(std::fs::read(&src).unwrap(), b"data");
+
+            // Destination hard link to the source.
+            let hard = dir.join("hard.txt");
+            std::fs::hard_link(&src, &hard).unwrap();
+            let mut via_hard = CopyFileCommand {
+                from_filename: src.to_string_lossy().into_owned(),
+                to_filename: hard.to_string_lossy().into_owned(),
+            };
+            run(&mut via_hard, &host, &mut pb);
+            assert_eq!(std::fs::read(&src).unwrap(), b"data");
+        }
 
         let mut del = DeleteFileCommand {
             filename: src.to_string_lossy().into_owned(),
