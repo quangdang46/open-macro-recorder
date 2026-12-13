@@ -796,13 +796,57 @@ pub fn like(text: &str, pattern: &str) -> bool {
     (0..=text.len()).any(|start| glob_matches_prefix(&pattern, &text[start..]))
 }
 
+/// Compiled regex arm of `WinApi.WindowExists` (IF WINDOW EXISTS /
+/// WAIT FOR WINDOW): `new Regex(caption, IgnoreCase)` evaluated with
+/// whichever engine the pattern needs — plain patterns on the `regex`
+/// crate, lookaround/backreference/atomic/conditional patterns on the
+/// backtracking engine, balancing-group patterns on the dedicated
+/// evaluator — exactly like IF WINDOW IN FOCUS, IF PROCESS EXISTS and
+/// the CLOSE/SWITCH/MOVE title matcher. (This path used to compile
+/// with the `regex` crate only, so a valid lookahead pattern silently
+/// reported "window does not exist" here while the same pattern
+/// matched everywhere else.)
+pub enum WindowExistsRegex {
+    Ready(regex::Regex),
+    Fancy(fancy_regex::Regex),
+    Balancing(crate::balancing_regex::BalancingRegex),
+}
+
+impl WindowExistsRegex {
+    pub fn is_match(&self, item: &str) -> bool {
+        match self {
+            WindowExistsRegex::Ready(re) => re.is_match(item),
+            WindowExistsRegex::Fancy(re) => crate::dotnet_regex::fancy_is_match(re, item),
+            WindowExistsRegex::Balancing(re) => re.is_match(item),
+        }
+    }
+}
+
+/// Compile the `WindowExists` regex arm. `None` when the pattern is
+/// invalid in .NET too or uses .NET-only syntax no engine here can
+/// evaluate — the specified `catch { match = false }`, so callers
+/// report "does not exist" instead of erroring.
+pub fn build_window_exists_regex(pattern: &str) -> Option<WindowExistsRegex> {
+    match crate::dotnet_regex::compile_user_regex(pattern, true) {
+        crate::dotnet_regex::UserRegex::Ready(re) => Some(WindowExistsRegex::Ready(re)),
+        crate::dotnet_regex::UserRegex::Fancy(re) => Some(WindowExistsRegex::Fancy(re)),
+        crate::dotnet_regex::UserRegex::Balancing(re) => Some(WindowExistsRegex::Balancing(re)),
+        crate::dotnet_regex::UserRegex::UnsupportedDotNet(_)
+        | crate::dotnet_regex::UserRegex::Invalid(_) => None,
+    }
+}
+
 /// One-title predicate of `WinApi.WindowExists` (IF WINDOW EXISTS /
 /// WAIT FOR WINDOW): with a compiled regex (already `IgnoreCase`, `None`
 /// when the pattern was invalid — `catch { match = false }`) it is a
 /// plain `IsMatch`; otherwise `item.Trim() == caption.Trim()` — ordinal,
 /// CASE-SENSITIVE — or the `Ext.Like` wildcard (itself case-insensitive).
 /// Distinct from `GetHWndByCaption` matching, which does NOT trim.
-pub fn window_exists_item_match(item: &str, title: &str, regex: Option<&regex::Regex>) -> bool {
+pub fn window_exists_item_match(
+    item: &str,
+    title: &str,
+    regex: Option<&WindowExistsRegex>,
+) -> bool {
     match regex {
         Some(re) => re.is_match(item),
         None => item.trim() == title.trim() || like(item, title),
@@ -1290,14 +1334,44 @@ mod tests {
 
     #[test]
     fn window_exists_item_match_regex_is_ignore_case() {
-        let re = regex::RegexBuilder::new("note.*")
-            .case_insensitive(true)
-            .build()
-            .unwrap();
+        let re = build_window_exists_regex("note.*").unwrap();
         assert!(window_exists_item_match("My NOTEpad", "note.*", Some(&re)));
         assert!(!window_exists_item_match("Other", "note.*", Some(&re)));
         // No regex -> wildcard path even for regex-looking patterns.
         assert!(window_exists_item_match("axbxc", "a*b*c", None));
+    }
+
+    #[test]
+    fn window_exists_regex_evaluates_lookaround_and_backreferences() {
+        // Regression: the WindowExists regex arm compiled with the
+        // `regex` crate only, so valid .NET patterns needing the
+        // backtracking engine silently reported "does not exist"
+        // while IF WINDOW IN FOCUS / CLOSE WINDOW matched them.
+        let re = build_window_exists_regex("^(?=.*note).*").unwrap();
+        assert!(window_exists_item_match(
+            "Untitled - Notepad",
+            "^(?=.*note).*",
+            Some(&re)
+        ));
+        assert!(!window_exists_item_match(
+            "Calculator",
+            "^(?=.*note).*",
+            Some(&re)
+        ));
+        let re = build_window_exists_regex(r"(\w+) - \1").unwrap();
+        assert!(window_exists_item_match(
+            "Doc - Doc",
+            r"(\w+) - \1",
+            Some(&re)
+        ));
+        assert!(!window_exists_item_match(
+            "Doc - Other",
+            r"(\w+) - \1",
+            Some(&re)
+        ));
+        // Invalid in .NET too -> None (the specified catch -> false),
+        // never a panic on this path.
+        assert!(build_window_exists_regex("(").is_none());
     }
 
     #[test]

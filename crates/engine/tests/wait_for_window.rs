@@ -22,7 +22,7 @@
 //!   `Ext.Like` wildcard fallback (case-INsensitive). Ported as
 //!   `command::window_exists_item_match`.
 
-use openrecorder_engine::command::window_exists_item_match;
+use openrecorder_engine::command::{build_window_exists_regex, window_exists_item_match};
 use openrecorder_engine::mcr;
 use openrecorder_engine::SharedCommand;
 
@@ -167,10 +167,7 @@ fn wait_for_tail_sequential_try_semantics() {
 ///   `docs/internal design notes` if this diverges).
 #[test]
 fn window_exists_matching_case_sensitivity_per_spec() {
-    let re = regex::RegexBuilder::new("note.*")
-        .case_insensitive(true)
-        .build()
-        .unwrap();
+    let re = build_window_exists_regex("note.*").unwrap();
     // Regex: IgnoreCase — "My NOTEpad" matches `note.*`.
     assert!(window_exists_item_match("My NOTEpad", "note.*", Some(&re)));
     assert!(!window_exists_item_match("Other", "note.*", Some(&re)));

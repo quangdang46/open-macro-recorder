@@ -19,8 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::backends::windows_pure::{
-    build_case_insensitive_regex, build_matcher, show_cmd_to_window_state, window_state_show_cmd,
-    TitleMatcher,
+    build_matcher, show_cmd_to_window_state, window_state_show_cmd, TitleMatcher,
 };
 use crate::primitives::Rect;
 
@@ -300,7 +299,7 @@ pub fn window_exists(title: &str, treat_as_regex: bool) -> bool {
     };
     enum_windows_or_panic(&mut ctx);
     let regex = if treat_as_regex {
-        match build_case_insensitive_regex(title) {
+        match crate::command::build_window_exists_regex(title) {
             Some(re) => Some(re),
             None => return false,
         }

@@ -256,7 +256,14 @@ fn run_bounded(
 
 /// `/proc/<pid>/comm` names — the closest Linux analogue of
 /// `Process.ProcessName` (exe basename, no extension). Entries that
-/// vanish mid-scan or aren't UTF-8 are skipped.
+/// vanish mid-scan are skipped. `comm` is kernel-truncated to 15
+/// bytes, so a long-named binary (`verylongprocessname123`) used to
+/// appear — and only match — as its 15-byte prefix; when the
+/// `/proc/<pid>/exe` basename proves the truncation (comm is exactly
+/// its first 15 bytes) the full basename is reported instead. The
+/// prefix proof keeps interpreter/script semantics intact: a process
+/// whose comm was set independently (script name, `prctl` rename)
+/// still reports comm unless it is precisely a truncated exe name.
 #[cfg(target_os = "linux")]
 fn linux_process_names() -> Vec<String> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -265,15 +272,40 @@ fn linux_process_names() -> Vec<String> {
     entries
         .filter_map(|e| {
             let pid = e.ok()?.file_name();
-            if !pid.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+            let pid = pid.to_string_lossy();
+            if !pid.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            std::fs::read_to_string(format!("/proc/{}/comm", pid.to_string_lossy()))
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+            let comm = std::fs::read(format!("/proc/{pid}/comm")).ok()?;
+            let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+            linux_process_name(&comm, exe.as_deref())
         })
         .collect()
+}
+
+/// One process name from its raw `comm` bytes (newline-terminated,
+/// possibly truncated mid-UTF-8 at 15 bytes) and optional exe path.
+/// See [`linux_process_names`] for the truncation-proof rule.
+#[cfg(target_os = "linux")]
+fn linux_process_name(comm: &[u8], exe: Option<&std::path::Path>) -> Option<String> {
+    let comm = match comm.iter().rposition(|b| *b != b'\n' && *b != 0) {
+        Some(end) => &comm[..=end],
+        None => return None,
+    };
+    if comm.len() == 15 {
+        if let Some(base) = exe
+            .and_then(|p| p.file_name())
+            .map(|n| n.as_encoded_bytes())
+        {
+            // A deleted binary's exe link gains a " (deleted)" suffix.
+            let base = base.strip_suffix(b" (deleted)").unwrap_or(base);
+            if base.len() > 15 && &base[..15] == comm {
+                return Some(String::from_utf8_lossy(base).into_owned());
+            }
+        }
+    }
+    let name = String::from_utf8_lossy(comm).trim().to_string();
+    (!name.is_empty()).then_some(name)
 }
 
 impl PlaybackHost for HeadlessHost {
@@ -487,6 +519,51 @@ mod tests {
         assert!(!host.process_exists("zzz_no_such_process_zzz", false));
         assert!(!host.block_input(true));
         assert!(!host.mouse_buttons_swapped());
+    }
+
+    /// Regression: `comm` truncates at 15 bytes, so a long-named
+    /// binary only matched (and only showed in the process combo) as
+    /// its prefix. The exe basename restores the full name only when
+    /// comm is exactly its truncated prefix.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_process_name_restores_truncated_comm() {
+        use std::path::Path;
+        assert_eq!(
+            linux_process_name(
+                b"verylongprocess\n",
+                Some(Path::new("/tmp/verylongprocessname123"))
+            )
+            .as_deref(),
+            Some("verylongprocessname123")
+        );
+        // Deleted binary: the " (deleted)" suffix is not part of the name.
+        assert_eq!(
+            linux_process_name(
+                b"verylongprocess\n",
+                Some(Path::new("/tmp/verylongprocessname123 (deleted)"))
+            )
+            .as_deref(),
+            Some("verylongprocessname123")
+        );
+        // Short names and independently-set comm (script/interpreter)
+        // keep comm even when an exe link exists.
+        assert_eq!(
+            linux_process_name(b"sleep\n", Some(Path::new("/usr/bin/sleep"))).as_deref(),
+            Some("sleep")
+        );
+        assert_eq!(
+            linux_process_name(b"my-script-name1\n", Some(Path::new("/usr/bin/python3")))
+                .as_deref(),
+            Some("my-script-name1")
+        );
+        // No exe link (kernel thread / other user): truncated comm is
+        // still reported rather than dropping the process.
+        assert_eq!(
+            linux_process_name(b"verylongprocess\n", None).as_deref(),
+            Some("verylongprocess")
+        );
+        assert_eq!(linux_process_name(b"\n", None), None);
     }
 
     #[test]

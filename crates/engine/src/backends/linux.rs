@@ -3244,7 +3244,7 @@ impl PlatformHost for LinuxHost {
         // on this path, unlike close/switch/move).
         let titles = self.window_titles();
         let regex = if treat_as_regex {
-            match super::windows_pure::build_case_insensitive_regex(title) {
+            match crate::command::build_window_exists_regex(title) {
                 Some(re) => Some(re),
                 None => return false,
             }
@@ -4400,6 +4400,9 @@ mod tests {
         assert!(host.window_exists("Alpha Window", false));
         assert!(host.window_exists("Alpha*", false));
         assert!(host.window_exists("^beta", true));
+        // Lookahead patterns evaluate too (backtracking engine), like
+        // CLOSE/SWITCH/MOVE and IF WINDOW IN FOCUS.
+        assert!(host.window_exists("^(?=.*alpha).*", true));
         assert!(!host.window_exists("(", true), "invalid regex = false");
         assert!(!host.window_exists("No Such Window", false));
 
