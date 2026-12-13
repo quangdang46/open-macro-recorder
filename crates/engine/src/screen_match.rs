@@ -5295,6 +5295,7 @@ impl MetafileState {
             miter_limit: self.dc.miter_limit,
             clip: self.effective_clip()?,
             gamma: false,
+            aa: None,
         }))
     }
 
@@ -5419,6 +5420,7 @@ impl MetafileState {
             miter_limit: self.dc.miter_limit,
             clip: self.effective_clip()?,
             gamma: false,
+            aa: None,
         }))
     }
 
@@ -5451,6 +5453,7 @@ impl MetafileState {
             miter_limit: self.dc.miter_limit,
             clip: self.effective_clip()?,
             gamma: false,
+            aa: None,
         }))
     }
 
@@ -5513,6 +5516,7 @@ impl MetafileState {
             miter_limit: self.dc.miter_limit,
             clip: self.effective_clip()?,
             gamma: false,
+            aa: None,
         }))
     }
 }
@@ -6113,6 +6117,15 @@ struct MetafileShape {
     /// blends in linear (gamma 2.2) space. Always false
     /// for GDI shapes, which are opaque.
     gamma: bool,
+    /// EMF+ SmoothingMode anti-aliasing box filter
+    /// snapshot (MS-EMFPLUS 2.1.1.28): HighQuality (2)
+    /// and AntiAlias8x4 (4) are an 8x4 grid,
+    /// AntiAlias8x8 (5) an 8x8 grid; Default (0),
+    /// HighSpeed (1), None (3) and the unset state are
+    /// aliased, as are GDI shapes and SourceCopy
+    /// compositing (whose overwrite the coverage blend
+    /// would not reproduce).
+    aa: Option<(u32, u32)>,
 }
 
 /// Flood-fill snapshot (EMR_EXTFLOODFILL / WMF
@@ -7959,15 +7972,51 @@ fn roundrect_dash_distance(
 /// Pixel-centre inclusion for an ellipse inscribed in the rect
 /// (right/bottom exclusive, as in GDI).
 fn ellipse_contains(l: i64, t: i64, r: i64, b: i64, x: i64, y: i64) -> bool {
+    ellipse_contains_point(l, t, r, b, x as f64 + 0.5, y as f64 + 0.5)
+}
+
+/// Continuous ellipse inclusion at device point
+/// (px, py), the predicate the pixel-centre rule and
+/// the SmoothingMode box filter both sample.
+fn ellipse_contains_point(l: i64, t: i64, r: i64, b: i64, px: f64, py: f64) -> bool {
     let (l, r) = (l.min(r) as f64, l.max(r) as f64);
     let (t, b) = (t.min(b) as f64, t.max(b) as f64);
     let (rx, ry) = ((r - l) / 2.0, (b - t) / 2.0);
     if rx <= 0.0 || ry <= 0.0 {
         return false;
     }
-    let dx = (x as f64 + 0.5 - (l + r) / 2.0) / rx;
-    let dy = (y as f64 + 0.5 - (t + b) / 2.0) / ry;
+    let dx = (px - (l + r) / 2.0) / rx;
+    let dy = (py - (t + b) / 2.0) / ry;
     dx * dx + dy * dy <= 1.0
+}
+
+/// Anti-aliased alpha at pixel (x, y): the brush/pen
+/// alpha scaled by the shape's coverage over the
+/// SmoothingMode box-filter grid (8x4 or 8x8 subpixel
+/// samples at subcell centres, MS-EMFPLUS 2.1.1.28),
+/// rounded to nearest. GDI+'s exact sample placement
+/// and rounding are unverified (DOC-20).
+fn aa_alpha(
+    grid: (u32, u32),
+    alpha: u8,
+    x: i64,
+    y: i64,
+    contains: impl Fn(f64, f64) -> bool,
+) -> u8 {
+    let (gx, gy) = grid;
+    let mut hits = 0u32;
+    for j in 0..gy {
+        for i in 0..gx {
+            if contains(
+                x as f64 + (i as f64 + 0.5) / gx as f64,
+                y as f64 + (j as f64 + 0.5) / gy as f64,
+            ) {
+                hits += 1;
+            }
+        }
+    }
+    let total = gx * gy;
+    ((alpha as u32 * hits + total / 2) / total) as u8
 }
 
 /// Inner radii of the ellipse/arc ring under an
@@ -7992,11 +8041,15 @@ fn tip_ring_inner_radii(tip: [f64; 4], rx: f64, ry: f64) -> (f64, f64) {
 /// so the ring is the whole outer ellipse rather than an
 /// annulus around a mirrored inner ellipse.
 fn ellipse_contains_radii(centre: (f64, f64), radii: (f64, f64), x: i64, y: i64) -> bool {
+    ellipse_contains_radii_point(centre, radii, x as f64 + 0.5, y as f64 + 0.5)
+}
+
+fn ellipse_contains_radii_point(centre: (f64, f64), radii: (f64, f64), px: f64, py: f64) -> bool {
     if radii.0 <= 0.0 || radii.1 <= 0.0 {
         return false;
     }
-    let dx = (x as f64 + 0.5 - centre.0) / radii.0;
-    let dy = (y as f64 + 0.5 - centre.1) / radii.1;
+    let dx = (px - centre.0) / radii.0;
+    let dy = (py - centre.1) / radii.1;
     dx * dx + dy * dy <= 1.0
 }
 
@@ -8673,9 +8726,25 @@ fn rasterize_metafile_shape(
             let (l, r) = (*l.min(r), *l.max(r));
             let (t, b) = (*t.min(b), *t.max(b));
             if has_fill {
+                // SmoothingMode anti-aliasing box-filters
+                // the ellipse edge coverage into the fill
+                // alpha; a path-gradient fill is exempt
+                // (Microsoft Learn, SmoothingMode).
+                let aa = shape
+                    .aa
+                    .filter(|_| !matches!(shape.fill, MetafileBrush::PathGradient { .. }));
                 for y in t.max(cv.cy)..b.min(cv.cy + cv.ch) {
                     for x in l.max(cv.cx)..r.min(cv.cx + cv.cw) {
-                        if ellipse_contains(l, t, r, b, x, y) {
+                        if let Some(grid) = aa {
+                            if let Some((color, alpha)) = fill_at(x, y) {
+                                let alpha = aa_alpha(grid, alpha, x, y, |px, py| {
+                                    ellipse_contains_point(l, t, r, b, px, py)
+                                });
+                                if alpha > 0 {
+                                    cv.fill_span(y, x, x + 1, color, alpha);
+                                }
+                            }
+                        } else if ellipse_contains(l, t, r, b, x, y) {
                             if let Some((color, alpha)) = fill_at(x, y) {
                                 cv.fill_span(y, x, x + 1, color, alpha);
                             }
@@ -8796,30 +8865,50 @@ fn rasterize_metafile_shape(
                     }
                     None => width + 1,
                 };
+                // The ring as a continuous predicate: the
+                // aliased rule samples it at the pixel
+                // centre, the SmoothingMode box filter
+                // over its subpixel grid.
+                let ring_contains = |px: f64, py: f64| match tip_radii {
+                    Some((outer_radii, inner_radii)) => {
+                        let centre = ((l + r) as f64 / 2.0, (t + b) as f64 / 2.0);
+                        ellipse_contains_radii_point(centre, outer_radii, px, py)
+                            && !ellipse_contains_radii_point(centre, inner_radii, px, py)
+                    }
+                    None => {
+                        ellipse_contains_point(outer.0, outer.1, outer.2, outer.3, px, py)
+                            // A degenerate inner rect
+                            // (pen at least a radius
+                            // wide) contains nothing:
+                            // the ring is the whole
+                            // outer ellipse, not an
+                            // annulus around the
+                            // mirrored rect.
+                            && !(inner.2 > inner.0
+                                && inner.3 > inner.1
+                                && ellipse_contains_point(
+                                    inner.0, inner.1, inner.2, inner.3, px, py,
+                                ))
+                    }
+                };
+                // A dashed or compound ring keeps the
+                // aliased rule: its dash phase and
+                // compound fraction are centre-sampled.
+                let aa = shape
+                    .aa
+                    .filter(|_| paint.dash.is_empty() && paint.style.compound.is_empty());
                 for y in (t - pad).max(cv.cy)..(b + pad).min(cv.cy + cv.ch) {
                     for x in (l - pad).max(cv.cx)..(r + pad).min(cv.cx + cv.cw) {
-                        if match tip_radii {
-                            Some((outer_radii, inner_radii)) => {
-                                let centre = ((l + r) as f64 / 2.0, (t + b) as f64 / 2.0);
-                                ellipse_contains_radii(centre, outer_radii, x, y)
-                                    && !ellipse_contains_radii(centre, inner_radii, x, y)
+                        if let Some(grid) = aa {
+                            if let Some((color, alpha)) = paint.color_at(x, y) {
+                                let alpha = aa_alpha(grid, alpha, x, y, &ring_contains);
+                                if alpha > 0 {
+                                    cv.plot_alpha(x, y, color, alpha, paint.rop2);
+                                }
                             }
-                            None => {
-                                ellipse_contains(outer.0, outer.1, outer.2, outer.3, x, y)
-                                    // A degenerate inner rect
-                                    // (pen at least a radius
-                                    // wide) contains nothing:
-                                    // the ring is the whole
-                                    // outer ellipse, not an
-                                    // annulus around the
-                                    // mirrored rect.
-                                    && !(inner.2 > inner.0
-                                        && inner.3 > inner.1
-                                        && ellipse_contains(
-                                            inner.0, inner.1, inner.2, inner.3, x, y,
-                                        ))
-                            }
-                        } {
+                            continue;
+                        }
+                        if ring_contains(x as f64 + 0.5, y as f64 + 0.5) {
                             let compound_on = paint.style.compound.is_empty() || {
                                 // Fraction 0 at the ring's
                                 // outer edge: the outline
@@ -11292,7 +11381,9 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// of 2.3.4, so no layout is defined for it) —
 /// fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
-/// modes are accepted but not reproduced, and a None-family
+/// (SmoothingMode) box-filters the ellipse fill and solid
+/// ellipse stroke ring edges only; other geometry keeps the
+/// aliased centre rule. A None-family
 /// pixel-offset mode moves only the continuous sampling point
 /// (image, texture and gradient brushes) to integer pixel
 /// centres: geometry edges, strokes and clipping take the same
@@ -11511,6 +11602,16 @@ struct EmfPlusGraphics {
     /// Unset keeps the centre rule (the initial mode
     /// of a playback Graphics is unverified, DOC-20).
     pixel_offset: Option<u32>,
+    /// SmoothingMode explicitly set by
+    /// EmfPlusSetAntiAliasMode, if any (MS-EMFPLUS
+    /// 2.1.1.28): Default (0), HighSpeed (1) and None
+    /// (3) render without anti-aliasing, HighQuality
+    /// (2) and AntiAlias8x4 (4) anti-alias with an 8x4
+    /// box filter, AntiAlias8x8 (5) with an 8x8 box
+    /// filter. Unset keeps the aliased centre rule (the
+    /// initial GDI+ default is Default, no
+    /// anti-aliasing, Microsoft Learn SmoothingMode).
+    smoothing: Option<u32>,
 }
 
 impl Default for EmfPlusGraphics {
@@ -11525,6 +11626,7 @@ impl Default for EmfPlusGraphics {
             gamma_compositing: false,
             interpolation: None,
             pixel_offset: None,
+            smoothing: None,
         }
     }
 }
@@ -11965,6 +12067,15 @@ impl EmfPlusState {
             miter_limit: f64::INFINITY,
             clip: self.effective_clip(),
             gamma: self.graphics().gamma_compositing,
+            aa: if self.graphics().compositing_copy {
+                None
+            } else {
+                match self.graphics().smoothing {
+                    Some(2 | 4) => Some((8, 4)),
+                    Some(5) => Some((8, 8)),
+                    _ => None,
+                }
+            },
         })
     }
 
@@ -16403,9 +16514,11 @@ impl EmfPlusState {
                 // 7-bit SmoothingMode over the A bit; the
                 // reserved X bits MUST be ignored) and
                 // DataSize MUST be 0, so any body bytes
-                // are malformed. Anti-alias and text
-                // hint/contrast are accepted inert (see
-                // the subset note); compositing mode
+                // are malformed. Text hint/contrast are
+                // accepted inert (see the subset note);
+                // anti-alias mode (SmoothingMode 0..=5)
+                // is tracked, as HighQuality/AntiAlias
+                // box-filter the ellipse edges, compositing mode
                 // (SourceOver 0 /
                 // SourceCopy 1) is tracked, as it decides
                 // whether an alpha solid colour blends or
@@ -16442,6 +16555,16 @@ impl EmfPlusState {
                     }
                     if kind == 0x4024 && (1..=5).contains(&(flags & 0xFF)) {
                         self.graphics_mut().gamma_compositing = matches!(flags & 0xFF, 3 | 4);
+                    }
+                    if kind == 0x401E {
+                        // The SmoothingMode rides in flag
+                        // bits 7..1 over the A bit; the
+                        // mode itself defines whether
+                        // anti-aliasing applies.
+                        let mode = (flags & 0xFE) >> 1;
+                        if mode <= 5 {
+                            self.graphics_mut().smoothing = Some(mode as u32);
+                        }
                     }
                 }
                 // EmfPlusSave (2.3.7.5) / EmfPlusRestore
@@ -16521,6 +16644,7 @@ impl EmfPlusState {
                         gamma_compositing: self.graphics().gamma_compositing,
                         interpolation: self.graphics().interpolation,
                         pixel_offset: self.graphics().pixel_offset,
+                        smoothing: self.graphics().smoothing,
                     };
                     // The ratio of two finite f32 rects is
                     // always finite in f64, but composing
@@ -16580,6 +16704,7 @@ impl EmfPlusState {
                         gamma_compositing: self.graphics().gamma_compositing,
                         interpolation: self.graphics().interpolation,
                         pixel_offset: self.graphics().pixel_offset,
+                        smoothing: self.graphics().smoothing,
                         ..EmfPlusGraphics::default()
                     };
                     self.begin_container(rd_u32(body, 0)?, level)?;
@@ -17237,6 +17362,15 @@ impl EmfPlusState {
                     } else {
                         self.graphics().pixel_offset
                     };
+                    // Likewise the AntiAliasMode byte is
+                    // the total state's SmoothingMode
+                    // (2.1.1.28); outside 0..=5 it keeps
+                    // the previous mode.
+                    let smoothing = if body[0] <= 5 {
+                        Some(body[0] as u32)
+                    } else {
+                        self.graphics().smoothing
+                    };
                     let origin = (rd_i16(body, 4)? as i64, rd_i16(body, 6)? as i64);
                     // Compose the outer levels (all but
                     // the innermost) exactly as `xform`
@@ -17283,6 +17417,7 @@ impl EmfPlusState {
                             graphics.compositing_copy = compositing_copy;
                             graphics.gamma_compositing = gamma_compositing;
                             graphics.pixel_offset = pixel_offset;
+                            graphics.smoothing = smoothing;
                             graphics.origin = origin;
                         }
                         _ => {
@@ -17307,6 +17442,7 @@ impl EmfPlusState {
                                 gamma_compositing,
                                 interpolation,
                                 pixel_offset,
+                                smoothing,
                             }];
                         }
                     }
@@ -46078,10 +46214,12 @@ mod tests {
     /// sampling point (pinned in the pixel-offset
     /// fixture), and an invalid SetCompositingQuality
     /// keeps the previous quality (pinned in the
-    /// gamma fixture). The other three are inert in
-    /// this subset, so their boundary and invalid
-    /// values alike are accepted and the fill after
-    /// them paints; the solid fill below also paints the
+    /// gamma fixture) and an invalid SmoothingMode
+    /// keeps the previous mode (pinned in the smoothing
+    /// fixture). Text hint/contrast are inert in this
+    /// subset, so their boundary and invalid values
+    /// alike are accepted and the fill after them
+    /// paints; the solid fill below also paints the
     /// same under every pixel-offset mode, as geometry
     /// edges keep the pixel-centre rule.
     #[test]
@@ -46462,6 +46600,223 @@ mod tests {
         ] {
             let img = scene(&records).expect("TS graphics scene");
             assert_eq!(px(&img, 2, 1), want);
+        }
+    }
+
+    /// EMF+ SmoothingMode anti-aliasing (ENG-4,
+    /// MS-EMFPLUS 2.1.1.28 / 2.3.6.1
+    /// EmfPlusSetAntiAliasMode 0x401E, the mode in flag
+    /// bits 7..1 over the A bit): Default (0), HighSpeed
+    /// (1) and None (3) render without anti-aliasing,
+    /// HighQuality (2) and AntiAlias8x4 (4) anti-alias
+    /// with an 8x4 box filter, and AntiAlias8x8 (5) with
+    /// an 8x8 box filter (Microsoft Learn, SmoothingMode:
+    /// Default/None/HighSpeed are equivalent, as are
+    /// AntiAlias/HighQuality). The box filter is the
+    /// coverage of the shape over that subpixel grid,
+    /// blended source-over at the brush/pen alpha scaled
+    /// by the coverage; GDI+'s exact sample placement and
+    /// rounding are unverified (DOC-20). This slice
+    /// applies it to the ellipse fill and the solid
+    /// (non-dashed, non-compound) ellipse stroke ring,
+    /// whose continuous predicates the rasterizer already
+    /// evaluates at pixel centres; other geometry keeps
+    /// the aliased centre rule, a path-gradient fill is
+    /// exempt (Microsoft Learn: SmoothingMode does not
+    /// affect path-gradient fills), and SourceCopy keeps
+    /// the aliased overwrite. The mode is graphics state:
+    /// Save/Restore and containers inherit and restore
+    /// it, an invalid mode (6..=127) keeps the previous
+    /// one, the reserved X bits are ignored, and
+    /// EmfPlusSetTSGraphics carries it as its total-state
+    /// AntiAliasMode byte (body[0], out of enumeration
+    /// keeps the previous mode). A black ellipse filling
+    /// the 4x3 canvas leaves the corner pixel white
+    /// aliased (its centre is outside), 15/32 covered
+    /// under 8x4 (135 over white) and 27/64 under 8x8
+    /// (147); the top-edge pixel is 30/32 (16) and 61/64
+    /// (12) covered, the centre fully.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_smoothing_mode_antialias() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // Pen object 1: width 1, solid black.
+        let mut pen_data = dwords(&[0xDBC0_1002, 0, 0, 0]);
+        pen_data.extend_from_slice(&floats(&[1.0]));
+        pen_data.extend_from_slice(&dwords(&[0, 0xFF00_0000]));
+        let pen = plus(0x4008, 0x0201, &pen_data);
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF])); // white
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&pen);
+            stream.extend_from_slice(&clear);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let smoothing = |flags: u16| plus(0x401E, flags, &[]);
+        let mode = |m: u16| smoothing((m << 1) | 1);
+        let fill = |color: u32| {
+            let mut data = dwords(&[color]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 3.0]));
+            plus(0x400E, 0x8000, &data)
+        };
+        let black_fill = fill(0xFF00_0000);
+        let draw = plus(0x400F, 0x0001, &floats(&[0.0, 0.0, 4.0, 3.0]));
+        let (black, white) = ([0, 0, 0], [255, 255, 255]);
+        let grey = |v: u8| [v, v, v];
+        // Aliased: unset and modes 0/1/3.
+        for records in [
+            vec![black_fill.clone()],
+            vec![mode(0), black_fill.clone()],
+            vec![mode(1), black_fill.clone()],
+            vec![mode(3), black_fill.clone()],
+        ] {
+            let img = scene(&records).expect("aliased scene");
+            assert_eq!(px(&img, 0, 0), white);
+            assert_eq!(px(&img, 1, 0), black);
+            assert_eq!(px(&img, 1, 1), black);
+        }
+        // 8x4 box filter: modes 2 and 4, the A bit clear,
+        // and reserved X bits over a valid mode.
+        for flags in [(2 << 1) | 1, (4 << 1) | 1, 4 << 1, 0xFF09] {
+            let img = scene(&[smoothing(flags), black_fill.clone()]).expect("8x4 scene");
+            assert_eq!(px(&img, 0, 0), grey(135), "flags {flags:#x}");
+            assert_eq!(px(&img, 1, 0), grey(16), "flags {flags:#x}");
+            assert_eq!(px(&img, 0, 1), grey(16), "flags {flags:#x}");
+            assert_eq!(px(&img, 1, 1), black, "flags {flags:#x}");
+        }
+        // 8x8 box filter: mode 5.
+        let img = scene(&[mode(5), black_fill.clone()]).expect("8x8 scene");
+        assert_eq!(px(&img, 0, 0), grey(147));
+        assert_eq!(px(&img, 1, 0), grey(12));
+        assert_eq!(px(&img, 1, 1), black);
+        // An invalid mode keeps the previous one, both
+        // ways.
+        for (records, corner) in [
+            (vec![mode(4), mode(6), black_fill.clone()], grey(135)),
+            (
+                vec![mode(4), smoothing(0x00FF), black_fill.clone()],
+                grey(135),
+            ),
+            (vec![mode(6), black_fill.clone()], white),
+            (vec![mode(3), mode(127), black_fill.clone()], white),
+        ] {
+            let img = scene(&records).expect("invalid mode scene");
+            assert_eq!(px(&img, 0, 0), corner);
+        }
+        // Save/Restore and containers inherit and restore
+        // the mode without leaking it.
+        for (records, corner) in [
+            (
+                vec![
+                    mode(4),
+                    plus(0x4025, 0, &dwords(&[7])),
+                    mode(3),
+                    plus(0x4026, 0, &dwords(&[7])),
+                    black_fill.clone(),
+                ],
+                grey(135),
+            ),
+            (
+                vec![
+                    plus(0x4025, 0, &dwords(&[7])),
+                    mode(4),
+                    plus(0x4026, 0, &dwords(&[7])),
+                    black_fill.clone(),
+                ],
+                white,
+            ),
+            (
+                vec![mode(4), plus(0x4028, 0, &dwords(&[9])), black_fill.clone()],
+                grey(135),
+            ),
+            (
+                vec![
+                    plus(0x4028, 0, &dwords(&[9])),
+                    mode(4),
+                    plus(0x4029, 0, &dwords(&[9])),
+                    black_fill.clone(),
+                ],
+                white,
+            ),
+        ] {
+            let img = scene(&records).expect("state scene");
+            assert_eq!(px(&img, 0, 0), corner);
+        }
+        // The stroke ring anti-aliases too: the corner is
+        // 15/32 ring-covered and the centre pixel, inside
+        // the inner ellipse, is 6/32 covered (207), where
+        // aliased both are white.
+        let img = scene(&[mode(4), draw.clone()]).expect("stroke AA scene");
+        assert_eq!(px(&img, 0, 0), grey(135));
+        assert_eq!(px(&img, 1, 0), grey(16));
+        assert_eq!(px(&img, 1, 1), grey(207));
+        let img = scene(&[draw.clone()]).expect("stroke aliased scene");
+        assert_eq!(px(&img, 0, 0), white);
+        assert_eq!(px(&img, 1, 1), white);
+        // Coverage scales the brush alpha: half-alpha
+        // black at 15/32 coverage blends at alpha 60.
+        let img = scene(&[mode(4), fill(0x8000_0000)]).expect("alpha AA scene");
+        assert_eq!(px(&img, 0, 0), grey(195));
+        // SourceCopy keeps the aliased overwrite.
+        let img =
+            scene(&[mode(4), plus(0x4023, 1, &[]), black_fill.clone()]).expect("SourceCopy scene");
+        assert_eq!(px(&img, 0, 0), white);
+        assert_eq!(px(&img, 1, 0), black);
+        // EmfPlusSetTSGraphics total state: the
+        // AntiAliasMode byte (body[0]) applies when in
+        // 0..=5 and keeps the previous mode outside it.
+        let ts = |byte: u8| {
+            let mut data = vec![byte, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+            data.extend_from_slice(&floats(&[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+            plus(0x4039, 0, &data)
+        };
+        for (records, corner) in [
+            (vec![ts(5), black_fill.clone()], grey(147)),
+            (vec![mode(4), ts(3), black_fill.clone()], white),
+            (vec![mode(4), ts(6), black_fill.clone()], grey(135)),
+            (vec![ts(4), black_fill.clone()], grey(135)),
+        ] {
+            let img = scene(&records).expect("TS graphics scene");
+            assert_eq!(px(&img, 0, 0), corner);
         }
     }
 
