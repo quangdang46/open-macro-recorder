@@ -625,7 +625,14 @@ impl MacroCommand for FindPixelCommand {
             self.rectangle_to_search_in,
             ctx.host,
         ) {
-            ctx.host.set_cursor_pos(x, y);
+            // Stop pressed while the capture was in flight (a portal
+            // frame wait can block for seconds) must not yank the
+            // cursor after the user aborted playback — FIND/IF IMAGE
+            // get this from search_bitmap's per-row stop check, but
+            // the pixel scan has none.
+            if !ctx.playback.is_stopped() {
+                ctx.host.set_cursor_pos(x, y);
+            }
         }
         None
     }
@@ -773,7 +780,13 @@ impl MacroCommand for FindImageCommand {
             self.similarity,
             Some(&*ctx.playback),
         ) {
-            set_cursor_to_match(found, (cap.origin_x, cap.origin_y), ctx.host);
+            // Same stop guard as FIND PIXEL: search_bitmap checks the
+            // stop flag per row, but a stop landing during the final
+            // row (or right after the search) must not move the
+            // cursor after abort.
+            if !ctx.playback.is_stopped() {
+                set_cursor_to_match(found, (cap.origin_x, cap.origin_y), ctx.host);
+            }
         }
         None
     }
@@ -1643,6 +1656,37 @@ mod tests {
         // Row-major first match is (0,0).
         assert_eq!(host.set_cursor_calls.lock().unwrap().last(), Some(&(0, 0)));
         assert_eq!(c.kind(), CommandKind::FindPixel);
+    }
+
+    #[test]
+    fn find_pixel_and_image_do_not_move_cursor_after_stop() {
+        // Stop pressed while the capture is in flight (portal frame
+        // wait can block seconds): the match must not yank the cursor
+        // after the user aborted playback. FIND IMAGE is already
+        // covered by search_bitmap's per-row stop check; FIND PIXEL
+        // had no stop check at all.
+        let mut host = MockHost::solid(4, 2, 0x00FF00);
+        host.set_pixel(2, 1, 0xFF0000);
+        let mut pb = playback();
+        pb.stopped.store(true, Ordering::Relaxed);
+        let mut c = FindPixelCommand {
+            color: 0xFF0000,
+            foreground_window_only: false,
+            search_in_rect: false,
+            rectangle_to_search_in: Rect::EMPTY,
+        };
+        run(&mut c, &host, &mut pb);
+        assert!(host.set_cursor_calls.lock().unwrap().is_empty());
+
+        let bmp = solid_bmp(1, 1, image::Rgb([255, 0, 0]));
+        let mut c = FindImageCommand {
+            image_bytes: Some(bmp),
+            foreground_window_only: false,
+            similarity: 0,
+            search_region: None,
+        };
+        run(&mut c, &host, &mut pb);
+        assert!(host.set_cursor_calls.lock().unwrap().is_empty());
     }
 
     /// Encode a solid-colour WxH BMP via the `image` crate (test-only use

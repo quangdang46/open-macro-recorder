@@ -990,7 +990,10 @@ impl IfImageCommand {
             Some(&*ctx.playback),
         );
         let flag = found.is_some();
-        if flag && self.position_mouse_to_img {
+        // Stop guard: a stop landing during search_bitmap's final
+        // row must not move the cursor after abort (FIND PIXEL /
+        // FIND IMAGE carry the same guard).
+        if flag && self.position_mouse_to_img && !ctx.playback.is_stopped() {
             if let Some(f) = found {
                 set_cursor_to_match(f, (cap.origin_x, cap.origin_y), ctx.host);
             }
