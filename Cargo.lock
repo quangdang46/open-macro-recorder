@@ -4261,12 +4261,13 @@ dependencies = [
  "openrecorder-app",
  "openrecorder-engine",
  "openrecorder-ui-edit-widgets",
+ "openrecorder-ui-main-widgets",
+ "openrecorder-ui-misc-widgets",
  "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
  "slint",
- "slint-build",
  "tray-icon",
  "windows-sys 0.61.2",
  "winresource",
@@ -4274,6 +4275,22 @@ dependencies = [
 
 [[package]]
 name = "openrecorder-ui-edit-widgets"
+version = "0.1.0"
+dependencies = [
+ "slint",
+ "slint-build",
+]
+
+[[package]]
+name = "openrecorder-ui-main-widgets"
+version = "0.1.0"
+dependencies = [
+ "slint",
+ "slint-build",
+]
+
+[[package]]
+name = "openrecorder-ui-misc-widgets"
 version = "0.1.0"
 dependencies = [
  "slint",

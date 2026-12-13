@@ -1,0 +1,19 @@
+[package]
+name = "openrecorder-ui-misc-widgets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Generated-only crate (BUILD-1 split, step 2): holds the Slint-generated
+# code for the 13 misc dialogs plus the launcher window and its 2 dialogs,
+# which used to be include!d into openrecorder-ui's crate root. See
+# crates/ui-edit-widgets/Cargo.toml for why the generated code is split
+# per group. The .slint sources stay in crates/ui/ui/; this crate only
+# owns the slint_build::compile() calls and the include!s.
+# openrecorder-ui re-exports everything from here, so
+# `crate::WelcomeForm`, `crate::LauncherWindow` etc. are unchanged.
+[dependencies]
+slint.workspace = true
+
+[build-dependencies]
+slint-build = "1"

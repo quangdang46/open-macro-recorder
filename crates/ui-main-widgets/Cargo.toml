@@ -1,0 +1,21 @@
+[package]
+name = "openrecorder-ui-main-widgets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Generated-only crate (BUILD-1 split, step 2): holds the Slint-generated
+# code for the main window group (main window, menus, palette rail,
+# command list, context menu, caption button, playback/record strips,
+# hotkey control), which used to be include!d into openrecorder-ui's
+# crate root. See crates/ui-edit-widgets/Cargo.toml for why the
+# generated code is split per group. The .slint sources stay in
+# crates/ui/ui/ (hotkey_control.slint in crates/ui/src/); this crate
+# only owns the slint_build::compile() calls and the include!s.
+# openrecorder-ui re-exports everything from here, so
+# `crate::MainWindow`, `crate::palette_widget` etc. are unchanged.
+[dependencies]
+slint.workspace = true
+
+[build-dependencies]
+slint-build = "1"

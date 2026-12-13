@@ -6,8 +6,10 @@ license.workspace = true
 
 [dependencies]
 openrecorder-app = { path = "../app" }
-# Generated Edit*Form dialog code, split out for BUILD-1 (see that crate).
+# Generated Slint code, split out for BUILD-1 (see those crates).
+openrecorder-ui-main-widgets = { path = "../ui-main-widgets" }
 openrecorder-ui-edit-widgets = { path = "../ui-edit-widgets" }
+openrecorder-ui-misc-widgets = { path = "../ui-misc-widgets" }
 openrecorder-engine = { path = "../engine" }
 slint.workspace = true
 serde.workspace = true
@@ -43,7 +45,6 @@ name = "openrecorder"
 path = "src/main.rs"
 
 [build-dependencies]
-slint-build = "1"
 # Windows exe icon resource (internal design notes E2 residual / I22(d)) — the
 # specified embeds MainForm.ico as resource 0 so .mcr files show the macro
 # icon. Compiles on every host; build.rs only invokes it for Windows.

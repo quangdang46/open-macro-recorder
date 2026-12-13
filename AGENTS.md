@@ -7,9 +7,12 @@ Guidance for contributors and coding agents working on OpenMacroRecorder.
 - `crates/engine` — core: command model, `.mcr` parse/serialize, playback,
   recording, settings, platform backends, image/metafile matching.
 - `crates/ui` — Slint frontend: recorder, editor dialogs, launcher, play strip.
-- `crates/ui-edit-widgets` — generated-only Slint code for the Edit*Form
-  dialogs, split out of `crates/ui` so each rustc invocation stays within
-  memory limits (the `.slint` sources remain in `crates/ui/ui/`).
+- `crates/ui-edit-widgets`, `crates/ui-main-widgets`,
+  `crates/ui-misc-widgets` — generated-only Slint code (Edit*Form dialogs;
+  main window/menus/strips; misc dialogs + launcher), split out of
+  `crates/ui` so each rustc invocation stays within memory limits (the
+  `.slint` sources remain in `crates/ui/ui/`; `crates/ui` re-exports all
+  three, so `crate::<Component>` paths are unchanged).
 - `crates/app` — CLI, `.mcr` file association, scheduler, compile-to-EXE and
   the compiled-macro runner.
 - `assets/` — icons and README artwork.
