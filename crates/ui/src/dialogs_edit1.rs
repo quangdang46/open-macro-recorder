@@ -957,6 +957,15 @@ impl DelayDraft {
             return Err(DialogReject::WrongCommand);
         }
         let ms = parse_clamped(&self.ms_text, 0, DELAY_MS_MAX, "Milliseconds")?;
+        // The milliseconds field (max 1e9) and HH=100/MM=60 can combine
+        // into a total `load` then refuses (hour component > 100, i.e.
+        // ms >= 363_600_000) — saving it would trap the row
+        // un-editable. Reject here so the dialog stays open instead.
+        if (ms / 1000) / 3600 > DELAY_HH_MAX {
+            return Err(DialogReject::Message(
+                "Delay cannot exceed 363599999 milliseconds (100 hours 59 minutes 59 seconds).",
+            ));
+        }
         // Hygiene: reject leftover unparseable text the poll couldn't
         // sync (impossible through the specified NumericUpDowns).
         for (text, max, field) in [
@@ -2402,6 +2411,43 @@ mod tests {
         assert_eq!(draft.mm_text, "59");
         assert_eq!(draft.ss_text, "59");
         assert_eq!(draft.mss_text, "999");
+    }
+
+    #[test]
+    fn delay_apply_rejects_value_dialog_cannot_reopen() {
+        // The milliseconds field accepts up to 1e9 and HH=100/MM=60 are
+        // both in-range, yet any total >= 363_600_000 (101 h) makes
+        // `DelayDraft::load` refuse the command — saving it would trap
+        // the row un-editable (double-click silently does nothing).
+        // OK must reject it and leave the command untouched; the
+        // boundary 363_599_999 still saves and reopens.
+        let mut cmd = DelayCommand {
+            pause_in_milliseconds: 1_000,
+            randomize: false,
+            randomize_milliseconds: 0,
+        };
+        let mut draft = DelayDraft::load(&cmd).unwrap();
+        draft.ms_text = "363600000".to_string();
+        draft.hh_text = "100".to_string();
+        draft.mm_text = "60".to_string();
+        draft.ss_text = "0".to_string();
+        draft.mss_text = "0".to_string();
+        assert!(draft.apply(&mut cmd).is_err());
+        assert_eq!(cmd.pause_in_milliseconds, 1_000);
+
+        draft.ms_text = "500000000".to_string();
+        draft.mm_text = "0".to_string();
+        assert!(draft.apply(&mut cmd).is_err());
+        assert_eq!(cmd.pause_in_milliseconds, 1_000);
+
+        draft.ms_text = "363599999".to_string();
+        draft.hh_text = "100".to_string();
+        draft.mm_text = "59".to_string();
+        draft.ss_text = "59".to_string();
+        draft.mss_text = "999".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.pause_in_milliseconds, 363_599_999);
+        assert!(DelayDraft::load(&cmd).is_some());
     }
 
     #[test]

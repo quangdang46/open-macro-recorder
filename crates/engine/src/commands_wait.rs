@@ -343,7 +343,15 @@ impl MacroCommand for WaitForUserCommand {
             && (timeout == 0 || ctx.host.tick_count() - start < timeout)
             && !ctx.playback.is_stopped()
         {
-            ctx.pause(100, 0);
+            // Cap the pause slice at the remaining timeout (see
+            // `wait_loop`) so a 120 ms timeout ends at ~120 ms rather
+            // than after two full 100 ms slices.
+            let slice = if timeout == 0 {
+                100
+            } else {
+                (timeout - (ctx.host.tick_count() - start)).min(100).max(3)
+            };
+            ctx.pause(slice as i32, 0);
         }
 
         // `watch` drops here (RAII stop), like the specified Dispose.
@@ -467,7 +475,17 @@ fn wait_loop(
         && check(host) != target
         && !playback.is_stopped()
     {
-        pause_execution(500, 0, Some(playback));
+        // Cap the poll slice at the remaining timeout so a short
+        // timeout (e.g. 100 ms) ends on time instead of after a full
+        // 500 ms slice. `max(3)` keeps `pause_execution` sleeping
+        // (it returns immediately at <= 2 ms, which would busy-spin
+        // for the last 1-2 ms); overshoot is then at most ~2 ms.
+        let slice = if timeout == 0 {
+            500
+        } else {
+            (timeout - (host.tick_count() - start)).min(500).max(3)
+        };
+        pause_execution(slice as i32, 0, Some(playback));
     }
 }
 
@@ -1244,6 +1262,51 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(200));
         // Short-circuit: the existence check is never even polled.
         assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn wait_for_window_timeout_is_not_overshot_by_poll_slice() {
+        // A 100 ms timeout must end the wait at ~100 ms, not after a
+        // full 500 ms poll slice (the slice is capped at the remaining
+        // timeout).
+        let mut f = Fixture::new();
+        f.host.window_exists_result = false; // never appears
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "Ghost".to_string();
+        cmd.exists = true;
+        cmd.pause_in_milliseconds = 100;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(90),
+            "timeout must be waited out, elapsed {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "100 ms timeout overshot by poll slice, elapsed {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn wait_for_user_timeout_is_not_overshot_by_pause_slice() {
+        // Same cap on the WAIT FOR USER 100 ms slices: a 120 ms timeout
+        // ends at ~120 ms, not after two full 100 ms slices (~200 ms).
+        let mut f = Fixture::new();
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false; // hotkey path; mock never fires it
+        cmd.pause_in_milliseconds = 120;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(110),
+            "timeout must be waited out, elapsed {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(170),
+            "120 ms timeout overshot by pause slice, elapsed {elapsed:?}"
+        );
     }
 
     #[test]
