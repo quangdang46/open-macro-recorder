@@ -778,8 +778,10 @@ pub enum ScheduleError {
     /// Dialog shown without a saved `.mcr` (menu guards this upstream).
     MissingMacroFile,
     /// The schedule draft's first-run text did not parse as
-    /// `"yyyy-MM-dd  HH:mm"` (unreachable through the picker UI, kept as
-    /// a guard for programmatic drafts).
+    /// `"yyyy-MM-dd  HH:mm"` — reachable through the picker UI when the
+    /// user types an invalid/cleared date and commits with Enter/OK
+    /// before the picker's own commit runs (see
+    /// [`resolve_first_run_text`]); the shell keeps the dialog open.
     InvalidFirstRun,
 }
 
@@ -822,22 +824,29 @@ impl ScheduleDraft {
 
 // ---- Slint wrappers -------------------------------------------------------
 
+/// Which text the OK path must validate: the picker's pending edit
+/// buffer, verbatim. The buffer resyncs to the canonical value text
+/// whenever the value properties change while unfocused, so an
+/// untouched field reads back exactly `value.format()`; anything else
+/// is text the user typed that has not committed yet. That pending
+/// text must win over the value properties: `DialogKeyScope`'s
+/// capture-phase Enter fires `ok()` before the picker's `accepted`
+/// commit can run, so reading the value properties here would
+/// silently schedule the OLD date and discard the typed one (and a
+/// typed invalid/cleared date would silently schedule the old date
+/// instead of failing validation). [`ScheduleDraft::to_spec`]
+/// rejects unparseable pending text and the shell keeps the dialog
+/// open with a warning.
+pub fn resolve_first_run_text(edit_text: &str) -> String {
+    edit_text.to_string()
+}
+
 pub fn schedule_draft_from_form(form: &ScheduleForm) -> ScheduleDraft {
-    // `dateTimePicker1.Value` — the picker only emits clamped-valid
-    // dates, so `first_run_text` always round-trips through
-    // `FirstRunDateTime::parse` (C# never had to validate either).
-    let first_run = FirstRunDateTime {
-        year: form.get_first_run_year(),
-        month: form.get_first_run_month() as u32,
-        day: form.get_first_run_day() as u32,
-        hour: form.get_first_run_hour() as u32,
-        minute: form.get_first_run_minute() as u32,
-    };
     ScheduleDraft {
         frequency: ScheduleFrequency::from_i32(form.get_frequency()),
         hours: form.get_hours(),
         minutes: form.get_minutes(),
-        first_run_text: first_run.format(),
+        first_run_text: resolve_first_run_text(form.get_first_run_edit_text().as_ref()),
         macro_file_path: form.get_macro_file_path().to_string(),
     }
 }
@@ -1475,6 +1484,40 @@ mod tests {
         assert_eq!(draft.to_spec().unwrap_err(), ScheduleError::InvalidFirstRun);
         let ok = ScheduleDraft::from_spec(&spec, "/tmp/x.mcr");
         assert_eq!(ok.to_spec().unwrap(), spec);
+    }
+
+    #[test]
+    fn schedule_ok_validates_pending_picker_text_not_stale_value() {
+        // Untouched picker: buffer holds the canonical value text.
+        let spec = spec_for(ScheduleFrequency::OneTime);
+        let mut draft = ScheduleDraft::from_spec(&spec, "/tmp/x.mcr");
+        draft.first_run_text = resolve_first_run_text("2024-03-15  09:05");
+        assert_eq!(draft.to_spec().unwrap(), spec);
+        // Typed a different valid date, pressed Enter/OK before the
+        // picker commit ran: the typed date must be scheduled, not
+        // the stale value properties.
+        draft.first_run_text = resolve_first_run_text("2025-01-02  03:04");
+        let typed = draft.to_spec().unwrap();
+        assert_eq!(
+            typed.first_run,
+            FirstRunDateTime {
+                year: 2025,
+                month: 1,
+                day: 2,
+                hour: 3,
+                minute: 4,
+            }
+        );
+        // Typed garbage / cleared the field: validation must fail so
+        // the dialog stays open, never silently schedule the old date.
+        for bad in ["garbage", "", "2025-13-02  03:04"] {
+            draft.first_run_text = resolve_first_run_text(bad);
+            assert_eq!(
+                draft.to_spec().unwrap_err(),
+                ScheduleError::InvalidFirstRun,
+                "pending text {bad:?} must not fall back to the stale value"
+            );
+        }
     }
 
     // ---------------- WelcomeForm ----------------------------------------
