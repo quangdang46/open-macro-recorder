@@ -8015,7 +8015,14 @@ fn aa_alpha(
             }
         }
     }
-    let total = gx * gy;
+    aa_alpha_hits(grid, alpha, hits)
+}
+
+/// Brush/pen alpha scaled by a box-filter coverage of
+/// `hits` of the grid's subpixel samples, rounded to
+/// nearest (see `aa_alpha`).
+fn aa_alpha_hits(grid: (u32, u32), alpha: u8, hits: u32) -> u8 {
+    let total = grid.0 * grid.1;
     ((alpha as u32 * hits + total / 2) / total) as u8
 }
 
@@ -8135,6 +8142,112 @@ fn polygon_spans(
         }
     }
     Some(spans)
+}
+
+/// SmoothingMode box-filter coverage of a polygon-group
+/// fill: `visit(x, y, hits)` for every pixel in
+/// `bounds` (x0, x1, y0, y1, already clamped to the
+/// canvas) covered by `hits` of the grid's subpixel
+/// samples, under the same fill rule and crossing
+/// convention as `polygon_spans` (a sample on a left/top
+/// edge is inside, on a right/bottom edge outside), so
+/// full coverage is exactly the aliased interior. Each
+/// subrow's inside intervals contribute the subcolumn
+/// centres they contain. `None` when the subrow x edge
+/// work exceeds the hostile-record cap, failing the
+/// whole decode like `polygon_spans`.
+fn for_each_polygon_aa_pixel(
+    groups: &[&[(i64, i64)]],
+    polyfill: u32,
+    grid: (u32, u32),
+    bounds: (i64, i64, i64, i64),
+    visit: &mut impl FnMut(i64, i64, u32),
+) -> Option<()> {
+    let (x0, x1, y0, y1) = bounds;
+    if x1 <= x0 || y1 <= y0 {
+        return Some(());
+    }
+    let edges: Vec<((i64, i64), (i64, i64))> = groups
+        .iter()
+        .flat_map(|poly| {
+            poly.iter()
+                .copied()
+                .zip(poly.iter().copied().cycle().skip(1))
+                .take(poly.len())
+        })
+        .collect();
+    let (gx, gy) = grid;
+    let work = (y1 - y0)
+        .saturating_mul(gy as i64)
+        .saturating_mul(edges.len() as i64);
+    if work > 256_000_000 {
+        return None;
+    }
+    let mut hits = vec![0u8; (x1 - x0) as usize];
+    for y in y0..y1 {
+        hits.fill(0);
+        for j in 0..gy {
+            let py = y as f64 + (j as f64 + 0.5) / gy as f64;
+            let mut crossings: Vec<(f64, i64)> = Vec::new();
+            for &((ex1, ey1), (ex2, ey2)) in &edges {
+                let (ey1f, ey2f) = (ey1 as f64, ey2 as f64);
+                if (ey1f <= py && py < ey2f) || (ey2f <= py && py < ey1f) {
+                    let x = ex1 as f64 + (py - ey1f) * (ex2 - ex1) as f64 / (ey2f - ey1f);
+                    crossings.push((x, if ey2 > ey1 { 1 } else { -1 }));
+                }
+            }
+            crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            let mut winding = 0i64;
+            let mut span_start: Option<f64> = None;
+            for (x, delta) in crossings {
+                let was_inside = if polyfill == 2 {
+                    winding != 0
+                } else {
+                    winding % 2 != 0
+                };
+                winding += delta;
+                let is_inside = if polyfill == 2 {
+                    winding != 0
+                } else {
+                    winding % 2 != 0
+                };
+                match (was_inside, is_inside, span_start) {
+                    (false, true, _) => span_start = Some(x),
+                    (true, false, Some(start)) => {
+                        span_start = None;
+                        // Inside interval [start, x): add
+                        // the subcolumn centres it holds
+                        // to each pixel it overlaps.
+                        let a = start.max(x0 as f64);
+                        let b = x.min(x1 as f64);
+                        if b <= a {
+                            continue;
+                        }
+                        let first = (a.floor() as i64).max(x0);
+                        let last = (b.ceil() as i64 - 1).min(x1 - 1);
+                        for px in first..=last {
+                            let lo = (gx as f64 * (a - px as f64) - 0.5)
+                                .ceil()
+                                .clamp(0.0, gx as f64);
+                            let hi = (gx as f64 * (b - px as f64) - 0.5)
+                                .ceil()
+                                .clamp(0.0, gx as f64);
+                            if hi > lo {
+                                hits[(px - x0) as usize] += (hi - lo) as u8;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (i, &h) in hits.iter().enumerate() {
+            if h > 0 {
+                visit(x0 + i as i64, y, h as u32);
+            }
+        }
+    }
+    Some(())
 }
 
 /// Filled-path area as a rect list for EMR_SELECTCLIPPATH:
@@ -9081,20 +9194,51 @@ fn rasterize_metafile_shape(
         MetafileGeom::Polygons(polys) => {
             if has_fill {
                 let groups: Vec<&[(i64, i64)]> = polys.iter().map(|poly| poly.as_slice()).collect();
-                let (_, by, _, bh) = shape.geom.bounds();
-                let spans = polygon_spans(
-                    &groups,
-                    shape.polyfill,
-                    by.max(cv.cy),
-                    (by + bh).min(cv.cy + cv.ch),
-                )?;
-                for (y, x0, x1) in spans {
-                    // Spans can run far past the canvas
-                    // (a clamped huge rect); only canvas
-                    // pixels can paint.
-                    for fx in x0.max(cv.cx)..x1.min(cv.cx + cv.cw) {
-                        if let Some((color, alpha)) = fill_at(fx, y) {
-                            cv.fill_span(y, fx, fx + 1, color, alpha);
+                // SmoothingMode anti-aliasing box-filters
+                // the polygon edge coverage into the fill
+                // alpha, as the ellipse fill; a
+                // path-gradient fill is exempt (Microsoft
+                // Learn, SmoothingMode).
+                let aa = shape
+                    .aa
+                    .filter(|_| !matches!(shape.fill, MetafileBrush::PathGradient { .. }));
+                if let Some(grid) = aa {
+                    let (bx, by, bw, bh) = shape.geom.bounds();
+                    for_each_polygon_aa_pixel(
+                        &groups,
+                        shape.polyfill,
+                        grid,
+                        (
+                            bx.max(cv.cx),
+                            bx.saturating_add(bw).min(cv.cx + cv.cw),
+                            by.max(cv.cy),
+                            by.saturating_add(bh).min(cv.cy + cv.ch),
+                        ),
+                        &mut |x, y, hits| {
+                            if let Some((color, alpha)) = fill_at(x, y) {
+                                let alpha = aa_alpha_hits(grid, alpha, hits);
+                                if alpha > 0 {
+                                    cv.fill_span(y, x, x + 1, color, alpha);
+                                }
+                            }
+                        },
+                    )?;
+                } else {
+                    let (_, by, _, bh) = shape.geom.bounds();
+                    let spans = polygon_spans(
+                        &groups,
+                        shape.polyfill,
+                        by.max(cv.cy),
+                        (by + bh).min(cv.cy + cv.ch),
+                    )?;
+                    for (y, x0, x1) in spans {
+                        // Spans can run far past the canvas
+                        // (a clamped huge rect); only canvas
+                        // pixels can paint.
+                        for fx in x0.max(cv.cx)..x1.min(cv.cx + cv.cw) {
+                            if let Some((color, alpha)) = fill_at(fx, y) {
+                                cv.fill_span(y, fx, fx + 1, color, alpha);
+                            }
                         }
                     }
                 }
@@ -9111,20 +9255,49 @@ fn rasterize_metafile_shape(
                     .iter()
                     .map(|figure| figure.points.as_slice())
                     .collect();
-                let (_, by, _, bh) = shape.geom.bounds();
-                let spans = polygon_spans(
-                    &groups,
-                    shape.polyfill,
-                    by.max(cv.cy),
-                    (by + bh).min(cv.cy + cv.ch),
-                )?;
-                for (y, x0, x1) in spans {
-                    // Spans can run far past the canvas
-                    // (a clamped huge rect); only canvas
-                    // pixels can paint.
-                    for fx in x0.max(cv.cx)..x1.min(cv.cx + cv.cw) {
-                        if let Some((color, alpha)) = fill_at(fx, y) {
-                            cv.fill_span(y, fx, fx + 1, color, alpha);
+                // SmoothingMode anti-aliasing, as the
+                // polygon fill above (path-gradient
+                // exempt).
+                let aa = shape
+                    .aa
+                    .filter(|_| !matches!(shape.fill, MetafileBrush::PathGradient { .. }));
+                if let Some(grid) = aa {
+                    let (bx, by, bw, bh) = shape.geom.bounds();
+                    for_each_polygon_aa_pixel(
+                        &groups,
+                        shape.polyfill,
+                        grid,
+                        (
+                            bx.max(cv.cx),
+                            bx.saturating_add(bw).min(cv.cx + cv.cw),
+                            by.max(cv.cy),
+                            by.saturating_add(bh).min(cv.cy + cv.ch),
+                        ),
+                        &mut |x, y, hits| {
+                            if let Some((color, alpha)) = fill_at(x, y) {
+                                let alpha = aa_alpha_hits(grid, alpha, hits);
+                                if alpha > 0 {
+                                    cv.fill_span(y, x, x + 1, color, alpha);
+                                }
+                            }
+                        },
+                    )?;
+                } else {
+                    let (_, by, _, bh) = shape.geom.bounds();
+                    let spans = polygon_spans(
+                        &groups,
+                        shape.polyfill,
+                        by.max(cv.cy),
+                        (by + bh).min(cv.cy + cv.ch),
+                    )?;
+                    for (y, x0, x1) in spans {
+                        // Spans can run far past the canvas
+                        // (a clamped huge rect); only canvas
+                        // pixels can paint.
+                        for fx in x0.max(cv.cx)..x1.min(cv.cx + cv.cw) {
+                            if let Some((color, alpha)) = fill_at(fx, y) {
+                                cv.fill_span(y, fx, fx + 1, color, alpha);
+                            }
                         }
                     }
                 }
@@ -11381,9 +11554,10 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// of 2.3.4, so no layout is defined for it) —
 /// fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
-/// (SmoothingMode) box-filters the ellipse fill and solid
-/// ellipse stroke ring edges only; other geometry keeps the
-/// aliased centre rule. A None-family
+/// (SmoothingMode) box-filters the ellipse fill, solid
+/// ellipse stroke ring and polygon/path fill edges only;
+/// other geometry (pie/chord and region fills, strokes)
+/// keeps the aliased centre rule. A None-family
 /// pixel-offset mode moves only the continuous sampling point
 /// (image, texture and gradient brushes) to integer pixel
 /// centres: geometry edges, strokes and clipping take the same
@@ -46620,8 +46794,10 @@ mod tests {
     /// applies it to the ellipse fill and the solid
     /// (non-dashed, non-compound) ellipse stroke ring,
     /// whose continuous predicates the rasterizer already
-    /// evaluates at pixel centres; other geometry keeps
-    /// the aliased centre rule, a path-gradient fill is
+    /// evaluates at pixel centres (polygon/path fills
+    /// take the same coverage, pinned in the next test);
+    /// other geometry keeps the aliased centre rule, a
+    /// path-gradient fill is
     /// exempt (Microsoft Learn: SmoothingMode does not
     /// affect path-gradient fills), and SourceCopy keeps
     /// the aliased overwrite. The mode is graphics state:
@@ -46818,6 +46994,166 @@ mod tests {
             let img = scene(&records).expect("TS graphics scene");
             assert_eq!(px(&img, 0, 0), corner);
         }
+    }
+
+    /// EMF+ SmoothingMode anti-aliasing of polygon/path
+    /// fills (ENG-4, MS-EMFPLUS 2.1.1.28: the modes apply
+    /// to "lines, curves, and the edges of filled
+    /// areas"; Microsoft Learn, Graphics.SmoothingMode:
+    /// path-gradient brushes are the one exception,
+    /// rendered aliased regardless). The same 8x4/8x8
+    /// box-filter coverage as the ellipse slice above,
+    /// over the polygon interior under the shape's fill
+    /// rule (alternate, or winding for a winding path /
+    /// FillClosedCurve): EmfPlusFillPolygon,
+    /// EmfPlusFillPath and EmfPlusFillClosedCurve all
+    /// rasterize as polygon groups, as do rotated
+    /// rect/ellipse outlines. Pie/chord and region
+    /// fills and all strokes keep the aliased centre
+    /// rule for now. A black triangle (0,0) (4,0) (0,3)
+    /// on white: aliased, the hypotenuse pixels (3,0),
+    /// (2,1), (1,2) are white and (2,0), (1,1), (0,2)
+    /// black; under 8x4 they are 12/32, 5/32, 1/32
+    /// covered (159, 215, 247) with (2,0) 31/32 (8),
+    /// (1,1) 27/32 (40) and (0,2) 20/32 (96); under 8x8
+    /// 24/64, 11/64, 3/64 (159, 211, 243), (2,0) 61/64
+    /// (12), (1,1) 53/64 (44), (0,2) 40/64 (96).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_smoothing_mode_polygon_fill() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF])); // white
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let mode = |m: u16| plus(0x401E, (m << 1) | 1, &[]);
+        let triangle = [(0.0f32, 0.0f32), (4.0, 0.0), (0.0, 3.0)];
+        let fill_polygon = |color: u32| {
+            let mut data = dwords(&[color, 3]);
+            for &(x, y) in &triangle {
+                data.extend_from_slice(&floats(&[x, y]));
+            }
+            plus(0x400C, 0x8000, &data)
+        };
+        let black_fill = fill_polygon(0xFF00_0000);
+        let (black, white) = ([0, 0, 0], [255, 255, 255]);
+        let grey = |v: u8| [v, v, v];
+        // Aliased: unset and None (3).
+        for records in [vec![black_fill.clone()], vec![mode(3), black_fill.clone()]] {
+            let img = scene(&records).expect("aliased polygon scene");
+            assert_eq!(px(&img, 2, 0), black);
+            assert_eq!(px(&img, 3, 0), white);
+            assert_eq!(px(&img, 1, 1), black);
+            assert_eq!(px(&img, 2, 1), white);
+            assert_eq!(px(&img, 0, 2), black);
+            assert_eq!(px(&img, 1, 2), white);
+        }
+        // 8x4 box filter (HighQuality and AntiAlias8x4).
+        for m in [2, 4] {
+            let img = scene(&[mode(m), black_fill.clone()]).expect("8x4 polygon scene");
+            assert_eq!(px(&img, 0, 0), black, "mode {m}");
+            assert_eq!(px(&img, 2, 0), grey(8), "mode {m}");
+            assert_eq!(px(&img, 3, 0), grey(159), "mode {m}");
+            assert_eq!(px(&img, 1, 1), grey(40), "mode {m}");
+            assert_eq!(px(&img, 2, 1), grey(215), "mode {m}");
+            assert_eq!(px(&img, 3, 1), white, "mode {m}");
+            assert_eq!(px(&img, 0, 2), grey(96), "mode {m}");
+            assert_eq!(px(&img, 1, 2), grey(247), "mode {m}");
+        }
+        // 8x8 box filter.
+        let img = scene(&[mode(5), black_fill.clone()]).expect("8x8 polygon scene");
+        assert_eq!(px(&img, 2, 0), grey(12));
+        assert_eq!(px(&img, 3, 0), grey(159));
+        assert_eq!(px(&img, 1, 1), grey(44));
+        assert_eq!(px(&img, 2, 1), grey(211));
+        assert_eq!(px(&img, 0, 2), grey(96));
+        assert_eq!(px(&img, 1, 2), grey(243));
+        // Coverage scales the brush alpha: half-alpha
+        // black at 12/32 coverage blends at alpha 48.
+        let img = scene(&[mode(4), fill_polygon(0x8000_0000)]).expect("alpha polygon scene");
+        assert_eq!(px(&img, 3, 0), grey(207));
+        assert_eq!(px(&img, 0, 0), grey(127));
+        // SourceCopy keeps the aliased overwrite.
+        let img = scene(&[mode(4), plus(0x4023, 1, &[]), black_fill.clone()])
+            .expect("SourceCopy polygon scene");
+        assert_eq!(px(&img, 3, 0), white);
+        assert_eq!(px(&img, 2, 0), black);
+        // FillPath takes the same coverage, under the
+        // path's fill rule: the triangle figure alone,
+        // then the same figure twice -- alternate
+        // cancels it entirely, winding fills it.
+        let path_obj = |figures: usize, winding: bool| {
+            let mut data = dwords(&[
+                0xDBC0_1002,
+                (3 * figures) as u32,
+                if winding { 0x2000 } else { 0 },
+            ]);
+            for _ in 0..figures {
+                for &(x, y) in &triangle {
+                    data.extend_from_slice(&floats(&[x, y]));
+                }
+            }
+            for _ in 0..figures {
+                data.extend_from_slice(&[0, 1, 0x81]);
+            }
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            plus(0x4008, 0x0302, &data)
+        };
+        let fill_path = plus(0x4014, 0x8002, &dwords(&[0xFF00_0000]));
+        let img = scene(&[path_obj(1, false), mode(4), fill_path.clone()]).expect("8x4 path scene");
+        assert_eq!(px(&img, 3, 0), grey(159));
+        assert_eq!(px(&img, 1, 2), grey(247));
+        let img = scene(&[path_obj(2, false), mode(4), fill_path.clone()])
+            .expect("alternate double path scene");
+        assert_eq!(px(&img, 0, 0), white);
+        assert_eq!(px(&img, 3, 0), white);
+        let img = scene(&[path_obj(2, true), mode(4), fill_path]).expect("winding path scene");
+        assert_eq!(px(&img, 0, 0), black);
+        assert_eq!(px(&img, 3, 0), grey(159));
+        assert_eq!(px(&img, 1, 2), grey(247));
     }
 
     /// EMF+ InterpolationMode rendering (ENG-4,
