@@ -55,7 +55,9 @@ export component TrialForm inherits DialogWindow {
     Text {
         x: 15px;
         y: 9px;
-        width: 275px;
+        // Designer width 275px; 280px (dialog is 305px) keeps the
+        // first line intact under wider fallback fonts.
+        width: 280px;
         visible: !root.show-serial-expired && !root.show-trial-expired;
         text: "Hi! Thanks for trying our product! We LOVE new users.\nPress \"evaluate\" to continue." + root.trial-note;
         color: #000000;

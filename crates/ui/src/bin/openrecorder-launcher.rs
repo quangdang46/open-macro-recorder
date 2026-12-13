@@ -237,6 +237,13 @@ fn main_inner() -> ExitCode {
     // caption chrome follows the system appearance.
     openrecorder_ui::strips::init_chrome_dark();
 
+    // Same font registration as the recorder: dialogs request
+    // "Microsoft Sans Serif", which macOS/Linux lack — without a
+    // metric-compatible substitute the fixed-layout captions clip
+    // under the wider default fallback face.
+    openrecorder_ui::fonts::register_segoe_ui();
+    openrecorder_ui::fonts::register_ms_sans_serif();
+
     // `Program.Main`: only `nominimize` is meaningful (checked as
     // `GetCommandLineArgs()[1]` in C# — first real arg here).
     let args: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();

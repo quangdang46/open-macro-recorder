@@ -80,9 +80,12 @@ export component ScheduleForm inherits DialogWindow {
     Text {
         x: 12px;
         y: 9px;
-        width: 329px;
+        // Designer width 329px clips under wider fallback fonts; the
+        // dialog is 425px wide, so use the full client width and wrap.
+        width: 401px;
         text: "This will create a scheduled task in Windows' built-in task-scheduler.";
         color: #000000;
+        wrap: word-wrap;
     }
 
     // Tab order follows C# TabIndex: btnOK (0), btnCancel (1), then

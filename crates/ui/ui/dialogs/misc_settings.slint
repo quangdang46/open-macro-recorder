@@ -253,11 +253,16 @@ export component SettingsForm inherits DialogWindow {
         background: #ffffff;
         clip: true;
 
-        // All coords are tabPage-local (designer values).
+        // All coords are tabPage-local (designer values). A few checkbox
+        // widths below are wider than the designer values: the width is
+        // invisible (glyph/text stay put), and the extra room keeps the
+        // explicit line breaks from re-wrapping and clipping the last
+        // line under wider fallback fonts (Linux without Microsoft Sans
+        // Serif). Same reason on the Recording/Playback tabs.
         WinCheckBox {
             x: 75px;
             y: 32px;
-            width: 320px;
+            width: 372px;
             height: 43px;
             text: "Automatically start playback when a macro file is opened from\nWindows Shell (for example: when you click a *.mcr file in\nWindows Explorer)";
             checked <=> root.auto-play-shell-open;
@@ -265,7 +270,7 @@ export component SettingsForm inherits DialogWindow {
         WinCheckBox {
             x: 75px;
             y: 100px;
-            width: 310px;
+            width: 372px;
             height: 30px;
             text: "Automatically close Macro Recorder after running a macro\nthat was auto-started as described above";
             checked <=> root.auto-close-shell-open;
@@ -353,7 +358,7 @@ export component SettingsForm inherits DialogWindow {
             rb-clicks-only := WinRadioML {
                 x: 42px;
                 y: 19px;
-                width: 220px;
+                width: 240px;
                 height: 30px;
                 text: "Record mouse clicks only (recommended\nto record fast resource-intensive scripts)";
                 checked: !root.record-mouse-moves;
@@ -367,7 +372,7 @@ export component SettingsForm inherits DialogWindow {
             rb-moves-also := WinRadioML {
                 x: 42px;
                 y: 55px;
-                width: 220px;
+                width: 240px;
                 height: 30px;
                 text: "Record mouse movement also\n(recommended for tutorials, presentations)";
                 checked: root.record-mouse-moves;
@@ -381,7 +386,7 @@ export component SettingsForm inherits DialogWindow {
             WinCheckBox {
                 x: 42px;
                 y: 91px;
-                width: 230px;
+                width: 260px;
                 text: "Record inverted mouse buttons (for lefties)";
                 checked <=> root.inverted-mouse;
                 enabled: root.enable-mouse-rec;
@@ -399,7 +404,7 @@ export component SettingsForm inherits DialogWindow {
                 WinCheckBox {
                     x: 9px;
                     y: 19px;
-                    width: 229px;
+                    width: 236px;
                     height: 30px;
                     text: "Record window-relative mouse coordinates\n(\"SMART-Rec\")";
                     checked <=> root.record-mouse-relative-coords;
@@ -408,7 +413,7 @@ export component SettingsForm inherits DialogWindow {
                 WinCheckBox {
                     x: 9px;
                     y: 55px;
-                    width: 229px;
+                    width: 236px;
                     height: 30px;
                     text: "Record offsets to previous mouse positions\ninstead of recording coordinates";
                     checked <=> root.record-mouse-offsets;
@@ -475,7 +480,7 @@ export component SettingsForm inherits DialogWindow {
             WinCheckBox {
                 x: 65px;
                 y: 68px;
-                width: 320px;
+                width: 340px;
                 text: "Ignore timeouts entirely (superfast, but NOT recommended)";
                 checked <=> root.playback-ignore-timeouts;
             }
@@ -576,7 +581,7 @@ export component SettingsForm inherits DialogWindow {
         Text {
             x: 59px;
             y: 21px;
-            width: 342px;
+            width: 400px;
             text: "These keyboard shortcuts are \"system-wide\". This means they are fired\neven if Macro Recorder is not the foreground window.";
             color: #000000;
             wrap: word-wrap;

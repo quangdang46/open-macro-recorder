@@ -44,7 +44,7 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
     Text {
         x: 12px;
         y: 9px;
-        width: 220px;
+        width: 285px;
         text: "Use this form to set the timeouts for the delay\nevents in the selection to the specified value.";
         color: #000000;
         wrap: word-wrap;
@@ -71,7 +71,7 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
     rb-all := WinRadioML {
         x: 15px;
         y: 111px;
-        width: 277px;
+        width: 282px;
         text: "Reset all delays in the selection to the value specified";
         checked: root.mode == 0;
         tab-stop: root.mode == 0;
@@ -82,7 +82,7 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
     rb-not-less := WinRadioML {
         x: 15px;
         y: 134px;
-        width: 257px;
+        width: 282px;
         height: 30px;
         text: "Make delays NOT LESS than the specified value\n(i.e. only lesser timeouts will be affected)";
         checked: root.mode == 1;
