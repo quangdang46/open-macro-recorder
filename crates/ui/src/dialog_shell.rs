@@ -2406,9 +2406,10 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
 // Misc dialogs
 // ===========================================================================
 
-/// `SettingsForm` — load, OK commits through `save_settings_form`
-/// (hotkey conflicts keep the dialog open with the specified message), then
-/// settings are persisted and pushed into the recorder.
+/// `SettingsForm` — load, OK commits + persists a candidate copy
+/// (hotkey conflicts / save failures keep the dialog open with the
+/// specified message and leave the live settings untouched), then the
+/// persisted settings replace the live copy and push into the recorder.
 fn open_settings_dialog(ctx: &ShellCtx) {
     // `settingsToolStripMenuItem_Click` wraps `SettingsForm.ShowDialog`
     // in `UnregisterHotKeys()`/`RegisterHotKeys()` too.
@@ -2448,35 +2449,38 @@ fn open_settings_dialog(ctx: &ShellCtx) {
                 // flag latches and mains stay dead forever. The
                 // conflict arm keeps the dialog open → still suspended.
                 let committed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let result = {
-                        let mut state = ctx2.state.borrow_mut();
-                        dialogs_misc::save_settings_form(&f, state.settings_mut())
-                    };
+                    // Commit into a candidate copy and persist THAT:
+                    // applying to the live settings first meant a
+                    // failed save followed by Cancel still kept (and
+                    // later persisted) the unconfirmed edits, hotkeys
+                    // included. Only a persisted candidate replaces
+                    // the live settings + recorder copy.
+                    let draft = dialogs_misc::settings_draft_from_form(&f);
+                    let mut candidate = ctx2.state.borrow().settings().clone();
+                    let result =
+                        draft.commit_and_persist(&mut candidate, |s| eng::save_settings(s));
                     match result {
                         Ok(()) => {
+                            *ctx2.state.borrow_mut().settings_mut() = candidate;
                             sync_settings(&ctx2);
-                            match ctx2.recorder.save_settings() {
-                                Ok(()) => {
-                                    let _ = f.hide();
-                                    true
-                                }
-                                Err(e) => {
-                                    // U6: do not close as if saved —
-                                    // keep the dialog open (hotkeys
-                                    // stay suspended, like the
-                                    // conflict arm) so OK can retry.
-                                    notify_user_titled(
-                                        &format!(
-                                            "Could not save settings: {e}\n\n\
-                                             Fix the problem and press OK to try again."
-                                        ),
-                                        "Error",
-                                    );
-                                    false
-                                }
-                            }
+                            let _ = f.hide();
+                            true
                         }
-                        Err(conflict) => {
+                        Err(dialogs_misc::SettingsCommitError::Persist(e)) => {
+                            // U6: do not close as if saved —
+                            // keep the dialog open (hotkeys
+                            // stay suspended, like the
+                            // conflict arm) so OK can retry.
+                            notify_user_titled(
+                                &format!(
+                                    "Could not save settings: {e}\n\n\
+                                     Fix the problem and press OK to try again."
+                                ),
+                                "Error",
+                            );
+                            false
+                        }
+                        Err(dialogs_misc::SettingsCommitError::Conflict(conflict)) => {
                             // C# shows conflict.message and keeps the dialog open.
                             notify_user_titled(conflict.message, "Error");
                             false

@@ -284,6 +284,36 @@ impl SettingsDraft {
         draft.apply_to_settings(settings);
         Ok(())
     }
+
+    /// `btnOK_Click` + persist as one step: validate, apply, then run
+    /// `persist` on the result. A persist failure rolls `settings`
+    /// back to its pre-OK state — the shell keeps the dialog open for
+    /// a retry, and a Cancel after the failed save must not silently
+    /// keep (and later persist) edits the user never confirmed.
+    pub fn commit_and_persist(
+        &self,
+        settings: &mut Settings,
+        persist: impl FnOnce(&Settings) -> std::io::Result<()>,
+    ) -> Result<(), SettingsCommitError> {
+        let snapshot = settings.clone();
+        self.commit(settings)
+            .map_err(SettingsCommitError::Conflict)?;
+        if let Err(e) = persist(settings) {
+            *settings = snapshot;
+            return Err(SettingsCommitError::Persist(e));
+        }
+        Ok(())
+    }
+}
+
+/// Why a Settings OK did not take effect; the dialog stays open in
+/// both cases and the live settings are untouched.
+#[derive(Debug)]
+pub enum SettingsCommitError {
+    /// Hotkey conflict / invalid number — verbatim MessageBox text.
+    Conflict(HotkeyConflict),
+    /// Persisting the committed settings failed (rolled back).
+    Persist(std::io::Error),
 }
 
 /// `Settings.PlaybackSpeed -> trackBar1.Value` (`10 - speed`), clamped to
@@ -1476,6 +1506,30 @@ mod tests {
             s.pause_play_key_mod,
             HotkeyModifiers::CONTROL | HotkeyModifiers::SHIFT
         );
+    }
+
+    /// Dialog-flow audit probe: Settings OK whose persist step fails
+    /// keeps the dialog open; pressing Cancel afterwards must leave
+    /// the live settings untouched (not silently apply the edit).
+    #[test]
+    fn settings_commit_persist_failure_rolls_back() {
+        let mut s = Settings::default();
+        let before = serde_json::to_string(&s).unwrap();
+        let mut d = SettingsDraft::from_settings(&s);
+        d.spy_mode = !d.spy_mode;
+        d.number_of_playbacks_text = "42".to_string();
+        let result = d.commit_and_persist(&mut s, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "read-only",
+            ))
+        });
+        assert!(matches!(result, Err(SettingsCommitError::Persist(_))));
+        assert_eq!(serde_json::to_string(&s).unwrap(), before);
+        // Retry with a working persist applies the same draft.
+        d.commit_and_persist(&mut s, |_| Ok(())).unwrap();
+        assert_eq!(s.number_of_playbacks, 42);
+        assert_ne!(serde_json::to_string(&s).unwrap(), before);
     }
 
     // ---------------- PromptForm -----------------------------------------
