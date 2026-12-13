@@ -828,12 +828,10 @@ impl PlatformHost for MacosHost {
     /// C# concatenated args into a shell string; .NET splits it quote-aware.
     fn open_file(&self, path: &str, arguments: &str, _run_as_admin: bool) {
         let mut cmd = Command::new("/usr/bin/open");
-        cmd.arg(path);
-        // cross-platform design `OpenFile` -> `Run("/usr/bin/open", Quote(file) + " " + args)`
-        // -> `ProcessStartInfo.Arguments`: .NET on Unix splits the string
-        // itself, honouring double quotes — `split_whitespace` would break
-        // arguments containing spaces.
-        cmd.args(crate::backends::split_arguments(arguments));
+        // Arguments go after `--args` so they reach the opened
+        // application's argv; appended bare, `open` would treat
+        // each as another file to open (see `macos_open_file_argv`).
+        cmd.args(crate::backends::macos_open_file_argv(path, arguments));
         // cross-platform design `Run` does `WaitForExit(5000)` — a bare `spawn()` drop
         // leaves `open` unreaped (zombie) and skips the bounded wait.
         let _ = output_with_timeout(cmd, Duration::from_secs(5));

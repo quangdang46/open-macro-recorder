@@ -294,6 +294,13 @@ fn first_palette_child(win: &ui::MainWindow, spec: i32) -> i32 {
 }
 
 fn main() -> ExitCode {
+    // Linux clipboard-serve helper subprocess: own the X11
+    // selection so SET CLIPBOARD survives this process exiting.
+    // Must run before the single-instance lock / any GUI setup.
+    if let Some(code) = eng::backends::run_clipboard_helper_if_requested() {
+        return ExitCode::from(code as u8);
+    }
+    eng::backends::register_clipboard_helper();
     // Linux fallback-prompt helper subprocess (no zenity/portal for
     // rfd): show the prompt and exit before the single-instance lock
     // the parent process already holds. See `fallback_prompt`.

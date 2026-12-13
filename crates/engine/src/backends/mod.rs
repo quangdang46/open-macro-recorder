@@ -48,9 +48,20 @@ pub use headless::HeadlessHost;
 #[cfg(target_os = "linux")]
 pub use linux::{
     classify_linux_session, linux_session, linux_session_diagnostic,
-    linux_x11_primary_working_area, linux_x11_set_modal_dialog, LinuxHost, LinuxInputRecorder,
-    LinuxRecordedEvent, LinuxSession,
+    linux_x11_primary_working_area, linux_x11_set_modal_dialog, register_clipboard_helper,
+    run_clipboard_helper_if_requested, LinuxHost, LinuxInputRecorder, LinuxRecordedEvent,
+    LinuxSession,
 };
+/// Non-Linux stub: the system clipboard persists after process exit
+/// there (Windows/macOS), so no helper process is needed. Binaries
+/// call both unconditionally at startup.
+#[cfg(not(target_os = "linux"))]
+pub fn register_clipboard_helper() {}
+/// Non-Linux stub for [`register_clipboard_helper`]'s counterpart.
+#[cfg(not(target_os = "linux"))]
+pub fn run_clipboard_helper_if_requested() -> Option<i32> {
+    None
+}
 #[cfg(target_os = "linux")]
 pub use linux_wayland_capture::{PortalScreenCaptureState, PortalScreenCaptureStatus};
 #[cfg(target_os = "linux")]
@@ -160,6 +171,26 @@ pub(crate) fn split_arguments(args: &str) -> Vec<String> {
     out
 }
 
+/// Argv for macOS `OPEN FILE` (`/usr/bin/open`): the macro's
+/// arguments must follow `--args`, which passes them to the opened
+/// application's `argv`. Without it `open` treats each argument as
+/// another file/URL to open — `OPEN FILE Foo.app : --flag` tried to
+/// open a file literally named `--flag` (silently, since the launch
+/// result is swallowed) and Foo never saw the flag, unlike the
+/// Windows `ShellExecuteW` parameters and the Linux direct-exec
+/// forwarding. Pure and compiled everywhere so it is unit-testable
+/// off-macOS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn macos_open_file_argv(path: &str, arguments: &str) -> Vec<String> {
+    let args = split_arguments(arguments);
+    let mut argv = vec![path.to_string()];
+    if !args.is_empty() {
+        argv.push("--args".to_string());
+        argv.extend(args);
+    }
+    argv
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +203,24 @@ mod tests {
     fn playback_host_is_not_stopped_by_default() {
         let host = create_playback_host();
         assert!(!host.is_stopped());
+    }
+
+    #[test]
+    fn macos_open_file_argv_forwards_arguments_after_args_flag() {
+        // Regression: arguments used to be appended bare, so `open`
+        // treated them as extra files to open and the target app
+        // never received them.
+        assert_eq!(
+            macos_open_file_argv("/Applications/Foo.app", "--flag \"a b\""),
+            vec!["/Applications/Foo.app", "--args", "--flag", "a b"]
+        );
+        assert_eq!(
+            macos_open_file_argv("/tmp/notes.txt", ""),
+            vec!["/tmp/notes.txt"]
+        );
+        assert_eq!(
+            macos_open_file_argv("/tmp/notes.txt", "   "),
+            vec!["/tmp/notes.txt"]
+        );
     }
 }

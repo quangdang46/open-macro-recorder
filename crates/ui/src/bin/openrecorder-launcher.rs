@@ -208,6 +208,12 @@ impl LauncherState {
 }
 
 fn main() -> ExitCode {
+    // Linux clipboard-serve helper subprocess — see the recorder's
+    // `main` and `register_clipboard_helper`.
+    if let Some(code) = openrecorder_engine::backends::run_clipboard_helper_if_requested() {
+        return ExitCode::from(code as u8);
+    }
+    openrecorder_engine::backends::register_clipboard_helper();
     // Linux fallback-prompt helper subprocess — see the recorder's
     // `main` and `openrecorder_ui::fallback_prompt`.
     if let Some(code) = openrecorder_ui::fallback_prompt::run_helper_if_requested() {

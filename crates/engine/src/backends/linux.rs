@@ -40,8 +40,8 @@
 //! stay ungrabbed, mirroring Win32 `BlockInput` letting `SendInput`
 //! through while physical input is blocked.
 
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use x11rb::connection::Connection as _;
@@ -61,6 +61,104 @@ use super::screen_iface::capture_rect_within_limits;
 use crate::host::{InputWatch, PlatformHost, ScreenCapture, ScreenCaptureRgb24};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
+/// Env flag that turns a fresh copy of one of our own binaries into
+/// the clipboard-serve helper (see [`register_clipboard_helper`]).
+const CLIPBOARD_SERVE_ENV: &str = "OPENRECORDER_CLIPBOARD_SERVE";
+/// Set by [`register_clipboard_helper`] in binaries whose `main`
+/// checks [`run_clipboard_helper_if_requested`] first. The gate
+/// matters: without it, spawning `current_exe` from a test harness
+/// or an embedding application would re-run that program instead
+/// of serving the clipboard.
+static CLIPBOARD_HELPER_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// Opt this binary into persistent X11 clipboard writes: call once
+/// at startup (after [`run_clipboard_helper_if_requested`]).
+///
+/// On X11 the selection owner must stay alive to serve paste
+/// requests, so text set by a short-lived process — a `--play`
+/// run, a compiled macro, the GUI after it exits — vanished the
+/// moment the process ended, unlike Windows/macOS where the
+/// system clipboard persists. With registration, clipboard writes
+/// are handed to a detached helper copy of this binary that owns
+/// the selection until another application copies something (the
+/// `xclip` model); without it, writes stay in-process as before.
+pub fn register_clipboard_helper() {
+    CLIPBOARD_HELPER_REGISTERED.store(true, Ordering::SeqCst);
+}
+
+/// Helper-mode entry: if [`CLIPBOARD_SERVE_ENV`] is set, read the
+/// text to serve from stdin, own the X11 selection with it, print
+/// `ready` once ownership is taken (the parent waits for that
+/// before reporting the write done, so a following paste/read in
+/// the same macro sees the new text), then serve until another
+/// owner replaces us and exit. Returns `None` in normal runs.
+pub fn run_clipboard_helper_if_requested() -> Option<i32> {
+    if std::env::var_os(CLIPBOARD_SERVE_ENV).is_none() {
+        return None;
+    }
+    Some(serve_clipboard_helper())
+}
+
+fn serve_clipboard_helper() -> i32 {
+    use arboard::SetExtLinux as _;
+    use std::io::{Read as _, Write as _};
+    let mut text = String::new();
+    if std::io::stdin().read_to_string(&mut text).is_err() {
+        return 1;
+    }
+    let Ok(mut clipboard) = arboard::Clipboard::new() else {
+        return 1;
+    };
+    if clipboard.set_text(text.clone()).is_err() {
+        return 1;
+    }
+    let mut stdout = std::io::stdout().lock();
+    if writeln!(stdout, "ready")
+        .and_then(|_| stdout.flush())
+        .is_err()
+    {
+        return 1;
+    }
+    drop(stdout);
+    // Watchdog: arboard's unbounded `wait` below never notices
+    // the X server going away (logout, Xvfb teardown), which
+    // would leak the helper forever. Poll with a second
+    // connection; a dead display or a selection that no longer
+    // holds our text ends the process. (An empty selection may
+    // read as an error on some owners — that alone is not death
+    // while the display still answers.)
+    {
+        let text = text.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            // Display liveness first: arboard connects lazily, so
+            // its errors cannot tell a dead X server from an
+            // empty selection.
+            if x11rb::connect(None).is_err() {
+                std::process::exit(0);
+            }
+            let Ok(mut probe) = arboard::Clipboard::new() else {
+                std::process::exit(0);
+            };
+            match probe.get_text() {
+                Ok(current) if current == text => {}
+                Ok(_) => std::process::exit(0),
+                Err(_) if !text.is_empty() => std::process::exit(0),
+                Err(_) => {}
+            }
+        });
+    }
+    // Re-own with `wait`: blocks serving paste requests until
+    // the selection is replaced (or cleared by another owner),
+    // which is exactly the helper's lifetime. The brief re-own
+    // gap after the first set is unobservable in practice — the
+    // parent only proceeds once `ready` was printed.
+    match clipboard.set().wait().text(text) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
 pub struct LinuxHost {
     /// Process scan / open-url / open-file / tick clock.
     inner: HeadlessHost,
@@ -72,6 +170,15 @@ pub struct LinuxHost {
     /// on X11 the selection owner must stay connected or the copied
     /// text vanishes with it.
     clipboard: Mutex<Option<Option<arboard::Clipboard>>>,
+    /// Pids of live clipboard-serve helpers spawned by this host
+    /// (see [`register_clipboard_helper`]). A reaper thread per
+    /// helper removes its pid on exit; `clipboard_clear` kills any
+    /// still serving so cleared text cannot come back.
+    clipboard_helper_pids: Arc<Mutex<Vec<i32>>>,
+    /// A helper spawn already failed (no display, fork limits):
+    /// stop paying a process spawn per clipboard write and stay
+    /// in-process for this host's lifetime.
+    clipboard_helper_failed: AtomicBool,
     /// Lazily-connected x11rb connection for screen capture, cached
     /// like `enigo` (outer `None` = not tried, `Some(None)` = tried
     /// and unavailable). Kept separate from enigo's connection:
@@ -123,6 +230,8 @@ impl LinuxHost {
             inner: HeadlessHost::new_without_backend_warning(),
             enigo: Mutex::new(None),
             clipboard: Mutex::new(None),
+            clipboard_helper_pids: Arc::new(Mutex::new(Vec::new())),
+            clipboard_helper_failed: AtomicBool::new(false),
             x11: Mutex::new(None),
             wheel_residual: Mutex::new((0, 0)),
             hotkeys: Mutex::new(None),
@@ -166,6 +275,105 @@ impl LinuxHost {
             });
         }
         slot.as_mut().and_then(|o| o.as_mut()).map(f)
+    }
+
+    /// Hand `text` to a detached clipboard-serve helper so it
+    /// survives this process exiting (X11 selection ownership).
+    /// `false` when no helper is registered, a previous spawn
+    /// failed, or this spawn did not report `ready` in time — the
+    /// caller then falls back to the in-process write, which is
+    /// exactly the old behaviour, never worse.
+    fn spawn_clipboard_helper(&self, text: &str) -> bool {
+        use std::io::{BufRead as _, Write as _};
+        use std::os::unix::process::CommandExt as _;
+        if !CLIPBOARD_HELPER_REGISTERED.load(Ordering::SeqCst)
+            || self.clipboard_helper_failed.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        let spawned = (|| -> Option<std::process::Child> {
+            let exe = std::env::current_exe().ok()?;
+            let mut cmd = std::process::Command::new(exe);
+            cmd.env(CLIPBOARD_SERVE_ENV, "1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            // Own session: a terminal Ctrl-C / SIGHUP aimed at the
+            // macro process must not take the clipboard with it.
+            // SAFETY: setsid in the forked child before exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+            cmd.spawn().ok()
+        })();
+        let Some(mut child) = spawned else {
+            self.clipboard_helper_failed.store(true, Ordering::SeqCst);
+            return false;
+        };
+        let pid = child.id() as i32;
+        // Feed the text off-thread: it can exceed the pipe buffer,
+        // and the helper only sets the selection after stdin EOF.
+        if let Some(mut stdin) = child.stdin.take() {
+            let bytes = text.as_bytes().to_vec();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&bytes);
+            });
+        }
+        // Wait (bounded) for the helper to own the selection, so
+        // the write is ordered before the macro's next command.
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        if let Some(stdout) = child.stdout.take() {
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                let ready = std::io::BufReader::new(stdout).read_line(&mut line).is_ok()
+                    && line.trim() == "ready";
+                let _ = tx.send(ready);
+            });
+        }
+        let ready = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or(false);
+        if !ready {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.clipboard_helper_failed.store(true, Ordering::SeqCst);
+            return false;
+        }
+        self.clipboard_helper_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(pid);
+        // Reap on exit (ownership replaced) so helpers never pile
+        // up as zombies in a long-lived GUI process.
+        let pids = Arc::clone(&self.clipboard_helper_pids);
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            pids.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|&p| p != pid);
+        });
+        true
+    }
+
+    /// Kill any helpers still serving, so a clear (or a fallback
+    /// in-process write after a failed spawn) cannot be undone by
+    /// a helper re-serving the old text.
+    fn kill_clipboard_helpers(&self) {
+        let pids: Vec<i32> = self
+            .clipboard_helper_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for pid in pids {
+            // SAFETY: plain kill(2) on a pid we spawned.
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
     }
 
     fn with_x11<T>(&self, f: impl FnOnce(&X11Capture) -> T) -> Option<T> {
@@ -3645,6 +3853,12 @@ impl PlatformHost for LinuxHost {
             self.portal_clipboard_set_text(text);
             return;
         }
+        // Helper first: its selection survives this process. The
+        // new helper taking ownership makes any previous helper
+        // exit on its own. In-process fallback is the old path.
+        if self.spawn_clipboard_helper(text) {
+            return;
+        }
         self.with_clipboard(|c| {
             let _ = c.set_text(text.to_owned());
         });
@@ -3654,6 +3868,14 @@ impl PlatformHost for LinuxHost {
             self.portal_clipboard_clear();
             return;
         }
+        // An empty-text helper replaces the old owner and keeps a
+        // clipboard manager from restoring the previous content
+        // when this process exits. If no helper can run, kill any
+        // serving helper first so its text cannot come back.
+        if self.spawn_clipboard_helper("") {
+            return;
+        }
+        self.kill_clipboard_helpers();
         self.with_clipboard(|c| {
             let _ = c.clear();
         });
@@ -3661,6 +3883,9 @@ impl PlatformHost for LinuxHost {
     fn clipboard_try_set_text(&self, text: &str) -> bool {
         if portal_enabled() {
             return self.portal_clipboard_set_text(text);
+        }
+        if self.spawn_clipboard_helper(text) {
+            return true;
         }
         self.with_clipboard(|c| c.set_text(text.to_owned()).is_ok())
             .unwrap_or(false)

@@ -148,6 +148,15 @@ fn run(self_bytes: Result<Vec<u8>>) -> Result<i32> {
 }
 
 fn main() -> ExitCode {
+    // Linux clipboard-serve helper subprocess: a compiled macro
+    // that ends with SET CLIPBOARD must leave the text pasteable
+    // after it exits (X11 selection ownership). Checked before
+    // the payload is even read; the env flag is only ever set by
+    // our own clipboard write path.
+    if let Some(code) = openrecorder_engine::backends::run_clipboard_helper_if_requested() {
+        return ExitCode::from(code as u8);
+    }
+    openrecorder_engine::backends::register_clipboard_helper();
     // Keep `RUNNER_TEMPLATE_MARKER` bytes in this binary's image:
     // `openrecorder-compile` requires them when validating a `--runner`
     // template (the analogue of the specified
