@@ -943,6 +943,7 @@ pub enum NativeMessageResult {
 /// 0x30, `MB_ICONINFORMATION` 0x40; `MB_OK`/`MB_DEFBUTTON1` are 0,
 /// matching the specified `MessageBoxDefaultButton.Button1` default).
 /// Pure so the mapping is unit-testable off Windows.
+#[cfg(any(windows, test))]
 fn windows_message_box_style(icon: NativeMessageIcon, buttons: NativeMessageButtons) -> u32 {
     let icon_bits = match icon {
         NativeMessageIcon::None => 0,
@@ -963,6 +964,7 @@ fn windows_message_box_style(icon: NativeMessageIcon, buttons: NativeMessageButt
 /// (`IDOK` 1, `IDCANCEL` 2, `IDYES` 6, `IDNO` 7). Anything else
 /// (0 = failure, e.g. no desktop) maps to `Cancel`, the safe
 /// non-affirmative answer for every routed prompt.
+#[cfg(any(windows, test))]
 fn native_message_result_from_id(id: i32) -> NativeMessageResult {
     match id {
         1 => NativeMessageResult::Ok,

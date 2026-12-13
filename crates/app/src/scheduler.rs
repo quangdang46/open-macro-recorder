@@ -111,7 +111,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use chrono::{
-    DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, Offset, Timelike, Utc,
+    DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, Timelike, Utc,
 };
 use serde::{Deserialize, Serialize};
 
