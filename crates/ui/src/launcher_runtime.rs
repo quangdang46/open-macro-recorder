@@ -742,7 +742,7 @@ impl LauncherRuntime {
 
     // ---------------- replay ----------------------------------------------
 
-    /// `btnPlay_Click` / hotkey press / double-click Play — replay the
+    /// `btnPlay_Click` / hotkey press — replay the
     /// entry at `index` (the selected row). Returns false when the entry
     /// is empty, its macro file is missing (`File.Exists` gate), another
     /// replay is running, or the `.mcr` fails to parse.
@@ -1506,7 +1506,7 @@ impl Inner {
     /// load .mcr -> play -> (Finished) dispose + RegisterAllHotkeys.
     fn replay(&self, index: usize, entry: &crate::launcher::HotkeyEntry) -> bool {
         // `Replay` gates ONLY on `File.Exists(Macropath)` — an empty
-        // hotkey chord doesn't block the Play button / double-click path.
+        // hotkey chord doesn't block the Play button path.
         if !entry.macro_file_exists() {
             return false;
         }

@@ -413,14 +413,36 @@ export component LauncherWindow inherits DialogWindow {
                 content-height: listview.content-h;
 
                 // `lstHotKeys.DoubleClick` is a control-level event —
-                // double-clicking empty space below the last row still
-                // opens the editor. This area sits BEHIND the rows so
-                // only clicks no row claimed reach it.
+                // it fires on empty space below the last row too, but
+                // the click portion deselects first, so the handler's
+                // `IsListEmpty` guard makes it a no-op there. This area
+                // sits BEHIND the rows so only clicks no row claimed
+                // reach it.
                 TouchArea {
                     x: 0px;
                     y: 0px;
                     width: listview.list-w;
                     height: max(listview.content-h, parent.height);
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down
+                            && ev.button == PointerEventButton.left) {
+                            // Clicking empty client area focuses the
+                            // list and — like WM_LBUTTONDOWN outside
+                            // any item — collapses the selection
+                            // UNLESS Ctrl/Shift is held.
+                            // `selection-changed(-1)` is the
+                            // empty-area sentinel: Rust clears the
+                            // selection and the anchor (same contract
+                            // as command_list.slint). Without this,
+                            // Play kept replaying the stale selection
+                            // and an empty-area double-click opened
+                            // the editor on it.
+                            list-fs.focus();
+                            if (!ev.modifiers.control && !ev.modifiers.shift) {
+                                root.selection-changed(-1, false, false);
+                            }
+                        }
+                    }
                     double-clicked => {
                         root.edit-requested(-1);
                     }

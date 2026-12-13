@@ -14,9 +14,9 @@
 //!   registry value, default **true**) and suppresses it when the first
 //!   command-line arg is `nominimize` (`Program.Main` checks
 //!   `GetCommandLineArgs()[1]`).
-//! - `btnPlay`/`lstHotKeys_DoubleClick`/hotkey press all funnel into
-//!   `MacroHotkey.Replay`: `File.Exists(path)` gate, unregister all,
-//!   play, dispose, re-register.
+//! - `btnPlay`/hotkey press funnel into `MacroHotkey.Replay`:
+//!   `File.Exists(path)` gate, unregister all, play, dispose,
+//!   re-register. (`lstHotKeys_DoubleClick` opens the editor.)
 //!
 //! internal notes (see docs/internal design notes):
 //! - Registry `HKCU\Software\OpenMacroRecorder` `Hotkey{n}*` values

@@ -1269,47 +1269,73 @@ fn selection_changed(
     shift: bool,
 ) {
     let mut st = state.borrow_mut();
-    // Negative row ids are ignored — `max(0)` would silently select row 0.
+    let (selection, anchor) =
+        click_selection(&st.view_order, &st.selection, st.anchor, row, ctrl, shift);
+    st.selection = selection;
+    st.anchor = anchor;
+    st.refresh_rows(window);
+}
+
+/// Pure click-selection transition for [`selection_changed`] — split
+/// out for unit tests. `row` is the VIEW position clicked; `-1` is the
+/// empty-area sentinel (a plain left-down below the last row, filtered
+/// for Ctrl/Shift Slint-side like `command_list.slint`).
+fn click_selection(
+    view_order: &[usize],
+    selection: &BTreeSet<usize>,
+    anchor: Option<usize>,
+    row: i32,
+    ctrl: bool,
+    shift: bool,
+) -> (BTreeSet<usize>, Option<usize>) {
+    // `-1` is the empty-area sentinel: a plain left-down below the
+    // last row collapses the selection and drops the anchor (the
+    // desktop UI `WM_LBUTTONDOWN` outside any item — same contract as
+    // the recorder's `command_list.slint`). Ctrl/Shift empty-area
+    // clicks keep the selection; they are filtered Slint-side, so
+    // this arm is defensive. Other negative ids are ignored —
+    // `max(0)` would silently select row 0.
+    if row == -1 {
+        return if ctrl || shift {
+            (selection.clone(), anchor)
+        } else {
+            (BTreeSet::new(), None)
+        };
+    }
     let Ok(row) = usize::try_from(row) else {
-        return;
+        return (selection.clone(), anchor);
     };
-    let Some(&idx) = st.view_order.get(row) else {
-        return;
+    let Some(&idx) = view_order.get(row) else {
+        return (selection.clone(), anchor);
     };
     if shift {
-        if let Some(anchor) = st.anchor {
+        if let Some(anchor_id) = anchor {
             // the desktop UI selects the contiguous VIEW range between the
             // anchor item and the clicked item — under a sort that is a
             // position range in `view_order`, not an entry-index range.
-            let anchor_pos = st.view_order.iter().position(|&e| e == anchor);
+            let anchor_pos = view_order.iter().position(|&e| e == anchor_id);
             match anchor_pos {
                 Some(ap) => {
-                    let clicked_pos = row;
-                    let (lo, hi) = if ap <= clicked_pos {
-                        (ap, clicked_pos)
-                    } else {
-                        (clicked_pos, ap)
-                    };
-                    let hi = hi.min(st.view_order.len().saturating_sub(1));
-                    st.selection = st.view_order[lo..=hi].iter().copied().collect();
+                    let (lo, hi) = if ap <= row { (ap, row) } else { (row, ap) };
+                    let hi = hi.min(view_order.len().saturating_sub(1));
+                    return (view_order[lo..=hi].iter().copied().collect(), anchor);
                 }
-                None => st.selection = BTreeSet::from([idx]),
+                None => return (BTreeSet::from([idx]), anchor),
             }
-        } else {
-            st.selection = BTreeSet::from([idx]);
         }
+        (BTreeSet::from([idx]), anchor)
     } else if ctrl {
         // the desktop UI Ctrl+click toggles selection WITHOUT moving the
         // anchor — a following Shift+click still ranges from the last
         // plain-clicked item.
-        if !st.selection.remove(&idx) {
-            st.selection.insert(idx);
+        let mut selection = selection.clone();
+        if !selection.remove(&idx) {
+            selection.insert(idx);
         }
+        (selection, anchor)
     } else {
-        st.selection = BTreeSet::from([idx]);
-        st.anchor = Some(idx);
+        (BTreeSet::from([idx]), Some(idx))
     }
-    st.refresh_rows(window);
 }
 
 /// `ListView` keyboard navigation (`lstHotKeys` has no KeyDown handler —
@@ -2196,7 +2222,7 @@ fn set_dock_icon() {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_delete_remap, row_entry, sorted_row_order, HotkeyEntry};
+    use super::{apply_delete_remap, click_selection, row_entry, sorted_row_order, HotkeyEntry};
     use openrecorder_ui::launcher_runtime::GHOST_ROW_ID_BASE;
     use std::collections::BTreeSet;
 
@@ -2433,5 +2459,35 @@ mod tests {
         // Macro column descending: z.mcr, m.mcr(ghost), a.mcr.
         let order = sorted_row_order(&entries, &ghosts, &view_order, &hidden, 1, false);
         assert_eq!(order, vec![0, ghost_id, 1]);
+    }
+
+    /// A plain click on the empty list area below the last row clears
+    /// the selection and the anchor (the desktop UI `ListView`
+    /// `WM_LBUTTONDOWN` outside any item) — otherwise Play keeps
+    /// replaying the stale selection and an empty-area double-click
+    /// opens the editor on it. Ctrl/Shift empty-area clicks keep the
+    /// selection, like the recorder's command list.
+    #[test]
+    fn empty_area_click_clears_selection() {
+        let view_order = vec![2, 0, 1];
+        let selection = BTreeSet::from([0, 2]);
+        let (sel, anchor) = click_selection(&view_order, &selection, Some(2), -1, false, false);
+        assert!(sel.is_empty());
+        assert_eq!(anchor, None);
+        // Ctrl/Shift are filtered Slint-side, but the transition must
+        // not clear if they ever arrive with the sentinel.
+        for (ctrl, shift) in [(true, false), (false, true)] {
+            let (sel, anchor) = click_selection(&view_order, &selection, Some(2), -1, ctrl, shift);
+            assert_eq!(sel, selection);
+            assert_eq!(anchor, Some(2));
+        }
+        // Row clicks still behave: plain replaces + anchors, Ctrl
+        // toggles without moving the anchor.
+        let (sel, anchor) = click_selection(&view_order, &selection, Some(2), 2, false, false);
+        assert_eq!(sel, BTreeSet::from([1]));
+        assert_eq!(anchor, Some(1));
+        let (sel, anchor) = click_selection(&view_order, &selection, Some(2), 0, true, false);
+        assert_eq!(sel, BTreeSet::from([0]));
+        assert_eq!(anchor, Some(2));
     }
 }
