@@ -112,7 +112,7 @@ impl RunnerPlaybackHost {
     /// `send` fail and every prompt fall back to the headless answers.
     pub(crate) fn new(prompt_tx: mpsc::Sender<RunnerPromptRequest>) -> Self {
         Self {
-            inner: eng::HeadlessHost::new(),
+            inner: eng::HeadlessHost::new_without_backend_warning(),
             prompt_tx: Some(prompt_tx),
         }
     }
@@ -122,7 +122,7 @@ impl RunnerPlaybackHost {
     #[cfg(test)]
     pub(crate) fn headless() -> Self {
         Self {
-            inner: eng::HeadlessHost::new(),
+            inner: eng::HeadlessHost::new_without_backend_warning(),
             prompt_tx: None,
         }
     }

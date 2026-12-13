@@ -266,7 +266,8 @@ pub enum PayloadSource {
 }
 
 /// Interpret raw file bytes as a runnable payload: compiled exe -> extract
-/// the appended section; anything else -> the bytes ARE the payload text.
+/// the appended section (an executable image with no embedded payload is
+/// an error, never raw text); anything else -> the bytes ARE the payload text.
 /// Non-exe bytes default to [`PayloadSource::RawMcrPack`]; callers that
 /// know the file name should refine to [`PayloadSource::RawMcr`] for a
 /// `.mcr` extension (see [`read_payload_file`]). The returned
@@ -290,6 +291,15 @@ pub fn payload_from_bytes(bytes: &[u8]) -> Result<(String, PayloadSource)> {
                 PayloadSource::CompiledExe,
             ));
         }
+        // An executable image WITHOUT an embedded payload is not a
+        // compiled macro (foreign exe, or a compiled exe whose payload
+        // was truncated/corrupted). Falling through to the raw-text
+        // path decoded the binary as macro text: unknown lines were
+        // skipped, so `openrecorder-run /bin/true` exited 0 silently
+        // having played nothing — and any command-looking string inside
+        // the binary would actually have been played. Fail like the
+        // bare runner does ("No embedded macro found.", exit 1).
+        bail!("No embedded macro found.");
     }
     Ok((
         eng::mcr::decode_csharp_bytes(bytes),
@@ -475,8 +485,11 @@ pub fn compile_commands(
             .unwrap_or(0)
     ));
     let tmp = std::path::PathBuf::from(tmp_name);
+    // Report the OUTPUT path on failure, not the internal tmp name —
+    // "cannot write /no/dir/out.exe.tmp.1234.abcd" sends users hunting
+    // for a file they never asked for.
     let write_result = std::fs::write(&tmp, &exe)
-        .with_context(|| format!("cannot write {}", tmp.display()))
+        .with_context(|| format!("cannot write {}", output.display()))
         .and_then(|()| {
             // The output must be directly executable (the specified `asm.Write`
             // produces a runnable .exe; on Unix the template's mode isn't
@@ -485,7 +498,7 @@ pub fn compile_commands(
             {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-                    .with_context(|| format!("cannot chmod {}", tmp.display()))?;
+                    .with_context(|| format!("cannot chmod {}", output.display()))?;
             }
             Ok(())
         });
@@ -928,7 +941,8 @@ fn play_payload_impl(
 /// other textual payloads keep [`PayloadSource::RawMcrPack`].
 pub fn read_payload_file(path: &Path) -> Result<(String, PayloadSource)> {
     let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let (text, source) = payload_from_bytes(&bytes)?;
+    let (text, source) =
+        payload_from_bytes(&bytes).with_context(|| format!("{}", path.display()))?;
     let source = match source {
         PayloadSource::RawMcrPack
             if path
@@ -1142,6 +1156,37 @@ mod tests {
         let (payload, source) = payload_from_bytes(text.as_bytes()).unwrap();
         assert_eq!(payload, text);
         assert_eq!(source, PayloadSource::RawMcrPack);
+    }
+
+    #[test]
+    fn payload_from_bytes_rejects_executable_without_payload() {
+        // A foreign exe (or a compiled exe with a truncated payload)
+        // must fail loudly, not decode as macro text: the raw-text
+        // fallback skipped every unknown line, so pointing the runner
+        // at the wrong binary exited 0 silently — and a command-looking
+        // string inside the binary would have been played.
+        for bytes in [
+            &b"MZ\x90\x00\x03\x00\x00\x00FAKE-PE"[..],
+            &b"\x7fELF\x02\x01\x01\x00FAKE-ELF"[..],
+            &b"\xcf\xfa\xed\xfeFAKE-MACHO"[..],
+        ] {
+            let err = payload_from_bytes(bytes).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("No embedded macro found."),
+                "{err:#}"
+            );
+        }
+        // Truncated compiled exe: magic present, length runs past EOF.
+        let mut trunc = b"\x7fELF".to_vec();
+        trunc.extend_from_slice(PAYLOAD_MAGIC);
+        trunc.extend_from_slice(&100u64.to_le_bytes());
+        trunc.extend_from_slice(b"DELAY : 5");
+        assert!(payload_from_bytes(&trunc).is_err());
+        // Plain text still falls back to the raw-text path.
+        assert_eq!(
+            payload_from_bytes(b"DELAY : 5\n").unwrap().1,
+            PayloadSource::RawMcrPack
+        );
     }
 
     #[test]
@@ -1437,6 +1482,13 @@ mod tests {
             PayloadSource::RawMcrPack
         );
         assert_eq!(read_payload_file(&upper).unwrap().1, PayloadSource::RawMcr);
+        // Foreign executable: error names the file and the cause.
+        let foreign = dir.join("foreign.exe");
+        std::fs::write(&foreign, b"\x7fELF\x02\x01\x01\x00FAKE").unwrap();
+        let err = read_payload_file(&foreign).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("foreign.exe"), "{msg}");
+        assert!(msg.contains("No embedded macro found."), "{msg}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

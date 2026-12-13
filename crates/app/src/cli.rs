@@ -320,7 +320,7 @@ fn play_text_headless_platform(
     // `host.IsStoppedFunc = () => engine.IsStopped`: the playback proxy
     // already ORs the engine stop flag, so a constant-false predicate gives
     // identical `is_stopped` semantics (same wiring as `play_payload`).
-    let mut playback_host = eng::HeadlessHost::new();
+    let mut playback_host = eng::HeadlessHost::new_without_backend_warning();
     playback_host.set_is_stopped_func(|| false);
 
     run_headless_playback(

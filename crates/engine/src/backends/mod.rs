@@ -119,7 +119,7 @@ pub fn create_playback_host() -> Box<dyn PlaybackHost> {
     // that doesn't install a func. The engine's PlaybackProxy ORs the
     // engine stop flag, so `false` is the correct default here; cli.rs and
     // app/lib.rs already install the same func as a workaround.
-    let mut host = HeadlessHost::new();
+    let mut host = HeadlessHost::new_without_backend_warning();
     host.set_is_stopped_func(|| false);
     Box::new(host)
 }
