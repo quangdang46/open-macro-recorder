@@ -436,7 +436,15 @@ impl MouseDraft {
         }) {
             return Err(DialogReject::Message("Enter a valid mouse event please"));
         }
-        let wheel_delta = if self.event_text == "Wheel" {
+        // Resolve the event first: equivalent forms the editable
+        // combo accepts (" Wheel ", the numeric discriminant "522",
+        // a comma list OR-ing to Wheel) must save the delta too —
+        // keying on the exact text "Wheel" silently kept the old
+        // delta for those. `HorizontalWheel` still keeps the old
+        // delta (the specified quirk).
+        let mouse_event_code = MouseEventCodes::from_event_name(&self.event_text)
+            .map_err(|_| DialogReject::InvalidNumber("Event"))?;
+        let wheel_delta = if mouse_event_code == MouseEventCodes::Wheel {
             parse_clamped(
                 &self.wheel_delta_text,
                 -WHEEL_DELTA_MAX,
@@ -489,8 +497,7 @@ impl MouseDraft {
             // numeric, which is an `OverflowException` the specified does NOT
             // catch (dialog crash) — rejecting is the closest
             // representable behavior.
-            mouse_event_code: MouseEventCodes::from_event_name(&self.event_text)
-                .map_err(|_| DialogReject::InvalidNumber("Event"))?,
+            mouse_event_code,
             wheel_delta,
             use_current_position_ignore_xy: self.use_current_coords,
             coordinates_mode,
@@ -1957,6 +1964,26 @@ mod tests {
         draft.apply(&mut cmd).unwrap();
         assert_eq!(cmd.wheel_delta, 7);
         assert_eq!(cmd.mouse_event_code, MouseEventCodes::HorizontalWheel);
+    }
+
+    #[test]
+    fn mouse_apply_wheel_delta_for_equivalent_wheel_event_forms() {
+        // The editable combo accepts forms that resolve to Wheel
+        // other than the exact text "Wheel" (surrounding spaces,
+        // the numeric discriminant); the delta box must still save
+        // for those instead of silently keeping the old delta.
+        for event_text in [" Wheel ", "522"] {
+            let mut cmd = MouseCommand {
+                wheel_delta: 7,
+                ..Default::default()
+            };
+            let mut draft = MouseDraft::load(&cmd).unwrap();
+            draft.event_text = event_text.to_string();
+            draft.wheel_delta_text = "4".to_string();
+            draft.apply(&mut cmd).unwrap();
+            assert_eq!(cmd.mouse_event_code, MouseEventCodes::Wheel);
+            assert_eq!(cmd.wheel_delta, 4, "event_text={event_text:?}");
+        }
     }
 
     #[test]

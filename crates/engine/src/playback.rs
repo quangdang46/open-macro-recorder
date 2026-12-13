@@ -598,6 +598,46 @@ impl Shared {
         }
     }
 
+    /// Shared `StopPlayback` cleanup for `stop()` and `finish_tail()`:
+    /// release the input block, the fixed modifiers and anything else
+    /// the macro still holds, THEN restore the pre-playback cursor
+    /// position. The cursor restore must come last: restoring it
+    /// while a mouse button is still held (stop/finish mid-drag)
+    /// warps the drag to the restore point, so the button release
+    /// drops/selects there instead of where the drag actually is.
+    fn cleanup_input_and_cursor(&self) {
+        let dont_restore = self
+            .settings_lock()
+            .dont_restore_mouse_position_after_playback
+            || self.dont_restore_mouse_position.load(Ordering::SeqCst);
+        let orig = *self
+            .orig_mouse_pos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // BlockInput(false) BEFORE the KeyUps/button releases — the
+        // releases must not be swallowed by the block itself.
+        // Unconditional — also clears a stale block.
+        self.quiet(|| {
+            self.host.block_input(false);
+        });
+        // Release any stuck modifiers. Shift is released as VK_RSHIFT
+        // (0xA1), not VK_LSHIFT (0xA0): `KeyboardCommand` remaps
+        // 16/160 to 161 before injecting, so 161 is the key actually
+        // held on every platform (Linux/macOS map 160/161 to distinct
+        // physical keys; releasing 160 left RSHIFT stuck there).
+        self.quiet(|| self.host.send_key(0xA2, KeyboardEventType::KeyUp)); // LCONTROL
+        self.quiet(|| self.host.send_key(0xA1, KeyboardEventType::KeyUp)); // RSHIFT (see above)
+        self.quiet(|| self.host.send_key(0xA4, KeyboardEventType::KeyUp)); // LMENU
+        // Anything else the macro still holds (RCONTROL, ordinary
+        // keys, a mid-drag mouse button) — see `HeldInput`.
+        self.release_held_input();
+        if let Some((x, y)) = orig {
+            if !dont_restore {
+                self.quiet(|| self.host.set_cursor_pos(x, y));
+            }
+        }
+    }
+
     fn number_of_playbacks(&self) -> i32 {
         self.settings_lock().number_of_playbacks
     }
@@ -773,47 +813,11 @@ impl Shared {
         }
         self.is_paused.store(false, Ordering::SeqCst);
 
-        let dont_restore = self
-            .settings_lock()
-            .dont_restore_mouse_position_after_playback
-            || self.dont_restore_mouse_position.load(Ordering::SeqCst);
-        let orig = *self
-            .orig_mouse_pos
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-
         // `StopPlayback`'s PauseOnMouse branch uninstalls the MOUSE
-        // HOOK (`SystemHook.UninstallHooks`), never the hotkeys — hotkeys
-        // live until `FormClosing`. cross-platform design approximated this as
-        // `UnregisterHotkeys()` in `Stop()`; this implementation's mouse poll
-        // already stops on `is_stopped`, so nothing is needed here and
-        // the hotkeys stay armed for hotkey-restart (H2).
-        if let Some((x, y)) = orig {
-            if !dont_restore {
-                self.quiet(|| self.host.set_cursor_pos(x, y));
-            }
-        }
-        // C# order: BlockInput(false) BEFORE the modifier KeyUps —
-        // `PlaybackForm.StopPlayback` releases the input block first so
-        // the KeyUp events are not swallowed by the block itself.
-        // Unconditional like C# — also clears a stale block.
-        self.quiet(|| {
-            self.host.block_input(false);
-        });
-        // Release any stuck modifiers. Shift is released as VK_RSHIFT
-        // (0xA1), not the VK_LSHIFT (0xA0) the C# `StopPlayback` names:
-        // `KeyboardCommand` remaps 16/160→161 before injecting (the
-        // specified SendKey quirk), so 161 is the key actually held on
-        // every platform — on Windows the backend's own 160→161 remap
-        // made the old 0xA0 release land on RSHIFT anyway, but the
-        // Linux/macOS backends map 160/161 to distinct physical keys,
-        // so releasing 160 left RSHIFT stuck after a stop/finish.
-        self.quiet(|| self.host.send_key(0xA2, KeyboardEventType::KeyUp)); // LCONTROL
-        self.quiet(|| self.host.send_key(0xA1, KeyboardEventType::KeyUp)); // RSHIFT (see above)
-        self.quiet(|| self.host.send_key(0xA4, KeyboardEventType::KeyUp)); // LMENU
-                                                                           // Anything else the macro still holds (RCONTROL, ordinary
-                                                                           // keys, a mid-drag mouse button) — see `HeldInput`.
-        self.release_held_input();
+        // HOOK, never the hotkeys — hotkeys live until form close;
+        // the mouse poll already stops on `is_stopped`, so nothing is
+        // needed here and the hotkeys stay armed for hotkey-restart.
+        self.cleanup_input_and_cursor();
 
         // If the worker already exited (e.g. paused when Stop was
         // called — including the pause-teardown window where
@@ -1296,32 +1300,9 @@ impl Shared {
 
         // `ProcessCommandChain` ends with `StopPlayback()` on NORMAL
         // completion too — cursor restore, modifier KeyUps and
-        // BlockInput(false) are not abort-only. (On the abort path `stop()`
-        // already ran them; repeating is idempotent.)
-        let dont_restore = self
-            .settings_lock()
-            .dont_restore_mouse_position_after_playback
-            || self.dont_restore_mouse_position.load(Ordering::SeqCst);
-        let orig = *self
-            .orig_mouse_pos
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((x, y)) = orig {
-            if !dont_restore {
-                self.quiet(|| self.host.set_cursor_pos(x, y));
-            }
-        }
-        // C# order: BlockInput(false) BEFORE the modifier KeyUps (same
-        // as `stop()` — the KeyUps must not be swallowed by the block).
-        // Unconditional like `StopPlayback`.
-        self.quiet(|| {
-            self.host.block_input(false);
-        });
-        self.quiet(|| self.host.send_key(0xA2, KeyboardEventType::KeyUp)); // LCONTROL
-        self.quiet(|| self.host.send_key(0xA1, KeyboardEventType::KeyUp)); // RSHIFT (KeyboardCommand injects shift as 161)
-        self.quiet(|| self.host.send_key(0xA4, KeyboardEventType::KeyUp)); // LMENU
-        // Anything else the macro still holds — see `HeldInput`.
-        self.release_held_input();
+        // BlockInput(false) are not abort-only. (On the abort path
+        // `stop()` already ran them; repeating is idempotent.)
+        self.cleanup_input_and_cursor();
         // `PlaybackForm` unregisters _hkAbort/_hkPause only in
         // FormClosing — after a finished run they stay live so the pause
         // hotkey can restart playback (`PauseResumePlayback` ->
@@ -2925,6 +2906,46 @@ mod tests {
             f.host.has_call("send_mouse_button:LeftButtonUp:0"),
             "stop mid-drag left the button held: {:?}",
             f.host.calls("send_mouse_button:")
+        );
+    }
+
+    #[test]
+    fn stop_mid_drag_releases_button_before_cursor_restore() {
+        // Aborting mid-drag must drop the button where the drag
+        // currently is, not after warping the cursor back to the
+        // pre-playback position (which would drop/select at the
+        // restore point).
+        use crate::primitives::MouseEventCodes;
+        let f = fixture(
+            settings(),
+            vec![
+                mouse(MouseEventCodes::LeftButtonDown),
+                sc(MouseCommand {
+                    mouse_x: 500,
+                    mouse_y: 400,
+                    mouse_event_code: MouseEventCodes::Move,
+                    ..MouseCommand::default()
+                }),
+                delay(60000),
+            ],
+        );
+        f.host.set_cursor((50, 60));
+        f.engine.start();
+        assert!(wait_for(|| f.host.has_call("set_cursor_pos:500:400"), 3000));
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        let log = f.host.calls("");
+        let up = log
+            .iter()
+            .position(|e| e == "send_mouse_button:LeftButtonUp:0")
+            .expect("held button released");
+        let restore = log
+            .iter()
+            .position(|e| e == "set_cursor_pos:50:60")
+            .expect("cursor restored");
+        assert!(
+            up < restore,
+            "button released after cursor restore: {log:?}"
         );
     }
 
