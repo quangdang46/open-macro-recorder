@@ -1528,7 +1528,7 @@ fn flood_fill_metafile(
             if alpha == 255 {
                 rgb24[d..d + 3].copy_from_slice(&color);
             } else if alpha > 0 {
-                blend_over(&mut rgb24[d..d + 3], color, alpha);
+                blend_over(&mut rgb24[d..d + 3], color, alpha, false);
             }
         }
     }
@@ -5294,6 +5294,7 @@ impl MetafileState {
             brush_org,
             miter_limit: self.dc.miter_limit,
             clip: self.effective_clip()?,
+            gamma: false,
         }))
     }
 
@@ -5417,6 +5418,7 @@ impl MetafileState {
             brush_org,
             miter_limit: self.dc.miter_limit,
             clip: self.effective_clip()?,
+            gamma: false,
         }))
     }
 
@@ -5448,6 +5450,7 @@ impl MetafileState {
             brush_org: (0, 0),
             miter_limit: self.dc.miter_limit,
             clip: self.effective_clip()?,
+            gamma: false,
         }))
     }
 
@@ -5509,6 +5512,7 @@ impl MetafileState {
             bk_mode: self.dc.bk_mode,
             miter_limit: self.dc.miter_limit,
             clip: self.effective_clip()?,
+            gamma: false,
         }))
     }
 }
@@ -6104,6 +6108,11 @@ struct MetafileShape {
     miter_limit: f64,
     /// Clip snapshot at record time (device coords).
     clip: Option<MetafileClip>,
+    /// EMF+ CompositingQuality gamma correction
+    /// (HighQuality/GammaCorrected) snapshot: alpha
+    /// blends in linear (gamma 2.2) space. Always false
+    /// for GDI shapes, which are opaque.
+    gamma: bool,
 }
 
 /// Flood-fill snapshot (EMR_EXTFLOODFILL / WMF
@@ -6923,6 +6932,9 @@ struct MetafileCanvas<'a> {
     ch: i64,
     /// Clip snapshot of the shape being rasterized.
     clip: Option<&'a MetafileClip>,
+    /// Gamma-corrected compositing for this shape (see
+    /// `MetafileShape::gamma`).
+    gamma: bool,
     /// Pixels already composited by this shape's alpha
     /// pen: a wide pen's overlapping stamps (and outline
     /// joints) cover a pixel once in GDI+, so the
@@ -6958,10 +6970,26 @@ struct MetafileCanvas<'a> {
 /// opaque canvas (CompositingMode.SourceOver, the GDI+
 /// default): `src*a/255 + dst*(255-a)/255` per channel,
 /// the non-premultiplied ARGB colour scaled by its alpha
-/// at composite time. Rounding is to nearest, as the
-/// AlphaBlend path does; GDI+'s exact rounding is
-/// unverified (DOC-20).
-fn blend_over(dst: &mut [u8], color: [u8; 3], alpha: u8) {
+/// at composite time. Under a gamma-correcting
+/// CompositingQuality (HighQuality/GammaCorrected,
+/// MS-EMFPLUS 2.1.1.6) the blend runs in linear space
+/// instead: both sRGB (gamma 2.2) channels are raised
+/// to 2.2, blended by the alpha, and taken back by
+/// 1/2.2 (Microsoft Learn, CompositingQuality).
+/// Rounding is to nearest, as the AlphaBlend path does;
+/// GDI+'s exact rounding is unverified (DOC-20).
+fn blend_over(dst: &mut [u8], color: [u8; 3], alpha: u8, gamma: bool) {
+    if gamma {
+        let a = alpha as f64 / 255.0;
+        for c in 0..3 {
+            let src = (color[c] as f64 / 255.0).powf(2.2);
+            let dst_lin = (dst[c] as f64 / 255.0).powf(2.2);
+            dst[c] = ((src * a + dst_lin * (1.0 - a)).powf(1.0 / 2.2) * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+        return;
+    }
     let a = alpha as u32;
     for c in 0..3 {
         dst[c] = ((color[c] as u32 * a + dst[c] as u32 * (255 - a) + 127) / 255) as u8;
@@ -7048,7 +7076,7 @@ impl MetafileCanvas<'_> {
                 self.rgb24[d + c] = apply_rop2(rop2, color[c], self.rgb24[d + c]);
             }
         } else if alpha > 0 {
-            blend_over(&mut self.rgb24[d..d + 3], color, alpha);
+            blend_over(&mut self.rgb24[d..d + 3], color, alpha, self.gamma);
         }
     }
 
@@ -7068,7 +7096,7 @@ impl MetafileCanvas<'_> {
             if alpha == 255 {
                 self.rgb24[d..d + 3].copy_from_slice(&color);
             } else if alpha > 0 {
-                blend_over(&mut self.rgb24[d..d + 3], color, alpha);
+                blend_over(&mut self.rgb24[d..d + 3], color, alpha, self.gamma);
             }
         }
     }
@@ -8549,6 +8577,7 @@ fn rasterize_metafile_shape(
         cw: canvas.2,
         ch: canvas.3,
         clip: shape.clip.as_ref(),
+        gamma: shape.gamma,
         pen_seen: HashSet::new(),
         join_cuts: Vec::new(),
         cap_cuts: Vec::new(),
@@ -11448,6 +11477,13 @@ struct EmfPlusGraphics {
     /// saved/restored with the graphics state. The default
     /// SourceOver (0) blends by the colour's alpha.
     compositing_copy: bool,
+    /// CompositingQuality gamma correction
+    /// (EmfPlusSetCompositingQuality HighQuality 3 /
+    /// GammaCorrected 4, MS-EMFPLUS 2.1.1.6): alpha
+    /// blends in linear (gamma 2.2) space. Default (1),
+    /// HighSpeed (2) and AssumeLinear (5) perform no
+    /// gamma correction, as does the unset state.
+    gamma_compositing: bool,
     /// InterpolationMode explicitly set by
     /// EmfPlusSetInterpolationMode, if any (MS-EMFPLUS
     /// 2.1.1.16): Default (0) is Bilinear, LowQuality
@@ -11486,6 +11522,7 @@ impl Default for EmfPlusGraphics {
             clip: None,
             origin: (0, 0),
             compositing_copy: false,
+            gamma_compositing: false,
             interpolation: None,
             pixel_offset: None,
         }
@@ -11927,6 +11964,7 @@ impl EmfPlusState {
             brush_org: self.graphics().origin,
             miter_limit: f64::INFINITY,
             clip: self.effective_clip(),
+            gamma: self.graphics().gamma_compositing,
         })
     }
 
@@ -16365,13 +16403,16 @@ impl EmfPlusState {
                 // 7-bit SmoothingMode over the A bit; the
                 // reserved X bits MUST be ignored) and
                 // DataSize MUST be 0, so any body bytes
-                // are malformed. Anti-alias, text
-                // hint/contrast and compositing quality
-                // are accepted inert (see the subset
-                // note); compositing mode (SourceOver 0 /
+                // are malformed. Anti-alias and text
+                // hint/contrast are accepted inert (see
+                // the subset note); compositing mode
+                // (SourceOver 0 /
                 // SourceCopy 1) is tracked, as it decides
                 // whether an alpha solid colour blends or
-                // overwrites, interpolation mode (0..=7)
+                // overwrites, compositing quality (1..=5)
+                // is tracked, as HighQuality (3) and
+                // GammaCorrected (4) blend alpha in linear
+                // (gamma 2.2) space, interpolation mode (0..=7)
                 // is tracked, as it decides DrawImage and
                 // texture sampling, and pixel offset mode
                 // (0..=4) is tracked, as the None family
@@ -16398,6 +16439,9 @@ impl EmfPlusState {
                     }
                     if kind == 0x4022 && flags & 0xFF <= 4 {
                         self.graphics_mut().pixel_offset = Some(flags as u32 & 0xFF);
+                    }
+                    if kind == 0x4024 && (1..=5).contains(&(flags & 0xFF)) {
+                        self.graphics_mut().gamma_compositing = matches!(flags & 0xFF, 3 | 4);
                     }
                 }
                 // EmfPlusSave (2.3.7.5) / EmfPlusRestore
@@ -16474,6 +16518,7 @@ impl EmfPlusState {
                         // A container inherits the
                         // compositing mode.
                         compositing_copy: self.graphics().compositing_copy,
+                        gamma_compositing: self.graphics().gamma_compositing,
                         interpolation: self.graphics().interpolation,
                         pixel_offset: self.graphics().pixel_offset,
                     };
@@ -16532,6 +16577,7 @@ impl EmfPlusState {
                     }
                     let level = EmfPlusGraphics {
                         compositing_copy: self.graphics().compositing_copy,
+                        gamma_compositing: self.graphics().gamma_compositing,
                         interpolation: self.graphics().interpolation,
                         pixel_offset: self.graphics().pixel_offset,
                         ..EmfPlusGraphics::default()
@@ -17134,10 +17180,11 @@ impl EmfPlusState {
                 // composition cannot compose to it, so the
                 // levels collapse to the TS state with the
                 // effective clip preserved. The
-                // compositing mode and rendering origin
-                // take effect on the innermost level and
-                // the other mode bytes are accepted inert
-                // like their property records. Windows
+                // compositing mode, compositing quality
+                // and rendering origin take effect on the
+                // innermost level and the other mode bytes
+                // are accepted inert like their property
+                // records. Windows
                 // does not generate the record; only
                 // GDI+ 1.1 supports it (spec product
                 // notes), so real-desktop confirmation is
@@ -17171,6 +17218,15 @@ impl EmfPlusState {
                         continue;
                     }
                     let compositing_copy = body[2] == 1;
+                    // Likewise the CompositingQuality byte
+                    // is the total state's quality
+                    // (2.1.1.6); outside 1..=5 it keeps the
+                    // previous mode.
+                    let gamma_compositing = if (1..=5).contains(&body[3]) {
+                        matches!(body[3], 3 | 4)
+                    } else {
+                        self.graphics().gamma_compositing
+                    };
                     // The PixelOffset byte is the total
                     // state's PixelOffsetMode (2.3.8.2);
                     // a value outside the enumeration
@@ -17225,6 +17281,7 @@ impl EmfPlusState {
                             graphics.page_unit = 2; // UnitTypePixel
                             graphics.page_scale = 1.0;
                             graphics.compositing_copy = compositing_copy;
+                            graphics.gamma_compositing = gamma_compositing;
                             graphics.pixel_offset = pixel_offset;
                             graphics.origin = origin;
                         }
@@ -17247,6 +17304,7 @@ impl EmfPlusState {
                                 clip,
                                 origin,
                                 compositing_copy,
+                                gamma_compositing,
                                 interpolation,
                                 pixel_offset,
                             }];
@@ -46018,10 +46076,12 @@ mod tests {
     /// bicubic mode still fails the draw cleanly), and
     /// an invalid SetPixelOffsetMode keeps the previous
     /// sampling point (pinned in the pixel-offset
-    /// fixture). The other four are inert in this
-    /// subset, so their boundary and invalid values
-    /// alike are accepted and the fill after them
-    /// paints; the solid fill below also paints the
+    /// fixture), and an invalid SetCompositingQuality
+    /// keeps the previous quality (pinned in the
+    /// gamma fixture). The other three are inert in
+    /// this subset, so their boundary and invalid
+    /// values alike are accepted and the fill after
+    /// them paints; the solid fill below also paints the
     /// same under every pixel-offset mode, as geometry
     /// edges keep the pixel-centre rule.
     #[test]
@@ -46190,6 +46250,219 @@ mod tests {
         }
         assert!(draw_scene(&[7, 8]).is_none());
         assert!(draw_scene(&[8, 7]).is_none());
+    }
+
+    /// EMF+ CompositingQuality gamma compositing (ENG-4,
+    /// MS-EMFPLUS 2.1.1.6 / 2.3.6.3
+    /// EmfPlusSetCompositingQuality 0x4024): Default (1),
+    /// HighSpeed (2) and AssumeLinear (5) perform no
+    /// gamma correction, while HighQuality (3) and
+    /// GammaCorrected (4) do -- the EMF+ values sit one
+    /// above the .NET CompositingQuality names. Gamma
+    /// correction blends in linear space: the sRGB
+    /// (gamma 2.2) source and destination channels are
+    /// raised to 2.2, blended by the source alpha, and
+    /// the result is taken back by 1/2.2 (Microsoft
+    /// Learn, CompositingQuality), rounding to nearest
+    /// like the linear blend (GDI+'s exact rounding is
+    /// unverified, DOC-20). Half-alpha black over white
+    /// is therefore 186, not the linear 127. The mode is
+    /// graphics state: Save/Restore and containers
+    /// inherit and restore it, an invalid value (0, 6,
+    /// 0xFF) keeps the previous mode, the reserved X
+    /// bits are ignored, and EmfPlusSetTSGraphics
+    /// carries it as its total-state byte (an
+    /// out-of-enumeration byte keeps the previous mode,
+    /// like its PixelOffset byte). SourceCopy overwrites
+    /// regardless of quality, and opaque/transparent
+    /// fills are unchanged. Unset keeps the linear
+    /// model (Default performs no gamma correction).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_compositing_quality_gamma() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF])); // white
+        let fill = |color: u32, rect: [i16; 4]| {
+            let mut data = dwords(&[color, 1]);
+            for n in rect {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, 0xC000, &data) // FillRects, inline ARGB, compressed
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let quality = |flags: u16| plus(0x4024, flags, &[]);
+        // Half-alpha black over white at column 2.
+        let alpha_fill = fill(0x8000_0000, [2, 0, 1, 2]);
+        let (linear, gamma, white) = ([127, 127, 127], [186, 186, 186], [255, 255, 255]);
+        for (records, want) in [
+            (vec![alpha_fill.clone()], linear),
+            (vec![quality(1), alpha_fill.clone()], linear),
+            (vec![quality(2), alpha_fill.clone()], linear),
+            (vec![quality(5), alpha_fill.clone()], linear),
+            (vec![quality(3), alpha_fill.clone()], gamma),
+            (vec![quality(4), alpha_fill.clone()], gamma),
+            // Invalid values keep the previous mode.
+            (vec![quality(4), quality(0), alpha_fill.clone()], gamma),
+            (vec![quality(4), quality(6), alpha_fill.clone()], gamma),
+            (vec![quality(4), quality(0x00FF), alpha_fill.clone()], gamma),
+            (vec![quality(1), quality(0), alpha_fill.clone()], linear),
+            // Reserved X bits over a valid low byte.
+            (vec![quality(0xFF04), alpha_fill.clone()], gamma),
+            (vec![quality(0xFF01), alpha_fill.clone()], linear),
+            // Save/Restore both ways.
+            (
+                vec![
+                    quality(4),
+                    plus(0x4025, 0, &dwords(&[7])),
+                    quality(1),
+                    plus(0x4026, 0, &dwords(&[7])),
+                    alpha_fill.clone(),
+                ],
+                gamma,
+            ),
+            (
+                vec![
+                    quality(1),
+                    plus(0x4025, 0, &dwords(&[7])),
+                    quality(4),
+                    plus(0x4026, 0, &dwords(&[7])),
+                    alpha_fill.clone(),
+                ],
+                linear,
+            ),
+            // A container inherits the quality; a set
+            // inside it does not leak out.
+            (
+                vec![
+                    quality(4),
+                    plus(0x4028, 0, &dwords(&[9])),
+                    alpha_fill.clone(),
+                    plus(0x4029, 0, &dwords(&[9])),
+                ],
+                gamma,
+            ),
+            (
+                vec![
+                    quality(1),
+                    plus(0x4028, 0, &dwords(&[9])),
+                    quality(4),
+                    plus(0x4029, 0, &dwords(&[9])),
+                    alpha_fill.clone(),
+                ],
+                linear,
+            ),
+            // SourceCopy overwrites under gamma quality.
+            (
+                vec![quality(4), plus(0x4023, 1, &[]), alpha_fill.clone()],
+                [0, 0, 0],
+            ),
+        ] {
+            let img = scene(&records).expect("compositing quality scene");
+            assert_eq!(px(&img, 2, 1), want);
+            assert_eq!(px(&img, 0, 0), white);
+            assert_eq!(px(&img, 3, 2), white);
+        }
+        // Asymmetric channels at alpha 64 over white:
+        // gamma (243, 224, 227), linear (241, 194, 214).
+        let tint = fill(0x40C8_0A5A, [2, 0, 1, 2]);
+        for (mode, want) in [(1u16, [241, 194, 214]), (4, [243, 224, 227])] {
+            let img = scene(&[quality(mode), tint.clone()]).expect("tint scene");
+            assert_eq!(px(&img, 2, 1), want, "quality {mode}");
+        }
+        // Opaque and transparent fills ignore quality.
+        let img = scene(&[
+            quality(4),
+            fill(0xFFC8_0000, [2, 0, 1, 2]),
+            fill(0x0000_0000, [0, 0, 1, 2]),
+        ])
+        .expect("opaque scene");
+        assert_eq!(px(&img, 2, 1), [200, 0, 0]);
+        assert_eq!(px(&img, 0, 1), white);
+        // DrawImage alpha composites the same way:
+        // half-alpha white over the white clear is
+        // white either way, so clear black first via an
+        // opaque fill, then draw a 1x1 half-alpha white
+        // image at (2, 1): gamma 186, linear 128.
+        let mut image_data = dwords(&[0xDBC0_1002, 1, 1, 1, 4, 0x0026_200A, 0]);
+        image_data.extend_from_slice(&dwords(&[0x80FF_FFFF]));
+        let image = plus(0x4008, 0x0500, &image_data);
+        let draw = {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 1.0, 1.0, 2.0, 1.0, 1.0, 1.0]));
+            plus(0x401A, 0, &data)
+        };
+        for (mode, want) in [(1u16, [128, 128, 128]), (3, gamma)] {
+            let img = scene(&[
+                fill(0xFF00_0000, [0, 0, 4, 3]),
+                image.clone(),
+                quality(mode),
+                draw.clone(),
+            ])
+            .expect("image scene");
+            assert_eq!(px(&img, 2, 1), want, "quality {mode}");
+            assert_eq!(px(&img, 0, 0), [0, 0, 0]);
+        }
+        // EmfPlusSetTSGraphics total state: the quality
+        // byte (body[3]) applies when in 1..=5 and keeps
+        // the previous mode outside it.
+        let ts = |quality_byte: u8| {
+            let mut data = vec![0u8, 0, 0, quality_byte, 0, 0, 0, 0, 0, 0, 0, 0];
+            data.extend_from_slice(&floats(&[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+            plus(0x4039, 0, &data)
+        };
+        for (records, want) in [
+            (vec![ts(4), alpha_fill.clone()], gamma),
+            (vec![quality(4), ts(1), alpha_fill.clone()], linear),
+            (vec![quality(4), ts(0), alpha_fill.clone()], gamma),
+            (vec![quality(4), ts(6), alpha_fill.clone()], gamma),
+            (vec![quality(1), ts(3), alpha_fill.clone()], gamma),
+        ] {
+            let img = scene(&records).expect("TS graphics scene");
+            assert_eq!(px(&img, 2, 1), want);
+        }
     }
 
     /// EMF+ InterpolationMode rendering (ENG-4,
