@@ -1105,11 +1105,123 @@ mod ras_pbk {
     }
 }
 
-/// Connection names for `EditRasForm`'s `lstRASConnections` combo —
-/// the `RASHelper.GetRASConnectionsFromFile` port (see [`ras_pbk`]).
-/// Empty when no `rasphone.pbk` exists at the resolved locations.
+/// Connection names for `EditRasForm`'s `lstRASConnections` combo.
+/// On Windows these are the `rasphone.pbk` sections (see [`ras_pbk`]);
+/// on Linux/macOS the phonebook file never exists, so the list was
+/// always empty even though playback connects through NetworkManager
+/// / `scutil` — enumerate those instead (the same tools the backend
+/// dials with), unioned with any pbk sections found.
 pub fn ras_phonebook_connections() -> Vec<String> {
-    ras_pbk::connections()
+    let mut names = ras_pbk::connections();
+    for name in native_vpn_connections() {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// VPN connection names from the platform tool playback uses:
+/// `nmcli` on Linux, `scutil --nc list` on macOS. Empty when the
+/// tool is missing or fails (the combo stays editable either way).
+fn native_vpn_connections() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        capture_tool(&["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"])
+            .map(|out| parse_nmcli_connections(&out))
+            .unwrap_or_default()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        capture_tool(&["/usr/sbin/scutil", "--nc", "list"])
+            .map(|out| parse_scutil_connections(&out))
+            .unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Run a short listing tool with a hard timeout so a wedged
+/// NetworkManager/`scutil` cannot hang the dialog opening.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn capture_tool(argv: &[&str]) -> Option<String> {
+    let (prog, args) = argv.split_first()?;
+    let mut child = std::process::Command::new(prog)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                let out = child.wait_with_output().ok()?;
+                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+            Ok(Some(_)) => return None,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Parse `nmcli -t -f NAME,TYPE connection show` terse output,
+/// keeping only VPN-type connections (`vpn`, `wireguard`) — the
+/// ones `RASCONNECT` can meaningfully activate. Terse mode escapes
+/// `:` and `\` inside values with a backslash; the type field
+/// never contains either, so the last `:` is the separator.
+#[cfg(any(target_os = "linux", test))]
+fn parse_nmcli_connections(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|line| {
+            let (name, kind) = line.rsplit_once(':')?;
+            if !matches!(kind.trim(), "vpn" | "wireguard") {
+                return None;
+            }
+            let mut unescaped = String::with_capacity(name.len());
+            let mut chars = name.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        unescaped.push(next);
+                    }
+                } else {
+                    unescaped.push(c);
+                }
+            }
+            (!unescaped.is_empty()).then_some(unescaped)
+        })
+        .collect()
+}
+
+/// Parse `scutil --nc list` output: one service per line, the name
+/// in double quotes before the trailing `[VPN:...]`/`[PPP:...]`
+/// bracket, e.g. `* (Disconnected)   <uuid>   VPN (com.apple...)
+/// "Office VPN" [VPN:com.apple...]`. The header line has no quotes.
+#[cfg(any(target_os = "macos", test))]
+fn parse_scutil_connections(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|line| {
+            let start = line.find('"')? + 1;
+            let rest = &line[start..];
+            let end = match rest.rfind("\" [") {
+                Some(i) => i,
+                None => rest.rfind('"')?,
+            };
+            let name = &rest[..end];
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .collect()
 }
 
 /// `EditRasForm` field state. `connection_index` mirrors the combo
@@ -3279,10 +3391,9 @@ mod tests {
     fn ras_empty_phonebook_list_pins_w3_m1() {
         // T10 / audit w4 §4.7 (w3-edit-flow-e2e M1): `open_edit_ras`
         // fills `lstRASConnections` from its `ras_values` argument —
-        // `dialog_shell` feeds it `ras_phonebook_connections()`, the
-        // `RASHelper.GetRASConnectionsFromFile` port (`ras_pbk` module).
-        // When no `rasphone.pbk` exists at the resolved locations —
-        // the norm on non-Windows hosts — the list is EMPTY: the combo
+        // `dialog_shell` feeds it `ras_phonebook_connections()`
+        // (pbk sections, plus nmcli/scutil enumeration off Windows).
+        // When no connections exist at all the list is EMPTY: the combo
         // model is empty, the stored name never matches so
         // `connection_index` stays -1, and `SaveCommand` still stores
         // the combo text verbatim (no validation in the specified either).
@@ -3797,6 +3908,40 @@ mod tests {
         );
         // Plain ANSI/UTF-8 bytes pass through.
         assert_eq!(ras_pbk::decode_profile(b"[A]\n"), "[A]\n");
+    }
+
+    #[test]
+    fn ras_nmcli_list_keeps_only_vpn_types_and_unescapes() {
+        // `nmcli -t -f NAME,TYPE connection show` terse output:
+        // `:`/`\` inside a name are backslash-escaped.
+        let out = "Wired connection 1:802-3-ethernet\n\
+                   Office VPN:vpn\n\
+                   Home WG:wireguard\n\
+                   Weird\\: Name:vpn\n\
+                   Back\\\\slash:vpn\n\
+                   lo:loopback\n";
+        assert_eq!(
+            parse_nmcli_connections(out),
+            vec![
+                "Office VPN".to_string(),
+                "Home WG".to_string(),
+                "Weird: Name".to_string(),
+                "Back\\slash".to_string(),
+            ]
+        );
+        assert!(parse_nmcli_connections("").is_empty());
+    }
+
+    #[test]
+    fn ras_scutil_list_extracts_quoted_names() {
+        let out = "Available network connection services in the current set (*=enabled):\n\
+                   * (Disconnected)   11111111-2222-3333-4444-555555555555   VPN (com.apple.ppp.l2tp) \"Office VPN\" [VPN:com.apple.ppp.l2tp]\n\
+                   * (Connected)      66666666-7777-8888-9999-000000000000   PPP (com.apple.ppp.pppoe) \"Dial-Up\" [PPP:com.apple.ppp.pppoe]\n";
+        assert_eq!(
+            parse_scutil_connections(out),
+            vec!["Office VPN".to_string(), "Dial-Up".to_string()]
+        );
+        assert!(parse_scutil_connections("").is_empty());
     }
 
     #[test]

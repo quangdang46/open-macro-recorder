@@ -800,6 +800,20 @@ impl PlatformHost for MacosHost {
         run_tool("/usr/bin/open", &[url]);
     }
 
+    /// OPEN WEBSITE error surface, like the Windows/Linux arms:
+    /// `open` exiting nonzero (no handler, malformed URL) is a
+    /// playback error, not silent success. The trait default
+    /// assumed success, so this arm never reported a failure.
+    fn open_url_checked(&self, url: &str) -> Result<(), String> {
+        let mut cmd = Command::new("/usr/bin/open");
+        cmd.arg(url);
+        match output_with_timeout(cmd, Duration::from_secs(5)) {
+            Some(out) if out.status.success() => Ok(()),
+            Some(out) => Err(format!("open exited with {}", out.status)),
+            None => Err("open did not finish".to_string()),
+        }
+    }
+
     /// `OpenFile`: `open <file> <args>` (`run_as_admin` ignored). The
     /// C# concatenated args into a shell string; .NET splits it quote-aware.
     fn open_file(&self, path: &str, arguments: &str, _run_as_admin: bool) {
@@ -822,7 +836,10 @@ impl PlatformHost for MacosHost {
             0 => "log out",
             _ => "shut down",
         };
-        apple_script(&format!("tell application \"System Events\" to {event}"));
+        apple_script_checked(
+            &format!("tell application \"System Events\" to {event}"),
+            "shutdown",
+        );
     }
 
     /// `LockWorkStation` -> CGSession -suspend.
@@ -968,6 +985,24 @@ fn apple_script(script: &str) {
     let _ = output_with_timeout(cmd, Duration::from_secs(3));
 }
 
+/// Like [`apple_script`] but reports failure — for the shutdown
+/// command, where a refused Apple Event (automation permission
+/// denied, an app vetoing logout) must not pass as success.
+fn apple_script_checked(script: &str, what: &str) {
+    let mut cmd = Command::new("/usr/bin/osascript");
+    cmd.arg("-e").arg(script);
+    match output_with_timeout(cmd, Duration::from_secs(3)) {
+        Some(out) if out.status.success() => {}
+        Some(out) => {
+            eprintln!(
+                "openrecorder: warning: {what} failed: osascript exited with {}",
+                out.status
+            )
+        }
+        None => eprintln!("openrecorder: warning: {what} failed: osascript did not finish"),
+    }
+}
+
 fn activate_app(owner: &str) {
     apple_script(&format!(
         "tell application \"System Events\" to set frontmost of (first process whose name is {}) to true",
@@ -1031,10 +1066,18 @@ fn window_state_script(owner: &str, name: &str, state: i32) -> String {
 }
 
 /// `Run` waits `WaitForExit(5000)` — same bounded-wait contract.
+/// Only used for open/lock/VPN, where a nonzero exit is a real
+/// failure the user should hear about, not silent success.
 fn run_tool(exe: &str, args: &[&str]) {
     let mut cmd = Command::new(exe);
     cmd.args(args);
-    let _ = output_with_timeout(cmd, Duration::from_secs(5));
+    match output_with_timeout(cmd, Duration::from_secs(5)) {
+        Some(out) if out.status.success() => {}
+        Some(out) => {
+            eprintln!("openrecorder: warning: {exe} exited with {}", out.status)
+        }
+        None => eprintln!("openrecorder: warning: {exe} did not finish"),
+    }
 }
 
 /// `output()` with a hard timeout — used where stdout is actually

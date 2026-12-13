@@ -210,29 +210,39 @@ impl PlatformHost for HeadlessHost {
         run_launcher(cmd, std::time::Duration::from_secs(5))
     }
     #[cfg(target_os = "linux")]
-    fn open_file(&self, path: &str, arguments: &str, _run_as_admin: bool) {
+    fn open_file(&self, path: &str, arguments: &str, run_as_admin: bool) {
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let path_var = std::env::var_os("PATH");
-        match open_file_plan(path, &cwd, path_var.as_deref()) {
-            OpenFilePlan::Direct(program) => {
-                let mut cmd = std::process::Command::new(&program);
-                // Args split quote-aware like .NET's
-                // `ParseArgumentsIntoList`.
-                cmd.args(crate::backends::split_arguments(arguments));
+        let plan = open_file_plan(path, &cwd, path_var.as_deref());
+        match open_file_launch(&plan, arguments, run_as_admin) {
+            OpenFileLaunch::Direct(argv) => {
+                let mut cmd = std::process::Command::new(&argv[0]);
+                cmd.args(&argv[1..]);
                 if spawn_detached_reaped(cmd).is_err() {
                     // Exec-format/interpreter failure on a file the
                     // shell would still hand to an associated app.
                     let mut cmd = std::process::Command::new("xdg-open");
-                    cmd.arg(&program);
+                    cmd.arg(&argv[0]);
                     let _ = run_launcher(cmd, std::time::Duration::from_secs(5));
                 }
             }
-            OpenFilePlan::XdgOpen(target) => {
+            OpenFileLaunch::Elevated(argv) => {
+                // `run_as_admin` must never silently degrade to an
+                // unprivileged launch: if `pkexec` is missing or the
+                // user declines the auth prompt, the target does not
+                // run at all and the failure is reported.
+                let mut cmd = std::process::Command::new(&argv[0]);
+                cmd.args(&argv[1..]);
+                if let Err(e) = spawn_detached_reaped_labelled(cmd, "elevated launch (pkexec)") {
+                    eprintln!("openrecorder: warning: elevated launch failed: {e}");
+                }
+            }
+            OpenFileLaunch::XdgOpen(argv) => {
                 // `xdg-open` has no way to forward `arguments` to the
                 // associated app; opening the document/folder at all
                 // beats the old direct-exec failure being swallowed.
-                let mut cmd = std::process::Command::new("xdg-open");
-                cmd.arg(&target);
+                let mut cmd = std::process::Command::new(&argv[0]);
+                cmd.args(&argv[1..]);
                 let _ = run_launcher(cmd, std::time::Duration::from_secs(5));
             }
         }
@@ -291,11 +301,15 @@ fn open_file_plan(
         }
     } else if cwd.join(p).exists() {
         cwd.join(p)
-    } else if path_var
-        .map(|v| std::env::split_paths(v).any(|dir| is_executable_file(&dir.join(p))))
-        .unwrap_or(false)
-    {
-        return OpenFilePlan::Direct(p.to_path_buf());
+    } else if let Some(found) = path_var.and_then(|v| {
+        std::env::split_paths(v)
+            .map(|dir| dir.join(p))
+            .find(|candidate| is_executable_file(candidate))
+    }) {
+        // Resolve to the full path: `pkexec` (the admin launch) only
+        // accepts an absolute program, and spawning the resolved path
+        // cannot be redirected by a later `PATH` change.
+        return OpenFilePlan::Direct(found);
     } else {
         return OpenFilePlan::XdgOpen(p.to_path_buf());
     };
@@ -309,14 +323,97 @@ fn open_file_plan(
     }
 }
 
+/// The concrete argv for a Linux `OPEN FILE` launch. Pure so the
+/// admin mapping is unit-testable without spawning anything.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum OpenFileLaunch {
+    /// Spawn the program directly (macro arguments forwarded,
+    /// split quote-aware like .NET's `ParseArgumentsIntoList`).
+    Direct(Vec<std::ffi::OsString>),
+    /// `run_as_admin`: launch through `pkexec` (the polkit elevation
+    /// prompt, the Linux analogue of the Windows `runas` verb). The
+    /// document arm elevates `xdg-open` itself so the associated app
+    /// runs elevated, matching `runas` on a document.
+    Elevated(Vec<std::ffi::OsString>),
+    /// Hand a document/folder to `xdg-open` (arguments cannot be
+    /// forwarded through it and are dropped).
+    XdgOpen(Vec<std::ffi::OsString>),
+}
+
+#[cfg(target_os = "linux")]
+fn open_file_launch(plan: &OpenFilePlan, arguments: &str, run_as_admin: bool) -> OpenFileLaunch {
+    use std::ffi::OsString;
+    match plan {
+        OpenFilePlan::Direct(program) => {
+            let mut argv: Vec<OsString> = Vec::new();
+            if run_as_admin {
+                argv.push(OsString::from("pkexec"));
+            }
+            argv.push(program.clone().into_os_string());
+            argv.extend(
+                crate::backends::split_arguments(arguments)
+                    .into_iter()
+                    .map(OsString::from),
+            );
+            if run_as_admin {
+                OpenFileLaunch::Elevated(argv)
+            } else {
+                OpenFileLaunch::Direct(argv)
+            }
+        }
+        OpenFilePlan::XdgOpen(target) => {
+            if run_as_admin {
+                OpenFileLaunch::Elevated(vec![
+                    OsString::from("pkexec"),
+                    OsString::from("xdg-open"),
+                    target.clone().into_os_string(),
+                ])
+            } else {
+                OpenFileLaunch::XdgOpen(vec![
+                    OsString::from("xdg-open"),
+                    target.clone().into_os_string(),
+                ])
+            }
+        }
+    }
+}
+
 /// Spawn `cmd` and return immediately; a reaper thread waits on the
 /// child so it does not linger as a zombie, but playback neither
 /// blocks on it nor ever kills it.
 #[cfg(target_os = "linux")]
-fn spawn_detached_reaped(mut cmd: std::process::Command) -> Result<(), std::io::Error> {
+fn spawn_detached_reaped(cmd: std::process::Command) -> Result<(), std::io::Error> {
+    spawn_detached_reaped_inner(cmd, None)
+}
+
+/// Like [`spawn_detached_reaped`], but a nonzero exit is reported:
+/// for the `pkexec` wrapper that means the auth prompt was declined
+/// or elevation failed, which must not pass as a successful launch.
+/// (The wrapper also propagates the program's own exit code, so the
+/// wording stays neutral.)
+#[cfg(target_os = "linux")]
+fn spawn_detached_reaped_labelled(
+    cmd: std::process::Command,
+    label: &'static str,
+) -> Result<(), std::io::Error> {
+    spawn_detached_reaped_inner(cmd, Some(label))
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_detached_reaped_inner(
+    mut cmd: std::process::Command,
+    label: Option<&'static str>,
+) -> Result<(), std::io::Error> {
     let mut child = cmd.spawn()?;
     std::thread::spawn(move || {
-        let _ = child.wait();
+        if let Ok(status) = child.wait() {
+            if let Some(label) = label {
+                if !status.success() {
+                    eprintln!("openrecorder: warning: {label} exited with {status}");
+                }
+            }
+        }
     });
     Ok(())
 }
@@ -758,17 +855,62 @@ mod tests {
             open_file_plan("notes.txt", &dir, Some(&path_var)),
             OpenFilePlan::XdgOpen(document)
         );
-        // Bare program name found in PATH runs directly.
-        assert_eq!(
-            open_file_plan("sh", &dir, Some(&path_var)),
-            OpenFilePlan::Direct(std::path::PathBuf::from("sh"))
-        );
+        // Bare program name found in PATH runs directly, resolved to
+        // its full path (pkexec requires an absolute program).
+        let resolved = match open_file_plan("sh", &dir, Some(&path_var)) {
+            OpenFilePlan::Direct(p) => p,
+            other => panic!("expected Direct, got {other:?}"),
+        };
+        assert!(resolved.is_absolute(), "{resolved:?}");
+        assert_eq!(resolved.file_name().unwrap(), "sh");
         // Relative path with a separator resolves against the cwd.
         assert_eq!(
             open_file_plan("./tool.sh", &dir, Some(&path_var)),
             OpenFilePlan::Direct(dir.join("./tool.sh"))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `run_as_admin` elevates through `pkexec` for both programs
+    /// and documents — it must never silently launch unprivileged
+    /// (the old behaviour: the flag was ignored on Linux).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_open_file_admin_launch_uses_pkexec() {
+        use std::ffi::OsString;
+        let program = OpenFilePlan::Direct(std::path::PathBuf::from("/opt/my app/tool"));
+        assert_eq!(
+            open_file_launch(&program, "--flag \"a b\"", true),
+            OpenFileLaunch::Elevated(vec![
+                OsString::from("pkexec"),
+                OsString::from("/opt/my app/tool"),
+                OsString::from("--flag"),
+                OsString::from("a b"),
+            ])
+        );
+        assert_eq!(
+            open_file_launch(&program, "--flag", false),
+            OpenFileLaunch::Direct(vec![
+                OsString::from("/opt/my app/tool"),
+                OsString::from("--flag"),
+            ])
+        );
+        let document = OpenFilePlan::XdgOpen(std::path::PathBuf::from("/home/u/notes.txt"));
+        assert_eq!(
+            open_file_launch(&document, "--ignored", true),
+            OpenFileLaunch::Elevated(vec![
+                OsString::from("pkexec"),
+                OsString::from("xdg-open"),
+                OsString::from("/home/u/notes.txt"),
+            ])
+        );
+        assert_eq!(
+            open_file_launch(&document, "", false),
+            OpenFileLaunch::XdgOpen(vec![
+                OsString::from("xdg-open"),
+                OsString::from("/home/u/notes.txt"),
+            ])
+        );
     }
 
     /// A launcher that fails immediately surfaces the failure, and

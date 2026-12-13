@@ -1643,18 +1643,56 @@ fn is_wait_cursor_name(name: &[u8]) -> bool {
     matches!(name, b"watch" | b"wait")
 }
 
-fn spawn_detached(argv: &[&str]) {
-    if let Some((prog, args)) = argv.split_first() {
-        match std::process::Command::new(prog).args(args).spawn() {
-            // Reap on a side thread: a dropped `Child` is never
-            // waited on, so every SHUTDOWN/LOCK/VPN command would
-            // otherwise leave a zombie for the app's lifetime.
-            Ok(mut child) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
+/// Run a system command (`systemctl`/`loginctl`/`nmcli`) to
+/// completion, bounded by `timeout`, and report failure honestly:
+/// a spawn error, a nonzero exit (with the tool's own first stderr
+/// line), or a timeout are all `Err`. The old fire-and-forget spawn
+/// discarded the exit status, so a refused shutdown/lock or a
+/// failed VPN activation looked exactly like success to the macro.
+fn run_system_command(argv: &[&str], timeout: std::time::Duration) -> Result<(), String> {
+    let Some((prog, args)) = argv.split_first() else {
+        return Ok(());
+    };
+    let mut child = std::process::Command::new(prog)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run {prog}: {e}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let detail = child
+                    .wait_with_output()
+                    .ok()
+                    .and_then(|out| {
+                        String::from_utf8_lossy(&out.stderr)
+                            .lines()
+                            .map(str::trim)
+                            .find(|line| !line.is_empty())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
+                return Err(if detail.is_empty() {
+                    format!("{prog} exited with {status}")
+                } else {
+                    format!("{prog} exited with {status}: {detail}")
                 });
             }
-            Err(e) => eprintln!("openrecorder: warning: failed to run {prog}: {e}"),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{prog} did not finish within {timeout:?}"));
+            }
+            Err(e) => return Err(format!("failed to run {prog}: {e}")),
         }
     }
 }
@@ -3546,15 +3584,36 @@ impl PlatformHost for LinuxHost {
     }
     fn shutdown_system(&self, code: i32) {
         if let Some(argv) = shutdown_argv(code) {
-            spawn_detached(argv);
+            // A refused shutdown (polkit, inhibitor, no systemd)
+            // must surface as a playback error, not pass silently
+            // while the macro carries on as if the machine were
+            // going down.
+            if let Err(e) = run_system_command(argv, std::time::Duration::from_secs(30)) {
+                panic!("{e}");
+            }
         }
     }
     fn lock_workstation(&self) {
-        spawn_detached(&["loginctl", "lock-session"]);
+        if let Err(e) = run_system_command(
+            &["loginctl", "lock-session"],
+            std::time::Duration::from_secs(10),
+        ) {
+            panic!("{e}");
+        }
     }
     fn connect_vpn(&self, name: &str) {
         // NetworkManager is the Linux analogue of the RAS phonebook.
-        spawn_detached(&["nmcli", "connection", "up", name]);
+        // Like the Windows dial dialog this blocks until activation
+        // completes or fails (`--wait` bounds it), and a failure is
+        // a playback error — the following commands must not run
+        // believing the VPN is up. `id` keeps a connection name
+        // starting with `-` from being parsed as an option.
+        if let Err(e) = run_system_command(
+            &["nmcli", "--wait", "60", "connection", "up", "id", name],
+            std::time::Duration::from_secs(65),
+        ) {
+            panic!("{e}");
+        }
     }
     fn tick_count(&self) -> i64 {
         self.inner.tick_count()
@@ -3957,6 +4016,37 @@ mod tests {
         assert!(!is_wait_cursor_name(b"left_ptr"));
         assert!(!is_wait_cursor_name(b""));
         assert!(!is_wait_cursor_name(b"Watch"));
+    }
+
+    #[test]
+    fn system_command_failure_is_reported_not_swallowed() {
+        // Success passes.
+        assert!(run_system_command(
+            &["/bin/sh", "-c", "exit 0"],
+            std::time::Duration::from_secs(5)
+        )
+        .is_ok());
+        // Nonzero exit is an error carrying the tool's stderr.
+        let err = run_system_command(
+            &["/bin/sh", "-c", "echo 'no session' >&2; exit 3"],
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.contains("exit status: 3"), "{err}");
+        assert!(err.contains("no session"), "{err}");
+        // A hung tool is bounded, not waited on forever.
+        let err = run_system_command(
+            &["/bin/sh", "-c", "sleep 30"],
+            std::time::Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert!(err.contains("did not finish"), "{err}");
+        // A missing tool is an error, not silent success.
+        assert!(run_system_command(
+            &["openrecorder-no-such-tool-xyz"],
+            std::time::Duration::from_secs(5)
+        )
+        .is_err());
     }
 
     #[test]
