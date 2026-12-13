@@ -1138,11 +1138,13 @@ pub fn cron_schedule_exprs(m: &ScheduledMacro, hh: i32, mm: i32) -> Result<Vec<S
 /// line, end line, and this line via the removal command itself), so
 /// the fixed-string filter removes the whole block and nothing else.
 fn cron_command(m: &ScheduledMacro, exe: &str, marker: &str) -> String {
-    let base = format!(
-        "{} {} /a /c",
-        sh_single_quote(exe),
-        sh_single_quote(&m.file)
-    );
+    // crontab(5): an unescaped `%` in the command is turned into a
+    // newline by cron itself (the rest becomes the command's stdin),
+    // regardless of shell quoting — a macro under `100%/` would have
+    // its line truncated mid-quote and never run. `\%` reaches the
+    // shell as a literal `%`.
+    let cron_quote = |s: &str| sh_single_quote(s).replace('%', "\\%");
+    let base = format!("{} {} /a /c", cron_quote(exe), cron_quote(&m.file));
     if m.frequency == Frequency::OneTime {
         format!("{base} ; crontab -l 2>/dev/null | grep -v -F '{marker}' | crontab -")
     } else {
@@ -1169,6 +1171,13 @@ pub fn cron_upsert_script(
     hh: i32,
     mm: i32,
 ) -> Result<String, String> {
+    // A newline in either path cannot be represented in a crontab
+    // line at all — it would split the entry and inject the remainder
+    // as further crontab lines. Fail loudly (like an inexpressible
+    // interval) instead of installing a corrupt/injectable block.
+    if exe.contains(['\n', '\r']) || m.file.contains(['\n', '\r']) {
+        return Err("cron cannot schedule a macro whose path contains a newline".to_string());
+    }
     let marker = cron_marker(m);
     let exprs = cron_schedule_exprs(m, hh, mm)?;
     let cmd = cron_command(m, exe, &marker);
@@ -2890,6 +2899,24 @@ mod tests {
             cron_command(&m, "/usr/local/bin/openrecorder", "x"),
             "'/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c"
         );
+    }
+
+    #[test]
+    fn cron_command_escapes_percent_and_rejects_newline_paths() {
+        // crontab(5) turns an unescaped `%` into a newline (rest =
+        // stdin) before the shell ever sees the line, so a macro in a
+        // `100%/` directory must be written `100\%/`.
+        let m = file_entry("/tmp/100% done/test.mcr", Frequency::Daily);
+        assert_eq!(
+            cron_command(&m, "/opt/50%/openrecorder", "x"),
+            "'/opt/50\\%/openrecorder' '/tmp/100\\% done/test.mcr' /a /c"
+        );
+        // A newline in the path would split the crontab entry and
+        // inject the remainder as extra lines — refuse instead.
+        let m = file_entry("/tmp/a\n* * * * * evil.mcr", Frequency::Daily);
+        assert!(cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).is_err());
+        let m = entry(Frequency::Daily);
+        assert!(cron_upsert_script(&m, "/opt/a\nb/openrecorder", 14, 30).is_err());
     }
 
     #[test]

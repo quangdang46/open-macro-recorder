@@ -483,17 +483,38 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
 const AUTOSTART_DESKTOP_FILE: &str = "openmacrorecorder-hotkey-launcher.desktop";
 
 /// `Exec` value for the autostart entry: the launcher exe path,
-/// double-quoted when it contains spaces/quotes (same rule as the
-/// APP-1 `.mcr` association entry in `crates/app/src/file_assoc.rs`),
-/// with `%` escaped as `%%` per the desktop-entry spec.
+/// quoted per the desktop-entry spec (same rule as the APP-1 `.mcr`
+/// association entry in `crates/app/src/file_assoc.rs`, verified
+/// against GLib): `%` doubles to `%%`; reserved characters force
+/// double quotes, inside which `"`/`$`/backtick/backslash are
+/// written `\\"`/`\\$`/`\\``/`\\` in the file (keyfile layer
+/// unescapes `\\`, leaving the Exec-layer escape; a bare `\"` is an
+/// invalid keyfile escape), newline/tab use `\n`/`\t`.
 #[cfg(target_os = "linux")]
 fn autostart_exec_value(exe: &Path) -> String {
     let s = exe.display().to_string().replace('%', "%%");
-    if s.contains(' ') || s.contains('"') || s.contains('\'') {
-        format!("\"{}\"", s.replace('"', "\\\""))
-    } else {
-        s
+    const RESERVED: &[char] = &[
+        ' ', '\t', '\n', '\r', '"', '\'', '\\', '>', '<', '~', '|', '&', ';', '$', '*', '?', '#',
+        '(', ')', '`',
+    ];
+    if !s.contains(RESERVED) {
+        return s;
     }
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\\\""),
+            '$' => out.push_str("\\\\$"),
+            '`' => out.push_str("\\\\`"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Full text of the XDG autostart `.desktop` entry.
@@ -937,6 +958,12 @@ mod tests {
         assert_eq!(
             autostart_exec_value(Path::new("/opt/100%/launcher")),
             "/opt/100%%/launcher"
+        );
+        // Reserved chars quote; `"`/`$` take the double-escape the
+        // keyfile+Exec layers expect.
+        assert_eq!(
+            autostart_exec_value(Path::new("/opt/a\"b$c/launcher")),
+            "\"/opt/a\\\\\"b\\\\$c/launcher\""
         );
         apply_auto_start_linux_in(&dir, exe, false).unwrap();
         assert!(!dir.join(AUTOSTART_DESKTOP_FILE).exists());

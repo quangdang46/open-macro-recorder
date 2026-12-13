@@ -104,19 +104,49 @@ pub const MCR_DESKTOP_FILE: &str = "OpenMacroRecorder.desktop";
 #[cfg(target_os = "linux")]
 pub const MCR_MIME_PACKAGE_FILE: &str = "open-macro-recorder.xml";
 
+/// Quote one argument for a desktop-entry `Exec` value (freedesktop
+/// spec, verified against GLib's keyfile + shell-arg parsers):
+/// `%` doubles to `%%` (field-code layer); an argument containing a
+/// reserved character is double-quoted, and inside the quotes
+/// `"`/`$`/backtick/backslash are written `\\"`/`\\$`/`\\``/`\\` in
+/// the file — the keyfile layer unescapes `\\` to `\`, leaving the
+/// `\"`-style escape the Exec layer expects. A bare `\"` in the file
+/// is an invalid keyfile escape and makes GLib reject the whole
+/// entry; newline/tab use the keyfile `\n`/`\t` escapes.
+#[cfg(target_os = "linux")]
+pub fn desktop_exec_quote(arg: &str) -> String {
+    let s = arg.replace('%', "%%");
+    const RESERVED: &[char] = &[
+        ' ', '\t', '\n', '\r', '"', '\'', '\\', '>', '<', '~', '|', '&', ';', '$', '*', '?', '#',
+        '(', ')', '`',
+    ];
+    if !s.contains(RESERVED) {
+        return s;
+    }
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\\\""),
+            '$' => out.push_str("\\\\$"),
+            '`' => out.push_str("\\\\`"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// `Exec` value for the desktop entry: the exe path followed by `%f`
-/// (single file argument, freedesktop spec). The path is double-quoted
-/// only when it needs it (spaces/quotes) — unlike the Windows
+/// (single file argument, freedesktop spec) — unlike the Windows
 /// `open_command_value` quirk, an unquoted Linux `Exec` with spaces
 /// would split the path and break the association outright.
 #[cfg(target_os = "linux")]
 pub fn desktop_exec_value(exe: &Path) -> String {
-    let s = exe.display().to_string();
-    if s.contains(' ') || s.contains('"') || s.contains('\'') {
-        format!("\"{}\" %f", s.replace('"', "\\\""))
-    } else {
-        format!("{s} %f")
-    }
+    format!("{} %f", desktop_exec_quote(&exe.display().to_string()))
 }
 
 /// Full text of the `.desktop` entry. `Icon` points at a sibling
@@ -388,6 +418,22 @@ mod tests {
             assert_eq!(
                 desktop_exec_value(Path::new("/usr/bin/openrecorder")),
                 "/usr/bin/openrecorder %f"
+            );
+            // `%` is a field code in Exec — a literal percent doubles.
+            assert_eq!(
+                desktop_exec_value(Path::new("/opt/100%/openrecorder")),
+                "/opt/100%%/openrecorder %f"
+            );
+            // Reserved chars force quoting; `"`/`$`/backtick/backslash
+            // take the double-escape GLib's two layers expect (a bare
+            // `\"` in the file is an invalid keyfile escape).
+            assert_eq!(
+                desktop_exec_value(Path::new("/opt/a\"b$c`d\\e f/openrecorder")),
+                "\"/opt/a\\\\\"b\\\\$c\\\\`d\\\\e f/openrecorder\" %f"
+            );
+            assert_eq!(
+                desktop_exec_value(Path::new("/opt/a;b&c/openrecorder")),
+                "\"/opt/a;b&c/openrecorder\" %f"
             );
         }
 

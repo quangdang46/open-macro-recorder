@@ -2546,7 +2546,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
     #[cfg(windows)]
     if !ctx.state.borrow().is_admin {
         if let Some(f) = &file_path {
-            restart_elevated(Some(&format!(" \"{f}\" /sched")));
+            restart_elevated(Some(f.as_str()), true);
         }
         return;
     }
@@ -5131,7 +5131,7 @@ pub fn platform_is_admin() -> bool {
 /// relaunch the binary elevated, then exit this instance like
 /// `Environment.Exit(0)` (no `FormClosing`, no dirty prompt, no geometry
 /// save — matching the specified behaviour exactly).
-fn restart_elevated(arguments: Option<&str>) {
+fn restart_elevated(file: Option<&str>, sched: bool) {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -5141,7 +5141,6 @@ fn restart_elevated(arguments: Option<&str>) {
     };
     #[cfg(windows)]
     {
-        let args = arguments.unwrap_or("");
         // `ProcessStartInfo.Arguments` hands the string to
         // `CreateProcess` verbatim; the PowerShell relay wraps both
         // paths in single quotes, where a literal `'` must be doubled
@@ -5149,12 +5148,17 @@ fn restart_elevated(arguments: Option<&str>) {
         // relaunch breaks on paths like `C:\it's\macro.mcr`.
         let ps_quote = |s: &str| s.replace('\'', "''");
         let exe = ps_quote(&exe.display().to_string());
-        let command = if args.is_empty() {
+        let arguments = match file {
+            Some(f) if sched => format!(" \"{f}\" /sched"),
+            Some(f) => format!(" \"{f}\""),
+            None => String::new(),
+        };
+        let command = if arguments.is_empty() {
             format!("Start-Process -FilePath '{exe}' -Verb RunAs")
         } else {
             format!(
                 "Start-Process -FilePath '{exe}' -ArgumentList '{}' -Verb RunAs",
-                ps_quote(args)
+                ps_quote(&arguments)
             )
         };
         let _ = std::process::Command::new("powershell")
@@ -5165,13 +5169,22 @@ fn restart_elevated(arguments: Option<&str>) {
     {
         // `osascript ... with administrator privileges` is the macOS
         // equivalent of `runas`; it prompts for the user's password.
-        let inner = match arguments {
-            Some(a) if !a.is_empty() => format!("\"{}\" {}", exe.display(), a),
-            _ => format!("\"{}\"", exe.display()),
-        };
+        // The inner command is a shell string, so every path is
+        // POSIX single-quoted first (a macro named
+        // `$(touch /tmp/pwn).mcr` must not execute as admin), then
+        // the whole script is escaped for the AppleScript string.
+        let sh_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        let mut inner = sh_quote(&exe.display().to_string());
+        if let Some(f) = file {
+            inner.push(' ');
+            inner.push_str(&sh_quote(f));
+        }
+        if sched {
+            inner.push_str(" /sched");
+        }
         let script = format!(
             "do shell script \"{}\" with administrator privileges",
-            inner.replace('"', "\\\"")
+            inner.replace('\\', "\\\\").replace('"', "\\\"")
         );
         let _ = std::process::Command::new("osascript")
             .args(["-e", &script])
@@ -5179,15 +5192,16 @@ fn restart_elevated(arguments: Option<&str>) {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        // pkexec takes argv directly — no shell, so a file path
+        // containing `$(...)`/backticks/spaces cannot break out or
+        // execute before the elevation prompt.
         let mut cmd = std::process::Command::new("pkexec");
         cmd.arg(&exe);
-        if let Some(a) = arguments {
-            // pkexec takes a single command string — pass args through sh.
-            if !a.is_empty() {
-                cmd = std::process::Command::new("sh");
-                cmd.arg("-c")
-                    .arg(format!("exec pkexec {} {}", exe.display(), a));
-            }
+        if let Some(f) = file {
+            cmd.arg(f);
+        }
+        if sched {
+            cmd.arg("/sched");
         }
         let _ = cmd.spawn();
     }
@@ -5199,13 +5213,13 @@ fn restart_elevated(arguments: Option<&str>) {
 /// with `" \"<file>\""` when a file is saved (`_strCurrentFile !=
 /// "Untitled"`), bare otherwise.
 fn restart_as_admin(ctx: &ShellCtx) {
-    let file_arg = ctx
+    let file = ctx
         .state
         .borrow()
         .file_path()
         .filter(|p| *p != "Untitled")
-        .map(|p| format!(" \"{p}\""));
-    restart_elevated(file_arg.as_deref());
+        .map(str::to_string);
+    restart_elevated(file.as_deref(), false);
 }
 
 // ===========================================================================
