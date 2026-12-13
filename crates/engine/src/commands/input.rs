@@ -19,8 +19,9 @@ use crate::primitives::{key_name_by_vk, CoordinatesMode, KeyboardEventType, Mous
 
 /// Port of `DateTime.Now.ToString(format)` for the .NET custom date/time
 /// format subset: letter runs are specifiers (`yyyy`, `MM`, `dd`, `hh`,
-/// `mm`, `ss`, `tt`, `ddd`, `MMMM`, `fff`, `zzz`, `K`), `"..."` is a quoted
-/// literal and `'x'` escapes one char; everything else is literal.
+/// `mm`, `ss`, `tt`, `ddd`, `MMMM`, `fff`, `zzz`, `K`), `"..."`/`'...'`
+/// are quoted literals, `%x` forces the single-character specifier `x`
+/// and `\x` is the literal character `x`; everything else is literal.
 fn format_local_now(format: &str) -> String {
     let now = chrono::Local::now();
     // .NET checks for a standard (single-character) format specifier —
@@ -192,6 +193,14 @@ fn expand_format_sentinels(out: &str, now: &chrono::DateTime<chrono::Local>) -> 
         ),
         ("z1", dotnet_offset(now, false)),
         ("z2", dotnet_offset(now, true)),
+        // 'K' = "Z" for a zero offset, else ±hh:mm.
+        ("K1", {
+            if now.offset().local_minus_utc() == 0 {
+                "Z".to_string()
+            } else {
+                now.format("%:z").to_string()
+            }
+        }),
         // 'f'..'fffffff' = n fractional digits, no decimal point.
         ("f1", frac_digits(now, 1)),
         ("f2", frac_digits(now, 2)),
@@ -213,6 +222,26 @@ fn expand_format_sentinels(out: &str, now: &chrono::DateTime<chrono::Local>) -> 
             let value = frac_most_significant(now, n as u32);
             s.replace_range(pos..pos + token.len(), &value);
         }
+    }
+    // 'y' = unpadded two-digit year; 'yyy'+ = full year zero-padded
+    // to at least the run length. Run lengths are unbounded in .NET,
+    // so scan for the sentinel shape instead of a fixed table.
+    use chrono::Datelike;
+    while let Some(start) = s.find("\u{E000}Y") {
+        let rest = &s[start + "\u{E000}Y".len()..];
+        let Some(end_rel) = rest.find('\u{E000}') else {
+            break;
+        };
+        let Ok(n) = rest[..end_rel].parse::<usize>() else {
+            break;
+        };
+        let value = if n == 1 {
+            (now.year().rem_euclid(100)).to_string()
+        } else {
+            format!("{:0width$}", now.year(), width = n)
+        };
+        let token_len = "\u{E000}Y".len() + end_rel + '\u{E000}'.len_utf8();
+        s.replace_range(start..start + token_len, &value);
     }
     s
 }
@@ -261,8 +290,10 @@ fn dotnet_to_chrono_format(fmt: &str) -> String {
             '"' | '\'' => {
                 // Quoted literal until the matching quote; a doubled quote
                 // inside is a literal quote char ("o''clock" -> o'clock).
+                // An unterminated quote is a .NET FormatException.
                 let quote = c;
                 i += 1;
+                let mut closed = false;
                 while i < chars.len() {
                     if chars[i] == quote {
                         if i + 1 < chars.len() && chars[i + 1] == quote {
@@ -271,10 +302,40 @@ fn dotnet_to_chrono_format(fmt: &str) -> String {
                             continue;
                         }
                         i += 1;
+                        closed = true;
                         break;
                     }
                     push_literal(&mut out, chars[i]);
                     i += 1;
+                }
+                if !closed {
+                    dotnet_format_exception();
+                }
+            }
+            '%' => {
+                // `%x` forces the single-character custom specifier
+                // `x` ("%d" = day-of-month, where a bare "d" would be
+                // the standard short-date pattern). A '%' not followed
+                // by a specifier letter is a FormatException; unknown
+                // letters throw inside `chrono_specifier`.
+                match chars.get(i + 1) {
+                    Some(&next) if next.is_ascii_alphabetic() => {
+                        out.push_str(&chrono_specifier(next, 1));
+                        i += 2;
+                    }
+                    _ => dotnet_format_exception(),
+                }
+            }
+            '\\' => {
+                // `\x` is the literal character `x` (so `\d` types "d"
+                // and `\\` types a backslash). A trailing '\' with
+                // nothing to escape is a FormatException.
+                match chars.get(i + 1) {
+                    Some(&next) => {
+                        push_literal(&mut out, next);
+                        i += 2;
+                    }
+                    None => dotnet_format_exception(),
                 }
             }
             'a'..='z' | 'A'..='Z' => {
@@ -319,13 +380,14 @@ fn dotnet_format_exception() -> ! {
 /// sentinel tokens) are not `'static`.
 fn chrono_specifier(c: char, n: usize) -> String {
     match c {
-        // .NET 'y'/'yy' = two-digit year; 'yyy'+ = full year (chrono's
-        // %Y pads to 4 — close enough for the Gregorian era).
+        // .NET 'y' = unpadded two-digit year, 'yy' = zero-padded
+        // two-digit year, 'yyy'+ = full year zero-padded to at least
+        // the run length (chrono has no such widths — sentinel path).
         'y' => {
-            if n <= 2 {
+            if n == 2 {
                 "%y".to_string()
             } else {
-                "%Y".to_string()
+                sentinel(&format!("Y{n}"))
             }
         }
         'M' => match n {
@@ -399,11 +461,11 @@ fn chrono_specifier(c: char, n: usize) -> String {
             }
         }
         // .NET 'K' is a single-specifier-only custom format ("Z" for a
-        // zero offset else ±hh:mm) — approximated by the always-offset
-        // form (documented residual); 'KK'+ throws FormatException.
+        // zero offset else ±hh:mm — sentinel path, chrono's %:z always
+        // emits the offset); 'KK'+ throws FormatException.
         'K' => {
             if n == 1 {
-                "%:z".to_string()
+                sentinel("K1")
             } else {
                 dotnet_format_exception()
             }
@@ -2280,5 +2342,49 @@ mod tests {
             std::panic::catch_unwind(|| format_local_now("G")),
             Ok(_)
         ));
+    }
+
+    #[test]
+    fn dotnet_date_format_percent_and_backslash_escapes() {
+        // .NET custom formats: `%x` forces the single-character custom
+        // specifier `x` (so "%d" is the day-of-month, not the standard
+        // short-date pattern and not a literal '%'), and `\x` is the
+        // literal character `x`.
+        let day = format_local_now("%d");
+        let day_num: u32 = day.parse().expect("%d is a bare day number");
+        assert!((1..=31).contains(&day_num), "{day:?}");
+        assert_eq!(day, day_num.to_string(), "%d must be unpadded");
+        // "%M" is the bare month number, where a lone "M" would be the
+        // standard month/day pattern.
+        let month: u32 = format_local_now("%M").parse().expect("%M month");
+        assert!((1..=12).contains(&month));
+        // Backslash-escaped letters are literals, not specifiers.
+        assert_eq!(format_local_now(r"\d\M\y"), "dMy");
+        assert_eq!(format_local_now(r"HH\:mm").len(), 5);
+        assert_eq!(format_local_now(r"\\"), "\\");
+        // A dangling '%'/'\' or an unterminated quoted literal is a
+        // .NET FormatException, not silently-typed text.
+        for bad in ["%", "HH %", "%q", "\\", "HH \\", "'abc", "\"abc", "yyyy '"] {
+            assert!(
+                std::panic::catch_unwind(|| format_local_now(bad)).is_err(),
+                "{bad:?} must be a FormatException"
+            );
+        }
+    }
+
+    #[test]
+    fn dotnet_date_format_year_run_padding() {
+        // .NET: 'y' in a custom format is the unpadded two-digit year,
+        // 'yy' zero-padded, and 'yyy'+ pads the full year to at least
+        // that many digits ('yyyyy' -> five digits).
+        let y = format_local_now("y-");
+        let yy = format_local_now("yy-");
+        assert_eq!(
+            y.trim_end_matches('-').parse::<u32>().unwrap(),
+            yy.trim_end_matches('-').parse::<u32>().unwrap()
+        );
+        assert_eq!(format_local_now("yyyyy").len(), 5);
+        assert_eq!(format_local_now("yyyyyy").len(), 6);
+        assert!(format_local_now("yyyyy").starts_with('0'));
     }
 }
