@@ -226,7 +226,11 @@ impl SettingsDraft {
     /// `ValidateHotkeys` — the five duplicate-chord checks in the specified
     /// order, returning the verbatim MessageBox text of the first hit.
     /// Chords compare on `(vk, modifiers)` exactly like
-    /// `Hotkey == Hotkey && HotkeyModifiersNative == HotkeyModifiersNative`.
+    /// `Hotkey == Hotkey && HotkeyModifiersNative == HotkeyModifiersNative`,
+    /// except unbound chords (`vk == 0`, via Backspace/Delete or a
+    /// modifier-only capture) never conflict: registration skips them
+    /// outright, so clearing two actions at once must not be rejected
+    /// as assigning "the same hotkey" to both.
     pub fn validate_hotkeys(&self) -> Result<(), HotkeyConflict> {
         let pairs = [
             (
@@ -256,7 +260,7 @@ impl SettingsDraft {
             ),
         ];
         for (a, b, message) in pairs {
-            if a == b {
+            if a.vk != 0 && a == b {
                 return Err(HotkeyConflict { message });
             }
         }
@@ -1437,6 +1441,28 @@ mod tests {
         let before = serde_json::to_string(&s).unwrap();
         assert!(d2.commit(&mut s).is_err());
         assert_eq!(serde_json::to_string(&s).unwrap(), before);
+    }
+
+    #[test]
+    fn validate_hotkeys_allows_multiple_unbound_chords() {
+        // Backspace/Delete in a HotkeyControl unbinds it (vk=0). Two
+        // unbound actions cannot conflict — registration skips vk=0 —
+        // so clearing e.g. Record AND Play/Pause must pass validation.
+        let mut d = SettingsDraft::from_settings(&Settings::default());
+        d.record = HotkeyChord::EMPTY;
+        d.pause_play = HotkeyChord::EMPTY;
+        d.step_by_step = HotkeyChord::EMPTY;
+        d.abort_play = HotkeyChord::EMPTY;
+        d.abort_rec = HotkeyChord::EMPTY;
+        assert!(d.validate_hotkeys().is_ok());
+        // Modifier-only capture also leaves vk=0 (unbound).
+        d.record = chord(0, HotkeyModifiers::CONTROL);
+        d.pause_play = chord(0, HotkeyModifiers::CONTROL);
+        assert!(d.validate_hotkeys().is_ok());
+        // A real duplicate still conflicts.
+        d.record = chord(0x52, HotkeyModifiers::CONTROL);
+        d.pause_play = chord(0x52, HotkeyModifiers::CONTROL);
+        assert!(d.validate_hotkeys().is_err());
     }
 
     #[test]
