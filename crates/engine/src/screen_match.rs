@@ -27903,7 +27903,7 @@ mod tests {
         }
         // An undefined PenData flag bit, and a stray
         // dword after the embedded brush, likewise.
-        for data in [pen(0, 0x2000, &[]), {
+        for data in [pen(0, 0x2000, &[]), pen(0, 0x8000_0000, &[]), {
             let mut v = pen(0, 0, &[]);
             v.extend_from_slice(&dwords(&[0xA5A5_A5A5]));
             v
@@ -27911,6 +27911,100 @@ mod tests {
             assert!(scene(&data, true).is_none());
             assert!(scene(&data, false).is_some());
         }
+        // Cross-field flag combinations (MS-EMFPLUS
+        // PenData flags 2.1.2.7 / PenOptionalData
+        // 2.2.2.34: each field MUST be present exactly
+        // when its flag is set, in the fixed order).
+        // LineStyle Custom with no DashedLineData draws
+        // solid (Microsoft Learn Pen.DashStyle: Custom
+        // with a null DashPattern draws solid lines),
+        // while a DashedLineData beside a non-Custom
+        // LineStyle is a combination no writer produces
+        // (assigning DashPattern sets DashStyle Custom,
+        // Pen.DashPattern) and fails cleanly; the
+        // pattern alone, with no LineStyle field, is
+        // the 0x100 case above.
+        let img = scene(&pen(0, 0x20, &dwords(&[5])), true).unwrap();
+        assert_eq!(
+            (px(&img, 4, 6), px(&img, 7, 6), px(&img, 9, 6)),
+            (red, red, red)
+        );
+        for style in [0, 1] {
+            let mut opt = dwords(&[style, 2]);
+            opt.extend_from_slice(&floats(&[1.0, 1.0]));
+            let data = pen(0, 0x120, &opt);
+            assert!(scene(&data, true).is_none(), "style {style} + pattern");
+            assert!(
+                scene(&data, false).is_some(),
+                "style {style} + pattern unused"
+            );
+        }
+        // StartCap/EndCap Custom (0xFF) without its
+        // CustomStart/EndCapData, and a non-Custom cap
+        // value beside that data, likewise fail
+        // cleanly; the custom data alone, with no
+        // StartCap/EndCap field, draws the custom cap
+        // (mirrored at the start, as the baseline end
+        // arrow above).
+        for (flags, opt) in [
+            (0x02, dwords(&[0xFF])),
+            (0x04, dwords(&[0xFF])),
+            (0x802, {
+                let mut v = dwords(&[0]);
+                v.extend_from_slice(&arrow(60));
+                v
+            }),
+            (0x1004, {
+                let mut v = dwords(&[1]);
+                v.extend_from_slice(&arrow(60));
+                v
+            }),
+        ] {
+            let data = pen(0, flags, &opt);
+            assert!(
+                scene(&data, true).is_none(),
+                "flags {flags:#x} cap mismatch"
+            );
+            assert!(
+                scene(&data, false).is_some(),
+                "flags {flags:#x} cap mismatch unused"
+            );
+        }
+        let img = scene(&pen(0, 0x800, &arrow(60)), true).unwrap();
+        assert_eq!(
+            (
+                px(&img, 3, 4),
+                px(&img, 1, 6),
+                px(&img, 0, 6),
+                px(&img, 11, 4)
+            ),
+            (red, red, green, green)
+        );
+        let img = scene(&pen(0, 0x1000, &arrow(60)), true).unwrap();
+        assert_eq!(
+            (px(&img, 11, 4), px(&img, 13, 6), px(&img, 14, 6)),
+            (red, red, green)
+        );
+        // Every non-custom optional field together, in
+        // PenOptionalData order (transform, start/end
+        // cap, join, miter limit, line style, dashed
+        // cap, dash offset, dashed data, alignment):
+        // the fields are walked in that order and the
+        // custom pattern dashes the line.
+        let mut opt = floats(&[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        opt.extend_from_slice(&dwords(&[1, 1, 1]));
+        opt.extend_from_slice(&floats(&[10.0]));
+        opt.extend_from_slice(&dwords(&[5, 2]));
+        opt.extend_from_slice(&floats(&[0.0]));
+        opt.extend_from_slice(&dwords(&[2]));
+        opt.extend_from_slice(&floats(&[1.0, 1.0]));
+        opt.extend_from_slice(&dwords(&[0]));
+        let img = scene(&pen(0, 0x3FF, &opt), true).unwrap();
+        let row: Vec<_> = (0..16).map(|x| px(&img, x, 6)).collect();
+        assert!(
+            row.contains(&red) && row.contains(&green),
+            "all-fields row {row:?}"
+        );
     }
 
     /// EMF+ pen embedded non-solid brush (ENG-4):
@@ -35909,10 +36003,19 @@ mod tests {
             extra(dwords(&[0xDBC0_1002, 1, 0, 0xFF00_0000, 0xFFFF_FFFF])),
             dwords(&[0xDBC0_1002, 1, 53, 0xFF00_0000, 0xFFFF_FFFF]),
             // Linear: flags relevant only to other forms
-            // (Path, FocusScales, DoNotTransform).
+            // (Path, FocusScales, DoNotTransform), an
+            // undefined BrushData bit (2.1.2.1 defines
+            // only 0x01/02/04/08/10/40/80/100), and
+            // preset colours combined with blend
+            // factors V or H+V (the valid-combination
+            // table in LinearGradientBrushOptionalData
+            // 2.2.2.25 lists no such row).
             linear(0x01, &[]),
             linear(0x40, &[]),
             linear(0x100, &[]),
+            linear(0x8000_0000, &[]),
+            linear(0x14, &preset),
+            linear(0x1C, &preset),
             // Linear: extra dword before / after the blend
             // table, truncated table, count past the table,
             // truncated transform.
@@ -35926,6 +36029,7 @@ mod tests {
             // DoNotTransform and an undefined bit here).
             path_gradient(0x01 | 0x100, &boundary_path, &[]),
             path_gradient(0x01 | 0x20, &boundary_path, &[]),
+            path_gradient(0x01 | 0x8000_0000, &boundary_path, &[]),
             // Path: extra dword before / after the focus
             // data, truncated focus, focus count other
             // than 2, boundary size off by a dword.
@@ -35945,6 +36049,8 @@ mod tests {
             texture(0x01, &image),
             texture(0x08, &image),
             texture(0x40, &image),
+            texture(0x20, &image),
+            texture(0x8000_0000, &image),
             texture(0, &before(&[], &image)),
             extra(texture(0, &image)),
             texture(0, &[]),
