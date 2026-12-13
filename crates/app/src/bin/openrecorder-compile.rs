@@ -83,7 +83,10 @@ fn parse_key(value: &str) -> Result<i32> {
 }
 
 fn parse_mod(value: &str) -> Result<i32> {
+    // Trim like `parse_key`: `.NET int.TryParse` accepts surrounding
+    // whitespace, so `--abortkeymod " 2"` works like `--abortkey " 81 "`.
     let v: i32 = value
+        .trim()
         .parse()
         .with_context(|| format!("--*mod expects a HotkeyModifiers bitmask 0-15, got `{value}`"))?;
     if !(0..=15).contains(&v) {
@@ -97,7 +100,9 @@ fn parse_mod(value: &str) -> Result<i32> {
 /// only `true`/`false` (any case) are accepted — `--hideplaybox=1`
 /// errors instead of silently meaning something else.
 fn parse_bool_flag(value: &str, flag: &str) -> Result<bool> {
-    match value.to_ascii_lowercase().as_str() {
+    // Trim like the numeric parsers (`.NET bool.Parse` allows
+    // surrounding whitespace): `--hideplaybox=" true "` is accepted.
+    match value.trim().to_ascii_lowercase().as_str() {
         "true" => Ok(true),
         "false" => Ok(false),
         _ => bail!("{flag} expects true or false, got `{value}`\n{USAGE}"),
@@ -617,6 +622,26 @@ mod tests {
     fn help_returns_parsed_help() {
         assert!(matches!(parse(&["--help"]), Ok(Parsed::Help)));
         assert!(matches!(parse(&["-h"]), Ok(Parsed::Help)));
+    }
+
+    #[test]
+    fn mod_and_bool_values_whitespace_trimmed() {
+        // Same `.NET TryParse` whitespace tolerance `parse_key` has:
+        // `--abortkeymod " 2"` / `--hideplaybox=" true "` must not
+        // error while `--abortkey " 81 "` succeeds.
+        let a = args_of(
+            parse(&[
+                "in.mcr",
+                "-o",
+                "out.exe",
+                "--abortkeymod",
+                " 2",
+                "--hideplaybox= true ",
+            ])
+            .unwrap(),
+        );
+        assert_eq!(a.settings.abort_play_key_mod.0, 2);
+        assert!(a.settings.hide_play_wnd);
     }
 
     #[test]

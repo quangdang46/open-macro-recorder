@@ -100,12 +100,31 @@ impl ParseError {
     }
 }
 
+/// Cap on how much of a parse-error message / source line is echoed
+/// back to the user. Both can embed an arbitrarily long corrupt line
+/// (a 1 MB `DELAY : 999…` line produced a 2 MB stderr dump — message
+/// and line each echoing the whole field); the raw values stay
+/// available in [`ParseError::message`] / [`ParseError::line_text`]
+/// for programmatic consumers, only the human-facing rendering is
+/// truncated, with the true length noted.
+pub fn truncate_error_text(s: &str) -> String {
+    const MAX_CHARS: usize = 160;
+    let total = s.chars().count();
+    if total <= MAX_CHARS {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(MAX_CHARS).collect();
+    format!("{head}… ({total} chars total)")
+}
+
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "{} (line {}, `{}`)",
-            self.message, self.line, self.line_text
+            truncate_error_text(&self.message),
+            self.line,
+            truncate_error_text(&self.line_text)
         )
     }
 }
@@ -1066,6 +1085,31 @@ mod tests {
         assert_eq!(err.line, 2);
         assert_eq!(err.line_text, "Mouse : 1 : 2 : Click");
         assert_eq!(err.message, "mock int.Parse failure");
+    }
+
+    #[test]
+    fn parse_error_display_truncates_huge_line_and_message() {
+        // A corrupt mega-line must not flood stderr/dialogs: both the
+        // message (which embeds the bad field) and the raw line are
+        // capped in Display, while the struct fields stay verbatim.
+        let huge = format!("DELAY : {}", "9".repeat(100_000));
+        let err = ParseError {
+            line: 3,
+            line_text: huge.clone(),
+            message: format!("int.Parse(`{}`)", "9".repeat(100_000)),
+        };
+        let shown = err.to_string();
+        assert!(shown.len() < 500, "display is bounded: {} bytes", shown.len());
+        assert!(shown.contains("(line 3,"), "{shown}");
+        assert!(shown.contains("chars total"), "{shown}");
+        assert_eq!(err.line_text, huge);
+        // Short errors render exactly as before.
+        let err = ParseError {
+            line: 2,
+            line_text: "DELAY : abc".to_string(),
+            message: "int.Parse(`abc`)".to_string(),
+        };
+        assert_eq!(err.to_string(), "int.Parse(`abc`) (line 2, `DELAY : abc`)");
     }
 
     #[test]

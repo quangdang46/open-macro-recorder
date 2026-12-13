@@ -352,7 +352,15 @@ pub fn parse_commands_tolerant(text: &str) -> TolerantParseOutcome {
             Ok(None) => {}
             // `parse_command_string_default` always reports `line == 1`;
             // the real 1-based line number comes from the enumeration.
-            Err(e) => malformed.push(format!("line {}: {} (`{}`)", i + 1, e.message, e.line_text)),
+            // Truncated like `ParseError`'s Display: a corrupt payload
+            // line can be arbitrarily long and this string lands on
+            // stderr / in a dialog verbatim.
+            Err(e) => malformed.push(format!(
+                "line {}: {} (`{}`)",
+                i + 1,
+                eng::mcr::truncate_error_text(&e.message),
+                eng::mcr::truncate_error_text(&e.line_text)
+            )),
         }
     }
     TolerantParseOutcome {
@@ -1211,6 +1219,21 @@ mod tests {
             parsed.malformed[0]
         );
         assert!(parsed.malformed[0].contains("DELAY : notanint"));
+    }
+
+    #[test]
+    fn parse_commands_tolerant_malformed_entry_is_bounded() {
+        // A corrupt payload mega-line must not produce a mega-byte
+        // stderr/dialog string (message + raw line both truncated).
+        let text = format!("DELAY : {}\n", "9".repeat(100_000));
+        let parsed = parse_commands_tolerant(&text);
+        assert_eq!(parsed.malformed.len(), 1);
+        assert!(
+            parsed.malformed[0].len() < 500,
+            "malformed entry is bounded: {} bytes",
+            parsed.malformed[0].len()
+        );
+        assert!(parsed.malformed[0].starts_with("line 1:"));
     }
 
     #[test]
