@@ -2164,7 +2164,8 @@ impl AppState {
         self.delete_selected(false);
     }
 
-    /// `OnPaste` — the specified loop splits on `"\n"`, trims each segment and
+    /// `OnPaste` — the specified loop splits on `"\n"`, trims each segment
+    /// (leading edge only here — see the loop) and
     /// runs `CreateFromCommandString`: `null` (unknown command) skips the
     /// line, a parse exception aborts the whole paste via the outer
     /// `catch`. Inserts after the first selected row (or appends),
@@ -2195,7 +2196,14 @@ impl AppState {
             if line.is_empty() {
                 continue;
             }
-            let trimmed = line.trim();
+            // Trim the LEADING edge (indented clipboard text) and the
+            // CRLF/tab tail, but never trailing spaces: they can be the
+            // empty last field of a copied command (`LABEL : `,
+            // `COMMENT : `, `COPY FILE :  : `...). A full trim turns
+            // `LABEL : ` into `LABEL :`, which the parser rejects —
+            // aborting the WHOLE paste, so copying any row with an
+            // empty trailing field made paste silently do nothing.
+            let trimmed = line.trim_start().trim_end_matches(['\r', '\t']);
             if trimmed.is_empty() {
                 continue;
             }
@@ -4334,6 +4342,30 @@ mod tests {
         bad.set_clipboard_text("DELAY : 100\nLABEL\nCOMMENT : x");
         bad.paste();
         assert!(names(&bad).is_empty());
+    }
+
+    #[test]
+    fn paste_roundtrips_copied_rows_with_empty_trailing_field() {
+        // Copy serializes an empty last field as a trailing space
+        // (`LABEL : `). Paste must not trim it away: `LABEL :` fails
+        // to parse and used to abort the whole paste, so copying any
+        // such row (empty label/comment/url/...) pasted nothing.
+        let mut state = state_with_commands(&["DELAY : 5", "LABEL : ", "COMMENT : "]);
+        state.set_selection(&[0, 1, 2]);
+        state.copy();
+        let mut other = AppState::new();
+        other.set_clipboard_text(state.clipboard_text().to_string());
+        other.paste();
+        assert_eq!(
+            other.collection().to_lines(),
+            "DELAY : 5\nLABEL : \nCOMMENT : \n"
+        );
+        // Indented / whitespace-only clipboard lines still behave:
+        // leading trim applies, blank segments are skipped.
+        let mut indented = AppState::new();
+        indented.set_clipboard_text("   \r\n  DELAY : 7  \r\n\t\nCOMMENT : x\r\n");
+        indented.paste();
+        assert_eq!(indented.collection().to_lines(), "DELAY : 7\nCOMMENT : x\n");
     }
 
     #[test]
