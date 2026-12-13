@@ -353,21 +353,14 @@ fn guard_ui_action(f: impl FnOnce()) {
 }
 
 fn main_inner() -> ExitCode {
-    // Snapshot the OS dark-mode flag before `force_light_appearance`
-    // pins the app to Aqua — the custom caption chrome follows the
-    // system appearance (dark titlebar under macOS dark mode).
-    ui::strips::init_chrome_dark();
-
-    // "Segoe UI" is not a macOS face; register any copies found on disk
-    // (Wine prefixes etc.) so the toolbar RECORD/PLAY labels match the
-    // Windows build instead of falling back to an arbitrary font.
-    openrecorder_ui::fonts::register_segoe_ui();
-    // Dialogs + command list request "Microsoft Sans Serif"; present the
-    // Wine/Tahoma substitute under that family so text tracks the reference.
-    openrecorder_ui::fonts::register_ms_sans_serif();
-
     // `Environment.GetCommandLineArgs` minus argv[0] — `CmdArgsList[1]`
     // is `raw[0]` here (see `app::cli` docs for the exact semantics).
+    // Parsed FIRST, before any GUI/font setup: registering fonts goes
+    // through Slint's shared collection, which initialises the
+    // platform backend and panics when no display is available — so
+    // a headless `--play` from cron/systemd (no DISPLAY) died in font
+    // registration before ever reaching the playback branch, and the
+    // panic net in `main` masked it as exit 0.
     let cli = app::cli::parse_cli_args(app::cli::env_args_lossy().skip(1));
 
     // macOS TCC prompts (platform addition — Windows needs none): the
@@ -396,6 +389,20 @@ fn main_inner() -> ExitCode {
             .unwrap_or(path);
         return ExitCode::from(app::cli::play_file_headless(Path::new(path)) as u8);
     }
+
+    // GUI-only setup, after the headless `--play` return above.
+    // Snapshot the OS dark-mode flag before `force_light_appearance`
+    // pins the app to Aqua — the custom caption chrome follows the
+    // system appearance (dark titlebar under macOS dark mode).
+    ui::strips::init_chrome_dark();
+
+    // "Segoe UI" is not a macOS face; register any copies found on disk
+    // (Wine prefixes etc.) so the toolbar RECORD/PLAY labels match the
+    // Windows build instead of falling back to an arbitrary font.
+    openrecorder_ui::fonts::register_segoe_ui();
+    // Dialogs + command list request "Microsoft Sans Serif"; present the
+    // Wine/Tahoma substitute under that family so text tracks the reference.
+    openrecorder_ui::fonts::register_ms_sans_serif();
 
     let settings = eng::load_settings();
     let launch = app::cli::ui_launch(&cli, &settings);

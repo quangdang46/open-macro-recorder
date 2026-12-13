@@ -443,6 +443,14 @@ pub fn compile_commands(
     if paths_same(output, runner_template) {
         bail!("output path is the runner template: {}", output.display());
     }
+    // `-o` naming an existing directory can never succeed — without
+    // this guard the compile wrote the whole template+payload tmp
+    // file first and only failed at the final rename onto the
+    // directory, with a generic "cannot write" error. Reject before
+    // reading the template so the message names the real problem.
+    if output.is_dir() {
+        bail!("output path is a directory: {}", output.display());
+    }
 
     let payload = eng::serialize_with_trailer(compiled, settings);
     let template = std::fs::read(runner_template).with_context(|| {
@@ -1949,6 +1957,30 @@ mod tests {
                 "{name}: output must not be written on template rejection"
             );
         }
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn compile_commands_rejects_directory_output_before_template_read() {
+        // `-o existing-dir.exe`: without an early guard the compile
+        // wrote the whole template+payload tmp file (hundreds of MB
+        // for a debug runner) and only failed at the final rename
+        // onto the directory, with a generic "cannot write" error.
+        let tmp = std::env::temp_dir().join(format!("or_compile_dirout_{}", std::process::id()));
+        let out_dir = tmp.join("out.exe");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let err = compile_commands(
+            &commands,
+            &out_dir,
+            &tmp.join("no-such-runner"),
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("is a directory"), "unexpected error {msg}");
+        assert!(out_dir.is_dir());
         std::fs::remove_dir_all(&tmp).ok();
     }
 }

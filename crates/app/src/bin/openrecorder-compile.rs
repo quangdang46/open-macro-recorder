@@ -327,6 +327,12 @@ fn run() -> Result<()> {
         requested
     };
     app::ensure_output_differs(&input, &output)?;
+    // `-o` naming an existing directory: fail before the overwrite
+    // prompt below asks to "overwrite" a directory it can never
+    // replace (`compile_commands` guards this too for API callers).
+    if output.is_dir() {
+        bail!("output path is a directory: {}", output.display());
+    }
 
     // `MainForm.CompileToEXE` shows the trial reminder BEFORE touching
     // the runner template (the specification precedes
