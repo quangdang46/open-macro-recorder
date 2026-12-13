@@ -896,6 +896,26 @@ impl LauncherRuntime {
         self.inner
             .engine
             .set_settings(launcher_engine_settings(settings));
+        // The launcher window (and its Settings dialog) stays reachable
+        // while a macro plays, so an abort/pause chord edited mid-run
+        // must re-arm live — pushing settings alone left the old chord
+        // registered while the strip tip already showed the new one.
+        // Idle applies must NOT arm: the pause chord would restart the
+        // loaded macro and both chords would squat launcher entries.
+        // WAIT FOR USER owns the abort chord for its own resume/abort
+        // semantics; its resume path re-arms from the then-current
+        // settings, so skip while it is up.
+        let engine = &self.inner.engine;
+        if self.is_playing() && !engine.is_stopped() && !engine.waiting_for_user() {
+            engine.register_playback_hotkeys();
+            // A finish landing around the re-arm either unregisters
+            // the tracked (new) chords in `playback_finished` or
+            // already ran before the register — the re-check catches
+            // the latter so no chord stays armed on an idle engine.
+            if !self.is_playing() || engine.is_stopped() {
+                engine.unregister_playback_hotkeys();
+            }
+        }
     }
 
     /// Full screen width — `playback_strip_origin`'s width basis
@@ -1735,6 +1755,63 @@ mod tests {
         assert_eq!(s.playback_speed, 5);
         assert_eq!(s.number_of_playbacks, 1);
         assert!(s.hide_play_wnd);
+    }
+
+    #[test]
+    fn apply_engine_settings_rearms_abort_chord_mid_playback() {
+        // The launcher Settings dialog is reachable while a macro plays
+        // (the launcher window stays up), and `apply_engine_settings`
+        // promises live application — but pushing the new settings into
+        // the engine alone left the OLD abort chord armed: the strip
+        // tip already showed the new chord, pressing it did nothing,
+        // and only the undocumented old chord still aborted.
+        let dir = std::env::temp_dir().join(format!("launcher-rt-rearm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("long.mcr");
+        std::fs::write(&mcr, "DELAY : 3000\n").unwrap();
+
+        let (rt, host) = runtime_with(vec![entry(0x58, 0, &mcr.to_string_lossy(), true)]);
+        // Idle apply must NOT arm playback chords (pause would restart
+        // a loaded macro / squat launcher entry chords).
+        let mut changed = Settings::default();
+        changed.abort_play_key = 0x57; // W, was Q
+        rt.apply_engine_settings(&changed);
+        assert!(
+            host.calls_named("try_register_hotkey")
+                .iter()
+                .all(|c| !c.args.contains("vk=87")),
+            "idle apply armed the abort chord: {:?}",
+            host.calls_named("try_register_hotkey")
+        );
+        // Restore the default abort chord for the replay below.
+        rt.apply_engine_settings(&Settings::default());
+
+        rt.register_all();
+        assert!(rt.replay_index(0));
+        assert!(rt.is_playing());
+        host.clear_calls();
+
+        rt.apply_engine_settings(&changed);
+        assert!(
+            host.calls_named("try_register_hotkey")
+                .iter()
+                .any(|c| c.args.contains("vk=87")),
+            "new abort chord never registered mid-playback: {:?}",
+            host.calls_named("try_register_hotkey")
+        );
+        assert!(
+            host.calls_named("unregister_hotkey")
+                .iter()
+                .any(|c| c.args.contains("vk=81")),
+            "old abort chord never unregistered: {:?}",
+            host.calls_named("unregister_hotkey")
+        );
+        // The new chord actually aborts; the old one is gone.
+        assert!(!host.press_registered_hotkey(0x51));
+        assert!(host.press_registered_hotkey(0x57));
+        wait_until_stopped(&rt);
+        assert!(!rt.is_playing());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
