@@ -388,6 +388,10 @@ struct X11Capture {
     /// connect. `None` (interning failed) disables window ops only;
     /// capture keeps working.
     atoms: Option<Atoms>,
+    /// XFixes version negotiation succeeded at connect (the server
+    /// rejects `GetCursorImageAndName` with a Request error until
+    /// the client has queried the version). Gates `is_wait_cursor`.
+    xfixes: bool,
 }
 
 /// Atoms the window operations need. Interned with
@@ -459,10 +463,18 @@ fn connect_x11() -> Option<X11Capture> {
         Ok((conn, screen_num)) => {
             warn_session_once();
             let atoms = intern_atoms(&conn);
+            let xfixes = {
+                use x11rb::protocol::xfixes::ConnectionExt as _;
+                conn.xfixes_query_version(5, 0)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .is_some()
+            };
             Some(X11Capture {
                 conn,
                 screen_num,
                 atoms,
+                xfixes,
             })
         }
         Err(e) => {
@@ -1623,6 +1635,12 @@ fn shutdown_argv(code: i32) -> Option<&'static [&'static str]> {
         0 => Some(&["loginctl", "terminate-session", "self"]),
         _ => None,
     }
+}
+
+/// XFixes cursor names that mean the hourglass (see
+/// `LinuxHost::is_wait_cursor`). Pure for unit tests.
+fn is_wait_cursor_name(name: &[u8]) -> bool {
+    matches!(name, b"watch" | b"wait")
 }
 
 fn spawn_detached(argv: &[&str]) {
@@ -3333,6 +3351,35 @@ impl PlatformHost for LinuxHost {
     }
 
     // ---- misc ----
+    fn is_wait_cursor(&self) -> bool {
+        // WAIT FOR CURSOR: the Windows check is `hCursor == IDC_WAIT`
+        // (the hourglass alone — IDC_APPSTARTING, arrow+hourglass,
+        // does not count). The X11 equivalent is the cursor's XFixes
+        // name: the core font cursor is "watch", themed cursors use
+        // "wait" (both name the same hourglass); "progress" is the
+        // IDC_APPSTARTING analogue and deliberately does not count.
+        // No name (unnamed cursor), no XFixes, or a Wayland-native
+        // session (the portal has no cursor query) reads as not-wait,
+        // so the command degrades to a no-op there instead of hanging.
+        if portal_enabled() {
+            return false;
+        }
+        self.with_x11(|x| {
+            use x11rb::protocol::xfixes::ConnectionExt as _;
+            if !x.xfixes {
+                return None;
+            }
+            let reply = x
+                .conn
+                .xfixes_get_cursor_image_and_name()
+                .ok()?
+                .reply()
+                .ok()?;
+            Some(is_wait_cursor_name(&reply.name))
+        })
+        .flatten()
+        .unwrap_or(false)
+    }
     fn shutdown_system(&self, code: i32) {
         if let Some(argv) = shutdown_argv(code) {
             spawn_detached(argv);
@@ -3678,6 +3725,74 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         let (x, y) = host.get_cursor_pos().expect("cursor pos");
         assert!(x > 1000 && y == 150, "expected right edge, got ({x},{y})");
+    }
+
+    /// WAIT FOR CURSOR on Linux: the X11 wait cursor (font-cursor
+    /// glyph XC_watch, themed name "watch") must read as a wait
+    /// cursor, and an ordinary arrow must not. Run:
+    /// `xvfb-run -a cargo test -p openrecorder-engine --lib -- --ignored linux_x11_wait_cursor`
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run)"]
+    fn linux_x11_wait_cursor_detected_by_name() {
+        use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _};
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        let (conn, screen_num) = x11rb::connect(None).expect("connect");
+        {
+            use x11rb::protocol::xfixes::ConnectionExt as _;
+            conn.xfixes_query_version(5, 0)
+                .expect("xfixes query")
+                .reply()
+                .expect("xfixes reply");
+        }
+        let root = conn.setup().roots[screen_num].root;
+        let font = conn.generate_id().expect("font id");
+        conn.open_font(font, b"cursor").expect("open cursor font");
+        let set_glyph = |glyph: u16, name: &[u8]| {
+            let cursor = conn.generate_id().expect("cursor id");
+            conn.create_glyph_cursor(
+                cursor,
+                font,
+                font,
+                glyph,
+                glyph + 1,
+                0,
+                0,
+                0,
+                0xffff,
+                0xffff,
+                0xffff,
+            )
+            .expect("create glyph cursor");
+            // Raw-protocol glyph cursors are unnamed; libX11's
+            // XCreateFontCursor and themed-cursor loaders set the
+            // XFixes name, which is what real desktops present.
+            {
+                use x11rb::protocol::xfixes::ConnectionExt as _;
+                conn.xfixes_set_cursor_name(cursor, name)
+                    .expect("set cursor name");
+            }
+            conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().cursor(cursor))
+                .expect("define root cursor");
+            conn.flush().expect("flush");
+        };
+        let host = LinuxHost::new();
+        // XC_watch = 150, XC_left_ptr = 68 (cursorfont glyphs).
+        set_glyph(150, b"watch");
+        assert!(host.is_wait_cursor(), "watch cursor must read as wait");
+        set_glyph(68, b"left_ptr");
+        assert!(!host.is_wait_cursor(), "arrow cursor must not read as wait");
+    }
+
+    #[test]
+    fn wait_cursor_names_are_hourglass_only() {
+        assert!(is_wait_cursor_name(b"watch"));
+        assert!(is_wait_cursor_name(b"wait"));
+        // "progress" is arrow+hourglass (IDC_APPSTARTING) — the
+        // Windows check counts IDC_WAIT alone, so it must not wait.
+        assert!(!is_wait_cursor_name(b"progress"));
+        assert!(!is_wait_cursor_name(b"left_ptr"));
+        assert!(!is_wait_cursor_name(b""));
+        assert!(!is_wait_cursor_name(b"Watch"));
     }
 
     #[test]
