@@ -1,0 +1,21 @@
+[package]
+name = "openrecorder-ui-edit-widgets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Generated-only crate (BUILD-1 split, step 1): holds the Slint-generated
+# code for the 39 Edit*Form dialogs plus edit_dialog_base, which used to be
+# include!d into openrecorder-ui's crate root. Compiling all 65 generated
+# entry points plus ~50k lines of handwritten UI in one rustc invocation
+# OOM-kills rustc at ~5.9 GB on a 6 GB-capped machine; splitting the
+# generated code into per-group crates keeps each rustc invocation small.
+# The .slint sources stay in crates/ui/ui/ (the misc/launcher dialogs import
+# edit_dialog_base.slint from there too); this crate only owns the
+# slint_build::compile() calls and the include!s. openrecorder-ui re-exports
+# everything from here, so `crate::EditMouseForm` etc. are unchanged.
+[dependencies]
+slint.workspace = true
+
+[build-dependencies]
+slint-build = "1"

@@ -30,55 +30,14 @@ fn main() {
     slint_build::compile("ui/playback_strip.slint").unwrap();
     slint_build::compile("ui/record_strip.slint").unwrap();
 
-    // Edit*Form dialogs . Each file is its own
-    // slint-build entry so the generated .rs files land in OUT_DIR; lib.rs
-    // wiring is owned by the ui-shell agent.
+    // Edit*Form dialogs: generated code lives in the
+    // openrecorder-ui-edit-widgets crate (BUILD-1 split, step 1); the
+    // rerun-if-changed lines below stay because the misc/launcher dialogs
+    // compiled here import edit_dialog_base.slint and friends.
     println!("cargo:rerun-if-changed=ui/edit_dialog_base.slint");
     println!("cargo:rerun-if-changed=ui/dialog_window.slint");
     println!("cargo:rerun-if-changed=ui/dialog_caption.slint");
     println!("cargo:rerun-if-changed=ui/dialogs");
-    slint_build::compile("ui/edit_dialog_base.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit1_mouse.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit1_keyboard.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit1_delay.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit1_wait_for_window.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit1_wait_for_user.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit1_wait_process.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit2_file_open.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit2_copy_file.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit2_del_file.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit2_if_file_exists.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit2_close_window.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit2_switch_to_window.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit2_move_wnd.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit2_if_window_exists.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit2_if_wnd_in_focus.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit2_if_process.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit2_set_clip.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit2_incr_clip.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit2_type_text.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit2_type_date.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit2_type_envir.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit3_find_pixel.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit3_if_pixel.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit3_if_pixel_found.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit3_find_image.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit3_if_image.slint").unwrap();
-
-    // Edit*Form dialogs batch 4 (bead edit4-r2x): IF/repeat/flow/misc.
-    slint_build::compile("ui/dialogs/edit4_if_message.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit4_if_clip.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit4_if_cur_iter.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit4_repeat.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit4_goto.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit4_label.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit4_comment.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit4_shutdown.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit4_ras.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit4_message_box.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit4_url.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit4_play_macro.slint").unwrap();
-    slint_build::compile("ui/dialogs/edit4_csharp.slint").unwrap();
 
     // Misc dialogs (bead misc-k3x). misc_widgets.slint is an import-only
     // helper (WinSpinInt/WinRadioML/WinCheckBox/WinLink) and needs no entry.

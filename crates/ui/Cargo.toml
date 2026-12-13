@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 openrecorder-app = { path = "../app" }
+# Generated Edit*Form dialog code, split out for BUILD-1 (see that crate).
+openrecorder-ui-edit-widgets = { path = "../ui-edit-widgets" }
 openrecorder-engine = { path = "../engine" }
 slint.workspace = true
 serde.workspace = true
