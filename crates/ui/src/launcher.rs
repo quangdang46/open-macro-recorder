@@ -191,7 +191,7 @@ impl LauncherStore {
                                 .into_iter()
                                 .map(|(vk, modifier, path, enabled)| HotkeyEntry {
                                     vk,
-                                    modifier,
+                                    modifier: modifier & 0xF,
                                     path,
                                     enabled,
                                     ..HotkeyEntry::default()
@@ -309,6 +309,13 @@ fn parse_store_lenient(text: &str) -> LauncherStore {
                     store.entries = arr
                         .iter()
                         .filter_map(|v| serde_json::from_value::<HotkeyEntry>(v.clone()).ok())
+                        // Mask garbage modifier bits (only Alt|Control|
+                        // Shift|Win exist) so chord equality/display
+                        // match what registration actually arms.
+                        .map(|mut e| {
+                            e.modifier &= 0xF;
+                            e
+                        })
                         .collect();
                 }
                 // Non-array `Hotkeys` -> field default (empty list),
@@ -486,6 +493,21 @@ mod tests {
         assert_eq!(loaded.entries, store.entries);
         assert_eq!(loaded.entries[0].hotkey_display(), "Ctrl+Alt+X");
         assert!(!loaded.entries[1].enabled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn garbage_modifier_bits_masked_on_load() {
+        let dir = std::env::temp_dir().join(format!("launcher-test-mods-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        fs::write(
+            &path,
+            r#"{"Hotkeys":[{"Key":88,"Modifier":999999,"Path":"a.mcr","Enabled":true}]}"#,
+        )
+        .unwrap();
+        let loaded = LauncherStore::load_from(&path);
+        assert_eq!(loaded.entries[0].modifier, 999_999 & 0xF);
         let _ = fs::remove_dir_all(&dir);
     }
 

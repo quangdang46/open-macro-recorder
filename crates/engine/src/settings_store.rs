@@ -104,6 +104,7 @@ pub fn load_settings() -> Settings {
             if registry_shadowed {
                 if let Some(mut imported) = import_windows_registry_settings() {
                     apply_pause_play_key_migration(&mut imported);
+                    sanitize_loaded_settings(&mut imported);
                     // Imported values were never "loaded" by this
                     // process — drop any stale snapshot so the save
                     // below writes the full imported document instead
@@ -135,6 +136,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
         Err(_) => Settings::default(),
     };
     apply_pause_play_key_migration(&mut settings);
+    sanitize_loaded_settings(&mut settings);
     record_settings_snapshot(path, &settings);
     settings
 }
@@ -601,6 +603,30 @@ pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
     Ok(())
 }
 
+/// Clamp hand-edited / foreign-store values to the ranges the UI can
+/// represent, on every load path (JSON + registry import). Without
+/// this, a stored `PlaybackSpeed` of e.g. 1000 makes
+/// `speed_coefficient()` astronomically large (inf at i32::MAX), so
+/// every DELAY saturates to ~24 days and playback wedges; a negative
+/// `NumberOfPlaybacks` makes Play silently run zero passes; garbage
+/// modifier bits make two visibly identical chords compare unequal in
+/// the Settings duplicate check. In-range values (everything the app
+/// itself writes: speed 1..=9, playbacks 0..=99999, modifier flags
+/// Alt|Control|Shift|Win) pass through untouched.
+fn sanitize_loaded_settings(settings: &mut Settings) {
+    settings.playback_speed = settings.playback_speed.clamp(0, 9);
+    settings.number_of_playbacks = settings.number_of_playbacks.clamp(0, 99_999);
+    for mods in [
+        &mut settings.abort_play_key_mod,
+        &mut settings.pause_play_key_mod,
+        &mut settings.record_key_mod,
+        &mut settings.step_by_step_play_key_mod,
+        &mut settings.abort_rec_key_mod,
+    ] {
+        mods.0 &= 0xF;
+    }
+}
+
 /// Specified migration: a stored
 /// `PausePlayKey == 19` (Pause/Break) is reset to `P` + Ctrl.
 fn apply_pause_play_key_migration(settings: &mut Settings) {
@@ -667,6 +693,11 @@ pub fn load_recent_files_from(path: &Path) -> Vec<String> {
     // `RecentFiles()` skips `IsNullOrEmpty` entries — a hand-edited
     // `[""]` must not produce a phantom menu row.
     files.retain(|f| !f.is_empty());
+    // A hand-edited list can repeat a path; duplicates waste menu
+    // slots and break `add_recent_file`'s uniqueness assumption.
+    // Keep the first (most recent) occurrence.
+    let mut seen = std::collections::HashSet::new();
+    files.retain(|f| seen.insert(f.clone()));
     files.truncate(MAX_RECENT_FILES);
     files
 }
@@ -1239,6 +1270,38 @@ mod tests {
         assert_eq!(loaded.pause_play_key_mod, HotkeyModifiers::CONTROL);
         // Other keys untouched by the migration.
         assert_eq!(loaded.abort_play_key, 0x51);
+    }
+
+    #[test]
+    fn out_of_range_values_clamp_on_load() {
+        // Hand-edited extremes must not wedge playback: speed 1000
+        // would make the DELAY coefficient astronomical (inf at
+        // i32::MAX), negative playbacks would run zero passes.
+        let path = temp_file("clamp-hi");
+        fs::write(
+            &path,
+            br#"{"PlaybackSpeed":1000,"NumberOfPlaybacks":2147483647,"RecordKeyMod":999999,"PausePlayKeyMod":-8}"#,
+        )
+        .unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 9);
+        assert!(loaded.speed_coefficient().is_finite());
+        assert_eq!(loaded.number_of_playbacks, 99_999);
+        assert_eq!(loaded.record_key_mod.0, 999_999 & 0xF);
+        assert_eq!(loaded.pause_play_key_mod, HotkeyModifiers::WIN);
+
+        let path = temp_file("clamp-lo");
+        fs::write(&path, br#"{"PlaybackSpeed":-1000,"NumberOfPlaybacks":-5}"#).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 0);
+        assert_eq!(loaded.number_of_playbacks, 0);
+    }
+
+    #[test]
+    fn recent_files_dedupe_on_load() {
+        let path = temp_file("recent-dedupe");
+        fs::write(&path, br#"["/a.mcr","/a.mcr","/b.mcr","/a.mcr"]"#).unwrap();
+        assert_eq!(load_recent_files_from(&path), ["/a.mcr", "/b.mcr"]);
     }
 
     #[test]
