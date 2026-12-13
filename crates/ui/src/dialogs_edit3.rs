@@ -223,13 +223,17 @@ fn updown_value(text: &str, min: i32, max: i32, field: &'static str) -> Result<i
 
 /// Lenient read-back for a DISABLED field group (rect fields while
 /// `cbRectangle` is off): OK must not wedge on text the user can't
-/// edit (E4 principle), so unparseable text falls back to 0. Parseable
-/// stored values round-trip through the widened coordinate range.
-fn updown_value_lenient(text: &str, min: i32, max: i32) -> i32 {
-    crate::dialogs_edit1::parse_updown_decimal(text)
-        .unwrap_or(0.0)
-        .trunc()
-        .clamp(min as f64, max as f64) as i32
+/// edit (E4 principle), so unparseable text falls back to the stored
+/// component (`fallback`) — the same keep-previous rule the Mouse /
+/// MoveWnd dialogs apply to their disabled fields. Falling back to 0
+/// silently zeroed a stored rect edge the user could no longer edit
+/// (type garbage, uncheck `cbRectangle`, OK). Parseable values
+/// round-trip through the widened coordinate range.
+fn updown_value_lenient(text: &str, min: i32, max: i32, fallback: i32) -> i32 {
+    match crate::dialogs_edit1::parse_updown_decimal(text) {
+        Some(v) => v.trunc().clamp(min as f64, max as f64) as i32,
+        None => fallback,
+    }
 }
 
 /// Coordinate range for rect/region edges. The designer range is
@@ -433,6 +437,12 @@ pub struct PixelSearchDraft {
     pub left_text: String,
     pub bottom_text: String,
     pub right_text: String,
+    /// Rect stored on the command when the dialog loaded. Not a form
+    /// field: the OK handlers inject it into the `from_form` draft
+    /// (like `image_bytes` on the image drafts) so unparseable text
+    /// left in the DISABLED rect group falls back to the stored edge
+    /// instead of 0. `Rect::EMPTY` when unknown (fresh insert).
+    pub stored_rect: Rect,
 }
 
 impl PixelSearchDraft {
@@ -445,6 +455,7 @@ impl PixelSearchDraft {
             left_text: rect.left.to_string(),
             bottom_text: rect.bottom.to_string(),
             right_text: rect.right.to_string(),
+            stored_rect: rect,
         }
     }
 
@@ -474,6 +485,13 @@ impl PixelSearchDraft {
     /// rejects only while the rect fields are enabled
     /// (`search_rect`); disabled fields use the lenient read-back.
     pub fn rect(&self) -> Result<Rect, DialogReject> {
+        self.rect_with_fallback(self.stored_rect)
+    }
+
+    /// [`Self::rect`] with an explicit stored-rect fallback for the
+    /// disabled group — the live-command paths pass the command's
+    /// current rect (the Mouse/MoveWnd keep-previous rule).
+    fn rect_with_fallback(&self, fallback: Rect) -> Result<Rect, DialogReject> {
         if self.search_rect {
             Ok(Rect::new(
                 updown_value(&self.left_text, -COORD_MAX, COORD_MAX, "Left")?,
@@ -483,10 +501,10 @@ impl PixelSearchDraft {
             ))
         } else {
             Ok(Rect::new(
-                updown_value_lenient(&self.left_text, -COORD_MAX, COORD_MAX),
-                updown_value_lenient(&self.top_text, -COORD_MAX, COORD_MAX),
-                updown_value_lenient(&self.right_text, -COORD_MAX, COORD_MAX),
-                updown_value_lenient(&self.bottom_text, -COORD_MAX, COORD_MAX),
+                updown_value_lenient(&self.left_text, -COORD_MAX, COORD_MAX, fallback.left),
+                updown_value_lenient(&self.top_text, -COORD_MAX, COORD_MAX, fallback.top),
+                updown_value_lenient(&self.right_text, -COORD_MAX, COORD_MAX, fallback.right),
+                updown_value_lenient(&self.bottom_text, -COORD_MAX, COORD_MAX, fallback.bottom),
             ))
         }
     }
@@ -514,7 +532,7 @@ impl PixelSearchDraft {
         // Parse everything before mutating — a rejected save leaves
         // the command untouched (PreventFormClose semantics).
         let color = self.color()?;
-        let rect = self.rect()?;
+        let rect = self.rect_with_fallback(cmd.rectangle_to_search_in)?;
         cmd.color = color;
         cmd.foreground_window_only = self.search_in;
         cmd.search_in_rect = self.search_rect;
@@ -528,7 +546,7 @@ impl PixelSearchDraft {
         cmd: &mut IfPixelFoundCommand,
     ) -> Result<(), DialogReject> {
         let color = self.color()?;
-        let rect = self.rect()?;
+        let rect = self.rect_with_fallback(cmd.rectangle_to_search_in)?;
         cmd.color = color;
         cmd.foreground_window_only = self.search_in;
         cmd.search_in_rect = self.search_rect;
@@ -542,14 +560,12 @@ impl PixelSearchDraft {
     /// rejected save leaves the stored values untouched). `WrongCommand`
     /// for anything but an IF PIXEL FOUND.
     pub fn apply_if_pixel_found(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::IfPixelFound(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
+        let prev_rect = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::IfPixelFound(f)) => f.rectangle_to_search_in,
+            _ => return Err(DialogReject::WrongCommand),
+        };
         let color = self.color()?;
-        let rectangle_to_search_in = self.rect()?;
+        let rectangle_to_search_in = self.rect_with_fallback(prev_rect)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfPixelFound(IfPixelFoundDialogFields {
             color,
             foreground_window_only: self.search_in,
@@ -603,7 +619,9 @@ impl PixelSearchDraft {
             color: 0,
             foreground_window_only: false,
             search_in_rect: false,
-            rectangle_to_search_in: Rect::EMPTY,
+            // Seed the stored rect so the disabled-group fallback in
+            // `apply_to_find_pixel` keeps its edges (see `stored_rect`).
+            rectangle_to_search_in: self.stored_rect,
         };
         self.apply_to_find_pixel(&mut cmd)?;
         Ok(cmd)
@@ -615,7 +633,7 @@ impl PixelSearchDraft {
             color: 0,
             foreground_window_only: false,
             search_in_rect: false,
-            rectangle_to_search_in: Rect::EMPTY,
+            rectangle_to_search_in: self.stored_rect,
         };
         self.apply_to_if_pixel_found(&mut cmd)?;
         Ok(cmd)
@@ -644,6 +662,7 @@ impl PixelSearchDraft {
             left_text: form.get_left_text().to_string(),
             bottom_text: form.get_bottom_text().to_string(),
             right_text: form.get_right_text().to_string(),
+            stored_rect: Rect::EMPTY, // injected by the OK handler
         }
     }
 
@@ -686,6 +705,7 @@ impl PixelSearchDraft {
             left_text: form.get_left_text().to_string(),
             bottom_text: form.get_bottom_text().to_string(),
             right_text: form.get_right_text().to_string(),
+            stored_rect: Rect::EMPTY, // injected by the OK handler
         }
     }
 
@@ -2091,6 +2111,7 @@ pub fn open_edit_find_pixel(
             return Ok(());
         }
     };
+    let stored_rect = draft.stored_rect;
     let form = EditFindPixelForm::new()?;
     form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_find_pixel_form(&form);
@@ -2107,7 +2128,9 @@ pub fn open_edit_find_pixel(
                 if let Some(md) = &hooks.mark_dirty {
                     md();
                 }
-                match PixelSearchDraft::from_find_pixel_form(&f).build_find_pixel_shared() {
+                let mut d = PixelSearchDraft::from_find_pixel_form(&f);
+                d.stored_rect = stored_rect;
+                match d.build_find_pixel_shared() {
                     Ok(new_cmd) => {
                         finish_dialog(&weak, &session, DialogOutcome::Confirmed, Some(new_cmd));
                     }
@@ -2244,6 +2267,7 @@ pub fn open_edit_if_pixel_found(
             return Ok(());
         }
     };
+    let stored_rect = draft.stored_rect;
     let form = EditIfPixelFoundForm::new()?;
     form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_if_pixel_found_form(&form);
@@ -2261,7 +2285,9 @@ pub fn open_edit_if_pixel_found(
                 if let Some(md) = &hooks.mark_dirty {
                     md();
                 }
-                match PixelSearchDraft::from_if_pixel_found_form(&f).build_if_pixel_found_shared() {
+                let mut d = PixelSearchDraft::from_if_pixel_found_form(&f);
+                d.stored_rect = stored_rect;
+                match d.build_if_pixel_found_shared() {
                     Ok(new_cmd) => {
                         finish_dialog(&weak, &session, DialogOutcome::Confirmed, Some(new_cmd));
                     }
@@ -3068,6 +3094,7 @@ mod tests {
             left_text: "2".into(),
             bottom_text: "30".into(),
             right_text: "40".into(),
+            ..Default::default()
         };
         let mut cmd = IfPixelFoundCommand {
             color: 0,
@@ -3127,6 +3154,56 @@ mod tests {
         // (E4 principle) — lenient fallback for the disabled group.
         d.search_rect = false;
         assert_eq!(d.rect(), Ok(Rect::new(-1920, 99_999, 42, 0)));
+    }
+
+    #[test]
+    fn pixel_search_disabled_rect_garbage_keeps_stored_edges() {
+        // Type garbage in the rect group, uncheck `cbRectangle` (fields
+        // disabled), press OK: the rect is still written unconditionally,
+        // so the unparseable edges must fall back to the STORED rect —
+        // not 0 (the old lenient fallback silently zeroed them, unlike
+        // the Mouse/MoveWnd disabled-field keep-previous rule).
+        let stored = Rect::new(60, 50, 210, 200);
+        let mut d = PixelSearchDraft::load_find_pixel(&FindPixelCommand {
+            color: 0xFF,
+            foreground_window_only: false,
+            search_in_rect: true,
+            rectangle_to_search_in: stored,
+        });
+        d.search_rect = false;
+        d.left_text = "abc".into();
+        d.top_text = "".into();
+        // Parseable disabled edges still write through.
+        d.right_text = "300".into();
+        assert_eq!(d.rect(), Ok(Rect::new(60, 50, 300, 200)));
+        let built = d.build_find_pixel().unwrap();
+        assert_eq!(built.rectangle_to_search_in, Rect::new(60, 50, 300, 200));
+        assert!(!built.search_in_rect);
+
+        // Live-command path (btnTest / apply_to): a from_form draft has
+        // no stored_rect, so the command's current rect is the fallback.
+        let mut d2 = d.clone();
+        d2.stored_rect = Rect::EMPTY;
+        let mut cmd = IfPixelFoundCommand {
+            color: 0,
+            foreground_window_only: false,
+            search_in_rect: true,
+            rectangle_to_search_in: stored,
+        };
+        d2.apply_to_if_pixel_found(&mut cmd).unwrap();
+        assert_eq!(cmd.rectangle_to_search_in, Rect::new(60, 50, 300, 200));
+        let mut cmd2 = IfPixelFoundCommand {
+            color: 0,
+            foreground_window_only: false,
+            search_in_rect: true,
+            rectangle_to_search_in: stored,
+        };
+        d2.apply_if_pixel_found(&mut cmd2).unwrap();
+        assert_eq!(cmd2.rectangle_to_search_in, Rect::new(60, 50, 300, 200));
+
+        // Enabled group still rejects garbage (no silent fallback).
+        d.search_rect = true;
+        assert_eq!(d.rect(), Err(DialogReject::InvalidNumber("Left")));
     }
 
     #[test]
