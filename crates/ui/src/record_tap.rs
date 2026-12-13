@@ -18,7 +18,7 @@
 //! events through `Inner::feed_*` directly.
 
 use std::sync::Weak;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::sync::{atomic::AtomicBool, Arc};
 
 use crate::record_play::Inner;
@@ -82,13 +82,34 @@ impl InputTapHandle {
         {}
     }
 
-    /// Windows drain barrier — see `Inner::drain_input_tap`. No-op
-    /// where the tap delivers synchronously (macOS CGEventTap runs the
-    /// feed inside the tap callback, like the specified hook proc).
+    /// Drain barrier, deliver mode — see `Inner::drain_input_tap`.
+    /// No-op where the tap delivers synchronously (macOS CGEventTap
+    /// runs the feed inside the tap callback, like the specified
+    /// hook proc).
     #[cfg(windows)]
     pub(crate) fn flush(&self) {
         if let Some(hook) = &self.hook {
             hook.flush();
+        }
+    }
+
+    /// Linux drain barrier, deliver mode: the capture thread
+    /// delivers everything queued before the pause mark (gate
+    /// bypassed) so the trim sees the triggering event.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn flush(&self) {
+        if let Some(recorder) = &self.recorder {
+            recorder.flush_deliver();
+        }
+    }
+
+    /// Linux drain barrier, discard mode: queued input drops
+    /// through the closed gate before resume reopens it, so the
+    /// resume click cannot record as a stray button-up.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn flush_discard(&self) {
+        if let Some(recorder) = &self.recorder {
+            recorder.flush_discard();
         }
     }
 }
@@ -207,13 +228,22 @@ pub(crate) fn start_input_tap(
 /// Linux: `LinuxInputRecorder` runs XInput2 raw capture on its own
 /// thread (InputCapture portal + libei on Wayland-native) and calls
 /// the handler per global input event — feed them straight into
-/// `Inner`, like the macOS tap.
+/// `Inner`, like the macOS tap. `accepting` is the session
+/// `Recorder`'s gate flag: capture drops input while paused/stopped
+/// (the Windows proc-gate counterpart), and the flush/stop drains
+/// deliver what was queued before the gate closed so the
+/// pause/stop trims remove the triggering event, not an earlier
+/// legitimate command the async capture thread had not fed yet.
 #[cfg(target_os = "linux")]
-pub(crate) fn start_input_tap(inner: Weak<Inner>) -> Result<InputTapHandle, String> {
+pub(crate) fn start_input_tap(
+    inner: Weak<Inner>,
+    accepting: Arc<AtomicBool>,
+) -> Result<InputTapHandle, String> {
     use openrecorder_engine::LinuxInputRecorder;
 
     let ready_inner = inner.clone();
     let mut recorder = LinuxInputRecorder::new();
+    recorder.set_accepting_flag(accepting);
     recorder.set_event_handler(move |ev| {
         if let Some(inner) = inner.upgrade() {
             inner.feed_linux_event(ev);

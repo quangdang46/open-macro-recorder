@@ -1062,23 +1062,36 @@ impl Inner {
     /// the capture thread.
     #[cfg(target_os = "linux")]
     pub(crate) fn feed_linux_event(&self, ev: LinuxRecordedEvent) {
+        // Trusted hook-channel feed, like Windows: the capture
+        // thread already applied the `accepting` gate at capture
+        // time, and the flush/stop drains deliberately deliver
+        // events queued before the pause/stop mark closed it.
+        // Routing through the direct feed would drop exactly
+        // those tail events at dispatch (`paused`/stopped), and
+        // the trim that follows would eat an earlier legitimate
+        // command instead of the pause/stop trigger.
+        let now = self.host.tick_count();
         match ev {
-            LinuxRecordedEvent::Key { vk, down } => self.record_key_event(
+            LinuxRecordedEvent::Key { vk, down } => self.record_key_event_hook(
                 vk,
                 if down {
                     KeyboardEventType::KeyDown
                 } else {
                     KeyboardEventType::KeyUp
                 },
+                false,
+                now,
             ),
-            LinuxRecordedEvent::MouseMove { x, y } => self.record_mouse_move(x, y),
-            LinuxRecordedEvent::MouseButton { code, x, y } => self.record_mouse_button(x, y, code),
+            LinuxRecordedEvent::MouseMove { x, y } => self.record_mouse_move_hook(x, y, now),
+            LinuxRecordedEvent::MouseButton { code, x, y } => {
+                self.record_mouse_button_hook(x, y, code, now)
+            }
             LinuxRecordedEvent::Scroll {
                 delta,
                 horizontal,
                 x,
                 y,
-            } => self.record_mouse_wheel(
+            } => self.record_mouse_wheel_hook(
                 x,
                 y,
                 WheelScroll {
@@ -1091,6 +1104,7 @@ impl Inner {
                     units_per_notch: 120,
                     use_current_position: false,
                 },
+                now,
             ),
         }
     }
@@ -1192,15 +1206,31 @@ impl Inner {
     /// the hook thread, so the pause/stop hotkey handler already sees
     /// the triggering event as the command-list tail). No-op where the
     /// tap delivers synchronously (macOS CGEventTap) or is absent.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn drain_input_tap(&self) {
         if let Some(tap) = lock(&self.input_tap).as_ref() {
             tap.flush();
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     fn drain_input_tap(&self) {}
+
+    /// Resume-side drain: drop input queued while paused BEFORE
+    /// the gate reopens (Linux capture is async — the resume
+    /// click's button-up may still be queued and would otherwise
+    /// record as a stray LeftButtonUp). Windows procs drop at
+    /// enqueue while paused and macOS delivers synchronously, so
+    /// only Linux needs the barrier.
+    #[cfg(target_os = "linux")]
+    fn drain_input_tap_discard(&self) {
+        if let Some(tap) = lock(&self.input_tap).as_ref() {
+            tap.flush_discard();
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn drain_input_tap_discard(&self) {}
 
     fn sync_record_state(&self) {
         let paused = lock(&self.recorder)
@@ -1379,12 +1409,12 @@ impl Inner {
             return RecordStartOutcome::Failed;
         }
 
-        // Windows: clone the session Recorder's hook-time gate flag BEFORE
-        // moving it into the slot — `InputHook`'s procs poll it to drop
-        // paused/stopped input (cross-platform design `_recording && !_paused` compatibility).
-        // The Recorder keeps it in sync on every pause/resume/stop, so no
-        // further plumbing is needed.
-        #[cfg(windows)]
+        // Windows/Linux: clone the session Recorder's hook-time gate
+        // flag BEFORE moving it into the slot — the capture procs/
+        // thread poll it to drop paused/stopped input. The Recorder
+        // keeps it in sync on every pause/resume/stop, so no further
+        // plumbing is needed.
+        #[cfg(any(windows, target_os = "linux"))]
         let accepting = recorder.accepting_flag();
 
         *lock(&self.recorder) = Some(recorder);
@@ -1444,9 +1474,9 @@ impl Inner {
         // Windows) that feeds the recorder. A refusal rolls the session
         // back, like the specified `WinInputHook.Start` returning false.
         if self.use_platform_tap {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             let tap_result = record_tap::start_input_tap(self.weak(), accepting);
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             let tap_result = record_tap::start_input_tap(self.weak());
             match tap_result {
                 Ok(tap) => *lock(&self.input_tap) = Some(tap),
@@ -1672,13 +1702,15 @@ impl Inner {
         }
         let settings = self.settings();
         let host = self.host.clone();
-        // Resume arm — no drain needed: the `accepting` gate stayed
-        // closed while paused so nothing new was enqueued.
+        // Resume arm — drain-discard first (Linux): input queued
+        // while paused, above all the resume click's button-up,
+        // must drop through the closed gate before it reopens.
         let paused = lock(&self.recorder)
             .as_ref()
             .map(|r| r.is_paused())
             .unwrap_or(false);
         if paused {
+            self.drain_input_tap_discard();
             let _ = self.with_recorder(|rec| rec.resume(&*host));
             self.sync_record_state();
             return;
@@ -3680,6 +3712,56 @@ mod tests {
         assert!(!vks.contains(&0x52), "pause chord trimmed: {vks:?}");
         assert!(!vks.contains(&0x43), "paused direct feed dropped: {vks:?}");
         assert!(vks.contains(&0x44), "pre-mark hook feed kept: {vks:?}");
+    }
+
+    /// Linux ordering: the capture thread is async, so the
+    /// pause/stop trigger reaches the recorder through the
+    /// flush/stop drain AFTER the pause/stop mark — the trusted
+    /// feed must still record it so the trim removes the trigger,
+    /// not an earlier legitimate click. Simulates the drain
+    /// delivery order: trigger fed, then pause toggle trims.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_feed_pause_trim_removes_trigger_not_legit_click() {
+        let (app, _host) = test_app();
+        assert_eq!(app.record_start_replace(), RecordStartOutcome::Started);
+        let click =
+            |x: i32, code: MouseEventCodes| LinuxRecordedEvent::MouseButton { code, x, y: 10 };
+        // Legitimate click at x=100, then the strip pause click at
+        // x=20 delivered by the drain.
+        app.inner
+            .feed_linux_event(click(100, MouseEventCodes::LeftButtonDown));
+        app.inner
+            .feed_linux_event(click(100, MouseEventCodes::LeftButtonUp));
+        app.inner
+            .feed_linux_event(click(20, MouseEventCodes::LeftButtonDown));
+        app.inner
+            .feed_linux_event(click(20, MouseEventCodes::LeftButtonUp));
+        app.record_strip_pause_toggle();
+        assert!(app.record_state().paused);
+        app.record_strip_pause_toggle(); // resume
+        assert!(!app.record_state().paused);
+        // Strip stop click delivered by the stop drain, then stop.
+        app.inner
+            .feed_linux_event(click(30, MouseEventCodes::LeftButtonDown));
+        app.inner
+            .feed_linux_event(click(30, MouseEventCodes::LeftButtonUp));
+        app.record_stop_from_strip();
+        let xs: Vec<i32> = app.with_collection(|c| {
+            c.commands()
+                .iter()
+                .filter_map(|cmd| {
+                    let g = cmd.lock().ok()?;
+                    g.mouse_event_code()?;
+                    // describe()[2] is "X = <n>" for absolute coords.
+                    g.describe()
+                        .get(2)
+                        .and_then(|s| s.strip_prefix("X = "))
+                        .and_then(|s| s.parse().ok())
+                })
+                .collect()
+        });
+        assert_eq!(xs, vec![100, 100], "only the legit click survives");
     }
 
     /// `record_lifecycle`: two concurrent record-start calls (the specified

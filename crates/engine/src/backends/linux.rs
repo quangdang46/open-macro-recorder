@@ -2029,6 +2029,46 @@ pub struct LinuxInputRecorder {
     join: Option<std::thread::JoinHandle<()>>,
     handler: Option<std::sync::Arc<dyn Fn(LinuxRecordedEvent) + Send + Sync>>,
     portal: Option<PortalInputCapture>,
+    /// Session gate (`Recorder::accepting_flag`): `true` iff
+    /// recording && !paused. Checked at capture time so input
+    /// during pause/after stop is never delivered — the Linux
+    /// counterpart of the Windows LL-hook proc gate. `None`
+    /// (watch_any_input, tests) delivers everything.
+    accepting: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Drain barrier into the X11 capture thread (see
+    /// [`LinuxInputRecorder::flush_deliver`]).
+    flush_tx: Option<std::sync::mpsc::Sender<CaptureFlush>>,
+    capture_thread: Option<std::thread::ThreadId>,
+}
+
+/// One drain-barrier request to the X11 capture thread: process
+/// every event the X server has already queued, then ack.
+/// `deliver` events bypass the accepting gate (they occurred
+/// before the pause/stop mark that closed it — the pause/stop
+/// trigger itself is in that queue, and the caller's trim must
+/// see it as the tail); discard mode drops them through the
+/// closed gate (the resume click queued before the gate reopens
+/// must not record as a stray button-up).
+struct CaptureFlush {
+    deliver: bool,
+    ack: std::sync::mpsc::Sender<()>,
+}
+
+/// Deliver one captured event unless the session gate is closed.
+/// `force` is the drain/stop path: events queued before the gate
+/// closed still deliver, mirroring the Windows hook channel
+/// (accepted at enqueue time, drained before the trim).
+fn deliver_captured(
+    handler: &dyn Fn(LinuxRecordedEvent),
+    accepting: Option<&std::sync::atomic::AtomicBool>,
+    force: bool,
+    ev: LinuxRecordedEvent,
+) {
+    if force || accepting.is_none_or(|f| f.load(Ordering::Acquire)) {
+        // Contain handler panics: the capture thread must survive a
+        // bad consumer the way the Windows dispatcher does.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(ev)));
+    }
 }
 
 impl Default for LinuxInputRecorder {
@@ -2044,6 +2084,56 @@ impl LinuxInputRecorder {
             join: None,
             handler: None,
             portal: None,
+            accepting: None,
+            flush_tx: None,
+            capture_thread: None,
+        }
+    }
+
+    /// Install the session gate checked at capture time (see the
+    /// `accepting` field). Call before `start`.
+    pub fn set_accepting_flag(&mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.accepting = Some(flag);
+    }
+
+    /// Drain barrier, deliver mode: block until the X11 capture
+    /// thread has delivered every event queued before this call
+    /// (bypassing the accepting gate). The pause path closes the
+    /// gate, flushes, then trims — so the trim removes the
+    /// pause-triggering event, not an earlier legitimate one the
+    /// async capture thread had not delivered yet. No-op on the
+    /// portal path (no barrier into the EIS reader; the gate
+    /// still drops paused input there) and when not running.
+    pub fn flush_deliver(&self) {
+        self.flush(true);
+    }
+
+    /// Drain barrier, discard mode: block until queued events are
+    /// processed through the (closed) gate and dropped. The
+    /// resume path flushes BEFORE reopening the gate so the
+    /// resume click's queued button-up cannot record stray.
+    pub fn flush_discard(&self) {
+        self.flush(false);
+    }
+
+    fn flush(&self, deliver: bool) {
+        let Some(tx) = &self.flush_tx else { return };
+        // The handler runs on the capture thread; a flush from
+        // inside it would wait for itself.
+        if self.capture_thread == Some(std::thread::current().id()) {
+            return;
+        }
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+        if tx
+            .send(CaptureFlush {
+                deliver,
+                ack: ack_tx,
+            })
+            .is_ok()
+        {
+            // Bounded: a wedged capture thread must not hang the
+            // pause/resume caller (the trim then runs as before).
+            let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
         }
     }
 
@@ -2066,10 +2156,18 @@ impl LinuxInputRecorder {
         }
         if portal_enabled() {
             warn_session_once();
-            let handler = match &self.handler {
+            let inner = match &self.handler {
                 Some(h) => std::sync::Arc::clone(h),
                 None => std::sync::Arc::new(|_| {}),
             };
+            // Gate at delivery: paused/stopped input never reaches
+            // the session. (No drain barrier on this path — see
+            // `flush_deliver`.)
+            let accepting = self.accepting.clone();
+            let handler: std::sync::Arc<dyn Fn(LinuxRecordedEvent) + Send + Sync> =
+                std::sync::Arc::new(move |ev| {
+                    deliver_captured(&*inner, accepting.as_deref(), false, ev)
+                });
             let token_path = crate::settings_store::config_dir()
                 .map(|d| d.join("wayland-inputcapture-restore-token"));
             return match PortalInputCapture::start(handler, token_path) {
@@ -2109,13 +2207,17 @@ impl LinuxInputRecorder {
         };
         self.stop.store(false, Ordering::SeqCst);
         let stop = std::sync::Arc::clone(&self.stop);
+        let accepting = self.accepting.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
+        let (flush_tx, flush_rx) = std::sync::mpsc::channel::<CaptureFlush>();
         let spawned = std::thread::Builder::new()
             .name("LinuxInputRecorder".into())
-            .spawn(move || capture_loop(stop, handler, ready_tx));
+            .spawn(move || capture_loop(stop, handler, accepting, flush_rx, ready_tx));
         match spawned {
             Ok(join) => match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
                 Ok(true) => {
+                    self.capture_thread = Some(join.thread().id());
+                    self.flush_tx = Some(flush_tx);
                     self.join = Some(join);
                     true
                 }
@@ -2141,6 +2243,12 @@ impl LinuxInputRecorder {
         if let Some(mut portal) = self.portal.take() {
             portal.stop();
         }
+        self.flush_tx = None;
+        self.capture_thread = None;
+        // The capture thread drains already-queued input (gate
+        // bypassed) before exiting, so the stop-triggering event
+        // reaches the handler before this join returns and the
+        // caller's trim sees it as the tail.
         self.stop.store(true, Ordering::SeqCst);
         if let Some(join) = self.join.take() {
             // A handler that stops its own recorder must not join
@@ -2161,6 +2269,8 @@ impl Drop for LinuxInputRecorder {
 fn capture_loop(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handler: std::sync::Arc<dyn Fn(LinuxRecordedEvent) + Send + Sync>,
+    accepting: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    flush_rx: std::sync::mpsc::Receiver<CaptureFlush>,
     ready_tx: std::sync::mpsc::Sender<bool>,
 ) {
     use x11rb::protocol::xinput::{ConnectionExt as _, EventMask as XiMask, XIEventMask};
@@ -2200,11 +2310,13 @@ fn capture_loop(
     };
     let _ = ready_tx.send(true);
 
-    let emit = |ev: LinuxRecordedEvent| {
-        // Contain handler panics: this thread must survive a bad
-        // consumer the way the Windows dispatcher does.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(ev)));
-    };
+    // `force` bypasses the accepting gate for events queued
+    // before it closed (flush-deliver / stop drain).
+    macro_rules! emit {
+        ($ev:expr, $force:expr) => {
+            deliver_captured(&*handler, accepting.as_deref(), $force, $ev)
+        };
+    }
     let pointer = |conn: &RustConnection| -> Option<(i32, i32)> {
         let r = conn.query_pointer(root).ok()?.reply().ok()?;
         Some((i32::from(r.root_x), i32::from(r.root_y)))
@@ -2220,7 +2332,88 @@ fn capture_loop(
     let mut pending_release: Option<(u32, u32, std::time::Instant)> = None; // keycode, time, since
     let mut last_pos: Option<(i32, i32)> = None;
 
+    // One raw event -> zero/one delivered events. A macro so the
+    // normal loop, the flush drain and the stop drain share the
+    // auto-repeat folding and the pending-release ordering.
+    macro_rules! process {
+        ($event:expr, $force:expr) => {{
+            let event = $event;
+            let force = $force;
+            // A pending release that this event does not fold into a
+            // repeat must be delivered first, preserving order.
+            let folds = matches!(&event, Event::XinputRawKeyPress(e)
+                if pending_release.is_some_and(|(kc, t, _)| kc == e.detail
+                    && (t == e.time || u32::from(e.flags) & (1 << 16) != 0)));
+            if !folds {
+                if let Some((keycode, _, _)) = pending_release.take() {
+                    if let Some(vk) = keymap.vk_for_keycode(keycode) {
+                        emit!(LinuxRecordedEvent::Key { vk, down: false }, force);
+                    }
+                }
+            }
+            match event {
+                Event::XinputRawKeyPress(e) => {
+                    if folds {
+                        pending_release = None;
+                    }
+                    if let Some(vk) = keymap.vk_for_keycode(e.detail) {
+                        emit!(LinuxRecordedEvent::Key { vk, down: true }, force);
+                    }
+                }
+                Event::XinputRawKeyRelease(e) => {
+                    pending_release = Some((e.detail, e.time, std::time::Instant::now()));
+                }
+                Event::XinputRawButtonPress(e) => {
+                    if let Some((x, y)) = pointer(&conn) {
+                        last_pos = Some((x, y));
+                        if let Some(ev) = linux_button_event(e.detail, true, x, y) {
+                            emit!(ev, force);
+                        }
+                    }
+                }
+                Event::XinputRawButtonRelease(e) => {
+                    if let Some((x, y)) = pointer(&conn) {
+                        last_pos = Some((x, y));
+                        if let Some(ev) = linux_button_event(e.detail, false, x, y) {
+                            emit!(ev, force);
+                        }
+                    }
+                }
+                Event::XinputRawMotion(_) => {
+                    if let Some(pos) = pointer(&conn) {
+                        if last_pos != Some(pos) {
+                            last_pos = Some(pos);
+                            emit!(
+                                LinuxRecordedEvent::MouseMove { x: pos.0, y: pos.1 },
+                                force
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }};
+    }
+
     while !stop.load(Ordering::SeqCst) {
+        // Drain barrier (pause/resume): process everything the
+        // server has already queued, then ack. Deliver mode
+        // bypasses the just-closed gate; discard mode drops
+        // through it and clears a pending release so a key
+        // released while paused cannot emit after resume.
+        if let Ok(req) = flush_rx.try_recv() {
+            for _ in 0..100_000 {
+                match conn.poll_for_event() {
+                    Ok(Some(ev)) => process!(ev, req.deliver),
+                    _ => break,
+                }
+            }
+            if !req.deliver {
+                pending_release = None;
+            }
+            let _ = req.ack.send(());
+            continue;
+        }
         let event = match conn.poll_for_event() {
             Ok(Some(ev)) => Some(ev),
             Ok(None) => None,
@@ -2231,69 +2424,32 @@ fn capture_loop(
                 if since.elapsed() > std::time::Duration::from_millis(30) {
                     pending_release = None;
                     if let Some(vk) = keymap.vk_for_keycode(keycode) {
-                        emit(LinuxRecordedEvent::Key { vk, down: false });
+                        emit!(LinuxRecordedEvent::Key { vk, down: false }, false);
                     }
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
             continue;
         };
-        // A pending release that this event does not fold into a
-        // repeat must be delivered first, preserving order.
-        let folds = matches!(&event, Event::XinputRawKeyPress(e)
-            if pending_release.is_some_and(|(kc, t, _)| kc == e.detail
-                && (t == e.time || u32::from(e.flags) & (1 << 16) != 0)));
-        if !folds {
-            if let Some((keycode, _, _)) = pending_release.take() {
-                if let Some(vk) = keymap.vk_for_keycode(keycode) {
-                    emit(LinuxRecordedEvent::Key { vk, down: false });
-                }
-            }
-        }
-        match event {
-            Event::XinputRawKeyPress(e) => {
-                if folds {
-                    pending_release = None;
-                }
-                if let Some(vk) = keymap.vk_for_keycode(e.detail) {
-                    emit(LinuxRecordedEvent::Key { vk, down: true });
-                }
-            }
-            Event::XinputRawKeyRelease(e) => {
-                pending_release = Some((e.detail, e.time, std::time::Instant::now()));
-            }
-            Event::XinputRawButtonPress(e) => {
-                if let Some((x, y)) = pointer(&conn) {
-                    last_pos = Some((x, y));
-                    if let Some(ev) = linux_button_event(e.detail, true, x, y) {
-                        emit(ev);
-                    }
-                }
-            }
-            Event::XinputRawButtonRelease(e) => {
-                if let Some((x, y)) = pointer(&conn) {
-                    last_pos = Some((x, y));
-                    if let Some(ev) = linux_button_event(e.detail, false, x, y) {
-                        emit(ev);
-                    }
-                }
-            }
-            Event::XinputRawMotion(_) => {
-                if let Some(pos) = pointer(&conn) {
-                    if last_pos != Some(pos) {
-                        last_pos = Some(pos);
-                        emit(LinuxRecordedEvent::MouseMove { x: pos.0, y: pos.1 });
-                    }
-                }
-            }
-            _ => {}
+        process!(event, false);
+    }
+    // Stop drain: input already queued by the server (the
+    // stop-triggering click/key above all) must reach the handler
+    // before `stop()`'s join returns — the caller's trim assumes
+    // it is the tail, and discarding the queue here made the trim
+    // eat an earlier legitimate command. Gate bypassed: these
+    // events occurred before the stop mark closed it.
+    for _ in 0..100_000 {
+        match conn.poll_for_event() {
+            Ok(Some(ev)) => process!(ev, true),
+            _ => break,
         }
     }
     // Flush a release still pending at stop so a held-then-released
     // key never leaves a dangling KeyDown in the recording.
     if let Some((keycode, _, _)) = pending_release.take() {
         if let Some(vk) = keymap.vk_for_keycode(keycode) {
-            emit(LinuxRecordedEvent::Key { vk, down: false });
+            emit!(LinuxRecordedEvent::Key { vk, down: false }, true);
         }
     }
 }
@@ -4041,6 +4197,28 @@ mod tests {
     }
 
     #[test]
+    fn deliver_captured_gate_and_force() {
+        use std::sync::atomic::AtomicBool;
+        let seen = std::sync::Mutex::new(Vec::new());
+        let handler = |ev: LinuxRecordedEvent| seen.lock().unwrap().push(ev);
+        let ev = LinuxRecordedEvent::Key {
+            vk: 0x41,
+            down: true,
+        };
+        // No gate (watch_any_input): everything delivers.
+        deliver_captured(&handler, None, false, ev);
+        // Closed gate (paused/stopped): normal delivery drops,
+        // drain/stop force-delivery still lands — the queued
+        // pause/stop trigger must reach the trim.
+        let gate = AtomicBool::new(false);
+        deliver_captured(&handler, Some(&gate), false, ev);
+        deliver_captured(&handler, Some(&gate), true, ev);
+        gate.store(true, Ordering::SeqCst);
+        deliver_captured(&handler, Some(&gate), false, ev);
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[test]
     fn linux_button_event_mapping() {
         use LinuxRecordedEvent as E;
         use MouseEventCodes as C;
@@ -4092,6 +4270,51 @@ mod tests {
 
     /// Real X11 capture/hotkey/watch round-trip — synthetic XTEST
     /// injection (via the host itself) must be received by the
+    /// Stop must drain input already queued by the X server before
+    /// the capture thread exits — the stop-triggering click/key is
+    /// exactly that tail event, and the UI trim that follows stop
+    /// assumes it was delivered (otherwise the trim eats an earlier
+    /// legitimate command). Inject then stop immediately, repeatedly:
+    /// every iteration must still deliver the click down+up.
+    /// `xvfb-run -a cargo test -p openrecorder-engine --lib -- --ignored linux_x11_stop_drains`
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run)"]
+    fn linux_x11_stop_drains_queued_input() {
+        use std::sync::mpsc;
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        let host = LinuxHost::new();
+        host.set_cursor_pos(200, 150);
+        for iter in 0..10 {
+            let (tx, rx) = mpsc::channel::<LinuxRecordedEvent>();
+            let mut recorder = LinuxInputRecorder::new();
+            recorder.set_event_handler(move |ev| {
+                let _ = tx.send(ev);
+            });
+            assert!(recorder.start(), "capture must start under Xvfb");
+            host.send_mouse_button(MouseEventCodes::Click, 0);
+            // No settle sleep: stop races the capture thread's poll,
+            // like a strip Stop click racing its own raw events.
+            recorder.stop();
+            let seen: Vec<LinuxRecordedEvent> = rx.try_iter().collect();
+            assert!(
+                seen.iter().any(|e| matches!(
+                    e,
+                    LinuxRecordedEvent::MouseButton {
+                        code: MouseEventCodes::LeftButtonDown,
+                        ..
+                    }
+                )) && seen.iter().any(|e| matches!(
+                    e,
+                    LinuxRecordedEvent::MouseButton {
+                        code: MouseEventCodes::LeftButtonUp,
+                        ..
+                    }
+                )),
+                "iter {iter}: queued click lost on stop: {seen:?}"
+            );
+        }
+    }
+
     /// XInput2 raw capture, the XGrabKey hotkey must fire and
     /// conflict honestly, and `watch_any_input` must fire once:
     /// `xvfb-run -a cargo test -p openrecorder-engine --lib -- --ignored linux_x11_capture_hotkey`
