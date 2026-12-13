@@ -670,7 +670,7 @@ pub fn load_launcher_settings() -> LauncherSettingsStore {
 }
 
 pub fn load_launcher_settings_from(path: &Path) -> LauncherSettingsStore {
-    match fs::read_to_string(path) {
+    match settings_store::read_store_text(path) {
         // Per-field tolerant parse (w10-settings-lenient-siblings-ftx):
         // a wrong-typed field falls back to its `serde(default)` while
         // siblings still load — same blast-radius fix as

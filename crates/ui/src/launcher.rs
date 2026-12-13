@@ -170,7 +170,7 @@ impl LauncherStore {
                 // `StartLauncherMinimized`, matching the specified
                 // per-registry-value reads where one bad value never
                 // wipes its siblings.
-                let shadowed = match fs::read_to_string(&path) {
+                let shadowed = match openrecorder_engine::read_store_text(&path) {
                     Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
                         .ok()
                         .map_or(true, |v| !v.is_object()),
@@ -217,7 +217,7 @@ impl LauncherStore {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        match fs::read_to_string(path) {
+        match openrecorder_engine::read_store_text(path) {
             Ok(text) => parse_store_lenient(&text),
             Err(_) => LauncherStore::default(),
         }
@@ -493,6 +493,25 @@ mod tests {
         assert_eq!(loaded.entries, store.entries);
         assert_eq!(loaded.entries[0].hotkey_display(), "Ctrl+Alt+X");
         assert!(!loaded.entries[1].enabled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bom_store_still_loads() {
+        // Same BOM/UTF-16 editor-save hazard as the engine stores:
+        // defaults here meant every launcher hotkey vanished, then
+        // the save-on-close overwrote the file with the empty store.
+        let dir = std::env::temp_dir().join(format!("launcher-test-bom-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        fs::write(
+            &path,
+            b"\xef\xbb\xbf{\"Hotkeys\":[{\"Key\":88,\"Modifier\":3,\"Path\":\"a.mcr\",\"Enabled\":true}]}",
+        )
+        .unwrap();
+        let loaded = LauncherStore::load_from(&path);
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].path, "a.mcr");
         let _ = fs::remove_dir_all(&dir);
     }
 

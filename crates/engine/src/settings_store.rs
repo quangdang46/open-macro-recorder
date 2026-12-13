@@ -57,6 +57,19 @@ const LICENSE_FILE: &str = "license.json";
 /// Specified recent-files cap (`RecentFile1..5`).
 pub const MAX_RECENT_FILES: usize = 5;
 
+/// Read a user-touchable text store (settings/recent/license JSON,
+/// scheduler/launcher stores, shared config files) tolerating the
+/// encodings a Windows editor may save it in: UTF-8 BOM, UTF-16/32
+/// with BOM, stray non-UTF-8 bytes. Plain `fs::read_to_string` +
+/// serde rejected all of those, so the store silently fell back to
+/// defaults/empty and the next save overwrote the user's real values
+/// (for `mimeapps.list`, every other app's defaults). Decoding is
+/// the same BOM-sniff + lossy fallback `.mcr` loading uses; valid
+/// UTF-8 without BOM decodes identically.
+pub fn read_store_text(path: &Path) -> io::Result<String> {
+    Ok(crate::mcr::decode_csharp_bytes(&fs::read(path)?))
+}
+
 /// `<config>/OpenMacroRecorder` — `BaseDirs::config_dir()` maps to
 /// `%AppData%` (Roaming) on Windows, `~/Library/Application Support` on
 /// macOS and `$XDG_CONFIG_HOME`/`~/.config` on Linux, matching
@@ -93,7 +106,7 @@ pub fn load_settings() -> Settings {
             // per-field by `parse_settings_lenient` (W4-M8) and no longer
             // discards the whole document, so it must not trigger import.
             #[cfg(windows)]
-            let registry_shadowed = match fs::read_to_string(&path) {
+            let registry_shadowed = match read_store_text(&path) {
                 Ok(text) => !matches!(
                     serde_json::from_str::<serde_json::Value>(&text),
                     Ok(serde_json::Value::Object(_))
@@ -127,7 +140,7 @@ pub fn load_settings() -> Settings {
 /// [`parse_settings_lenient`]. Also records the per-path snapshot that
 /// [`save_settings_to`] diffs against for the per-key merge (W4-H1).
 pub fn load_settings_from(path: &Path) -> Settings {
-    let mut settings = match fs::read_to_string(path) {
+    let mut settings = match read_store_text(path) {
         Ok(text) => {
             let mut s = parse_settings_lenient(&text);
             normalize_stored_window_origin(&text, &mut s);
@@ -510,7 +523,7 @@ fn settings_to_json_map(settings: &Settings) -> io::Result<SettingsDocument> {
 /// or non-object content yields an empty map (the merge then writes
 /// every known key, same as the pre-merge whole-file save).
 fn read_settings_document(path: &Path) -> SettingsDocument {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(text) = read_store_text(path) else {
         return SettingsDocument::new();
     };
     match serde_json::from_str::<serde_json::Value>(&text) {
@@ -652,7 +665,7 @@ pub fn load_recent_files() -> Vec<String> {
             // non-array top level does, matching what
             // `load_recent_files_from` can actually recover.
             #[cfg(windows)]
-            let registry_shadowed = match fs::read_to_string(&path) {
+            let registry_shadowed = match read_store_text(&path) {
                 Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
                     .ok()
                     .map_or(true, |v| !v.is_array()),
@@ -673,7 +686,7 @@ pub fn load_recent_files() -> Vec<String> {
 }
 
 pub fn load_recent_files_from(path: &Path) -> Vec<String> {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(text) = read_store_text(path) else {
         return Vec::new();
     };
     // Lenient per-element parse: the previous whole-document
@@ -786,7 +799,7 @@ pub fn load_license() -> LicenseRecord {
             // non-object top level — the only shapes
             // `load_license_from`/`parse_record_lenient` can't recover.
             #[cfg(windows)]
-            let registry_shadowed = match fs::read_to_string(&path) {
+            let registry_shadowed = match read_store_text(&path) {
                 Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
                     .ok()
                     .map_or(true, |v| !v.is_object()),
@@ -806,7 +819,7 @@ pub fn load_license() -> LicenseRecord {
 }
 
 pub fn load_license_from(path: &Path) -> LicenseRecord {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(text) = read_store_text(path) else {
         return LicenseRecord::default();
     };
     parse_record_lenient(&text)
@@ -1259,6 +1272,36 @@ mod tests {
         let loaded = load_settings_from(&path);
         assert_eq!(loaded.playback_speed, Settings::default().playback_speed);
         assert_eq!(loaded.pause_play_key, 0x50);
+    }
+
+    #[test]
+    fn bom_and_utf16_stores_still_load() {
+        // A store hand-edited/saved by a Windows editor may carry a
+        // UTF-8 BOM or be UTF-16LE: `read_to_string` + serde rejected
+        // both, so every setting silently fell back to defaults and
+        // the next save overwrote the user's values for good.
+        let json = br#"{"PlaybackSpeed":9}"#;
+        let path = temp_file("bom-settings");
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(json);
+        fs::write(&path, &bom).unwrap();
+        assert_eq!(load_settings_from(&path).playback_speed, 9);
+
+        let path = temp_file("utf16-settings");
+        let mut utf16 = vec![0xFF, 0xFE];
+        for u in std::str::from_utf8(json).unwrap().encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(&path, &utf16).unwrap();
+        assert_eq!(load_settings_from(&path).playback_speed, 9);
+
+        // Same for the sibling stores (recent / license).
+        let path = temp_file("bom-recent");
+        fs::write(&path, b"\xef\xbb\xbf[\"/a.mcr\"]").unwrap();
+        assert_eq!(load_recent_files_from(&path), ["/a.mcr"]);
+        let path = temp_file("bom-license");
+        fs::write(&path, b"\xef\xbb\xbf{\"Email\":\"a@b.c\"}").unwrap();
+        assert_eq!(load_license_from(&path).email, "a@b.c");
     }
 
     #[test]

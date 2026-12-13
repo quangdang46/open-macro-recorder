@@ -1534,7 +1534,7 @@ fn load_csharp_form_size() -> Option<(i32, i32)> {
     // import (C# reads `csFormPosition` from HKCU on every Load — the
     // file is only this implementation's persistence layer).
     if let Some(path) = csharp_form_size_file() {
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(text) = openrecorder_engine::read_store_text(&path) {
             if let Some(size) = parse_csharp_form_size(&text) {
                 return Some(size);
             }

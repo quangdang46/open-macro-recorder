@@ -74,7 +74,7 @@ pub use settings_store::{
     add_recent_file, config_dir, license_path, load_license, load_license_from, load_recent_files,
     load_recent_files_from, load_settings, load_settings_from, recent_path, record_recent_file,
     save_license, save_license_to, save_recent_files, save_recent_files_to, save_settings,
-    save_settings_to, settings_path, write_file_atomic, write_json_atomic, LicenseRecord,
+    save_settings_to, settings_path, read_store_text, write_file_atomic, write_json_atomic, LicenseRecord,
     MAX_RECENT_FILES,
 };
 pub use single_instance::{

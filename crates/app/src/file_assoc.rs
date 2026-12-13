@@ -300,7 +300,7 @@ pub fn register_linux_association(
     if let Some(parent) = mimeapps.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let existing = std::fs::read_to_string(&mimeapps).unwrap_or_default();
+    let existing = openrecorder_engine::read_store_text(&mimeapps).unwrap_or_default();
     // mimeapps.list is a SHARED user file (every app's defaults) —
     // atomic replace so a crash mid-write can't truncate it.
     openrecorder_engine::write_file_atomic(&mimeapps, merge_mimeapps(&existing).as_bytes())?;
@@ -495,6 +495,33 @@ mod tests {
             assert!(!merged.contains("OldApp.desktop"));
             // Idempotent: merging again changes nothing.
             assert_eq!(merge_mimeapps(&merged), merged);
+        }
+
+        #[test]
+        fn linux_register_preserves_non_utf8_mimeapps_entries() {
+            // mimeapps.list is a SHARED user file. One non-UTF-8 byte
+            // anywhere in it (e.g. a latin1 comment from another tool)
+            // made `read_to_string` fail, the merge started from an
+            // empty string, and registering wiped every other app's
+            // default associations.
+            let (dir, _guard) = tmp_dir("register-latin1");
+            let data_home = dir.join("data");
+            let config_home = dir.join("config");
+            std::fs::create_dir_all(&config_home).unwrap();
+            std::fs::write(
+                config_home.join("mimeapps.list"),
+                b"# caf\xe9 defaults\n[Default Applications]\ntext/plain=gedit.desktop\n",
+            )
+            .unwrap();
+            let exe = dir.join("openrecorder");
+            std::fs::write(&exe, b"fake exe").unwrap();
+            register_linux_association(&exe, &data_home, &config_home).unwrap();
+            let mimeapps = std::fs::read_to_string(config_home.join("mimeapps.list")).unwrap();
+            assert!(
+                mimeapps.contains("text/plain=gedit.desktop\n"),
+                "{mimeapps}"
+            );
+            assert!(mimeapps.contains(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\n")));
         }
 
         #[test]

@@ -498,7 +498,7 @@ impl ScheduledMacros {
     /// Note the Avalonia `Load` does NOT `Clear()` first (the the desktop UI
     /// variant did); calling `load` twice duplicates entries, verbatim.
     pub fn load(&mut self) {
-        let Ok(text) = fs::read_to_string(&self.store_path) else {
+        let Ok(text) = eng::read_store_text(&self.store_path) else {
             return;
         };
         let entries = match serde_json::from_str::<serde_json::Value>(&text) {
@@ -939,7 +939,7 @@ impl ScheduledMacros {
     /// task-name -> spec-fingerprint map; missing/corrupt -> empty
     /// (same swallow-everything policy as [`ScheduledMacros::load`]).
     fn load_applied_markers(&self) -> std::collections::HashMap<String, String> {
-        fs::read_to_string(self.applied_markers_path())
+        eng::read_store_text(&self.applied_markers_path())
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default()
@@ -2068,6 +2068,30 @@ mod tests {
     }
 
     // ---------- store round-trip ----------
+
+    #[test]
+    fn bom_store_loads_instead_of_being_wiped_on_next_save() {
+        // A scheduled.json saved by a Windows editor with a UTF-8 BOM
+        // (or as UTF-16) failed the JSON parse, load() left `all`
+        // empty, and the next register+save overwrote the file with
+        // only the new entry — every existing schedule lost.
+        let dir = tmpdir("bom");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled.json");
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.all.push(entry(Frequency::Weekly));
+        store.save().unwrap();
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(&fs::read(&path).unwrap());
+        fs::write(&path, &bom).unwrap();
+
+        let mut loaded = ScheduledMacros::at_path(path.clone());
+        loaded.load();
+        assert_eq!(loaded.all.len(), 1);
+        assert_eq!(loaded.all[0].file, "/tmp/macros/test.mcr");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn store_round_trip_preserves_csharp_field_names() {
