@@ -822,9 +822,15 @@ impl InputRecorder for Recorder {
     }
 
     fn trim_last_mouse_clicks(&mut self, host: &dyn PlatformHost, settings: &Settings) {
+        // Qualify the codes `RecordingMouse::create` actually stored: it
+        // swaps L/R when the OS swaps buttons OR the user enabled
+        // `invert_mouse_buttons`, so the trim must use the same effective
+        // swap — with invert alone the trigger click is stored as Right*
+        // and a host-only check would leave it in the macro while eating
+        // an earlier genuine click stored as Left*.
         remove_last_mouse_clicks(
             &mut self.commands,
-            host.mouse_buttons_swapped(),
+            host.mouse_buttons_swapped() || settings.invert_mouse_buttons,
             settings.enable_mouse_recording,
         );
     }

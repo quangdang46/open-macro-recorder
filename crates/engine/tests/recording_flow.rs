@@ -293,6 +293,39 @@ fn trim_last_mouse_clicks_removes_trigger_click() {
     assert!(ls.iter().any(|l| l.contains("Move")), "{ls:?}");
 }
 
+/// With `invert_mouse_buttons` on (and no OS-level swap), recording stores
+/// the physical primary click as Right* — the pause/stop trim must qualify
+/// those stored codes, not Left*. Otherwise the strip click that triggered
+/// pause/stop stays in the macro and the trim instead eats an earlier
+/// genuine physical-right click (stored as Left*).
+#[test]
+fn trim_last_mouse_clicks_honours_invert_mouse_buttons() {
+    let (mut rec, mut host, mut settings) = started(0);
+    settings.invert_mouse_buttons = true;
+    // Genuine physical right click -> stored as Left*.
+    host.tick_ms = 10;
+    rec.on_mouse_button(5, 5, MouseEventCodes::RightButtonDown, &host, &settings);
+    host.tick_ms = 20;
+    rec.on_mouse_button(5, 5, MouseEventCodes::RightButtonUp, &host, &settings);
+    // Physical primary click on the record strip -> stored as Right*.
+    host.tick_ms = 30;
+    rec.on_mouse_button(6, 6, MouseEventCodes::LeftButtonDown, &host, &settings);
+    host.tick_ms = 40;
+    rec.on_mouse_button(6, 6, MouseEventCodes::LeftButtonUp, &host, &settings);
+
+    rec.trim_last_mouse_clicks(&host, &settings);
+    let ls = lines(&rec);
+    assert!(
+        !ls.iter().any(|l| l.contains("RightButton")),
+        "trigger click must be trimmed: {ls:?}"
+    );
+    assert_eq!(
+        ls.iter().filter(|l| l.contains("LeftButton")).count(),
+        2,
+        "genuine click must survive: {ls:?}"
+    );
+}
+
 /// Pause gates events; resume re-arms the keyup suppression and resets
 /// the delay clock so the pause gap isn't recorded.
 #[test]
