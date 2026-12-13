@@ -239,6 +239,13 @@ export component ContextMenuSubPanel inherits Rectangle {
     // (the desktop UI ContextMenuStrip behaviour).
     in property <length> vp-w: 100000px;
     in property <length> abs-left: 0px;
+    // Layout y of the open-sub row, written by the row itself
+    // when `open-sub` lands on it — the hoisted popup below
+    // anchors here. Hoisting (vs nesting in the row) keeps the
+    // popup above LATER rows where a clamped placement
+    // overlaps them; nested, those rows would paint and
+    // hit-test over the popup and close it on traversal (F5).
+    in-out property <length> sub-anchor-y: 0px;
 
     private property <length> item-row-h: 30px;
     private property <length> sep-row-h: 6px;
@@ -262,6 +269,14 @@ export component ContextMenuSubPanel inherits Rectangle {
         for item[i] in root.items : row := Rectangle {
             height: item.separator ? sep-row-h : item-row-h;
             width: 100%;
+            // Publish this row's y for the hoisted popup below
+            // (same idiom as MenuDropPanel `sub-anchor-y`).
+            property <bool> is-open-sub: root.open-sub == i;
+            changed is-open-sub => {
+                if (is-open-sub) {
+                    root.sub-anchor-y = self.y;
+                }
+            }
 
             if item.separator : Rectangle {
                 // the desktop UI dropdown separators are inset under the
@@ -389,26 +404,32 @@ export component ContextMenuSubPanel inherits Rectangle {
                 }
             }
 
-            // Leaf popup — child of the row so it anchors to the row's
-            // right edge; declared last so it paints on top. `if`
-            // destroys it when closed, resetting its state. Flips to the
-            // parent's left when it would overflow the body's right edge
-            // (the desktop UI ContextMenuStrip behaviour).
-            if !item.separator && item.children.length > 0 && root.open-sub == i
-                : ContextMenuLeafPanel {
-                property <bool> flip: root.abs-left + root.width - 1px
-                    + item.submenu-width * 1px > root.vp-w;
-                x: flip ? 1px - item.submenu-width * 1px : root.width - 1px;
-                y: 0px;
-                // the desktop UI auto-sizes each dropdown to its widest item —
-                // the designer `Size.Width` carried on `submenu-width`.
-                width: item.submenu-width * 1px;
-                height: item.submenu-height * 1px;
-                items: item.children;
-                key-sel <=> root.sel-leaf;
-                item-activated(a) => { root.item-activated(a); }
-            }
         }
+    }
+
+    // Leaf popup — hoisted out of the row (see `sub-anchor-y`)
+    // so it paints and hit-tests above later rows. `if`
+    // destroys it when closed, resetting its state.
+    if root.open-sub >= 0 && !root.items[root.open-sub].separator && root.items[root.open-sub].children.length > 0
+        : ContextMenuLeafPanel {
+        // Placement: right if it fits, flipped left if that
+        // fits, else clamped inside the body overlapping the
+        // parent (F5 — in-window overlays cannot paint past
+        // the window edge like separate popup windows).
+        property <length> pop-w: root.items[root.open-sub].submenu-width * 1px;
+        property <length> pop-x: root.abs-left + root.width - 1px
+                + pop-w <= root.vp-w ? root.width - 1px
+            : root.abs-left + 1px - pop-w >= 0px ? 1px - pop-w
+            : max(-root.abs-left, root.vp-w - pop-w - root.abs-left);
+        x: pop-x;
+        y: root.sub-anchor-y;
+        // the desktop UI auto-sizes each dropdown to its widest item —
+        // the designer `Size.Width` carried on `submenu-width`.
+        width: root.items[root.open-sub].submenu-width * 1px;
+        height: root.items[root.open-sub].submenu-height * 1px;
+        items: root.items[root.open-sub].children;
+        key-sel <=> root.sel-leaf;
+        item-activated(a) => { root.item-activated(a); }
     }
 }
 
@@ -438,6 +459,13 @@ export component ContextMenuPanel inherits Rectangle {
     // the body's right edge (the desktop UI ContextMenuStrip behaviour). This
     // panel's absolute x is `root.x` (direct child of `ContextMenu`).
     in property <length> vp-w: 100000px;
+    // Layout y of the open-sub row, written by the row itself
+    // when `open-sub` lands on it — the hoisted popup below
+    // anchors here. Hoisting (vs nesting in the row) keeps the
+    // popup above LATER rows where a clamped placement
+    // overlaps them; nested, those rows would paint and
+    // hit-test over the popup and close it on traversal (F5).
+    in-out property <length> sub-anchor-y: 0px;
 
     // Switching the open submenu row closes its leaf popup — same as
     // the desktop UI, where only one popup path stays open.
@@ -465,6 +493,14 @@ export component ContextMenuPanel inherits Rectangle {
         for item[i] in root.items : row := Rectangle {
             height: item.separator ? sep-row-h : item-row-h;
             width: 100%;
+            // Publish this row's y for the hoisted popup below
+            // (same idiom as MenuDropPanel `sub-anchor-y`).
+            property <bool> is-open-sub: root.open-sub == i;
+            changed is-open-sub => {
+                if (is-open-sub) {
+                    root.sub-anchor-y = self.y;
+                }
+            }
 
             if item.separator : Rectangle {
                 // the desktop UI dropdown separators are inset under the
@@ -592,28 +628,33 @@ export component ContextMenuPanel inherits Rectangle {
                 }
             }
 
-            // Submenu popup — child of the row so it anchors to the
-            // row's right edge; declared last so it paints on top. Flips
-            // to the panel's left when it would overflow the body's right
-            // edge (the desktop UI ContextMenuStrip behaviour).
-            if !item.separator && item.children.length > 0 && root.open-sub == i
-                : ContextMenuSubPanel {
-                property <bool> flip: root.x + root.width - 1px
-                    + item.submenu-width * 1px > root.vp-w;
-                x: flip ? 1px - item.submenu-width * 1px : root.width - 1px;
-                y: 0px;
-                width: item.submenu-width * 1px;
-                height: item.submenu-height * 1px;
-                items: item.children;
-                abs-left: root.x + (flip ? 1px - item.submenu-width * 1px
-                    : root.width - 1px);
-                vp-w: root.vp-w;
-                open-sub <=> root.open-sub2;
-                key-sel <=> root.sel-sub;
-                sel-leaf <=> root.sel-leaf;
-                item-activated(a) => { root.item-activated(a); }
-            }
         }
+    }
+
+    // Submenu popup — hoisted out of the row (see
+    // `sub-anchor-y`) so it paints/hit-tests above later rows.
+    // Placement: right if it fits, flipped left if that fits
+    // (the desktop UI ContextMenuStrip behaviour), else clamped
+    // inside the body overlapping the panel (F5 — an
+    // unconditional flip clipped the labels off-window).
+    if root.open-sub >= 0 && !root.items[root.open-sub].separator && root.items[root.open-sub].children.length > 0
+        : ContextMenuSubPanel {
+        property <length> pop-w: root.items[root.open-sub].submenu-width * 1px;
+        property <length> pop-x: root.x + root.width - 1px + pop-w
+                <= root.vp-w ? root.width - 1px
+            : root.x + 1px - pop-w >= 0px ? 1px - pop-w
+            : max(-root.x, root.vp-w - pop-w - root.x);
+        x: pop-x;
+        y: root.sub-anchor-y;
+        width: root.items[root.open-sub].submenu-width * 1px;
+        height: root.items[root.open-sub].submenu-height * 1px;
+        items: root.items[root.open-sub].children;
+        abs-left: root.x + pop-x;
+        vp-w: root.vp-w;
+        open-sub <=> root.open-sub2;
+        key-sel <=> root.sel-sub;
+        sel-leaf <=> root.sel-leaf;
+        item-activated(a) => { root.item-activated(a); }
     }
 }
 

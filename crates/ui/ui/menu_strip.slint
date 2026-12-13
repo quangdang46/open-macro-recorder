@@ -285,6 +285,13 @@ export component MenuMidPanel inherits Rectangle {
     // (the desktop UI ToolStripDropDown behaviour).
     in property <length> vp-w: 100000px;
     in property <length> abs-left: 0px;
+    // Layout y of the open-sub row, written by the row itself
+    // when `open-sub` lands on it — the hoisted popup below
+    // anchors here. Hoisting (vs nesting in the row) keeps the
+    // popup above LATER rows where a clamped placement
+    // overlaps them; nested, those rows would paint and
+    // hit-test over the popup and close it on traversal (F5).
+    in-out property <length> sub-anchor-y: 0px;
 
     background: white;
     border-width: 1px;
@@ -306,6 +313,14 @@ export component MenuMidPanel inherits Rectangle {
             visible: item.visible;
             height: item.sep ? 6px : 30px;
             width: 100%;
+            // Publish this row's y for the hoisted popup below
+            // (same idiom as MenuDropPanel `sub-anchor-y`).
+            property <bool> is-open-sub: root.open-sub == i;
+            changed is-open-sub => {
+                if (is-open-sub) {
+                    root.sub-anchor-y = self.y;
+                }
+            }
 
             if item.sep : Rectangle {
                 // the desktop UI dropdown separators are inset under the
@@ -436,24 +451,33 @@ export component MenuMidPanel inherits Rectangle {
                 }
             }
 
-            // Leaf popup — child of the row so it anchors to the row's
-            // right edge; declared last so it paints on top. `if`
-            // destroys it when closed, resetting its state. Flips to the
-            // parent's left when it would overflow the body's right edge
-            // (the desktop UI ToolStripDropDown behaviour).
-            if !item.sep && item.children.length > 0 && root.open-sub == i
-                : MenuLeafPanel {
-                property <bool> flip: root.abs-left + root.width - 1px
-                    + item.sub-w * 1px > root.vp-w;
-                x: flip ? 1px - item.sub-w * 1px : root.width - 1px;
-                y: 0px;
-                width: item.sub-w * 1px;
-                height: item.sub-h * 1px;
-                items: item.children;
-                key-sel <=> root.sel-leaf;
-                item-activated(a, k) => { root.item-activated(a, k); }
-            }
         }
+    }
+
+    // Leaf popup — hoisted out of the row (see `sub-anchor-y`)
+    // so it paints and hit-tests above later rows. `if`
+    // destroys it when closed, resetting its state. Placement:
+    // right of the parent when it fits, flipped to the parent's
+    // left when that fits (the desktop UI ToolStripDropDown
+    // behaviour), otherwise clamped inside the body overlapping
+    // the parent — these popups are in-window overlays and
+    // cannot paint past the window edge like the desktop UI's
+    // separate popup windows, so an unconditional flip would
+    // push the labels off-window (F5: Insert > Delay).
+    if root.open-sub >= 0 && !root.items[root.open-sub].sep && root.items[root.open-sub].children.length > 0
+        : MenuLeafPanel {
+        property <length> pop-w: root.items[root.open-sub].sub-w * 1px;
+        property <length> pop-x: root.abs-left + root.width - 1px
+                + pop-w <= root.vp-w ? root.width - 1px
+            : root.abs-left + 1px - pop-w >= 0px ? 1px - pop-w
+            : max(-root.abs-left, root.vp-w - pop-w - root.abs-left);
+        x: pop-x;
+        y: root.sub-anchor-y;
+        width: root.items[root.open-sub].sub-w * 1px;
+        height: root.items[root.open-sub].sub-h * 1px;
+        items: root.items[root.open-sub].children;
+        key-sel <=> root.sel-leaf;
+        item-activated(a, k) => { root.item-activated(a, k); }
     }
 }
 
@@ -854,26 +878,38 @@ export component MenuDropPanel inherits Rectangle {
     // short-circuits, and Slint returns a default struct for an
     // out-of-range model index.
     if root.open-sub >= 0 && !root.items[root.open-sub].sep && root.items[root.open-sub].children.length > 0 : MenuMidPanel {
-        property <bool> flip: root.x + root.width - 1px
-            + root.items[root.open-sub].sub-w * 1px > root.vp-w;
-        x: flip ? 1px - root.items[root.open-sub].sub-w * 1px : root.width - 1px;
+        // Placement as in MenuMidPanel's leaf popup: right if it fits,
+        // flipped left if that fits, else clamped inside the body
+        // overlapping this panel (F5: Insert at x=128 + 403 panel +
+        // 442 Delay submenu overflows the 892 body, and flipping put
+        // the labels off-window — only a blank slice stayed visible).
+        property <length> pop-w: root.items[root.open-sub].sub-w * 1px;
+        property <length> pop-x: root.x + root.width - 1px + pop-w
+                <= root.vp-w ? root.width - 1px
+            : root.x + 1px - pop-w >= 0px ? 1px - pop-w
+            : max(-root.x, root.vp-w - pop-w - root.x);
+        x: pop-x;
         y: max(1px, min(1px + root.sub-anchor-y + flick.content-y, root.height - 1px - root.items[root.open-sub].sub-h * 1px));
         width: root.items[root.open-sub].sub-w * 1px;
         height: root.items[root.open-sub].sub-h * 1px;
         items: root.items[root.open-sub].children;
-        abs-left: root.x + (flip ? 1px - root.items[root.open-sub].sub-w * 1px : root.width - 1px);
+        abs-left: root.x + pop-x;
         vp-w: root.vp-w;
         open-sub <=> root.open-sub2;
         key-sel <=> root.sel-mid;
         sel-leaf <=> root.sel-leaf;
         item-activated(a, k) => { root.item-activated(a, k); }
     }
-    // File > Recent — dynamic paths, concrete panel. Same right-edge
-    // flip and bottom clamp as the submenu popups.
+    // File > Recent — dynamic paths, concrete panel. Same placement
+    // (right / flip-left / clamp) and bottom clamp as the submenu
+    // popups above.
     if root.open-sub >= 0 && root.items[root.open-sub].recent : MenuRecentPanel {
-        property <bool> flip: root.x + root.width - 1px + root.recent-width
-            > root.vp-w;
-        x: flip ? 1px - root.recent-width : root.width - 1px;
+        property <length> pop-x: root.x + root.width - 1px
+                + root.recent-width <= root.vp-w ? root.width - 1px
+            : root.x + 1px - root.recent-width >= 0px
+                ? 1px - root.recent-width
+            : max(-root.x, root.vp-w - root.recent-width - root.x);
+        x: pop-x;
         y: max(1px, min(1px + root.sub-anchor-y + flick.content-y, root.height - 1px - (root.recent-files.length * 30px + 38px)));
         width: root.recent-width;
         height: root.recent-files.length * 30px + 38px;
