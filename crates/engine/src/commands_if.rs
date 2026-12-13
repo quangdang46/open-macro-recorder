@@ -137,7 +137,9 @@ fn glob_match(p: &[char], n: &[char]) -> bool {
 }
 
 impl IfFileExistsCommand {
-    fn evaluate(&self) -> bool {
+    /// `Err` where the specified `Directory.GetFiles` throws (empty
+    /// directory part, missing/unreadable directory).
+    fn evaluate_result(&self) -> Result<bool, String> {
         if self.filename.contains('*') || self.filename.contains('?') {
             // Path.GetDirectoryName/GetFileName split on both separators so
             // Windows-style paths behave like the specified on any host OS.
@@ -150,12 +152,11 @@ impl IfFileExistsCommand {
             // `Path.GetDirectoryName("*.txt")` returns `""` (NOT null),
             // so the cross-platform design `dir ?? "."` does NOT substitute and
             // `Directory.GetFiles("", …)` throws ArgumentException —
-            // crash in the specified behaviour, `catch { false }` in cross-platform design. Rust's
-            // convention for "the specified behaviour throws" is panic -> the
-            // engine's catch_unwind shows "Error executing command".
-            // A bare wildcard must NOT silently scan ".".
+            // crash in the specified behaviour. Playback reports the error and
+            // takes the ELSE branch (see `process`); a bare wildcard must
+            // NOT silently scan ".".
             if dir.is_empty() {
-                panic!("The path is empty.");
+                return Err("The path is empty.".to_string());
             }
             // `Path.GetDirectoryName` keeps the separator (`C:\*.txt` ->
             // `C:\`), but on Unix a `\` inside an otherwise-/ path is a
@@ -168,21 +169,38 @@ impl IfFileExistsCommand {
                 trimmed
             };
             // `Directory.GetFiles` throws for a missing/unreadable dir —
-            // same panic->"Error executing command" convention as the
-            // empty-dir case above (cross-platform design's `catch { false }` is the
-            // approximation being deliberately improved on).
-            let entries = std::fs::read_dir(dir_fs).unwrap_or_else(|e| panic!("{e}"));
-            return entries.flatten().any(|e| {
+            // same error path as the empty-dir case above.
+            let entries = std::fs::read_dir(dir_fs).map_err(|e| e.to_string())?;
+            return Ok(entries.flatten().any(|e| {
                 e.path().is_file() && wildcard_match(name, &e.file_name().to_string_lossy())
-            });
+            }));
         }
-        Path::new(&self.filename).is_file()
+        Ok(Path::new(&self.filename).is_file())
+    }
+
+    fn evaluate(&self) -> bool {
+        self.evaluate_result().unwrap_or_else(|e| panic!("{e}"))
     }
 }
 
 impl MacroCommand for IfFileExistsCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        if_process(self.evaluate(), ctx)
+        // An unevaluatable condition (bare wildcard, missing directory)
+        // must not panic into the engine's catch_unwind: that continues
+        // at the next command, inside the IF body as if the condition
+        // were true. Report the error and take the ELSE branch, like
+        // IF ITERATION MOD 0.
+        let ok = match self.evaluate_result() {
+            Ok(ok) => ok,
+            Err(e) => {
+                ctx.playback.show_message(&format!(
+                    "Error executing command '{}':\n{e}",
+                    self.command_name()
+                ));
+                false
+            }
+        };
+        if_process(ok, ctx)
     }
     fn command_name(&self) -> &'static str {
         "IF FILE EXISTS"
@@ -426,12 +444,9 @@ impl MacroCommand for IfWindowInFocusCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         if self.treat_as_regex {
             // `new Regex(name, IgnoreCase)` throws ArgumentException on
-            // an invalid pattern — fatal on the playback thread like any
-            // other command exception. panic! routes through the engine's
-            // catch_unwind -> "Error executing command ..." -> continue,
-            // the established convention (see `dotnet_format_exception`).
-            // The regex is only built when a non-empty title exists, like
-            // `EvaluateCondition`'s early `IsNullOrEmpty` return.
+            // an invalid pattern. The regex is only built when a
+            // non-empty title exists, like `EvaluateCondition`'s early
+            // `IsNullOrEmpty` return.
             // EXCEPTION (AC20): a pattern using .NET-only syntax
             // (conditionals, balancing groups, `\G`) is VALID C# — the
             // specified evaluates it — so panicking would take the TRUE
@@ -453,7 +468,17 @@ impl MacroCommand for IfWindowInFocusCommand {
                             return Some(skip_to_else_or_endif(ctx));
                         }
                         UserRegex::Invalid(e) => {
-                            panic!("parsing \"{}\": {e}", self.window_name)
+                            // Report and take the ELSE branch instead of
+                            // panicking into the engine's catch_unwind,
+                            // which would continue inside the IF body as
+                            // if the condition were true (same rule as
+                            // IF ITERATION MOD 0).
+                            ctx.playback.show_message(&format!(
+                                "Error executing command '{}':\nparsing \"{}\": {e}",
+                                self.command_name(),
+                                self.window_name
+                            ));
+                            return Some(skip_to_else_or_endif(ctx));
                         }
                     }
                 }
@@ -511,9 +536,26 @@ impl MacroCommand for IfProcessExistsCommand {
         // NOTE: C# falls back to a `ps` scan when Host.ProcessExists is null;
         // the PlatformHost trait cannot express "unsupported", so hosts that
         // don't implement process_exists report false (see bead report).
-        let ok = ctx
+        // The checked variant reports `None` for a regex invalid in .NET
+        // too: report the error and take the ELSE branch instead of
+        // panicking into the engine's catch_unwind, which would continue
+        // inside the IF body as if the condition were true (same rule as
+        // IF ITERATION MOD 0). WAIT FOR PROCESS keeps the unchecked
+        // matcher and its error-and-continue behaviour.
+        let ok = match ctx
             .host
-            .process_exists(&self.process_name, self.treat_as_regex);
+            .process_exists_checked(&self.process_name, self.treat_as_regex)
+        {
+            Some(ok) => ok,
+            None => {
+                ctx.playback.show_message(&format!(
+                    "Error executing command '{}':\ninvalid regular expression \"{}\"",
+                    self.command_name(),
+                    self.process_name
+                ));
+                false
+            }
+        };
         if_process(ok, ctx)
     }
     fn command_name(&self) -> &'static str {
@@ -1106,13 +1148,13 @@ impl IfFileExistsCommand {
         self.evaluate()
     }
 
-    /// `btnTest_Click`-facing variant: `None` where `evaluate` panics —
+    /// `btnTest_Click`-facing variant: `None` where `evaluate` throws —
     /// the bare-wildcard `Directory.GetFiles("")` ArgumentException the
     /// specified's try/catch turns into "Error. Could not test the IF
-    /// command." (playback keeps the panic -> "Error executing command"
-    /// path via `process`).
-    pub fn eval_condition_checked(&self, host: &dyn crate::host::PlatformHost) -> Option<bool> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.eval_condition(host))).ok()
+    /// command." (playback reports the error and takes the ELSE branch
+    /// via `process`).
+    pub fn eval_condition_checked(&self, _host: &dyn crate::host::PlatformHost) -> Option<bool> {
+        self.evaluate_result().ok()
     }
 }
 
@@ -1207,6 +1249,7 @@ mod tests {
         fg_title: Option<String>,
         window_exists: bool,
         process_exists: bool,
+        process_invalid_regex: bool,
         pixel: Option<u32>,
         capture: Option<ScreenCaptureRgb24>,
         fg_rect: Option<Rect>,
@@ -1225,7 +1268,17 @@ mod tests {
             self.window_exists
         }
         fn process_exists(&self, _name: &str, _re: bool) -> bool {
+            // Mirror the real backends: an invalid regex panics in the
+            // unchecked matcher, the checked variant reports None.
+            assert!(!self.process_invalid_regex, "invalid regex");
             self.process_exists
+        }
+        fn process_exists_checked(&self, _name: &str, _re: bool) -> Option<bool> {
+            if self.process_invalid_regex {
+                None
+            } else {
+                Some(self.process_exists)
+            }
         }
         fn get_pixel_rgb(&self, _x: i32, _y: i32) -> Option<u32> {
             self.pixel
@@ -2105,8 +2158,8 @@ mod tests {
 
     #[test]
     fn if_window_in_focus_invalid_pattern_still_reports_none() {
-        // Patterns invalid in .NET too keep the established behaviour:
-        // playback panics (C# throws) and the checked Test-button variant
+        // Patterns invalid in .NET too: playback reports the error and
+        // takes the ELSE branch; the checked Test-button variant
         // reports None ("Error. Could not test the IF command.").
         let cmd = IfWindowInFocusCommand {
             window_name: "[".into(),
@@ -2202,11 +2255,11 @@ mod tests {
     }
 
     #[test]
-    fn file_exists_bare_wildcard_panics_like_empty_getfiles_path() {
+    fn file_exists_bare_wildcard_takes_else_branch() {
         // `Path.GetDirectoryName("*.txt")` returns `""` (not null), so
-        // `Directory.GetFiles("", …)` throws ArgumentException — the
-        // specified crashes; Rust panics into the engine's catch_unwind.
-        // A bare wildcard must NOT scan ".".
+        // `Directory.GetFiles("", …)` throws ArgumentException.
+        // Playback reports the error and takes the ELSE branch instead
+        // of panicking into the body. A bare wildcard must NOT scan ".".
         for name in ["*.txt", "*.*", "?.tmp"] {
             let mut c = IfFileExistsCommand {
                 filename: name.to_string(),
@@ -2228,12 +2281,10 @@ mod tests {
                 &mut playback,
                 &settings,
             );
-            assert!(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _ = run(0, parts, |cx| c.process(cx));
-                }))
-                .is_err(),
-                "{name} should panic"
+            assert_eq!(
+                run(0, parts, |cx| c.process(cx)),
+                Some(1),
+                "{name} should take the ELSE branch"
             );
         }
     }
@@ -2340,5 +2391,76 @@ mod tests {
         assert_eq!(run(0, parts, |cx| c.process(cx)), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Unevaluatable IF conditions must take the ELSE branch (with an
+    /// error message), never panic into the engine's catch_unwind —
+    /// that continues at the NEXT command, i.e. inside the IF body as
+    /// if the condition were true. Same rule as IF ITERATION MOD 0.
+    #[test]
+    fn unevaluatable_if_conditions_take_else_branch() {
+        let commands = if_layout(); // [IF, ELSE, ENDIF]; else = Some(1)
+        let labels = HashMap::new();
+        let settings = Settings::default();
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            confirm: false,
+        };
+
+        // IF FILE EXISTS with a bare wildcard (empty directory part).
+        let host = MockHost::default();
+        let mut repeaters = Vec::new();
+        let mut c = IfFileExistsCommand {
+            filename: "*.txt".into(),
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+
+        // IF WINDOW IN FOCUS with a regex invalid in .NET too.
+        let host = MockHost {
+            fg_title: Some("Notepad".into()),
+            ..Default::default()
+        };
+        let mut repeaters = Vec::new();
+        let mut c = IfWindowInFocusCommand {
+            window_name: "[".into(),
+            treat_as_regex: true,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+
+        // IF PROCESS EXISTS with a regex invalid in .NET too.
+        let host = MockHost {
+            process_invalid_regex: true,
+            ..Default::default()
+        };
+        let mut repeaters = Vec::new();
+        let mut c = IfProcessExistsCommand {
+            process_name: "[".into(),
+            treat_as_regex: true,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
     }
 }

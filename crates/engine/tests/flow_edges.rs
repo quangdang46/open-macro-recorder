@@ -882,6 +882,30 @@ Keyboard : C : KeyDown
     assert!(!f.rig.messages().is_empty());
 }
 
+/// IF FILE EXISTS with a bare wildcard cannot be evaluated (empty
+/// directory part): playback must report the error and take the ELSE
+/// branch, NOT fall through into the IF body as if the file existed.
+#[test]
+fn if_file_exists_bare_wildcard_takes_else_branch_and_reports() {
+    let f = fixture(
+        "\
+IF FILE EXISTS : *.txt
+Keyboard : A : KeyDown
+ELSE
+Keyboard : B : KeyDown
+ENDIF
+Keyboard : C : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(66), key(67)]));
+    assert!(f
+        .rig
+        .messages()
+        .iter()
+        .any(|m| m.contains("IF FILE EXISTS")));
+}
+
 /// A tight LABEL/GOTO loop with no delay must stay stoppable: the
 /// worker checks the stop flag at every command boundary.
 #[test]
