@@ -784,6 +784,37 @@ mod tests {
     /// (`292px` wide; `152px` tall for prompt modes >= 2, `96px`
     /// otherwise) — modes 0/1 centred with the old hardcoded 152px
     /// height sat 28px below centre.
+    /// The runner prompt dialog must be keyboard-operable like the
+    /// desktop dialogs it mirrors: bare Enter activates the default
+    /// button (OK / Yes / PromptForm AcceptButton — capture phase, so
+    /// the multiline field cannot swallow it as a newline), Escape
+    /// dismisses the message boxes (OK -> OK, Yes/No -> No) and is
+    /// inert in PromptForm modes, and the mode's field takes focus on
+    /// open. No headless Slint harness exists here, so this pins the
+    /// `.slint` wiring the Xvfb probe exercised end-to-end (compiled
+    /// MESSAGE BOX / IF MESSAGE / SET CLIPBOARD prompt macros driven
+    /// by synthetic Enter/Escape/typing).
+    #[test]
+    fn prompt_dialog_keyboard_wiring_pinned() {
+        let slint = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/runner_prompt.slint"),
+        )
+        .unwrap();
+        for needle in [
+            "capture-key-pressed(event)",
+            "event.text == Key.Return",
+            "event.text == Key.Escape",
+            "int-edit.focus()",
+            "string-edit.focus()",
+            "string-edit-multi.focus()",
+            "key-scope.focus()",
+            // No stray OK button under Yes in Yes/No mode.
+            "visible: root.mode != 1;",
+        ] {
+            assert!(slint.contains(needle), "runner_prompt.slint missing {needle}");
+        }
+    }
+
     #[test]
     fn dialog_size_matches_slint_per_mode() {
         // Message (0) / Confirm (1): 96px tall.

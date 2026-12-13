@@ -27,6 +27,14 @@ import { TextEdit } from "std-widgets.slint";
 //    blocked in this implementation).
 //  * numericUpDown1's up/down spinner is a plain TextInput; the value
 //    is parsed+clamped Rust-side (0..=100000, fallback = default).
+// Keyboard: like the desktop UI dialogs, bare Enter activates the default
+// button (OK, or Yes for the Yes/No box — MessageBoxDefaultButton
+// .Button1; PromptForm's AcceptButton is btnOK and its text box never
+// sets AcceptsReturn, so Enter commits even in StringMultiLine mode),
+// Escape dismisses the message boxes (OK box -> OK, Yes/No -> No, like
+// the caption X) and does nothing in PromptForm modes (no
+// CancelButton). The mode's input field (or the key scope for the
+// message boxes) takes focus on open, like PromptForm's ActiveControl.
 //  * MessageBox icon glyphs (64=Info / 32=Question) are not drawn.
 
 export component RunnerPromptDialog inherits Window {
@@ -56,129 +64,187 @@ export component RunnerPromptDialog inherits Window {
 
     property <bool> is-prompt: root.mode >= 2;
 
-    // lblPrompt — PromptText verbatim (empty stays empty, like C#).
-    // Only in prompt modes; message/confirm use msg-body below.
-    lbl-prompt := Text {
-        x: 12px;
-        y: 14px;
-        width: parent.width - 24px;
-        text: root.prompt-text;
-        color: #000000;
-        visible: root.is-prompt;
-    }
+    // Dialog keys, capture phase so bare Enter commits before the
+    // multiline TextEdit can insert a newline (AcceptsReturn=false)
+    // and before a single-line TextInput swallows it. Modified
+    // Enter/Escape fall through to the focused field.
+    key-scope := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        focus-on-tab-navigation: false;
 
-    // numericUpDown1 analogue — visible only in Integer mode. Plain
-    // TextInput; Rust parses/clamps on answer (C# NumericUpDown can only
-    // produce in-range ints, so an unparsable entry falls back to the
-    // engine default, never a crash).
-    int-edit := TextInput {
-        x: 15px;
-        y: 43px;
-        width: 75px;
-        height: 20px;
-        text <=> root.int-text;
-        visible: root.mode == 2;
-    }
+        capture-key-pressed(event) => {
+            if (event.text == Key.Return
+                && !event.modifiers.control && !event.modifiers.alt
+                && !event.modifiers.shift) {
+                root.answered(true);
+                return accept;
+            }
+            if (event.text == Key.Escape
+                && !event.modifiers.control && !event.modifiers.alt
+                && !event.modifiers.shift) {
+                if (root.mode == 0) {
+                    root.answered(true);
+                    return accept;
+                }
+                if (root.mode == 1) {
+                    root.answered(false);
+                    return accept;
+                }
+                // PromptForm has no CancelButton — Escape is inert.
+            }
+            reject
+        }
 
-    // textBox1 analogue — String mode is single-line at font height
-    // (PromptForm_Shown only sets Multiline for StringMultiLine);
-    // StringMultiLine gets the designer 267x48.
-    string-edit := TextInput {
-        x: 13px;
-        y: 31px;
-        width: 267px;
-        height: 20px;
-        text <=> root.string-value;
-        visible: root.mode == 3;
-    }
-    string-edit-multi := TextEdit {
-        x: 13px;
-        y: 31px;
-        width: 267px;
-        height: 48px;
-        text <=> root.string-value;
-        visible: root.mode == 4;
-    }
+        // ActiveControl on open: the input field in prompt modes, the
+        // key scope itself for the message boxes (so Enter/Escape
+        // work before the first click).
+        focus-timer := Timer {
+            interval: 1ms;
+            running: true;
+            triggered => {
+                if (root.mode == 2) {
+                    int-edit.focus();
+                } else if (root.mode == 3) {
+                    string-edit.focus();
+                } else if (root.mode == 4) {
+                    string-edit-multi.focus();
+                } else {
+                    key-scope.focus();
+                }
+                focus-timer.running = false;
+            }
+        }
 
-    // Message/confirm body — the MessageBox text area (modes 0/1 reuse
-    // lbl-prompt's slot but the text can be long; give it room).
-    msg-body := Text {
-        x: 12px;
-        y: 14px;
-        width: parent.width - 24px;
-        height: parent.height - 60px;
-        text: root.prompt-text;
-        color: #000000;
-        visible: !root.is-prompt;
-    }
-
-    // btnOK — AcceptButton position (205,85,75x23) in prompt modes;
-    // centred-ish for the message dialogs.
-    btn-ok := Rectangle {
-        x: root.is-prompt ? 205px : (parent.width - 75px) / 2;
-        y: root.is-prompt ? 85px : parent.height - 34px;
-        width: 75px;
-        height: 23px;
-        background: ok-touch.has-hover ? #d6e7fb : #e1e1e1;
-        border-width: 1px;
-        border-color: #adadad;
-        Text {
-            text: "OK";
+        // lblPrompt — PromptText verbatim (empty stays empty, like C#).
+        // Only in prompt modes; message/confirm use msg-body below.
+        lbl-prompt := Text {
+            x: 12px;
+            y: 14px;
+            width: parent.width - 24px;
+            text: root.prompt-text;
             color: #000000;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+            visible: root.is-prompt;
         }
-        ok-touch := TouchArea {
-            width: 100%;
-            height: 100%;
-            clicked => { root.answered(true); }
-        }
-    }
 
-    // IF MESSAGE Yes/No — the desktop UI MessageBoxButtons.YesNo order
-    // (Yes left, No right), same button metrics as btn-ok.
-    btn-yes := Rectangle {
-        x: 110px;
-        y: parent.height - 34px;
-        width: 75px;
-        height: 23px;
-        visible: root.mode == 1;
-        background: yes-touch.has-hover ? #d6e7fb : #e1e1e1;
-        border-width: 1px;
-        border-color: #adadad;
-        Text {
-            text: "Yes";
+        // numericUpDown1 analogue — visible only in Integer mode. Plain
+        // TextInput; Rust parses/clamps on answer (C# NumericUpDown can only
+        // produce in-range ints, so an unparsable entry falls back to the
+        // engine default, never a crash).
+        int-edit := TextInput {
+            x: 15px;
+            y: 43px;
+            width: 75px;
+            height: 20px;
+            text <=> root.int-text;
+            visible: root.mode == 2;
+        }
+
+        // textBox1 analogue — String mode is single-line at font height
+        // (PromptForm_Shown only sets Multiline for StringMultiLine);
+        // StringMultiLine gets the designer 267x48.
+        string-edit := TextInput {
+            x: 13px;
+            y: 31px;
+            width: 267px;
+            height: 20px;
+            text <=> root.string-value;
+            visible: root.mode == 3;
+        }
+        string-edit-multi := TextEdit {
+            x: 13px;
+            y: 31px;
+            width: 267px;
+            height: 48px;
+            text <=> root.string-value;
+            visible: root.mode == 4;
+        }
+
+        // Message/confirm body — the MessageBox text area (modes 0/1 reuse
+        // lbl-prompt's slot but the text can be long; give it room).
+        msg-body := Text {
+            x: 12px;
+            y: 14px;
+            width: parent.width - 24px;
+            height: parent.height - 60px;
+            text: root.prompt-text;
             color: #000000;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+            visible: !root.is-prompt;
         }
-        yes-touch := TouchArea {
-            width: 100%;
-            height: 100%;
-            clicked => { root.answered(true); }
+
+        // btnOK — AcceptButton position (205,85,75x23) in prompt modes;
+        // centred-ish for the message dialogs.
+        btn-ok := Rectangle {
+            // Yes/No mode has its own pair below; an OK button centred
+            // there would sit exactly under Yes.
+            visible: root.mode != 1;
+            x: root.is-prompt ? 205px : (parent.width - 75px) / 2;
+            y: root.is-prompt ? 85px : parent.height - 34px;
+            width: 75px;
+            height: 23px;
+            background: ok-touch.has-hover ? #d6e7fb : #e1e1e1;
+            border-width: 1px;
+            border-color: #adadad;
+            Text {
+                text: "OK";
+                color: #000000;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            ok-touch := TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { root.answered(true); }
+            }
         }
-    }
-    btn-no := Rectangle {
-        x: 205px;
-        y: parent.height - 34px;
-        width: 75px;
-        height: 23px;
-        visible: root.mode == 1;
-        background: no-touch.has-hover ? #d6e7fb : #e1e1e1;
-        border-width: 1px;
-        border-color: #adadad;
-        Text {
-            text: "No";
-            color: #000000;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+
+        // IF MESSAGE Yes/No — the desktop UI MessageBoxButtons.YesNo order
+        // (Yes left, No right), same button metrics as btn-ok.
+        btn-yes := Rectangle {
+            x: 110px;
+            y: parent.height - 34px;
+            width: 75px;
+            height: 23px;
+            visible: root.mode == 1;
+            background: yes-touch.has-hover ? #d6e7fb : #e1e1e1;
+            border-width: 1px;
+            border-color: #adadad;
+            Text {
+                text: "Yes";
+                color: #000000;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            yes-touch := TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { root.answered(true); }
+            }
         }
-        no-touch := TouchArea {
-            width: 100%;
-            height: 100%;
-            clicked => { root.answered(false); }
+        btn-no := Rectangle {
+            x: 205px;
+            y: parent.height - 34px;
+            width: 75px;
+            height: 23px;
+            visible: root.mode == 1;
+            background: no-touch.has-hover ? #d6e7fb : #e1e1e1;
+            border-width: 1px;
+            border-color: #adadad;
+            Text {
+                text: "No";
+                color: #000000;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            no-touch := TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { root.answered(false); }
+            }
         }
-    }
+    } // key-scope
 }
 
 // PromptLoopAnchor — 1x1 window that keeps the Slint event loop
