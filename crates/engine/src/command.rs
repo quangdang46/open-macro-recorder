@@ -853,6 +853,33 @@ pub fn window_exists_item_match(
     }
 }
 
+/// Whole-list `WinApi.WindowExists` over an already-enumerated title
+/// list — the Linux/macOS form of the Windows backend's inline loop.
+/// An invalid regex pattern is `false` outright (the specified
+/// `catch { match = false }`), never a wildcard fallback, and the
+/// non-regex arm keeps the `Trim()`-equality + `Like` semantics of
+/// [`window_exists_item_match`] — NOT the `GetHWndByCaption`
+/// equals-or-Like matcher CLOSE/SWITCH/MOVE use, which does not trim:
+/// `IF WINDOW EXISTS : " Notepad "` must match a `Notepad` window on
+/// every backend, and `WAIT FOR WINDOW` polls this same predicate.
+pub fn window_exists_in_titles<'a>(
+    titles: impl IntoIterator<Item = &'a str>,
+    title: &str,
+    treat_as_regex: bool,
+) -> bool {
+    let regex = if treat_as_regex {
+        match build_window_exists_regex(title) {
+            Some(re) => Some(re),
+            None => return false,
+        }
+    } else {
+        None
+    };
+    titles
+        .into_iter()
+        .any(|item| window_exists_item_match(item, title, regex.as_ref()))
+}
+
 /// Whether `pattern` matches a prefix of `text` (pattern fully consumed;
 /// trailing text allowed). Iterative wildcard match with star backtracking
 /// over UTF-16 units: `*` (`.*`) and `?` (`.{1}`) are `.`-based, so neither
@@ -1372,6 +1399,23 @@ mod tests {
         // Invalid in .NET too -> None (the specified catch -> false),
         // never a panic on this path.
         assert!(build_window_exists_regex("(").is_none());
+    }
+
+    #[test]
+    fn window_exists_in_titles_trims_and_invalid_regex_is_false() {
+        // Regression: the macOS backend matched IF/WAIT window
+        // existence with the GetHWndByCaption equals-or-Like
+        // matcher (no Trim), so a caption with surrounding spaces
+        // matched on Windows/Linux but never on macOS.
+        let titles = ["Notepad", "Calculator"];
+        assert!(window_exists_in_titles(titles, " Notepad ", false));
+        assert!(window_exists_in_titles(titles, "note*", false));
+        assert!(window_exists_in_titles(titles, "^note", true));
+        assert!(!window_exists_in_titles(titles, "Other", false));
+        // Invalid regex = false outright, even when a title
+        // literally equals the pattern (no wildcard fallback).
+        assert!(!window_exists_in_titles(["("], "(", true));
+        assert!(!window_exists_in_titles([], "Notepad", false));
     }
 
     #[test]

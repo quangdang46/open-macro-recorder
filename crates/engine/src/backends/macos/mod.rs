@@ -48,7 +48,7 @@ use core_graphics::window::{
 };
 use xcap::Monitor;
 
-use crate::command::{fold_case_simple, like};
+use crate::command::{fold_case_simple, like, window_exists_in_titles};
 use crate::host::{InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
@@ -687,7 +687,17 @@ impl PlatformHost for MacosHost {
     }
 
     fn window_exists(&self, title: &str, treat_as_regex: bool) -> bool {
-        find_window(title, treat_as_regex).is_some()
+        // `WinApi.WindowExists` semantics, like the Windows/Linux
+        // backends: match the layer-0 title list (minimized windows
+        // included via `all_windows`) with Trim-equality + Like, or
+        // the IgnoreCase regex with invalid-pattern = false. This
+        // used to reuse `find_window` — the `GetHWndByCaption`
+        // equals-or-Like matcher over windows of ANY layer — so a
+        // caption with surrounding spaces (`" Notepad "`) never
+        // matched here while matching on Windows/Linux, and
+        // non-layer-0 windows (palettes, menus) counted as existing.
+        let titles = window_list::window_titles();
+        window_exists_in_titles(titles.iter().map(String::as_str), title, treat_as_regex)
     }
 
     fn close_window_by_title(&self, title: &str, treat_as_regex: bool) {

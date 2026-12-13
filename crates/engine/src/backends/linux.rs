@@ -763,8 +763,29 @@ impl X11Capture {
                 else {
                     continue;
                 };
-                if attrs.override_redirect || attrs.map_state != MapState::VIEWABLE {
+                if attrs.override_redirect {
                     continue;
+                }
+                if attrs.map_state != MapState::VIEWABLE {
+                    // Unmapped normally means hidden (`SW_HIDE` —
+                    // excluded, like the Windows enum), EXCEPT an
+                    // iconic window: `EnumDesktopWindows` +
+                    // `IsWindowVisible` still sees minimized
+                    // windows, and with a WM `_NET_CLIENT_LIST`
+                    // carries them too. Without a WM our own
+                    // minimize unmaps the window and stamps ICCCM
+                    // `WM_STATE = IconicState` (see
+                    // `set_window_state`); keep those listed so
+                    // EXISTS/WAIT still see them and SWITCH/MOVE/
+                    // CLOSE can find and restore them instead of
+                    // the window vanishing from every command.
+                    let iconic = self
+                        .prop_u32s(window, atoms.wm_state)
+                        .and_then(|v| v.first().copied())
+                        == Some(WM_STATE_ICONIC);
+                    if !iconic {
+                        continue;
+                    }
                 }
             }
             if self.is_desktop_or_dock(&atoms, window) {
@@ -882,7 +903,7 @@ impl X11Capture {
         let iconic = self
             .prop_u32s(window, atoms.wm_state)
             .and_then(|v| v.first().copied())
-            == Some(3); // ICCCM IconicState
+            == Some(WM_STATE_ICONIC);
         window_state_code(
             states.contains(&atoms.net_wm_state_hidden),
             states.contains(&atoms.net_wm_state_maximized_vert),
@@ -944,6 +965,26 @@ impl X11Capture {
         }
     }
 
+    /// Stamp ICCCM `WM_STATE` (`[state, icon-window]`) — only on the
+    /// no-WM path, where nobody else maintains it: minimize stamps
+    /// IconicState so `list_windows` keeps the unmapped window
+    /// listed (Windows iconic semantics), and every restore path
+    /// stamps NormalState back. With a WM the property is the WM's
+    /// to write and is never touched here.
+    fn stamp_wm_state(&self, atoms: &Atoms, window: u32, state: u32) {
+        use x11rb::protocol::xproto::PropMode;
+        let bytes: Vec<u8> = [state, 0].iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let _ = self.conn.change_property(
+            PropMode::REPLACE,
+            window,
+            atoms.wm_state,
+            atoms.wm_state,
+            32,
+            2,
+            &bytes,
+        );
+    }
+
     fn switch_to_window(&self, window: u32) {
         let Some(atoms) = self.atoms else { return };
         if self.has_wm(&atoms) {
@@ -952,6 +993,7 @@ impl X11Capture {
             // SW_RESTORE-when-iconic leg of the Windows switch.
             self.send_to_wm(window, atoms.net_active_window, [1, 0, 0, 0, 0]);
         } else {
+            self.stamp_wm_state(&atoms, window, WM_STATE_NORMAL);
             let _ = self.conn.map_window(window);
             let _ = self.conn.configure_window(
                 window,
@@ -973,6 +1015,7 @@ impl X11Capture {
                     // ICCCM WM_CHANGE_STATE -> IconicState.
                     self.send_to_wm(window, atoms.wm_change_state, [3, 0, 0, 0, 0]);
                 } else {
+                    self.stamp_wm_state(&atoms, window, WM_STATE_ICONIC);
                     let _ = self.conn.unmap_window(window);
                     let _ = self.conn.flush();
                 }
@@ -989,6 +1032,7 @@ impl X11Capture {
                         ),
                     );
                 } else if let Some(screen) = self.conn.setup().roots.get(self.screen_num) {
+                    self.stamp_wm_state(&atoms, window, WM_STATE_NORMAL);
                     let _ = self.conn.map_window(window);
                     let _ = self.conn.configure_window(
                         window,
@@ -1017,6 +1061,8 @@ impl X11Capture {
                             atoms.net_wm_state_maximized_horz,
                         ),
                     );
+                } else {
+                    self.stamp_wm_state(&atoms, window, WM_STATE_NORMAL);
                 }
                 let _ = self.conn.map_window(window);
                 let _ = self.conn.flush();
@@ -1029,14 +1075,15 @@ impl X11Capture {
         if self.has_wm(&atoms) {
             self.send_to_wm(window, atoms.net_moveresize_window, moveresize_data(rect));
         } else {
+            self.stamp_wm_state(&atoms, window, WM_STATE_NORMAL);
             let _ = self.conn.map_window(window);
             let _ = self.conn.configure_window(
                 window,
                 &ConfigureWindowAux::new()
-                    .x(rect.left)
-                    .y(rect.top)
-                    .width(rect.width().max(1) as u32)
-                    .height(rect.height().max(1) as u32),
+                    .x(clamp_x11_coord(rect.left))
+                    .y(clamp_x11_coord(rect.top))
+                    .width(clamp_x11_size(rect.width()))
+                    .height(clamp_x11_size(rect.height())),
             );
             let _ = self.conn.flush();
         }
@@ -1103,6 +1150,24 @@ fn net_wm_state_data(action: u32, first: u32, second: u32) -> [u32; 5] {
 /// `SetWindowPos` rect) — WMs differ on frame accounting here,
 /// so the frame-extent difference is a documented approximation,
 /// not silently exact.
+/// ICCCM `WM_STATE` values (the state word of `[state, icon]`).
+const WM_STATE_NORMAL: u32 = 1;
+const WM_STATE_ICONIC: u32 = 3;
+
+/// X11 geometry is INT16 coordinates / CARD16 sizes on the wire:
+/// `ConfigureWindow` silently TRUNCATES wider values (a MOVE WINDOW
+/// width of 2_000_000_000 from a hand-edited file landed as 37888,
+/// x=70000 as 4464). Clamp to the representable range instead —
+/// the window ends up as large / as far as X11 allows, never at a
+/// wrapped-around size or position.
+fn clamp_x11_coord(v: i32) -> i32 {
+    v.clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+}
+
+fn clamp_x11_size(v: i32) -> u32 {
+    v.clamp(1, i32::from(u16::MAX)) as u32
+}
+
 fn moveresize_data(rect: Rect) -> [u32; 5] {
     let flags = 1 // gravity: NorthWest
         | (1 << 8) // x present
@@ -1114,8 +1179,8 @@ fn moveresize_data(rect: Rect) -> [u32; 5] {
         flags,
         rect.left as u32,
         rect.top as u32,
-        rect.width().max(1) as u32,
-        rect.height().max(1) as u32,
+        clamp_x11_size(rect.width()),
+        clamp_x11_size(rect.height()),
     ]
 }
 
@@ -3610,17 +3675,11 @@ impl PlatformHost for LinuxHost {
         // the titles list, invalid regex = false (never a panic
         // on this path, unlike close/switch/move).
         let titles = self.window_titles();
-        let regex = if treat_as_regex {
-            match crate::command::build_window_exists_regex(title) {
-                Some(re) => Some(re),
-                None => return false,
-            }
-        } else {
-            None
-        };
-        titles
-            .iter()
-            .any(|item| crate::command::window_exists_item_match(item, title, regex.as_ref()))
+        crate::command::window_exists_in_titles(
+            titles.iter().map(String::as_str),
+            title,
+            treat_as_regex,
+        )
     }
     fn close_window_by_title(&self, title: &str, treat_as_regex: bool) {
         self.with_x11(|x| {
@@ -4368,6 +4427,18 @@ mod tests {
         assert_eq!(data[0] >> 12 & 0xf, 1, "source = application");
         // Degenerate sizes clamp to 1 (X rejects 0 geometry).
         assert_eq!(moveresize_data(Rect::new(0, 0, 0, -5))[3..], [1, 1]);
+        // Oversized geometry clamps to the X11 wire range instead
+        // of truncating (width 2_000_000_000 used to land as 37888,
+        // x=70000 as 4464).
+        assert_eq!(
+            moveresize_data(Rect::new(0, 0, 2_000_000_000, 70_000))[3..],
+            [65_535, 65_535]
+        );
+        assert_eq!(clamp_x11_coord(70_000), 32_767);
+        assert_eq!(clamp_x11_coord(-70_000), -32_768);
+        assert_eq!(clamp_x11_coord(-50), -50);
+        assert_eq!(clamp_x11_size(0), 1);
+        assert_eq!(clamp_x11_size(-5), 1);
         assert_eq!(net_wm_state_data(1, 7, 8), [1, 7, 8, 1, 0]);
         assert_eq!(net_wm_state_data(0, 7, 0), [0, 7, 0, 1, 0]);
     }
