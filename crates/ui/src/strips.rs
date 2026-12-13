@@ -344,7 +344,16 @@ pub fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
     (ok != 0).then_some((rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top))
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+/// EWMH `_NET_WORKAREA` on X11 (physical px, top-left origin), root
+/// geometry as fallback; `None` on Wayland-native/headless. Without
+/// this every `CenterScreen` dialog (startup TrialForm gate, Register,
+/// About) stayed at (0, 0) on Linux (UI-2 finding, 2026-12-13).
+#[cfg(target_os = "linux")]
+pub fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
+    openrecorder_engine::backends::linux_x11_primary_working_area()
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
     None
 }
@@ -363,8 +372,10 @@ pub fn working_area_origin_extent(screen_w: i32) -> (i32, i32, i32) {
 /// `GetSystemMetrics` already return physical pixels — multiplying by
 /// `scale_factor` again would double-scale the strip at >100% DPI.
 /// On macOS the working-area/screen values are points and must be
-/// scaled (Retina `scale_factor` = 2).
-#[cfg(windows)]
+/// scaled (Retina `scale_factor` = 2). Linux/X11 working-area values
+/// are physical pixels too (`_NET_WORKAREA`/root geometry), so they
+/// take the same no-scale path as Windows.
+#[cfg(any(windows, target_os = "linux"))]
 pub fn strip_position_pixels(x: i32, y: i32, _scale_factor: f32) -> (i32, i32) {
     (x, y)
 }
@@ -378,7 +389,7 @@ pub fn strip_position_pixels(x: i32, y: i32, _scale_factor: f32) -> (i32, i32) {
 /// Cocoa space regardless of which display the window sits on. Using
 /// the primary screen's scale instead misplaces strips on mixed-DPI
 /// setups (the error re-pins every tick).
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn strip_position_pixels(x: i32, y: i32, scale_factor: f32) -> (i32, i32) {
     (
         (x as f32 * scale_factor) as i32,

@@ -1112,6 +1112,16 @@ pub fn linux_x11_set_modal_dialog(dialog: u32, owner: u32) -> bool {
             &bytes,
         )
         .is_ok();
+    // Raise above the owner as well: with no WM (bare X/Xvfb) the
+    // transient/modal properties alone never restack, and the
+    // startup TrialForm gate maps before `window.run()` maps the
+    // main window over it, leaving the gate invisible behind
+    // MainForm (UI-2 finding, 2026-12-13). With a WM this is the
+    // same stacking the modal state already requests.
+    let _ = conn.configure_window(
+        dialog,
+        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+    );
     // Already-mapped windows: ask the WM to add the state now.
     let event = ClientMessageEvent {
         response_type: 33, // ClientMessage
@@ -1135,6 +1145,59 @@ pub fn linux_x11_set_modal_dialog(dialog: u32, owner: u32) -> bool {
         .and_then(|c| c.reply().ok())
         .is_some();
     transient_ok && state_ok && synced
+}
+
+/// Parse an EWMH `_NET_WORKAREA` property value (format 32): four
+/// CARDINALs per desktop (`x, y, width, height`); the first desktop's
+/// rect is the primary working area. `None` for a short value or a
+/// degenerate (zero-area) rect, so the caller can fall back to the
+/// full root geometry.
+fn parse_net_workarea(value: &[u8]) -> Option<(i32, i32, i32, i32)> {
+    let mut words = value
+        .chunks_exact(4)
+        .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as i32);
+    let rect = (words.next()?, words.next()?, words.next()?, words.next()?);
+    (rect.2 > 0 && rect.3 > 0).then_some(rect)
+}
+
+/// Primary working area on X11 — `(left, top, width, height)` in
+/// physical pixels, top-left origin: the EWMH `_NET_WORKAREA` the WM
+/// publishes (excludes panels/docks, like `SPI_GETWORKAREA`), falling
+/// back to the full root-window geometry when no WM publishes one
+/// (bare X / Xvfb). `None` when there is no usable X11 display
+/// (Wayland-native/headless), leaving callers on their previous
+/// fallback. Without this, `CenterScreen` dialogs (the startup
+/// TrialForm gate, Register, About) had no working area on Linux and
+/// stayed at the default (0, 0) position, partly covered by the main
+/// window (UI-2 screenshot finding, 2026-12-13).
+pub fn linux_x11_primary_working_area() -> Option<(i32, i32, i32, i32)> {
+    if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
+        return None;
+    }
+    let (conn, screen_num) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots[screen_num].root;
+    if let Ok(cookie) = conn.intern_atom(false, b"_NET_WORKAREA") {
+        if let Ok(reply) = cookie.reply() {
+            if let Ok(cookie) =
+                conn.get_property(false, root, reply.atom, AtomEnum::CARDINAL, 0, 16)
+            {
+                if let Ok(prop) = cookie.reply() {
+                    if prop.format == 32 {
+                        if let Some(rect) = parse_net_workarea(&prop.value) {
+                            return Some(rect);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let geom = conn.get_geometry(root).ok()?.reply().ok()?;
+    (geom.width > 0 && geom.height > 0).then_some((
+        i32::from(geom.x),
+        i32::from(geom.y),
+        i32::from(geom.width),
+        i32::from(geom.height),
+    ))
 }
 
 fn connect_enigo() -> Option<Enigo> {
@@ -2735,6 +2798,22 @@ mod tests {
         assert_eq!(merge_modal_state(&[], 7), vec![7]);
         assert_eq!(merge_modal_state(&[3, 5], 7), vec![3, 5, 7]);
         assert_eq!(merge_modal_state(&[7, 3], 7), vec![7, 3]);
+    }
+
+    #[test]
+    fn parse_net_workarea_takes_first_desktop_and_rejects_degenerate() {
+        let bytes: Vec<u8> = [0u32, 24, 1920, 1056, 0, 0, 800, 600]
+            .iter()
+            .flat_map(|v| v.to_ne_bytes())
+            .collect();
+        assert_eq!(parse_net_workarea(&bytes), Some((0, 24, 1920, 1056)));
+        assert_eq!(parse_net_workarea(&[]), None);
+        assert_eq!(parse_net_workarea(&bytes[..12]), None);
+        let zero: Vec<u8> = [0u32, 0, 0, 900]
+            .iter()
+            .flat_map(|v| v.to_ne_bytes())
+            .collect();
+        assert_eq!(parse_net_workarea(&zero), None);
     }
 
     #[test]

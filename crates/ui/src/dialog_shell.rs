@@ -658,9 +658,13 @@ fn set_macos_overlay_on(
 /// is up — the X11 pairing Gtk/Qt use for `ShowDialog(owner)`.
 /// Called from every `show_centered*`/`show_placed` opener, so edit
 /// dialogs, misc dialogs and the launcher dialogs are all covered.
-/// Skipped when the parent is hidden (startup Trial gate, playback
-/// prompts): a transient of an unmapped owner can be kept unmapped
-/// by the WM, and a hidden owner needs no disabling. Native handles
+/// While the parent is hidden the attempt retries instead of
+/// skipping: the startup Trial gate shows before `window.run()`
+/// maps the main window, and modality must still land once it
+/// appears (a transient of an unmapped owner can be kept unmapped
+/// by the WM, so it is only applied once the owner is visible; a
+/// parent that stays hidden, e.g. playback prompts, exhausts the
+/// retry budget and stays modeless). Native handles
 /// may not be realised in the same tick as `show()`, so retry like
 /// [`center_dialog_retry`]. No-op off Linux (Windows uses
 /// `EnableWindow`, macOS the dim overlay; Wayland-native exposes
@@ -711,9 +715,21 @@ fn try_apply_linux_x11_modality<T: ComponentHandle>(form: &T) -> bool {
             None => None,
         }
     });
-    let Some((true, owner)) = parent else {
+    // A hidden parent is NOT a permanent skip: at the startup
+    // TrialForm gate the main window is still hidden when the gate
+    // is shown and only maps when `window.run()` starts, right
+    // after — retrying lets modality land once it is visible, so
+    // the gate is raised above MainForm instead of staying buried
+    // behind it (UI-2 finding, 2026-12-13). A parent that stays
+    // hidden (playback prompts) exhausts the retry budget and the
+    // dialog stays modeless, as before. Only an absent parent
+    // (no recorder/launcher registered) is a permanent skip.
+    let Some((visible, owner)) = parent else {
         return true;
     };
+    if !visible {
+        return false;
+    }
     let (Some(dialog), Some(owner)) = (component_x11_window_id(form), owner) else {
         return false;
     };
@@ -1267,12 +1283,13 @@ fn center_dialog_screen_retry<T: ComponentHandle + 'static>(weak: slint::Weak<T>
         }
         return;
     };
-    // The working area is in points on macOS and physical px on Windows;
-    // `child_size`/`set_position` are always physical px.
+    // The working area is in points on macOS and physical px on
+    // Windows/Linux-X11; `child_size`/`set_position` are always
+    // physical px.
     let (wx, wy) = crate::strips::strip_position_pixels(wx, wy, child.scale_factor());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let (ww, wh) = (ww, wh);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let (ww, wh) = {
         let sf = child.scale_factor();
         ((ww as f32 * sf) as i32, (wh as f32 * sf) as i32)
