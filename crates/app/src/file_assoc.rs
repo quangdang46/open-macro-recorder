@@ -263,7 +263,9 @@ pub fn register_linux_association(
         std::fs::create_dir_all(parent)?;
     }
     let existing = std::fs::read_to_string(&mimeapps).unwrap_or_default();
-    std::fs::write(&mimeapps, merge_mimeapps(&existing))?;
+    // mimeapps.list is a SHARED user file (every app's defaults) —
+    // atomic replace so a crash mid-write can't truncate it.
+    openrecorder_engine::write_file_atomic(&mimeapps, merge_mimeapps(&existing).as_bytes())?;
 
     refresh_linux_mime_database(&data_home.join("mime"));
     refresh_linux_desktop_database(&apps_dir);

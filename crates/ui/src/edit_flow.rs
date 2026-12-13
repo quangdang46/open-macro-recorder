@@ -2585,7 +2585,13 @@ impl AppState {
         if let Some(w) = &self.file_watch {
             w.begin_self_write(std::path::Path::new(path), text.as_bytes());
         }
-        let written = std::fs::write(path, text);
+        // Atomic tmp+rename (symlink/permission-preserving) instead of
+        // the truncating `fs::write`: a crash or full disk mid-save
+        // must not destroy the user's only copy of the macro. The
+        // watcher suppression above is content-keyed, so the rename
+        // echo is dropped the same way.
+        let written =
+            openrecorder_engine::write_file_atomic(std::path::Path::new(path), text.as_bytes());
         if let Some(w) = &self.file_watch {
             w.end_self_write();
         }

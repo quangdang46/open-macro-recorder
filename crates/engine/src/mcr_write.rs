@@ -111,7 +111,10 @@ pub fn write_commands_to_file(
         out.push_str(&c.to_line());
         out.push_str(newline);
     }
-    std::fs::write(path, out)
+    // Atomic tmp+rename (symlink/permission-preserving): a plain
+    // `fs::write` truncates the user's only copy before writing, so a
+    // crash or full disk mid-save destroys the macro.
+    crate::settings_store::write_file_atomic(path.as_ref(), out.as_bytes())
 }
 
 // ---------------------------------------------------------------------------

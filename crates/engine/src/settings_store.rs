@@ -281,6 +281,99 @@ pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
     }
 }
 
+/// Atomic write for USER files (the `.mcr` save path), unlike
+/// [`write_json_atomic`] which owns app-private stores: the previous
+/// `fs::write` truncated the user's only copy before writing, so a
+/// crash or a full disk mid-save destroyed the macro. Same unique-tmp
+/// + rename core, but the replace must not change what the user sees:
+///
+/// - a symlinked path stays a symlink — the write lands on the
+///   resolved target (a dangling link creates its target), like
+///   `StreamWriter`/`fs::write` following the link;
+/// - an existing file's permissions carry over to the replacement
+///   (a new file gets the usual `0666 & umask`);
+/// - a read-only existing file errors `PermissionDenied` instead of
+///   being silently replaced through a writable directory — the
+///   failure `StreamWriter` would have raised;
+/// - a hard-linked file (unix `nlink > 1`) is written in place so the
+///   other links keep seeing the same content, accepting the
+///   truncate risk only where rename would break link semantics.
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // Resolve symlinks manually: `canonicalize` fails on a dangling
+    // link, whose target a plain write would create.
+    let mut effective = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&effective) {
+            Ok(md) if md.file_type().is_symlink() => {
+                let target = fs::read_link(&effective)?;
+                effective = if target.is_absolute() {
+                    target
+                } else {
+                    effective
+                        .parent()
+                        .map(|p| p.join(&target))
+                        .unwrap_or(target)
+                };
+            }
+            _ => break,
+        }
+    }
+    let existing = fs::metadata(&effective).ok();
+    if let Some(md) = &existing {
+        if md.permissions().readonly() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is read-only", effective.display()),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if md.nlink() > 1 {
+                return fs::write(&effective, bytes);
+            }
+        }
+    }
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut tmp = effective.as_os_str().to_os_string();
+    tmp.push(format!(
+        ".tmp.{}.{:x}.{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let tmp = PathBuf::from(tmp);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o666);
+    }
+    let mut file = opts.open(&tmp)?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp);
+        write_result?;
+    }
+    if let Some(md) = &existing {
+        // Best-effort: content correctness must not fail on an
+        // attribute copy the filesystem refuses.
+        let _ = fs::set_permissions(&tmp, md.permissions());
+    }
+    match fs::rename(&tmp, &effective) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
 // ---------------- per-key merge state (W4-H1) ----------------
 //
 // `Settings.Save` writes each value individually via registry
@@ -1626,5 +1719,75 @@ mod tests {
         // incrementing across calls.
         write_json_atomic(&path, "{\"a\":3}").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":3}");
+    }
+
+    #[test]
+    fn write_file_atomic_replaces_content_and_leaves_no_tmp() {
+        let path = temp_file("atomic-user-file").with_file_name("macro.mcr");
+        fs::write(&path, "DELAY : 1\n").unwrap();
+        write_file_atomic(&path, b"DELAY : 2\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "DELAY : 2\n");
+        let litter: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(litter.is_empty(), "tmp litter left behind: {litter:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_preserves_permissions_and_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_file("atomic-perms").parent().unwrap().to_path_buf();
+        let target = dir.join("real.mcr");
+        fs::write(&target, "old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        let link = dir.join("link.mcr");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_file_atomic(&link, b"new").unwrap();
+        // The link is still a link, the target holds the new bytes and
+        // keeps its 0640 mode.
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        // A dangling link creates its target instead of being replaced.
+        let dangling = dir.join("dangling.mcr");
+        std::os::unix::fs::symlink(dir.join("created.mcr"), &dangling).unwrap();
+        write_file_atomic(&dangling, b"made").unwrap();
+        assert!(fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_to_string(dir.join("created.mcr")).unwrap(), "made");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_readonly_errors_and_hardlink_writes_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_file("atomic-readonly").parent().unwrap().to_path_buf();
+        let ro = dir.join("ro.mcr");
+        fs::write(&ro, "keep").unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o444)).unwrap();
+        let err = write_file_atomic(&ro, b"clobber").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&ro).unwrap(), "keep");
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Hard-linked: rename would leave the other link on the old
+        // content, so the write goes in place and both links agree.
+        let a = dir.join("a.mcr");
+        let b = dir.join("b.mcr");
+        fs::write(&a, "one").unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        write_file_atomic(&a, b"two").unwrap();
+        assert_eq!(fs::read_to_string(&b).unwrap(), "two");
     }
 }
