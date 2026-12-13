@@ -280,6 +280,66 @@ impl MacroCommandsCollection {
         }
     }
 
+    /// Batched [`Self::insert_at`]: splice a whole run in at `index`
+    /// (clamped to the end) and shift label indices ONCE. Repeated
+    /// `insert_at` is O(n) per row (Vec memmove + full label-map scan),
+    /// so pasting / undoing / importing / record-merging tens of
+    /// thousands of rows into a large macro took seconds-to-minutes
+    /// (measured: 50k rows into a 100k macro ≈ 15 s in a debug build).
+    /// Like `insert_at`, inserted LABELs are NOT registered.
+    pub fn insert_range_at(
+        &mut self,
+        index: usize,
+        commands: impl IntoIterator<Item = SharedCommand>,
+    ) {
+        let index = index.min(self.commands.len());
+        let new: Vec<SharedCommand> = commands.into_iter().collect();
+        if new.is_empty() {
+            return;
+        }
+        let count = new.len();
+        for i in self.label_commands.values_mut() {
+            if *i >= index {
+                *i += count;
+            }
+        }
+        self.commands.splice(index..index, new);
+    }
+
+    /// Batched [`Self::remove_at`] for an arbitrary index set
+    /// (duplicates / out-of-range indices are ignored): one retain pass
+    /// over the commands plus one label-map remap, instead of the
+    /// O(n) memmove + label scan per row that made deleting a large
+    /// selection quadratic.
+    pub fn remove_indices(&mut self, indices: &[usize]) {
+        let mut removed: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&i| i < self.commands.len())
+            .collect();
+        removed.sort_unstable();
+        removed.dedup();
+        if removed.is_empty() {
+            return;
+        }
+        let (mut pos, mut next) = (0usize, 0usize);
+        self.commands.retain(|_| {
+            let keep = removed.get(next) != Some(&pos);
+            if !keep {
+                next += 1;
+            }
+            pos += 1;
+            keep
+        });
+        self.label_commands.retain(|_, i| {
+            if removed.binary_search(i).is_ok() {
+                return false;
+            }
+            *i -= removed.partition_point(|&r| r < *i);
+            true
+        });
+    }
+
     /// `CollectionBase.RemoveAt` equivalent, keeping the label map in sync
     /// (the specified leaves stale `LabelCommands` entries — see module docs).
     pub fn remove_at(&mut self, index: usize) {
@@ -892,6 +952,72 @@ mod poison_tests {
         // The poisoned label still landed in the index (read-path recovery).
         assert_eq!(c.label_index("kept"), Some(0));
         assert_eq!(c.to_lines(), "LABEL : kept\nCOMMENT : after\n");
+    }
+
+    /// Bulk insert/remove must match the per-row `insert_at`/`remove_at`
+    /// semantics exactly (label indices shifted once, inserted LABELs
+    /// unregistered, removed LABELs dropped) while staying linear —
+    /// the per-row loops measured ~15 s for 50k rows into a 100k macro.
+    #[test]
+    fn bulk_insert_and_remove_indices_match_per_row_semantics() {
+        let mut c = MacroCommandsCollection::new();
+        c.set_inline_play_macro(false);
+        c.add(label("a"));
+        c.add(comment("x"));
+        c.add(label("b"));
+        c.add(comment("y"));
+        // Inserted label "c" is NOT registered (insert_at parity);
+        // existing labels at/past the point shift by the run length.
+        c.insert_range_at(1, [comment("p"), label("c"), comment("q")]);
+        assert_eq!(c.len(), 7);
+        assert_eq!(c.label_index("a"), Some(0));
+        assert_eq!(c.label_index("b"), Some(5));
+        assert_eq!(c.label_index("c"), None);
+        // Non-contiguous removal incl. a label row, duplicates and an
+        // out-of-range index: survivors keep order, labels remap.
+        c.remove_indices(&[5, 1, 1, 99, 3]);
+        assert_eq!(c.len(), 4);
+        assert_eq!(c.label_index("a"), Some(0));
+        assert_eq!(c.label_index("b"), None);
+        assert_eq!(
+            c.to_lines(),
+            "LABEL : a\nLABEL : c\nCOMMENT : x\nCOMMENT : y\n"
+        );
+        // Empty / no-op bulk ops change nothing.
+        c.insert_range_at(2, []);
+        c.remove_indices(&[]);
+        assert_eq!(c.len(), 4);
+    }
+
+    /// Scaling guard (loose bound, not a benchmark): bulk-inserting and
+    /// bulk-deleting 50k rows in a 50k macro with 5k labels is a few
+    /// linear passes (milliseconds); the old per-row loops needed
+    /// multiple seconds in a debug build, so 2 s separates them with
+    /// wide margin on a loaded machine.
+    #[test]
+    fn bulk_ops_on_large_macro_are_not_quadratic() {
+        let mut c = MacroCommandsCollection::new();
+        c.set_inline_play_macro(false);
+        for i in 0..50_000 {
+            if i % 10 == 0 {
+                c.add(label(&format!("l{i}")));
+            } else {
+                c.add(comment("x"));
+            }
+        }
+        let run: Vec<SharedCommand> = (0..50_000).map(|_| comment("p")).collect();
+        let t = std::time::Instant::now();
+        c.insert_range_at(25_000, run);
+        assert_eq!(c.len(), 100_000);
+        assert_eq!(c.label_index("l49990"), Some(99_990));
+        let all: Vec<usize> = (0..100_000).collect();
+        c.remove_indices(&all);
+        assert_eq!(c.len(), 0);
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "bulk insert+remove took {:?}",
+            t.elapsed()
+        );
     }
 
     /// A poisoned non-label command has no label/play_macro reads to do in

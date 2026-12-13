@@ -1657,11 +1657,7 @@ impl Inner {
                 // merge_recorded resolved the no-selection -> Replace
                 // fallback; `at` is the raw pending index here.
                 let insert_at = (selected[0] + 1).min(self.with_collection(|c| c.len()));
-                self.with_collection_mut(|c| {
-                    for (offset, cmd) in recorded.into_iter().enumerate() {
-                        c.insert_at(insert_at + offset, cmd);
-                    }
-                });
+                self.with_collection_mut(|c| c.insert_range_at(insert_at, recorded));
             }
             RecordMergeMode::InsertAtCursor => {
                 // No selection -> `Record()` ran the Replace path with

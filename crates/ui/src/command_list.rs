@@ -310,10 +310,11 @@ pub(crate) fn indent_note_insert(
     let sum = member_sum(added);
     let at = at.min(collection.len());
     with_book(collection, |book| {
-        for _ in 0..added.len() {
-            let pos = at.min(book.indents.len());
-            book.indents.insert(pos, 0);
-        }
+        // One splice, not an insert per row — the per-row loop is
+        // O(n) memmove each, quadratic on a large paste/import.
+        let pos = at.min(book.indents.len());
+        book.indents
+            .splice(pos..pos, std::iter::repeat_n(0, added.len()));
         book.members = book.members.wrapping_add(sum);
     });
 }
@@ -349,6 +350,36 @@ pub(crate) fn indent_note_remove_range(
         if start < end {
             book.indents.drain(start..end);
         }
+        book.members = book.members.wrapping_sub(sum);
+    });
+}
+
+/// Batched [`indent_note_remove`] for an arbitrary index set
+/// (`DeleteSelected`): one book validation + one retain pass instead
+/// of a full member-sum scan per deleted row. `indices` must be the
+/// rows leaving, `removed` those commands (for the member sum).
+pub(crate) fn indent_note_remove_indices(
+    collection: &MacroCommandsCollection,
+    indices: &[usize],
+    removed: &[SharedCommand],
+) {
+    if indices.is_empty() {
+        return;
+    }
+    let mut sorted: Vec<usize> = indices.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let sum = member_sum(removed);
+    with_book(collection, |book| {
+        let (mut pos, mut next) = (0usize, 0usize);
+        book.indents.retain(|_| {
+            let keep = sorted.get(next) != Some(&pos);
+            if !keep {
+                next += 1;
+            }
+            pos += 1;
+            keep
+        });
         book.members = book.members.wrapping_sub(sum);
     });
 }

@@ -66,8 +66,8 @@ use openrecorder_engine::PlatformHost;
 
 use crate::command_list::{
     click_selection, indent_apply_insert_rule, indent_note_clear, indent_note_insert,
-    indent_note_move, indent_note_move_selected, indent_note_remove, indent_note_remove_range,
-    indent_note_replace, indent_redraw_from,
+    indent_note_move, indent_note_move_selected, indent_note_remove, indent_note_remove_indices,
+    indent_note_remove_range, indent_note_replace, indent_redraw_from,
 };
 
 // ---------------------------------------------------------------------------
@@ -1306,9 +1306,7 @@ impl AppState {
                 // `BulkAddCommands` builds fresh `ListViewItem`s
                 // (`IndentCount` = 0) then `RedrawListViewIndent(index)`.
                 indent_note_insert(&self.collection, at, &cmds);
-                for (offset, cmd) in cmds.into_iter().enumerate() {
-                    self.collection.insert_at(at + offset, cmd);
-                }
+                self.collection.insert_range_at(at, cmds);
                 self.dirty = true;
                 // `BulkAddCommands` builds fresh `ListViewItem`s for the
                 // restored rows — they are NOT selected — while surviving
@@ -1340,9 +1338,7 @@ impl AppState {
                 let at = action.index.min(self.collection.len());
                 let n = cmds.len();
                 indent_note_insert(&self.collection, at, &cmds);
-                for (offset, cmd) in cmds.into_iter().enumerate() {
-                    self.collection.insert_at(at + offset, cmd);
-                }
+                self.collection.insert_range_at(at, cmds);
                 self.dirty = true;
                 // Re-added items were never selected in C# — only the
                 // surviving rows' selection/focus shift past the insert.
@@ -1402,6 +1398,33 @@ impl AppState {
         }
         Self::remap_slot_remove(&mut self.selection_anchor, at, end, count);
         Self::remap_slot_remove(&mut self.current, at, end, count);
+    }
+
+    /// Batched [`Self::remap_after_remove`] for an arbitrary removed
+    /// index set: selection rows inside the set drop out, survivors
+    /// shift down by the number removed before them; a focus/anchor
+    /// on a removed row is lost.
+    fn remap_after_remove_indices(&mut self, indices: &[usize]) {
+        let mut removed: Vec<usize> = indices.to_vec();
+        removed.sort_unstable();
+        removed.dedup();
+        if removed.is_empty() {
+            return;
+        }
+        self.selection
+            .retain(|&i| removed.binary_search(&i).is_err());
+        for i in self.selection.iter_mut() {
+            *i -= removed.partition_point(|&r| r < *i);
+        }
+        for slot in [&mut self.selection_anchor, &mut self.current] {
+            if let Some(i) = *slot {
+                *slot = if removed.binary_search(&i).is_ok() {
+                    None
+                } else {
+                    Some(i - removed.partition_point(|&r| r < i))
+                };
+            }
+        }
     }
 
     fn remap_slot_remove(slot: &mut Option<usize>, at: usize, end: usize, count: usize) {
@@ -1986,20 +2009,20 @@ impl AppState {
             self.undo
                 .log(UndoActionKind::DeleteCommands, sel[0], payload);
         }
-        for &i in sel.iter().rev() {
-            if i < self.collection.len() {
-                // `DeleteSelected` removes the `ListViewItem`s
-                // (their `IndentCount`s leave with them), then calls
-                // `RedrawListViewIndent(first_selected_index)` once.
-                if let Some(cmd) = self.collection.get(i).cloned() {
-                    indent_note_remove(&self.collection, i, &cmd);
-                }
-                self.collection.remove_at(i);
-                // `DeleteAt` removes only the target items — a
-                // surviving `FocusedItem` keeps focus (remapped below).
-                self.remap_after_remove(i, 1);
-            }
-        }
+        // Batched removal: the per-row loop (indent-book member scan +
+        // collection memmove/label scan + selection remap, each O(n))
+        // made deleting a large selection quadratic — seconds at
+        // 10k+ rows. `DeleteSelected` removes the `ListViewItem`s
+        // (their `IndentCount`s leave with them), then calls
+        // `RedrawListViewIndent(first_selected_index)` once; a
+        // surviving `FocusedItem` keeps focus (remapped in one pass).
+        let removed: Vec<SharedCommand> = sel
+            .iter()
+            .filter_map(|&i| self.collection.get(i).cloned())
+            .collect();
+        indent_note_remove_indices(&self.collection, &sel, &removed);
+        self.collection.remove_indices(&sel);
+        self.remap_after_remove_indices(&sel);
         self.dirty = true;
         indent_redraw_from(&self.collection, sel[0]);
     }
@@ -2274,9 +2297,8 @@ impl AppState {
         // (`IndentCount` 0) then `RedrawListViewIndent(num)`; runs even
         // for an empty parse like the specified.
         indent_note_insert(&self.collection, ins_at, &parsed);
-        for (offset, cmd) in parsed.iter().enumerate() {
-            self.collection.insert_at(ins_at + offset, cmd.clone());
-        }
+        self.collection
+            .insert_range_at(ins_at, parsed.iter().cloned());
         self.dirty = true;
         let payload = Self::serialize_commands(&parsed);
         self.undo.log(UndoActionKind::AddCommands, ins_at, payload);
@@ -2552,9 +2574,8 @@ impl AppState {
             // `BulkAddCommands(parsed, ensure_at)` — fresh
             // `ListViewItem`s then `RedrawListViewIndent(ensure_at)`.
             indent_note_insert(&self.collection, ensure_at, &parsed);
-            for (offset, cmd) in parsed.iter().enumerate() {
-                self.collection.insert_at(ensure_at + offset, cmd.clone());
-            }
+            self.collection
+                .insert_range_at(ensure_at, parsed.iter().cloned());
             self.dirty = true;
             let payload = Self::serialize_commands(&parsed);
             self.undo
@@ -3095,9 +3116,7 @@ impl AppState {
             let book_at = outcome.undo_index.min(self.collection.len());
             indent_note_insert(&self.collection, book_at, &recorded);
             let at = outcome.undo_index.min(self.collection.len());
-            for (offset, cmd) in recorded.into_iter().enumerate() {
-                self.collection.insert_at(at + offset, cmd);
-            }
+            self.collection.insert_range_at(at, recorded);
             indent_redraw_from(&self.collection, book_at);
         } else {
             // Append / PlayThenRecord — `Record(Items.Count)`; Replace —
