@@ -1582,6 +1582,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // `screen_width` is the all-monitor union edge (engine clamps).
         let screen_w = recorder.host().primary_screen_width();
         let screen_h = recorder.host().primary_screen_height();
+        let screen_physical = recorder.host().screen_coords_physical();
         let tick = slint::Timer::default();
         tick.start(slint::TimerMode::Repeated, SHELL_TICK, move || {
             guard_ui_action(|| {
@@ -1680,7 +1681,13 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     geometry_attempts += 1;
                     let handle = win.window().window_handle();
                     if handle.window_handle().is_ok() {
-                        apply_startup_geometry(win.window(), &startup_settings, screen_w, screen_h);
+                        apply_startup_geometry(
+                            win.window(),
+                            &startup_settings,
+                            screen_w,
+                            screen_h,
+                            screen_physical,
+                        );
                         if startup_settings.start_maximized {
                             // `WindowState = Maximized` in
                             // `MainForm_Load`
@@ -2462,19 +2469,23 @@ fn apply_startup_geometry(
     settings: &eng::Settings,
     screen_w: i32,
     screen_h: i32,
+    screen_physical: bool,
 ) {
     if settings.start_maximized {
         return;
     }
     // Stored geometry is LOGICAL units (`save_window_geometry` divides
-    // by `scale_factor`). On Windows the screen metrics arrive in
-    // physical px (PMv1 `GetSystemMetrics` / `SPI_GETWORKAREA`) and
-    // must be normalized to logical BEFORE the specified math or the unset
-    // default lands ~sf× too far right/down at HiDPI. On macOS the
-    // same metrics are already points == Slint logical units.
+    // by `scale_factor`). On physical-px hosts (Windows PMv1
+    // `GetSystemMetrics` / `SPI_GETWORKAREA`, Linux X11 root /
+    // `_NET_WORKAREA`) the screen metrics must be normalized to
+    // logical BEFORE the specified math or the unset default lands
+    // ~sf× too far right/down at HiDPI. On logical hosts (macOS
+    // points, Wayland portal) the metrics already are Slint logical
+    // units. Keyed off the host, not `cfg!(windows)` — Linux X11
+    // was mis-centred at >100% DPI before.
     let sf = window.scale_factor();
     let to_logical = |px: i32| {
-        if cfg!(windows) {
+        if screen_physical {
             (px as f32 / sf) as i32
         } else {
             px
@@ -2618,9 +2629,7 @@ mod tests {
     fn rebuild_on_length_change() {
         let a = delay(1);
         let idents = vec![a.clone()];
-        assert!(rows_rebuild_needed(
-            true, &idents, &[], false, false, false
-        ));
+        assert!(rows_rebuild_needed(true, &idents, &[], false, false, false));
     }
 
     #[test]

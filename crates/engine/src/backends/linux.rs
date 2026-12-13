@@ -213,6 +213,32 @@ impl LinuxHost {
     /// The already-established portal session, if any — for queries
     /// (cursor position, screen size) that must not trigger the
     /// consent dialog on their own.
+    /// Primary monitor size (`Screen.PrimaryScreen.Bounds`):
+    /// RandR primary CRTC on X11, first granted stream on the
+    /// portal; root/union fallback inside each path.
+    fn primary_screen_size(&self) -> (i32, i32) {
+        if portal_enabled() {
+            if let Some(size) = self
+                .portal_if_established(|p| {
+                    p.streams()
+                        .iter()
+                        .find(|s| s.has_geometry && s.width > 0 && s.height > 0)
+                        .map(|s| (s.width, s.height))
+                })
+                .flatten()
+            {
+                return size;
+            }
+            let b = self.screen_bounds();
+            return (b.width().max(0), b.height().max(0));
+        }
+        if let Some(size) = self.with_x11(|x| x.primary_size()).flatten() {
+            return size;
+        }
+        let b = self.screen_bounds();
+        (b.width().max(0), b.height().max(0))
+    }
+
     fn portal_if_established<T>(&self, f: impl FnOnce(&PortalInjector) -> T) -> Option<T> {
         let slot = self.portal.lock().unwrap_or_else(|e| e.into_inner());
         slot.as_ref().and_then(|o| o.as_ref()).map(f)
@@ -496,6 +522,64 @@ impl X11Capture {
     /// rects, rects with no on-screen intersection, unsupported
     /// pixel formats, or any X11 error (a failed capture must route
     /// `get_pixel_color` to its sentinel, not invent black pixels).
+    /// Root-window size — the full X11 virtual screen (union of all
+    /// monitors; X11 root coordinates are always 0-origin). This,
+    /// not enigo's `main_display()` (the first RandR *mode* in the
+    /// resources list — one monitor's mode on a multi-monitor
+    /// desktop, unrelated to the root or the primary output), is
+    /// the searchable-screen extent: using the mode size clamped
+    /// FIND PIXEL / default FIND+IF IMAGE regions to the first
+    /// monitor and made explicit secondary-monitor pixel searches
+    /// unmatchable even though capture itself covers the root.
+    fn root_size(&self) -> Option<(i32, i32)> {
+        let screen = self.conn.setup().roots.get(self.screen_num)?;
+        let (w, h) = (
+            i32::from(screen.width_in_pixels),
+            i32::from(screen.height_in_pixels),
+        );
+        (w > 0 && h > 0).then_some((w, h))
+    }
+
+    /// Primary monitor size via RandR (`GetOutputPrimary` -> its
+    /// CRTC), falling back to the first active CRTC, then the root.
+    /// `Screen.PrimaryScreen.Bounds` semantics for UI placement /
+    /// overlay sizing — distinct from the root union above.
+    fn primary_size(&self) -> Option<(i32, i32)> {
+        use x11rb::protocol::randr::ConnectionExt as _;
+        let root = self.root()?;
+        let crtc_size = |crtc: u32| -> Option<(i32, i32)> {
+            if crtc == 0 {
+                return None;
+            }
+            let info = self.conn.randr_get_crtc_info(crtc, 0).ok()?.reply().ok()?;
+            let (w, h) = (i32::from(info.width), i32::from(info.height));
+            (w > 0 && h > 0).then_some((w, h))
+        };
+        let primary = self
+            .conn
+            .randr_get_output_primary(root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.output)
+            .filter(|o| *o != 0)
+            .and_then(|output| {
+                self.conn
+                    .randr_get_output_info(output, 0)
+                    .ok()?
+                    .reply()
+                    .ok()
+            })
+            .and_then(|info| crtc_size(info.crtc));
+        let active: Vec<(i32, i32)> = self
+            .conn
+            .randr_get_screen_resources_current(root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|res| res.crtcs.iter().filter_map(|c| crtc_size(*c)).collect())
+            .unwrap_or_default();
+        Some(primary_size_from(primary, &active, self.root_size()?))
+    }
+
     fn capture(&self, rect: Rect) -> Option<ScreenCapture> {
         if rect.width() <= 0 || rect.height() <= 0 {
             return None;
@@ -1048,6 +1132,50 @@ fn apply_frame_extents(rect: Rect, extents: [u32; 4]) -> Rect {
 
 /// Intersect `rect` with the root window `(0, 0, root_w, root_h)`.
 /// `None` when the intersection is empty (fully off-screen).
+/// Primary-monitor size selection: the RandR primary output's CRTC
+/// wins, else the first active CRTC, else the root (single-monitor
+/// and RandR-less servers).
+fn primary_size_from(
+    primary: Option<(i32, i32)>,
+    active: &[(i32, i32)],
+    root: (i32, i32),
+) -> (i32, i32) {
+    primary
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .or_else(|| active.iter().copied().find(|(w, h)| *w > 0 && *h > 0))
+        .unwrap_or(root)
+}
+
+/// Union rect of the granted portal streams (logical compositor
+/// coords, origin possibly non-zero/negative when the granted
+/// monitor sits right of / below / left of the primary). The
+/// default `screen_bounds` (`0,0,first-stream-size`) clamped pixel
+/// searches away from such a monitor entirely.
+fn portal_union_bounds(streams: &[PortalStream]) -> Option<Rect> {
+    let mut union: Option<Rect> = None;
+    for s in streams
+        .iter()
+        .filter(|s| s.has_geometry && s.width > 0 && s.height > 0)
+    {
+        let r = Rect::new(
+            s.x,
+            s.y,
+            s.x.saturating_add(s.width),
+            s.y.saturating_add(s.height),
+        );
+        union = Some(match union {
+            None => r,
+            Some(u) => Rect::new(
+                u.left.min(r.left),
+                u.top.min(r.top),
+                u.right.max(r.right),
+                u.bottom.max(r.bottom),
+            ),
+        });
+    }
+    union
+}
+
 fn clamp_to_root(rect: Rect, root_w: i32, root_h: i32) -> Option<Rect> {
     let r = Rect::new(
         rect.left.clamp(0, root_w),
@@ -3347,51 +3475,57 @@ impl PlatformHost for LinuxHost {
     }
 
     // ---- screen geometry + capture ----
+    fn screen_coords_physical(&self) -> bool {
+        // X11 root geometry is physical px; the Wayland portal
+        // reports logical stream geometry.
+        !portal_enabled()
+    }
+    /// Right/bottom edge of the searchable screen: the X11 root
+    /// (all-monitor union) or the granted portal streams' union —
+    /// NOT enigo's `main_display()` first-RandR-mode size, which
+    /// clamped searches to one monitor (see `X11Capture::root_size`).
     fn screen_width(&self) -> i32 {
-        if portal_enabled() {
-            // Only from an established session: a geometry query
-            // must not pop the consent dialog by itself. Logical
-            // stream width; frame width when the portal omitted
-            // geometry but capture is already streaming.
-            return self
-                .portal_if_established(|p| {
-                    p.streams()
-                        .first()
-                        .filter(|s| s.has_geometry)
-                        .map(|s| s.width)
-                        .unwrap_or(0)
-                })
-                .filter(|w| *w > 0)
-                .or_else(|| {
-                    self.portal_screen_capture_status()
-                        .and_then(|s| s.frame_size)
-                        .map(|(w, _)| w as i32)
-                })
-                .unwrap_or(0);
-        }
-        self.with_enigo(|e| e.main_display().map(|(w, _)| w).unwrap_or(0))
-            .unwrap_or(0)
+        self.screen_bounds().right.max(0)
     }
     fn screen_height(&self) -> i32 {
+        self.screen_bounds().bottom.max(0)
+    }
+    fn screen_bounds(&self) -> Rect {
         if portal_enabled() {
-            return self
-                .portal_if_established(|p| {
-                    p.streams()
-                        .first()
-                        .filter(|s| s.has_geometry)
-                        .map(|s| s.height)
-                        .unwrap_or(0)
-                })
-                .filter(|h| *h > 0)
-                .or_else(|| {
-                    self.portal_screen_capture_status()
-                        .and_then(|s| s.frame_size)
-                        .map(|(_, h)| h as i32)
-                })
-                .unwrap_or(0);
+            // Only from an established session: a geometry query
+            // must not pop the consent dialog by itself.
+            if let Some(bounds) = self
+                .portal_if_established(|p| portal_union_bounds(p.streams()))
+                .flatten()
+            {
+                return bounds;
+            }
+            // Portal omitted geometry but capture is streaming:
+            // frame size at the origin is the best honest extent.
+            if let Some((w, h)) = self
+                .portal_screen_capture_status()
+                .and_then(|s| s.frame_size)
+            {
+                return Rect::new(0, 0, w as i32, h as i32);
+            }
+            return Rect::new(0, 0, 0, 0);
         }
-        self.with_enigo(|e| e.main_display().map(|(_, h)| h).unwrap_or(0))
-            .unwrap_or(0)
+        if let Some((w, h)) = self.with_x11(|x| x.root_size()).flatten() {
+            return Rect::new(0, 0, w, h);
+        }
+        // Capture connection unavailable but enigo connected (or
+        // vice versa): fall back to enigo's mode size rather than
+        // reporting no screen at all.
+        let (w, h) = self
+            .with_enigo(|e| e.main_display().unwrap_or((0, 0)))
+            .unwrap_or((0, 0));
+        Rect::new(0, 0, w.max(0), h.max(0))
+    }
+    fn primary_screen_width(&self) -> i32 {
+        self.primary_screen_size().0
+    }
+    fn primary_screen_height(&self) -> i32 {
+        self.primary_screen_size().1
     }
     /// Strict variant: a rect that had to be clamped to the root
     /// window would shift the buffer origin, which this method's
@@ -4135,6 +4269,54 @@ mod tests {
         assert_eq!(clamp_to_root(Rect::new(-50, 0, -1, 10), 1280, 800), None);
         assert_eq!(clamp_to_root(Rect::new(0, 800, 10, 900), 1280, 800), None);
         assert_eq!(clamp_to_root(Rect::new(10, 10, 10, 20), 1280, 800), None);
+    }
+
+    #[test]
+    fn primary_size_prefers_primary_crtc_then_active_then_root() {
+        // Dual 1920 monitors: root union 3840 wide, primary 1920.
+        assert_eq!(
+            primary_size_from(Some((1920, 1080)), &[(1920, 1080)], (3840, 1080)),
+            (1920, 1080)
+        );
+        assert_eq!(
+            primary_size_from(None, &[(2560, 1440), (1920, 1080)], (4480, 1440)),
+            (2560, 1440)
+        );
+        assert_eq!(primary_size_from(None, &[], (1280, 800)), (1280, 800));
+        assert_eq!(
+            primary_size_from(Some((0, 0)), &[(0, 1080)], (1280, 800)),
+            (1280, 800)
+        );
+    }
+
+    #[test]
+    fn portal_union_bounds_covers_offset_and_negative_monitors() {
+        let stream = |x, y, w, h, geo| PortalStream {
+            node_id: 0,
+            pipewire_serial: None,
+            x,
+            y,
+            width: w,
+            height: h,
+            has_geometry: geo,
+        };
+        // Granted monitor right of the primary: bounds must start
+        // at its real origin, not (0,0).
+        assert_eq!(
+            portal_union_bounds(&[stream(1920, 0, 1920, 1080, true)]),
+            Some(Rect::new(1920, 0, 3840, 1080))
+        );
+        // Two granted monitors, one left/above (negative origin).
+        assert_eq!(
+            portal_union_bounds(&[
+                stream(-1920, -200, 1920, 1080, true),
+                stream(0, 0, 1920, 1080, true),
+                stream(5000, 5000, 800, 600, false),
+            ]),
+            Some(Rect::new(-1920, -200, 1920, 1080))
+        );
+        assert_eq!(portal_union_bounds(&[]), None);
+        assert_eq!(portal_union_bounds(&[stream(0, 0, 0, 1080, true)]), None);
     }
 
     #[test]

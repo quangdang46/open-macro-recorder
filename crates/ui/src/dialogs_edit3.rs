@@ -316,44 +316,46 @@ pub fn overlay_set_screen(form: &ImageOverlayForm, host: &dyn PlatformHost) {
     // C# maximizes on the PRIMARY display (`Screen.PrimaryScreen`),
     // not the all-monitor union.
     let sf = form.window().scale_factor();
-    form.set_screen_width(overlay_screen_logical(host.primary_screen_width(), sf));
-    form.set_screen_height(overlay_screen_logical(host.primary_screen_height(), sf));
+    let physical = host.screen_coords_physical();
+    form.set_screen_width(overlay_screen_logical(
+        host.primary_screen_width(),
+        sf,
+        physical,
+    ));
+    form.set_screen_height(overlay_screen_logical(
+        host.primary_screen_height(),
+        sf,
+        physical,
+    ));
 }
 
-/// Host screen px -> Slint logical units for window sizing. On Windows
-/// the process is `PER_MONITOR_AWARE`, so `GetSystemMetrics` returns
-/// PHYSICAL px while Slint lengths are logical — divide by the window
-/// scale factor or the overlay renders `scale`× oversized at >100% DPI.
-/// On macOS host metrics are already points == logical units.
-#[cfg(windows)]
-fn overlay_screen_logical(px: i32, scale_factor: f32) -> f32 {
-    px as f32 / scale_factor.max(f32::EPSILON)
+/// Host screen px -> Slint logical units for window sizing. When
+/// engine coordinates are PHYSICAL px (Windows per-monitor-aware,
+/// Linux X11 root geometry) while Slint lengths are logical, divide
+/// by the window scale factor or the overlay renders `scale`x
+/// oversized at >100% DPI. Logical-coordinate hosts (macOS points,
+/// Wayland portal) pass through. Keyed off the host, not `cfg!`:
+/// Linux is physical under X11 and logical under the portal.
+fn overlay_screen_logical(px: i32, scale_factor: f32, physical: bool) -> f32 {
+    if physical {
+        px as f32 / scale_factor.max(f32::EPSILON)
+    } else {
+        px as f32
+    }
 }
 
-/// See the Windows variant — non-Windows host metrics are already
-/// logical units.
-#[cfg(not(windows))]
-fn overlay_screen_logical(px: i32, _scale_factor: f32) -> f32 {
-    px as f32
-}
-
-/// Slint logical drag coords -> engine screen px. Windows engine
-/// coordinates are physical px, so logical units must be scaled back
-/// up; macOS engine coordinates are points == logical units. C#
-/// `Cursor.Position`/`MousePosition` are INTEGER screen px, so each
-/// endpoint rounds to the nearest whole px — `as i32` truncation drops
-/// a px at fractional DPI (125/150/175%).
-#[cfg(windows)]
-fn overlay_logical_to_engine(v: f32, scale_factor: f32) -> i32 {
-    (v * scale_factor).round() as i32
-}
-
-/// See the Windows variant — non-Windows logical units already ARE the
-/// engine's integer coordinate space, so round (not truncate) to match
-/// the specified integer cursor positions.
-#[cfg(not(windows))]
-fn overlay_logical_to_engine(v: f32, _scale_factor: f32) -> i32 {
-    v.round() as i32
+/// Slint logical drag coords -> engine screen px. Physical-px
+/// hosts (Windows, Linux X11) scale logical units back up;
+/// logical hosts (macOS points, Wayland portal) already share the
+/// engine's coordinate space. Cursor positions are INTEGER screen
+/// px, so each endpoint rounds to the nearest whole px — `as i32`
+/// truncation drops a px at fractional DPI (125/150/175%).
+fn overlay_logical_to_engine(v: f32, scale_factor: f32, physical: bool) -> i32 {
+    if physical {
+        (v * scale_factor).round() as i32
+    } else {
+        v.round() as i32
+    }
 }
 
 /// `region-selected(x, y, w, h)` floats (window px == screen px, overlay
@@ -361,12 +363,12 @@ fn overlay_logical_to_engine(v: f32, _scale_factor: f32) -> i32 {
 /// normalizes drag direction with min/abs like the specified MouseMove logic.
 /// `scale_factor` is the overlay window's DPI scale (see
 /// [`overlay_screen_logical`]).
-pub fn overlay_rect(x: f32, y: f32, w: f32, h: f32, scale_factor: f32) -> Rect {
+pub fn overlay_rect(x: f32, y: f32, w: f32, h: f32, scale_factor: f32, physical: bool) -> Rect {
     Rect::new(
-        overlay_logical_to_engine(x, scale_factor),
-        overlay_logical_to_engine(y, scale_factor),
-        overlay_logical_to_engine(x + w, scale_factor),
-        overlay_logical_to_engine(y + h, scale_factor),
+        overlay_logical_to_engine(x, scale_factor, physical),
+        overlay_logical_to_engine(y, scale_factor, physical),
+        overlay_logical_to_engine(x + w, scale_factor, physical),
+        overlay_logical_to_engine(y + h, scale_factor, physical),
     )
 }
 
@@ -1853,18 +1855,17 @@ fn overlay_cursor_logical(host: &dyn PlatformHost, form: &ImageOverlayForm) -> O
     let (cx, cy) = host.get_cursor_pos()?;
     let pos = form.window().position();
     let sf = form.window().scale_factor().max(f32::EPSILON);
-    #[cfg(windows)]
-    {
-        // Engine px and `PhysicalPosition` are both physical px.
+    if host.screen_coords_physical() {
+        // Engine px and `PhysicalPosition` are both physical px
+        // (Windows, Linux X11).
         Some((
             (cx as f32 - pos.x as f32) / sf,
             (cy as f32 - pos.y as f32) / sf,
         ))
-    }
-    #[cfg(not(windows))]
-    {
-        // Engine coords are points; the physical window origin must be
-        // converted back to points before subtracting.
+    } else {
+        // Engine coords are logical (macOS points, Wayland portal);
+        // the physical window origin must be converted back to
+        // logical units before subtracting.
         Some((cx as f32 - pos.x as f32 / sf, cy as f32 - pos.y as f32 / sf))
     }
 }
@@ -1975,6 +1976,7 @@ fn open_region_overlay(
         }
     };
     overlay_set_screen(&overlay, &**host);
+    let overlay_physical = host.screen_coords_physical();
     let on_region: Rc<dyn Fn(Rect)> = Rc::new(on_region);
     {
         let weak = overlay.as_weak();
@@ -1989,7 +1991,7 @@ fn open_region_overlay(
                     .upgrade()
                     .map(|f| f.window().scale_factor())
                     .unwrap_or(1.0);
-                let rect = overlay_rect(x, y, w, h, sf);
+                let rect = overlay_rect(x, y, w, h, sf, overlay_physical);
                 // `MouseUp` -> `Close()`: the overlay is gone BEFORE
                 // `ShowDialog` returns and the capture runs — hide first so
                 // the screenshot can't see it, then defer the capture tail.
@@ -3766,8 +3768,20 @@ mod tests {
 
     #[test]
     fn overlay_rect_normalizes_edges() {
-        let r = overlay_rect(10.0, 20.0, 30.0, 40.0, 1.0);
+        let r = overlay_rect(10.0, 20.0, 30.0, 40.0, 1.0, true);
         assert_eq!(r, Rect::new(10, 20, 40, 60));
+        // Physical-px engine coords (Windows / Linux X11) at 200% DPI:
+        // logical drag coords scale back up to engine px. (This
+        // returned the unscaled rect on Linux before the host-flag
+        // fix — region select captured the top-left quarter.)
+        let r = overlay_rect(10.0, 20.0, 30.0, 40.0, 2.0, true);
+        assert_eq!(r, Rect::new(20, 40, 80, 120));
+        // Logical-coordinate hosts (macOS points, Wayland portal)
+        // never scale, whatever the window scale factor.
+        let r = overlay_rect(10.0, 20.0, 30.0, 40.0, 2.0, false);
+        assert_eq!(r, Rect::new(10, 20, 40, 60));
+        assert_eq!(overlay_screen_logical(3840, 2.0, true), 1920.0);
+        assert_eq!(overlay_screen_logical(1920, 2.0, false), 1920.0);
     }
 
     // -- cursor pixel / colour picker ----------------------------------------

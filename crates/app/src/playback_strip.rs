@@ -356,17 +356,19 @@ fn designer_width_px(width: i32) -> i32 {
 }
 
 /// Convert a strip origin to physical pixels for `Window::set_position`.
-/// Windows origins are already physical px (PER_MONITOR_AWARE); elsewhere
-/// the working-area values are logical units scaled by the strip
-/// window's OWN scale factor (mixed-DPI correctness — strips.rs
-/// `strip_position_pixels`). `pub(crate)` for the runner's prompt
-/// dialog centering (`runner_prompt.rs`).
-#[cfg(windows)]
+/// Windows (PER_MONITOR_AWARE) and Linux/X11 origins are already
+/// physical px — scaling them again double-scales the strip at
+/// >100% DPI (the ui crate's `strip_position_pixels` already had
+/// Linux on the identity path; this copy did not). Elsewhere the
+/// working-area values are logical units scaled by the strip
+/// window's OWN scale factor (mixed-DPI correctness). `pub(crate)`
+/// for the runner's prompt dialog centering (`runner_prompt.rs`).
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn strip_position_pixels_pub(x: i32, y: i32, _scale_factor: f32) -> (i32, i32) {
     (x, y)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn strip_position_pixels_pub(x: i32, y: i32, scale_factor: f32) -> (i32, i32) {
     (
         (x as f32 * scale_factor) as i32,

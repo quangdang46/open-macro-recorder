@@ -225,6 +225,17 @@ pub trait PlatformHost: Send + Sync {
     fn primary_screen_height(&self) -> i32 {
         self.screen_height()
     }
+    /// Whether engine screen coordinates / screen metrics are PHYSICAL
+    /// pixels (Windows per-monitor-aware, Linux X11 root geometry) as
+    /// opposed to logical units (macOS points, Wayland portal logical
+    /// stream geometry). UI code converting between Slint logical
+    /// units and engine coordinates must scale by the window scale
+    /// factor exactly when this is true — keying that off `cfg!`
+    /// alone mis-scales Linux X11 at >100% DPI and would mis-scale
+    /// the Wayland portal path if Linux were simply added.
+    fn screen_coords_physical(&self) -> bool {
+        false
+    }
     /// Capture `rect` (global screen coords, top-left origin) as packed
     /// RGB24. See [`ScreenCaptureRgb24`] for the origin-preservation
     /// contract: the returned buffer's (0,0) pixel is `rect`'s top-left;

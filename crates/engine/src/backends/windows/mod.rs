@@ -381,6 +381,9 @@ impl PlatformHost for WindowsHost {
     // ---- screen ----
 
     /// Primary-monitor width (`SM_CXSCREEN`) — behaviour compatibility; see `screen.rs`.
+    fn screen_coords_physical(&self) -> bool {
+        true
+    }
     fn screen_width(&self) -> i32 {
         screen::screen_width()
     }
