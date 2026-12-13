@@ -32,9 +32,12 @@
 //!
 //! - message dialogs: fallback when `zenity` is not in `PATH`;
 //! - file dialogs: fallback when `zenity` is not in `PATH` *and* the
-//!   portal cannot answer (no session bus address, or no
-//!   `org.freedesktop.portal.Desktop` D-Bus service file in the
-//!   standard service dirs).
+//!   portal cannot answer (no session bus address, no
+//!   `org.freedesktop.portal.Desktop` D-Bus service file, no portal
+//!   backend declaring FileChooser, or the portal does not respond
+//!   to a bounded D-Bus probe of the FileChooser `version`
+//!   property — an installed-but-broken portal otherwise swallows
+//!   Open/Save exactly like a user Cancel).
 //!
 //! `OPENRECORDER_FALLBACK_PROMPTS=1` forces the fallback on Linux
 //! (testing / desktops where zenity exists but is broken). Windows
@@ -222,9 +225,11 @@ fn is_executable(_path: &std::path::Path) -> bool {
 /// Whether the xdg-desktop-portal file dialog could plausibly
 /// answer: a session bus to talk to and a portal service registered
 /// on it. The service-file check covers the common "D-Bus session
-/// exists but no portal installed" minimal-desktop case; a portal
-/// that is installed but fails at runtime still degrades to rfd's
-/// zenity fallback / `None` as before.
+/// exists but no portal installed" minimal-desktop case. It is only
+/// the cheap first gate — [`portal_file_chooser_answers`] verifies
+/// the portal actually responds, because an installed-but-broken
+/// portal (crashes on activation, no FileChooser backend package)
+/// otherwise makes rfd's Open/Save silently do nothing.
 fn portal_plausible() -> bool {
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty()) {
         return false;
@@ -243,6 +248,111 @@ fn portal_plausible() -> bool {
     dirs.iter().any(|d| d.join(SERVICE).is_file())
 }
 
+/// Whether some installed portal backend declares the FileChooser
+/// interface. xdg-desktop-portal itself implements the interface
+/// object even with no backend package installed (no
+/// xdg-desktop-portal-gtk/-kde/…), and only fails when a dialog is
+/// actually requested — by then rfd reports it exactly like a user
+/// Cancel. The `.portal` files are how backends advertise the
+/// interfaces they serve, so no declaration means no dialog.
+fn portal_backend_declares_file_chooser() -> bool {
+    let mut dirs: Vec<PathBuf> = vec![
+        PathBuf::from("/usr/share/xdg-desktop-portal/portals"),
+        PathBuf::from("/usr/local/share/xdg-desktop-portal/portals"),
+    ];
+    if let Some(xdg) = std::env::var_os("XDG_DATA_DIRS") {
+        dirs.extend(std::env::split_paths(&xdg).map(|d| d.join("xdg-desktop-portal/portals")));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".local/share/xdg-desktop-portal/portals"));
+    }
+    dirs.iter().any(|dir| {
+        std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry.path().extension().is_some_and(|e| e == "portal")
+                    && std::fs::read_to_string(entry.path())
+                        .is_ok_and(|text| portal_file_declares_file_chooser(&text))
+            })
+        })
+    })
+}
+
+/// Parse one `.portal` file's `Interfaces=` list for FileChooser.
+/// Backend files declare the *implementation* interface name
+/// (`org.freedesktop.impl.portal.FileChooser`); accept the frontend
+/// name too in case a backend lists it.
+fn portal_file_declares_file_chooser(text: &str) -> bool {
+    text.lines().any(|line| {
+        line.trim().strip_prefix("Interfaces=").is_some_and(|list| {
+            list.split(';').any(|iface| {
+                matches!(
+                    iface.trim(),
+                    "org.freedesktop.impl.portal.FileChooser"
+                        | "org.freedesktop.portal.FileChooser"
+                )
+            })
+        })
+    })
+}
+
+/// Probe the portal over D-Bus: read the FileChooser `version`
+/// property. This activates the portal service exactly as rfd's
+/// first dialog request would; a portal that crashes on activation,
+/// hangs, or does not implement FileChooser fails here instead of
+/// silently swallowing the user's Open/Save. Bounded by a short
+/// method timeout and cached by the caller — it runs at most once,
+/// on the first file prompt, never at startup.
+#[cfg(target_os = "linux")]
+fn portal_file_chooser_answers_at(address: Option<&str>) -> bool {
+    let builder = match address {
+        Some(address) => zbus::blocking::connection::Builder::address(address),
+        None => zbus::blocking::connection::Builder::session(),
+    };
+    let Ok(builder) = builder else { return false };
+    let Ok(conn) = builder
+        .method_timeout(std::time::Duration::from_secs(2))
+        .build()
+    else {
+        return false;
+    };
+    let Ok(reply) = conn.call_method(
+        Some("org.freedesktop.portal.Desktop"),
+        "/org/freedesktop/portal/desktop",
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &("org.freedesktop.portal.FileChooser", "version"),
+    ) else {
+        return false;
+    };
+    reply
+        .body()
+        .deserialize::<zbus::zvariant::OwnedValue>()
+        .ok()
+        .and_then(|value| u32::try_from(value).ok())
+        .is_some_and(|version| version >= 1)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn portal_file_chooser_answers_at(_address: Option<&str>) -> bool {
+    false
+}
+
+/// Full portal check for file dialogs: service registered, a
+/// backend declares FileChooser, and the portal answers on D-Bus.
+/// Cached — PATH/bus/portal don't change under a running GUI in any
+/// way worth re-probing per prompt. A backend that declares
+/// FileChooser but still fails when the dialog opens remains
+/// indistinguishable from Cancel (rfd reports both the same);
+/// `OPENRECORDER_FALLBACK_PROMPTS=1` covers that desktop.
+fn portal_file_chooser_answers() -> bool {
+    static ANSWERS: OnceLock<bool> = OnceLock::new();
+    *ANSWERS.get_or_init(|| {
+        portal_plausible()
+            && portal_backend_declares_file_chooser()
+            && portal_file_chooser_answers_at(None)
+    })
+}
+
 /// Message prompts need the fallback when rfd's only Linux message
 /// backend (`zenity`) is absent.
 pub fn message_fallback_needed() -> bool {
@@ -252,7 +362,7 @@ pub fn message_fallback_needed() -> bool {
 /// File prompts need the fallback when neither rfd Linux backend
 /// (portal, then zenity) can answer.
 pub fn file_fallback_needed() -> bool {
-    cfg!(target_os = "linux") && (forced() || (!zenity_in_path() && !portal_plausible()))
+    cfg!(target_os = "linux") && (forced() || (!zenity_in_path() && !portal_file_chooser_answers()))
 }
 
 // ---------------------------------------------------------------------------
@@ -447,6 +557,77 @@ mod tests {
             assert_eq!(FallbackResult::from_str(result.as_str()), Some(result));
         }
         assert_eq!(FallbackResult::from_code(4), None);
+    }
+
+    #[test]
+    fn portal_file_interfaces_parse() {
+        // Real backend files (gtk.portal, kde.portal, …) declare
+        // only the implementation interface name.
+        assert!(portal_file_declares_file_chooser(
+            "[portal]\nDBusName=org.freedesktop.impl.portal.desktop.gtk\n\
+             Interfaces=org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.Print;\n"
+        ));
+        assert!(portal_file_declares_file_chooser(
+            "Interfaces=org.freedesktop.portal.FileChooser;\n"
+        ));
+        assert!(!portal_file_declares_file_chooser(
+            "[portal]\nInterfaces=org.freedesktop.impl.portal.ScreenCast;\n"
+        ));
+        assert!(!portal_file_declares_file_chooser(""));
+    }
+
+    /// Probe against a private bus: a fake portal answering the
+    /// FileChooser `version` property counts as alive; a bus with
+    /// no portal service at all does not. Skips where dbus-daemon
+    /// is unavailable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn portal_probe_against_private_bus() {
+        use std::io::{BufRead, BufReader};
+
+        struct FakeFileChooser;
+        #[zbus::interface(name = "org.freedesktop.portal.FileChooser")]
+        impl FakeFileChooser {
+            // The real portal property is lowercase `version`.
+            #[zbus(property, name = "version")]
+            fn version(&self) -> u32 {
+                4
+            }
+        }
+
+        let Ok(mut daemon) = std::process::Command::new("dbus-daemon")
+            .args([
+                "--session",
+                "--print-address=1",
+                "--print-pid=1",
+                "--nofork",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let mut lines = BufReader::new(daemon.stdout.take().unwrap()).lines();
+        let Some(Ok(address)) = lines.next() else {
+            let _ = daemon.kill();
+            return;
+        };
+
+        // No portal on the bus: probe must say no (not hang).
+        assert!(!portal_file_chooser_answers_at(Some(&address)));
+
+        let _server = zbus::blocking::connection::Builder::address(address.as_str())
+            .unwrap()
+            .name("org.freedesktop.portal.Desktop")
+            .unwrap()
+            .serve_at("/org/freedesktop/portal/desktop", FakeFileChooser)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(portal_file_chooser_answers_at(Some(&address)));
+
+        let _ = daemon.kill();
     }
 
     #[test]

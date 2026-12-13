@@ -22,6 +22,12 @@ directories.workspace = true
 chrono.workspace = true
 ab_glyph = "0.2.32"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Portal liveness probe for the fallback-prompt detection
+# (fallback_prompt.rs). Pure-Rust D-Bus; already in the workspace
+# lockfile via the engine's Wayland backend and rfd/accesskit.
+zbus = "5"
+
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon.workspace = true
 
