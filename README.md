@@ -58,6 +58,22 @@ macOS, and Linux.
   (event taps), and Linux/X11 (XInput2 recording, EWMH window control,
   screen capture); Wayland sessions are detected and reported honestly
 
+## Screenshots
+
+Captured on Linux (X11). The same UI runs on Windows and macOS; final
+real-desktop verification there is still in progress (see
+[Project status](#project-status)).
+
+![Main window with a macro in the command list](assets/readme/screenshots/main-window.png)
+
+| Insert menu — all 48 commands | Per-command edit dialog |
+|---|---|
+| ![Insert menu listing the macro commands](assets/readme/screenshots/insert-menu.png) | ![Edit dialog for the Message box command](assets/readme/screenshots/edit-dialog.png) |
+
+| Settings | Hotkey macro launcher |
+|---|---|
+| ![Settings dialog](assets/readme/screenshots/settings.png) | ![Hotkey Macro Launcher utility](assets/readme/screenshots/launcher.png) |
+
 ## Why OpenMacroRecorder?
 
 Most macro recorders are Windows-only, closed-source, or abandoned.
@@ -119,9 +135,9 @@ commands; `.mcr` round-trip; compile-to-EXE; scheduler backends; launcher;
 image/pixel search including WMF/EMF/EMF+ metafile rendering; .NET regex
 compatibility; `RUN CSHARP` via `dotnet`.
 
-Still in progress: final pixel-level UI verification and screenshots,
-real-desktop smoke tests on Windows/macOS, native Wayland input/capture
-(portal/libei), and metafile glyph-text rendering.
+Still in progress: final pixel-level UI verification (screenshots above are
+from Linux/X11), real-desktop smoke tests on Windows/macOS, native Wayland
+input/capture (portal/libei), and metafile glyph-text rendering.
 
 ## Contributing
 
