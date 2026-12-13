@@ -1657,6 +1657,17 @@ impl AppState {
         self.pending_dialog.is_some() || self.modal_dialogs_open > 0
     }
 
+    /// Whether the one-shot `/sched` startup launch must keep waiting:
+    /// `MainForm_Shown` runs the scheduler click only after the modal
+    /// Welcome dialog returns — and the startup Trial gate precedes
+    /// `MainForm` entirely, so while any modal sheet (the gate
+    /// included) is up, dispatching `tools.schedule` would be refused
+    /// by [`AppState::pending_dialog_blocks`] and the one-shot launch
+    /// silently lost. Defer until both are clear instead.
+    pub fn sched_launch_deferred(&mut self, welcome_open: bool) -> bool {
+        welcome_open || self.pending_dialog_blocks()
+    }
+
     /// A modal dialog became visible — `ShowDialog(owner)` disables
     /// the owner until it closes. Paired with
     /// [`AppState::modal_dialog_closed`] on EVERY close path.
@@ -3586,6 +3597,29 @@ mod tests {
     }
 
     // ---------- dispatch coverage ----------
+
+    #[test]
+    fn sched_launch_defers_while_startup_gate_or_welcome_open() {
+        let mut state = AppState::new();
+        // Nothing up: the `/sched` launch may fire.
+        assert!(!state.sched_launch_deferred(false));
+        // Welcome up: defer (the pre-existing wait).
+        assert!(state.sched_launch_deferred(true));
+        // Startup Trial gate up (a counted modal sheet): defer too —
+        // firing now would hit `pending_dialog_blocks` in
+        // `menu_action`, return Unhandled, and the one-shot timer
+        // would disarm, so an unlicensed `/sched` launch that takes
+        // longer than one timer tick to Evaluate lost the scheduler
+        // dialog entirely.
+        state.modal_dialog_opened();
+        assert!(state.sched_launch_deferred(false));
+        assert!(matches!(
+            state.menu_action("tools.schedule"),
+            MenuOutcome::Unhandled
+        ));
+        state.modal_dialog_closed();
+        assert!(!state.sched_launch_deferred(false));
+    }
 
     #[test]
     fn modal_dialog_blocks_dispatch_until_last_close() {

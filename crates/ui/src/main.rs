@@ -508,17 +508,20 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     let license = ui::licensing::LicenseState::load();
     state.is_licensed = license.is_licensed();
     state.license_title_suffix = license.title_suffix();
-    // `Program.Main` shows `TrialForm` for every unlicensed launch
-    // and its ctor calls `GetTrialDaysLeft(40)` unconditionally —
-    // THAT call is what creates the trial marker, i.e. the 40-day
-    // clock starts at first launch, not at first Register-dialog open
-    // (w8-update-license F4 / Z19). This implementation keeps the H22 no-gate
-    // decision, but the marker must still be created here or a user
-    // who never opens Help->Register would never start the clock.
-    // IO failure panics like the specified `CreateDirectory`/`CreateText`
-    // throw -> `Program.Main` catch -> ExceptionForm (the panic hook +
-    // catch_unwind net in `main` already routes it there).
-    if !license.is_licensed() {
+    // `Program.Main` shows `TrialForm` for every unlicensed launch;
+    // its ctor's `GetTrialDaysLeft(40)` call is what creates the
+    // trial marker, i.e. the 40-day clock starts at first launch,
+    // not at first Register-dialog open (w8-update-license F4 / Z19).
+    // The ctor only makes that call in the non-`Expired` branches
+    // (`LicenseState::trial_view`), so this pre-call — which also
+    // covers a gate form that fails to construct and fails open —
+    // must apply the same rule: a stored serial that verifies
+    // `Expired` gets Evaluate disabled and must not burn trial days
+    // it cannot use. IO failure panics like the specified
+    // `CreateDirectory`/`CreateText` throw -> `Program.Main` catch
+    // -> ExceptionForm (the panic hook + catch_unwind net in `main`
+    // already routes it there).
+    if license.starts_trial_clock_on_launch() {
         let _ = eng::trial_days_left(ui::dialogs_misc::TRIAL_LENGTH_DAYS);
     }
     if let Some(file) = &launch.file {
@@ -1467,14 +1470,22 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // BEFORE `shedulerToolStripMenuItem_Click` runs — a repeated
         // timer waits for the (modeless) Welcome dialog to close, then
         // fires exactly once and DISARMS itself — the specified click handler
-        // is a one-shot, not a perpetual poll.
+        // is a one-shot, not a perpetual poll. It must equally wait
+        // out the startup Trial gate (a counted modal sheet that
+        // precedes `MainForm`): firing while the gate is up would be
+        // refused by the modal dispatch guard and, the timer having
+        // disarmed, an unlicensed `/sched` launch would silently lose
+        // the scheduler dialog (`AppState::sched_launch_deferred`).
         let slot = Rc::new(std::cell::RefCell::new(None::<slint::Timer>));
         {
             let slot_cb = Rc::clone(&slot);
             let timer = slint::Timer::default();
             timer.start(slint::TimerMode::Repeated, SHELL_TICK * 4, move || {
                 guard_ui_action(|| {
-                    if dialog_shell::welcome_dialog_open() {
+                    if state
+                        .borrow_mut()
+                        .sched_launch_deferred(dialog_shell::welcome_dialog_open())
+                    {
                         return;
                     }
                     // Disarm before running the action so a re-entrant

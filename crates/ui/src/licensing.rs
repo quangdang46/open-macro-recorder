@@ -187,6 +187,20 @@ impl LicenseState {
         eng::trial_days_left(TRIAL_LENGTH_DAYS)
     }
 
+    /// Whether a launch may create/touch the trial marker (starting
+    /// the 40-day clock on first run). Mirrors [`Self::trial_view`]:
+    /// the `TrialForm` ctor only calls `GetTrialDaysLeft(40)` in the
+    /// non-`Expired` branches, and a licensed launch skips the gate
+    /// entirely — so neither an `Ok` nor an `Expired` stored serial
+    /// starts the clock. `NotRegistered`/`Invalid` launches show the
+    /// live trial view, whose ctor call is what starts it.
+    pub fn starts_trial_clock_on_launch(&self) -> bool {
+        matches!(
+            self.verify_serial(),
+            LicenseVerify::NotRegistered | LicenseVerify::Invalid
+        )
+    }
+
     /// `GetSerialExpirationDate() < DateTime.Now` — only meaningful for
     /// a licensed (`OK`) serial; non-release-limited serials get
     /// `now + 1 month` so this is never true for them.
@@ -415,6 +429,22 @@ mod tests {
         // (trial_view's serial-expired branch is covered by
         // dialogs_misc::trial_view tests — calling it here would create
         // the real trial marker.)
+    }
+
+    #[test]
+    fn expired_serial_does_not_start_trial_clock_on_launch() {
+        // The startup pre-call in `run_ui` must not create the trial
+        // marker for a stored serial that verifies Expired: the gate
+        // shows the serial-expired caption with Evaluate disabled, so
+        // the user cannot use the trial whose clock would be running
+        // (same branch rule `trial_view` already applies).
+        let expired = LicenseState::new("jane", "AAAA-BBBB-CCCC-DDDD");
+        assert_eq!(expired.verify_serial(), LicenseVerify::Expired);
+        assert!(!expired.starts_trial_clock_on_launch());
+        // No stored serial / a garbage one still starts the clock —
+        // those launches get the live trial view with Evaluate.
+        assert!(LicenseState::new("", "").starts_trial_clock_on_launch());
+        assert!(LicenseState::new("jane", "not-a-serial").starts_trial_clock_on_launch());
     }
 
     #[test]
