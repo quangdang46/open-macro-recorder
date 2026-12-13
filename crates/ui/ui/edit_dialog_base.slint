@@ -1065,6 +1065,10 @@ export component EditableCombo inherits Rectangle {
         y: parent.height;
         width: parent.width;
         height: root.dd-height;
+        // Screen-reader list semantics for the dropdown rows below.
+        accessible-role: list;
+        accessible-label: root.field-label;
+        accessible-item-count: root.values.length;
         background: #ffffff;
         // the desktop UI dropdown list border (~#7a7a7a).
         border-width: 1px;
@@ -1081,6 +1085,18 @@ export component EditableCombo inherits Rectangle {
                 y: i * 22px;
                 width: 100%;
                 height: 22px;
+                accessible-role: list-item;
+                accessible-label: item;
+                accessible-item-index: i;
+                accessible-item-count: root.values.length;
+                accessible-item-selectable: true;
+                accessible-item-selected: i == root.current-index;
+                accessible-action-default => {
+                    root.text = item;
+                    root.current-index = i;
+                    root.open = false;
+                    root.activated(item);
+                }
                 background: (item-touch.has-hover || i == root.highlighted-index)
                     ? #316ac5 : transparent;
 
@@ -1130,6 +1146,8 @@ export component EditableCombo inherits Rectangle {
 /// the internal dropdown's `if root.open` semantics).
 export component ComboPopup inherits Rectangle {
     in property <[string]> values: [];
+    // Owning combo's field-label, forwarded as the list's accessible name.
+    in property <string> field-label: "";
     in-out property <bool> open: false;
     in-out property <int> highlighted-index: -1;
     in-out property <string> text: "";
@@ -1138,6 +1156,10 @@ export component ComboPopup inherits Rectangle {
     in property <length> dd-max-height: 200px;
 
     height: min(root.dd-max-height, max(0, root.values.length) * 22px);
+    // Screen-reader list semantics for the dropdown rows below.
+    accessible-role: list;
+    accessible-label: root.field-label;
+    accessible-item-count: root.values.length;
     background: #ffffff;
     // the desktop UI dropdown list border (~#7a7a7a).
     border-width: 1px;
@@ -1187,6 +1209,18 @@ export component ComboPopup inherits Rectangle {
             y: i * 22px;
             width: 100%;
             height: 22px;
+            accessible-role: list-item;
+            accessible-label: item;
+            accessible-item-index: i;
+            accessible-item-count: root.values.length;
+            accessible-item-selectable: true;
+            accessible-item-selected: i == root.current-index;
+            accessible-action-default => {
+                root.text = item;
+                root.current-index = i;
+                root.open = false;
+                root.activated(item);
+            }
             background: (item-touch.has-hover || i == root.highlighted-index)
                 ? #316ac5 : transparent;
 

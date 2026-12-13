@@ -122,6 +122,7 @@ export component EditKeyboardForm inherits EditDialogBase {
         text <=> event-combo.text;
         current-index <=> event-combo.current-index;
         dd-max-height: event-combo.dropdown-max-height;
+        field-label: event-combo.field-label;
     }
     if keys-combo.open && keys-combo.values.length > 0 : ComboPopup {
         x: 194px;
@@ -133,6 +134,7 @@ export component EditKeyboardForm inherits EditDialogBase {
         text <=> keys-combo.text;
         current-index <=> keys-combo.current-index;
         dd-max-height: keys-combo.dropdown-max-height;
+        field-label: keys-combo.field-label;
     }
     } // dlg-keys
 

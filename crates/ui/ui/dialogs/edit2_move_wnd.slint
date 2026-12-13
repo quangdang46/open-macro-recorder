@@ -253,6 +253,7 @@ export component EditMoveWndForm inherits EditDialogBase {
         text <=> windows-combo.text;
         current-index <=> windows-combo.current-index;
         dd-max-height: windows-combo.dropdown-max-height;
+        field-label: windows-combo.field-label;
         activated(item) => { root.title-picked(item); }
     }
     } // dlg-keys

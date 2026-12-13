@@ -6046,4 +6046,59 @@ mod tests {
             "HotkeyControl must forward field-label"
         );
     }
+
+    /// Combo dropdown rows (internal EditableCombo list + external
+    /// ComboPopup overlay) must expose list/list-item semantics: role,
+    /// item text as label, position/count, selectable + selected state
+    /// tracking the committed index, and a default action that picks
+    /// the row like a click. Every ComboPopup usage forwards the owning
+    /// combo's field-label as the list name.
+    #[test]
+    fn combo_dropdown_items_carry_accessible_list_semantics() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let base = std::fs::read_to_string(ui.join("edit_dialog_base.slint")).unwrap();
+        for needle in [
+            "accessible-role: list;",
+            "accessible-role: list-item;",
+            "accessible-label: item;",
+            "accessible-item-index: i;",
+            "accessible-item-selectable: true;",
+            "accessible-item-selected: i == root.current-index;",
+        ] {
+            assert_eq!(
+                base.matches(needle).count(),
+                2,
+                "edit_dialog_base.slint must wire {needle} in both dropdowns"
+            );
+        }
+        // item-count sits on both the list container and each row.
+        assert_eq!(
+            base.matches("accessible-item-count: root.values.length;").count(),
+            4
+        );
+        assert_eq!(
+            base.matches("accessible-action-default => {").count() >= 2,
+            true,
+            "dropdown rows need an accessible default action"
+        );
+        // ComboPopup usages forward the combo's field-label.
+        let dir = ui.join("dialogs");
+        let (mut total, mut wired) = (0usize, 0usize);
+        for entry in std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if path.extension().is_none_or(|x| x != "slint") {
+                continue;
+            }
+            let slint = std::fs::read_to_string(&path).unwrap();
+            for chunk in slint.split("ComboPopup {").skip(1) {
+                total += 1;
+                let block = chunk.split("\n    }").next().unwrap_or("");
+                if block.contains("field-label:") && block.contains(".field-label;") {
+                    wired += 1;
+                }
+            }
+        }
+        assert!(total >= 15, "scan found only {total} ComboPopup usages");
+        assert_eq!(wired, total, "every ComboPopup must forward field-label");
+    }
 }

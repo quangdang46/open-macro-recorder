@@ -815,6 +815,36 @@ mod tests {
         }
     }
 
+    /// Prompt fields take their accessible name from the dynamic
+    /// prompt text (the lblPrompt caption), and the OK/Yes/No buttons
+    /// expose button role + label + default action — otherwise a
+    /// screen reader lands on unnamed inputs/buttons.
+    #[test]
+    fn prompt_dialog_accessible_wiring_pinned() {
+        let slint = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/runner_prompt.slint"),
+        )
+        .unwrap();
+        assert_eq!(
+            slint.matches("accessible-label: root.prompt-text;").count(),
+            3,
+            "int/string/multiline prompt fields must be named by prompt-text"
+        );
+        for needle in [
+            "accessible-role: button;",
+            "accessible-label: \"OK\";",
+            "accessible-label: \"Yes\";",
+            "accessible-label: \"No\";",
+        ] {
+            assert!(slint.contains(needle), "runner_prompt.slint missing {needle}");
+        }
+        assert_eq!(
+            slint.matches("accessible-action-default => { root.answered(").count(),
+            3,
+            "OK/Yes/No need accessible default actions"
+        );
+    }
+
     #[test]
     fn dialog_size_matches_slint_per_mode() {
         // Message (0) / Confirm (1): 96px tall.

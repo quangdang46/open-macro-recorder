@@ -139,6 +139,8 @@ export component RunnerPromptDialog inherits Window {
             width: 75px;
             height: 20px;
             text <=> root.int-text;
+            // Accessible name = the lblPrompt caption (dynamic).
+            accessible-label: root.prompt-text;
             visible: root.mode == 2;
         }
 
@@ -151,6 +153,7 @@ export component RunnerPromptDialog inherits Window {
             width: 267px;
             height: 20px;
             text <=> root.string-value;
+            accessible-label: root.prompt-text;
             visible: root.mode == 3;
         }
         string-edit-multi := TextEdit {
@@ -159,6 +162,7 @@ export component RunnerPromptDialog inherits Window {
             width: 267px;
             height: 48px;
             text <=> root.string-value;
+            accessible-label: root.prompt-text;
             visible: root.mode == 4;
         }
 
@@ -177,6 +181,9 @@ export component RunnerPromptDialog inherits Window {
         // btnOK — AcceptButton position (205,85,75x23) in prompt modes;
         // centred-ish for the message dialogs.
         btn-ok := Rectangle {
+            accessible-role: button;
+            accessible-label: "OK";
+            accessible-action-default => { root.answered(true); }
             // Yes/No mode has its own pair below; an OK button centred
             // there would sit exactly under Yes.
             visible: root.mode != 1;
@@ -203,6 +210,9 @@ export component RunnerPromptDialog inherits Window {
         // IF MESSAGE Yes/No — the desktop UI MessageBoxButtons.YesNo order
         // (Yes left, No right), same button metrics as btn-ok.
         btn-yes := Rectangle {
+            accessible-role: button;
+            accessible-label: "Yes";
+            accessible-action-default => { root.answered(true); }
             x: 110px;
             y: parent.height - 34px;
             width: 75px;
@@ -224,6 +234,9 @@ export component RunnerPromptDialog inherits Window {
             }
         }
         btn-no := Rectangle {
+            accessible-role: button;
+            accessible-label: "No";
+            accessible-action-default => { root.answered(false); }
             x: 205px;
             y: parent.height - 34px;
             width: 75px;
