@@ -318,6 +318,20 @@ fn string_model(items: Vec<String>) -> ModelRc<SharedString> {
     ))
 }
 
+/// Audit E3: index of `text` in a refreshed combo list, mirroring
+/// `ComboBox.Text = caption` selection (case-insensitive), or -1 when
+/// the current text is not in the new list. Refresh handlers must
+/// recompute this after replacing the model: leaving the old
+/// current-index in place highlights (and Enter-selects) whatever
+/// unrelated entry now sits at that position.
+fn combo_index_for_text(items: &[String], text: &str) -> i32 {
+    items
+        .iter()
+        .position(|t| t.to_lowercase() == text.to_lowercase())
+        .map(|i| i as i32)
+        .unwrap_or(-1)
+}
+
 // ===========================================================================
 // EditMouseForm
 // ===========================================================================
@@ -421,9 +435,35 @@ impl MouseDraft {
             2 => CoordinatesMode::RelativeToCurrentMousePosition,
             _ => prev.coordinates_mode,
         };
+        // Audit E4: X/Y are disabled while "ignore coordinates" is
+        // checked, so unparseable leftover text there must not trap OK
+        // (the user cannot edit a disabled field to fix it). Keep the
+        // previously stored coordinates, like a NumericUpDown whose
+        // Value never took the invalid text. Enabled fields still
+        // reject garbage.
+        let mouse_x = match parse_clamped(
+            &self.x_text,
+            -MOUSE_XY_MAX,
+            MOUSE_XY_MAX,
+            "X",
+        ) {
+            Ok(v) => v as i32,
+            Err(_) if self.use_current_coords => prev.mouse_x,
+            Err(e) => return Err(e),
+        };
+        let mouse_y = match parse_clamped(
+            &self.y_text,
+            -MOUSE_XY_MAX,
+            MOUSE_XY_MAX,
+            "Y",
+        ) {
+            Ok(v) => v as i32,
+            Err(_) if self.use_current_coords => prev.mouse_y,
+            Err(e) => return Err(e),
+        };
         let fields = MouseDialogFields {
-            mouse_x: parse_clamped(&self.x_text, -MOUSE_XY_MAX, MOUSE_XY_MAX, "X")? as i32,
-            mouse_y: parse_clamped(&self.y_text, -MOUSE_XY_MAX, MOUSE_XY_MAX, "Y")? as i32,
+            mouse_x,
+            mouse_y,
             // `GetMouseCodeByEventName`: an
             // unknown event name is an `ArgumentException` caught and
             // mapped to `LeftButtonDown` — `from_event_name` already
@@ -922,12 +962,20 @@ impl DelayDraft {
         ] {
             parse_clamped(text, 0, max, field)?;
         }
-        let randomize_ms = parse_clamped(
+        // Audit E4: tbRandomizeMS is disabled while Randomize is
+        // unchecked; leftover unparseable text must not trap OK.
+        // Fall back to 0, matching the load-time quirk above (an
+        // unchecked dialog shows/writes 0). Enabled still rejects.
+        let randomize_ms = match parse_clamped(
             &self.randomize_ms_text,
             0,
             DELAY_RAND_MAX,
             "Random milliseconds",
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(_) if !self.randomize => 0,
+            Err(e) => return Err(e),
+        };
         let fields = DelayDialogFields {
             pause_in_milliseconds: ms as i32,
             randomize: self.randomize,
@@ -1567,7 +1615,10 @@ pub fn open_edit_wait_for_window(
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
                     // C# FillWindowsList clears items but keeps cmbWindows.Text.
-                    f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+                    let titles = window_titles_for_dialog(&*host);
+                    let idx = combo_index_for_text(&titles, &f.get_window_title_text());
+                    f.set_window_titles(string_model(titles));
+                    f.set_window_title_index(idx);
                 }
             })
         });
@@ -1738,7 +1789,10 @@ pub fn open_edit_wait_process(
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
-                    f.set_process_names(string_model(process_names_for_dialog(&*host)));
+                    let names = process_names_for_dialog(&*host);
+                    let idx = combo_index_for_text(&names, &f.get_process_name_text());
+                    f.set_process_names(string_model(names));
+                    f.set_process_name_index(idx);
                 }
             })
         });
@@ -1933,6 +1987,41 @@ mod tests {
         assert_eq!(cmd.key_code, 0);
     }
 
+    #[test]
+    fn mouse_apply_ignores_garbage_xy_when_use_current_coords() {
+        // Audit E4: X/Y disabled under "ignore coordinates" — garbage
+        // leftover text keeps stored coords instead of trapping OK;
+        // the same garbage with the fields enabled still rejects.
+        let mut cmd = MouseCommand {
+            mouse_x: 100,
+            mouse_y: -50,
+            ..Default::default()
+        };
+        let mut draft = MouseDraft::load(&cmd).unwrap();
+        draft.x_text = "abc".to_string();
+        draft.y_text = "".to_string();
+        draft.use_current_coords = true;
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!((cmd.mouse_x, cmd.mouse_y), (100, -50));
+        assert!(cmd.use_current_position_ignore_xy);
+
+        draft.use_current_coords = false;
+        assert!(matches!(
+            draft.apply(&mut cmd),
+            Err(DialogReject::InvalidNumber(_))
+        ));
+    }
+
+    #[test]
+    fn combo_index_for_text_matches_case_insensitively_or_minus_one() {
+        // Audit E3: after a list refresh the index must follow the
+        // current text, not stay at the stale position.
+        let items = vec!["Alpha".to_string(), "Beta".to_string()];
+        assert_eq!(combo_index_for_text(&items, "beta"), 1);
+        assert_eq!(combo_index_for_text(&items, "Gamma"), -1);
+        assert_eq!(combo_index_for_text(&[], "Alpha"), -1);
+    }
+
     // ----- Delay -----
 
     #[test]
@@ -2012,6 +2101,28 @@ mod tests {
         };
         let mut draft = DelayDraft::load(&cmd).unwrap();
         draft.hh_text = "abc".to_string();
+        assert!(matches!(
+            draft.apply(&mut cmd),
+            Err(DialogReject::InvalidNumber(_))
+        ));
+    }
+
+    #[test]
+    fn delay_apply_ignores_garbage_randomize_when_unchecked() {
+        // Audit E4: tbRandomizeMS disabled while unchecked — garbage
+        // falls back to the load-quirk 0 instead of trapping OK; the
+        // same garbage with Randomize checked still rejects.
+        let mut cmd = DelayCommand {
+            pause_in_milliseconds: 100,
+            randomize: false,
+            randomize_milliseconds: 500,
+        };
+        let mut draft = DelayDraft::load(&cmd).unwrap();
+        draft.randomize_ms_text = "abc".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.randomize_milliseconds, 0);
+
+        draft.randomize = true;
         assert!(matches!(
             draft.apply(&mut cmd),
             Err(DialogReject::InvalidNumber(_))

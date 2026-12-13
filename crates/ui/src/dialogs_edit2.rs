@@ -161,6 +161,20 @@ pub fn string_model(items: Vec<String>) -> ModelRc<SharedString> {
     ))
 }
 
+/// Audit E3: index of `text` in a refreshed combo list, mirroring
+/// `ComboBox.Text = caption` selection (case-insensitive), or -1 when
+/// the current text is not in the new list. Refresh handlers must
+/// recompute this after replacing the model: leaving the old
+/// current-index in place highlights (and Enter-selects) whatever
+/// unrelated entry now sits at that position.
+fn combo_index_for_text(items: &[String], text: &str) -> i32 {
+    items
+        .iter()
+        .position(|t| t.to_lowercase() == text.to_lowercase())
+        .map(|i| i as i32)
+        .unwrap_or(-1)
+}
+
 /// Environment variable names for `EditTypeEnvirForm`'s sorted combo —
 /// the specified `Environment.GetEnvironmentVariables().Keys` +
 /// `ComboBox.Sorted`. Non-UTF8 names are skipped (the specified `string` keys
@@ -841,22 +855,37 @@ impl MoveWndDraft {
     /// width/height; numbers are truncated/clamped like the
     /// NumericUpDowns; `Rect.FromSize(x, y, w, h)` becomes edges.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::MoveWindow(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::MoveWindow(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
         if self.window_title_text.trim().is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_WINDOW_TITLE_MESSAGE,
                 focus: "windows",
             });
         }
-        let x = updown_i32(&self.x_text, 0, MOVE_WND_COORD_MAX, "X")?;
-        let y = updown_i32(&self.y_text, 0, MOVE_WND_COORD_MAX, "Y")?;
-        let w = updown_i32(&self.width_text, 0, MOVE_WND_COORD_MAX, "Width")?;
-        let h = updown_i32(&self.height_text, 0, MOVE_WND_COORD_MAX, "Height")?;
+        // Audit E4: X/Y/Width/Height are disabled unless Normal is
+        // selected, so unparseable leftover text must not trap OK for
+        // Maximize/Minimize (the user cannot edit disabled fields).
+        // Keep the previously stored rect component, like a
+        // NumericUpDown whose Value never took the invalid text.
+        // Normal still rejects garbage in every field.
+        let normal = self.window_state == SLINT_STATE_NORMAL;
+        let coord = |text: &str, field: &'static str, prev: i32| match updown_i32(
+            text,
+            0,
+            MOVE_WND_COORD_MAX,
+            field,
+        ) {
+            Ok(v) => Ok(v),
+            Err(_) if !normal => Ok(prev),
+            Err(e) => Err(e),
+        };
+        let x = coord(&self.x_text, "X", prev.rect.left)?;
+        let y = coord(&self.y_text, "Y", prev.rect.top)?;
+        let w = coord(&self.width_text, "Width", prev.rect.width())?;
+        let h = coord(&self.height_text, "Height", prev.rect.height())?;
         if self.window_state == SLINT_STATE_NORMAL && (w == 0 || h == 0) {
             return Err(DialogReject::Message(INVALID_SIZE_MESSAGE));
         }
@@ -1607,7 +1636,10 @@ pub fn open_edit_close_window(
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
-                    f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+                    let titles = window_titles_for_dialog(&*host);
+                    let idx = combo_index_for_text(&titles, &f.get_window_title_text());
+                    f.set_window_titles(string_model(titles));
+                    f.set_window_title_index(idx);
                 }
             })
         });
@@ -1648,7 +1680,10 @@ pub fn open_edit_switch_to_window(
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
-                    f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+                    let titles = window_titles_for_dialog(&*host);
+                    let idx = combo_index_for_text(&titles, &f.get_window_title_text());
+                    f.set_window_titles(string_model(titles));
+                    f.set_window_title_index(idx);
                 }
             })
         });
@@ -1688,7 +1723,10 @@ pub fn open_edit_if_window_exists(
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
-                    f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+                    let titles = window_titles_for_dialog(&*host);
+                    let idx = combo_index_for_text(&titles, &f.get_window_title_text());
+                    f.set_window_titles(string_model(titles));
+                    f.set_window_title_index(idx);
                 }
             })
         });
@@ -1728,7 +1766,10 @@ pub fn open_edit_if_wnd_in_focus(
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
-                    f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+                    let titles = window_titles_for_dialog(&*host);
+                    let idx = combo_index_for_text(&titles, &f.get_window_title_text());
+                    f.set_window_titles(string_model(titles));
+                    f.set_window_title_index(idx);
                 }
             })
         });
@@ -1787,7 +1828,10 @@ pub fn open_edit_move_wnd(
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
-                    f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+                    let titles = window_titles_for_dialog(&*host);
+                    let idx = combo_index_for_text(&titles, &f.get_window_title_text());
+                    f.set_window_titles(string_model(titles));
+                    f.set_window_title_index(idx);
                 }
             })
         });
@@ -1856,7 +1900,10 @@ pub fn open_edit_if_process(
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
-                    f.set_process_names(string_model(process_names_for_dialog(&*host)));
+                    let names = process_names_for_dialog(&*host);
+                    let idx = combo_index_for_text(&names, &f.get_process_name_text());
+                    f.set_process_names(string_model(names));
+                    f.set_process_name_index(idx);
                 }
             })
         });
@@ -2350,6 +2397,38 @@ mod tests {
         assert!(matches!(
             fields(&cmd),
             EditDialogFields::MoveWindow(ref f) if f.state == 2
+        ));
+    }
+
+    #[test]
+    fn move_wnd_ignores_garbage_rect_when_maximized() {
+        // Audit E4: rect fields disabled unless Normal — garbage
+        // keeps the stored rect instead of trapping OK; Normal with
+        // the same garbage still rejects.
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "w".into(),
+            treat_as_regex: false,
+            state: 0,
+            rect: Rect::new(5, 20, 55, 120),
+        });
+        let mut d = MoveWndDraft {
+            window_title_text: "w".into(),
+            window_state: 0, // maximize
+            x_text: "abc".into(),
+            y_text: "".into(),
+            width_text: "x".into(),
+            height_text: "y".into(),
+            ..Default::default()
+        };
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::MoveWindow(ref f) if f.rect == Rect::new(5, 20, 55, 120)
+        ));
+        d.window_state = 2; // normal
+        assert!(matches!(
+            d.commit(&cmd),
+            Err(DialogReject::InvalidNumber(_))
         ));
     }
 

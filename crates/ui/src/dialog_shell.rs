@@ -4932,10 +4932,25 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
     match store.register(&entry, &SchedulerEnv::platform_default()) {
         ApplyOutcome::Applied => {}
         ApplyOutcome::SkippedMissingFile => {
+            // Audit U5: `register` still upserts + saves the entry, but
+            // no OS task was created because the .mcr file is missing
+            // (deleted/moved after the dialog opened). Surface it like
+            // the Unsupported/Failed branches instead of closing as if
+            // the schedule had succeeded.
             eprintln!(
                 "openrecorder: cannot schedule {}: file not found",
                 entry.file
-            )
+            );
+            message_dialog()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("Cannot schedule macro")
+                .set_description(format!(
+                    "The macro file was not found:\n{}\n\n\
+                     The entry was saved to scheduled.json, but no \
+                     scheduled task was created.",
+                    entry.file
+                ))
+                .show();
         }
         ApplyOutcome::UnsupportedPlatform => {
             // Audit W4-M4: `register` still upserts + saves the entry to
