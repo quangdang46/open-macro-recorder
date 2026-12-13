@@ -795,7 +795,10 @@ impl ScheduledMacros {
         {
             return Ok(());
         }
-        fs::write(&path, plist)?;
+        // Atomic replace: a torn plist (crash/full disk mid-write)
+        // would silently break the scheduled job until the next
+        // apply; rename keeps either the old or the new plist whole.
+        eng::write_file_atomic(&path, plist.as_bytes())?;
         let p = sh_single_quote(&path.to_string_lossy());
         env.runner
             .run("launchctl", &format!("unload {p} 2>/dev/null; load {p}"));

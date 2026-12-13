@@ -628,18 +628,55 @@ pub(crate) fn load_restore_token(path: &std::path::Path) -> Option<String> {
 }
 
 pub(crate) fn save_restore_token(path: &std::path::Path, token: &str) {
-    use std::os::unix::fs::PermissionsExt;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if std::fs::write(path, token).is_ok() {
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+    // Atomic tmp+rename with the tmp created `0600`: a plain
+    // `fs::write` truncated the previous token before writing (a
+    // crash/full disk mid-save left a torn token and cost a fresh
+    // consent dialog) and created a new file at `0666 & umask`,
+    // leaving this bearer capability world-readable until the
+    // follow-up chmod. `write_json_atomic` is the app-private-store
+    // writer with exactly the `0600` tmp semantics needed here.
+    let _ = crate::settings_store::write_json_atomic(path, token);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_token_save_is_atomic_and_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-token-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path = dir.join("restore-token");
+        // A pre-existing world-readable token file (older writer or
+        // loose umask) must end up 0600 after a re-save, not keep
+        // its mode through a truncate-write.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "old-token").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_restore_token(&path, "new-token");
+        assert_eq!(load_restore_token(&path).as_deref(), Some("new-token"));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let litter: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(litter.is_empty(), "tmp litter left behind: {litter:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     pub(crate) fn request_path_escapes_unique_name() {

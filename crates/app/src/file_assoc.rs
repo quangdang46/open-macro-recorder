@@ -252,11 +252,19 @@ pub fn register_linux_association(
 ) -> io::Result<()> {
     let mime_dir = data_home.join("mime").join("packages");
     std::fs::create_dir_all(&mime_dir)?;
-    std::fs::write(mime_dir.join(MCR_MIME_PACKAGE_FILE), mime_package_text())?;
+    // Atomic replaces (like mimeapps.list below): a torn package or
+    // desktop entry breaks the association until the next register.
+    openrecorder_engine::write_file_atomic(
+        &mime_dir.join(MCR_MIME_PACKAGE_FILE),
+        mime_package_text().as_bytes(),
+    )?;
 
     let apps_dir = data_home.join("applications");
     std::fs::create_dir_all(&apps_dir)?;
-    std::fs::write(apps_dir.join(MCR_DESKTOP_FILE), desktop_entry_text(exe))?;
+    openrecorder_engine::write_file_atomic(
+        &apps_dir.join(MCR_DESKTOP_FILE),
+        desktop_entry_text(exe).as_bytes(),
+    )?;
 
     let mimeapps = config_home.join("mimeapps.list");
     if let Some(parent) = mimeapps.parent() {
@@ -470,6 +478,16 @@ mod tests {
             register_linux_association(&exe, &data_home, &config_home).unwrap();
             let mimeapps2 = std::fs::read_to_string(config_home.join("mimeapps.list")).unwrap();
             assert_eq!(mimeapps, mimeapps2);
+
+            // Atomic writes leave no tmp litter in any target dir.
+            for sub in ["mime/packages", "applications"] {
+                let litter: Vec<_> = std::fs::read_dir(data_home.join(sub))
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+                    .collect();
+                assert!(litter.is_empty(), "tmp litter in {sub}: {litter:?}");
+            }
         }
     }
 }

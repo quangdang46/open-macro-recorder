@@ -472,7 +472,8 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
          \x20 <key>RunAtLoad</key><true/>\n\
          </dict></plist>\n"
     );
-    std::fs::write(&plist, body)
+    // Atomic replace: a torn plist silently disables autostart.
+    openrecorder_engine::write_file_atomic(&plist, body.as_bytes())
 }
 
 /// XDG autostart entry file name under `$XDG_CONFIG_HOME/autostart`
@@ -522,7 +523,8 @@ fn apply_auto_start_linux_in(dir: &Path, exe: &Path, enabled: bool) -> io::Resul
         };
     }
     std::fs::create_dir_all(dir)?;
-    std::fs::write(&path, autostart_desktop_entry_text(exe))
+    // Atomic replace: a torn entry silently disables autostart.
+    openrecorder_engine::write_file_atomic(&path, autostart_desktop_entry_text(exe).as_bytes())
 }
 
 #[cfg(target_os = "linux")]
