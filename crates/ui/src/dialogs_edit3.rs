@@ -90,17 +90,56 @@ use crate::{
 /// are generated per-component inherent methods, so this stays a macro.
 macro_rules! dialog_hide_setter {
     ($f:expr) => {{
-        let weak_d = $f.as_weak();
-        Some(Rc::new(move |hidden: bool| {
-            if let Some(f) = weak_d.upgrade() {
-                if hidden {
+        // Generated component handles are not `Clone`; a second
+        // weak upgrade is the strong handle the setter retains.
+        // Unreachable-None while `$f` itself is alive.
+        $f.as_weak().upgrade().map(|form| {
+            retained_hide_setter(
+                form,
+                |f| {
                     let _ = f.hide();
-                } else {
+                },
+                |f| {
                     let _ = f.show();
-                }
-            }
-        }) as Rc<dyn Fn(bool)>)
+                    // The main window's restore is flag+tick (50 ms
+                    // shell tick), so it re-shows AFTER this dialog and
+                    // stacks above it where no WM/topmost chrome keeps
+                    // the modal dialog on top (bare X11). Re-applying
+                    // the X11 modality retries until the owner is
+                    // visible again, then re-asserts transient/modal
+                    // and raises the dialog back over its owner
+                    // (no-op on Windows/macOS, whose topmost dialog
+                    // chrome survives hide/show).
+                    crate::dialog_shell::apply_linux_x11_modality(f);
+                },
+            )
+        })
     }};
+}
+
+/// Hide/show setter that RETAINS a strong handle to the form for its
+/// whole lifetime. A shown Slint window keeps its component alive on
+/// its own, but `hide()` drops that last reference when nothing else
+/// holds the form — the edit openers keep only weak handles in their
+/// callbacks, so a weak-only setter lost the form the moment a capture
+/// picker hid it: the restore `show()` upgraded a dead weak, the edit
+/// dialog never came back, its `on_closed` never fired, and
+/// `pending_dialog` wedged every later menu action (Help > About/
+/// Register dead until restart). The setter lives in the picker's
+/// callbacks, so the form survives exactly the hidden interval and is
+/// released once the picker closes and the form is shown again.
+fn retained_hide_setter<T: 'static>(
+    form: T,
+    hide: impl Fn(&T) + 'static,
+    show: impl Fn(&T) + 'static,
+) -> Rc<dyn Fn(bool)> {
+    Rc::new(move |hidden: bool| {
+        if hidden {
+            hide(&form);
+        } else {
+            show(&form);
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2919,6 +2958,36 @@ mod tests {
             .write_to(&mut buf, image::ImageFormat::Bmp)
             .unwrap();
         buf.into_inner()
+    }
+
+    // -- capture-picker parent hide/show -------------------------------------
+
+    /// Regression: the hide setter must retain the edit form while a
+    /// capture picker hides it. With a weak-only setter, `hide()`
+    /// dropped the component, the restore never re-showed the dialog,
+    /// and `pending_dialog` wedged the main window (Help > About dead
+    /// after closing the color picker). A stand-in handle pins the
+    /// retention contract headlessly.
+    #[test]
+    fn retained_hide_setter_keeps_form_alive_while_hidden() {
+        let form = Rc::new(Cell::new(0));
+        let weak = Rc::downgrade(&form);
+        let setter = retained_hide_setter(
+            form.clone(),
+            |f: &Rc<Cell<i32>>| f.set(-1),
+            |f: &Rc<Cell<i32>>| f.set(1),
+        );
+        // The opener's own handle goes away (only weak callback
+        // handles remain in production) — the setter alone must keep
+        // the form alive across the hidden interval.
+        drop(form);
+        setter(true);
+        assert_eq!(weak.upgrade().map(|f| f.get()), Some(-1));
+        setter(false);
+        assert_eq!(weak.upgrade().map(|f| f.get()), Some(1));
+        // Released with the setter (picker closed, form shown again).
+        drop(setter);
+        assert!(weak.upgrade().is_none());
     }
 
     // -- colour helpers ------------------------------------------------------
