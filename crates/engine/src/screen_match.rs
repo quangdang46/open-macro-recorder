@@ -2290,6 +2290,9 @@ enum MetafileBrush {
     /// axis like `Texture`, and Clamp (4) paints the
     /// ClampColor. `pixels` is row-major RGBA; alpha
     /// composites source-over unless `copy`.
+    /// `bilinear` samples the weighted average of the
+    /// closest 2x2 source pixels (InterpolationMode
+    /// Bilinear/Default) instead of the nearest pixel.
     Image {
         pixels: Arc<Vec<u8>>,
         width: i64,
@@ -2298,6 +2301,7 @@ enum MetafileBrush {
         v: [f64; 3],
         src: (f64, f64, f64, f64),
         wrap: Option<(u32, ([u8; 3], u8))>,
+        bilinear: bool,
         copy: bool,
     },
     Null,
@@ -2918,12 +2922,12 @@ fn brush_pixel(
             v,
             src,
             wrap,
+            bilinear,
             copy,
         } => {
             let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
             let (su, sv) = (u[0] * px + u[1] * py + u[2], v[0] * px + v[1] * py + v[2]);
-            // Inside the SrcRect (either orientation);
-            // nearest pixel by floor.
+            // Inside the SrcRect (either orientation).
             let inside = |value: f64, start: f64, size: f64| {
                 value >= start.min(start + size) && value < start.max(start + size)
             };
@@ -2934,38 +2938,96 @@ fn brush_pixel(
             {
                 return None;
             }
-            let (mut sx, mut sy) = (su.floor() as i64, sv.floor() as i64);
-            if sx < 0 || sy < 0 || sx >= *width || sy >= *height {
-                // Inside the SrcRect but outside the image:
-                // the ImageAttributes WrapMode decides (see
-                // the variant doc). Clamp paints the
-                // ClampColor; the tile modes wrap per axis
-                // exactly as the texture brush does.
-                let (mode, clamp) = (*wrap)?;
-                if mode == 4 {
-                    let (rgb, alpha) = clamp;
-                    return Some((rgb, if *copy { 255 } else { alpha }));
-                }
-                let axis = |index: i64, size: i64, flip: bool| -> i64 {
-                    if flip {
-                        let period = 2 * size;
-                        let m = index.rem_euclid(period);
-                        if m < size {
-                            m
-                        } else {
-                            period - 1 - m
+            // One source pixel as RGBA, resolving an
+            // index outside the image through the
+            // ImageAttributes WrapMode (see the variant
+            // doc): Clamp paints the ClampColor, the tile
+            // modes wrap per axis exactly as the texture
+            // brush does, and with no attributes the
+            // index clamps to the edge pixel (a bilinear
+            // neighbour past a SrcRect inside the image,
+            // whose centre was clamped to the SrcRect
+            // edge below).
+            let fetch = |mut sx: i64, mut sy: i64| -> Option<[f64; 4]> {
+                if sx < 0 || sy < 0 || sx >= *width || sy >= *height {
+                    match *wrap {
+                        Some((4, (rgb, alpha))) => {
+                            return Some([
+                                rgb[0] as f64,
+                                rgb[1] as f64,
+                                rgb[2] as f64,
+                                alpha as f64,
+                            ]);
                         }
-                    } else {
-                        index.rem_euclid(size)
+                        Some((mode, _)) => {
+                            let axis = |index: i64, size: i64, flip: bool| -> i64 {
+                                if flip {
+                                    let period = 2 * size;
+                                    let m = index.rem_euclid(period);
+                                    if m < size {
+                                        m
+                                    } else {
+                                        period - 1 - m
+                                    }
+                                } else {
+                                    index.rem_euclid(size)
+                                }
+                            };
+                            sx = axis(sx, *width, mode & 1 != 0);
+                            sy = axis(sy, *height, mode & 2 != 0);
+                        }
+                        None if !*bilinear => return None,
+                        None => {
+                            sx = sx.clamp(0, width - 1);
+                            sy = sy.clamp(0, height - 1);
+                        }
                     }
-                };
-                sx = axis(sx, *width, mode & 1 != 0);
-                sy = axis(sy, *height, mode & 2 != 0);
+                }
+                let i = (sy as usize * *width as usize + sx as usize) * 4;
+                Some([
+                    *pixels.get(i)? as f64,
+                    *pixels.get(i + 1)? as f64,
+                    *pixels.get(i + 2)? as f64,
+                    *pixels.get(i + 3)? as f64,
+                ])
+            };
+            if !*bilinear {
+                let rgba = fetch(su.floor() as i64, sv.floor() as i64)?;
+                return Some((
+                    [rgba[0] as u8, rgba[1] as u8, rgba[2] as u8],
+                    if *copy { 255 } else { rgba[3] as u8 },
+                ));
             }
-            let i = (sy as usize * *width as usize + sx as usize) * 4;
+            // Bilinear: source pixel centres sit at
+            // index + 0.5, so the sample in centre
+            // coordinates is su - 0.5; clamp it to the
+            // SrcRect's edge centres so a sub-rectangle
+            // does not bleed in pixels outside it, then
+            // weight the closest 2x2 neighbourhood.
+            let centre = |value: f64, start: f64, size: f64| {
+                let (lo, hi) = (start.min(start + size), start.max(start + size));
+                if hi - 1.0 >= lo {
+                    (value - 0.5).clamp(lo, hi - 1.0)
+                } else {
+                    (lo + hi) / 2.0 - 0.5
+                }
+            };
+            let (gx, gy) = (centre(su, src.0, src.2), centre(sv, src.1, src.3));
+            let (x0, y0) = (gx.floor() as i64, gy.floor() as i64);
+            let (fx, fy) = (gx - x0 as f64, gy - y0 as f64);
+            let mut rgba = [0.0f64; 4];
+            for (dx, wx) in [(0i64, 1.0 - fx), (1, fx)] {
+                for (dy, wy) in [(0i64, 1.0 - fy), (1, fy)] {
+                    let pixel = fetch(x0 + dx, y0 + dy)?;
+                    for channel in 0..4 {
+                        rgba[channel] += pixel[channel] * wx * wy;
+                    }
+                }
+            }
+            let round = |value: f64| value.round().clamp(0.0, 255.0) as u8;
             Some((
-                [*pixels.get(i)?, *pixels.get(i + 1)?, *pixels.get(i + 2)?],
-                if *copy { 255 } else { *pixels.get(i + 3)? },
+                [round(rgba[0]), round(rgba[1]), round(rgba[2])],
+                if *copy { 255 } else { round(rgba[3]) },
             ))
         }
         MetafileBrush::Null | MetafileBrush::Unsupported => None,
@@ -11341,11 +11403,15 @@ struct EmfPlusGraphics {
     /// SourceOver (0) blends by the colour's alpha.
     compositing_copy: bool,
     /// InterpolationMode explicitly set by
-    /// EmfPlusSetInterpolationMode, if any. DrawImage
-    /// sampling here is nearest-neighbour, so a mode other
-    /// than NearestNeighbor (5) fails cleanly at draw
-    /// time; unset keeps the nearest model (the GDI+
-    /// default filtering is unverified, DOC-20).
+    /// EmfPlusSetInterpolationMode, if any (MS-EMFPLUS
+    /// 2.1.1.16): Default (0) is Bilinear, LowQuality
+    /// (1) is NearestNeighbor, Bilinear (3) and
+    /// NearestNeighbor (5) sample as named at DrawImage
+    /// time; the bicubic/prefiltered modes (2/4/6/7)
+    /// fail cleanly there, as their kernel weights are
+    /// not pinned by the spec. Unset keeps the nearest
+    /// model (the initial GDI+ default filtering is
+    /// unverified, DOC-20).
     interpolation: Option<u32>,
 }
 
@@ -12269,10 +12335,10 @@ impl EmfPlusState {
     /// ColorLookupTableEffect subset of the E flag
     /// (DrawImagePoints only; the effect MUST have been
     /// specified in an earlier EmfPlusSerializableObject
-    /// record, 2.3.4.9), and nearest (or unset)
-    /// interpolation are reproduced, sampled nearest at
-    /// pixel centres under the world transform and
-    /// clip; anything else returns `None` and fails the
+    /// record, 2.3.4.9), and nearest/bilinear (or unset)
+    /// interpolation are reproduced, sampled at pixel
+    /// centres under the world transform and clip;
+    /// anything else returns `None` and fails the
     /// decode cleanly. The SrcRect and destination are
     /// record arguments, though: a non-finite component
     /// or a zero width/height (or a degenerate
@@ -12300,9 +12366,13 @@ impl EmfPlusState {
             }
             _ => None,
         };
-        if self.graphics().interpolation.is_some_and(|mode| mode != 5) {
-            return None; // only NearestNeighbor sampling
-        }
+        // InterpolationMode (2.1.1.16): Default is
+        // Bilinear, LowQuality is NearestNeighbor.
+        let bilinear = match self.graphics().interpolation {
+            None | Some(1) | Some(5) => false,
+            Some(0) | Some(3) => true,
+            _ => return None, // bicubic/prefiltered kernel
+        };
         // Read raw, non-finite included: the SrcRect is
         // a record argument, so a non-finite component
         // is a failed call below, not malformed.
@@ -12541,6 +12611,7 @@ impl EmfPlusState {
                 v,
                 src,
                 wrap,
+                bilinear,
                 copy: self.graphics().compositing_copy,
             }),
             None,
@@ -38440,7 +38511,7 @@ mod tests {
     /// stride, truncated pixels, a malformed
     /// ImageAttributes object, a non-pixel SrcUnit, an
     /// E flag with no earlier effect record, a
-    /// non-nearest interpolation mode, or a SrcRect
+    /// bicubic interpolation mode, or a SrcRect
     /// outside the image fails cleanly (AC27).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_draw_image() {
@@ -38606,10 +38677,11 @@ mod tests {
         data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
         data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
         assert!(scene(&plus(0x401A, 5, &data)).is_none());
-        // Effect flag on DrawImagePoints, and a bilinear
-        // interpolation mode in effect for a draw.
+        // Effect flag on DrawImagePoints, and a bicubic
+        // interpolation mode in effect for a draw
+        // (bilinear rendering has its own fixture).
         assert!(scene(&points(0x2000, &floats(&[0.0, 0.0, 2.0, 0.0, 1.0, 2.0]))).is_none());
-        let mut extra = plus(0x4021, 3, &[]);
+        let mut extra = plus(0x4021, 4, &[]);
         extra.extend_from_slice(&full);
         assert!(scene(&extra).is_none());
     }
@@ -45809,7 +45881,7 @@ mod tests {
     /// SetCompositingMode keeps SourceOver/SourceCopy,
     /// and an invalid SetInterpolationMode keeps the
     /// previous mode (NearestNeighbor still draws, a
-    /// non-nearest mode still fails the draw cleanly).
+    /// bicubic mode still fails the draw cleanly).
     /// The other five are inert in this subset, so their
     /// boundary and invalid values alike are accepted
     /// and the fill after them paints.
@@ -45979,6 +46051,165 @@ mod tests {
         }
         assert!(draw_scene(&[7, 8]).is_none());
         assert!(draw_scene(&[8, 7]).is_none());
+    }
+
+    /// EMF+ InterpolationMode rendering (ENG-4,
+    /// MS-EMFPLUS 2.1.1.16 / 2.3.6.4
+    /// EmfPlusSetInterpolationMode 0x4021): Default (0)
+    /// is defined as Bilinear and LowQuality (1) as
+    /// NearestNeighbor; Bilinear (3) is the weighted
+    /// average of the closest 2x2 source pixels.
+    /// Bicubic (4), HighQuality (2, defined as
+    /// HighQualityBicubic), HighQualityBilinear (6) and
+    /// HighQualityBicubic (7) name prefiltering/kernel
+    /// weights the spec does not pin, so they still fail
+    /// the draw cleanly. The mode is graphics state:
+    /// Save/Restore and containers inherit and restore
+    /// it, and an invalid value keeps the previous mode
+    /// (pinned above). Unset keeps the nearest model
+    /// (the initial GDI+ default is unverified, DOC-20).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_interpolation_rendering() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_0000])); // black
+                                                              // 2x2 image object 0: red, green / blue,
+                                                              // half-alpha white (stored BGRA).
+        let mut image_data = dwords(&[0xDBC0_1002, 1, 2, 2, 8, 0x0026_200A, 0]);
+        image_data.extend_from_slice(&dwords(&[
+            0xFFFF_0000,
+            0xFF00_FF00,
+            0xFF00_00FF,
+            0x80FF_FFFF,
+        ]));
+        let image = plus(0x4008, 0x0500, &image_data);
+        let draw = |dest: [f32; 4]| {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+            data.extend_from_slice(&floats(&dest));
+            plus(0x401A, 0, &data)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&image);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let mode = |m: u16| plus(0x4021, m, &[]);
+        let wide = draw([0.0, 0.0, 4.0, 2.0]);
+        // Bilinear upscale x2: source centres at gx
+        // 0/.25/.75/1 across, exact rows vertically.
+        let bilinear_row0 = [[255, 0, 0], [191, 64, 0], [64, 191, 0], [0, 255, 0]];
+        let bilinear_row1 = [[0, 0, 255], [56, 56, 223], [120, 120, 160], [128, 128, 128]];
+        let nearest_row0 = [[255, 0, 0], [255, 0, 0], [0, 255, 0], [0, 255, 0]];
+        for (records, want0, want1) in [
+            (vec![mode(0), wide.clone()], bilinear_row0, bilinear_row1),
+            (vec![mode(3), wide.clone()], bilinear_row0, bilinear_row1),
+            (
+                vec![mode(3), mode(8), wide.clone()],
+                bilinear_row0,
+                bilinear_row1,
+            ),
+            (vec![mode(1), wide.clone()], nearest_row0, bilinear_row1),
+            (vec![mode(5), wide.clone()], nearest_row0, bilinear_row1),
+            (
+                vec![mode(3), mode(5), wide.clone()],
+                nearest_row0,
+                bilinear_row1,
+            ),
+            // Save/Restore: nearest inside, bilinear back.
+            (
+                vec![
+                    mode(3),
+                    plus(0x4025, 0, &dwords(&[7])),
+                    mode(5),
+                    plus(0x4026, 0, &dwords(&[7])),
+                    wide.clone(),
+                ],
+                bilinear_row0,
+                bilinear_row1,
+            ),
+            // Container inherits bilinear; a nearest set
+            // inside it does not leak out.
+            (
+                vec![mode(3), plus(0x4028, 0, &dwords(&[9])), wide.clone()],
+                bilinear_row0,
+                bilinear_row1,
+            ),
+            (
+                vec![
+                    mode(3),
+                    plus(0x4028, 0, &dwords(&[9])),
+                    mode(5),
+                    plus(0x4029, 0, &dwords(&[9])),
+                    wide.clone(),
+                ],
+                bilinear_row0,
+                bilinear_row1,
+            ),
+        ] {
+            let img = scene(&records).unwrap();
+            for x in 0..4 {
+                assert_eq!(px(&img, x, 0), want0[x], "x {x}");
+            }
+            // Nearest row 1 differs; only check it for
+            // the bilinear scenes (want0 is bilinear).
+            if want0 == bilinear_row0 {
+                for x in 0..4 {
+                    assert_eq!(px(&img, x, 1), want1[x], "x {x}");
+                }
+            }
+            assert_eq!(px(&img, 3, 2), [0, 0, 0]);
+        }
+        // Bilinear shrink 2x2 -> 1x1 at column 1: the
+        // centre sample averages all four pixels.
+        let img = scene(&[mode(3), draw([1.0, 0.0, 1.0, 1.0])]).unwrap();
+        assert_eq!(px(&img, 1, 0), [112, 112, 112]);
+        assert_eq!(px(&img, 0, 0), [0, 0, 0]);
+        assert_eq!(px(&img, 2, 0), [0, 0, 0]);
+        // Bicubic / prefiltered modes fail cleanly.
+        for m in [2u16, 4, 6, 7] {
+            assert!(scene(&[mode(m), wide.clone()]).is_none(), "mode {m}");
+        }
     }
 
     /// EMF+ StrokeFillPath (ENG-4): MS-EMFPLUS 2.1.1.1
