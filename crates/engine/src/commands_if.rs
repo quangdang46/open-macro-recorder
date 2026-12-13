@@ -563,15 +563,24 @@ pub struct IfCurIterCommand {
 
 impl MacroCommand for IfCurIterCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        let ok = match ctx.repeaters.last() {
-            // `CurrentIterationNumber + 1`; MOD uses `(iter + 1) % n == 0`.
-            // `IterationNumber == 0` makes the specified `%` throw DivideByZero —
-            // an unhandled worker exception that kills the process. Rust
-            // lets `%` panic into the engine's catch_unwind -> ShowMessage
-            // -> continue path (deliberate divergence: survive, don't die).
-            Some(state) if self.mod_flag => (state.iteration + 1) % self.iteration_number == 0,
-            Some(state) if !self.mod_flag => state.iteration + 1 == self.iteration_number,
-            _ => false,
+        // Same condition as `eval_condition` (the edit-dialog `btnTest`
+        // path). `IterationNumber == 0` with MOD makes the specified
+        // `%` throw DivideByZero — an unhandled worker exception that
+        // kills the process. Surviving via the engine's catch_unwind
+        // would fall through into the IF body as if the condition were
+        // TRUE, running commands the condition never approved; instead
+        // report the error and take the ELSE branch, like other
+        // unevaluatable IF conditions. (The edit dialog clamps the
+        // number to >= 1, so 0 only arrives from a hand-edited file.)
+        let ok = match self.eval_condition(ctx.repeaters.last().map(|s| s.iteration)) {
+            Some(ok) => ok,
+            None => {
+                ctx.playback.show_message(&format!(
+                    "Error executing command '{}':\niteration number must not be 0 with MOD",
+                    self.command_name()
+                ));
+                false
+            }
         };
         if_process(ok, ctx)
     }

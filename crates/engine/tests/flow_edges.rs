@@ -661,3 +661,245 @@ Keyboard : C : KeyDown
     );
     assert!(f.rig.messages().is_empty());
 }
+
+// ---------- malformed / unmatched structure (control-flow audit) ----------
+
+/// A stray ELSE (no enclosing IF) still runs `skip_to_endif`: the
+/// commands between ELSE and ENDIF are skipped, execution resumes
+/// after ENDIF. No error is shown.
+#[test]
+fn stray_else_skips_to_endif() {
+    let f = fixture(
+        "\
+Keyboard : A : KeyDown
+ELSE
+Keyboard : B : KeyDown
+ENDIF
+Keyboard : C : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(67)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// A stray ENDREPEAT with an empty repeater stack is a plain no-op.
+#[test]
+fn stray_endrepeat_is_noop() {
+    let f = fixture(
+        "\
+Keyboard : A : KeyDown
+ENDREPEAT
+Keyboard : B : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(66)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// EXIT LOOP outside any REPEAT with no ENDREPEAT ahead: the scan
+/// finds nothing and returns the last index, so the rest of the macro
+/// is silently skipped (documented parity).
+#[test]
+fn exit_loop_outside_repeat_without_endrepeat_truncates() {
+    let f = fixture(
+        "\
+Keyboard : A : KeyDown
+EXIT LOOP
+Keyboard : B : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// EXIT LOOP outside any REPEAT but with a later REPEAT..ENDREPEAT:
+/// the forward scan counts that later REPEAT as nesting, so its
+/// ENDREPEAT only brings the depth back to 0 and no depth-0
+/// ENDREPEAT is ever found — the unterminated path returns the last
+/// index and the rest of the macro (including the later loop) is
+/// silently skipped, exactly like the no-ENDREPEAT case above.
+#[test]
+fn exit_loop_outside_repeat_with_later_loop_truncates() {
+    let f = fixture(
+        "\
+Keyboard : A : KeyDown
+EXIT LOOP
+Keyboard : B : KeyDown
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+Keyboard : C : KeyDown
+ENDREPEAT
+Keyboard : Z : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// GOTO from outside into a REPEAT body: no repeater is pushed, so
+/// ENDREPEAT is a no-op and the body tail runs exactly once.
+#[test]
+fn goto_into_repeat_body_runs_once() {
+    let f = fixture(
+        "\
+GOTO : inside
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+LABEL : inside
+Keyboard : A : KeyDown
+ENDREPEAT
+Keyboard : B : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(66)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// Nested IF: a false outer condition skips the whole inner
+/// IF/ELSE/ENDIF and lands in the OUTER else branch.
+#[test]
+fn nested_if_false_outer_takes_outer_else() {
+    let f = fixture(
+        "\
+IF PROCESS EXISTS : no_such_process_xyz
+IF PROCESS EXISTS : some_process
+Keyboard : A : KeyDown
+ELSE
+Keyboard : B : KeyDown
+ENDIF
+ELSE
+Keyboard : C : KeyDown
+ENDIF
+Keyboard : Z : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(67), key(90)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// A negative fixed REPEAT count behaves like 0: the body runs once
+/// (first ENDREPEAT already passes the `count - 1` threshold).
+#[test]
+fn repeat_negative_count_runs_body_once() {
+    let f = fixture(
+        "\
+REPEAT : -5 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+ENDREPEAT
+Keyboard : B : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(66)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// Duplicate LABELs: the first registration wins, so GOTO lands on
+/// the first label even though a second identical label exists later.
+#[test]
+fn duplicate_label_first_wins() {
+    let f = fixture(
+        "\
+GOTO : dup
+LABEL : dup
+Keyboard : A : KeyDown
+GOTO : end
+LABEL : dup
+Keyboard : B : KeyDown
+LABEL : end
+Keyboard : C : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(67)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// Label lookup is case-sensitive: GOTO : Top does not find LABEL : top
+/// and is a no-op, so execution falls through.
+#[test]
+fn goto_label_lookup_is_case_sensitive() {
+    let f = fixture(
+        "\
+GOTO : Top
+Keyboard : A : KeyDown
+GOTO : end
+LABEL : top
+Keyboard : B : KeyDown
+LABEL : end
+Keyboard : C : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(67)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// IF ITERATION EQUALS with MOD and iteration number 0 (only reachable
+/// from a hand-edited file — the edit dialog clamps to >= 1): the
+/// condition cannot be evaluated, so playback must take the ELSE
+/// branch and report the error, NOT fall through into the IF body as
+/// if the condition were true.
+#[test]
+fn if_iteration_mod_zero_takes_else_branch_and_reports() {
+    let f = fixture(
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+IF ITERATION EQUALS : 0 : 1
+Keyboard : A : KeyDown
+ELSE
+Keyboard : B : KeyDown
+ENDIF
+ENDREPEAT
+Keyboard : C : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![key(66), key(66), key(67)])
+    );
+    assert!(!f.rig.messages().is_empty());
+}
+
+/// A tight LABEL/GOTO loop with no delay must stay stoppable: the
+/// worker checks the stop flag at every command boundary.
+#[test]
+fn tight_goto_loop_stops_promptly() {
+    let f = fixture(
+        "\
+LABEL : top
+GOTO : top
+",
+    );
+    f.engine.start();
+    std::thread::sleep(Duration::from_millis(200));
+    f.engine.stop();
+    assert!(
+        wait_for(|| finished_count(&f.events) == 1, 2000),
+        "tight GOTO loop did not stop"
+    );
+}
+
+/// A huge REPEAT with an empty body must stay stoppable for the same
+/// reason (ENDREPEAT/REPEAT boundaries check the stop flag).
+#[test]
+fn huge_repeat_empty_body_stops_promptly() {
+    let f = fixture(
+        "\
+REPEAT : 2000000000 : 0 : 0 :  : 0 : 0
+ENDREPEAT
+",
+    );
+    f.engine.start();
+    std::thread::sleep(Duration::from_millis(200));
+    f.engine.stop();
+    assert!(
+        wait_for(|| finished_count(&f.events) == 1, 2000),
+        "huge REPEAT did not stop"
+    );
+}
