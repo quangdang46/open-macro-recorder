@@ -1061,6 +1061,26 @@ impl AppState {
             .current
             .or_else(|| self.selection.first().copied())
             .unwrap_or(0);
+        // Extending the buffer ("d" -> "de" -> "del") must stay on
+        // the row the shorter prefix already landed on while it still
+        // matches — searching after it on every keystroke ping-pongs
+        // between same-prefix rows and never settles. A fresh or
+        // same-char-restarted buffer (length 1) still cycles to the
+        // next match like the native incremental search.
+        if needle.len() > 1 && cur < len {
+            let name = self.collection.get(cur).map(|c| {
+                c.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .command_name()
+                    .to_lowercase()
+            });
+            if name.is_some_and(|n| n.starts_with(&needle)) {
+                self.selection = vec![cur];
+                self.selection_anchor = Some(cur);
+                self.current = Some(cur);
+                return true;
+            }
+        }
         for off in 1..=len {
             let i = (cur + off) % len;
             let name = self.collection.get(i).map(|c| {
@@ -1184,12 +1204,6 @@ impl AppState {
             .join("\n")
     }
 
-    /// Commands serialized into `commands_str` — C# counts
-    /// `Split('\n', RemoveEmptyEntries).Length`.
-    fn serialized_count(commands_str: &str) -> usize {
-        commands_str.split('\n').filter(|l| !l.is_empty()).count()
-    }
-
     /// Re-parse an undo payload — `ReadCommandsFromMultilineString`
     /// (no `<int> : ` delay prefix). Falls back to per-line lenient parsing
     /// so one bad line can't nuke the whole undo.
@@ -1223,6 +1237,52 @@ impl AppState {
 
     // ---------- undo/redo ----------------------------------------------------
 
+    /// `UndoDeleteAt` removal (undo of an add / redo of a delete).
+    /// The logged index goes stale when a non-undoable move/drag
+    /// reorders rows between the log and the undo — removing
+    /// `index..index+count` blindly then deletes an innocent
+    /// neighbour and leaves the added/restored rows behind. Only
+    /// remove rows whose serialization still matches the logged
+    /// payload: prefer the logged index, else the first contiguous
+    /// exact match; no match (rows edited/moved apart since) is a
+    /// no-op like the shrunk-list case, never a wrong-row delete.
+    fn remove_payload_rows(&mut self, action: &UndoAction) {
+        let payload: Vec<&str> = action
+            .commands_str
+            .split('\n')
+            .filter(|l| !l.is_empty())
+            .collect();
+        let count = payload.len();
+        if count == 0 || count > self.collection.len() {
+            return;
+        }
+        let matches_at = |at: usize| {
+            at + count <= self.collection.len()
+                && payload.iter().enumerate().all(|(offset, line)| {
+                    self.collection.get(at + offset).is_some_and(|cmd| {
+                        cmd.lock().unwrap_or_else(|e| e.into_inner()).to_line() == *line
+                    })
+                })
+        };
+        let at = if matches_at(action.index) {
+            action.index
+        } else if let Some(at) = (0..=self.collection.len() - count).find(|&at| matches_at(at)) {
+            at
+        } else {
+            return;
+        };
+        // `DeleteAt` removes the items, then
+        // `RedrawListViewIndent(index)` — the stored indents
+        // of the removed rows leave with them.
+        let removed: Vec<SharedCommand> = (at..at + count)
+            .filter_map(|i| self.collection.get(i).cloned())
+            .collect();
+        indent_note_remove_range(&self.collection, at, &removed);
+        self.collection.remove_range(at, at + count);
+        self.remap_after_remove(at, count);
+        indent_redraw_from(&self.collection, at);
+    }
+
     /// Port of `UndoEngine.Undo` + `MainForm.UndoBulkAdd`/`UndoDeleteAt`.
     /// Returns true when an action was applied.
     pub fn undo(&mut self) -> bool {
@@ -1235,20 +1295,7 @@ impl AppState {
             // (a shrunk list is left untouched, not truncated) and does
             // NOT mark dirty.
             UndoActionKind::AddCommands => {
-                let count = Self::serialized_count(&action.commands_str);
-                if count > 0 && action.index + count <= self.collection.len() {
-                    // `DeleteAt` removes the items, then
-                    // `RedrawListViewIndent(index)` — the stored indents
-                    // of the removed rows leave with them.
-                    let removed: Vec<SharedCommand> = (action.index..action.index + count)
-                        .filter_map(|i| self.collection.get(i).cloned())
-                        .collect();
-                    indent_note_remove_range(&self.collection, action.index, &removed);
-                    self.collection
-                        .remove_range(action.index, action.index + count);
-                    self.remap_after_remove(action.index, count);
-                    indent_redraw_from(&self.collection, action.index);
-                }
+                self.remove_payload_rows(&action);
             }
             // Undo of a delete = UndoBulkAdd: re-parse + insert at index.
             // C# sets _dirty = true.
@@ -1286,17 +1333,7 @@ impl AppState {
         };
         match action.kind {
             UndoActionKind::DeleteCommands => {
-                let count = Self::serialized_count(&action.commands_str);
-                if count > 0 && action.index + count <= self.collection.len() {
-                    let removed: Vec<SharedCommand> = (action.index..action.index + count)
-                        .filter_map(|i| self.collection.get(i).cloned())
-                        .collect();
-                    indent_note_remove_range(&self.collection, action.index, &removed);
-                    self.collection
-                        .remove_range(action.index, action.index + count);
-                    self.remap_after_remove(action.index, count);
-                    indent_redraw_from(&self.collection, action.index);
-                }
+                self.remove_payload_rows(&action);
             }
             UndoActionKind::AddCommands => {
                 let cmds = Self::deserialize_commands(&action.commands_str);
@@ -4438,6 +4475,68 @@ mod tests {
     }
 
     // ---------- undo edge cases ----------
+
+    #[test]
+    fn undo_of_add_after_move_removes_inserted_row_not_neighbour() {
+        // Move is not undoable, so the logged add index goes stale:
+        // undo must remove the inserted ELSE (now at index 1), not
+        // the innocent DELAY that slid into the logged index 2.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
+        state.set_selection(&[1]);
+        state.set_current_index(Some(1));
+        let _ = state.insert_command("ELSE"); // appended at 2, logged
+        state.set_selection(&[2]);
+        let _ = state.move_selected(-1); // ELSE 2 -> 1
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 1\nELSE\nDELAY : 2\n"
+        );
+        assert!(state.undo());
+        assert_eq!(state.collection().to_lines(), "DELAY : 1\nDELAY : 2\n");
+        // Redo re-inserts at the logged index.
+        assert!(state.redo());
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 1\nDELAY : 2\nELSE\n"
+        );
+    }
+
+    #[test]
+    fn redo_of_delete_after_move_removes_restored_row_not_neighbour() {
+        // Same stale-index hazard on the redo side: the restored
+        // COMMENT was moved after the undo, so redo must delete it
+        // at its new position, not the DELAY at the logged index.
+        let mut state = state_with_commands(&["DELAY : 1", "COMMENT : b", "DELAY : 3"]);
+        state.set_selection(&[1]);
+        state.delete_selected(false);
+        assert!(state.undo());
+        state.set_selection(&[1]);
+        let _ = state.move_selected(1); // COMMENT 1 -> 2
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 1\nDELAY : 3\nCOMMENT : b\n"
+        );
+        assert!(state.redo());
+        assert_eq!(state.collection().to_lines(), "DELAY : 1\nDELAY : 3\n");
+    }
+
+    #[test]
+    fn type_ahead_extended_prefix_stays_on_match() {
+        // Typing "del" must settle on one DELAY row, not ping-pong
+        // between the two on every keystroke; a repeated single
+        // char still cycles.
+        let mut s = state_with_commands(&["DELAY : 1", "COMMENT : x", "DELAY : 2"]);
+        s.set_current_index(Some(0));
+        s.set_selection(&[0]);
+        assert!(s.type_ahead("d"));
+        let landed = s.current_index();
+        assert!(landed == Some(0) || landed == Some(2));
+        assert!(s.type_ahead("e"));
+        assert_eq!(s.current_index(), landed);
+        assert!(s.type_ahead("l"));
+        assert_eq!(s.current_index(), landed);
+        assert_eq!(s.selection(), &[landed.unwrap()]);
+    }
 
     #[test]
     fn undo_redo_tail_truncation() {
