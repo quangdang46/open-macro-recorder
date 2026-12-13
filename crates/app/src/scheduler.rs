@@ -58,8 +58,8 @@
 //!   the wrong cadence. OneTime lines carry a full-date guard
 //!   (cron has no year field, so an unguarded 2099 pick would fire
 //!   next year) and self-delete after firing
-//!   (`; crontab -l | grep -v -F '<marker>' | crontab -` — a
-//!   bare-marker filter, not the `sed` range, so the embedded marker
+//!   (`; crontab -l | grep -vE ': <marker>$' | crontab -` — an
+//!   end-anchored filter, not the `sed` range, so the embedded marker
 //!   text cannot cut the range short), since a date-specific
 //!   cron line would otherwise re-fire every year. Like the Windows
 //!   backend, `apply_all` dedups through the `scheduled.applied.json`
@@ -110,9 +110,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use chrono::{
-    DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, Timelike, Utc,
-};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
 use openrecorder_engine as eng;
@@ -576,7 +574,26 @@ impl ScheduledMacros {
         // list), so there is no C# upsert semantics to contradict.
         let new_task_name = task_name(entry);
         match self.all.iter().position(|e| task_name(e) == new_task_name) {
-            Some(i) => self.all[i] = entry.clone(),
+            Some(i) => {
+                self.all[i] = entry.clone();
+                // Drop any further duplicates of the same task name
+                // (hand-edited store, or one written before the upsert
+                // key became the task name): a stale duplicate left
+                // behind differs from the applied-spec marker, so the
+                // next `apply_all` would re-apply the OLD schedule
+                // over this fresh registration on every startup.
+                let mut seen = false;
+                self.all.retain(|e| {
+                    if task_name(e) != new_task_name {
+                        return true;
+                    }
+                    if seen {
+                        return false;
+                    }
+                    seen = true;
+                    true
+                });
+            }
             None => self.all.push(entry.clone()),
         }
         if let Err(e) = self.save() {
@@ -660,7 +677,21 @@ impl ScheduledMacros {
     /// Once-task stays fired. A OneTime whose pick is still in the
     /// future produces a byte-identical spec and is unaffected.
     pub fn apply_all(&self, env: &SchedulerEnv) {
-        for m in &self.all {
+        for (i, m) in self.all.iter().enumerate() {
+            // Duplicate task-name entries already on disk (hand-edited
+            // store, or one predating the task-name upsert key): only
+            // the LAST may apply. Applying every duplicate flip-flops
+            // the applied-spec marker, so each startup re-installs
+            // them all and the stale earlier entry ends up winning
+            // over a fresh re-registration. `register` drops
+            // duplicates outright; this keeps a not-yet-re-registered
+            // store consistent until then.
+            if self.all[i + 1..]
+                .iter()
+                .any(|later| task_name(later) == task_name(m))
+            {
+                continue;
+            }
             if !self.apply_all_gate(m, env) {
                 continue;
             }
@@ -702,9 +733,9 @@ impl ScheduledMacros {
                 // recording `Applied` + the dedup marker here masked
                 // the failure forever (APP-3). No marker => retried
                 // on the next `apply_all`/startup.
-                None => ApplyOutcome::Failed(
-                    "schtasks /create status unknown; will retry".to_string(),
-                ),
+                None => {
+                    ApplyOutcome::Failed("schtasks /create status unknown; will retry".to_string())
+                }
             }
         } else if cfg!(target_os = "linux") {
             match self.write_crontab(m, hh, mm, env) {
@@ -723,9 +754,9 @@ impl ScheduledMacros {
                 // Status unknown: same APP-3 masking fix as the
                 // schtasks arm — fail without recording the dedup
                 // marker so the next `apply_all` retries.
-                Ok(None) => ApplyOutcome::Failed(
-                    "crontab install status unknown; will retry".to_string(),
-                ),
+                Ok(None) => {
+                    ApplyOutcome::Failed("crontab install status unknown; will retry".to_string())
+                }
                 Ok(Some(true)) => {
                     self.record_cron_marker(m, env);
                     ApplyOutcome::Applied
@@ -1022,13 +1053,39 @@ fn cron_spec_key(m: &ScheduledMacro, exe: &str) -> String {
 
 // ---------------- Linux: crontab ----------------
 
-/// Marker-safe task name for the cron block delimiters: only
-/// `[A-Za-z0-9._-]` survive, everything else becomes `_`. The raw
-/// task name can contain spaces, slashes (legal in Unix filenames)
-/// and shell/`sed`-regex metacharacters, none of which may appear in
-/// a `sed '/.../,/.../d'` address or a crontab comment token — and a
+/// Marker-safe task name for the cron block delimiters. The raw task
+/// name can contain spaces, slashes (legal in Unix filenames) and
+/// shell/`sed`-regex metacharacters, none of which may appear in a
+/// `sed '/.../,/.../d'` address or a crontab comment token — and a
 /// newline in a crafted file name must never split the block.
+///
+/// The encoding is INJECTIVE: `[A-Za-z0-9.-]` survive verbatim, `_`
+/// doubles to `__`, and every other char becomes `_u<hex>_`. The
+/// previous many-to-one sanitize (everything unsafe -> `_`) made
+/// `a b.mcr`, `a_b.mcr` and `a+b.mcr` share one marker, so
+/// installing or removing one schedule deleted the other's crontab
+/// block while the applied-spec sidecar still claimed both were
+/// installed — the overwritten schedule silently never fired again.
+/// [`cron_block_delete_exprs`] also deletes the legacy marker's
+/// block so existing installs migrate instead of orphaning.
 pub fn cron_marker(m: &ScheduledMacro) -> String {
+    let mut out = String::new();
+    for c in task_name(m).chars() {
+        if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+            out.push(c);
+        } else if c == '_' {
+            out.push_str("__");
+        } else {
+            out.push_str(&format!("_u{:x}_", c as u32));
+        }
+    }
+    out
+}
+
+/// The pre-injective-encoding marker (everything outside
+/// `[A-Za-z0-9._-]` collapsed to `_`), kept only so upsert/remove
+/// can delete a block installed by an older build.
+fn cron_marker_legacy(m: &ScheduledMacro) -> String {
     task_name(m)
         .chars()
         .map(|c| {
@@ -1039,6 +1096,35 @@ pub fn cron_marker(m: &ScheduledMacro) -> String {
             }
         })
         .collect()
+}
+
+/// Escape a marker for a `sed`/`grep -E` pattern: the marker charset
+/// is `[A-Za-z0-9._-]`, of which only `.` is a regex metacharacter
+/// outside a bracket expression — unescaped it would match any char,
+/// so `a.mcr`'s delete pattern also matched `aXmcr`'s block.
+fn cron_marker_pattern(marker: &str) -> String {
+    marker.replace('.', "\\.")
+}
+
+/// `sed` range-delete expressions removing `m`'s crontab block —
+/// both the current marker and the legacy one (migration). Patterns
+/// are end-anchored (`$`): unanchored, a marker that is a prefix of
+/// another entry's marker matched that entry's begin line and the
+/// range delete ate blocks in between.
+fn cron_block_delete_exprs(m: &ScheduledMacro) -> String {
+    let mut markers = vec![cron_marker(m)];
+    let legacy = cron_marker_legacy(m);
+    if legacy != markers[0] {
+        markers.push(legacy);
+    }
+    markers
+        .iter()
+        .map(|marker| {
+            let pat = cron_marker_pattern(marker);
+            format!("-e '/# openrecorder-begin: {pat}$/,/# openrecorder-end: {pat}$/d'")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The cron schedule fields (`minute hour dom month dow`) for `m` —
@@ -1168,15 +1254,18 @@ pub fn cron_schedule_exprs(m: &ScheduledMacro, hh: i32, mm: i32) -> Result<Vec<S
 /// The `\%` escapes are crontab-level: cron turns `\%` into the
 /// literal `%` the shell's `date` format needs.
 ///
-/// The self-deletion is a bare-marker `grep -v -F`, NOT the `sed
-/// '/begin/,/end/d'` range the upsert/remove scripts use: the cron
-/// line itself would contain the `# openrecorder-end:` text, and
-/// `sed` would treat that embedded text as the range end — deleting
-/// only through the cron line and orphaning the real end marker
-/// (caught by the stub-crontab fire simulation). A OneTime block is
-/// exactly three lines and every one contains the bare marker (begin
-/// line, end line, and this line via the removal command itself), so
-/// the fixed-string filter removes the whole block and nothing else.
+/// The self-deletion is an end-anchored `grep -vE ': <marker>$'`,
+/// NOT the `sed '/begin/,/end/d'` range the upsert/remove scripts
+/// use: the cron line itself would contain the `# openrecorder-end:`
+/// text, and `sed` would treat that embedded text as the range end —
+/// deleting only through the cron line and orphaning the real end
+/// marker (caught by the stub-crontab fire simulation). A OneTime
+/// block is exactly three lines and every one ENDS with
+/// `: <marker>` (begin line, end line, and this line via its
+/// trailing shell comment), so the anchored filter removes the
+/// whole block and nothing else. The earlier bare-marker
+/// `grep -v -F` also deleted any other block whose marker merely
+/// CONTAINED this one as a substring.
 fn cron_command(m: &ScheduledMacro, exe: &str, marker: &str) -> String {
     // crontab(5): an unescaped `%` in the command is turned into a
     // newline by cron itself (the rest becomes the command's stdin),
@@ -1191,12 +1280,14 @@ fn cron_command(m: &ScheduledMacro, exe: &str, marker: &str) -> String {
         format!(
             "[ \"$(date +\\%Y-\\%m-\\%d-\\%H-\\%M)\" = \
              \"{:04}-{:02}-{:02}-{:02}-{:02}\" ] && \
-             {{ {base} ; crontab -l 2>/dev/null | grep -v -F '{marker}' | crontab -; }}",
+             {{ {base} ; crontab -l 2>/dev/null | grep -vE ': {}$' | crontab -; }} \
+             # openrecorder-onetime: {marker}",
             start.year(),
             start.month(),
             start.day(),
             start.hour(),
-            start.minute()
+            start.minute(),
+            cron_marker_pattern(marker)
         )
     } else {
         base
@@ -1239,7 +1330,8 @@ pub fn cron_upsert_script(
     lines.push(format!("# openrecorder-end: {marker}"));
     let quoted: Vec<String> = lines.iter().map(|l| sh_single_quote(l)).collect();
     Ok(format!(
-        "(crontab -l 2>/dev/null | sed '/# openrecorder-begin: {marker}/,/# openrecorder-end: {marker}/d'; printf '%s\\n' {}) | crontab -",
+        "(crontab -l 2>/dev/null | sed {}; printf '%s\\n' {}) | crontab -",
+        cron_block_delete_exprs(m),
         quoted.join(" ")
     ))
 }
@@ -1249,9 +1341,9 @@ pub fn cron_upsert_script(
 /// into `crontab -`. Installing an empty crontab when the block was
 /// the only entry is harmless (Vixie cron treats it as "no crontab").
 pub fn cron_remove_script(m: &ScheduledMacro) -> String {
-    let marker = cron_marker(m);
     format!(
-        "crontab -l 2>/dev/null | sed '/# openrecorder-begin: {marker}/,/# openrecorder-end: {marker}/d' | crontab -"
+        "crontab -l 2>/dev/null | sed {} | crontab -",
+        cron_block_delete_exprs(m)
     )
 }
 
@@ -3011,7 +3103,10 @@ mod tests {
     #[test]
     fn cron_marker_sanitizes_task_name() {
         let m = file_entry("/tmp/my macro (1).mcr", Frequency::Daily);
-        assert_eq!(cron_marker(&m), "my_macro__1_.mcr_-_Macro");
+        assert_eq!(
+            cron_marker(&m),
+            "my_u20_macro_u20__u28_1_u29_.mcr_u20_-_u20_Macro"
+        );
     }
 
     #[test]
@@ -3021,10 +3116,15 @@ mod tests {
         // would fire (and self-delete) next June, decades early.
         let m = entry(Frequency::OneTime);
         assert_eq!(
-            cron_command(&m, "/usr/local/bin/openrecorder", "test.mcr_-_Macro"),
+            cron_command(
+                &m,
+                "/usr/local/bin/openrecorder",
+                "test.mcr_u20_-_u20_Macro"
+            ),
             "[ \"$(date +\\%Y-\\%m-\\%d-\\%H-\\%M)\" = \"2099-06-10-14-30\" ] && \
              { '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c ; \
-             crontab -l 2>/dev/null | grep -v -F 'test.mcr_-_Macro' | crontab -; }"
+             crontab -l 2>/dev/null | grep -vE ': test\\.mcr_u20_-_u20_Macro$' | crontab -; } \
+             # openrecorder-onetime: test.mcr_u20_-_u20_Macro"
         );
         let m = entry(Frequency::Daily);
         assert_eq!(
@@ -3056,11 +3156,11 @@ mod tests {
         let m = entry(Frequency::Daily);
         let script = cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).unwrap();
         assert!(
-            script.contains("# openrecorder-begin: test.mcr_-_Macro"),
+            script.contains("# openrecorder-begin: test.mcr_u20_-_u20_Macro"),
             "{script}"
         );
         assert!(
-            script.contains("# openrecorder-end: test.mcr_-_Macro"),
+            script.contains("# openrecorder-end: test.mcr_u20_-_u20_Macro"),
             "{script}"
         );
         assert!(script.contains("30 14 * * *"), "{script}");
@@ -3082,6 +3182,184 @@ mod tests {
         let script = cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).unwrap();
         assert!(script.contains("30 14 10 6 *"), "{script}");
         assert_eq!(script.matches("crontab -l").count(), 2, "{script}");
+    }
+
+    #[test]
+    fn cron_marker_is_injective_over_similar_file_names() {
+        // The marker delimits ONE entry's crontab block: two macros
+        // whose names differ only in characters the old sanitize map
+        // collapsed to `_` (space/underscore/`+`/unicode/double-space)
+        // must not share a marker, or installing/removing one
+        // schedule deletes the other's block while the applied-spec
+        // sidecar still claims both are installed.
+        let names = [
+            "/tmp/a b.mcr",
+            "/tmp/a_b.mcr",
+            "/tmp/a+b.mcr",
+            "/tmp/a  b.mcr",
+            "/tmp/caf\u{e9}.mcr",
+            "/tmp/caf_.mcr",
+        ];
+        let markers: Vec<String> = names
+            .iter()
+            .map(|n| cron_marker(&file_entry(n, Frequency::Daily)))
+            .collect();
+        let mut deduped = markers.clone();
+        deduped.sort();
+        deduped.dedup();
+        assert_eq!(deduped.len(), names.len(), "markers collide: {markers:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cron_blocks_for_similar_names_coexist_and_migrate_legacy() {
+        // Functional check with a stub `crontab`: install two
+        // schedules whose names used to sanitize to the same marker,
+        // confirm both blocks coexist, removing one keeps the other,
+        // and a pre-existing legacy-marker block is migrated (not
+        // orphaned) on re-install.
+        let dir = tmpdir("cron_coexist");
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let cron_file = dir.join("crontab.txt");
+        let stub = bin.join("crontab");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = \"-l\" ]; then cat \"$CRON_FILE\" 2>/dev/null || exit 1; else cat > \"$CRON_FILE.tmp\" && mv \"$CRON_FILE.tmp\" \"$CRON_FILE\"; fi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let run_script = |script: &str| {
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let status = std::process::Command::new("sh")
+                .args(["-c", script])
+                .env("PATH", path)
+                .env("CRON_FILE", &cron_file)
+                .status()
+                .unwrap();
+            assert!(status.success(), "script failed: {script}");
+            fs::read_to_string(&cron_file).unwrap_or_default()
+        };
+
+        let a = file_entry("/tmp/a b.mcr", Frequency::Daily);
+        let mut b = file_entry("/tmp/a_b.mcr", Frequency::Daily);
+        b.time = "15:45".into();
+        // Seed a legacy-format block for `a` plus an unrelated line.
+        fs::write(
+            &cron_file,
+            "# unrelated\n30 14 * * * '/bin/true'\n\
+             # openrecorder-begin: a_b.mcr_-_Macro\n\
+             30 14 * * * '/usr/local/bin/openrecorder' '/tmp/a b.mcr' /a /c\n\
+             # openrecorder-end: a_b.mcr_-_Macro\n",
+        )
+        .unwrap();
+
+        let text =
+            run_script(&cron_upsert_script(&a, "/usr/local/bin/openrecorder", 14, 30).unwrap());
+        assert!(text.contains("# unrelated"), "{text}");
+        assert_eq!(text.matches("openrecorder-begin").count(), 1, "{text}");
+        assert!(
+            !text.contains("a_b.mcr_-_Macro"),
+            "legacy block must be migrated, not orphaned: {text}"
+        );
+
+        let text =
+            run_script(&cron_upsert_script(&b, "/usr/local/bin/openrecorder", 15, 45).unwrap());
+        assert_eq!(
+            text.matches("openrecorder-begin").count(),
+            2,
+            "both schedules must coexist: {text}"
+        );
+        assert!(text.contains("'/tmp/a b.mcr'"), "{text}");
+        assert!(text.contains("'/tmp/a_b.mcr'"), "{text}");
+
+        let text = run_script(&cron_remove_script(&a));
+        assert_eq!(text.matches("openrecorder-begin").count(), 1, "{text}");
+        assert!(!text.contains("'/tmp/a b.mcr'"), "{text}");
+        assert!(text.contains("'/tmp/a_b.mcr'"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_drops_duplicate_task_entries() {
+        // A store carrying duplicate task-name entries (hand-edited,
+        // or written before the upsert key became the task name) must
+        // not keep a stale duplicate behind a re-registration: the
+        // duplicate's spec differs from the applied marker, so the
+        // next apply_all would re-apply the OLD schedule over the new
+        // one on every startup.
+        let dir = tmpdir("reg_dup");
+        let path = dir.join("scheduled.json");
+        let mut store = ScheduledMacros::at_path(path);
+        let mut stale = file_entry("/tmp/old/test.mcr", Frequency::Daily);
+        stale.time = "08:00".into();
+        store
+            .all
+            .push(file_entry("/tmp/other.mcr", Frequency::Daily));
+        store.all.push(stale);
+        let mut stale2 = file_entry("/tmp/older/test.mcr", Frequency::Weekly);
+        stale2.time = "07:00".into();
+        store.all.push(stale2);
+
+        let env = test_env(Rec::default(), dir.join("LaunchAgents"));
+        let mut fresh = file_entry("/tmp/new/test.mcr", Frequency::Monthly);
+        fresh.time = "09:30".into();
+        store.register(&fresh, &env);
+
+        let same_task: Vec<_> = store
+            .all
+            .iter()
+            .filter(|e| task_name(e) == task_name(&fresh))
+            .collect();
+        assert_eq!(same_task.len(), 1, "{:?}", store.all);
+        assert_eq!(same_task[0].time, "09:30");
+        assert_eq!(store.all.len(), 2, "unrelated entry kept: {:?}", store.all);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_skips_superseded_duplicate_entries() {
+        // Duplicate task-name entries already on disk: only the last
+        // one may apply. Applying both flip-flops the applied-spec
+        // marker, so every startup re-installs both and the stale
+        // first entry wins over a fresh re-registration.
+        let dir = tmpdir("apply_all_dup");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+        let fa = dir.join("a").join("test.mcr");
+        let fb = dir.join("b").join("test.mcr");
+        fs::write(&fa, "DELAY : 1\n").unwrap();
+        fs::write(&fb, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let mut stale = file_entry(&fa.to_string_lossy(), Frequency::Daily);
+        stale.time = "08:00".into();
+        let mut fresh = file_entry(&fb.to_string_lossy(), Frequency::Daily);
+        fresh.time = "09:30".into();
+        store.all.push(stale);
+        store.all.push(fresh);
+
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 1, "only the last duplicate applies");
+        assert!(rec.calls()[0].1.contains("30 9 * * *"), "{:?}", rec.calls());
+        // Second startup: marker already covers the winner and the
+        // superseded entry stays skipped — no flip-flop re-installs.
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 1, "no flip-flop on later startups");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "linux")]
@@ -3171,7 +3449,7 @@ mod tests {
         assert_eq!(calls[1].0, "sh");
         assert!(
             calls[1].1.contains(
-                "crontab -l 2>/dev/null | sed '/# openrecorder-begin: test.mcr_-_Macro/,/# openrecorder-end: test.mcr_-_Macro/d' | crontab -"
+                r"crontab -l 2>/dev/null | sed -e '/# openrecorder-begin: test\.mcr_u20_-_u20_Macro$/,/# openrecorder-end: test\.mcr_u20_-_u20_Macro$/d' -e '/# openrecorder-begin: test\.mcr_-_Macro$/,/# openrecorder-end: test\.mcr_-_Macro$/d' | crontab -"
             ),
             "{}",
             calls[1].1
