@@ -179,6 +179,14 @@ export component WinDateTimePicker inherits Rectangle {
     // `edit-text` via `sync-edit-text`) or restores `edit-text` itself.
     callback commit-edit(string);
 
+    /// Commit the typed buffer now (host OK path: the dialog's
+    /// DialogKeyScope captures Enter before `accepted` can fire).
+    public function commit-typed() {
+        if (edit-input.has-focus) {
+            root.commit-edit(root.edit-text);
+        }
+    }
+
     function sync-edit-text() {
         if (!edit-input.has-focus) {
             root.edit-text = root.display-text;
@@ -205,6 +213,27 @@ export component WinDateTimePicker inherits Rectangle {
         // Enter commits like the desktop UI' validation-on-leave; focus loss
         // commits too (clicking the dropdown button or tabbing away).
         accepted => { root.commit-edit(root.edit-text); }
+        accessible-role: combobox;
+        accessible-value: root.display-text;
+        accessible-expandable: true;
+        accessible-expanded: root.popup-open;
+        accessible-enabled: root.enabled;
+        // Alt+Down / F4 opens the calendar, Esc closes it — the
+        // desktop UI DateTimePicker keyboard contract. Rejecting leaves
+        // normal text editing untouched.
+        key-pressed(event) => {
+            if (root.enabled && event.text == Key.Escape && root.popup-open) {
+                root.popup-open = false;
+                return accept;
+            }
+            if (root.enabled && !root.popup-open
+                && ((event.text == Key.DownArrow && event.modifiers.alt)
+                    || event.text == Key.F4)) {
+                root.popup-open = true;
+                return accept;
+            }
+            reject
+        }
         changed has-focus => {
             if (edit-input.has-focus) {
                 root.edit-text = root.display-text;

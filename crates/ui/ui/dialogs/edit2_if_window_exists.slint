@@ -37,6 +37,10 @@ export component EditIfWindowExistsForm inherits EditDialogBase {
     dlg-keys := DialogKeyScope {
         width: 100%;
         height: 100%;
+        // Capture runs outermost-first: an open dropdown /
+        // focused button owns Enter, not the AcceptButton.
+        enter-commits: !windows-combo.open && !btn-refresh.has-focus;
+        esc-cancels: !windows-combo.open;
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
     Text {
@@ -73,7 +77,7 @@ export component EditIfWindowExistsForm inherits EditDialogBase {
     }
 
     // btnRefresh "refresh" @417,132 75x22 (C# height 22)
-    DlgButton {
+    btn-refresh := DlgButton {
         x: 417px;
         y: 132px;
         width: 75px;

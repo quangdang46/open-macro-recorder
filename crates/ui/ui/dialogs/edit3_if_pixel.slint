@@ -43,6 +43,9 @@ export component EditIfPixelForm inherits EditDialogBase {
     dlg-keys := DialogKeyScope {
         width: 100%;
         height: 100%;
+        // Capture runs outermost-first: an open dropdown /
+        // focused button owns Enter, not the AcceptButton.
+        enter-commits: !btn-capture.has-focus;
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
         key-pressed(event) => {
@@ -129,7 +132,7 @@ export component EditIfPixelForm inherits EditDialogBase {
     }
 
     // btnCaptureColor "Capture..." @269,113 97x23
-    DlgButton {
+    btn-capture := DlgButton {
         x: 269px;
         y: 113px;
         width: 97px;

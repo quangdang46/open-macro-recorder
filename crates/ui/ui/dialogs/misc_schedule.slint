@@ -75,7 +75,17 @@ export component ScheduleForm inherits DialogWindow {
         y: 0px;
         width: 100%;
         height: parent.height;
-        ok => { root.ok(); }
+        // Capture runs outermost-first: an open dropdown /
+        // focused button owns Enter, not the AcceptButton.
+        enter-commits: !btn-ok.has-focus && !btn-cancel.has-focus && !link-open-task-schedulter.has-focus && !root.cal-popup-open;
+        esc-cancels: !root.cal-popup-open;
+        // Commit a typed-but-uncommitted date first: Enter in the
+        // picker field is captured here before its `accepted` fires,
+        // so OK would otherwise read the pre-edit value.
+        ok => {
+            date-picker.commit-typed();
+            root.ok();
+        }
         cancel => { root.cancel(); }
     Text {
         x: 12px;
@@ -102,7 +112,7 @@ export component ScheduleForm inherits DialogWindow {
         default-button: true;
         clicked => { root.ok(); }
     }
-    DlgButton {
+    btn-cancel := DlgButton {
         x: 338px;
         y: 215px;
         width: 75px;
@@ -235,7 +245,7 @@ export component ScheduleForm inherits DialogWindow {
         height: 100%;
         clicked => { root.cal-popup-open = false; }
     }
-    WinDateTimePicker {
+    date-picker := WinDateTimePicker {
         x: 242px;
         y: 74px;
         width: 149px;
@@ -255,7 +265,7 @@ export component ScheduleForm inherits DialogWindow {
 
     // linkLabel1 "Open task schedulter..." (12,219) — sic typo verbatim.
     // C# TabIndex 7: last focusable control on the form.
-    WinLink {
+    link-open-task-schedulter := WinLink {
         x: 12px;
         y: 219px;
         width: 117px;

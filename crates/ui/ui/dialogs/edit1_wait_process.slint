@@ -38,6 +38,10 @@ export component EditWaitProcessForm inherits EditDialogBase {
     dlg-keys := DialogKeyScope {
         width: 100%;
         height: 100%;
+        // Capture runs outermost-first: an open dropdown /
+        // focused button owns Enter, not the AcceptButton.
+        enter-commits: !processes-combo.open && !btn-refresh.has-focus;
+        esc-cancels: !processes-combo.open;
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
     grp := GroupBoxPanel {
@@ -98,7 +102,7 @@ export component EditWaitProcessForm inherits EditDialogBase {
     }
 
     // btnRefresh "refresh" @417,164 75x23 (TabIndex 24)
-    DlgButton {
+    btn-refresh := DlgButton {
         x: 417px;
         y: 164px;
         width: 75px;

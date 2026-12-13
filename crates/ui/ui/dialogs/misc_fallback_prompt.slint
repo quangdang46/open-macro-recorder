@@ -46,6 +46,9 @@ export component FallbackPromptForm inherits DialogWindow {
         y: 0px;
         width: 100%;
         height: parent.height;
+        // Capture runs outermost-first: an open dropdown /
+        // focused button owns Enter, not the AcceptButton.
+        enter-commits: !btn-yes.has-focus && !btn-no.has-focus && !btn-cancel.has-focus;
         // Enter = default button (Button1: OK / Yes / file OK).
         ok => { root.answered(root.mode == 1 || root.mode == 2 ? 1 : 0); }
         cancel => {
@@ -78,7 +81,7 @@ export component FallbackPromptForm inherits DialogWindow {
         // Button row, bottom-right, 75x23 with 6px gaps (DlgButton
         // metrics). Positions are computed from the mode's button
         // count so the row stays right-aligned.
-        DlgButton {
+        btn-yes := DlgButton {
             x: parent.width - 12px - 75px
                 - (root.mode == 2 ? 162px : root.mode == 0 ? 0px : 81px);
             y: root.client-height - 35px;
@@ -90,7 +93,7 @@ export component FallbackPromptForm inherits DialogWindow {
                 root.answered(root.mode == 1 || root.mode == 2 ? 1 : 0);
             }
         }
-        DlgButton {
+        btn-no := DlgButton {
             x: parent.width - 12px - 75px - (root.mode == 2 ? 81px : 0px);
             y: root.client-height - 35px;
             width: 75px;
@@ -99,7 +102,7 @@ export component FallbackPromptForm inherits DialogWindow {
             visible: root.mode != 0;
             clicked => { root.answered(root.mode == 3 ? 3 : 2); }
         }
-        DlgButton {
+        btn-cancel := DlgButton {
             x: parent.width - 12px - 75px;
             y: root.client-height - 35px;
             width: 75px;

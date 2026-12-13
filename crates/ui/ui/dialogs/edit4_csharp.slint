@@ -55,7 +55,7 @@ export component EditCSharpForm inherits DialogWindow {
         height: 100%;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
-        enter-commits: !code-edit.input-has-focus;
+        enter-commits: !code-edit.input-has-focus && !btn-ok.has-focus && !btn-cancel.has-focus;
     Text {
         x: 12px;
         y: 9px;
@@ -71,7 +71,7 @@ export component EditCSharpForm inherits DialogWindow {
     // btnOk / btnCancel anchored Bottom|Right (AnchorStyles 10): the
     // C# right margins are 93px (OK) and 12px (Cancel) measured from
     // the 756-wide client, so both x AND y follow resizes.
-    DlgButton {
+    btn-ok := DlgButton {
         x: parent.width - 168px;
         y: parent.height - 35px;
         width: 75px;
@@ -79,7 +79,7 @@ export component EditCSharpForm inherits DialogWindow {
         text: "OK";
         clicked => { root.ok(); }
     }
-    DlgButton {
+    btn-cancel := DlgButton {
         x: parent.width - 87px;
         y: parent.height - 35px;
         width: 75px;

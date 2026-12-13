@@ -24,6 +24,9 @@ export component EditPlayMacroForm inherits EditDialogBase {
     dlg-keys := DialogKeyScope {
         width: 100%;
         height: 100%;
+        // Capture runs outermost-first: an open dropdown /
+        // focused button owns Enter, not the AcceptButton.
+        enter-commits: !btn-browse.has-focus;
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
     Text {
@@ -42,7 +45,7 @@ export component EditPlayMacroForm inherits EditDialogBase {
 
     // btnBrowse at (416,137,75x23) — opens OpenFileDialog
     // "Macro files (*.mcr)|*.mcr|All files (*.*)|*.*".
-    DlgButton {
+    btn-browse := DlgButton {
         x: 416px;
         y: 137px;
         width: 75px;

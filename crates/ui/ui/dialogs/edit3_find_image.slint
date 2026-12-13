@@ -41,6 +41,9 @@ export component EditFindImageForm inherits EditDialogBase {
     dlg-keys := DialogKeyScope {
         width: 100%;
         height: 100%;
+        // Capture runs outermost-first: an open dropdown /
+        // focused button owns Enter, not the AcceptButton.
+        enter-commits: !capture-btn.has-focus && !btn-capture.has-focus;
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
     Text {
@@ -215,7 +218,7 @@ export component EditFindImageForm inherits EditDialogBase {
         max-value: 100000;
         enabled: root.specific-region;
     }
-    DlgButton {
+    btn-capture := DlgButton {
         x: 358px;
         y: 272px;
         width: 75px;

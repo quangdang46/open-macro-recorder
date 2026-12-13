@@ -5841,4 +5841,80 @@ mod tests {
         assert!(!dotnet_has_extension(Path::new("foo")));
         assert!(!dotnet_has_extension(Path::new("dir.name/foo")));
     }
+
+    /// Keyboard/focus audit: Slint `capture-key-pressed` runs
+    /// outermost-first, so a dialog's `DialogKeyScope` sees Enter/Esc
+    /// BEFORE the focused descendant. Every descendant that owns those
+    /// keys — an open `EditableCombo` dropdown (Enter picks, Esc closes
+    /// the dropdown), a focused `DlgButton`/`WinLink`/`QuestionLink`
+    /// (Enter activates the focused control, not the AcceptButton) —
+    /// must therefore gate the scope via `enter-commits`/`esc-cancels`,
+    /// or Enter commits the dialog with the pre-dropdown value and Esc
+    /// cancels the whole dialog. No headless Slint harness exists here,
+    /// so this pins the `.slint` wiring the Xvfb probe exercised
+    /// end-to-end (EditGotoForm combo: Down/Down/Enter committed the old
+    /// label; Down/Esc cancelled the dialog).
+    #[test]
+    fn dialog_key_scope_gates_descendant_enter_esc_owners() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/dialogs");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.ends_with(".slint")
+                || name == "misc_widgets.slint"
+                || name == "win_datetime_picker.slint"
+            {
+                continue;
+            }
+            let slint = std::fs::read_to_string(&path).unwrap();
+            for line in slint.lines() {
+                let line = line.trim();
+                for comp in ["EditableCombo", "DlgButton", "WinLink", "QuestionLink"] {
+                    if !line.contains(&format!("{comp} {{")) {
+                        continue;
+                    }
+                    let id = line
+                        .split(":=")
+                        .next()
+                        .filter(|_| line.contains(":="))
+                        .map(|s| s.trim())
+                        .unwrap_or("");
+                    assert!(
+                        !id.is_empty() && !id.contains(' '),
+                        "{name}: {comp} needs an id so DialogKeyScope can gate on it: {line}"
+                    );
+                    if comp == "EditableCombo" {
+                        assert!(
+                            slint.contains(&format!("{id}.open")),
+                            "{name}: enter-commits/esc-cancels must gate on {id}.open"
+                        );
+                    } else {
+                        assert!(
+                            slint.contains(&format!("{id}.has-focus")),
+                            "{name}: enter-commits must gate on {id}.has-focus"
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 50, "scan found only {checked} gated controls");
+
+        // The scope itself must honour the Esc gate, and the two
+        // key-only windows must take focus on open (no focus item =
+        // F2/Esc delivered to nobody).
+        let base = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/edit_dialog_base.slint"),
+        )
+        .unwrap();
+        assert!(base.contains("esc-cancels"), "DialogKeyScope esc-cancels gate");
+        for f in ["misc_color_picker.slint", "misc_image_overlay.slint"] {
+            let slint = std::fs::read_to_string(dir.join(f)).unwrap();
+            assert!(
+                slint.contains("key-scope.focus()"),
+                "{f}: key scope must grab focus on open"
+            );
+        }
+    }
 }

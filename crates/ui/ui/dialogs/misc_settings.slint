@@ -150,6 +150,9 @@ export component SettingsForm inherits DialogWindow {
         y: 0px;
         width: 100%;
         height: parent.height;
+        // Capture runs outermost-first: an open dropdown /
+        // focused button owns Enter, not the AcceptButton.
+        enter-commits: !btn-ok.has-focus && !btn-cancel.has-focus && !link-more-info.has-focus;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         // Any focused HotkeyControl: bare Enter stores the chord first,
@@ -179,7 +182,7 @@ export component SettingsForm inherits DialogWindow {
         default-button: true;
         clicked => { root.ok(); }
     }
-    DlgButton {
+    btn-cancel := DlgButton {
         x: 412px;
         y: 342px;
         width: 75px;
@@ -419,7 +422,7 @@ export component SettingsForm inherits DialogWindow {
                     checked <=> root.record-mouse-offsets;
                     enabled: root.enable-mouse-rec;
                 }
-                WinLink {
+                link-more-info := WinLink {
                     x: 174px;
                     y: 32px;
                     width: 60px;

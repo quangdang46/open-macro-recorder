@@ -142,9 +142,24 @@ export component WinKeyScope inherits FocusScope {
     /// AcceptButton logic like the specified behaviour.
     in property <bool> enter-activates: false;
 
+    // Space press latched until release: activation happens on
+    // key-UP like the desktop UI `ButtonBase` (holding Space must not
+    // auto-repeat-toggle a CheckBox or repeat-click a Button), and a
+    // release after focus moved away must not activate the new control.
+    private property <bool> space-down: false;
+    changed has-focus => {
+        if (!root.has-focus) {
+            root.space-down = false;
+        }
+    }
+
     capture-key-pressed(event) => {
-        if (root.enabled && event.text == Key.Space) {
-            root.space-pressed();
+        // Bare Space only — `ButtonBase` matches exact `Keys.Space`,
+        // so Ctrl/Alt/Shift+Space fall through untouched.
+        if (root.enabled && event.text == Key.Space
+            && !event.modifiers.control && !event.modifiers.alt
+            && !event.modifiers.shift && !event.modifiers.meta) {
+            root.space-down = true;
             return accept;
         }
         // Bare Enter on a button: the desktop UI keyData == Keys.Return with no
@@ -173,6 +188,15 @@ export component WinKeyScope inherits FocusScope {
                 root.arrow-next();
                 return accept;
             }
+        }
+        reject
+    }
+
+    capture-key-released(event) => {
+        if (root.enabled && root.space-down && event.text == Key.Space) {
+            root.space-down = false;
+            root.space-pressed();
+            return accept;
         }
         reject
     }
@@ -218,6 +242,10 @@ export component DlgButton inherits Rectangle {
         width: 100%;
         height: 100%;
         enabled: root.enabled;
+        accessible-role: button;
+        accessible-label: root.text;
+        accessible-enabled: root.enabled;
+        accessible-action-default => { root.clicked(); }
         // the desktop UI: Enter activates the FOCUSED Button (its Click), so a
         // focused Cancel button cancels instead of firing AcceptButton.
         enter-activates: true;
@@ -332,6 +360,7 @@ export component DlgEdit inherits Rectangle {
         vertical-alignment: root.single-line ? center : top;
         selection-background-color: #3e89f3;
         selection-foreground-color: #ffffff;
+        accessible-read-only: root.read-only;
     }
 
     // Vertical scrollbar — the desktop UI ScrollBars.Vertical: drawn only when
@@ -435,6 +464,11 @@ export component DlgCheckBox inherits Rectangle {
         width: 100%;
         height: 100%;
         enabled: root.enabled;
+        accessible-role: checkbox;
+        accessible-label: root.text;
+        accessible-checkable: true;
+        accessible-checked: root.checked;
+        accessible-enabled: root.enabled;
         space-pressed => {
             if (root.enabled) {
                 root.checked = !root.checked;
@@ -530,6 +564,11 @@ export component DlgRadioButton inherits Rectangle {
         width: 100%;
         height: 100%;
         enabled: root.enabled;
+        accessible-role: radio-button;
+        accessible-label: root.text;
+        accessible-checkable: true;
+        accessible-checked: root.checked;
+        accessible-enabled: root.enabled;
         focus-on-tab-navigation: root.tab-stop;
         arrow-nav: true;
         space-pressed => { root.clicked(); }
@@ -625,10 +664,12 @@ export component EditableCombo inherits Rectangle {
     border-width: 1px;
     border-color: root.enabled ? #7a7a7a : #a0a0a0;
 
-    // FocusScope wraps the text field so its capture-key-pressed runs
-    // BEFORE the dialog's DialogKeyScope (capture order is innermost
-    // first): an open dropdown owns Esc/Enter/arrows, matching the desktop UI
-    // where the ComboBox consumes them before the form's
+    // FocusScope wraps the text field for capture-key-pressed.
+    // Capture runs OUTERMOST-first, so the dialog's DialogKeyScope
+    // sees Enter/Esc before this scope: dialogs must gate it with
+    // `enter-commits: !combo.open` / `esc-cancels: !combo.open` for an
+    // open dropdown to own Esc/Enter/arrows like the desktop UI, where
+    // the ComboBox consumes them before the form's
     // ProcessDialogKey/AcceptButton logic.
     kb-scope := FocusScope {
         // x:0px required — Slint auto-centers width-set elements lacking
@@ -699,6 +740,12 @@ export component EditableCombo inherits Rectangle {
             vertical-alignment: center;
             selection-background-color: #3e89f3;
             selection-foreground-color: #ffffff;
+            accessible-role: combobox;
+            accessible-value: root.text;
+            accessible-expandable: true;
+            accessible-expanded: root.open;
+            accessible-enabled: root.enabled;
+            accessible-read-only: root.read-only;
 
             // the desktop UI closes the dropdown when focus leaves the ComboBox.
             changed has-focus => {
@@ -912,6 +959,12 @@ export component QuestionLink inherits Rectangle {
         width: 100%;
         height: 100%;
         enabled: root.enabled;
+        accessible-role: button;
+        accessible-label: "Help";
+        accessible-enabled: root.enabled;
+        accessible-action-default => { root.clicked(); }
+        // LinkLabel activates on Enter as well as Space.
+        enter-activates: true;
         space-pressed => { root.clicked(); }
 
         link-text := Text {
@@ -972,9 +1025,13 @@ export component QuestionLink inherits Rectangle {
 ///
 /// Wrap a dialog's whole content in this scope (it must be an ancestor of
 /// the focused field for key events to reach it). `capture-key-pressed`
-/// runs before the focused item sees the key, so a focused single-line
-/// TextInput cannot swallow Return through its `accepted` callback and a
-/// multiline editor never sees Enter at all unless the dialog opts in.
+/// runs outermost-first, before the focused item sees the key, so a
+/// focused single-line TextInput cannot swallow Return through its
+/// `accepted` callback and a multiline editor never sees Enter at all
+/// unless the dialog opts in. The flip side: descendants that own
+/// Enter/Esc themselves (open combo dropdown, focused button/link,
+/// calendar popup) must gate this scope via `enter-commits` /
+/// `esc-cancels`, or the dialog commits/cancels before they see the key.
 ///
 /// `enter-commits` must be `false` (or bound to "no multiline editor is
 /// focused") on dialogs whose multiline text box should keep Enter for
@@ -990,6 +1047,10 @@ export component DialogKeyScope inherits FocusScope {
     // focusable programmatically and on click for Enter/Escape handling).
     focus-on-tab-navigation: false;
     in property <bool> enter-commits: true;
+    /// False while a descendant owns Escape (an open combo/calendar
+    /// dropdown): capture runs outermost-first, so without this gate
+    /// Esc cancels the whole dialog instead of closing the dropdown.
+    in property <bool> esc-cancels: true;
     /// True while a `HotkeyControl` descendant has keyboard focus.
     /// the desktop UI order is `HotkeyControl_KeyDown` (stores the chord)
     /// BEFORE `ProcessDialogKey` fires the AcceptButton — so a bare
@@ -1012,7 +1073,7 @@ export component DialogKeyScope inherits FocusScope {
         // shows "Shift + Invalid key") instead of cancelling. `meta` is
         // NOT excluded: Win is not a `Keys` modifier, so Win+Esc still
         // hits keyData == Escape -> CancelButton.
-        if (event.text == Key.Escape
+        if (event.text == Key.Escape && root.esc-cancels
             && !event.modifiers.control && !event.modifiers.alt
             && !event.modifiers.shift) {
             root.cancel();

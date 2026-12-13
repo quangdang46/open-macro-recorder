@@ -30,6 +30,9 @@ export component EditIfFileExistsForm inherits EditDialogBase {
     dlg-keys := DialogKeyScope {
         width: 100%;
         height: 100%;
+        // Capture runs outermost-first: an open dropdown /
+        // focused button owns Enter, not the AcceptButton.
+        enter-commits: !btn-browse.has-focus;
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
     Text {
@@ -43,7 +46,7 @@ export component EditIfFileExistsForm inherits EditDialogBase {
         width: 395px;
         text <=> root.path-text;
     }
-    DlgButton {
+    btn-browse := DlgButton {
         x: 417px;
         y: 147px;
         width: 75px;

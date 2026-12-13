@@ -34,6 +34,9 @@ export component ExceptionForm inherits DialogWindow {
         y: 0px;
         width: 100%;
         height: parent.height;
+        // Capture runs outermost-first: an open dropdown /
+        // focused button owns Enter, not the AcceptButton.
+        enter-commits: !btn-copy-error-details-to-clipboard.has-focus && !btn-close.has-focus;
         ok => { root.closed(); }
         // No `cancel` binding: C# sets only AcceptButton=btnClose with
         // no CancelButton, so Esc is a no-op in the desktop UI.
@@ -54,7 +57,7 @@ export component ExceptionForm inherits DialogWindow {
         text <=> root.exception-text;
     }
     // btnCopy (351,298,199x23).
-    DlgButton {
+    btn-copy-error-details-to-clipboard := DlgButton {
         x: 351px;
         y: 298px;
         width: 199px;
@@ -64,7 +67,7 @@ export component ExceptionForm inherits DialogWindow {
         clicked => { root.copy-details(); }
     }
     // btnClose (556,298,75x23), AcceptButton.
-    DlgButton {
+    btn-close := DlgButton {
         x: 556px;
         y: 298px;
         width: 75px;

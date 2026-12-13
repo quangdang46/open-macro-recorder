@@ -50,6 +50,9 @@ export component TrialForm inherits DialogWindow {
         y: 0px;
         width: 100%;
         height: parent.height;
+        // Capture runs outermost-first: an open dropdown /
+        // focused button owns Enter, not the AcceptButton.
+        enter-commits: !btn-evaluate.has-focus && !btn-see-pricing-buy.has-focus && !btn-register.has-focus;
 
     // lblTitle (15,9) — hidden when an expired caption is shown.
     Text {
@@ -97,7 +100,7 @@ export component TrialForm inherits DialogWindow {
     }
     // btnPurchase (164,62,124x23): C# Text "See pricing && buy" renders
     // as "See pricing & buy" (the desktop UI && escape); bold on trial-expired.
-    DlgButton {
+    btn-see-pricing-buy := DlgButton {
         x: 164px;
         y: 62px;
         width: 124px;
@@ -144,7 +147,7 @@ export component TrialForm inherits DialogWindow {
             text <=> root.serial;
         }
         // btnRegister (191,73,75x23).
-        DlgButton {
+        btn-register := DlgButton {
             x: 191px;
             y: 73px;
             width: 75px;

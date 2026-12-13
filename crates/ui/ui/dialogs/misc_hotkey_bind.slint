@@ -58,6 +58,9 @@ export component HotkeyBindDialog inherits DialogWindow {
         y: 0px;
         width: 100%;
         height: parent.height;
+        // Capture runs outermost-first: an open dropdown /
+        // focused button owns Enter, not the AcceptButton.
+        enter-commits: !btn-close.has-focus;
         ok => { root.closed(); }
         // No `cancel` binding: C# sets only AcceptButton=close with no
         // CancelButton, so Esc is a no-op.
@@ -144,7 +147,7 @@ export component HotkeyBindDialog inherits DialogWindow {
     }
 
     // btnClose bottom-right (anchored BR in the desktop UI).
-    DlgButton {
+    btn-close := DlgButton {
         x: parent.width - 87px;
         y: parent.height - 38px;
         width: 75px;

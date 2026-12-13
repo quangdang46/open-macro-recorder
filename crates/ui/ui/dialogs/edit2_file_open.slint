@@ -31,6 +31,9 @@ export component EditFileOpenForm inherits EditDialogBase {
     dlg-keys := DialogKeyScope {
         width: 100%;
         height: 100%;
+        // Capture runs outermost-first: an open dropdown /
+        // focused button owns Enter, not the AcceptButton.
+        enter-commits: !btn-browse.has-focus && !btn-test-launch.has-focus;
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
     Text {
@@ -48,7 +51,7 @@ export component EditFileOpenForm inherits EditDialogBase {
     }
 
     // btnBrowse "browse..." @417,95 75x23
-    DlgButton {
+    btn-browse := DlgButton {
         x: 417px;
         y: 95px;
         width: 75px;
@@ -76,7 +79,7 @@ export component EditFileOpenForm inherits EditDialogBase {
     }
 
     // btnTest "Test launch" @15,340 75x23 (TabIndex 8, before cbRunAsAdmin)
-    DlgButton {
+    btn-test-launch := DlgButton {
         x: 15px;
         y: 340px;
         width: 75px;

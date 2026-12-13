@@ -39,6 +39,9 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
         y: 0px;
         width: 100%;
         height: parent.height;
+        // Capture runs outermost-first: an open dropdown /
+        // focused button owns Enter, not the AcceptButton.
+        enter-commits: !btn-ok.has-focus && !btn-cancel.has-focus;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
     Text {
@@ -105,7 +108,7 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
     }
 
     // btnOk (141,233,75x23); btnCancel (222,233,75x23).
-    DlgButton {
+    btn-ok := DlgButton {
         x: 141px;
         y: 233px;
         width: 75px;
@@ -115,7 +118,7 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
         default-button: true;
         clicked => { root.ok(); }
     }
-    DlgButton {
+    btn-cancel := DlgButton {
         x: 222px;
         y: 233px;
         width: 75px;

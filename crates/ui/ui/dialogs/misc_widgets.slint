@@ -114,6 +114,12 @@ export component WinSpinInt inherits Rectangle {
         }
 
         field := TextInput {
+            accessible-role: spinbox;
+            accessible-value: root.text;
+            accessible-value-minimum: root.min-value;
+            accessible-value-maximum: root.max-value;
+            accessible-value-step: 1;
+            accessible-enabled: root.enabled;
             x: 3px;
             y: 0px;
             width: parent.width - 22px;
@@ -246,6 +252,11 @@ export component WinCheckBox inherits Rectangle {
         width: 100%;
         height: 100%;
         enabled: root.enabled;
+        accessible-role: checkbox;
+        accessible-label: root.text;
+        accessible-checkable: true;
+        accessible-checked: root.checked;
+        accessible-enabled: root.enabled;
         space-pressed => {
             if (root.enabled) {
                 root.checked = !root.checked;
@@ -346,6 +357,11 @@ export component WinRadioML inherits Rectangle {
         width: 100%;
         height: 100%;
         enabled: root.enabled;
+        accessible-role: radio-button;
+        accessible-label: root.text;
+        accessible-checkable: true;
+        accessible-checked: root.checked;
+        accessible-enabled: root.enabled;
         focus-on-tab-navigation: root.tab-stop;
         arrow-nav: true;
         space-pressed => { root.clicked(); }
@@ -413,6 +429,12 @@ export component WinLink inherits Rectangle {
         width: 100%;
         height: 100%;
         enabled: root.enabled;
+        accessible-role: button;
+        accessible-label: root.text;
+        accessible-enabled: root.enabled;
+        accessible-action-default => { root.clicked-link(); }
+        // LinkLabel activates on Enter as well as Space.
+        enter-activates: true;
         space-pressed => { root.clicked-link(); }
 
         link-text := Text {
@@ -507,6 +529,18 @@ export component WinTrackBar inherits Rectangle {
         width: 100%;
         height: 100%;
         enabled: root.enabled;
+        accessible-role: slider;
+        accessible-value: root.value.to-string-unlocalized();
+        accessible-value-minimum: root.minimum;
+        accessible-value-maximum: root.maximum;
+        accessible-value-step: 1;
+        accessible-enabled: root.enabled;
+        accessible-action-increment => {
+            root.value = Math.min(root.maximum, root.value + 1);
+        }
+        accessible-action-decrement => {
+            root.value = Math.max(root.minimum, root.value - 1);
+        }
 
         capture-key-pressed(event) => {
             if (event.text == Key.LeftArrow || event.text == Key.DownArrow) {

@@ -32,6 +32,10 @@ export component EditKeyboardForm inherits EditDialogBase {
     dlg-keys := DialogKeyScope {
         width: 100%;
         height: 100%;
+        // Capture runs outermost-first: an open dropdown /
+        // focused button owns Enter, not the AcceptButton.
+        enter-commits: !event-combo.open && !keys-combo.open;
+        esc-cancels: !event-combo.open && !keys-combo.open;
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
     Text {

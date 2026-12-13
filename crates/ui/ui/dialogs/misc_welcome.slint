@@ -68,7 +68,7 @@ export component WelcomeForm inherits DialogWindow {
         // (enter-activates). Everywhere else Enter stays the dialog's
         // ok() no-op — WelcomeForm has no AcceptButton
         //.
-        enter-commits: !list-kb.has-focus && !rec-kb.has-focus;
+        enter-commits: !list-kb.has-focus && !rec-kb.has-focus && !btn-close.has-focus;
         cancel => { root.closed(); }
     rec-btn := Rectangle {
         x: 12px;
@@ -261,7 +261,7 @@ export component WelcomeForm inherits DialogWindow {
 
     // btnClose at (299,102,75x23), Anchor=10 (Bottom|Right): 87px from
     // right, 35px from bottom. CancelButton.
-    DlgButton {
+    btn-close := DlgButton {
         x: root.width - 87px;
         y: root.client-height - 35px;
         width: 75px;

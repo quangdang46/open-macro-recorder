@@ -44,6 +44,9 @@ export component UpdateFailForm inherits DialogWindow {
         y: 0px;
         width: 100%;
         height: parent.height;
+        // Capture runs outermost-first: an open dropdown /
+        // focused button owns Enter, not the AcceptButton.
+        enter-commits: !btn-ok.has-focus;
         ok => { root.ok(); }
     Text {
         x: 12px;
@@ -145,7 +148,7 @@ export component UpdateFailForm inherits DialogWindow {
     }
 
     // btnOK (387,307,75x23).
-    DlgButton {
+    btn-ok := DlgButton {
         x: 387px;
         y: 307px;
         width: 75px;
