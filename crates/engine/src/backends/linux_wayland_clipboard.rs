@@ -194,6 +194,7 @@ impl PortalClipboard {
             // Another owner, but it offers no text format.
             return Ok(None);
         }
+        let owner_known = mime_types.is_some();
         let mut last_err = None;
         for mime in candidates {
             match self.selection_read(mime) {
@@ -201,10 +202,19 @@ impl PortalClipboard {
                 Err(e) => last_err = Some(e),
             }
         }
-        // Every candidate failed: empty clipboard, owner vanished,
-        // or the session lost clipboard access. Report the last
-        // error so the caller can warn once instead of pretending
-        // the clipboard is simply empty.
+        if !owner_known {
+            // No owner signal seen yet and the probe reads failed:
+            // the ordinary explanation is an empty clipboard (no
+            // selection owner at all), not a broken session.
+            // Report "no text" so the caller reads `Some("")` like
+            // the other backends instead of warning that the
+            // clipboard is unavailable on first use.
+            return Ok(None);
+        }
+        // A known text owner whose read failed: owner vanished
+        // mid-read or the session lost clipboard access. Report
+        // the last error so the caller can warn once instead of
+        // pretending the clipboard is simply empty.
         Err(last_err.unwrap_or_else(|| "portal SelectionRead failed".to_owned()))
     }
 

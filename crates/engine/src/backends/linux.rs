@@ -300,7 +300,11 @@ impl LinuxHost {
     /// why the inner result is wrapped in `Ok` for `with_portal`.
     fn portal_clipboard_get_text(&self) -> Option<String> {
         match self.with_portal(|p| Ok::<_, String>(p.clipboard_get_text())) {
-            Some(Ok(text)) => text,
+            // `Ok(None)` = session works, clipboard simply has no
+            // text selection: empty-but-readable `Some("")` like
+            // the other backends, so snapshot/restore round-trips
+            // the empty state instead of leaking typed text.
+            Some(Ok(text)) => Some(text.unwrap_or_default()),
             Some(Err(e)) => {
                 warn_clipboard_once(&e);
                 None
@@ -3085,7 +3089,16 @@ impl PlatformHost for LinuxHost {
         if portal_enabled() {
             return self.portal_clipboard_get_text();
         }
-        self.with_clipboard(|c| c.get_text().ok()).flatten()
+        // Empty-but-readable, like the Windows/macOS backends (and
+        // the mock): no selection owner, a cleared clipboard, or a
+        // non-text selection reads as `Some("")`, never `None` —
+        // `None` is reserved for "no clipboard backend at all"
+        // (`with_clipboard` failing to create one). Returning `None`
+        // for an empty clipboard made the TYPE TEXT snapshot
+        // `Text(None)`, whose restore is a no-op, so the typed text
+        // stayed in the clipboard after the dance instead of the
+        // prior empty state being restored.
+        self.with_clipboard(|c| c.get_text().unwrap_or_default())
     }
     fn clipboard_set_text(&self, text: &str) {
         if portal_enabled() {
@@ -4209,6 +4222,16 @@ mod tests {
             Some("openrecorder-linux-test")
         );
         host.clipboard_clear();
+        // Empty-but-readable like Windows/macOS: a cleared (or
+        // ownerless) clipboard reads `Some("")`, never `None` —
+        // otherwise the TYPE TEXT snapshot is `Text(None)`, its
+        // restore no-ops, and the typed text leaks into the
+        // clipboard instead of the empty state coming back.
+        assert_eq!(host.clipboard_get_text().as_deref(), Some(""));
+        let snap = crate::clipboard::snapshot_all(&host);
+        host.clipboard_set_text("typed-secret");
+        crate::clipboard::restore(snap, &host);
+        assert_eq!(host.clipboard_get_text().as_deref(), Some(""));
         // Injection calls must not panic/error out the host.
         host.send_key(0x41, KeyboardEventType::KeyPress);
         host.send_mouse_button(MouseEventCodes::Click, 0);
