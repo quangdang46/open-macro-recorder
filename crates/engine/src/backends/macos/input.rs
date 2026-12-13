@@ -207,6 +207,7 @@ pub fn vk_to_mac_keycode(vk: i32) -> Option<u16> {
         0x28 => 0x7D, // Down
         0x2E => 0x75, // VK_DELETE (Del) -> kVK_ForwardDelete
         0x14 => 0x39, // CapsLock
+        0x0C => 0x47, // VK_CLEAR -> kVK_ANSI_KeypadClear
         0x13 => 0x72, // VK_PAUSE -> kVK_Help
         // Digits 0-9 (VK 0x30..=0x39).
         0x30 => 0x1D,
@@ -352,6 +353,7 @@ pub fn mac_keycode_to_vk(keycode: u16) -> Option<i32> {
         0x4E => 0x6D, // kVK_ANSI_KeypadMinus -> VK_SUBTRACT
         0x4B => 0x6F, // kVK_ANSI_KeypadDivide -> VK_DIVIDE
         0x41 => 0x6E, // kVK_ANSI_KeypadDecimal -> VK_DECIMAL
+        0x47 => 0x0C, // kVK_ANSI_KeypadClear -> VK_CLEAR
         0x4C => 0x0D, // kVK_ANSI_KeypadEnter -> VK_RETURN (no distinct VK)
         // Letters.
         0x00 => 0x41, // A
@@ -779,6 +781,7 @@ mod tests {
         assert_eq!(vk_to_mac_keycode(0x0D), Some(0x24)); // Enter
         assert_eq!(vk_to_mac_keycode(0x1B), Some(0x35)); // Esc
         assert_eq!(vk_to_mac_keycode(0x08), Some(0x33)); // Backspace
+        assert_eq!(vk_to_mac_keycode(0x0C), Some(0x47)); // Clear -> kVK_ANSI_KeypadClear
     }
 
     #[test]

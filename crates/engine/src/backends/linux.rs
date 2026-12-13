@@ -110,6 +110,11 @@ pub struct LinuxHost {
     /// capture again. Outer `None` = not tried yet.
     portal_capture: Mutex<Option<PortalCaptureSlot>>,
     last_injected_ms: AtomicI64,
+    /// Keysym the current VK_RMENU press went out as (X11 path), so
+    /// the matching release targets the same physical key even if
+    /// the layout changes mid-chord — resolving AltGr vs Alt_R
+    /// independently on down and up could leave one of them stuck.
+    rmenu_down_keysym: Mutex<Option<u32>>,
 }
 
 impl LinuxHost {
@@ -126,6 +131,7 @@ impl LinuxHost {
             portal_hotkeys: Mutex::new(None),
             portal_capture: Mutex::new(None),
             last_injected_ms: AtomicI64::new(0),
+            rmenu_down_keysym: Mutex::new(None),
         }
     }
 
@@ -1732,7 +1738,11 @@ fn vk_to_key(vk: i32) -> Option<Key> {
         0x26 => Key::UpArrow,
         0x27 => Key::RightArrow,
         0x28 => Key::DownArrow,
-        0x2C => Key::PrintScr, // VK_SNAPSHOT
+        0x29 => Key::Other(0xFF60), // VK_SELECT -> Select keysym
+        0x2A => Key::PrintScr,      // VK_PRINT (same keysym as Snapshot)
+        0x2B => Key::Other(0xFF62), // VK_EXECUTE -> Execute keysym
+        0x2C => Key::PrintScr,      // VK_SNAPSHOT
+        0x2F => Key::Other(0xFF6A), // VK_HELP -> Help keysym
         0x2D => Key::Insert,
         0x2E => Key::Delete,
         0x30..=0x39 => Key::Unicode(char::from_digit((vk - 0x30) as u32, 10)?),
@@ -1978,7 +1988,10 @@ fn keysym_to_vk(ks: u32) -> Option<i32> {
         0xFF52 => 0x26,                                 // Up
         0xFF53 => 0x27,                                 // Right
         0xFF54 => 0x28,                                 // Down
-        0xFF61 => 0x2C,                                 // Print
+        0xFF60 => 0x29,                                 // Select
+        0xFF61 => 0x2C,                                 // Print (canonical: Snapshot)
+        0xFF62 => 0x2B,                                 // Execute
+        0xFF6A => 0x2F,                                 // Help
         0xFF13 => 0x13,                                 // Pause
         0xFF14 => 0x91,                                 // Scroll_Lock
         0xFF7F => 0x90,                                 // Num_Lock
@@ -2068,7 +2081,11 @@ fn vk_to_keysym(vk: i32) -> Option<u32> {
         0x26 => 0xFF52,
         0x27 => 0xFF53,
         0x28 => 0xFF54,
+        0x29 => 0xFF60, // VK_SELECT
+        0x2A => 0xFF61, // VK_PRINT
+        0x2B => 0xFF62, // VK_EXECUTE
         0x2C => 0xFF61,
+        0x2F => 0xFF6A, // VK_HELP
         0x13 => 0xFF13,
         0x91 => 0xFF14,
         0x90 => 0xFF7F,
@@ -2185,6 +2202,12 @@ struct Keymap {
     min_keycode: u8,
     vk_by_keycode: Vec<Option<i32>>,
     keycode_by_keysym: std::collections::HashMap<u32, u8>,
+    /// First keysym of the evdev RALT keycode (108), when in range —
+    /// tells a real AltGr layout (ISO_Level3_Shift there) from a
+    /// US-style one (Alt_R there); see `rmenu_keysym`.
+    ralt_first_keysym: Option<u32>,
+    /// Keycodes in the Mod1 (Alt) modifier map.
+    mod1_keycodes: Vec<u8>,
 }
 
 /// VK for one keycode's keysym chunk: the first keysym that maps.
@@ -2194,6 +2217,41 @@ struct Keymap {
 /// (dead-key-first international layouts, keypad variants).
 fn vk_for_keysym_chunk(chunk: &[u32]) -> Option<i32> {
     chunk.iter().copied().find_map(keysym_to_vk)
+}
+
+/// Keysym to inject for VK_RMENU (right Alt) for the live layout.
+/// On international layouts the right-Alt keycode carries
+/// `ISO_Level3_Shift` (AltGr) instead of `Alt_R`: injecting `Alt_R`
+/// there binds a spare keycode that is in no modifier map, so the
+/// level-3 shift never engages and every recorded AltGr chord
+/// (AltGr+E for the euro sign) plays back as the plain key. The
+/// reverse mistake is just as real: a US keymap still contains an
+/// `ISO_Level3_Shift` on the virtual LVL3 keycode, so "prefer
+/// level3 whenever present" would turn US right-Alt into a level-3
+/// shift and break Alt shortcuts. Decide from the RALT keycode's
+/// own identity first (evdev 108); off-evdev keycode sets fall back
+/// to whether a real `Alt_R` sits in the Mod1 map.
+fn rmenu_keysym(ralt_first_keysym: Option<u32>, alt_r_in_mod1: bool, has_level3: bool) -> u32 {
+    match ralt_first_keysym {
+        Some(0xFE03) => 0xFE03, // ISO_Level3_Shift (AltGr)
+        Some(0xFFEA) => 0xFFEA, // Alt_R
+        _ if alt_r_in_mod1 => 0xFFEA,
+        _ if has_level3 => 0xFE03,
+        _ => 0xFFEA,
+    }
+}
+
+/// Resolve [`rmenu_keysym`] against the live X11 keymap. Falls back
+/// to `Alt_R` when the display/keymap cannot be read (enigo will
+/// no-op or bind a spare keycode exactly as before).
+fn resolve_rmenu_keysym() -> u32 {
+    let Ok((conn, _)) = RustConnection::connect(None) else {
+        return 0xFFEA;
+    };
+    match fetch_keymap(&conn) {
+        Some(keymap) => keymap.rmenu_keysym(),
+        None => 0xFFEA,
+    }
 }
 
 fn fetch_keymap(conn: &RustConnection) -> Option<Keymap> {
@@ -2223,10 +2281,33 @@ fn fetch_keymap(conn: &RustConnection) -> Option<Keymap> {
             }
         }
     }
+    // evdev RALT = keycode 108; its first keysym identifies the
+    // layout family for `rmenu_keysym`. Mod1 keycodes come from the
+    // modifier map (8 groups: Shift, Lock, Control, Mod1..Mod5).
+    let ralt_first_keysym = usize::from(108u8.checked_sub(min).unwrap_or(u8::MAX))
+        .checked_mul(per)
+        .and_then(|i| reply.keysyms.get(i).copied())
+        .filter(|&ks| ks != 0);
+    let mod1_keycodes = conn
+        .get_modifier_mapping()
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| {
+            let per_mod = usize::from(reply.keycodes_per_modifier());
+            reply
+                .keycodes
+                .chunks(per_mod.max(1))
+                .nth(3) // Mod1
+                .map(|group| group.iter().copied().filter(|&kc| kc != 0).collect())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
     Some(Keymap {
         min_keycode: min,
         vk_by_keycode,
         keycode_by_keysym,
+        ralt_first_keysym,
+        mod1_keycodes,
     })
 }
 
@@ -2237,7 +2318,27 @@ impl Keymap {
             .checked_sub(usize::from(self.min_keycode))?;
         self.vk_by_keycode.get(idx).copied().flatten()
     }
+    /// Keysym this layout's right-Alt key carries — see the free
+    /// [`rmenu_keysym`] for the decision rules.
+    fn rmenu_keysym(&self) -> u32 {
+        let alt_r_in_mod1 = self
+            .keycode_by_keysym
+            .get(&0xFFEA)
+            .is_some_and(|kc| self.mod1_keycodes.contains(kc));
+        rmenu_keysym(
+            self.ralt_first_keysym,
+            alt_r_in_mod1,
+            self.keycode_by_keysym.contains_key(&0xFE03),
+        )
+    }
     fn keycode_for_vk(&self, vk: i32) -> Option<u8> {
+        if vk == 0xA5 {
+            // VK_RMENU: grab the key this layout actually has
+            // (AltGr vs Alt_R — see `rmenu_keysym`).
+            if let Some(kc) = self.keycode_by_keysym.get(&self.rmenu_keysym()) {
+                return Some(*kc);
+            }
+        }
         self.keycode_by_keysym.get(&vk_to_keysym(vk)?).copied()
     }
 }
@@ -3373,6 +3474,28 @@ impl PlatformHost for LinuxHost {
         let Some(key) = vk_to_key(vk) else {
             return;
         };
+        // VK_RMENU must go out as the keysym this layout's right-Alt
+        // key actually carries (AltGr vs Alt_R — see `rmenu_keysym`),
+        // resolved against the live keymap on press and paired on
+        // release so a mid-chord layout switch cannot stick a key.
+        let key = if vk == 0xA5 {
+            let mut down = self
+                .rmenu_down_keysym
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let ks = match event {
+                KeyboardEventType::KeyUp => down.take().unwrap_or_else(resolve_rmenu_keysym),
+                KeyboardEventType::KeyDown => {
+                    let ks = resolve_rmenu_keysym();
+                    *down = Some(ks);
+                    ks
+                }
+                KeyboardEventType::KeyPress => resolve_rmenu_keysym(),
+            };
+            Key::Other(ks)
+        } else {
+            key
+        };
         self.stamp_injected();
         let direction = match event {
             KeyboardEventType::KeyDown => Direction::Press,
@@ -4499,6 +4622,35 @@ mod tests {
         assert_eq!(vk_for_keysym_chunk(&[0x3C, 0x3E]), Some(0xE2));
         assert_eq!(vk_to_keysym(0xE2), Some(0x3C));
         assert!(vk_to_key(0xE2).is_some());
+        // Select/Print/Execute/Help are selectable in the keyboard
+        // dialog (KEY_NAMES) — they must inject on Linux, not no-op.
+        for (vk, ks) in [
+            (0x29, 0xFF60),
+            (0x2A, 0xFF61),
+            (0x2B, 0xFF62),
+            (0x2F, 0xFF6A),
+        ] {
+            assert_eq!(vk_to_keysym(vk), Some(ks), "vk {vk:#x}");
+            assert!(vk_to_key(vk).is_some(), "vk {vk:#x}");
+            if vk != 0x2A {
+                // Print shares the Print keysym with Snapshot; recording
+                // canonicalizes it to Snapshot (0x2C), injection is what
+                // must not no-op.
+                assert_eq!(keysym_to_vk(ks), Some(vk), "keysym {ks:#x}");
+            }
+        }
+        // VK_RMENU injection keysym follows the layout. The RALT
+        // keycode's own identity wins: AltGr layouts put
+        // ISO_Level3_Shift there, US layouts Alt_R — even though a
+        // US keymap also contains ISO_Level3_Shift on the virtual
+        // LVL3 keycode (preferring it would break US Alt shortcuts).
+        assert_eq!(rmenu_keysym(Some(0xFE03), false, true), 0xFE03);
+        assert_eq!(rmenu_keysym(Some(0xFFEA), true, true), 0xFFEA);
+        // Off-evdev keycodes: a real Alt_R in Mod1 means US-style;
+        // no Alt_R but a level3 keysym means AltGr.
+        assert_eq!(rmenu_keysym(None, true, true), 0xFFEA);
+        assert_eq!(rmenu_keysym(None, false, true), 0xFE03);
+        assert_eq!(rmenu_keysym(None, false, false), 0xFFEA);
         assert_eq!(keysym_to_vk(0x21), None); // '!' shifted: base key wins
         assert_eq!(keysym_to_vk(0), None); // NoSymbol
                                            // Media VKs round-trip through their XF86 keysyms (portal
