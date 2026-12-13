@@ -833,7 +833,7 @@ mod tests {
 
         // Insert a plain COMMENT after IF (num = 1): fresh item, then
         // the insert rule gives it prev(0) + 1 (prev is IF); no redraw.
-        let comment = Arc::new(Mutex::new(CommentCommand { text: "n".into() }));
+        let comment: SharedCommand = Arc::new(Mutex::new(CommentCommand { text: "n".into() }));
         indent_note_insert(&coll, 1, std::slice::from_ref(&comment));
         coll.insert_at(1, comment);
         indent_apply_insert_rule(&coll, 1, Some(1), false);
@@ -865,7 +865,7 @@ mod tests {
         // Insert END IF after IF (num = 1): the rule sets it to
         // prev(0) + 1, then the flow-type redraw from 1 recomputes the
         // tail from the stored indent of row 0.
-        let endif = Arc::new(Mutex::new(EndIfCommand));
+        let endif: SharedCommand = Arc::new(Mutex::new(EndIfCommand));
         indent_note_insert(&coll, 1, std::slice::from_ref(&endif));
         coll.insert_at(1, endif);
         indent_apply_insert_rule(&coll, 1, Some(1), true);

@@ -91,3 +91,16 @@ objc2 = "0.6"
 # requirement).
 [profile.release]
 strip = true
+
+# BUILD-1: the generated-only Slint crates are hundreds of thousands of
+# lines of machine-generated code; debuginfo for them is useless for
+# debugging and pushes rustc over the memory cap of small machines
+# (cargo test codegen OOM-killed at ~5.7 GB RSS with debuginfo=2).
+# Compile them without debuginfo in dev/test builds. This changes no
+# codegen or behaviour, only the debug sections of dev artifacts.
+[profile.dev.package.openrecorder-ui-main-widgets]
+debug = 0
+[profile.dev.package.openrecorder-ui-edit-widgets]
+debug = 0
+[profile.dev.package.openrecorder-ui-misc-widgets]
+debug = 0

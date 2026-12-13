@@ -2260,8 +2260,13 @@ mod tests {
     #[test]
     fn headless_host_process_names_is_empty() {
         // Unsupported backends return an empty list (the specified would list
-        // real processes; the Windows backend fills this in).
+        // real processes; the Windows backend fills this in). Linux is the
+        // exception: the headless host deliberately scans /proc there, so
+        // IF PROCESS EXISTS / WAIT FOR PROCESS work without a display.
         let host = HeadlessHost::new();
+        #[cfg(target_os = "linux")]
+        assert!(!host.process_names().is_empty());
+        #[cfg(not(target_os = "linux"))]
         assert!(host.process_names().is_empty());
         assert!(host.window_titles().is_empty());
     }
