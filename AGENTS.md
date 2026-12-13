@@ -27,8 +27,10 @@ cargo build -p openrecorder-engine -p openrecorder-app
 # Tests
 cargo test -p openrecorder-engine -p openrecorder-app
 
-# Full app including the GUI (needs a machine with more than 8 GB of RAM;
-# the Slint UI crate is memory-hungry to compile)
+# Full app including the GUI. The generated Slint code is split across
+# the ui-*-widgets crates, so this builds within ~6 GB of RAM; on
+# memory-tight machines use `-j1` — parallel rustc invocations on the
+# widget crates thrash.
 cargo build --workspace
 ```
 

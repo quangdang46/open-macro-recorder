@@ -55,6 +55,7 @@ pub use linux::{
 pub use linux_wayland_capture::{PortalScreenCaptureState, PortalScreenCaptureStatus};
 #[cfg(target_os = "linux")]
 pub use linux_wayland_clipboard::PortalClipboardStatus;
+#[cfg(target_os = "linux")]
 pub use linux_wayland_input_capture::{PortalCaptureState, PortalCaptureStatus};
 #[cfg(target_os = "macos")]
 pub use macos::{

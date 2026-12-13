@@ -2092,7 +2092,9 @@ mod tests {
             )),
             "{entries:?}"
         );
-        assert_eq!(client.status().state, PortalCaptureState::Enabled);
+        // The fake portal logs Enable before the client thread has
+        // necessarily flipped its state — wait, don't race it.
+        wait_state(&client, PortalCaptureState::Enabled);
         assert_eq!(client.status().capabilities, CAP_KEYBOARD | CAP_POINTER);
         // Restore token persisted 0600.
         assert_eq!(
