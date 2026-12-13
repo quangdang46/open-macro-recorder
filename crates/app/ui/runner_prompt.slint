@@ -181,13 +181,14 @@ export component RunnerPromptDialog inherits Window {
     }
 }
 
-// PromptLoopAnchor — invisible 1x1 window that keeps the Slint event loop
+// PromptLoopAnchor — 1x1 window that keeps the Slint event loop
 // alive for the prompt-only path (`hideplaybox=1` compiled exes still
 // show prompts in C# even though the PlaybackForm strip is hidden).
-// The Rust side shows then immediately hides it (`window().hide()` —
-// `visible` can't be set on the root Window); it exists only so
-// `run_event_loop` has a window and the repeated drain timer keeps
-// firing.
+// The Rust side shows it and deliberately does NOT hide it:
+// `window().hide()` releases the keepalive, and the first answered
+// prompt's hide would then quit the loop (later prompts would
+// auto-answer unseen). It exists only so `run_event_loop` has a
+// window and the repeated drain timer keeps firing.
 export component PromptLoopAnchor inherits Window {
     width: 1px;
     height: 1px;

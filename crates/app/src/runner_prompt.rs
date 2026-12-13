@@ -642,12 +642,18 @@ pub(crate) fn run_prompt_only_loop(
     events: Arc<Mutex<mpsc::Receiver<PlaybackEvent>>>,
 ) -> Option<Arc<AtomicBool>> {
     // The anchor keeps `run_event_loop` alive with zero real windows —
-    // without it Slint may exit immediately on some backends.
+    // without it Slint may exit immediately on some backends. It must
+    // stay SHOWN: `Window::hide()` releases the keepalive `show()`
+    // acquired, so hiding the anchor left the count at zero and the
+    // first answered prompt dialog's own hide quit the loop — every
+    // later prompt silently auto-answered instead of appearing
+    // (verified under Xvfb with a show/hide probe). The 1x1 anchor
+    // stays visible, same trade-off as the ui crate's keepalive anchor
+    // on Linux.
     let anchor = PromptLoopAnchor::new().ok()?;
     if anchor.show().is_err() {
         return None;
     }
-    let _ = anchor.window().hide();
 
     let service = PromptService::new(prompt_rx);
     let finished_seen = Arc::new(AtomicBool::new(false));
