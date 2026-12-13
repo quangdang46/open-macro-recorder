@@ -6832,6 +6832,22 @@ struct MetafileCanvas<'a> {
     /// (empty for closed figures; an EMF+ pen's caps on
     /// a polyline, a GDI geometric pen's on an arc).
     cap_cuts: Vec<MetafileCapCut>,
+    /// Per-end exemption from `cap_cuts` for the stamp
+    /// being plotted: a stamp whose centre lies farther
+    /// along the figure from an endpoint than its own
+    /// corner reach (plus a Default cap's BaseInset)
+    /// cannot be that end segment's overshoot, so where
+    /// the figure returns near the endpoint its body
+    /// paints through the cap's neighbourhood -- the cap
+    /// shapes only its own endpoint (MS-EMFPLUS
+    /// LineCapType). Set by `segment` per stamp and for
+    /// the cap-extension paint; a return within the
+    /// threshold arc length stays trimmed (residual).
+    cap_exempt: [bool; 2],
+    /// The open polyline being stroked under cap cuts:
+    /// its total length and the per-end arc-distance
+    /// thresholds for `cap_exempt`.
+    cap_figure: Option<(f64, f64, f64)>,
 }
 
 /// Source-over blend of a solid EMF+ colour over the
@@ -6912,7 +6928,11 @@ impl MetafileCanvas<'_> {
         if self.join_cuts.iter().any(|cut| cut.cuts(x, y)) {
             return;
         }
-        if self.cap_cuts.iter().any(|cut| cut.cuts(x, y)) {
+        if self
+            .cap_cuts
+            .iter()
+            .any(|cut| cut.cuts(x, y) && !self.cap_exempt[usize::from(!cut.start)])
+        {
             return;
         }
         if alpha < 255 && !self.pen_seen.insert((x, y)) {
@@ -7143,7 +7163,11 @@ impl MetafileCanvas<'_> {
             let x = (x0 + (x1 - x0) * t).round() as i64;
             let y = (y0 + (y1 - y0) * t).round() as i64;
             let distance = start_phase + seg_len * (t0 + (t1 - t0) * t);
+            if let Some((total, start_threshold, end_threshold)) = self.cap_figure {
+                self.cap_exempt = [distance > start_threshold, total - distance > end_threshold];
+            }
             stamp_at(self, x, y, distance);
+            self.cap_exempt = [false, false];
         }
     }
 
@@ -7443,6 +7467,7 @@ impl MetafileCanvas<'_> {
         // whose dash run is off at that end of the figure
         // paints no extension.
         let saved_caps = std::mem::take(&mut self.cap_cuts);
+        let saved_cap_figure = self.cap_figure.take();
         let mut cap_paints: Vec<MetafileCapCut> = Vec::new();
         if !closed && paint.style.miter_limit.is_finite() && !paint.gdi_miter {
             let unit = |p: (i64, i64), q: (i64, i64)| {
@@ -7459,6 +7484,29 @@ impl MetafileCanvas<'_> {
                 .windows(2)
                 .map(|pair| ((pair[1].0 - pair[0].0) as f64).hypot((pair[1].1 - pair[0].1) as f64))
                 .sum();
+            // Arc-distance thresholds past which a stamp
+            // is the returning figure's body, not an end
+            // segment's overshoot (see `cap_exempt`): the
+            // largest stamp's corner reach, a pixel for
+            // the rounded stamp centre, and a Default
+            // cap's BaseInset line shortening.
+            let max_width = match paint.style.tip {
+                Some(tip) => tip.iter().map(|v| v * v).sum::<f64>().sqrt(),
+                None => paint.width as f64,
+            };
+            let threshold = |custom: &Option<MetafileCustomCap>| {
+                max_width * std::f64::consts::FRAC_1_SQRT_2
+                    + 1.0
+                    + match custom {
+                        Some(MetafileCustomCap::Fill(_, inset)) => *inset,
+                        _ => 0.0,
+                    }
+            };
+            self.cap_figure = Some((
+                total,
+                threshold(&paint.style.custom_start),
+                threshold(&paint.style.custom_end),
+            ));
             let ends = [
                 (
                     points[0],
@@ -7533,6 +7581,10 @@ impl MetafileCanvas<'_> {
         if closed {
             self.segment(*points.last().unwrap(), points[0], paint, false, &mut phase);
         }
+        // A cap extension is its own endpoint's shape:
+        // neither end's cut trims it where the two ends
+        // lie near each other.
+        self.cap_exempt = [true, true];
         for cut in cap_paints {
             let reach = cut.reach();
             for y in (cut.endpoint.1 - reach).max(self.cy)
@@ -7561,6 +7613,8 @@ impl MetafileCanvas<'_> {
                 }
             }
         }
+        self.cap_exempt = [false, false];
+        self.cap_figure = saved_cap_figure;
         self.cap_cuts = saved_caps;
         self.join_cuts = saved_cuts;
         Some(())
@@ -8394,6 +8448,8 @@ fn rasterize_metafile_shape(
         pen_seen: HashSet::new(),
         join_cuts: Vec::new(),
         cap_cuts: Vec::new(),
+        cap_exempt: [false, false],
+        cap_figure: None,
     };
     let has_fill = matches!(
         shape.fill,
@@ -29099,7 +29155,8 @@ mod tests {
     /// enumeration stay unsupported and fail cleanly if
     /// used at either end, and a cap shapes only its own
     /// endpoint: a figure looping back past an endpoint's
-    /// tangent plane far from that endpoint still paints
+    /// tangent plane, far from or near that endpoint,
+    /// still paints its returning body
     /// (AC27; caps on an
     /// arc are covered by
     /// `decode_to_rgb24_metafile_emf_plus_pen_arc_caps`
@@ -29268,6 +29325,73 @@ mod tests {
                 px(&img, 6, 9)
             ),
             (red, red, green, green, red, green)
+        );
+        // The same within the cap's neighbourhood: the
+        // figure returns two rows above its flat start
+        // at (8, 6), inside the width-3 stamp bound, and
+        // that segment's body west of x 8 still paints --
+        // the flat cap trims only its own segment's
+        // overshoot below the return segment, (7, 6) and
+        // (7, 7). The flat end at (5, 4) trims (4, 4).
+        let img = draw(
+            0x06,
+            3.0,
+            &dwords(&[0, 0]),
+            &lines(&[(8.0, 6.0), (14.0, 6.0), (14.0, 4.0), (5.0, 4.0)]),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                px(&img, 7, 4),
+                px(&img, 6, 5),
+                px(&img, 5, 4),
+                px(&img, 4, 4),
+                px(&img, 7, 6),
+                px(&img, 7, 7),
+                px(&img, 8, 6)
+            ),
+            (red, red, red, green, green, green, red)
+        );
+        // Mirror at the end: the flat end at (8, 6)
+        // heading west must not trim the first segment's
+        // body at (7, 4), only its own overshoot.
+        let img = draw(
+            0x06,
+            3.0,
+            &dwords(&[0, 0]),
+            &lines(&[(5.0, 4.0), (14.0, 4.0), (14.0, 6.0), (8.0, 6.0)]),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                px(&img, 7, 4),
+                px(&img, 6, 5),
+                px(&img, 4, 4),
+                px(&img, 7, 6),
+                px(&img, 7, 7)
+            ),
+            (red, red, green, green, green)
+        );
+        // A square start cap likewise shapes only its
+        // endpoint: (7, 7) inside the square paints,
+        // (6, 7) past it does not, and the return
+        // segment's body at (7, 4) / (6, 4) paints
+        // although both lie outside the square.
+        let img = draw(
+            0x06,
+            3.0,
+            &dwords(&[1, 0]),
+            &lines(&[(8.0, 6.0), (14.0, 6.0), (14.0, 4.0), (5.0, 4.0)]),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                px(&img, 7, 4),
+                px(&img, 6, 4),
+                px(&img, 7, 7),
+                px(&img, 6, 7)
+            ),
+            (red, red, red, green)
         );
         // Diagonal start cap trimming still reaches the
         // square stamp's corner: width 10 heading
