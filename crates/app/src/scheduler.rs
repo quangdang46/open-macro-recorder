@@ -48,12 +48,16 @@
 //!   (`# openrecorder-begin/end: <task>`), installed via
 //!   `(crontab -l | sed .../d; printf ... ) | crontab -` — the cron
 //!   analogue of the launchd plist / schtasks task. Daily/Weekly/
-//!   Monthly/OneTime map to one cron line; Hourly maps to `*/N`,
-//!   `MM */H`, or an anchored daily line-set when the interval divides
-//!   the 24-hour day. Intervals cron cannot express at all (e.g. every
-//!   70 minutes — neither sub-hour, whole-hour, nor a divisor of 1440)
-//!   report [`ApplyOutcome::Failed`] rather than silently running at
-//!   the wrong cadence. OneTime lines self-delete after firing
+//!   Monthly/OneTime map to one cron line; Hourly maps to an anchored
+//!   daily line-set when the interval divides the 24-hour day (the
+//!   only cadence a daily cron pattern can reproduce exactly —
+//!   `*/7` would bunch at the hour boundary and `MM */5` at
+//!   midnight). Intervals cron cannot express exactly (e.g. every
+//!   7 or 70 minutes, every 5 hours) report
+//!   [`ApplyOutcome::Failed`] rather than silently running at
+//!   the wrong cadence. OneTime lines carry a full-date guard
+//!   (cron has no year field, so an unguarded 2099 pick would fire
+//!   next year) and self-delete after firing
 //!   (`; crontab -l | grep -v -F '<marker>' | crontab -` — a
 //!   bare-marker filter, not the `sed` range, so the embedded marker
 //!   text cannot cut the range short), since a date-specific
@@ -106,7 +110,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, Timelike, Utc};
+use chrono::{
+    DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, Offset, Timelike, Utc,
+};
 use serde::{Deserialize, Serialize};
 
 use openrecorder_engine as eng;
@@ -1046,16 +1052,22 @@ pub fn cron_marker(m: &ScheduledMacro) -> String {
 ///   date+time from [`onetime_start`] (a past pick rolls forward
 ///   like the other backends' run-ASAP-once).
 /// - Hourly: total minutes `T = hours*60 + minutes`, clamped to
-///   1..=1439 like the schtasks `/mo` domain. `T <= 59` becomes
-///   `*/T * * * *`; a whole number of hours becomes `MM */H * * *`
-///   (minute anchored to `mm`); when `T` divides the 1440-minute day
-///   it becomes one line per firing minute-of-day anchored at
-///   `hh:mm` (e.g. every 90 minutes from 14:30 -> 16 lines).
+///   1..=1439 like the schtasks `/mo` domain. The firing set is
+///   anchored at the picked `hh:mm` (the schtasks `StartBoundary`
+///   phase) and repeats daily, which is exact only when `T`
+///   divides the 1440-minute day. Sub-hour divisors of 60 and
+///   whole-hour divisors of 24 collapse to one line with an
+///   explicit minute/hour list (`15,45 * * * *` for every 30
+///   minutes from :45; `30 1,3,5,... * * *` for every 2 hours
+///   from 15:30); other divisors become one line per firing
+///   minute-of-day (e.g. every 90 minutes from 14:30 -> 16 lines).
 ///
-/// `Err` when cron cannot express the interval at all (e.g. every 70
-/// minutes — neither sub-hour, whole-hour, nor a divisor of 1440):
-/// cron has no minute-step past 59 and no multi-day period, so the
-/// caller must fail loudly instead of installing a wrong cadence.
+/// `Err` when `T` does not divide 1440 (e.g. every 7 or 70
+/// minutes, every 5 hours): a daily cron pattern cannot reproduce
+/// that cadence — `*/7` bunches to a 4-minute gap at the hour
+/// boundary, `MM */5` to a 4-hour gap at midnight, and both lose
+/// the picked phase — so the caller must fail loudly instead of
+/// installing a wrong cadence.
 pub fn cron_schedule_exprs(m: &ScheduledMacro, hh: i32, mm: i32) -> Result<Vec<String>, String> {
     let (hh, mm) = (hh.clamp(0, 23), mm.clamp(0, 59));
     match m.frequency {
@@ -1090,11 +1102,39 @@ pub fn cron_schedule_exprs(m: &ScheduledMacro, hh: i32, mm: i32) -> Result<Vec<S
             let total = (i64::from(m.interval_hours.max(0)) * 60
                 + i64::from(m.interval_minutes.max(0)))
             .clamp(1, 1439);
-            if total <= 59 {
-                Ok(vec![format!("*/{total} * * * *")])
+            if 1440 % total != 0 {
+                return Err(format!(
+                    "cron cannot express an every-{total}-minute interval \
+                     exactly (the interval must divide the 24-hour day)"
+                ));
+            }
+            if total == 1 {
+                Ok(vec!["* * * * *".to_string()])
+            } else if total < 60 && 60 % total == 0 {
+                // Anchored minute list: every `total` minutes from
+                // minute `mm` (e.g. 30 from :45 -> :15,:45, not the
+                // `*/30` :00,:30 phase).
+                let first = i64::from(mm) % total;
+                let minutes: Vec<String> = (0..60 / total)
+                    .map(|k| (first + k * total).to_string())
+                    .collect();
+                Ok(vec![format!("{} * * * *", minutes.join(","))])
             } else if total % 60 == 0 {
-                Ok(vec![format!("{mm} */{} * * *", total / 60)])
-            } else if 1440 % total == 0 {
+                // Anchored hour list: every `total/60` hours from
+                // hour `hh` (e.g. 2h from 15:30 -> odd hours, not
+                // the `*/2` even hours). `total` dividing 1440
+                // makes the hour step divide 24, so the set is
+                // daily-exact.
+                let step = total / 60;
+                if step == 1 {
+                    return Ok(vec![format!("{mm} * * * *")]);
+                }
+                let first = i64::from(hh) % step;
+                let hours: Vec<String> = (0..24 / step)
+                    .map(|k| (first + k * step).to_string())
+                    .collect();
+                Ok(vec![format!("{mm} {} * * *", hours.join(","))])
+            } else {
                 // Anchored daily set: every `total` minutes starting
                 // at `hh:mm`, wrapping past midnight (the pattern
                 // repeats daily exactly because `total` divides 1440).
@@ -1106,12 +1146,6 @@ pub fn cron_schedule_exprs(m: &ScheduledMacro, hh: i32, mm: i32) -> Result<Vec<S
                         format!("{} {} * * *", t % 60, t / 60)
                     })
                     .collect())
-            } else {
-                Err(format!(
-                    "cron cannot express an every-{total}-minute interval \
-                     (intervals must be sub-hour, a whole number of hours, \
-                     or divide the 24-hour day)"
-                ))
             }
         }
     }
@@ -1122,11 +1156,17 @@ pub fn cron_schedule_exprs(m: &ScheduledMacro, hh: i32, mm: i32) -> Result<Vec<S
 /// `/tr` use. Both paths are single-quote escaped ([`sh_single_quote`])
 /// so spaces/`$`/backticks cannot break or inject.
 ///
-/// OneTime appends a self-deletion: a date-specific cron line would
-/// otherwise re-fire every year, but the specified behaviour fires once — after
-/// the macro plays, the line removes its own block from the crontab.
-/// (The removal runs even if the exe fails to spawn: "once" still
-/// means once.)
+/// OneTime is wrapped in a full-date guard plus a self-deletion.
+/// Cron has no year field, so the `MM HH DD MM *` line alone would
+/// fire at the NEXT occurrence of that month/day — a pick more
+/// than a year out (the picker allows up to 9998) would run years
+/// early and then self-delete. The guard compares the local
+/// wall-clock `date` stamp (the same clock cron matched on) with
+/// the picked datetime and does nothing in earlier years; the
+/// self-deletion then removes the block after the macro plays
+/// (even if the exe fails to spawn: "once" still means once).
+/// The `\%` escapes are crontab-level: cron turns `\%` into the
+/// literal `%` the shell's `date` format needs.
 ///
 /// The self-deletion is a bare-marker `grep -v -F`, NOT the `sed
 /// '/begin/,/end/d'` range the upsert/remove scripts use: the cron
@@ -1146,7 +1186,18 @@ fn cron_command(m: &ScheduledMacro, exe: &str, marker: &str) -> String {
     let cron_quote = |s: &str| sh_single_quote(s).replace('%', "\\%");
     let base = format!("{} {} /a /c", cron_quote(exe), cron_quote(&m.file));
     if m.frequency == Frequency::OneTime {
-        format!("{base} ; crontab -l 2>/dev/null | grep -v -F '{marker}' | crontab -")
+        let (hh, mm) = parse_time(&m.time);
+        let start = onetime_start(m, hh, mm);
+        format!(
+            "[ \"$(date +\\%Y-\\%m-\\%d-\\%H-\\%M)\" = \
+             \"{:04}-{:02}-{:02}-{:02}-{:02}\" ] && \
+             {{ {base} ; crontab -l 2>/dev/null | grep -v -F '{marker}' | crontab -; }}",
+            start.year(),
+            start.month(),
+            start.day(),
+            start.hour(),
+            start.minute()
+        )
     } else {
         base
     }
@@ -1281,6 +1332,11 @@ fn first_run_parsed(m: &ScheduledMacro) -> Option<NaiveDateTime> {
     // variants .NET also accepts.
     let parsed = DateTime::parse_from_rfc3339(m.first_run.trim())
         .ok()
+        // .NET offsets are bounded to ±14:00 (`DateTimeOffset`
+        // range); chrono accepts up to ±23:59, so a crafted
+        // `+15:00` must fall through to the TryParse-failure
+        // fallback like the suffix parser below, not convert.
+        .filter(|dt| dt.offset().local_minus_utc().abs() <= 14 * 3600)
         .map(|dt| dt.with_timezone(&Local).naive_local())
         .or_else(|| parse_offset_datetime(&m.first_run))
         .or_else(|| parse_naive_first_run(&m.first_run));
@@ -1300,9 +1356,13 @@ fn first_run_parsed(m: &ScheduledMacro) -> Option<NaiveDateTime> {
 /// date-only (midnight); without them a hand-edited store silently
 /// degrades to now+5min.
 fn parse_naive_first_run(s: &str) -> Option<NaiveDateTime> {
+    // `DateTime.TryParse` ignores surrounding whitespace — a
+    // hand-edited `" 2025-06-10T09:15:00 "` must not degrade to
+    // the now+5min fallback.
+    let s = s.trim();
     for fmt in [
         "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S%.f",
         "%Y-%m-%dT%H:%M",
         "%Y-%m-%d %H:%M",
     ] {
@@ -1345,7 +1405,8 @@ fn parse_offset_datetime(s: &str) -> Option<NaiveDateTime> {
                 _ => return None,
             };
             let (hh, mm): (i64, i64) = (hh.parse().ok()?, mm.parse().ok()?);
-            if hh > 23 || mm > 59 {
+            // .NET offset range is ±14:00 at most.
+            if mm > 59 || hh > 14 || (hh == 14 && mm > 0) {
                 return None;
             }
             let secs = hh * 3600 + mm * 60;
@@ -1530,16 +1591,15 @@ fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
         }
         Frequency::Hourly => format!(
             "          <key>StartInterval</key><integer>{}</integer>",
-            // Hand-edited scheduled.json can carry negative intervals;
-            // clamp each operand at 0 first so a negative can never
-            // produce a garbage StartInterval. Huge positives still
-            // wrap like the specified unchecked int math — debug builds must
-            // not panic (internal notes AC26).
-            m.interval_hours
-                .max(0)
-                .wrapping_mul(3600)
-                .wrapping_add(m.interval_minutes.max(0).wrapping_mul(60))
-                .max(60)
+            // Hand-edited scheduled.json can carry negative or huge
+            // intervals; clamp each operand at 0 and do the math in
+            // i64 so a crafted value cannot wrap into a small
+            // StartInterval (596524h wrapped to the 60s floor —
+            // firing every minute instead of effectively never).
+            // The upper clamp keeps the plist integer in the i32
+            // range the other backends' domains assume.
+            (i64::from(m.interval_hours.max(0)) * 3600 + i64::from(m.interval_minutes.max(0)) * 60)
+                .clamp(60, i64::from(i32::MAX))
         ),
         Frequency::Daily => cal(&[("Hour", hh.to_string()), ("Minute", mm.to_string())]),
     }
@@ -2155,6 +2215,15 @@ mod tests {
         assert!(parse_offset_datetime("2025-06-10T09:15:00+07:60").is_none());
         assert!(parse_offset_datetime("2025-06-10").is_none());
         assert!(parse_offset_datetime("garbage").is_none());
+        // .NET offsets stop at ±14:00 — beyond that TryParse fails
+        // (both the RFC3339 path and the suffix parser).
+        assert!(parse_offset_datetime("2025-06-10T09:15:00+14:01").is_none());
+        assert!(parse_offset_datetime("2025-06-10T09:15:00+1400").is_some());
+        let mut m = entry(Frequency::OneTime);
+        m.first_run = "2099-06-10T09:15:00+15:00".into();
+        assert!(first_run_parsed(&m).is_none());
+        m.first_run = "2099-06-10T09:15:00+14:00".into();
+        assert!(first_run_parsed(&m).is_some());
         // Naive forms still parse as before (no zone -> no conversion).
         assert_eq!(
             parse_naive_first_run("2025-06-10T09:15:00")
@@ -2163,6 +2232,27 @@ mod tests {
             "2025-06-10 09:15:00"
         );
         assert!(parse_naive_first_run("2025-06-10").is_some());
+        // TryParse trims surrounding whitespace and accepts a
+        // fractional space-separated form — neither may degrade to
+        // the now+5min fallback.
+        assert_eq!(
+            parse_naive_first_run(" 2025-06-10T09:15:00 ")
+                .unwrap()
+                .to_string(),
+            "2025-06-10 09:15:00"
+        );
+        assert_eq!(
+            parse_naive_first_run("2025-06-10 09:15:00.5")
+                .unwrap()
+                .to_string(),
+            "2025-06-10 09:15:00.500"
+        );
+        // Invalid calendar dates stay rejected (2025/2100 not leap).
+        assert!(parse_naive_first_run("2025-02-29T09:15:00").is_none());
+        assert!(parse_naive_first_run("2100-02-29T09:15:00").is_none());
+        assert!(parse_naive_first_run("2024-02-29T09:15:00").is_some());
+        assert!(parse_naive_first_run("2025-13-01T09:15:00").is_none());
+        assert!(parse_naive_first_run("2025-06-10T25:15:00").is_none());
     }
 
     #[test]
@@ -2277,6 +2367,19 @@ mod tests {
         m.interval_minutes = 0;
         let plist = launchd_plist(&m, "exe", 9, 5);
         assert!(plist.contains("<key>StartInterval</key><integer>60</integer>"));
+
+        // A huge crafted interval must clamp, not wrap: 596524h
+        // in i32 wrapping math landed on the 60s floor (firing
+        // every minute instead of effectively never).
+        m.interval_hours = 596_524;
+        let plist = launchd_plist(&m, "exe", 9, 5);
+        assert!(
+            plist.contains(&format!(
+                "<key>StartInterval</key><integer>{}</integer>",
+                i32::MAX
+            )),
+            "{plist}"
+        );
     }
 
     #[test]
@@ -2853,16 +2956,26 @@ mod tests {
 
     #[test]
     fn cron_exprs_hourly_arms() {
-        // Sub-hour: */N.
+        // Sub-hour divisor of 60: anchored minute list — every 30
+        // minutes from 14:45 fires :15/:45 (the old `*/30` fired
+        // :00/:30, losing the picked phase).
         let mut m = entry(Frequency::Hourly);
         m.interval_hours = 0;
         m.interval_minutes = 30;
-        assert_eq!(cron_schedule_exprs(&m, 14, 30).unwrap(), ["*/30 * * * *"]);
+        assert_eq!(cron_schedule_exprs(&m, 14, 45).unwrap(), ["15,45 * * * *"]);
+        m.interval_minutes = 1;
+        assert_eq!(cron_schedule_exprs(&m, 14, 45).unwrap(), ["* * * * *"]);
 
-        // Whole hours: minute anchored to `mm`.
+        // Whole hours: anchored hour list — every 2 hours from
+        // 15:30 fires odd hours (the old `30 */2` fired even).
         m.interval_hours = 2;
         m.interval_minutes = 0;
-        assert_eq!(cron_schedule_exprs(&m, 14, 30).unwrap(), ["30 */2 * * *"]);
+        assert_eq!(
+            cron_schedule_exprs(&m, 15, 30).unwrap(),
+            ["30 1,3,5,7,9,11,13,15,17,19,21,23 * * *"]
+        );
+        m.interval_hours = 1;
+        assert_eq!(cron_schedule_exprs(&m, 15, 30).unwrap(), ["30 * * * *"]);
 
         // Divides the day (90 min): one line per firing minute-of-day
         // anchored at 14:30 — 16 lines, first/last spot-checked.
@@ -2874,10 +2987,25 @@ mod tests {
         assert_eq!(lines[1], "0 16 * * *");
         assert_eq!(lines[15], "0 13 * * *");
 
-        // Inexpressible (70 min): loud error, no silent wrong cadence.
-        m.interval_hours = 1;
-        m.interval_minutes = 10;
-        assert!(cron_schedule_exprs(&m, 14, 30).is_err());
+        // Inexpressible exactly: loud error, no silent wrong
+        // cadence. 70 min never divided 1440; 7 min (`*/7` bunched
+        // to a 4-minute gap each hour) and 5 h (`MM */5` bunched
+        // to 4 hours at midnight) used to install wrong cadences.
+        for (h, min) in [(1, 10), (0, 7), (5, 0), (0, 49)] {
+            m.interval_hours = h;
+            m.interval_minutes = min;
+            assert!(
+                cron_schedule_exprs(&m, 14, 30).is_err(),
+                "every {h}h{min}m must be inexpressible"
+            );
+        }
+        // 45 min divides 1440 but not 60: anchored daily set.
+        m.interval_hours = 0;
+        m.interval_minutes = 45;
+        let lines = cron_schedule_exprs(&m, 14, 30).unwrap();
+        assert_eq!(lines.len(), 32);
+        assert_eq!(lines[0], "30 14 * * *");
+        assert_eq!(lines[1], "15 15 * * *");
     }
 
     #[test]
@@ -2888,11 +3016,15 @@ mod tests {
 
     #[test]
     fn cron_onetime_command_self_removes_after_firing() {
+        // entry() picks 2099-06-10 14:30 — cron has no year field,
+        // so the command must guard on the full local date or it
+        // would fire (and self-delete) next June, decades early.
         let m = entry(Frequency::OneTime);
         assert_eq!(
             cron_command(&m, "/usr/local/bin/openrecorder", "test.mcr_-_Macro"),
-            "'/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c ; \
-             crontab -l 2>/dev/null | grep -v -F 'test.mcr_-_Macro' | crontab -"
+            "[ \"$(date +\\%Y-\\%m-\\%d-\\%H-\\%M)\" = \"2099-06-10-14-30\" ] && \
+             { '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c ; \
+             crontab -l 2>/dev/null | grep -v -F 'test.mcr_-_Macro' | crontab -; }"
         );
         let m = entry(Frequency::Daily);
         assert_eq!(
