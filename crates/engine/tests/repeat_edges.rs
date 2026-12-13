@@ -112,10 +112,26 @@ impl Rig {
 }
 
 /// `PlaybackForm.StopPlayback` releases LCONTROL/LSHIFT/LMENU on EVERY
-/// completion path (normal finish included) — append to expected
-/// `send_keys()` lists.
+/// completion path (normal finish included), and the engine then
+/// releases any key the macro still holds in reverse press order —
+/// append both to expected `send_keys()` lists.
 fn with_stop_cleanup(mut v: Vec<String>) -> Vec<String> {
+    let mut held: Vec<i32> = Vec::new();
+    for entry in &v {
+        let Some(rest) = entry.strip_prefix("(vk=") else {
+            continue;
+        };
+        let Some((vk, event)) = rest.split_once(", ") else {
+            continue;
+        };
+        let Ok(vk) = vk.parse::<i32>() else { continue };
+        held.retain(|h| *h != vk);
+        if event.starts_with("KeyDown") {
+            held.push(vk);
+        }
+    }
     v.extend(["(vk=162, KeyUp)", "(vk=161, KeyUp)", "(vk=164, KeyUp)"].map(str::to_string));
+    v.extend(held.iter().rev().map(|vk| format!("(vk={vk}, KeyUp)")));
     v
 }
 
@@ -557,7 +573,7 @@ ENDREPEAT
     );
     f.engine.start();
     assert!(wait_for(|| finished_count(&f.events) == 1, 5000));
-    assert_eq!(f.rig.send_keys().len(), 6); // 3 body + 3 stop-cleanup KeyUps
+    assert_eq!(f.rig.send_keys().len(), 7); // 3 body + 3 stop-cleanup KeyUps + held-key release
     assert!(f
         .rig
         .send_keys()

@@ -124,10 +124,26 @@ impl Rig {
 }
 
 /// `PlaybackForm.StopPlayback` releases LCONTROL/LSHIFT/LMENU on EVERY
-/// completion path (normal finish included) — append to expected
-/// `send_keys()` lists.
+/// completion path (normal finish included), and the engine then
+/// releases any key the macro still holds in reverse press order —
+/// append both to expected `send_keys()` lists.
 fn with_stop_cleanup(mut v: Vec<String>) -> Vec<String> {
+    let mut held: Vec<i32> = Vec::new();
+    for entry in &v {
+        let Some(rest) = entry.strip_prefix("(vk=") else {
+            continue;
+        };
+        let Some((vk, event)) = rest.split_once(", ") else {
+            continue;
+        };
+        let Ok(vk) = vk.parse::<i32>() else { continue };
+        held.retain(|h| *h != vk);
+        if event.starts_with("KeyDown") {
+            held.push(vk);
+        }
+    }
     v.extend(["(vk=162, KeyUp)", "(vk=161, KeyUp)", "(vk=164, KeyUp)"].map(str::to_string));
+    v.extend(held.iter().rev().map(|vk| format!("(vk={vk}, KeyUp)")));
     v
 }
 
@@ -533,7 +549,7 @@ ENDREPEAT
         || f.engine.is_stopped() && !f.engine.worker_alive(),
         3000
     ));
-    assert_eq!(f.rig.send_keys().len(), 9);
+    assert_eq!(f.rig.send_keys().len(), 10); // 6 body + 3 cleanup + held release
     assert!(f.rig.send_keys()[..6]
         .iter()
         .all(|k| k == "(vk=65, KeyDown)"));
@@ -578,7 +594,7 @@ fn number_of_playbacks_repeats_whole_macro() {
         || f.engine.is_stopped() && !f.engine.worker_alive(),
         3000
     ));
-    assert_eq!(f.rig.send_keys().len(), 5);
+    assert_eq!(f.rig.send_keys().len(), 6); // 2 body + 3 cleanup + held release
     assert_eq!(f.engine.playback_count(), 2);
     let iterations = f
         .events
@@ -662,7 +678,7 @@ fn repeat_count_from_clipboard() {
         || engine.is_stopped() && !engine.worker_alive(),
         3000
     ));
-    assert_eq!(rig.send_keys().len(), 6);
+    assert_eq!(rig.send_keys().len(), 7); // 3 body + 3 cleanup + held release
 }
 
 /// Prompt-sourced repeat count goes through `PlaybackHost::prompt_int`.
@@ -683,7 +699,7 @@ fn repeat_count_from_prompt() {
         || engine.is_stopped() && !engine.worker_alive(),
         3000
     ));
-    assert_eq!(rig.send_keys().len(), 5);
+    assert_eq!(rig.send_keys().len(), 6); // 2 body + 3 cleanup + held release
     assert!(rig.has_call("prompt_int"));
 }
 

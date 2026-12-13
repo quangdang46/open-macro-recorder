@@ -970,9 +970,11 @@ fn simple_fixtures_play_to_completion() {
                 );
             }
             // 33 Keyboard commands -> 57 send_key calls (KeyPress is a
-            // down+up pair) plus the 3 modifier KeyUps at finish.
+            // down+up pair) plus the 3 modifier KeyUps at finish and
+            // releases for the 6 keys left held (Escape, F13,
+            // ShiftLeft, ControlLeft, A via SystemKeyDown, KeyCode200).
             "03-keyboard.mcr" => {
-                assert_eq!(f.rig.call_count("send_key"), 60, "{name}");
+                assert_eq!(f.rig.call_count("send_key"), 66, "{name}");
                 assert!(!f.rig.has_call("set_cursor_pos"), "{name}");
                 assert!(!f.rig.has_call("send_mouse_button"), "{name}");
                 assert_eq!(

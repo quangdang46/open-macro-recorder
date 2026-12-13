@@ -70,7 +70,7 @@ use std::time::Duration;
 use crate::collection::MacroCommandsCollection;
 use crate::command::{hotkey_string, pause_execution, CommandContext, RepeatState, SharedCommand};
 use crate::host::{PlatformHost, PlaybackHost};
-use crate::primitives::{HotkeyModifiers, KeyboardEventType};
+use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes};
 use crate::settings::Settings;
 
 /// Cursor moves closer together than this are ignored by the pause-on-mouse
@@ -323,6 +323,81 @@ impl PlaybackHost for PlaybackProxy<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .run_on_ui_thread(action);
     }
+    fn note_injected_key(&mut self, vk: i32, event: KeyboardEventType) {
+        self.shared
+            .held_input
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note_key(vk, event);
+    }
+    fn note_injected_mouse_button(&mut self, code: MouseEventCodes) {
+        self.shared
+            .held_input
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note_button(code);
+    }
+}
+
+/// One input the macro pressed and has not released yet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Key(i32),
+    Button(MouseEventCodes),
+}
+
+/// Keys/mouse buttons the running macro injected a Down for without a
+/// matching Up yet, in press order. `StopPlayback` only ever released
+/// LCONTROL/RSHIFT/LMENU, so aborting (or finishing) between a recorded
+/// KeyDown/ButtonDown and its Up — mid-drag, mid key-hold, RCONTROL/
+/// RMENU/Win chords — left the input physically stuck. The engine
+/// tracks exactly what it injected and releases the remainder on
+/// stop/finish; balanced macros inject nothing extra. Pause does NOT
+/// release: resume continues the same drag/chord.
+#[derive(Default)]
+struct HeldInput {
+    held: Vec<Held>,
+}
+
+impl HeldInput {
+    fn press(&mut self, item: Held) {
+        self.held.retain(|h| *h != item);
+        self.held.push(item);
+    }
+    fn release(&mut self, item: Held) {
+        self.held.retain(|h| *h != item);
+    }
+    fn note_key(&mut self, vk: i32, event: KeyboardEventType) {
+        match event {
+            KeyboardEventType::KeyDown => self.press(Held::Key(vk)),
+            KeyboardEventType::KeyUp => self.release(Held::Key(vk)),
+            // KeyPress is injected as down+up by the command itself.
+            KeyboardEventType::KeyPress => {}
+        }
+    }
+    fn note_button(&mut self, code: MouseEventCodes) {
+        match code {
+            MouseEventCodes::LeftButtonDown
+            | MouseEventCodes::RightButtonDown
+            | MouseEventCodes::MiddleButtonDown => self.press(Held::Button(code)),
+            MouseEventCodes::LeftButtonUp => {
+                self.release(Held::Button(MouseEventCodes::LeftButtonDown))
+            }
+            MouseEventCodes::RightButtonUp => {
+                self.release(Held::Button(MouseEventCodes::RightButtonDown))
+            }
+            MouseEventCodes::MiddleButtonUp => {
+                self.release(Held::Button(MouseEventCodes::MiddleButtonDown))
+            }
+            _ => {}
+        }
+    }
+    /// Drain in reverse press order (LIFO), like unwinding a chord.
+    fn take_all(&mut self) -> Vec<Held> {
+        let mut held = std::mem::take(&mut self.held);
+        held.reverse();
+        held
+    }
 }
 
 /// All state shared between the `PlaybackEngine` handle (UI thread), the
@@ -333,6 +408,8 @@ struct Shared {
     /// mouse-poll thread can call it concurrently like the specified static bag.
     host: Arc<dyn PlatformHost>,
     playback: Mutex<Box<dyn PlaybackHost>>,
+    /// Inputs the macro currently holds down (see [`HeldInput`]).
+    held_input: Mutex<HeldInput>,
     settings: Mutex<Settings>,
     loaded: Mutex<Option<LoadedCommands>>,
 
@@ -490,6 +567,35 @@ impl Shared {
     /// retried. C# WinAPI calls fail silently instead of throwing.
     fn quiet<F: FnOnce()>(&self, f: F) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    }
+
+    /// Release every key/button the macro still holds (see
+    /// [`HeldInput`]), in reverse press order. Idempotent — `stop()`
+    /// and `finish_tail()` both call it; whichever runs second finds
+    /// an empty registry unless the worker injected more in between.
+    /// Callers must release the input block first, like the fixed
+    /// modifier KeyUps, so the releases are not swallowed by it.
+    fn release_held_input(&self) {
+        let held = self
+            .held_input
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_all();
+        for item in held {
+            match item {
+                Held::Key(vk) => {
+                    self.quiet(|| self.host.send_key(vk, KeyboardEventType::KeyUp));
+                }
+                Held::Button(down) => {
+                    let up = match down {
+                        MouseEventCodes::LeftButtonDown => MouseEventCodes::LeftButtonUp,
+                        MouseEventCodes::RightButtonDown => MouseEventCodes::RightButtonUp,
+                        _ => MouseEventCodes::MiddleButtonUp,
+                    };
+                    self.quiet(|| self.host.send_mouse_button(up, 0));
+                }
+            }
+        }
     }
 
     fn number_of_playbacks(&self) -> i32 {
@@ -705,6 +811,9 @@ impl Shared {
         self.quiet(|| self.host.send_key(0xA2, KeyboardEventType::KeyUp)); // LCONTROL
         self.quiet(|| self.host.send_key(0xA1, KeyboardEventType::KeyUp)); // RSHIFT (see above)
         self.quiet(|| self.host.send_key(0xA4, KeyboardEventType::KeyUp)); // LMENU
+                                                                           // Anything else the macro still holds (RCONTROL, ordinary
+                                                                           // keys, a mid-drag mouse button) — see `HeldInput`.
+        self.release_held_input();
 
         // If the worker already exited (e.g. paused when Stop was
         // called — including the pause-teardown window where
@@ -1211,14 +1320,16 @@ impl Shared {
         self.quiet(|| self.host.send_key(0xA2, KeyboardEventType::KeyUp)); // LCONTROL
         self.quiet(|| self.host.send_key(0xA1, KeyboardEventType::KeyUp)); // RSHIFT (KeyboardCommand injects shift as 161)
         self.quiet(|| self.host.send_key(0xA4, KeyboardEventType::KeyUp)); // LMENU
-                                                                           // `PlaybackForm` unregisters _hkAbort/_hkPause only in
-                                                                           // FormClosing — after a finished run they stay live so the pause
-                                                                           // hotkey can restart playback (`PauseResumePlayback` ->
-                                                                           // `StartPlayback`). Engine finish is NOT form close: the strip
-                                                                           // close path (`playback_strip_close` -> `finish_playback` ->
-                                                                           // `clear_armed_hotkeys`) performs the unregister, matching
-                                                                           // FormClosing. Headless consumers exit with the process, which
-                                                                           // releases host hotkey registrations the same way.
+        // Anything else the macro still holds — see `HeldInput`.
+        self.release_held_input();
+        // `PlaybackForm` unregisters _hkAbort/_hkPause only in
+        // FormClosing — after a finished run they stay live so the pause
+        // hotkey can restart playback (`PauseResumePlayback` ->
+        // `StartPlayback`). Engine finish is NOT form close: the strip
+        // close path (`playback_strip_close` -> `finish_playback` ->
+        // `clear_armed_hotkeys`) performs the unregister, matching
+        // FormClosing. Headless consumers exit with the process, which
+        // releases host hotkey registrations the same way.
         self.emit(PlaybackEvent::Finished { last_cmd_played });
         // `PlaybackForm` ends the 2 ms timer resolution only in
         // `FormClosing`, NOT in `StopPlayback` — the stopped form stays
@@ -1811,6 +1922,7 @@ impl PlaybackEngine {
         let shared = Arc::new(Shared {
             host,
             playback: Mutex::new(playback),
+            held_input: Mutex::new(HeldInput::default()),
             settings: Mutex::new(settings),
             loaded: Mutex::new(None),
             is_stopped: AtomicBool::new(false),
@@ -2049,7 +2161,7 @@ mod tests {
         BreakpointCommand, ElseCommand, EndIfCommand, EndRepeatCommand, GotoCommand, LabelCommand,
         PausePlaybackCommand,
     };
-    use crate::commands::input::{DelayCommand, KeyboardCommand};
+    use crate::commands::input::{DelayCommand, KeyboardCommand, MouseCommand};
     use crate::commands::misc::FindImageCommand;
     use crate::commands_if::IfClipboardCommand;
     use crate::commands_wait::{RepeatCommand, WaitForUserCommand};
@@ -2193,6 +2305,9 @@ mod tests {
         fn send_key(&self, vk: i32, event: KeyboardEventType) {
             self.rec(format!("send_key:{vk}:{event:?}"));
         }
+        fn send_mouse_button(&self, code: crate::primitives::MouseEventCodes, delta: i32) {
+            self.rec(format!("send_mouse_button:{code:?}:{delta}"));
+        }
         fn try_register_hotkey(
             &self,
             vk: i32,
@@ -2324,6 +2439,14 @@ mod tests {
         }))
     }
 
+    fn mouse(code: crate::primitives::MouseEventCodes) -> SharedCommand {
+        Arc::new(Mutex::new(MouseCommand {
+            mouse_event_code: code,
+            use_current_position_ignore_xy: true,
+            ..MouseCommand::default()
+        }))
+    }
+
     /// Box a concrete command into a `SharedCommand` slot.
     fn sc(cmd: impl MacroCommand + 'static) -> SharedCommand {
         Arc::new(Mutex::new(cmd))
@@ -2407,7 +2530,10 @@ mod tests {
                 "send_key:67:KeyDown",
                 "send_key:162:KeyUp",
                 "send_key:161:KeyUp",
-                "send_key:164:KeyUp"
+                "send_key:164:KeyUp",
+                "send_key:67:KeyUp",
+                "send_key:66:KeyUp",
+                "send_key:65:KeyUp",
             ]
         );
         assert_eq!(f.engine.playback_count(), 1);
@@ -2501,7 +2627,9 @@ mod tests {
                 "send_key:67:KeyDown",
                 "send_key:162:KeyUp",
                 "send_key:161:KeyUp",
-                "send_key:164:KeyUp"
+                "send_key:164:KeyUp",
+                "send_key:67:KeyUp",
+                "send_key:65:KeyUp",
             ]
         );
     }
@@ -2524,7 +2652,8 @@ mod tests {
                 "send_key:65:KeyDown",
                 "send_key:162:KeyUp",
                 "send_key:161:KeyUp",
-                "send_key:164:KeyUp"
+                "send_key:164:KeyUp",
+                "send_key:65:KeyUp",
             ]
         );
     }
@@ -2591,7 +2720,9 @@ mod tests {
                 "send_key:67:KeyDown",
                 "send_key:162:KeyUp",
                 "send_key:161:KeyUp",
-                "send_key:164:KeyUp"
+                "send_key:164:KeyUp",
+                "send_key:67:KeyUp",
+                "send_key:66:KeyUp",
             ]
         );
     }
@@ -2627,7 +2758,9 @@ mod tests {
                 "send_key:67:KeyDown",
                 "send_key:162:KeyUp",
                 "send_key:161:KeyUp",
-                "send_key:164:KeyUp"
+                "send_key:164:KeyUp",
+                "send_key:67:KeyUp",
+                "send_key:65:KeyUp",
             ]
         );
     }
@@ -2663,7 +2796,9 @@ mod tests {
                 "send_key:66:KeyDown",
                 "send_key:162:KeyUp",
                 "send_key:161:KeyUp",
-                "send_key:164:KeyUp"
+                "send_key:164:KeyUp",
+                "send_key:66:KeyUp",
+                "send_key:65:KeyUp",
             ]
         );
 
@@ -2738,6 +2873,101 @@ mod tests {
     }
 
     #[test]
+    fn finish_releases_held_keys_and_buttons() {
+        // A macro that ends (or is aborted) between a recorded
+        // KeyDown/ButtonDown and its matching Up must not leave the
+        // key/button physically held: only LCONTROL/RSHIFT/LMENU were
+        // released, so RCONTROL, ordinary keys and a mid-drag mouse
+        // button stayed stuck after playback.
+        use crate::primitives::MouseEventCodes;
+        let f = fixture(
+            settings(),
+            vec![
+                mouse(MouseEventCodes::LeftButtonDown),
+                kb(163), // RCONTROL KeyDown
+                kb(65),  // 'A' KeyDown
+            ],
+        );
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert!(
+            f.host.has_call("send_mouse_button:LeftButtonUp:0"),
+            "held mouse button not released: {:?}",
+            f.host.calls("send_mouse_button:")
+        );
+        for vk in [163, 65] {
+            assert!(
+                f.host.has_call(&format!("send_key:{vk}:KeyUp")),
+                "held key {vk} not released: {:?}",
+                send_keys(&f.host)
+            );
+        }
+    }
+
+    #[test]
+    fn stop_mid_drag_releases_mouse_button() {
+        use crate::primitives::MouseEventCodes;
+        let f = fixture(
+            settings(),
+            vec![mouse(MouseEventCodes::LeftButtonDown), delay(60000)],
+        );
+        f.engine.start();
+        assert!(wait_for(
+            || f.host.has_call("send_mouse_button:LeftButtonDown:0"),
+            3000
+        ));
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        assert!(
+            f.host.has_call("send_mouse_button:LeftButtonUp:0"),
+            "stop mid-drag left the button held: {:?}",
+            f.host.calls("send_mouse_button:")
+        );
+    }
+
+    #[test]
+    fn balanced_input_adds_no_extra_releases() {
+        // Click/KeyPress pairs are balanced — finish must not emit
+        // releases beyond the three fixed modifier KeyUps.
+        use crate::primitives::MouseEventCodes;
+        let f = fixture(
+            settings(),
+            vec![
+                mouse(MouseEventCodes::Click),
+                sc(KeyboardCommand {
+                    key_code: 65,
+                    key_event_type: KeyboardEventType::KeyPress,
+                }),
+            ],
+        );
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(
+            f.host.calls("send_mouse_button:"),
+            vec![
+                "send_mouse_button:LeftButtonDown:0",
+                "send_mouse_button:LeftButtonUp:0"
+            ]
+        );
+        assert_eq!(
+            send_keys(&f.host),
+            vec![
+                "send_key:65:KeyDown",
+                "send_key:65:KeyUp",
+                "send_key:162:KeyUp",
+                "send_key:161:KeyUp",
+                "send_key:164:KeyUp"
+            ]
+        );
+    }
+
+    #[test]
     fn dont_restore_mouse_position_skips_cursor_restore() {
         let mut s = settings();
         s.pause_on_mouse = false;
@@ -2767,7 +2997,8 @@ mod tests {
                 "send_key:65:KeyDown",
                 "send_key:162:KeyUp",
                 "send_key:161:KeyUp",
-                "send_key:164:KeyUp"
+                "send_key:164:KeyUp",
+                "send_key:65:KeyUp",
             ]
         );
     }
@@ -2796,7 +3027,9 @@ mod tests {
                 "send_key:65:KeyDown",
                 "send_key:162:KeyUp",
                 "send_key:161:KeyUp",
-                "send_key:164:KeyUp"
+                "send_key:164:KeyUp",
+                "send_key:65:KeyUp",
+                "send_key:64:KeyUp",
             ]
         );
     }
@@ -2862,7 +3095,8 @@ mod tests {
                 "send_key:65:KeyDown",
                 "send_key:162:KeyUp",
                 "send_key:161:KeyUp",
-                "send_key:164:KeyUp"
+                "send_key:164:KeyUp",
+                "send_key:65:KeyUp",
             ]
         );
         assert_eq!(finished_events(&f.events).len(), 1);
@@ -2904,7 +3138,8 @@ mod tests {
                 "send_key:65:KeyDown",
                 "send_key:162:KeyUp",
                 "send_key:161:KeyUp",
-                "send_key:164:KeyUp"
+                "send_key:164:KeyUp",
+                "send_key:65:KeyUp",
             ]
         );
         let statuses: Vec<String> = f
@@ -3125,7 +3360,8 @@ mod tests {
                 "send_key:65:KeyDown",
                 "send_key:162:KeyUp",
                 "send_key:161:KeyUp",
-                "send_key:164:KeyUp"
+                "send_key:164:KeyUp",
+                "send_key:65:KeyUp",
             ]
         );
         assert_eq!(f.engine.last_cmd_played(), 1);
@@ -3167,7 +3403,9 @@ mod tests {
                 "send_key:66:KeyDown",
                 "send_key:162:KeyUp",
                 "send_key:161:KeyUp",
-                "send_key:164:KeyUp"
+                "send_key:164:KeyUp",
+                "send_key:66:KeyUp",
+                "send_key:65:KeyUp",
             ]
         );
     }
@@ -3260,13 +3498,13 @@ mod tests {
             || f.engine.is_stopped() && !f.engine.worker_alive(),
             3000
         ));
-        assert_eq!(send_keys(&f.host).len(), 4); // keydown + 3 finish KeyUps
+        assert_eq!(send_keys(&f.host).len(), 5); // keydown + 3 finish KeyUps + held-key release
                                                  // PauseResume when IsStopped -> Start() again (C# behaviour).
                                                  // (The OS hotkey is unregistered at Finish, so invoke the same
                                                  // code path the callback would: PlaybackEngine::pause_resume.)
         f.engine.pause_resume();
         assert!(wait_for(
-            || { f.engine.is_stopped() && f.host.calls("send_key:").len() == 8 },
+            || { f.engine.is_stopped() && f.host.calls("send_key:").len() == 10 },
             3000
         ));
         assert_eq!(
@@ -3276,10 +3514,12 @@ mod tests {
                 "send_key:162:KeyUp",
                 "send_key:161:KeyUp",
                 "send_key:164:KeyUp",
+                "send_key:65:KeyUp",
                 "send_key:65:KeyDown",
                 "send_key:162:KeyUp",
                 "send_key:161:KeyUp",
-                "send_key:164:KeyUp"
+                "send_key:164:KeyUp",
+                "send_key:65:KeyUp"
             ]
         );
     }

@@ -651,6 +651,8 @@ impl MacroCommand for MouseCommand {
             | MouseEventCodes::MiddleButtonDown
             | MouseEventCodes::MiddleButtonUp => {
                 ctx.host.send_mouse_button(self.mouse_event_code, 0);
+                ctx.playback
+                    .note_injected_mouse_button(self.mouse_event_code);
             }
             MouseEventCodes::Wheel => {
                 // `wheelDelta * 120` is unchecked — wrap like it does
@@ -673,9 +675,11 @@ impl MacroCommand for MouseCommand {
                     ),
                 };
                 ctx.host.send_mouse_button(down, 0);
+                ctx.playback.note_injected_mouse_button(down);
                 // `PauseExecution(80)` — form-less overload, no stop check.
                 pause_execution(80, 0, None);
                 ctx.host.send_mouse_button(up, 0);
+                ctx.playback.note_injected_mouse_button(up);
             }
             // Move (and HorizontalWheel, unhandled in the specified behaviour) only
             // position the cursor.
@@ -819,14 +823,20 @@ impl MacroCommand for KeyboardCommand {
         match self.key_event_type {
             KeyboardEventType::KeyDown => {
                 ctx.host.send_key(vk, KeyboardEventType::KeyDown);
+                ctx.playback
+                    .note_injected_key(vk, KeyboardEventType::KeyDown);
             }
             KeyboardEventType::KeyUp => {
                 ctx.host.send_key(vk, KeyboardEventType::KeyUp);
+                ctx.playback.note_injected_key(vk, KeyboardEventType::KeyUp);
             }
             KeyboardEventType::KeyPress => {
                 ctx.host.send_key(vk, KeyboardEventType::KeyDown);
+                ctx.playback
+                    .note_injected_key(vk, KeyboardEventType::KeyDown);
                 pause_execution(100, 0, None);
                 ctx.host.send_key(vk, KeyboardEventType::KeyUp);
+                ctx.playback.note_injected_key(vk, KeyboardEventType::KeyUp);
             }
         }
         None
