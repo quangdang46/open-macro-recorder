@@ -208,6 +208,11 @@ impl LauncherState {
 }
 
 fn main() -> ExitCode {
+    // Linux fallback-prompt helper subprocess — see the recorder's
+    // `main` and `openrecorder_ui::fallback_prompt`.
+    if let Some(code) = openrecorder_ui::fallback_prompt::run_helper_if_requested() {
+        return ExitCode::from(code as u8);
+    }
     // Same `Program.Main` catch-all as the recorder, covering the whole
     // body: prologue panics (runtime init, instance lock, window/tray
     // construction) get ExceptionForm treatment too, not just
@@ -1976,13 +1981,12 @@ fn edit_dialog_modal(
                 // GetDirectoryName(tbPath.Text), filter "Macro files|*.mcr".
                 let Some(form) = weak.upgrade() else { return };
                 let dir = launcher_dialogs::browse_initial_dir(form.get_path_text().as_ref());
-                let mut dialog = rfd::FileDialog::new()
-                    .add_filter("Macro files", &["mcr"])
-                    .set_file_name(launcher_dialogs::MACRO_FILE_DEFAULT_EXT);
-                if let Some(dir) = dir {
-                    dialog = dialog.set_directory(dir);
-                }
-                if let Some(path) = dialog.pick_file() {
+                if let Some(path) = openrecorder_ui::dialog_shell::pick_file_dialog(
+                    &[("Macro files", &["mcr"])],
+                    dir.as_deref(),
+                    Some(launcher_dialogs::MACRO_FILE_DEFAULT_EXT),
+                    "Open",
+                ) {
                     // `path_text` feeds `File.OpenText` on OK — a
                     // non-UTF-8 name would mangle to U+FFFD and fail to
                     // open anyway; keep the field unchanged instead of

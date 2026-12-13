@@ -33,8 +33,13 @@
 //!   routed through [`native_message_box`], which calls `MessageBoxW`
 //!   directly on Windows (rfd has no Question or icon-less level —
 //!   UI-10/H13); `OpenFileDialog`/`SaveFileDialog` are
-//!   `rfd::FileDialog`. On a headless Linux without GTK/portal the rfd
-//!   calls degrade to `None`/`false`.
+//!   `rfd::FileDialog`. On Linux rfd's message backend is a `zenity`
+//!   subprocess and its file backend is xdg-desktop-portal with a
+//!   `zenity` fallback; where neither can answer (minimal desktop,
+//!   Xvfb/CI) the calls used to degrade silently to `Cancel`/`None`
+//!   — an invisible dirty-exit prompt, a `MESSAGE BOX` that never
+//!   appears. Those cases now route to the Slint fallback prompt in
+//!   [`crate::fallback_prompt`] (audit F6).
 //! - rfd's Windows backend never sets `FOS_OVERWRITEPROMPT`, so the
 //!   save pickers re-implement the desktop UI `OverwritePrompt` themselves
 //!   (`confirm_save_overwrite`, Windows-only — other rfd backends
@@ -792,11 +797,16 @@ pub fn welcome_dialog_open() -> bool {
     WELCOME_OPEN.with(Cell::get)
 }
 
-/// `rfd::MessageDialog` parented to the app window. rfd's parentless
-/// macOS path falls back to a blocking `CFUserNotification` banner that
-/// can wait forever for a response (observed: RECORD-special confirm
-/// froze the whole UI); a real parent makes it a modal `NSAlert`,
-/// matching the specified `MessageBox` semantics.
+/// Blocking message prompt with the `rfd::MessageDialog` builder
+/// shape every call site already uses. On Linux without `zenity`
+/// (rfd's only Linux message backend) `show()` routes to the Slint
+/// fallback prompt instead of silently resolving as `Cancel` — see
+/// [`crate::fallback_prompt`] (audit F6). Elsewhere it is exactly
+/// the rfd dialog, parented to the app window: rfd's parentless
+/// macOS path falls back to a blocking `CFUserNotification` banner
+/// that can wait forever for a response (observed: RECORD-special
+/// confirm froze the whole UI); a real parent makes it a modal
+/// `NSAlert`, matching the specified `MessageBox` semantics.
 ///
 /// The parent must be *visible*: the recorder `hide()`s its main
 /// window during recording/playback, and an `NSAlert` sheet attached
@@ -804,7 +814,69 @@ pub fn welcome_dialog_open() -> bool {
 /// the UI thread. When the registered parent is hidden, macOS
 /// reparents to the first visible app window (the record/playback
 /// strip) via [`crate::strips::visible_appkit_dialog_parent_view`].
-pub fn message_dialog() -> rfd::MessageDialog {
+pub struct NativeMessageDialog {
+    title: String,
+    description: String,
+    level: rfd::MessageLevel,
+    buttons: rfd::MessageButtons,
+}
+
+impl NativeMessageDialog {
+    pub fn set_title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+
+    pub fn set_description(mut self, description: impl Into<String>) -> Self {
+        self.description = description.into();
+        self
+    }
+
+    pub fn set_level(mut self, level: rfd::MessageLevel) -> Self {
+        self.level = level;
+        self
+    }
+
+    pub fn set_buttons(mut self, buttons: rfd::MessageButtons) -> Self {
+        self.buttons = buttons;
+        self
+    }
+
+    pub fn show(self) -> rfd::MessageDialogResult {
+        if crate::fallback_prompt::message_fallback_needed() {
+            use crate::fallback_prompt::{show_fallback_message, FallbackButtons, FallbackResult};
+            let buttons = match self.buttons {
+                rfd::MessageButtons::YesNo => FallbackButtons::YesNo,
+                rfd::MessageButtons::YesNoCancel => FallbackButtons::YesNoCancel,
+                _ => FallbackButtons::Ok,
+            };
+            return match show_fallback_message(&self.title, &self.description, buttons) {
+                Some(FallbackResult::Ok) => rfd::MessageDialogResult::Ok,
+                Some(FallbackResult::Yes) => rfd::MessageDialogResult::Yes,
+                Some(FallbackResult::No) => rfd::MessageDialogResult::No,
+                // Helper could not run: keep rfd's degraded answer.
+                Some(FallbackResult::Cancel) | None => rfd::MessageDialogResult::Cancel,
+            };
+        }
+        rfd_message_dialog()
+            .set_title(self.title)
+            .set_description(self.description)
+            .set_level(self.level)
+            .set_buttons(self.buttons)
+            .show()
+    }
+}
+
+pub fn message_dialog() -> NativeMessageDialog {
+    NativeMessageDialog {
+        title: String::new(),
+        description: String::new(),
+        level: rfd::MessageLevel::Info,
+        buttons: rfd::MessageButtons::Ok,
+    }
+}
+
+fn rfd_message_dialog() -> rfd::MessageDialog {
     let dialog = rfd::MessageDialog::new();
     let parent = PARENT_WINDOW.with(|p| {
         let guard = p.borrow();
@@ -1387,15 +1459,143 @@ fn confirm_save_overwrite(path: &Path) -> bool {
     )
 }
 
+/// Native open-file picker, or the Slint path-entry fallback on
+/// Linux when neither the portal nor `zenity` can answer rfd
+/// (audit F6, see [`crate::fallback_prompt`]). `title` is only used
+/// by the fallback (rfd's Linux/Windows pickers take the OS default
+/// caption, as before).
+pub fn pick_file_dialog(
+    filters: &[(&str, &[&str])],
+    directory: Option<&Path>,
+    file_name: Option<&str>,
+    title: &str,
+) -> Option<PathBuf> {
+    if crate::fallback_prompt::file_fallback_needed() {
+        return fallback_file_dialog(filters, directory, file_name, title, false);
+    }
+    let mut dialog = rfd::FileDialog::new();
+    for (name, extensions) in filters {
+        dialog = dialog.add_filter(*name, extensions);
+    }
+    if let Some(dir) = directory {
+        dialog = dialog.set_directory(dir);
+    }
+    if let Some(name) = file_name {
+        dialog = dialog.set_file_name(name);
+    }
+    dialog.pick_file()
+}
+
+/// Save-file twin of [`pick_file_dialog`].
+pub fn save_file_dialog(
+    filters: &[(&str, &[&str])],
+    directory: Option<&Path>,
+    file_name: Option<&str>,
+    title: &str,
+) -> Option<PathBuf> {
+    if crate::fallback_prompt::file_fallback_needed() {
+        return fallback_file_dialog(filters, directory, file_name, title, true);
+    }
+    let mut dialog = rfd::FileDialog::new();
+    for (name, extensions) in filters {
+        dialog = dialog.add_filter(*name, extensions);
+    }
+    if let Some(dir) = directory {
+        dialog = dialog.set_directory(dir);
+    }
+    if let Some(name) = file_name {
+        dialog = dialog.set_file_name(name);
+    }
+    dialog.save_file()
+}
+
+fn fallback_file_dialog(
+    filters: &[(&str, &[&str])],
+    directory: Option<&Path>,
+    file_name: Option<&str>,
+    title: &str,
+    save: bool,
+) -> Option<PathBuf> {
+    let filter_hint = filters
+        .iter()
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>()
+        .join("; ");
+    let hint = if filter_hint.is_empty() {
+        format!(
+            "No native file dialog is available on this system \
+             (no xdg-desktop-portal / zenity).\nType the full path of the file to {}.",
+            if save { "save" } else { "open" }
+        )
+    } else {
+        format!(
+            "No native file dialog is available on this system \
+             (no xdg-desktop-portal / zenity).\nType the full path of the file to {} \
+             ({filter_hint}).",
+            if save { "save" } else { "open" }
+        )
+    };
+    let mut initial = directory
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .unwrap_or_default();
+    if let Some(name) = file_name {
+        initial.push(name);
+    } else if save {
+        // A trailing separator makes the intended directory obvious
+        // and leaves the cursor where the file name goes.
+        initial.push("");
+    }
+    loop {
+        let path = match crate::fallback_prompt::show_fallback_file(
+            title,
+            &hint,
+            &initial.to_string_lossy(),
+        ) {
+            Some(path) => path?,
+            // Helper could not run: keep rfd's degraded answer.
+            None => return None,
+        };
+        // The native save pickers prompt before overwriting (portal /
+        // zenity `--confirm-overwrite`); the path entry must too, or
+        // a typed existing path would silently replace the file.
+        // "No" re-shows the entry, like `GetSaveFileName` looping.
+        if save && path.exists() {
+            use crate::fallback_prompt::{show_fallback_message, FallbackButtons, FallbackResult};
+            match show_fallback_message(
+                "Confirm Save As",
+                &format!(
+                    "\"{}\" already exists.\nDo you want to replace it?",
+                    path.display()
+                ),
+                FallbackButtons::YesNo,
+            ) {
+                Some(FallbackResult::Yes) => return Some(path),
+                Some(_) => {
+                    initial = path;
+                    continue;
+                }
+                None => return None,
+            }
+        }
+        return Some(path);
+    }
+}
+
 fn pick_open_file() -> Option<PathBuf> {
     // `openFileDialog1.Filter` = "Macro files (*.mcr)|*.mcr|All files
     // (*.*)|*.*". The `*` extension maps to the `*.*` pattern on the
     // Windows backend; on macOS `setAllowedFileTypes` has no wildcard
     // entry so non-.mcr files stay greyed (documented platform gap).
-    rfd::FileDialog::new()
-        .add_filter("Macro files (*.mcr)", &["mcr"])
-        .add_filter("All files (*.*)", &["*"])
-        .pick_file()
+    pick_file_dialog(
+        &[
+            ("Macro files (*.mcr)", &["mcr"]),
+            ("All files (*.*)", &["*"]),
+        ],
+        None,
+        None,
+        "Open",
+    )
 }
 
 /// the desktop UI `FileDialog` `DefaultExt` compatibility: `ProcessFileNames` calls
@@ -1423,9 +1623,7 @@ fn dotnet_has_extension(path: &Path) -> bool {
 
 fn pick_save_file() -> Option<PathBuf> {
     loop {
-        let path = rfd::FileDialog::new()
-            .add_filter("Macro files", &["mcr"])
-            .save_file()?;
+        let path = save_file_dialog(&[("Macro files", &["mcr"])], None, None, "Save As")?;
         // `saveMacroDialog.DefaultExt = "mcr"` appends the extension when
         // the typed name has none (same emulation as compile_to_exe/.exe).
         // `dotnet_has_extension` mirrors `Path.HasExtension`, including the
@@ -1448,12 +1646,11 @@ fn pick_save_file() -> Option<PathBuf> {
 
 fn pick_browse_file(target: BrowseTarget) -> Option<String> {
     loop {
-        let dialog = rfd::FileDialog::new();
         let path = match target {
             // `btnBrowseTo` on COPY FILE is a SaveFileDialog in C# —
             // `OverwritePrompt` applies here too.
-            BrowseTarget::CopyFileTo => dialog.save_file(),
-            _ => dialog.pick_file(),
+            BrowseTarget::CopyFileTo => save_file_dialog(&[], None, None, "Save As"),
+            _ => pick_file_dialog(&[], None, None, "Open"),
         }?;
         if matches!(target, BrowseTarget::CopyFileTo) && !confirm_save_overwrite(&path) {
             continue;
@@ -2553,9 +2750,8 @@ fn compile_to_exe(ctx: &ShellCtx) {
     // `saveFileDialog1` loops like `GetSaveFileName`: a "No" on the
     // overwrite prompt re-shows the picker, Cancel returns silently.
     let output = loop {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("EXE files", &["exe"])
-            .save_file()
+        let Some(path) =
+            save_file_dialog(&[("EXE files", &["exe"])], None, None, "Save As")
         else {
             return; // Cancel — C# `fileName == ""` returns silently.
         };

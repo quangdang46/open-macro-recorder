@@ -18,6 +18,7 @@ fn main() {
     slint_build::compile("../ui/ui/dialogs/misc_update_progress.slint").unwrap();
     slint_build::compile("../ui/ui/dialogs/misc_update_fail.slint").unwrap();
     slint_build::compile("../ui/ui/dialogs/misc_exception.slint").unwrap();
+    slint_build::compile("../ui/ui/dialogs/misc_fallback_prompt.slint").unwrap();
     slint_build::compile("../ui/ui/dialogs/misc_color_picker.slint").unwrap();
     slint_build::compile("../ui/ui/dialogs/misc_image_overlay.slint").unwrap();
     slint_build::compile("../ui/ui/dialogs/misc_hotkey_bind.slint").unwrap();

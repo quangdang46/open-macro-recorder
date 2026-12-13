@@ -294,6 +294,12 @@ fn first_palette_child(win: &ui::MainWindow, spec: i32) -> i32 {
 }
 
 fn main() -> ExitCode {
+    // Linux fallback-prompt helper subprocess (no zenity/portal for
+    // rfd): show the prompt and exit before the single-instance lock
+    // the parent process already holds. See `fallback_prompt`.
+    if let Some(code) = ui::fallback_prompt::run_helper_if_requested() {
+        return ExitCode::from(code as u8);
+    }
     // `Program.Main` wraps ALL of Main in try/catch ->
     // `ExceptionForm.ShowDialog(ex.ToString())` then `return` — the
     // process exits 0. The panic hook and the

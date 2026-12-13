@@ -1,0 +1,120 @@
+// FallbackPromptForm — port-invented prompt surface for Linux systems
+// where rfd has no working backend (no `zenity` for message dialogs,
+// no xdg-desktop-portal + no `zenity` for file dialogs; see
+// crates/ui/src/fallback_prompt.rs). Shown by a helper subprocess of
+// the same binary so the caller keeps the blocking modal contract of
+// `MessageBox.Show` / `OpenFileDialog.ShowDialog` without a nested
+// Slint event loop. Not a port of any reference form; geometry follows
+// the other misc dialogs (DialogWindow caption + DlgButton metrics).
+
+import { DialogKeyScope, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
+import { DialogWindow } from "../dialog_window.slint";
+
+export component FallbackPromptForm inherits DialogWindow {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
+    preferred-width: 440px;
+    preferred-height: root.mode == 3 ? 212px : 182px;
+    min-width: 440px;
+    max-width: 440px;
+    min-height: root.mode == 3 ? 212px : 182px;
+    max-height: root.mode == 3 ? 212px : 182px;
+    default-font-size: 11px;
+    default-font-family: "Microsoft Sans Serif";
+    background: #f0f0f0;
+
+    in-out property <string> window-title: "";
+    title: root.window-title;
+    // 0 = OK, 1 = Yes/No, 2 = Yes/No/Cancel, 3 = file path entry
+    // (OK/Cancel + edit field).
+    in property <int> mode: 0;
+    in property <string> body-text: "";
+    in-out property <string> path-text: "";
+
+    // Result codes mirror fallback_prompt::FallbackResult ordering:
+    // 0 = Ok, 1 = Yes, 2 = No, 3 = Cancel. Caption X resolves like a
+    // native message box close: OK-only -> Ok (the user saw it),
+    // Yes/No -> No, Yes/No/Cancel and file entry -> Cancel.
+    callback answered(int);
+
+    caption-close => {
+        root.answered(root.mode == 0 ? 0 : root.mode == 1 ? 2 : 3);
+    }
+
+    dlg-keys := DialogKeyScope {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: parent.height;
+        // Enter = default button (Button1: OK / Yes / file OK).
+        ok => { root.answered(root.mode == 1 || root.mode == 2 ? 1 : 0); }
+        cancel => {
+            root.answered(root.mode == 0 ? 0 : root.mode == 1 ? 2 : 3);
+        }
+
+        Text {
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: root.mode == 3 ? 44px : 92px;
+            text: root.body-text;
+            color: #000000;
+            wrap: word-wrap;
+            vertical-alignment: top;
+        }
+
+        // File-path entry (mode 3 only): the typed path is read back
+        // by the helper process on OK.
+        path-edit := DlgEdit {
+            x: 12px;
+            y: 64px;
+            width: parent.width - 24px;
+            height: 20px;
+            single-line: true;
+            text <=> root.path-text;
+            visible: root.mode == 3;
+        }
+
+        // Button row, bottom-right, 75x23 with 6px gaps (DlgButton
+        // metrics). Positions are computed from the mode's button
+        // count so the row stays right-aligned.
+        DlgButton {
+            x: parent.width - 12px - 75px
+                - (root.mode == 2 ? 162px : root.mode == 0 ? 0px : 81px);
+            y: root.client-height - 35px;
+            width: 75px;
+            height: 23px;
+            text: root.mode == 1 || root.mode == 2 ? "Yes" : "OK";
+            default-button: true;
+            clicked => {
+                root.answered(root.mode == 1 || root.mode == 2 ? 1 : 0);
+            }
+        }
+        DlgButton {
+            x: parent.width - 12px - 75px - (root.mode == 2 ? 81px : 0px);
+            y: root.client-height - 35px;
+            width: 75px;
+            height: 23px;
+            text: root.mode == 3 ? "Cancel" : "No";
+            visible: root.mode != 0;
+            clicked => { root.answered(root.mode == 3 ? 3 : 2); }
+        }
+        DlgButton {
+            x: parent.width - 12px - 75px;
+            y: root.client-height - 35px;
+            width: 75px;
+            height: 23px;
+            text: "Cancel";
+            visible: root.mode == 2;
+            clicked => { root.answered(3); }
+        }
+    }
+
+    /// File mode starts with keyboard focus in the path field.
+    public function focus-primary() {
+        if (root.mode == 3) {
+            dlg-keys.field-focus-claimed = true;
+            path-edit.focus-input();
+        }
+    }
+}

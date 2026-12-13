@@ -13,6 +13,7 @@ include!(concat!(env!("OUT_DIR"), "/misc_about.rs"));
 include!(concat!(env!("OUT_DIR"), "/misc_bulk_timeouts.rs"));
 include!(concat!(env!("OUT_DIR"), "/misc_color_picker.rs"));
 include!(concat!(env!("OUT_DIR"), "/misc_exception.rs"));
+include!(concat!(env!("OUT_DIR"), "/misc_fallback_prompt.rs"));
 include!(concat!(env!("OUT_DIR"), "/misc_hotkey_bind.rs"));
 include!(concat!(env!("OUT_DIR"), "/misc_image_overlay.rs"));
 include!(concat!(env!("OUT_DIR"), "/misc_prompt.rs"));
