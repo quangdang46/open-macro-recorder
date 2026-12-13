@@ -150,42 +150,69 @@ impl MacroCommand for BreakpointCommand {
     }
 }
 
-/// `GotoCommand` — jumps to the label's command index. Inside a REPEAT
-/// whose body does not contain the target, the repeater is popped (and its
-/// counter reset) before jumping. Missing label = no-op.
+/// `GotoCommand` — jumps to the label's command index. Every active
+/// REPEAT whose body does not contain the target is popped (and its
+/// counter reset) before jumping, innermost first: a jump out of nested
+/// loops leaves no stale repeater behind, and a jump from an inner loop
+/// into the outer loop's body pops only the inner one. Missing label =
+/// no-op.
 pub struct GotoCommand {
     pub label_name: String,
 }
 
 impl MacroCommand for GotoCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        // C# guards the whole lookup with `LabelCommands.Count != 0` and a
-        // try/catch; `label_index` returning None covers both.
         let command_index = ctx.label_index(&self.label_name)?;
-        if let Some(repeat) = ctx.repeaters.last() {
-            // The boundary is the LAST EndRepeatCommand after the repeat
-            // start (faithful to the specified scan, not nesting-matched). `num != 0`
-            // means "an EndRepeat was found" since index 0 can't be one here.
-            let mut last_end_repeat = 0usize;
-            for i in repeat.command_index..ctx.commands.len() {
-                if ctx.command_kind(i) == Some(CommandKind::EndRepeat) {
-                    last_end_repeat = i;
+        while let Some(repeat) = ctx.repeaters.last() {
+            // The boundary of an active loop is its MATCHING
+            // EndRepeatCommand (depth-counted from the REPEAT, like the
+            // EXIT LOOP scan) — not any later loop's ENDREPEAT, which
+            // would make a target between two loops look "inside" the
+            // first one. A REPEAT with no matching ENDREPEAT runs to
+            // the end of the list, so there is no boundary to leave:
+            // keep it (a GOTO back-edge re-entering it shares its
+            // counter, see `RepeatCommand::process`).
+            let mut depth = 0usize;
+            let mut matching_end = None;
+            for i in (repeat.command_index + 1)..ctx.commands.len() {
+                match ctx.command_kind(i) {
+                    Some(CommandKind::Repeat) => depth += 1,
+                    Some(CommandKind::EndRepeat) => {
+                        if depth == 0 {
+                            matching_end = Some(i);
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
                 }
             }
-            if last_end_repeat != 0
-                && (command_index < repeat.command_index || command_index > last_end_repeat)
-            {
-                // `RepeatersStack.Pop()` then
-                // `repeatCommand.ResetInternalCounter()` — the counter
-                // lives on the shared command object, so the reset hits
-                // every REMAINING entry pushed for the same REPEAT
-                // (emulated per-entry; see `RepeatCommand::process`).
-                if let Some(popped) = ctx.repeaters.pop() {
-                    for r in ctx.repeaters.iter_mut() {
-                        if r.command_index == popped.command_index {
-                            r.iteration = 0;
-                        }
+            let Some(matching_end) = matching_end else {
+                break;
+            };
+            if command_index >= repeat.command_index && command_index <= matching_end {
+                break;
+            }
+            // Pop the repeater and reset its counter — the counter
+            // lives on the shared command object, so the reset hits
+            // every REMAINING entry pushed for the same REPEAT
+            // (emulated per-entry; see `RepeatCommand::process`).
+            if let Some(popped) = ctx.repeaters.pop() {
+                for r in ctx.repeaters.iter_mut() {
+                    if r.command_index == popped.command_index {
+                        r.iteration = 0;
                     }
+                }
+                // Entries pushed for the SAME REPEAT are one shared
+                // loop, not nested loops: popping one entry and
+                // resetting the shared counter is the whole exit, so
+                // stop instead of also popping its siblings.
+                if ctx
+                    .repeaters
+                    .last()
+                    .is_some_and(|r| r.command_index == popped.command_index)
+                {
+                    break;
                 }
             }
         }

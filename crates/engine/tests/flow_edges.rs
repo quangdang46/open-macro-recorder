@@ -943,3 +943,96 @@ ENDREPEAT
         "huge REPEAT did not stop"
     );
 }
+
+// ---------- GOTO out of nested REPEATs (control-flow audit) ----------
+
+/// GOTO from an inner REPEAT to a label in the OUTER loop body (past
+/// the inner ENDREPEAT) must pop only the inner repeater: the outer
+/// loop still iterates its full count. If the inner repeater stays on
+/// the stack, the outer ENDREPEAT pops/iterates the INNER loop
+/// instead, so the body runs inner-count times and the outer count is
+/// lost (A,B x3 then C, instead of A,B x2 then C).
+#[test]
+fn goto_from_inner_repeat_to_outer_body_pops_only_inner() {
+    let f = fixture(
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+GOTO : mid
+ENDREPEAT
+LABEL : mid
+Keyboard : B : KeyDown
+ENDREPEAT
+Keyboard : C : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![key(65), key(66), key(65), key(66), key(67)])
+    );
+    assert!(f.rig.messages().is_empty());
+}
+
+/// GOTO from a nested REPEAT to a label past BOTH loops must pop both
+/// repeaters. A leftover outer repeater is observable after the jump:
+/// `IF ITERATION EQUALS : 1` would still see it (iteration 0) and take
+/// the true branch even though no loop is active any more.
+#[test]
+fn goto_out_of_nested_repeat_pops_both_repeaters() {
+    let f = fixture(
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+GOTO : out
+ENDREPEAT
+ENDREPEAT
+LABEL : out
+IF ITERATION EQUALS : 1 : 0
+Keyboard : B : KeyDown
+ELSE
+Keyboard : C : KeyDown
+ENDIF
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(67)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// Same jump, but an unrelated REPEAT..ENDREPEAT sits after the target
+/// label. The boundary of each active loop is its MATCHING ENDREPEAT,
+/// so the later loop must not make the target look "inside" the
+/// nested loops: both repeaters pop, the later loop runs its own
+/// count, and no stale repeater remains for IF ITERATION afterwards.
+#[test]
+fn goto_out_of_nested_repeat_before_later_loop_pops_both() {
+    let f = fixture(
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+GOTO : out
+ENDREPEAT
+ENDREPEAT
+LABEL : out
+Keyboard : B : KeyDown
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+Keyboard : C : KeyDown
+ENDREPEAT
+IF ITERATION EQUALS : 1 : 0
+Keyboard : D : KeyDown
+ELSE
+Keyboard : E : KeyDown
+ENDIF
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![key(65), key(66), key(67), key(67), key(69)])
+    );
+    assert!(f.rig.messages().is_empty());
+}
