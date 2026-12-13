@@ -2345,13 +2345,17 @@ impl RecorderApp {
     }
 
     /// Persist settings through `settings_store::save_settings`.
-    /// A failed write is logged, not swallowed (w9-exceptions F2):
-    /// the specified `Settings` setters throw on registry failure, and the
-    /// port's never-crash policy keeps it non-fatal but visible.
-    pub fn save_settings(&self) {
-        if let Err(e) = openrecorder_engine::save_settings(&self.inner.settings()) {
+    /// U6: the error is returned (and logged) so dialog callers can
+    /// tell the user and keep the dialog open instead of closing as
+    /// if saved; the specified `Settings` setters throw on registry
+    /// failure (w9-exceptions F2), and the port's never-crash policy
+    /// keeps it non-fatal but visible.
+    pub fn save_settings(&self) -> std::io::Result<()> {
+        let result = openrecorder_engine::save_settings(&self.inner.settings());
+        if let Err(e) = &result {
             eprintln!("openrecorder: cannot persist settings: {e}");
         }
+        result
     }
 
     /// Run `f` against the command collection (read or mutate).

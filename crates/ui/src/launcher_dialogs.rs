@@ -34,8 +34,8 @@
 //!   `<config>/OpenMacroRecorder/launcher_settings.json`
 //!   ([`LauncherSettingsStore`]); actual registration at login is
 //!   implemented platform-side — `apply_auto_start_platform`
-//!   (registry Run key on Windows, launchd agent on macOS, no-op
-//!   elsewhere — Linux autostart is unimplemented, internal notes BG14),
+//!   (registry Run key on Windows, launchd agent on macOS, XDG
+//!   autostart `.desktop` entry on Linux; no-op on other platforms),
 //!   probed via
 //!   `auto_start_probe` so the checkbox reflects real state.
 //! - `AbortPlayKey`/`AbortPlayKeyMod`/`HidePlayWnd` persist through
@@ -310,20 +310,51 @@ pub fn apply_settings_draft(
 /// so the HKCU hotkey export is deferred to the close path — the JSON
 /// store and `StartLauncherMinimized` still persist immediately.
 pub fn commit_settings(runtime: &LauncherRuntime, draft: &LauncherSettingsDraft) -> io::Result<()> {
-    // `Settings.AutoStart` setter — the specified writes/deletes the Run key
-    // value immediately, independent of the JSON store.
-    apply_auto_start(draft.auto_start);
-    save_launcher_settings(&LauncherSettingsStore {
-        auto_start: draft.auto_start,
-    })?;
-    runtime.set_start_minimized(draft.start_minimized);
-    runtime.save_store()?;
+    // U6: persist the JSON stores FIRST and apply the OS autostart
+    // registration LAST. Previously `apply_auto_start` ran first and
+    // its failure was only logged, so a save error midway left the OS
+    // registration flipped while the dialog closed as if saved.
+    // Every step is idempotent, so the caller can keep the dialog
+    // open on error and let the user fix the cause and press OK
+    // again; the error names what already persisted (partial commit
+    // is reported, never silent).
+    let mut done: Vec<&str> = Vec::new();
+    let mut step = |name: &'static str, r: io::Result<()>| -> io::Result<()> {
+        match r {
+            Ok(()) => {
+                done.push(name);
+                Ok(())
+            }
+            Err(e) => Err(io::Error::new(
+                e.kind(),
+                if done.is_empty() {
+                    format!("{name} failed: {e}")
+                } else {
+                    format!("{name} failed: {e} (already saved: {})", done.join(", "))
+                },
+            )),
+        }
+    };
     let mut settings = settings_store::load_settings();
     settings.abort_play_key = draft.abort_play_key;
     settings.abort_play_key_mod = HotkeyModifiers(draft.abort_play_key_mod & LAUNCHER_MOD_MASK);
     settings.hide_play_wnd = draft.hide_play_wnd;
-    settings_store::save_settings(&settings)?;
+    step("settings.json", settings_store::save_settings(&settings))?;
+    step(
+        "launcher_settings.json",
+        save_launcher_settings(&LauncherSettingsStore {
+            auto_start: draft.auto_start,
+        }),
+    )?;
+    runtime.set_start_minimized(draft.start_minimized);
+    step("launcher.json", runtime.save_store())?;
     runtime.apply_engine_settings(&settings);
+    // `Settings.AutoStart` setter — writes/deletes the OS login-item
+    // registration, now only once every store above persisted.
+    step(
+        "autostart registration",
+        apply_auto_start_platform(draft.auto_start),
+    )?;
     Ok(())
 }
 
@@ -337,19 +368,8 @@ pub fn commit_settings(runtime: &LauncherRuntime, draft: &LauncherSettingsDraft)
 // (documented substitution — no login-items API is wired). Both take
 // effect at next logon, like the Run key.
 
-/// Best-effort `AutoStart` apply — mirrors the specified setter, which lets
-/// the `SetValue` error propagate but swallows `DeleteValue` failures.
-/// We log-and-continue either way (the JSON store stays authoritative
-/// for the checkbox state).
-fn apply_auto_start(enabled: bool) {
-    if let Err(e) = apply_auto_start_platform(enabled) {
-        eprintln!(
-            "openrecorder-launcher: autostart {} failed: {e}",
-            if enabled { "enable" } else { "disable" }
-        );
-    }
-}
-
+/// `AutoStart` apply errors propagate to [`commit_settings`], which
+/// reports them to the user (U6) instead of log-and-continue.
 #[cfg(windows)]
 fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
     use windows_sys::Win32::System::Registry::{
@@ -455,7 +475,71 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
     std::fs::write(&plist, body)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+/// XDG autostart entry file name under `$XDG_CONFIG_HOME/autostart`
+/// (freedesktop autostart spec; U7 — previously Linux was a silent
+/// no-op while the checkbox ticked and persisted).
+#[cfg(target_os = "linux")]
+const AUTOSTART_DESKTOP_FILE: &str = "openmacrorecorder-hotkey-launcher.desktop";
+
+/// `Exec` value for the autostart entry: the launcher exe path,
+/// double-quoted when it contains spaces/quotes (same rule as the
+/// APP-1 `.mcr` association entry in `crates/app/src/file_assoc.rs`),
+/// with `%` escaped as `%%` per the desktop-entry spec.
+#[cfg(target_os = "linux")]
+fn autostart_exec_value(exe: &Path) -> String {
+    let s = exe.display().to_string().replace('%', "%%");
+    if s.contains(' ') || s.contains('"') || s.contains('\'') {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    } else {
+        s
+    }
+}
+
+/// Full text of the XDG autostart `.desktop` entry.
+#[cfg(target_os = "linux")]
+fn autostart_desktop_entry_text(exe: &Path) -> String {
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=OpenMacroRecorder Hotkey Launcher\n\
+         Comment=Start the OpenMacroRecorder hotkey launcher at login\n\
+         Exec={}\n\
+         Terminal=false\n\
+         X-GNOME-Autostart-enabled=true\n",
+        autostart_exec_value(exe)
+    )
+}
+
+/// Write/remove the autostart entry inside `dir` (split out for tests).
+#[cfg(target_os = "linux")]
+fn apply_auto_start_linux_in(dir: &Path, exe: &Path, enabled: bool) -> io::Result<()> {
+    let path = dir.join(AUTOSTART_DESKTOP_FILE);
+    if !enabled {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+    }
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(&path, autostart_desktop_entry_text(exe))
+}
+
+#[cfg(target_os = "linux")]
+fn autostart_dir() -> Option<PathBuf> {
+    // BaseDirs::config_dir honours $XDG_CONFIG_HOME, else ~/.config.
+    directories::BaseDirs::new().map(|b| b.config_dir().join("autostart"))
+}
+
+#[cfg(target_os = "linux")]
+fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
+    let dir =
+        autostart_dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no config dir"))?;
+    let exe = std::env::current_exe()?;
+    apply_auto_start_linux_in(&dir, &exe, enabled)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn apply_auto_start_platform(_enabled: bool) -> io::Result<()> {
     // No login-item mechanism wired for other platforms (documented).
     Ok(())
@@ -518,7 +602,14 @@ fn auto_start_probe() -> Option<bool> {
     Some(plist.exists())
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+fn auto_start_probe() -> Option<bool> {
+    // Checkbox reflects the real XDG autostart entry, like the
+    // Run-key / LaunchAgents probes on Windows/macOS.
+    autostart_dir().map(|d| d.join(AUTOSTART_DESKTOP_FILE).exists())
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn auto_start_probe() -> Option<bool> {
     None
 }
@@ -820,6 +911,35 @@ mod tests {
             load_launcher_settings_from(&path),
             LauncherSettingsStore::default()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// U7: Linux autostart writes a real XDG `.desktop` entry and
+    /// removing it is idempotent; Exec quoting follows APP-1 rules.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_autostart_desktop_entry_roundtrip() {
+        let dir = temp_dir("autostart");
+        let exe = Path::new("/opt/My Apps/openrecorder-launcher");
+        apply_auto_start_linux_in(&dir, exe, true).unwrap();
+        let text = fs::read_to_string(dir.join(AUTOSTART_DESKTOP_FILE)).unwrap();
+        assert!(text.contains("[Desktop Entry]\n"));
+        assert!(text.contains("Type=Application\n"));
+        assert!(text.contains("Exec=\"/opt/My Apps/openrecorder-launcher\"\n"));
+        assert!(text.contains("X-GNOME-Autostart-enabled=true\n"));
+        // plain path stays unquoted; % is escaped per spec
+        assert_eq!(
+            autostart_exec_value(Path::new("/usr/bin/openrecorder-launcher")),
+            "/usr/bin/openrecorder-launcher"
+        );
+        assert_eq!(
+            autostart_exec_value(Path::new("/opt/100%/launcher")),
+            "/opt/100%%/launcher"
+        );
+        apply_auto_start_linux_in(&dir, exe, false).unwrap();
+        assert!(!dir.join(AUTOSTART_DESKTOP_FILE).exists());
+        // disable when absent is not an error
+        apply_auto_start_linux_in(&dir, exe, false).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

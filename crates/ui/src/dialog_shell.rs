@@ -2257,10 +2257,27 @@ fn open_settings_dialog(ctx: &ShellCtx) {
                     };
                     match result {
                         Ok(()) => {
-                            let _ = f.hide();
                             sync_settings(&ctx2);
-                            ctx2.recorder.save_settings();
-                            true
+                            match ctx2.recorder.save_settings() {
+                                Ok(()) => {
+                                    let _ = f.hide();
+                                    true
+                                }
+                                Err(e) => {
+                                    // U6: do not close as if saved —
+                                    // keep the dialog open (hotkeys
+                                    // stay suspended, like the
+                                    // conflict arm) so OK can retry.
+                                    notify_user_titled(
+                                        &format!(
+                                            "Could not save settings: {e}\n\n\
+                                             Fix the problem and press OK to try again."
+                                        ),
+                                        "Error",
+                                    );
+                                    false
+                                }
+                            }
                         }
                         Err(conflict) => {
                             // C# shows conflict.message and keeps the dialog open.
@@ -3159,6 +3176,14 @@ fn open_check_updates_dialog(ctx: &ShellCtx) {
 /// opens the purchase URL (dialog stays up 4s like the specified
 /// `Thread.Sleep(4000)`), EnterSerial calls `license_register` inline
 /// and discards the result.
+/// U8 once-gate: returns `true` only for the first claim. The
+/// UpdateFail CheckPricing arm keeps the dialog up for 4s (the
+/// original froze the UI with `Thread.Sleep(4000)`); without a gate
+/// a second OK click re-opened the purchase URL.
+fn claim_once(flag: &Cell<bool>) -> bool {
+    !flag.replace(true)
+}
+
 fn open_update_fail_dialog(ctx: &ShellCtx) {
     let form = match UpdateFailForm::new() {
         Ok(f) => f,
@@ -3174,6 +3199,8 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
     // timer's own hide would double-decrement the modal count. The
     // once-flag makes every close path idempotent.
     let modal_closed = Rc::new(Cell::new(false));
+    // U8: OK is single-shot — see `claim_once`.
+    let ok_claimed = Rc::new(Cell::new(false));
     {
         // Caption X — `Updater` ignores `ShowDialog()`'s result, so
         // dismissing must not apply `choice` (no CancelButton either).
@@ -3195,8 +3222,14 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
         let weak = form.as_weak();
         let ctx3 = ctx.clone();
         let modal_closed = modal_closed.clone();
+        let ok_claimed = ok_claimed.clone();
         form.on_ok(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                // U8: ignore repeat OK while the CheckPricing 4s
+                // timer is pending (or after any arm dismissed).
+                if !claim_once(&ok_claimed) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -3379,7 +3412,9 @@ fn finish_welcome(ctx: &ShellCtx, form: &WelcomeForm) {
     }
     let _ = form.hide();
     sync_settings(ctx);
-    ctx.recorder.save_settings();
+    if let Err(e) = ctx.recorder.save_settings() {
+        notify_user_titled(&format!("Could not save settings: {e}"), "Error");
+    }
     ctx.refresh.set(true);
 }
 
@@ -3414,7 +3449,9 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
         let disable = form.get_disable_startup();
         ctx.state.borrow_mut().settings_mut().disable_startup_screen = disable;
         sync_settings(ctx);
-        ctx.recorder.save_settings();
+        if let Err(e) = ctx.recorder.save_settings() {
+            notify_user_titled(&format!("Could not save settings: {e}"), "Error");
+        }
     };
     {
         let weak = form.as_weak();
@@ -5201,6 +5238,16 @@ pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U8: UpdateFail OK is single-shot — the second claim (repeat
+    /// OK during the CheckPricing 4s window) is refused.
+    #[test]
+    fn claim_once_only_first_wins() {
+        let flag = Cell::new(false);
+        assert!(claim_once(&flag));
+        assert!(!claim_once(&flag));
+        assert!(!claim_once(&flag));
+    }
 
     /// DOC-10 / internal notes W9 residual: a real window position of
     /// exactly -1 must clamp to 0 like the specified getter (not be dropped as

@@ -2087,11 +2087,30 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let draft = settings_draft_from_form(&form);
                     let runtime = state.borrow().runtime.clone();
-                    if let Err(e) = commit_settings(&runtime, &draft) {
-                        eprintln!("openrecorder-launcher: cannot save settings: {e}");
+                    match commit_settings(&runtime, &draft) {
+                        Ok(()) => {
+                            launcher_dialog_closed(&state);
+                            let _ = form.hide();
+                        }
+                        Err(e) => {
+                            // U6: never close as if saved — tell the
+                            // user (the error names any partial
+                            // commit) and keep the dialog open so
+                            // OK can be retried after fixing the
+                            // cause (read-only config, full disk...).
+                            eprintln!("openrecorder-launcher: cannot save settings: {e}");
+                            openrecorder_ui::dialog_shell::native_message_box(
+                                "Error",
+                                &format!(
+                                    "Could not save settings: {e}\n\n\
+                                     Fix the problem and press OK to try again, \
+                                     or Cancel to discard."
+                                ),
+                                openrecorder_ui::dialog_shell::NativeMessageIcon::Error,
+                                openrecorder_ui::dialog_shell::NativeMessageButtons::Ok,
+                            );
+                        }
                     }
-                    launcher_dialog_closed(&state);
-                    let _ = form.hide();
                 }));
                 if let Err(payload) = result {
                     launcher_dialog_closed(&state);
