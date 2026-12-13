@@ -11263,8 +11263,11 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// of 2.3.4, so no layout is defined for it) —
 /// fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
-/// and pixel-offset modes are accepted but not reproduced:
-/// edges take the same pixel-centre rule as the GDI subset.
+/// modes are accepted but not reproduced, and a None-family
+/// pixel-offset mode moves only the continuous sampling point
+/// (image, texture and gradient brushes) to integer pixel
+/// centres: geometry edges, strokes and clipping take the same
+/// pixel-centre rule as the GDI subset under every mode.
 #[derive(Clone)]
 enum EmfPlusObject {
     Brush(EmfPlusBrush),
@@ -11456,6 +11459,22 @@ struct EmfPlusGraphics {
     /// model (the initial GDI+ default filtering is
     /// unverified, DOC-20).
     interpolation: Option<u32>,
+    /// PixelOffsetMode explicitly set by
+    /// EmfPlusSetPixelOffsetMode, if any (MS-EMFPLUS
+    /// 2.1.1.26): Default (0) and HighSpeed (1) are
+    /// None (3), pixel centres on integer coordinates;
+    /// HighQuality (2) is Half (4), centres on
+    /// half-integer coordinates. The rasterizer's
+    /// pixel-centre rule is the Half convention, so a
+    /// None-family mode shifts the continuous sampling
+    /// point (image, texture and gradient brushes)
+    /// half a device pixel back on both axes; geometry
+    /// edges, strokes, clipping and hatch patterns
+    /// keep the centre rule, as their None-mode
+    /// boundary behaviour is not spec-pinned (DOC-20).
+    /// Unset keeps the centre rule (the initial mode
+    /// of a playback Graphics is unverified, DOC-20).
+    pixel_offset: Option<u32>,
 }
 
 impl Default for EmfPlusGraphics {
@@ -11468,6 +11487,7 @@ impl Default for EmfPlusGraphics {
             origin: (0, 0),
             compositing_copy: false,
             interpolation: None,
+            pixel_offset: None,
         }
     }
 }
@@ -11753,6 +11773,31 @@ impl EmfPlusState {
         self.levels.last_mut().expect("base level always present")
     }
 
+    /// Device-space shift of the continuous sampling
+    /// point from the rasterizer's pixel centre
+    /// (x + 0.5, y + 0.5) under the PixelOffsetMode in
+    /// effect: the None family (Default / HighSpeed /
+    /// None) centres pixels on integer coordinates, so
+    /// sampling moves half a pixel back on both axes;
+    /// Half / HighQuality and unset keep the centre.
+    fn sampling_shift(&self) -> f64 {
+        match self.graphics().pixel_offset {
+            Some(0) | Some(1) | Some(3) => -0.5,
+            _ => 0.0,
+        }
+    }
+
+    /// Affine sampling coefficients `a*px + b*py + c`
+    /// re-anchored from the pixel centre to the
+    /// shifted sampling point (px + shift, py + shift).
+    fn shifted(coeff: [f64; 3], shift: f64) -> [f64; 3] {
+        [
+            coeff[0],
+            coeff[1],
+            emf_plus_saturate(coeff[2] + shift * (coeff[0] + coeff[1])),
+        ]
+    }
+
     /// Matrix composition in GDI+ order: `inner` applies
     /// to points first, then `outer`.
     fn compose(outer: [f64; 6], inner: [f64; 6]) -> [f64; 6] {
@@ -11977,9 +12022,10 @@ impl EmfPlusState {
                 } else {
                     [0.0; 3]
                 };
+                let shift = self.sampling_shift();
                 Some(MetafileBrush::LinearGradient {
-                    s,
-                    r,
+                    s: Self::shifted(s, shift),
+                    r: Self::shifted(r, shift),
                     w2: w * w,
                     h2: h * h,
                     wrap: *wrap,
@@ -12032,12 +12078,13 @@ impl EmfPlusState {
                         alpha: 0,
                     });
                 };
+                let shift = self.sampling_shift();
                 Some(MetafileBrush::Texture {
                     pixels: pixels.clone(),
                     width: *width,
                     height: *height,
-                    u: [inv[0], inv[2], inv[4]],
-                    v: [inv[1], inv[3], inv[5]],
+                    u: Self::shifted([inv[0], inv[2], inv[4]], shift),
+                    v: Self::shifted([inv[1], inv[3], inv[5]], shift),
                     wrap: *wrap,
                     bilinear,
                     copy,
@@ -12081,7 +12128,12 @@ impl EmfPlusState {
                     focus: *focus,
                     gamma: *gamma,
                     wrap: *wrap,
-                    inv: [inv[0], inv[2], inv[4], inv[1], inv[3], inv[5]],
+                    inv: {
+                        let shift = self.sampling_shift();
+                        let bx = Self::shifted([inv[0], inv[2], inv[4]], shift);
+                        let by = Self::shifted([inv[1], inv[3], inv[5]], shift);
+                        [bx[0], bx[1], bx[2], by[0], by[1], by[2]]
+                    },
                     copy,
                 })
             }
@@ -12649,7 +12701,11 @@ impl EmfPlusState {
                 alpha * wx[2] + beta * wy[2] + gamma,
             ]
         };
-        let (u, v) = (compose(u_of), compose(v_of));
+        let shift = self.sampling_shift();
+        let (u, v) = (
+            Self::shifted(compose(u_of), shift),
+            Self::shifted(compose(v_of), shift),
+        );
         if !u.iter().chain(v.iter()).all(|value| value.is_finite()) {
             // Sampling coefficients overflowed (a
             // vanishing destination far from the
@@ -16310,14 +16366,17 @@ impl EmfPlusState {
                 // reserved X bits MUST be ignored) and
                 // DataSize MUST be 0, so any body bytes
                 // are malformed. Anti-alias, text
-                // hint/contrast, pixel offset and
-                // compositing quality are accepted inert
-                // (see the subset note); compositing mode
-                // (SourceOver 0 / SourceCopy 1) is tracked,
-                // as it decides whether an alpha solid
-                // colour blends or overwrites, and
-                // interpolation mode (0..=7) is tracked,
-                // as DrawImage sampling is nearest only.
+                // hint/contrast and compositing quality
+                // are accepted inert (see the subset
+                // note); compositing mode (SourceOver 0 /
+                // SourceCopy 1) is tracked, as it decides
+                // whether an alpha solid colour blends or
+                // overwrites, interpolation mode (0..=7)
+                // is tracked, as it decides DrawImage and
+                // texture sampling, and pixel offset mode
+                // (0..=4) is tracked, as the None family
+                // moves the continuous sampling point to
+                // integer pixel centres.
                 // A value outside its enumeration
                 // (SmoothingMode/TextRenderingHint 0..=5,
                 // TextContrast 1000..=2200, PixelOffsetMode
@@ -16336,6 +16395,9 @@ impl EmfPlusState {
                     }
                     if kind == 0x4021 && flags & 0xFF <= 7 {
                         self.graphics_mut().interpolation = Some(flags as u32 & 0xFF);
+                    }
+                    if kind == 0x4022 && flags & 0xFF <= 4 {
+                        self.graphics_mut().pixel_offset = Some(flags as u32 & 0xFF);
                     }
                 }
                 // EmfPlusSave (2.3.7.5) / EmfPlusRestore
@@ -16413,6 +16475,7 @@ impl EmfPlusState {
                         // compositing mode.
                         compositing_copy: self.graphics().compositing_copy,
                         interpolation: self.graphics().interpolation,
+                        pixel_offset: self.graphics().pixel_offset,
                     };
                     // The ratio of two finite f32 rects is
                     // always finite in f64, but composing
@@ -16470,6 +16533,7 @@ impl EmfPlusState {
                     let level = EmfPlusGraphics {
                         compositing_copy: self.graphics().compositing_copy,
                         interpolation: self.graphics().interpolation,
+                        pixel_offset: self.graphics().pixel_offset,
                         ..EmfPlusGraphics::default()
                     };
                     self.begin_container(rd_u32(body, 0)?, level)?;
@@ -17107,6 +17171,16 @@ impl EmfPlusState {
                         continue;
                     }
                     let compositing_copy = body[2] == 1;
+                    // The PixelOffset byte is the total
+                    // state's PixelOffsetMode (2.3.8.2);
+                    // a value outside the enumeration
+                    // keeps the previous mode, as a failed
+                    // setter does.
+                    let pixel_offset = if body[11] <= 4 {
+                        Some(body[11] as u32)
+                    } else {
+                        self.graphics().pixel_offset
+                    };
                     let origin = (rd_i16(body, 4)? as i64, rd_i16(body, 6)? as i64);
                     // Compose the outer levels (all but
                     // the innermost) exactly as `xform`
@@ -17151,6 +17225,7 @@ impl EmfPlusState {
                             graphics.page_unit = 2; // UnitTypePixel
                             graphics.page_scale = 1.0;
                             graphics.compositing_copy = compositing_copy;
+                            graphics.pixel_offset = pixel_offset;
                             graphics.origin = origin;
                         }
                         _ => {
@@ -17173,6 +17248,7 @@ impl EmfPlusState {
                                 origin,
                                 compositing_copy,
                                 interpolation,
+                                pixel_offset,
                             }];
                         }
                     }
@@ -45935,14 +46011,19 @@ mod tests {
     /// GDI+ Graphics setter returning InvalidParameter
     /// leaves the property unchanged -- it does not
     /// reject the whole metafile. That is observable for
-    /// the two tracked modes: an invalid
+    /// the tracked modes: an invalid
     /// SetCompositingMode keeps SourceOver/SourceCopy,
-    /// and an invalid SetInterpolationMode keeps the
+    /// an invalid SetInterpolationMode keeps the
     /// previous mode (NearestNeighbor still draws, a
-    /// bicubic mode still fails the draw cleanly).
-    /// The other five are inert in this subset, so their
-    /// boundary and invalid values alike are accepted
-    /// and the fill after them paints.
+    /// bicubic mode still fails the draw cleanly), and
+    /// an invalid SetPixelOffsetMode keeps the previous
+    /// sampling point (pinned in the pixel-offset
+    /// fixture). The other four are inert in this
+    /// subset, so their boundary and invalid values
+    /// alike are accepted and the fill after them
+    /// paints; the solid fill below also paints the
+    /// same under every pixel-offset mode, as geometry
+    /// edges keep the pixel-centre rule.
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_property_enum_boundaries() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -46426,6 +46507,303 @@ mod tests {
                 "texture mode {m}"
             );
             assert!(scene(&[mode(m), texture(0)]).is_some(), "inert mode {m}");
+        }
+    }
+
+    /// EMF+ PixelOffsetMode sampling (ENG-4, MS-EMFPLUS
+    /// 2.1.1.26 / 2.3.6.5 EmfPlusSetPixelOffsetMode
+    /// 0x4022): Default (0) and HighSpeed (1) are None
+    /// (3) -- pixel centres on integer coordinates, the
+    /// pixel at the origin covering -0.5..0.5 -- and
+    /// HighQuality (2) is Half (4), centres on
+    /// half-integer coordinates, covering 0..1 (Microsoft
+    /// Learn, PixelOffsetMode enumeration: Half offsets
+    /// pixels by -0.5 units). The rasterizer's
+    /// pixel-centre rule is the Half convention, so an
+    /// explicit None-family mode moves the continuous
+    /// sampling point (DrawImage / DrawImagePoints, a
+    /// texture, linear-gradient or path-gradient brush,
+    /// including a pen's embedded brush through the
+    /// shared resolve path) half a device pixel back on
+    /// both axes; Half/HighQuality and unset keep the
+    /// centre rule (the initial mode of a playback
+    /// Graphics is unverified, DOC-20, as with
+    /// InterpolationMode). Geometry edges, strokes,
+    /// clipping and device-space hatch patterns keep
+    /// the pixel-centre rule under every mode: their
+    /// boundary/tie behaviour under None is not pinned
+    /// by the spec and needs a real GDI+ oracle
+    /// (DOC-20), so a solid integer fill paints the
+    /// same pixels either way. The mode is graphics
+    /// state: Save/Restore and containers inherit and
+    /// restore it, an invalid value keeps the previous
+    /// mode, and the reserved X bits are ignored.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pixel_offset_sampling() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_0000])); // black
+                                                              // 2x2 image object 0: red, green / blue,
+                                                              // half-alpha white (stored BGRA), as in the
+                                                              // interpolation fixture.
+        let mut image_data = dwords(&[0xDBC0_1002, 1, 2, 2, 8, 0x0026_200A, 0]);
+        image_data.extend_from_slice(&dwords(&[
+            0xFFFF_0000,
+            0xFF00_FF00,
+            0xFF00_00FF,
+            0x80FF_FFFF,
+        ]));
+        let image = plus(0x4008, 0x0500, &image_data);
+        let draw = |dest: [f32; 4]| {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+            data.extend_from_slice(&floats(&dest));
+            plus(0x401A, 0, &data)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let scene = |records: &[Vec<u8>]| {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&image);
+            for record in records {
+                stream.extend_from_slice(record);
+            }
+            decode_to_rgb24(&wrap_emf(&comment(&stream)))
+        };
+        let offset = |m: u16| plus(0x4022, m, &[]);
+        let (red, green, blue) = ([255, 0, 0], [0, 255, 0], [0, 0, 255]);
+        // Nearest DrawImage into 3x2: Half centres sample
+        // su 1/3, 1, 5/3 (red, green, green); None
+        // centres sample su 0, 2/3, 4/3 (red, red, green)
+        // and sv on the integer rows.
+        let narrow = draw([0.0, 0.0, 3.0, 2.0]);
+        for (records, want0, want1) in [
+            (
+                vec![narrow.clone()],
+                [red, green, green],
+                [blue, [128, 128, 128], [128, 128, 128]],
+            ),
+            (
+                vec![offset(2), narrow.clone()],
+                [red, green, green],
+                [blue, [128, 128, 128], [128, 128, 128]],
+            ),
+            (
+                vec![offset(4), narrow.clone()],
+                [red, green, green],
+                [blue, [128, 128, 128], [128, 128, 128]],
+            ),
+            (
+                vec![offset(0xFF04), narrow.clone()],
+                [red, green, green],
+                [blue, [128, 128, 128], [128, 128, 128]],
+            ),
+            (
+                vec![offset(0), narrow.clone()],
+                [red, red, green],
+                [blue, blue, [128, 128, 128]],
+            ),
+            (
+                vec![offset(1), narrow.clone()],
+                [red, red, green],
+                [blue, blue, [128, 128, 128]],
+            ),
+            (
+                vec![offset(3), narrow.clone()],
+                [red, red, green],
+                [blue, blue, [128, 128, 128]],
+            ),
+            (
+                vec![offset(0xFF03), narrow.clone()],
+                [red, red, green],
+                [blue, blue, [128, 128, 128]],
+            ),
+            // An invalid value keeps the previous mode.
+            (
+                vec![offset(3), offset(5), narrow.clone()],
+                [red, red, green],
+                [blue, blue, [128, 128, 128]],
+            ),
+            (
+                vec![offset(4), offset(0x00FF), narrow.clone()],
+                [red, green, green],
+                [blue, [128, 128, 128], [128, 128, 128]],
+            ),
+            // Save/Restore: Half inside, None back.
+            (
+                vec![
+                    offset(3),
+                    plus(0x4025, 0, &dwords(&[7])),
+                    offset(4),
+                    plus(0x4026, 0, &dwords(&[7])),
+                    narrow.clone(),
+                ],
+                [red, red, green],
+                [blue, blue, [128, 128, 128]],
+            ),
+            // A container inherits None; a Half set inside
+            // it does not leak out.
+            (
+                vec![offset(3), plus(0x4028, 0, &dwords(&[9])), narrow.clone()],
+                [red, red, green],
+                [blue, blue, [128, 128, 128]],
+            ),
+            (
+                vec![
+                    offset(3),
+                    plus(0x4028, 0, &dwords(&[9])),
+                    offset(4),
+                    plus(0x4029, 0, &dwords(&[9])),
+                    narrow.clone(),
+                ],
+                [red, red, green],
+                [blue, blue, [128, 128, 128]],
+            ),
+        ] {
+            let img = scene(&records).unwrap();
+            for x in 0..3 {
+                assert_eq!(px(&img, x, 0), want0[x], "x {x}");
+                assert_eq!(px(&img, x, 1), want1[x], "x {x}");
+            }
+            assert_eq!(px(&img, 3, 2), [0, 0, 0]);
+        }
+        // Bilinear DrawImage into 4x2 under None: gx
+        // clamps to 0, 0, 1/2, 1 across and gy to 0 on
+        // row 0, 1/2 on row 1.
+        let img = scene(&[plus(0x4021, 3, &[]), offset(3), draw([0.0, 0.0, 4.0, 2.0])]).unwrap();
+        assert_eq!(
+            [
+                px(&img, 0, 0),
+                px(&img, 1, 0),
+                px(&img, 2, 0),
+                px(&img, 3, 0)
+            ],
+            [red, red, [128, 128, 0], green]
+        );
+        assert_eq!(
+            [px(&img, 0, 1), px(&img, 2, 1)],
+            [[128, 0, 128], [112, 112, 112]]
+        );
+        // A texture brush (object 1, scale x2, Tile)
+        // under bilinear + None: gx -1/2, 0, 1/2, 1 with
+        // wrapped neighbours, gy -1/2 on row 0.
+        let texture = {
+            let mut data = dwords(&[0xDBC0_1002, 2, 0x02, 0]);
+            data.extend_from_slice(&floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+            data.extend_from_slice(&dwords(&[0xDBC0_1002, 1, 2, 2, 8, 0x0026_200A, 0]));
+            data.extend_from_slice(&dwords(&[
+                0xFFFF_0000,
+                0xFF00_FF00,
+                0xFF00_00FF,
+                0x80FF_FFFF,
+            ]));
+            plus(0x4008, 0x0101, &data)
+        };
+        let fill = {
+            let mut data = dwords(&[1, 1]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 2.0]));
+            plus(0x400A, 0, &data)
+        };
+        let img = scene(&[plus(0x4021, 3, &[]), offset(3), texture, fill]).unwrap();
+        assert_eq!(
+            [
+                px(&img, 0, 0),
+                px(&img, 1, 0),
+                px(&img, 2, 0),
+                px(&img, 3, 0)
+            ],
+            [
+                [112, 112, 112],
+                [128, 0, 128],
+                [112, 112, 112],
+                [96, 192, 96]
+            ]
+        );
+        // A linear gradient (object 2, Clamp, black to
+        // white over x 0..4) filled over the canvas:
+        // Half centres land on t 1/8, 3/8, 5/8, 7/8;
+        // None centres on t 0, 1/4, 1/2, 3/4.
+        let gradient = {
+            let mut data = dwords(&[0xDBC0_1002, 4, 0, 4]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 0.0]));
+            data.extend_from_slice(&dwords(&[0xFF00_0000, 0xFFFF_FFFF, 0, 0xFFFF_FFFF]));
+            plus(0x4008, 0x0102, &data)
+        };
+        let gradient_fill = {
+            let mut data = dwords(&[2, 1]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 1.0]));
+            plus(0x400A, 0, &data)
+        };
+        let gray = |v: u8| [v, v, v];
+        for (records, want) in [
+            (
+                vec![gradient.clone(), gradient_fill.clone()],
+                [gray(32), gray(96), gray(159), gray(223)],
+            ),
+            (
+                vec![offset(4), gradient.clone(), gradient_fill.clone()],
+                [gray(32), gray(96), gray(159), gray(223)],
+            ),
+            (
+                vec![offset(3), gradient.clone(), gradient_fill.clone()],
+                [gray(0), gray(64), gray(128), gray(191)],
+            ),
+        ] {
+            let img = scene(&records).unwrap();
+            for x in 0..4 {
+                assert_eq!(px(&img, x, 0), want[x], "gradient x {x}");
+            }
+        }
+        // Geometry edges keep the pixel-centre rule: a
+        // solid integer fill paints the same column
+        // under None and Half.
+        let solid = {
+            let mut data = dwords(&[0xFFC8_0000, 1]);
+            for n in [2i16, 0, 1, 2] {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, 0xC000, &data)
+        };
+        for m in [3u16, 4] {
+            let img = scene(&[offset(m), solid.clone()]).unwrap();
+            assert_eq!(px(&img, 2, 1), [200, 0, 0], "mode {m}");
+            assert_eq!(px(&img, 1, 1), [0, 0, 0], "mode {m}");
+            assert_eq!(px(&img, 3, 1), [0, 0, 0], "mode {m}");
         }
     }
 
