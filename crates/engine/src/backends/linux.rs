@@ -1645,8 +1645,16 @@ fn is_wait_cursor_name(name: &[u8]) -> bool {
 
 fn spawn_detached(argv: &[&str]) {
     if let Some((prog, args)) = argv.split_first() {
-        if let Err(e) = std::process::Command::new(prog).args(args).spawn() {
-            eprintln!("openrecorder: warning: failed to run {prog}: {e}");
+        match std::process::Command::new(prog).args(args).spawn() {
+            // Reap on a side thread: a dropped `Child` is never
+            // waited on, so every SHUTDOWN/LOCK/VPN command would
+            // otherwise leave a zombie for the app's lifetime.
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(e) => eprintln!("openrecorder: warning: failed to run {prog}: {e}"),
         }
     }
 }

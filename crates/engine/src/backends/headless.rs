@@ -192,29 +192,50 @@ impl PlatformHost for HeadlessHost {
             treat_as_regex,
         )
     }
-    // Linux `OPEN WEBSITE`/`OPEN FILE`: .NET `Process.Start` on Unix —
-    // `xdg-open` for URLs, direct exec for files (args split
-    // quote-aware like .NET's `ParseArgumentsIntoList`). Bounded wait
-    // like the macOS backend's `Run` (`WaitForExit(5000)`): a dropped
-    // `Child` leaves a zombie and an unbounded `wait()` can hang the
-    // playback thread on a wedged helper.
+    // Linux `OPEN WEBSITE`/`OPEN FILE`: the shell-launch semantics of
+    // the other backends (Windows `ShellExecuteW`, macOS
+    // `/usr/bin/open`) — launching returns as soon as the target is
+    // started, documents/folders open in their associated app, and
+    // the launched program is never waited on or killed by us.
     #[cfg(target_os = "linux")]
     fn open_url(&self, url: &str) {
         let mut cmd = std::process::Command::new("xdg-open");
         cmd.arg(url);
-        let _ = run_bounded(cmd, std::time::Duration::from_secs(5));
+        let _ = run_launcher(cmd, std::time::Duration::from_secs(5));
     }
     #[cfg(target_os = "linux")]
     fn open_url_checked(&self, url: &str) -> Result<(), String> {
         let mut cmd = std::process::Command::new("xdg-open");
         cmd.arg(url);
-        run_bounded(cmd, std::time::Duration::from_secs(5)).map_err(|e| e.to_string())
+        run_launcher(cmd, std::time::Duration::from_secs(5))
     }
     #[cfg(target_os = "linux")]
     fn open_file(&self, path: &str, arguments: &str, _run_as_admin: bool) {
-        let mut cmd = std::process::Command::new(path);
-        cmd.args(crate::backends::split_arguments(arguments));
-        let _ = run_bounded(cmd, std::time::Duration::from_secs(5));
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let path_var = std::env::var_os("PATH");
+        match open_file_plan(path, &cwd, path_var.as_deref()) {
+            OpenFilePlan::Direct(program) => {
+                let mut cmd = std::process::Command::new(&program);
+                // Args split quote-aware like .NET's
+                // `ParseArgumentsIntoList`.
+                cmd.args(crate::backends::split_arguments(arguments));
+                if spawn_detached_reaped(cmd).is_err() {
+                    // Exec-format/interpreter failure on a file the
+                    // shell would still hand to an associated app.
+                    let mut cmd = std::process::Command::new("xdg-open");
+                    cmd.arg(&program);
+                    let _ = run_launcher(cmd, std::time::Duration::from_secs(5));
+                }
+            }
+            OpenFilePlan::XdgOpen(target) => {
+                // `xdg-open` has no way to forward `arguments` to the
+                // associated app; opening the document/folder at all
+                // beats the old direct-exec failure being swallowed.
+                let mut cmd = std::process::Command::new("xdg-open");
+                cmd.arg(&target);
+                let _ = run_launcher(cmd, std::time::Duration::from_secs(5));
+            }
+        }
     }
     #[cfg(target_os = "linux")]
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
@@ -226,30 +247,109 @@ impl PlatformHost for HeadlessHost {
     }
 }
 
-/// Spawn `cmd` and wait up to `timeout` for it to exit — the Linux
-/// analogue of the macOS backend's `output_with_timeout` /
-/// cross-platform design `WaitForExit(5000)`. `Err` only when the spawn itself (or the
-/// wait) fails; a child killed at the deadline still counts as `Ok`
-/// since the launch succeeded. No `wait-timeout` dep: poll `try_wait`
-/// like the macOS helper.
+/// How a Linux `OPEN FILE` target is launched.
 #[cfg(target_os = "linux")]
-fn run_bounded(
+#[derive(Debug, PartialEq, Eq)]
+enum OpenFilePlan {
+    /// An executable program: spawn it directly (with the macro's
+    /// arguments) and let it run independently of playback.
+    Direct(std::path::PathBuf),
+    /// A document, folder, `.desktop` entry or missing target: hand
+    /// it to `xdg-open` for the associated application.
+    XdgOpen(std::path::PathBuf),
+}
+
+/// Decide the launch for `path` the way a shell would resolve it:
+/// a bare name first matches a file in the working directory (a
+/// document sitting next to the macro must not be looked up only in
+/// `PATH`), then an executable in `PATH`; anything with a separator
+/// is taken relative to the working directory. Only a regular file
+/// with an execute bit is run directly — everything else goes to
+/// `xdg-open`, so `OPEN FILE notes.txt` / `OPEN FILE /home/u/docs`
+/// open instead of failing exec silently.
+#[cfg(target_os = "linux")]
+fn open_file_plan(
+    path: &str,
+    cwd: &std::path::Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> OpenFilePlan {
+    use std::os::unix::fs::PermissionsExt;
+    let is_executable_file = |p: &std::path::Path| {
+        std::fs::metadata(p)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    };
+    if path.is_empty() {
+        return OpenFilePlan::Direct(std::path::PathBuf::from(path));
+    }
+    let p = std::path::Path::new(path);
+    let candidate = if path.contains('/') {
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        }
+    } else if cwd.join(p).exists() {
+        cwd.join(p)
+    } else if path_var
+        .map(|v| std::env::split_paths(v).any(|dir| is_executable_file(&dir.join(p))))
+        .unwrap_or(false)
+    {
+        return OpenFilePlan::Direct(p.to_path_buf());
+    } else {
+        return OpenFilePlan::XdgOpen(p.to_path_buf());
+    };
+    let is_desktop_entry = candidate
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("desktop"));
+    if !is_desktop_entry && is_executable_file(&candidate) {
+        OpenFilePlan::Direct(candidate)
+    } else {
+        OpenFilePlan::XdgOpen(candidate)
+    }
+}
+
+/// Spawn `cmd` and return immediately; a reaper thread waits on the
+/// child so it does not linger as a zombie, but playback neither
+/// blocks on it nor ever kills it.
+#[cfg(target_os = "linux")]
+fn spawn_detached_reaped(mut cmd: std::process::Command) -> Result<(), std::io::Error> {
+    let mut child = cmd.spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Run a *launcher* (`xdg-open`): wait up to `timeout` so an
+/// immediate launch failure (no handler, missing file) surfaces as
+/// `Err` — a nonzero exit is a failure, not a success. A launcher
+/// still running at the deadline has presumably handed off to a
+/// foreground app: detach a reaper and report `Ok` rather than
+/// killing the app the user just opened.
+#[cfg(target_os = "linux")]
+fn run_launcher(
     mut cmd: std::process::Command,
     timeout: std::time::Duration,
-) -> Result<(), std::io::Error> {
-    let mut child = cmd.spawn()?;
+) -> Result<(), String> {
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        match child.try_wait()? {
-            Some(_) => return Ok(()),
-            None if std::time::Instant::now() < deadline => {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(format!("launcher exited with {status}"));
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
+            Ok(None) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
                 return Ok(());
             }
+            Err(e) => return Err(e.to_string()),
         }
     }
 }
@@ -564,6 +664,142 @@ mod tests {
             Some("verylongprocess")
         );
         assert_eq!(linux_process_name(b"\n", None), None);
+    }
+
+    /// OPEN FILE launches a program the way the shell does: playback
+    /// continues at once and the launched program keeps running (it
+    /// must not be waited on, let alone killed, by the launcher).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_open_file_does_not_block_on_or_kill_the_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("openrecorder-open-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let script = dir.join("long-running.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho $$ > {}\nsleep 30\n", pid_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let host = HeadlessHost::new_without_backend_warning();
+        let started = std::time::Instant::now();
+        host.open_file(script.to_str().unwrap(), "", false);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "open_file blocked playback for {elapsed:?}"
+        );
+        // The program is still alive after open_file returns.
+        let mut pid = String::new();
+        for _ in 0..100 {
+            if let Ok(s) = std::fs::read_to_string(&pid_file) {
+                if !s.trim().is_empty() {
+                    pid = s.trim().to_string();
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!pid.is_empty(), "launched program never started");
+        assert!(
+            std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "launched program (pid {pid}) was killed by the launcher"
+        );
+        let _ = std::process::Command::new("kill").arg(&pid).status();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// OPEN FILE resolution: programs run directly, documents /
+    /// folders / `.desktop` entries go to the associated app, and a
+    /// bare name resolves in the working directory before `PATH`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_open_file_plan_distinguishes_programs_from_documents() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-open-file-plan-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        let write = |name: &str, mode: u32| {
+            let p = dir.join(name);
+            std::fs::write(&p, "x").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+        let program = write("tool.sh", 0o755);
+        let document = write("notes.txt", 0o644);
+        let desktop = write("app.desktop", 0o755);
+        let path_var = std::ffi::OsString::from("/usr/bin:/bin");
+
+        assert_eq!(
+            open_file_plan(program.to_str().unwrap(), &dir, Some(&path_var)),
+            OpenFilePlan::Direct(program.clone())
+        );
+        assert_eq!(
+            open_file_plan(document.to_str().unwrap(), &dir, Some(&path_var)),
+            OpenFilePlan::XdgOpen(document.clone())
+        );
+        assert_eq!(
+            open_file_plan(desktop.to_str().unwrap(), &dir, Some(&path_var)),
+            OpenFilePlan::XdgOpen(desktop)
+        );
+        assert_eq!(
+            open_file_plan(dir.join("docs").to_str().unwrap(), &dir, Some(&path_var)),
+            OpenFilePlan::XdgOpen(dir.join("docs"))
+        );
+        // Bare document name sitting in the working directory.
+        assert_eq!(
+            open_file_plan("notes.txt", &dir, Some(&path_var)),
+            OpenFilePlan::XdgOpen(document)
+        );
+        // Bare program name found in PATH runs directly.
+        assert_eq!(
+            open_file_plan("sh", &dir, Some(&path_var)),
+            OpenFilePlan::Direct(std::path::PathBuf::from("sh"))
+        );
+        // Relative path with a separator resolves against the cwd.
+        assert_eq!(
+            open_file_plan("./tool.sh", &dir, Some(&path_var)),
+            OpenFilePlan::Direct(dir.join("./tool.sh"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A launcher that fails immediately surfaces the failure, and
+    /// one still running at the deadline is left alive (it has
+    /// handed off to a foreground app), not killed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_run_launcher_surfaces_failure_and_never_kills() {
+        let mut fail = std::process::Command::new("/bin/sh");
+        fail.args(["-c", "exit 3"]);
+        assert!(run_launcher(fail, std::time::Duration::from_secs(5)).is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("openrecorder-launcher-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let mut slow = std::process::Command::new("/bin/sh");
+        slow.args(["-c", &format!("echo $$ > {}; sleep 30", pid_file.display())]);
+        let started = std::time::Instant::now();
+        assert!(run_launcher(slow, std::time::Duration::from_millis(200)).is_ok());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let pid = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(
+            std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "launcher child (pid {pid}) was killed at the deadline"
+        );
+        let _ = std::process::Command::new("kill").arg(&pid).status();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
