@@ -1575,6 +1575,26 @@ impl Inner {
             self.rearm_hotkeys();
             return false;
         }
+        if self.playing.load(Ordering::SeqCst) && self.engine.is_stopped() && self.engine.finished()
+        {
+            // `engine.start()` was vetoed by its liveness guard: the
+            // previous run's worker was still tearing down. That window
+            // is reachable because `playback_finished` clears `playing`
+            // and re-arms the launcher chords from inside the `Finished`
+            // emit, before the worker marks itself done — a chord press
+            // landing there replays into a dying worker. No new worker
+            // exists and no second `Finished` will fire, so unlatch and
+            // re-arm like the panic arm instead of wedging `playing`
+            // (and every hotkey) until restart. The `finished()` term
+            // separates this from a legit run stopped during start
+            // (its `Finished` is still to come and clears `playing`)
+            // and from an instant finish (the handler already cleared
+            // `playing` before this check can observe it).
+            self.playing.store(false, Ordering::SeqCst);
+            self.playing_index.store(-1, Ordering::SeqCst);
+            self.rearm_hotkeys();
+            return false;
+        }
         true
     }
 
@@ -1790,6 +1810,68 @@ mod tests {
         // Finished -> RegisterAllHotkeys: the chord is armed again.
         assert!(host.press_registered_hotkey(0x58));
         wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_during_finished_teardown_does_not_wedge_playing() {
+        // `playback_finished` clears `playing` and re-arms the launcher
+        // chords from INSIDE the engine's `Finished` emit — the worker
+        // thread is still alive then, so a replay landing in that window
+        // (the just-re-armed chord pressed at once) has its
+        // `engine.start()` vetoed by the liveness guard. `replay` must
+        // notice and unlatch instead of leaving `playing` true forever
+        // with every hotkey unregistered and no `Finished` to come.
+        let dir = std::env::temp_dir().join(format!("launcher-rt-teardown-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("ok.mcr");
+        std::fs::write(&mcr, "DELAY : 50\n").unwrap();
+
+        let (rt, _host) = runtime_with(vec![entry(0x58, 0, &mcr.to_string_lossy(), true)]);
+        // Block the worker inside the first `Finished` emit, after the
+        // runtime's own handler (registered first) has run.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(Some(release_rx));
+        let entered_tx = Mutex::new(Some(entered_tx));
+        rt.inner.engine.add_event_handler(move |event| {
+            if matches!(event, PlaybackEvent::Finished { .. }) {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                    if let Some(rx) = release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                    }
+                }
+            }
+        });
+        rt.register_all();
+        assert!(rt.replay_index(0));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("Finished emit never reached the blocking handler");
+        assert!(!rt.is_playing(), "finished handler clears playing first");
+        // The race: replay while the old worker is still tearing down.
+        let replayed = rt.replay_index(0);
+        let _ = release_tx.send(());
+        assert!(
+            !replayed,
+            "start vetoed by the dying worker must report no replay"
+        );
+        assert!(!rt.is_playing(), "playing must not latch on a vetoed start");
+        // And the launcher still works afterwards (the old worker may
+        // need a moment to finish tearing down; a vetoed retry must
+        // keep unlatching, not wedge).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !rt.replay_index(0) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "replay never recovered after teardown"
+            );
+            assert!(!rt.is_playing(), "vetoed retry latched playing");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        wait_until_stopped(&rt);
+        assert!(!rt.is_playing());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
