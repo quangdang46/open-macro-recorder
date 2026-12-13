@@ -2198,7 +2198,12 @@ enum MetafileBrush {
     /// world/page and brush transforms), sampled nearest
     /// (floor) after the WrapMode (0 Tile, 1 TileFlipX,
     /// 2 TileFlipY, 3 TileFlipXY, 4 Clamp to the edge
-    /// pixel) is applied per axis. `pixels` is row-major
+    /// pixel) is applied per axis. `bilinear`
+    /// (InterpolationMode Bilinear/Default, which governs
+    /// how the brush's image is scaled or rotated by the
+    /// composed transform) instead weights the closest
+    /// 2x2 source pixels, each neighbour resolved
+    /// through the same WrapMode. `pixels` is row-major
     /// RGBA; alpha composites source-over unless `copy`
     /// (CompositingMode SourceCopy overwrites).
     Texture {
@@ -2208,6 +2213,7 @@ enum MetafileBrush {
         u: [f64; 3],
         v: [f64; 3],
         wrap: u32,
+        bilinear: bool,
         copy: bool,
     },
     /// EMF+ path-gradient brush (BrushType 3), resolved
@@ -2598,15 +2604,18 @@ fn brush_pixel(
             u,
             v,
             wrap,
+            bilinear,
             copy,
         } => {
             let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
-            let axis = |value: f64, size: i64, flip: bool| -> Option<usize> {
-                if !value.is_finite() {
-                    return None;
-                }
-                let index = value.floor() as i64;
-                Some(match wrap {
+            let (su, sv) = (u[0] * px + u[1] * py + u[2], v[0] * px + v[1] * py + v[2]);
+            if !su.is_finite() || !sv.is_finite() {
+                return None;
+            }
+            // One texel index resolved through the
+            // WrapMode per axis (see the variant doc).
+            let axis = |index: i64, size: i64, flip: bool| -> usize {
+                match wrap {
                     4 => index.clamp(0, size - 1) as usize,
                     _ if flip => {
                         let period = 2 * size;
@@ -2618,14 +2627,47 @@ fn brush_pixel(
                         }
                     }
                     _ => index.rem_euclid(size) as usize,
-                })
+                }
             };
-            let sx = axis(u[0] * px + u[1] * py + u[2], *width, wrap & 1 != 0)?;
-            let sy = axis(v[0] * px + v[1] * py + v[2], *height, wrap & 2 != 0)?;
-            let i = (sy * *width as usize + sx) * 4;
+            let fetch = |sx: i64, sy: i64| -> Option<[f64; 4]> {
+                let sx = axis(sx, *width, wrap & 1 != 0);
+                let sy = axis(sy, *height, wrap & 2 != 0);
+                let i = (sy * *width as usize + sx) * 4;
+                Some([
+                    *pixels.get(i)? as f64,
+                    *pixels.get(i + 1)? as f64,
+                    *pixels.get(i + 2)? as f64,
+                    *pixels.get(i + 3)? as f64,
+                ])
+            };
+            if !*bilinear {
+                let rgba = fetch(su.floor() as i64, sv.floor() as i64)?;
+                return Some((
+                    [rgba[0] as u8, rgba[1] as u8, rgba[2] as u8],
+                    if *copy { 255 } else { rgba[3] as u8 },
+                ));
+            }
+            // Bilinear, as in the Image arm: texel centres
+            // sit at index + 0.5, so weight the closest
+            // 2x2 neighbourhood of (su - 0.5, sv - 0.5),
+            // neighbours wrapping/flipping/clamping per
+            // the WrapMode instead of stopping at an edge.
+            let (gx, gy) = (su - 0.5, sv - 0.5);
+            let (x0, y0) = (gx.floor() as i64, gy.floor() as i64);
+            let (fx, fy) = (gx - x0 as f64, gy - y0 as f64);
+            let mut rgba = [0.0f64; 4];
+            for (dx, wx) in [(0i64, 1.0 - fx), (1, fx)] {
+                for (dy, wy) in [(0i64, 1.0 - fy), (1, fy)] {
+                    let pixel = fetch(x0 + dx, y0 + dy)?;
+                    for channel in 0..4 {
+                        rgba[channel] += pixel[channel] * wx * wy;
+                    }
+                }
+            }
+            let round = |value: f64| value.round().clamp(0.0, 255.0) as u8;
             Some((
-                [*pixels.get(i)?, *pixels.get(i + 1)?, *pixels.get(i + 2)?],
-                if *copy { 255 } else { *pixels.get(i + 3)? },
+                [round(rgba[0]), round(rgba[1]), round(rgba[2])],
+                if *copy { 255 } else { round(rgba[3]) },
             ))
         }
         MetafileBrush::PathGradient {
@@ -11166,7 +11208,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// DrawPath / FillClosedCurve /
 /// DrawClosedCurve / DrawCurve / DrawBeziers (cardinal
 /// splines flattened through their Bezier form) /
-/// DrawImage / DrawImagePoints (nearest sampling; the
+/// DrawImage / DrawImagePoints (nearest or bilinear
+/// sampling per InterpolationMode; the
 /// E flag applies the ColorLookupTableEffect subset of
 /// the most recent EmfPlusSerializableObject effect,
 /// other effects fail cleanly; an ImageAttributes
@@ -11966,6 +12009,18 @@ impl EmfPlusState {
                 // only its own brush transform. A singular
                 // composed transform paints nothing, as the
                 // linear gradient above.
+                // The brush paints its image scaled or
+                // rotated by the composed transform, so
+                // InterpolationMode (2.1.1.16) governs the
+                // sampling as it does DrawImage: Default is
+                // Bilinear, LowQuality is NearestNeighbor,
+                // and the bicubic/prefiltered modes fail
+                // cleanly when the texture is actually used.
+                let bilinear = match self.graphics().interpolation {
+                    None | Some(1) | Some(5) => false,
+                    Some(0) | Some(3) => true,
+                    _ => return None,
+                };
                 let m = if *do_not_transform {
                     [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
                 } else {
@@ -11984,6 +12039,7 @@ impl EmfPlusState {
                     u: [inv[0], inv[2], inv[4]],
                     v: [inv[1], inv[3], inv[5]],
                     wrap: *wrap,
+                    bilinear,
                     copy,
                 })
             }
@@ -35295,7 +35351,9 @@ mod tests {
     /// tiled/mirrored/clamped per
     /// WrapMode in image coordinates (the composed world
     /// and brush transforms inverted, pixel centres
-    /// sampled nearest), alpha compositing source-over.
+    /// sampled nearest, or bilinear under
+    /// InterpolationMode Bilinear/Default), alpha
+    /// compositing source-over.
     /// A malformed metafile image, another
     /// pixel format, a negative stride, an unknown flag or
     /// WrapMode, or truncated pixel
@@ -46063,7 +46121,13 @@ mod tests {
     /// HighQualityBicubic), HighQualityBilinear (6) and
     /// HighQualityBicubic (7) name prefiltering/kernel
     /// weights the spec does not pin, so they still fail
-    /// the draw cleanly. The mode is graphics state:
+    /// the draw cleanly. The same mode governs
+    /// DrawImagePoints (a scaled image in a
+    /// parallelogram, 2.3.4.9) and a texture brush's
+    /// image scaled or rotated by its composed
+    /// brush/world transform (the WrapMode only resolves
+    /// neighbours outside the image), pinned below. The
+    /// mode is graphics state:
     /// Save/Restore and containers inherit and restore
     /// it, and an invalid value keeps the previous mode
     /// (pinned above). Unset keeps the nearest model
@@ -46209,6 +46273,159 @@ mod tests {
         // Bicubic / prefiltered modes fail cleanly.
         for m in [2u16, 4, 6, 7] {
             assert!(scene(&[mode(m), wide.clone()]).is_none(), "mode {m}");
+        }
+        // DrawImagePoints (2.3.4.9, a scaled image in a
+        // parallelogram) is governed by the same mode:
+        // the axis-aligned parallelogram (0,0) (4,0)
+        // (0,2) samples exactly as the wide DrawImage
+        // above, and the sheared (0,0) (4,0) (1,2) one
+        // weights the 2x2 neighbourhood at the sheared
+        // source position (row 0 gx -3/8 clamped to the
+        // SrcRect edge, then 1/8, 5/8, 9/8 clamped).
+        let points = |pts: [f32; 6]| {
+            let mut data = dwords(&[0, 2]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 2.0]));
+            data.extend_from_slice(&dwords(&[3]));
+            data.extend_from_slice(&floats(&pts));
+            plus(0x401B, 0, &data)
+        };
+        let axis_points = points([0.0, 0.0, 4.0, 0.0, 0.0, 2.0]);
+        let sheared_points = points([0.0, 0.0, 4.0, 0.0, 1.0, 2.0]);
+        for m in [0u16, 3] {
+            let img = scene(&[mode(m), axis_points.clone()]).unwrap();
+            for x in 0..4 {
+                assert_eq!(px(&img, x, 0), bilinear_row0[x], "points mode {m} x {x}");
+                assert_eq!(px(&img, x, 1), bilinear_row1[x], "points mode {m} x {x}");
+            }
+        }
+        let img = scene(&[mode(3), sheared_points.clone()]).unwrap();
+        assert_eq!(
+            [
+                px(&img, 0, 0),
+                px(&img, 1, 0),
+                px(&img, 2, 0),
+                px(&img, 3, 0)
+            ],
+            [[255, 0, 0], [223, 32, 0], [96, 159, 0], [0, 255, 0]]
+        );
+        assert_eq!(
+            [px(&img, 1, 1), px(&img, 2, 1), px(&img, 3, 1)],
+            [[0, 0, 255], [78, 78, 207], [126, 126, 144]]
+        );
+        for m in [1u16, 5] {
+            let img = scene(&[mode(m), axis_points.clone()]).unwrap();
+            for x in 0..4 {
+                assert_eq!(px(&img, x, 0), nearest_row0[x], "points mode {m} x {x}");
+            }
+        }
+        for m in [2u16, 4, 6, 7] {
+            assert!(
+                scene(&[mode(m), axis_points.clone()]).is_none(),
+                "points mode {m}"
+            );
+        }
+        // A texture brush paints its image scaled or
+        // rotated by the composed brush/world transform,
+        // so the same mode governs its sampling too
+        // (InterpolationMode: the algorithm used when
+        // images are scaled or rotated); its WrapMode
+        // only decides how a bilinear neighbour outside
+        // the image resolves. Texture object 1 over the
+        // same 2x2 image, brush transform scale x2, fill
+        // the 4x2 canvas: gx -1/4, 1/4, 3/4, 5/4 across.
+        let texture = |wrap: u32| {
+            let mut data = dwords(&[0xDBC0_1002, 2, 0x02, wrap]);
+            data.extend_from_slice(&floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+            data.extend_from_slice(&dwords(&[0xDBC0_1002, 1, 2, 2, 8, 0x0026_200A, 0]));
+            data.extend_from_slice(&dwords(&[
+                0xFFFF_0000,
+                0xFF00_FF00,
+                0xFF00_00FF,
+                0x80FF_FFFF,
+            ]));
+            plus(0x4008, 0x0101, &data)
+        };
+        let fill = {
+            let mut data = dwords(&[1, 1]);
+            data.extend_from_slice(&floats(&[0.0, 0.0, 4.0, 2.0]));
+            plus(0x400A, 0, &data)
+        };
+        // Tile: the out-of-image neighbours wrap to the
+        // opposite column.
+        let tile_row0 = [[191, 64, 0], [191, 64, 0], [64, 191, 0], [64, 191, 0]];
+        let tile_row1 = [
+            [56, 56, 223],
+            [56, 56, 223],
+            [120, 120, 160],
+            [120, 120, 160],
+        ];
+        for records in [
+            vec![mode(0), texture(0), fill.clone()],
+            vec![mode(3), texture(0), fill.clone()],
+            // Save/Restore and container state reach the
+            // texture fill and do not leak out of it.
+            vec![
+                mode(3),
+                plus(0x4025, 0, &dwords(&[7])),
+                mode(5),
+                plus(0x4026, 0, &dwords(&[7])),
+                texture(0),
+                fill.clone(),
+            ],
+            vec![
+                mode(3),
+                plus(0x4028, 0, &dwords(&[9])),
+                texture(0),
+                fill.clone(),
+                plus(0x4029, 0, &dwords(&[9])),
+            ],
+            vec![
+                mode(3),
+                plus(0x4028, 0, &dwords(&[9])),
+                mode(5),
+                plus(0x4029, 0, &dwords(&[9])),
+                texture(0),
+                fill.clone(),
+            ],
+        ] {
+            let img = scene(&records).unwrap();
+            for x in 0..4 {
+                assert_eq!(px(&img, x, 0), tile_row0[x], "texture tile x {x}");
+                assert_eq!(px(&img, x, 1), tile_row1[x], "texture tile x {x}");
+            }
+        }
+        // Clamp: the out-of-image neighbours clamp to
+        // the edge column instead of wrapping.
+        let img = scene(&[mode(3), texture(4), fill.clone()]).unwrap();
+        assert_eq!(
+            [
+                px(&img, 0, 0),
+                px(&img, 1, 0),
+                px(&img, 2, 0),
+                px(&img, 3, 0)
+            ],
+            [[255, 0, 0], [191, 64, 0], [64, 191, 0], [0, 255, 0]]
+        );
+        assert_eq!(
+            [px(&img, 0, 1), px(&img, 3, 1)],
+            [[0, 0, 255], [128, 128, 128]]
+        );
+        // LowQuality / NearestNeighbor keep the nearest
+        // texel, and the bicubic / prefiltered modes
+        // fail the texture fill cleanly while a texture
+        // merely defined under them stays inert.
+        for m in [1u16, 5] {
+            let img = scene(&[mode(m), texture(0), fill.clone()]).unwrap();
+            for x in 0..4 {
+                assert_eq!(px(&img, x, 0), nearest_row0[x], "texture mode {m} x {x}");
+            }
+        }
+        for m in [2u16, 4, 6, 7] {
+            assert!(
+                scene(&[mode(m), texture(0), fill.clone()]).is_none(),
+                "texture mode {m}"
+            );
+            assert!(scene(&[mode(m), texture(0)]).is_some(), "inert mode {m}");
         }
     }
 
