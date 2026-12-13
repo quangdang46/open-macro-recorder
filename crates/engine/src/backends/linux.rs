@@ -1813,6 +1813,7 @@ fn vk_to_key(vk: i32) -> Option<Key> {
         0xDC => Key::Unicode('\\'),
         0xDD => Key::Unicode(']'),
         0xDE => Key::Unicode('\''),
+        0xE2 => Key::Other(0x3C), // VK_OEM_102 -> less keysym
         _ => return None,
     })
 }
@@ -1988,9 +1989,11 @@ fn keysym_to_vk(ks: u32) -> Option<i32> {
         0xFFE4 => 0xA3,                                 // Control_R
         0xFFE9 => 0xA4,                                 // Alt_L
         0xFFEA => 0xA5,                                 // Alt_R
-        0xFFEB => 0x5B,                                 // Super_L
-        0xFFEC => 0x5C,                                 // Super_R
-        0xFF67 => 0x5D,                                 // Menu
+        0xFE03 => 0xA5, // ISO_Level3_Shift (AltGr on many layouts) -> VK_RMENU
+        0x3C => 0xE2,   // less (extra "<>" key, first keysym) -> VK_OEM_102
+        0xFFEB => 0x5B, // Super_L
+        0xFFEC => 0x5C, // Super_R
+        0xFF67 => 0x5D, // Menu
         0xFFBE..=0xFFD5 => 0x70 + (ks - 0xFFBE) as i32, // F1..F24
         0xFFB0..=0xFFB9 => 0x60 + (ks - 0xFFB0) as i32, // KP_0..KP_9
         // Keypad navigation keysyms: in the standard X11 keymap these
@@ -2050,6 +2053,7 @@ fn vk_to_keysym(vk: i32) -> Option<u32> {
         0xDC => 0x5C,
         0xDD => 0x5D,
         0xDE => 0x27,
+        0xE2 => 0x3C, // VK_OEM_102 -> less
         0x08 => 0xFF08,
         0x09 => 0xFF09,
         0x0D => 0xFF0D,
@@ -4483,8 +4487,18 @@ mod tests {
         assert_eq!(vk_for_keysym_chunk(&[0x61, 0x41]), Some(0x41)); // [a, A]
         assert_eq!(vk_for_keysym_chunk(&[0x31, 0x21]), Some(0x31)); // [1, !]
         assert_eq!(vk_for_keysym_chunk(&[0, 0, 0xFFB0]), Some(0x60));
-        assert_eq!(vk_for_keysym_chunk(&[0xFE03, 0]), None); // ISO_Level3_Shift
+        assert_eq!(vk_for_keysym_chunk(&[0xFE03, 0]), Some(0xA5)); // ISO_Level3_Shift = AltGr
         assert_eq!(vk_for_keysym_chunk(&[]), None);
+        // AltGr key: many layouts give the right-Alt keycode
+        // ISO_Level3_Shift as its first keysym instead of Alt_R.
+        // It must still record (as VK_RMENU, like Windows) or every
+        // AltGr chord loses its modifier.
+        assert_eq!(keysym_to_vk(0xFE03), Some(0xA5));
+        // The extra "<>" key (VK_OEM_102): unshifted keysym `less`
+        // is first in its chunk ([less, greater, ...]).
+        assert_eq!(vk_for_keysym_chunk(&[0x3C, 0x3E]), Some(0xE2));
+        assert_eq!(vk_to_keysym(0xE2), Some(0x3C));
+        assert!(vk_to_key(0xE2).is_some());
         assert_eq!(keysym_to_vk(0x21), None); // '!' shifted: base key wins
         assert_eq!(keysym_to_vk(0), None); // NoSymbol
                                            // Media VKs round-trip through their XF86 keysyms (portal

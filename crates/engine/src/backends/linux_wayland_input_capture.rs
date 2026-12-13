@@ -1128,8 +1128,20 @@ impl EiMapper {
                 .map(|vk| vec![LinuxRecordedEvent::Key { vk, down }])
                 .unwrap_or_default(),
             EiInput::RelMotion { dx, dy } => {
-                let (x, y) = self.cursor_i32();
-                let next = self.clamp(x as f32 + dx, y as f32 + dy);
+                // Accumulate from the fractional cursor, NOT the
+                // rounded one: sub-pixel deltas (slow drags) would
+                // otherwise round away every event and the recorded
+                // cursor would never move (or move 1px per event
+                // for 0.6px deltas). `cursor_i32` still seeds the
+                // position when no Activated seed arrived.
+                let (x, y) = match self.cursor {
+                    Some(pos) => pos,
+                    None => {
+                        let (sx, sy) = self.cursor_i32();
+                        (sx as f32, sy as f32)
+                    }
+                };
+                let next = self.clamp(x + dx, y + dy);
                 self.cursor = Some(next);
                 vec![LinuxRecordedEvent::MouseMove {
                     x: next.0.round() as i32,
@@ -1296,6 +1308,7 @@ fn evdev_to_vk(code: u32) -> Option<i32> {
         83 => 0x6E,                              // KEY_KPDOT
         87 => 0x7A,                              // KEY_F11
         88 => 0x7B,                              // KEY_F12
+        94 => 0xE2,                              // KEY_102ND -> VK_OEM_102
         96 => 0x0D,                              // KEY_KPENTER
         97 => 0xA3,                              // KEY_RIGHTCTRL
         98 => 0x6F,                              // KEY_KPSLASH
@@ -1351,6 +1364,7 @@ mod tests {
         assert_eq!(evdev_to_vk(71), Some(0x67)); // KP7
         assert_eq!(evdev_to_vk(0), None);
         assert_eq!(evdev_to_vk(0x2C0), None); // BTN_* range is not a key
+        assert_eq!(evdev_to_vk(94), Some(0xE2)); // KEY_102ND -> VK_OEM_102
     }
 
     #[test]
@@ -1415,6 +1429,44 @@ mod tests {
         // Absolute motion clamps to the zone union too.
         let out = mapper.map(EiInput::AbsMotion { x: -5.0, y: 9999.0 });
         assert_eq!(out, vec![LinuxRecordedEvent::MouseMove { x: 0, y: 1079 }]);
+    }
+
+    #[test]
+    fn mapper_fractional_relative_motion_accumulates() {
+        // libei relative motion is fractional (slow drags / high-DPI
+        // mice emit sub-pixel deltas). The synthetic cursor must keep
+        // the fraction between events: rounding it away each event
+        // makes a 0.4px/event drag never move, and a 0.6px/event
+        // drag move a full pixel per event.
+        let mut mapper = EiMapper::default();
+        mapper.set_zones(vec![Zone {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }]);
+        mapper.seed_cursor(100.0, 100.0);
+        let mut last = None;
+        for _ in 0..10 {
+            last = mapper
+                .map(EiInput::RelMotion { dx: 0.4, dy: -0.4 })
+                .into_iter()
+                .next();
+        }
+        assert_eq!(last, Some(LinuxRecordedEvent::MouseMove { x: 104, y: 96 }));
+        // A button after fractional motion lands at the accumulated
+        // position, not the last rounded one.
+        assert_eq!(
+            mapper.map(EiInput::Button {
+                button: 0x110,
+                down: true
+            }),
+            vec![LinuxRecordedEvent::MouseButton {
+                code: MouseEventCodes::LeftButtonDown,
+                x: 104,
+                y: 96
+            }]
+        );
     }
 
     #[test]

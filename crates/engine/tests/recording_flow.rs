@@ -412,3 +412,167 @@ fn wheel_use_current_position_variant() {
     assert_eq!(ls[0], "DELAY : 10");
     assert_eq!(ls[1], "Mouse : 0 : 0 : HorizontalWheel : -2 : 1 : 0");
 }
+
+/// Full round-trip: a recorded stream (modifier chord, drag with
+/// moves, double-click pair, wheel + horizontal wheel, side button,
+/// negative multi-monitor coords) serializes to `.mcr` text, parses
+/// back to identical lines, and playback through `PlaybackEngine`
+/// reproduces the same injected event sequence on the mock host.
+#[test]
+fn recorded_macro_round_trips_through_mcr_and_playback() {
+    use openrecorder_engine::playback::PlaybackEngine;
+    use std::sync::Arc;
+
+    let (mut rec, mut host, mut settings) = started(0);
+    settings.record_mouse_moves = true;
+    let mut t = 0i64;
+    let mut tick = |host: &mut MockHost| {
+        t += 10;
+        host.tick_ms = t;
+    };
+    // Ctrl+A chord (modifier down/up order preserved).
+    tick(&mut host);
+    rec.on_key_event(0xA2, KeyboardEventType::KeyDown, &host, &settings);
+    tick(&mut host);
+    rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+    tick(&mut host);
+    rec.on_key_event(0x41, KeyboardEventType::KeyUp, &host, &settings);
+    tick(&mut host);
+    rec.on_key_event(0xA2, KeyboardEventType::KeyUp, &host, &settings);
+    // Drag on a monitor left of primary (negative x): down, two
+    // moves, up at the final point — no endpoint loss.
+    tick(&mut host);
+    rec.on_mouse_button(-500, 200, MouseEventCodes::LeftButtonDown, &host, &settings);
+    tick(&mut host);
+    rec.on_mouse_move(-450, 220, &host, &settings);
+    tick(&mut host);
+    rec.on_mouse_move(-400, 240, &host, &settings);
+    tick(&mut host);
+    rec.on_mouse_button(-400, 240, MouseEventCodes::LeftButtonUp, &host, &settings);
+    // Double-click: two down/up pairs.
+    for _ in 0..2 {
+        tick(&mut host);
+        rec.on_mouse_button(10, 10, MouseEventCodes::LeftButtonDown, &host, &settings);
+        tick(&mut host);
+        rec.on_mouse_button(10, 10, MouseEventCodes::LeftButtonUp, &host, &settings);
+    }
+    // Wheel down one notch, horizontal right one notch, side button.
+    tick(&mut host);
+    rec.on_mouse_wheel(
+        10,
+        10,
+        WheelScroll {
+            code: MouseEventCodes::Wheel,
+            raw_delta: -120,
+            units_per_notch: WINDOWS_WHEEL_DELTA,
+            use_current_position: false,
+        },
+        &host,
+        &settings,
+    );
+    tick(&mut host);
+    rec.on_mouse_wheel(
+        10,
+        10,
+        WheelScroll {
+            code: MouseEventCodes::HorizontalWheel,
+            raw_delta: 120,
+            units_per_notch: WINDOWS_WHEEL_DELTA,
+            use_current_position: false,
+        },
+        &host,
+        &settings,
+    );
+    tick(&mut host);
+    rec.on_mouse_button(10, 10, MouseEventCodes::Other(523), &host, &settings);
+    tick(&mut host);
+    rec.on_mouse_button(10, 10, MouseEventCodes::Other(524), &host, &settings);
+
+    let recorded = rec.stop();
+    let text = recorded
+        .iter()
+        .map(|c| c.lock().unwrap().to_line())
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    // .mcr round-trip: parse back, lines identical.
+    let parsed = parse_one(&text);
+    let reparsed = parsed
+        .iter()
+        .map(|c| c.lock().unwrap().to_line())
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    // Identical except one pinned parity quirk: the reference parser
+    // only reads the WheelDelta field for `Wheel`, so a recorded
+    // HorizontalWheel delta is written to the file but dropped on
+    // load (playback ignores HorizontalWheel either way).
+    assert_eq!(
+        reparsed,
+        text.replace(
+            "Mouse : 10 : 10 : HorizontalWheel : 1 : 0 : 0",
+            "Mouse : 10 : 10 : HorizontalWheel : 0 : 0 : 0"
+        )
+    );
+
+    // Playback reproduces the injected sequence (delays collapse:
+    // 10ms recorded gaps play back in real time, well under timeout).
+    let play_host = Arc::new(MockHost::new());
+    let engine = PlaybackEngine::new_shared(
+        play_host.clone(),
+        Box::new(MockHost::new()),
+        Settings {
+            number_of_playbacks: 1,
+            ..Default::default()
+        },
+    );
+    let collection = openrecorder_engine::collection::playback_collection(parsed);
+    engine.load_collection(&collection);
+    engine.start();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !(engine.is_stopped() && !engine.worker_alive()) {
+        assert!(std::time::Instant::now() < deadline, "playback timed out");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let injected: Vec<String> = play_host
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c.name, "send_key" | "send_mouse_button" | "set_cursor_pos"))
+        .map(|c| format!("{} {}", c.name, c.args))
+        .collect();
+    assert_eq!(
+        injected,
+        vec![
+            "send_key (vk=162, KeyDown)",
+            "send_key (vk=65, KeyDown)",
+            "send_key (vk=65, KeyUp)",
+            "send_key (vk=162, KeyUp)",
+            "set_cursor_pos (-500, 200)",
+            "send_mouse_button (LeftButtonDown, delta=0)",
+            "set_cursor_pos (-450, 220)",
+            "set_cursor_pos (-400, 240)",
+            "set_cursor_pos (-400, 240)",
+            "send_mouse_button (LeftButtonUp, delta=0)",
+            "set_cursor_pos (10, 10)",
+            "send_mouse_button (LeftButtonDown, delta=0)",
+            "set_cursor_pos (10, 10)",
+            "send_mouse_button (LeftButtonUp, delta=0)",
+            "set_cursor_pos (10, 10)",
+            "send_mouse_button (LeftButtonDown, delta=0)",
+            "set_cursor_pos (10, 10)",
+            "send_mouse_button (LeftButtonUp, delta=0)",
+            // Wheel moves to the recorded point, then sends -120.
+            "set_cursor_pos (10, 10)",
+            "send_mouse_button (Wheel, delta=-120)",
+            // HorizontalWheel + side buttons are recorded verbatim
+            // but inert on playback (only the cursor move lands) —
+            // pinned parity, not a recording loss.
+            "set_cursor_pos (10, 10)",
+            "set_cursor_pos (10, 10)",
+            "set_cursor_pos (10, 10)",
+            // Playback finish force-releases modifiers so a macro
+            // ending mid-chord can't leave keys stuck.
+            "send_key (vk=162, KeyUp)",
+            "send_key (vk=161, KeyUp)",
+            "send_key (vk=164, KeyUp)",
+        ]
+    );
+}
