@@ -4807,7 +4807,8 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
 /// `MainForm_FormClosing`: a dirty document
 /// gets `"Changes are not saved! Would you like to save your changes?"`
 /// (title `"Confirm"`, YesNoCancel, Question icon, default Yes).
-/// Yes -> `Save()` then close anyway; No -> close without saving;
+/// Yes -> `Save()` then close (unless the write fails — see
+/// [`close_may_proceed_after_yes`]); No -> close without saving;
 /// Cancel -> abort the close. Shared by `file.exit` and the macOS
 /// `windowShouldClose:` guard so both quit paths behave identically.
 /// Returns `true` when the app may exit.
@@ -4827,20 +4828,38 @@ pub fn confirm_app_close(ctx: &ShellCtx) -> bool {
         NativeMessageButtons::YesNoCancel,
     );
     match choice {
-        NativeMessageResult::Yes => {
-            save_for_close(ctx);
-            true
-        }
+        NativeMessageResult::Yes => close_may_proceed_after_yes(save_for_close(ctx)),
         NativeMessageResult::No => true,
         _ => false, // Cancel — FormClosing sets e.Cancel = true.
     }
+}
+
+/// Outcome of the `Save()` inside `FormClosing`'s Yes branch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SaveForClose {
+    /// Written (or nothing to write).
+    Saved,
+    /// Untitled SaveAs picker cancelled — the specified Yes branch has
+    /// already been consumed, so the close still proceeds.
+    PickerCancelled,
+    /// A write was attempted and failed (error already surfaced).
+    Failed,
+}
+
+/// Whether the close may proceed after the Yes branch's `Save()`.
+/// A failed write keeps the app open: the user asked to save, the
+/// error was surfaced, and exiting anyway would lose the changes
+/// they just tried to keep (they can Save As elsewhere, or close
+/// again and pick No).
+fn close_may_proceed_after_yes(outcome: SaveForClose) -> bool {
+    outcome != SaveForClose::Failed
 }
 
 /// `Save()` inside `FormClosing`: named file writes directly;
 /// Untitled + non-empty raises SaveAs (a cancelled picker still lets
 /// the close proceed — the specified Yes branch has already been consumed);
 /// Untitled + empty is a no-op.
-fn save_for_close(ctx: &ShellCtx) {
+fn save_for_close(ctx: &ShellCtx) -> SaveForClose {
     let (named, empty) = {
         let state = ctx.state.borrow();
         (
@@ -4860,24 +4879,33 @@ fn save_for_close(ctx: &ShellCtx) {
                 .set_title("Error")
                 .set_description(e.to_string())
                 .show();
+            return SaveForClose::Failed;
         }
+        SaveForClose::Saved
     } else if !empty {
         // Untitled `Save()` routes through `SaveAS` — the picked
         // path rewrites `Text`, dropping the license suffix.
-        if let Some(path) = pick_save_file() {
-            let Some(name) = path.to_str() else {
-                eprintln!("openrecorder: picked path {path:?} is not valid UTF-8");
-                return;
-            };
-            if let Err(e) = ctx.state.borrow_mut().save_as_file(name) {
-                eprintln!("openrecorder: cannot save {}: {e}", path.display());
-                message_dialog()
-                    .set_level(rfd::MessageLevel::Error)
-                    .set_title("Error")
-                    .set_description(e.to_string())
-                    .show();
+        match pick_save_file() {
+            None => SaveForClose::PickerCancelled,
+            Some(path) => {
+                let Some(name) = path.to_str() else {
+                    eprintln!("openrecorder: picked path {path:?} is not valid UTF-8");
+                    return SaveForClose::Failed;
+                };
+                if let Err(e) = ctx.state.borrow_mut().save_as_file(name) {
+                    eprintln!("openrecorder: cannot save {}: {e}", path.display());
+                    message_dialog()
+                        .set_level(rfd::MessageLevel::Error)
+                        .set_title("Error")
+                        .set_description(e.to_string())
+                        .show();
+                    return SaveForClose::Failed;
+                }
+                SaveForClose::Saved
             }
         }
+    } else {
+        SaveForClose::Saved
     }
 }
 
@@ -5457,6 +5485,18 @@ mod tests {
         assert!(claim_once(&flag));
         assert!(!claim_once(&flag));
         assert!(!claim_once(&flag));
+    }
+
+    /// File-lifecycle audit: Yes -> Save() -> write fails (read-only /
+    /// deleted directory / full disk) must NOT exit — the error dialog
+    /// would otherwise be the last thing seen before the unsaved
+    /// changes are lost. A cancelled Untitled picker still closes
+    /// (the specified Yes branch is already consumed).
+    #[test]
+    fn close_after_yes_save_failure_stays_open() {
+        assert!(close_may_proceed_after_yes(SaveForClose::Saved));
+        assert!(close_may_proceed_after_yes(SaveForClose::PickerCancelled));
+        assert!(!close_may_proceed_after_yes(SaveForClose::Failed));
     }
 
     /// DOC-10 / internal notes W9 residual: a real window position of
