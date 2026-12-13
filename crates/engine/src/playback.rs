@@ -694,11 +694,16 @@ impl Shared {
         self.quiet(|| {
             self.host.block_input(false);
         });
-        // Release any stuck modifiers. VK 0xA0 is VK_LSHIFT — the
-        // Windows backend remaps 160→161 (VK_RSHIFT) in
-        // `keyboard_send_vk`, matching the specified SendKey quirk.
+        // Release any stuck modifiers. Shift is released as VK_RSHIFT
+        // (0xA1), not the VK_LSHIFT (0xA0) the C# `StopPlayback` names:
+        // `KeyboardCommand` remaps 16/160→161 before injecting (the
+        // specified SendKey quirk), so 161 is the key actually held on
+        // every platform — on Windows the backend's own 160→161 remap
+        // made the old 0xA0 release land on RSHIFT anyway, but the
+        // Linux/macOS backends map 160/161 to distinct physical keys,
+        // so releasing 160 left RSHIFT stuck after a stop/finish.
         self.quiet(|| self.host.send_key(0xA2, KeyboardEventType::KeyUp)); // LCONTROL
-        self.quiet(|| self.host.send_key(0xA0, KeyboardEventType::KeyUp)); // VK_LSHIFT (sent as VK_RSHIFT on Windows)
+        self.quiet(|| self.host.send_key(0xA1, KeyboardEventType::KeyUp)); // RSHIFT (see above)
         self.quiet(|| self.host.send_key(0xA4, KeyboardEventType::KeyUp)); // LMENU
 
         // If the worker already exited (e.g. paused when Stop was
@@ -1204,7 +1209,7 @@ impl Shared {
             self.host.block_input(false);
         });
         self.quiet(|| self.host.send_key(0xA2, KeyboardEventType::KeyUp)); // LCONTROL
-        self.quiet(|| self.host.send_key(0xA0, KeyboardEventType::KeyUp)); // VK_LSHIFT (sent as VK_RSHIFT on Windows)
+        self.quiet(|| self.host.send_key(0xA1, KeyboardEventType::KeyUp)); // RSHIFT (KeyboardCommand injects shift as 161)
         self.quiet(|| self.host.send_key(0xA4, KeyboardEventType::KeyUp)); // LMENU
                                                                            // `PlaybackForm` unregisters _hkAbort/_hkPause only in
                                                                            // FormClosing — after a finished run they stay live so the pause
@@ -2401,7 +2406,7 @@ mod tests {
                 "send_key:66:KeyDown",
                 "send_key:67:KeyDown",
                 "send_key:162:KeyUp",
-                "send_key:160:KeyUp",
+                "send_key:161:KeyUp",
                 "send_key:164:KeyUp"
             ]
         );
@@ -2495,7 +2500,7 @@ mod tests {
                 "send_key:65:KeyDown",
                 "send_key:67:KeyDown",
                 "send_key:162:KeyUp",
-                "send_key:160:KeyUp",
+                "send_key:161:KeyUp",
                 "send_key:164:KeyUp"
             ]
         );
@@ -2518,7 +2523,7 @@ mod tests {
                 "send_key:65:KeyDown",
                 "send_key:65:KeyDown",
                 "send_key:162:KeyUp",
-                "send_key:160:KeyUp",
+                "send_key:161:KeyUp",
                 "send_key:164:KeyUp"
             ]
         );
@@ -2585,7 +2590,7 @@ mod tests {
                 "send_key:66:KeyDown",
                 "send_key:67:KeyDown",
                 "send_key:162:KeyUp",
-                "send_key:160:KeyUp",
+                "send_key:161:KeyUp",
                 "send_key:164:KeyUp"
             ]
         );
@@ -2621,7 +2626,7 @@ mod tests {
                 "send_key:65:KeyDown",
                 "send_key:67:KeyDown",
                 "send_key:162:KeyUp",
-                "send_key:160:KeyUp",
+                "send_key:161:KeyUp",
                 "send_key:164:KeyUp"
             ]
         );
@@ -2657,7 +2662,7 @@ mod tests {
                 "send_key:65:KeyDown",
                 "send_key:66:KeyDown",
                 "send_key:162:KeyUp",
-                "send_key:160:KeyUp",
+                "send_key:161:KeyUp",
                 "send_key:164:KeyUp"
             ]
         );
@@ -2708,8 +2713,9 @@ mod tests {
 
         // Cursor restored to the saved position.
         assert!(f.host.has_call("set_cursor_pos:100:200"));
-        // Stuck modifiers released: LCtrl 0xA2=162, LShift 0xA0=160, LAlt 0xA4=164.
-        for vk in [162, 160, 164] {
+        // Stuck modifiers released: LCtrl 0xA2=162, RShift 0xA1=161
+        // (KeyboardCommand injects shift as 161), LAlt 0xA4=164.
+        for vk in [162, 161, 164] {
             assert!(
                 f.host.has_call(&format!("send_key:{vk}:KeyUp")),
                 "missing key-up for vk {vk}"
@@ -2760,7 +2766,7 @@ mod tests {
             vec![
                 "send_key:65:KeyDown",
                 "send_key:162:KeyUp",
-                "send_key:160:KeyUp",
+                "send_key:161:KeyUp",
                 "send_key:164:KeyUp"
             ]
         );
@@ -2789,7 +2795,7 @@ mod tests {
                 "send_key:64:KeyDown",
                 "send_key:65:KeyDown",
                 "send_key:162:KeyUp",
-                "send_key:160:KeyUp",
+                "send_key:161:KeyUp",
                 "send_key:164:KeyUp"
             ]
         );
@@ -2855,7 +2861,7 @@ mod tests {
             vec![
                 "send_key:65:KeyDown",
                 "send_key:162:KeyUp",
-                "send_key:160:KeyUp",
+                "send_key:161:KeyUp",
                 "send_key:164:KeyUp"
             ]
         );
@@ -2897,7 +2903,7 @@ mod tests {
             vec![
                 "send_key:65:KeyDown",
                 "send_key:162:KeyUp",
-                "send_key:160:KeyUp",
+                "send_key:161:KeyUp",
                 "send_key:164:KeyUp"
             ]
         );
@@ -3118,7 +3124,7 @@ mod tests {
                 "send_key:65:KeyDown",
                 "send_key:65:KeyDown",
                 "send_key:162:KeyUp",
-                "send_key:160:KeyUp",
+                "send_key:161:KeyUp",
                 "send_key:164:KeyUp"
             ]
         );
@@ -3160,7 +3166,7 @@ mod tests {
                 "send_key:65:KeyDown",
                 "send_key:66:KeyDown",
                 "send_key:162:KeyUp",
-                "send_key:160:KeyUp",
+                "send_key:161:KeyUp",
                 "send_key:164:KeyUp"
             ]
         );
@@ -3268,11 +3274,11 @@ mod tests {
             vec![
                 "send_key:65:KeyDown",
                 "send_key:162:KeyUp",
-                "send_key:160:KeyUp",
+                "send_key:161:KeyUp",
                 "send_key:164:KeyUp",
                 "send_key:65:KeyDown",
                 "send_key:162:KeyUp",
-                "send_key:160:KeyUp",
+                "send_key:161:KeyUp",
                 "send_key:164:KeyUp"
             ]
         );

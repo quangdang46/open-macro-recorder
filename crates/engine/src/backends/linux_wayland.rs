@@ -513,8 +513,12 @@ impl PortalInjector {
         let Some(stream) = pick_stream(&self.streams, x, y) else {
             return Err("portal session has no stream for absolute pointer motion".to_owned());
         };
-        let local_x = (x - stream.x).clamp(0, stream.width.saturating_sub(1).max(0));
-        let local_y = (y - stream.y).clamp(0, stream.height.saturating_sub(1).max(0));
+        let local_x = x
+            .saturating_sub(stream.x)
+            .clamp(0, stream.width.saturating_sub(1).max(0));
+        let local_y = y
+            .saturating_sub(stream.y)
+            .clamp(0, stream.height.saturating_sub(1).max(0));
         let options: HashMap<&str, Value<'_>> = HashMap::new();
         self.notify(
             "NotifyPointerMotionAbsolute",
@@ -526,7 +530,10 @@ impl PortalInjector {
                 f64::from(local_y),
             ),
         )?;
-        self.last_pos = Some((stream.x + local_x, stream.y + local_y));
+        self.last_pos = Some((
+            stream.x.saturating_add(local_x),
+            stream.y.saturating_add(local_y),
+        ));
         Ok(())
     }
 
@@ -549,7 +556,12 @@ fn pick_stream(streams: &[PortalStream], x: i32, y: i32) -> Option<PortalStream>
     let placed: Vec<&PortalStream> = streams.iter().filter(|s| s.has_geometry).collect();
     placed
         .iter()
-        .find(|s| x >= s.x && x < s.x + s.width && y >= s.y && y < s.y + s.height)
+        .find(|s| {
+            x >= s.x
+                && x < s.x.saturating_add(s.width)
+                && y >= s.y
+                && y < s.y.saturating_add(s.height)
+        })
         .or_else(|| placed.first())
         .map(|s| **s)
 }

@@ -132,7 +132,7 @@ impl Rig {
 /// completion path (normal finish included) — append to expected
 /// `send_keys()` lists.
 fn with_stop_cleanup(mut v: Vec<String>) -> Vec<String> {
-    v.extend(["(vk=162, KeyUp)", "(vk=160, KeyUp)", "(vk=164, KeyUp)"].map(str::to_string));
+    v.extend(["(vk=162, KeyUp)", "(vk=161, KeyUp)", "(vk=164, KeyUp)"].map(str::to_string));
     v
 }
 

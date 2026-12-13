@@ -1478,9 +1478,21 @@ fn connect_enigo() -> Option<Enigo> {
 /// Whole enigo scroll clicks contained in `residual + delta`
 /// (WHEEL_DELTA units, 120 per notch) plus the new remainder.
 /// Sign conversion is the caller's job.
+///
+/// Clicks are capped at ±[`MAX_WHEEL_CLICKS`]: X11 has no wheel-delta
+/// channel, so enigo emits one button press/release pair per notch —
+/// a hand-edited `WheelDelta` near i32::MAX would otherwise wedge the
+/// playback thread (uninterruptibly, inside one command) emitting
+/// ~17M synthetic clicks. The cap matches the EditMouseForm field
+/// range (±1000 notches); recorded events are a few notches at most.
+const MAX_WHEEL_CLICKS: i32 = 1_000;
+
 fn wheel_clicks(residual: i32, delta: i32) -> (i32, i32) {
-    let total = residual + delta;
-    (total / 120, total % 120)
+    let total = residual.saturating_add(delta);
+    (
+        (total / 120).clamp(-MAX_WHEEL_CLICKS, MAX_WHEEL_CLICKS),
+        total % 120,
+    )
 }
 
 /// Windows VK code -> enigo key. Letters/digits go through
@@ -2776,6 +2788,16 @@ impl PlatformHost for LinuxHost {
             });
             return;
         }
+        // enigo's X11 transport rejects coordinates outside i16
+        // (XTestFakeInput root_x/root_y are i16) and the error was
+        // swallowed, leaving the cursor in place for a following
+        // Click to hit the wrong spot. Clamp into range so an
+        // off-screen target (macro recorded on a left-of-primary
+        // Windows/macOS monitor, huge relative offset) lands on the
+        // nearest edge — the X server clamps to the screen, matching
+        // the portal path's stream clamp.
+        let x = x.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+        let y = y.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
         self.with_enigo(|e| {
             let _ = e.move_mouse(x, y, Coordinate::Abs);
         });
@@ -3566,6 +3588,54 @@ mod tests {
         assert_eq!(wheel_clicks(0, -120), (-1, 0));
         assert_eq!(wheel_clicks(30, 360), (3, 30));
         assert_eq!(wheel_clicks(-30, -360), (-3, -30));
+        // Hand-edited huge deltas cap at the EditMouseForm range
+        // instead of emitting millions of synthetic clicks, and the
+        // residual add saturates instead of overflowing.
+        assert_eq!(
+            wheel_clicks(0, i32::MAX),
+            (MAX_WHEEL_CLICKS, i32::MAX % 120)
+        );
+        assert_eq!(
+            wheel_clicks(0, i32::MIN),
+            (-MAX_WHEEL_CLICKS, i32::MIN % 120)
+        );
+        assert_eq!(wheel_clicks(119, i32::MAX).0, MAX_WHEEL_CLICKS);
+    }
+
+    /// Probe/regression: negative absolute coords (macro recorded on a
+    /// Windows/macOS left-of-primary monitor, or a relative offset
+    /// landing off-screen) must clamp to the edge, not silently leave
+    /// the cursor where it was (enigo's X11 transport rejects
+    /// negative/>i16 coords). Run:
+    /// `xvfb-run -a cargo test -p openrecorder-engine --lib -- --ignored linux_x11_negative_cursor`
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run)"]
+    fn linux_x11_negative_cursor_clamps_to_edge() {
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        let host = LinuxHost::new();
+        host.set_cursor_pos(200, 150);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(host.get_cursor_pos(), Some((200, 150)));
+        host.set_cursor_pos(-500, 150);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(host.get_cursor_pos(), Some((0, 150)));
+        host.set_cursor_pos(200, -500);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(host.get_cursor_pos(), Some((200, 0)));
+        // Beyond i16 enigo rejects the move outright — the cursor must
+        // still land on the nearest edge, not stay put (a following
+        // Click would hit whatever is under the old position).
+        host.set_cursor_pos(200, 150);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        host.set_cursor_pos(-100_000, 150);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(host.get_cursor_pos(), Some((0, 150)));
+        host.set_cursor_pos(200, 150);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        host.set_cursor_pos(100_000, 150);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let (x, y) = host.get_cursor_pos().expect("cursor pos");
+        assert!(x > 1000 && y == 150, "expected right edge, got ({x},{y})");
     }
 
     #[test]
