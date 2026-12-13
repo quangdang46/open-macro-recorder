@@ -146,12 +146,27 @@ impl PlaybackHost for PlaybackProxy<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pause_playback();
+        // UI/launcher hosts implement `pause_playback` as
+        // `engine.pause()`; headless hosts (compiled runner, `--play`,
+        // scheduler) leave it a no-op, so PAUSE PLAYBACK silently ran
+        // straight through there — the runner strip never popped back
+        // on pause either, since it polls `engine.is_paused()`. Pause
+        // engine-side too, like `stop_playback` below, unless the host
+        // already did (avoids a duplicate Paused status emit).
+        if !self.shared.is_paused.load(Ordering::SeqCst) {
+            self.shared.pause();
+        }
     }
     fn resume_playback(&mut self) {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .resume_playback();
+        // Same headless gap as `pause_playback`: resume engine-side
+        // when the host didn't (still paused after its callback).
+        if self.shared.is_paused.load(Ordering::SeqCst) {
+            Shared::resume(self.shared);
+        }
     }
     fn stop_playback(&mut self) {
         self.inner
@@ -2027,6 +2042,7 @@ mod tests {
     use crate::command::MacroCommand;
     use crate::commands::flow::{
         BreakpointCommand, ElseCommand, EndIfCommand, EndRepeatCommand, GotoCommand, LabelCommand,
+        PausePlaybackCommand,
     };
     use crate::commands::input::{DelayCommand, KeyboardCommand};
     use crate::commands::misc::FindImageCommand;
@@ -2506,6 +2522,37 @@ mod tests {
                 "send_key:164:KeyUp"
             ]
         );
+    }
+
+    #[test]
+    fn pause_playback_command_pauses_even_when_host_is_noop() {
+        // The compiled runner / `--play` host's `pause_playback` is a
+        // no-op (HeadlessHost): PAUSE PLAYBACK must still pause the
+        // engine itself — like BREAKPOINT's engine-side stop — or the
+        // macro silently runs straight through the pause (and the
+        // runner strip never pops back on pause). TestHost's
+        // `pause_playback` only records, mirroring the headless host.
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![kb(65), sc(PausePlaybackCommand), kb(66)]);
+        f.engine.start();
+        assert!(
+            wait_for(|| f.engine.is_paused(), 3000),
+            "PAUSE PLAYBACK never paused the engine; keys: {:?}",
+            send_keys(&f.host)
+        );
+        // Worker exits at the pause boundary; the next command has
+        // not run and no Finished fired yet.
+        assert!(wait_for(|| !f.engine.worker_alive(), 3000));
+        assert!(!f.host.has_call("send_key:66:"));
+        assert_eq!(finished_events(&f.events).len(), 0);
+        f.engine.resume();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert!(f.host.has_call("send_key:66:KeyDown"));
+        assert_eq!(finished_events(&f.events).len(), 1);
     }
 
     #[test]

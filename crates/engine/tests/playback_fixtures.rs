@@ -1558,11 +1558,20 @@ fn flow_nest_if_else_fixture_plays_to_completion() {
 
 /// `26-flow-nest-repeat-depth.mcr`: REPEAT 3 { REPEAT 2 { REPEAT 4 {
 /// EXIT LOOP on iteration 3 } PAUSE PLAYBACK } ... } — PAUSE PLAYBACK
-/// is only a host notification (the Rig records it, doesn't block) and
-/// the outer BREAKPOINT stops playback on the first pass -> Finished.
+/// really pauses the engine (even though the Rig's host callback only
+/// records it, like the headless runner host), so the test resumes
+/// like a user would; the outer BREAKPOINT then stops playback on
+/// the first pass -> Finished.
 #[test]
 fn flow_nest_repeat_depth_fixture_plays_to_completion() {
     let f = play_fixture("26-flow-nest-repeat-depth.mcr");
+    let deadline = Instant::now() + Duration::from_millis(10_000);
+    while finished_count(&f.events) == 0 && Instant::now() < deadline {
+        if f.engine.is_paused() && !f.engine.worker_alive() {
+            f.engine.resume();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(wait_finished(&f, 10_000), "repeat-depth did not finish");
     assert_eq!(finished_count(&f.events), 1);
     assert!(f.rig.has_call("pause_playback"));
