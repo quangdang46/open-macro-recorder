@@ -37,11 +37,17 @@
 //!   session and the next command re-establishes it (the restore
 //!   token normally makes that silent).
 //!
+//! Clipboard rides this same session: `Clipboard.RequestClipboard`
+//! is called before `Start` (the spec's only window for it) and
+//! the `clipboard_enabled` verdict gates
+//! `linux_wayland_clipboard.rs`; a clipboard refusal degrades
+//! clipboard commands only, never injection/capture.
+//!
 //! Honest limits: the portal cannot report the cursor position (we
 //! remember the last position we injected and report that), cannot
-//! block physical input, and says nothing about windows — clipboard
-//! (RemoteDesktop v2 selection) and window ops stay unavailable on
-//! Wayland-native and keep their diagnostics. Global hotkeys have
+//! block physical input, and says nothing about windows — window
+//! ops stay unavailable on Wayland-native and keep their
+//! diagnostics. Global hotkeys have
 //! their own client in `linux_wayland_hotkeys.rs`
 //! (GlobalShortcuts portal), recording in
 //! `linux_wayland_input_capture.rs` (InputCapture portal).
@@ -54,6 +60,8 @@ use std::time::Duration;
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 use zbus::MatchRule;
+
+use super::linux_wayland_clipboard::{request_clipboard, PortalClipboard, PortalClipboardStatus};
 
 pub(crate) const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
 pub(crate) const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -105,11 +113,17 @@ pub struct PortalInjector {
     /// query; this is the honest approximation `get_cursor_pos`
     /// reports on Wayland-native).
     last_pos: Option<(i32, i32)>,
+    /// Clipboard client for this session when `Start` reported
+    /// `clipboard_enabled`; `None` (with `clipboard_unavailable`
+    /// saying why) when the portal has no Clipboard implementation
+    /// or declined — injection/capture carry on regardless.
+    clipboard: Option<PortalClipboard>,
+    clipboard_unavailable: Option<String>,
 }
 
 pub(crate) type PortalResult<T> = Result<T, String>;
 
-fn err(context: &str, e: impl std::fmt::Display) -> String {
+pub(crate) fn err(context: &str, e: impl std::fmt::Display) -> String {
     format!("{context}: {e}")
 }
 
@@ -285,6 +299,14 @@ impl PortalInjector {
             Duration::from_secs(30),
         )?;
 
+        // RequestClipboard on the same session, before Start (the
+        // Clipboard portal creates no session of its own and the
+        // spec's only window is pre-Start). Best-effort: a portal
+        // without a Clipboard implementation errors here, and that
+        // must degrade clipboard commands only, never the
+        // injection/capture session being established.
+        let clipboard_request_error = request_clipboard(&conn, &session).err();
+
         // Start: the consent dialog. Generous timeout — the user may
         // need to read it; a hung portal still must not wedge a macro
         // forever.
@@ -323,12 +345,36 @@ impl PortalInjector {
             save_restore_token(path, &token);
         }
 
+        // Clipboard verdict from Start. Absent (portal predating
+        // RemoteDesktop v2 clipboard) or false: clipboard commands
+        // degrade with the reason kept for diagnostics; the
+        // session itself is unaffected either way.
+        let clipboard_enabled = results
+            .get("clipboard_enabled")
+            .and_then(|v| bool::try_from(v.clone()).ok())
+            .unwrap_or(false);
+        let (clipboard, clipboard_unavailable) = if clipboard_enabled {
+            (
+                Some(PortalClipboard::start(conn.clone(), session.clone())),
+                None,
+            )
+        } else {
+            let reason = match &clipboard_request_error {
+                Some(e) => format!("clipboard not enabled by the portal ({e})"),
+                None => "clipboard not enabled by the portal                          (clipboard_enabled absent or false in the Start results)"
+                    .to_owned(),
+            };
+            (None, Some(reason))
+        };
+
         Ok(Self {
             conn,
             session,
             streams,
             devices,
             last_pos: None,
+            clipboard,
+            clipboard_unavailable,
         })
     }
 
@@ -395,6 +441,43 @@ impl PortalInjector {
             .deserialize()
             .map_err(|e| err("portal OpenPipeWireRemote reply", e))?;
         Ok(std::os::fd::OwnedFd::from(fd))
+    }
+
+    /// Clipboard availability on this session, for diagnostics.
+    pub fn clipboard_status(&self) -> PortalClipboardStatus {
+        match &self.clipboard {
+            Some(clipboard) => clipboard.status(),
+            None => PortalClipboardStatus::Unavailable {
+                reason: self
+                    .clipboard_unavailable
+                    .clone()
+                    .unwrap_or_else(|| "clipboard not enabled by the portal".to_owned()),
+            },
+        }
+    }
+
+    fn clipboard(&self) -> PortalResult<&PortalClipboard> {
+        self.clipboard.as_ref().ok_or_else(|| {
+            self.clipboard_unavailable
+                .clone()
+                .unwrap_or_else(|| "clipboard not enabled by the portal".to_owned())
+        })
+    }
+
+    /// Clipboard text through the portal. `Err` covers both
+    /// "clipboard not enabled" and a failed read; neither implies
+    /// the injection session is dead, so callers log and degrade
+    /// the clipboard command instead of dropping the session.
+    pub fn clipboard_get_text(&self) -> PortalResult<Option<String>> {
+        self.clipboard()?.get_text()
+    }
+
+    pub fn clipboard_set_text(&self, text: &str) -> PortalResult<()> {
+        self.clipboard()?.set_text(text)
+    }
+
+    pub fn clipboard_clear(&self) -> PortalResult<()> {
+        self.clipboard()?.clear()
     }
 
     /// Inject a keysym press (`state` 1) or release (`state` 0).
@@ -712,7 +795,10 @@ mod tests {
             .await;
     }
 
-    struct FakeRemoteDesktop(FakeLog);
+    struct FakeRemoteDesktop {
+        log: FakeLog,
+        clipboard_enabled: bool,
+    }
 
     #[zbus::interface(name = "org.freedesktop.portal.RemoteDesktop")]
     impl FakeRemoteDesktop {
@@ -731,7 +817,7 @@ mod tests {
                 "/org/freedesktop/portal/desktop/session/{}/{session_token}",
                 sender.trim_start_matches(':').replace('.', "_")
             );
-            self.0.push("CreateSession".to_owned());
+            self.log.push("CreateSession".to_owned());
             let mut results: HashMap<String, OwnedValue> = HashMap::new();
             results.insert(
                 "session_handle".to_owned(),
@@ -760,7 +846,7 @@ mod tests {
                 .get("restore_token")
                 .and_then(|v| String::try_from(v.clone()).ok())
                 .unwrap_or_else(|| "-".to_owned());
-            self.0
+            self.log
                 .push(format!("SelectDevices types={types} restore={restore}"));
             fake_respond(conn, &sender, &path, HashMap::new()).await;
             OwnedObjectPath::try_from(path.as_str()).unwrap()
@@ -775,7 +861,7 @@ mod tests {
             options: HashMap<String, OwnedValue>,
         ) -> OwnedObjectPath {
             let (sender, path) = fake_request_path(&header, &options);
-            self.0.push("Start".to_owned());
+            self.log.push("Start".to_owned());
             let mut props: HashMap<String, OwnedValue> = HashMap::new();
             props.insert(
                 "position".to_owned(),
@@ -799,6 +885,10 @@ mod tests {
                 OwnedValue::try_from(Value::from(3u32)).unwrap(),
             );
             results.insert(
+                "clipboard_enabled".to_owned(),
+                OwnedValue::try_from(Value::from(self.clipboard_enabled)).unwrap(),
+            );
+            results.insert(
                 "restore_token".to_owned(),
                 OwnedValue::try_from(Value::from("fake-token-1")).unwrap(),
             );
@@ -817,7 +907,7 @@ mod tests {
             keysym: i32,
             state: u32,
         ) {
-            self.0.push(format!("Keysym {keysym:#x} {state}"));
+            self.log.push(format!("Keysym {keysym:#x} {state}"));
         }
 
         fn notify_pointer_button(
@@ -827,7 +917,7 @@ mod tests {
             button: i32,
             state: u32,
         ) {
-            self.0.push(format!("Button {button} {state}"));
+            self.log.push(format!("Button {button} {state}"));
         }
 
         fn notify_pointer_motion_absolute(
@@ -838,7 +928,7 @@ mod tests {
             x: f64,
             y: f64,
         ) {
-            self.0
+            self.log
                 .push(format!("MotionAbs stream={stream} x={x} y={y}"));
         }
 
@@ -849,7 +939,7 @@ mod tests {
             axis: u32,
             steps: i32,
         ) {
-            self.0
+            self.log
                 .push(format!("AxisDiscrete axis={axis} steps={steps}"));
         }
     }
@@ -905,6 +995,138 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct FakeClipboardState {
+        set_selection_calls: u32,
+    }
+
+    struct FakeClipboard {
+        log: FakeLog,
+        state: Arc<Mutex<FakeClipboardState>>,
+        fail_request: bool,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.portal.Clipboard")]
+    impl FakeClipboard {
+        fn request_clipboard(
+            &self,
+            _session: OwnedObjectPath,
+            _options: HashMap<String, OwnedValue>,
+        ) -> Result<(), zbus::fdo::Error> {
+            self.log.push("RequestClipboard".to_owned());
+            if self.fail_request {
+                return Err(zbus::fdo::Error::NotSupported(
+                    "no clipboard implementation".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+
+        async fn set_selection(
+            &self,
+            #[zbus(connection)] conn: &zbus::Connection,
+            session: OwnedObjectPath,
+            options: HashMap<String, OwnedValue>,
+        ) {
+            let mime_types = options
+                .get("mime_types")
+                .and_then(|v| Vec::<String>::try_from(v.clone()).ok())
+                .unwrap_or_default();
+            self.log
+                .push(format!("SetSelection mime_types={mime_types:?}"));
+            // First selection: confirm ownership, then ask for the
+            // bytes twice — once as text (served), once as an image
+            // type we never advertised (must be refused). Second
+            // selection: another app copies, ownership moves away
+            // offering only text/plain. Later selections: quiet.
+            let call = {
+                let mut state = self.state.lock().unwrap();
+                state.set_selection_calls += 1;
+                state.set_selection_calls
+            };
+            if call == 2 {
+                let mut owner_options: HashMap<String, OwnedValue> = HashMap::new();
+                owner_options.insert(
+                    "mime_types".to_owned(),
+                    OwnedValue::try_from(Value::from(vec!["text/plain"])).unwrap(),
+                );
+                owner_options.insert(
+                    "session_is_owner".to_owned(),
+                    OwnedValue::try_from(Value::from(false)).unwrap(),
+                );
+                let _ = conn
+                    .emit_signal(
+                        None::<&str>,
+                        PORTAL_PATH,
+                        super::super::linux_wayland_clipboard::CLIPBOARD_IFACE,
+                        "SelectionOwnerChanged",
+                        &(session.clone(), owner_options),
+                    )
+                    .await;
+            }
+            if call == 1 {
+                let mut owner_options: HashMap<String, OwnedValue> = HashMap::new();
+                owner_options.insert(
+                    "mime_types".to_owned(),
+                    OwnedValue::try_from(Value::from(mime_types)).unwrap(),
+                );
+                owner_options.insert(
+                    "session_is_owner".to_owned(),
+                    OwnedValue::try_from(Value::from(true)).unwrap(),
+                );
+                let _ = conn
+                    .emit_signal(
+                        None::<&str>,
+                        PORTAL_PATH,
+                        super::super::linux_wayland_clipboard::CLIPBOARD_IFACE,
+                        "SelectionOwnerChanged",
+                        &(session.clone(), owner_options),
+                    )
+                    .await;
+                for (mime, serial) in [("text/plain;charset=utf-8", 7u32), ("image/png", 8u32)] {
+                    let _ = conn
+                        .emit_signal(
+                            None::<&str>,
+                            PORTAL_PATH,
+                            super::super::linux_wayland_clipboard::CLIPBOARD_IFACE,
+                            "SelectionTransfer",
+                            &(session.clone(), mime, serial),
+                        )
+                        .await;
+                }
+            }
+        }
+
+        fn selection_read(&self, _session: OwnedObjectPath, mime: String) -> OwnedFd {
+            self.log.push(format!("SelectionRead mime={mime}"));
+            let (read, mut write) = std::os::unix::net::UnixStream::pair().unwrap();
+            use std::io::Write as _;
+            write.write_all(b"from-other-owner").unwrap();
+            drop(write);
+            OwnedFd::from(std::os::fd::OwnedFd::from(read))
+        }
+
+        fn selection_write(&self, _session: OwnedObjectPath, serial: u32) -> OwnedFd {
+            self.log.push(format!("SelectionWrite serial={serial}"));
+            let (read, write) = std::os::unix::net::UnixStream::pair().unwrap();
+            let log = self.log.clone();
+            std::thread::spawn(move || {
+                use std::io::Read as _;
+                let mut text = String::new();
+                let mut read = read;
+                let _ = read.read_to_string(&mut text);
+                log.push(format!("TransferData serial={serial} text={text:?}"));
+            });
+            OwnedFd::from(std::os::fd::OwnedFd::from(write))
+        }
+
+        fn selection_write_done(&self, _session: OwnedObjectPath, serial: u32, success: bool) {
+            self.log.push(format!(
+                "SelectionWriteDone serial={serial} success={success}"
+            ));
+        }
+    }
+
     #[test]
     fn portal_session_against_fake_portal() {
         use std::io::{BufRead, BufReader};
@@ -918,6 +1140,10 @@ mod tests {
                 "--nofork",
             ])
             .stdout(std::process::Stdio::piped())
+            // The daemon must not inherit our stderr pipe: on a
+            // test panic it would keep the pipe (and any `| tail`)
+            // open forever.
+            .stderr(std::process::Stdio::null())
             .spawn()
         else {
             return;
@@ -933,9 +1159,24 @@ mod tests {
             .unwrap()
             .name(PORTAL_DEST)
             .unwrap()
-            .serve_at(PORTAL_PATH, FakeRemoteDesktop(log.clone()))
+            .serve_at(
+                PORTAL_PATH,
+                FakeRemoteDesktop {
+                    log: log.clone(),
+                    clipboard_enabled: true,
+                },
+            )
             .unwrap()
             .serve_at(PORTAL_PATH, FakeScreenCast(log.clone()))
+            .unwrap()
+            .serve_at(
+                PORTAL_PATH,
+                FakeClipboard {
+                    log: log.clone(),
+                    state: Arc::default(),
+                    fail_request: false,
+                },
+            )
             .unwrap()
             .build()
             .unwrap();
@@ -984,6 +1225,73 @@ mod tests {
         let pw_fd = injector.open_pipewire_remote().unwrap();
         assert!(std::os::fd::AsRawFd::as_raw_fd(&pw_fd) >= 0);
 
+        // Clipboard on the same session: enabled at Start, read
+        // probes before any owner signal, set advertises and the
+        // transfer round-trips through SelectionWrite's fd, an
+        // unadvertised MIME type is refused, ownership moving away
+        // makes reads go back through SelectionRead (asking only
+        // for the advertised text/plain), clear reads as empty.
+        assert_eq!(
+            injector.clipboard_status(),
+            PortalClipboardStatus::Enabled {
+                session_is_owner: false
+            }
+        );
+        assert_eq!(
+            injector.clipboard_get_text().unwrap().as_deref(),
+            Some("from-other-owner")
+        );
+        injector.clipboard_set_text("hello portal").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let entries = log.entries();
+            let done = entries
+                .iter()
+                .any(|e| e == "TransferData serial=7 text=\"hello portal\"")
+                && entries
+                    .iter()
+                    .any(|e| e == "SelectionWriteDone serial=7 success=true")
+                && entries
+                    .iter()
+                    .any(|e| e == "SelectionWriteDone serial=8 success=false");
+            if done {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "clipboard transfer did not complete: {entries:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            injector.clipboard_get_text().unwrap().as_deref(),
+            Some("hello portal"),
+            "own selection is answered locally, not read back"
+        );
+        // Second SetSelection makes the fake move ownership away
+        // (OwnerChanged session_is_owner=false, text/plain only);
+        // reads then fetch the other owner's text.
+        injector.clipboard_set_text("second").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if injector.clipboard_get_text().unwrap().as_deref() == Some("from-other-owner")
+                && log
+                    .entries()
+                    .iter()
+                    .any(|e| e == "SelectionRead mime=text/plain")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "read after owner change did not land: {:?}",
+                log.entries()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        injector.clipboard_clear().unwrap();
+        assert_eq!(injector.clipboard_get_text().unwrap().as_deref(), Some(""));
+
         // Second session presents the saved restore token.
         let client2 = zbus::blocking::connection::Builder::address(address.as_str())
             .unwrap()
@@ -992,29 +1300,142 @@ mod tests {
         let _injector2 = PortalInjector::connect_on(client2, Some(token_path.clone())).unwrap();
 
         let entries = log.entries();
+        // Deterministic prefix: RequestClipboard lands before Start
+        // (the spec's only window), on both sessions.
         assert_eq!(
-            entries,
-            vec![
+            &entries[..5],
+            [
                 "CreateSession",
                 "SelectDevices types=3 restore=-",
                 "SelectSources types=1 cursor=1 persist_opts=false",
+                "RequestClipboard",
                 "Start",
-                "Keysym 0x61 1",
-                "Keysym 0x61 0",
-                "Button 272 1",
-                "Button 272 0",
-                "MotionAbs stream=42 x=1919 y=500",
-                "AxisDiscrete axis=0 steps=-3",
-                "OpenPipeWireRemote",
+            ]
+        );
+        for expected in [
+            "Keysym 0x61 1",
+            "Keysym 0x61 0",
+            "Button 272 1",
+            "Button 272 0",
+            "MotionAbs stream=42 x=1919 y=500",
+            "AxisDiscrete axis=0 steps=-3",
+            "OpenPipeWireRemote",
+            "SelectionRead mime=text/plain;charset=utf-8",
+            "SetSelection mime_types=[\"text/plain;charset=utf-8\", \"text/plain\"]",
+            "SelectionWrite serial=7",
+            "TransferData serial=7 text=\"hello portal\"",
+            "SelectionWriteDone serial=7 success=true",
+            "SelectionWriteDone serial=8 success=false",
+            "SelectionRead mime=text/plain",
+            "SelectDevices types=3 restore=fake-token-1",
+        ] {
+            assert!(
+                entries.iter().any(|e| e == expected),
+                "missing {expected:?} in {entries:?}"
+            );
+        }
+        // No SelectionWrite for the refused image transfer, and the
+        // second session also requests clipboard before Start.
+        assert!(!entries.iter().any(|e| e == "SelectionWrite serial=8"));
+        let second_create = entries.iter().rposition(|e| e == "CreateSession").unwrap();
+        assert_eq!(
+            &entries[second_create..],
+            [
                 "CreateSession",
                 "SelectDevices types=3 restore=fake-token-1",
                 "SelectSources types=1 cursor=1 persist_opts=false",
+                "RequestClipboard",
                 "Start",
             ]
         );
 
         drop(server);
         let _ = std::fs::remove_dir_all(&token_dir);
+        let _ = daemon.kill();
+    }
+
+    #[test]
+    fn portal_clipboard_refused_degrades_clipboard_only() {
+        use std::io::{BufRead, BufReader};
+        // RequestClipboard errors (no Clipboard implementation) and
+        // Start reports clipboard_enabled=false: the session and
+        // injection must still work, clipboard ops fail honestly.
+        let Ok(mut daemon) = std::process::Command::new("dbus-daemon")
+            .args([
+                "--session",
+                "--print-address=1",
+                "--print-pid=1",
+                "--nofork",
+            ])
+            .stdout(std::process::Stdio::piped())
+            // The daemon must not inherit our stderr pipe: on a
+            // test panic it would keep the pipe (and any `| tail`)
+            // open forever.
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let mut lines = BufReader::new(daemon.stdout.take().unwrap()).lines();
+        let Some(Ok(address)) = lines.next() else {
+            let _ = daemon.kill();
+            return;
+        };
+        let log = FakeLog::default();
+        let server = zbus::blocking::connection::Builder::address(address.as_str())
+            .unwrap()
+            .name(PORTAL_DEST)
+            .unwrap()
+            .serve_at(
+                PORTAL_PATH,
+                FakeRemoteDesktop {
+                    log: log.clone(),
+                    clipboard_enabled: false,
+                },
+            )
+            .unwrap()
+            .serve_at(PORTAL_PATH, FakeScreenCast(log.clone()))
+            .unwrap()
+            .serve_at(
+                PORTAL_PATH,
+                FakeClipboard {
+                    log: log.clone(),
+                    state: Arc::default(),
+                    fail_request: true,
+                },
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let client = zbus::blocking::connection::Builder::address(address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+        let injector = PortalInjector::connect_on(client, None).unwrap();
+        injector.key_keysym(0x61, true).unwrap();
+        match injector.clipboard_status() {
+            PortalClipboardStatus::Unavailable { reason } => {
+                assert!(reason.contains("RequestClipboard"), "{reason}");
+            }
+            other => panic!("expected clipboard unavailable, got {other:?}"),
+        }
+        assert!(injector.clipboard_get_text().is_err());
+        assert!(injector.clipboard_set_text("x").is_err());
+        assert!(injector.clipboard_clear().is_err());
+        let entries = log.entries();
+        assert!(
+            entries.iter().any(|e| e == "RequestClipboard"),
+            "{entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| e == "Keysym 0x61 1"),
+            "injection unaffected: {entries:?}"
+        );
+        assert!(
+            !entries.iter().any(|e| e.starts_with("SetSelection")),
+            "no selection advertised without clipboard grant: {entries:?}"
+        );
+        drop(server);
         let _ = daemon.kill();
     }
 }

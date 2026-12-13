@@ -17,6 +17,8 @@ mod linux_wayland;
 #[cfg(target_os = "linux")]
 mod linux_wayland_capture;
 #[cfg(target_os = "linux")]
+mod linux_wayland_clipboard;
+#[cfg(target_os = "linux")]
 mod linux_wayland_hotkeys;
 #[cfg(target_os = "linux")]
 mod linux_wayland_input_capture;
@@ -51,6 +53,8 @@ pub use linux::{
 };
 #[cfg(target_os = "linux")]
 pub use linux_wayland_capture::{PortalScreenCaptureState, PortalScreenCaptureStatus};
+#[cfg(target_os = "linux")]
+pub use linux_wayland_clipboard::PortalClipboardStatus;
 pub use linux_wayland_input_capture::{PortalCaptureState, PortalCaptureStatus};
 #[cfg(target_os = "macos")]
 pub use macos::{

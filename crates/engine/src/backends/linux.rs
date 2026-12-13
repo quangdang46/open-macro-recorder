@@ -18,8 +18,12 @@
 //! from the desktop while active — not X11-equivalent recording),
 //! and screen capture reads PipeWire frames from that same
 //! RemoteDesktop+ScreenCast session (`linux_wayland_capture.rs`,
-//! no second consent); clipboard and window ops still have no
-//! native path there. The session is
+//! no second consent), and text clipboard goes through the
+//! Clipboard portal on that session too
+//! (`linux_wayland_clipboard.rs`: `RequestClipboard` before
+//! `Start`, selection served while the session lives; a portal
+//! without clipboard support degrades clipboard commands only);
+//! window ops still have no native path there. The session is
 //! classified up front ([`linux_session`]: X11 / Wayland+XWayland /
 //! Wayland-native / headless) and every degraded or partial mode
 //! says so once on stderr at first backend use — in particular a
@@ -50,6 +54,7 @@ use x11rb::rust_connection::RustConnection;
 use super::headless::HeadlessHost;
 use super::linux_wayland::{PortalInjector, PortalStream, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use super::linux_wayland_capture::{PortalScreenCapture, PortalScreenCaptureStatus};
+use super::linux_wayland_clipboard::PortalClipboardStatus;
 use super::linux_wayland_hotkeys::PortalHotkeyClient;
 use super::linux_wayland_input_capture::{PortalCaptureStatus, PortalInputCapture};
 use super::screen_iface::capture_rect_within_limits;
@@ -277,6 +282,65 @@ impl LinuxHost {
             .and_then(|s| s.capture.as_ref())
             .map(|c| c.status())
     }
+
+    /// Portal clipboard status on the established session, for
+    /// diagnostics. `None` when no session is established (a
+    /// status query must not pop the consent dialog).
+    pub fn portal_clipboard_status(&self) -> Option<PortalClipboardStatus> {
+        self.portal_if_established(|p| p.clipboard_status())
+    }
+
+    /// Clipboard through the portal session, establishing it
+    /// (consent dialog) on first use exactly like first injection
+    /// or capture — the Clipboard portal has no standalone
+    /// session, so a clipboard-only macro pays the same one-time
+    /// consent instead of silently no-opping. A clipboard failure
+    /// (not enabled, read failed) warns once and degrades the
+    /// command; it never drops the injection session, which is
+    /// why the inner result is wrapped in `Ok` for `with_portal`.
+    fn portal_clipboard_get_text(&self) -> Option<String> {
+        match self.with_portal(|p| Ok::<_, String>(p.clipboard_get_text())) {
+            Some(Ok(text)) => text,
+            Some(Err(e)) => {
+                warn_clipboard_once(&e);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn portal_clipboard_set_text(&self, text: &str) -> bool {
+        match self.with_portal(|p| Ok::<_, String>(p.clipboard_set_text(text))) {
+            Some(Ok(())) => true,
+            Some(Err(e)) => {
+                warn_clipboard_once(&e);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn portal_clipboard_clear(&self) {
+        match self.with_portal(|p| Ok::<_, String>(p.clipboard_clear())) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => warn_clipboard_once(&e),
+            None => {}
+        }
+    }
+}
+
+/// One-time clipboard-degradation warning. A separate `Once` from
+/// [`warn_once`]: an earlier unrelated warning must not suppress
+/// the reason clipboard commands are no-ops, nor vice versa.
+fn warn_clipboard_once(reason: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        eprintln!(
+            "openrecorder: warning: Wayland portal clipboard unavailable \
+             ({reason}) — clipboard commands will be no-ops; enable \
+             XWayland or use an X11 session for full function"
+        );
+    });
 }
 
 /// See `LinuxHost::portal_capture`.
@@ -286,7 +350,8 @@ struct PortalCaptureSlot {
 }
 
 /// Whether portal paths (RemoteDesktop injection + PipeWire
-/// capture, GlobalShortcuts hotkeys, InputCapture recording)
+/// capture + Clipboard, GlobalShortcuts hotkeys, InputCapture
+/// recording)
 /// should be used instead of X11:
 /// by default exactly on
 /// Wayland-native (where the X11 paths are no-ops);
@@ -1169,8 +1234,10 @@ pub fn linux_session_diagnostic(session: LinuxSession) -> Option<&'static str> {
              edge to start, and input is diverted from the desktop \
              while capture is active, so it is not equivalent to X11 \
              recording), and screen capture reads PipeWire frames \
-             from the granted monitor stream, but window operations, \
-             clipboard and dialog modality are unavailable; the GUI \
+             from the granted monitor stream, and text clipboard \
+             goes through the Clipboard portal on that same session \
+             (selection lives while the session does), but window \
+             operations and dialog modality are unavailable; the GUI \
              itself still runs. Enable XWayland or use an X11 session \
              for full function (see internal notes B1/BJ1)"
         }
@@ -2960,20 +3027,37 @@ impl PlatformHost for LinuxHost {
     }
 
     // ---- clipboard ----
+    // X11/XWayland: arboard's X11 selection, unchanged.
+    // Wayland-native (or the portal gate forced): the Clipboard
+    // portal on the combined RemoteDesktop session.
     fn clipboard_get_text(&self) -> Option<String> {
+        if portal_enabled() {
+            return self.portal_clipboard_get_text();
+        }
         self.with_clipboard(|c| c.get_text().ok()).flatten()
     }
     fn clipboard_set_text(&self, text: &str) {
+        if portal_enabled() {
+            self.portal_clipboard_set_text(text);
+            return;
+        }
         self.with_clipboard(|c| {
             let _ = c.set_text(text.to_owned());
         });
     }
     fn clipboard_clear(&self) {
+        if portal_enabled() {
+            self.portal_clipboard_clear();
+            return;
+        }
         self.with_clipboard(|c| {
             let _ = c.clear();
         });
     }
     fn clipboard_try_set_text(&self, text: &str) -> bool {
+        if portal_enabled() {
+            return self.portal_clipboard_set_text(text);
+        }
         self.with_clipboard(|c| c.set_text(text.to_owned()).is_ok())
             .unwrap_or(false)
     }
@@ -3306,6 +3390,7 @@ mod tests {
         assert!(native.contains("GlobalShortcuts"), "{native}");
         assert!(native.contains("InputCapture"), "{native}");
         assert!(native.contains("barrier-triggered"), "{native}");
+        assert!(native.contains("Clipboard portal"), "{native}");
         assert!(native.contains("Enable XWayland"), "{native}");
         let headless = linux_session_diagnostic(LinuxSession::Headless).unwrap();
         assert!(headless.contains("headless"), "{headless}");

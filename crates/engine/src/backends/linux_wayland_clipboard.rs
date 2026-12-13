@@ -1,0 +1,525 @@
+//! Wayland-native text clipboard through the xdg-desktop-portal
+//! Clipboard interface (`org.freedesktop.portal.Clipboard` v1),
+//! riding the combined RemoteDesktop+ScreenCast session
+//! `linux_wayland.rs` already establishes for injection/capture.
+//!
+//! Why the portal and not `arboard`'s `wayland-data-control`
+//! feature (checked against arboard 3.7.0 / wl-clipboard-rs 0.9.5
+//! sources): the Clipboard portal has no session of its own — it
+//! extends a RemoteDesktop (or InputCapture) session, and
+//! `RequestClipboard` must be called before that session's
+//! `Start`, with the verdict reported as `clipboard_enabled` in
+//! the `Start` results. Attaching it to the existing combined
+//! session therefore costs no second consent dialog and no new
+//! restore-token flow (an unrestorable token just re-prompts, per
+//! the RemoteDesktop spec); a failure to request or enable the
+//! clipboard degrades clipboard commands only and must never take
+//! injection/capture down with it. The data-control route was
+//! rejected: it is a privileged protocol GNOME does not offer
+//! regular clients (so it would miss exactly the desktops where
+//! the RemoteDesktop portal exists), and arboard picks it
+//! internally whenever `WAYLAND_DISPLAY` is set, which would
+//! silently change clipboard behaviour in XWayland sessions that
+//! must keep the X11 selection. wlroots compositors ship no
+//! RemoteDesktop portal, so clipboard stays a warned no-op there
+//! (data-control would work on wlroots — a possible later slice,
+//! not silently mixed in here).
+//!
+//! Ownership model, honestly: `SetSelection` advertises MIME
+//! types and the portal asks us for the bytes later via
+//! `SelectionTransfer` (serial) -> `SelectionWrite` (fd) ->
+//! `SelectionWriteDone`. The selection therefore lives only while
+//! this session/process does — same as the X11 arboard owner.
+//! Reading is `SelectionRead(mime)` -> fd, drained with a deadline
+//! so a stalled owner cannot wedge playback. When this session is
+//! the owner we answer from our own copy instead of reading
+//! ourselves back through the portal.
+//!
+//! A clipboard-only macro on Wayland-native establishes the full
+//! RemoteDesktop+ScreenCast session (consent dialog) on its first
+//! clipboard command, exactly like a FIND PIXEL macro does for
+//! capture: the spec offers no standalone clipboard session, and
+//! silently no-opping SET/IF CLIPBOARD was the old behaviour this
+//! replaces.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use zbus::blocking::{Connection, MessageIterator};
+use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath, OwnedValue, Value};
+use zbus::MatchRule;
+
+use super::linux_wayland::{err, PortalResult, PORTAL_DEST, PORTAL_PATH};
+
+pub(crate) const CLIPBOARD_IFACE: &str = "org.freedesktop.portal.Clipboard";
+
+/// MIME types we advertise for text we own, best first. Both are
+/// the spellings Wayland compositors/clients conventionally offer
+/// for UTF-8 text.
+const TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "text/plain"];
+
+/// Text MIME types we will read from another owner, best first.
+/// The last three are the legacy X11 target names some owners
+/// still advertise through the portal.
+const READABLE_TEXT_MIME_TYPES: [&str; 5] = [
+    "text/plain;charset=utf-8",
+    "text/plain",
+    "UTF8_STRING",
+    "STRING",
+    "TEXT",
+];
+
+/// Cap on a clipboard read: a macro comparing clipboard text
+/// never needs more, and an unbounded drain is a memory DoS from
+/// whichever app owns the selection.
+const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
+/// Deadline for draining a `SelectionRead` fd.
+const READ_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Clipboard availability on a portal session, for diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PortalClipboardStatus {
+    /// `clipboard_enabled` was granted; get/set go through the
+    /// portal. `session_is_owner` is the last known ownership.
+    Enabled { session_is_owner: bool },
+    /// Requested but not granted (no Clipboard implementation,
+    /// declined, older portal): clipboard commands degrade with
+    /// this reason, injection/capture are unaffected.
+    Unavailable { reason: String },
+}
+
+#[derive(Default)]
+struct ClipboardState {
+    /// Text this session advertised via `SetSelection`, served on
+    /// `SelectionTransfer`. Cleared when another owner takes over.
+    own_text: Option<String>,
+    /// Last `SelectionOwnerChanged` verdict; also set
+    /// optimistically by our own `SetSelection`.
+    session_is_owner: bool,
+    /// MIME types from the last `SelectionOwnerChanged`, when the
+    /// owner is someone else. `None` = no signal seen yet (the
+    /// spec does not promise an initial one), so reads must probe.
+    owner_mime_types: Option<Vec<String>>,
+}
+
+/// A clipboard client bound to one started portal session.
+/// Dropping it stops serving transfers (the listener thread checks
+/// `alive` per message; the thread itself is parked on the signal
+/// iterator like the hotkey listeners and dies with the process
+/// or the bus connection).
+pub struct PortalClipboard {
+    conn: Connection,
+    session: OwnedObjectPath,
+    state: Arc<Mutex<ClipboardState>>,
+    alive: Arc<AtomicBool>,
+}
+
+impl Drop for PortalClipboard {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+    }
+}
+
+/// `Clipboard.RequestClipboard(session, {})` — must be called
+/// before the session's `Start`. Errors are returned, not fatal:
+/// the caller records them and lets the session start without
+/// clipboard (older portal, no Clipboard implementation).
+pub(crate) fn request_clipboard(conn: &Connection, session: &OwnedObjectPath) -> PortalResult<()> {
+    let options: HashMap<&str, Value<'_>> = HashMap::new();
+    conn.call_method(
+        Some(PORTAL_DEST),
+        PORTAL_PATH,
+        Some(CLIPBOARD_IFACE),
+        "RequestClipboard",
+        &(session.clone(), options),
+    )
+    .map(|_| ())
+    .map_err(|e| err("portal RequestClipboard call", e))
+}
+
+impl PortalClipboard {
+    /// Bind to a started session whose `Start` results reported
+    /// `clipboard_enabled = true`, and spawn the signal listener
+    /// that serves `SelectionTransfer` and tracks ownership.
+    pub fn start(conn: Connection, session: OwnedObjectPath) -> Self {
+        let state = Arc::new(Mutex::new(ClipboardState::default()));
+        let alive = Arc::new(AtomicBool::new(true));
+        spawn_listener(
+            conn.clone(),
+            session.clone(),
+            Arc::clone(&state),
+            Arc::clone(&alive),
+        );
+        Self {
+            conn,
+            session,
+            state,
+            alive,
+        }
+    }
+
+    pub fn status(&self) -> PortalClipboardStatus {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        PortalClipboardStatus::Enabled {
+            session_is_owner: state.session_is_owner,
+        }
+    }
+
+    /// Current clipboard text, `None` when there is no text
+    /// selection (or it cannot be read). Errors are for the
+    /// caller to log once; they never imply the injection session
+    /// is dead, so the caller must not drop it over these.
+    pub fn get_text(&self) -> PortalResult<Option<String>> {
+        let mime_types = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.session_is_owner {
+                // Reading ourselves back through the portal is not
+                // the model (SelectionRead is for another owner's
+                // data); our advertised copy is authoritative.
+                return Ok(state.own_text.clone());
+            }
+            state.owner_mime_types.clone()
+        };
+        let candidates: Vec<&str> = match &mime_types {
+            // Owner known: only ask for a type it advertised.
+            Some(types) => pick_read_mime(types).into_iter().collect(),
+            // No owner signal yet: probe the two canonical types.
+            None => TEXT_MIME_TYPES.to_vec(),
+        };
+        if candidates.is_empty() {
+            // Another owner, but it offers no text format.
+            return Ok(None);
+        }
+        let mut last_err = None;
+        for mime in candidates {
+            match self.selection_read(mime) {
+                Ok(text) => return Ok(Some(text)),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        // Every candidate failed: empty clipboard, owner vanished,
+        // or the session lost clipboard access. Report the last
+        // error so the caller can warn once instead of pretending
+        // the clipboard is simply empty.
+        Err(last_err.unwrap_or_else(|| "portal SelectionRead failed".to_owned()))
+    }
+
+    fn selection_read(&self, mime: &str) -> PortalResult<String> {
+        let reply = self
+            .conn
+            .call_method(
+                Some(PORTAL_DEST),
+                PORTAL_PATH,
+                Some(CLIPBOARD_IFACE),
+                "SelectionRead",
+                &(self.session.clone(), mime),
+            )
+            .map_err(|e| err("portal SelectionRead call", e))?;
+        let fd: ZOwnedFd = reply
+            .body()
+            .deserialize()
+            .map_err(|e| err("portal SelectionRead reply", e))?;
+        let bytes = read_fd_with_deadline(OwnedFd::from(fd), READ_DEADLINE)?;
+        Ok(decode_clipboard_text(&bytes))
+    }
+
+    /// Advertise `text` as the clipboard selection. The bytes are
+    /// served later, on `SelectionTransfer`, for as long as this
+    /// session lives.
+    pub fn set_text(&self, text: &str) -> PortalResult<()> {
+        // Record ownership BEFORE the call: the portal may emit
+        // SelectionOwnerChanged/SelectionTransfer as soon as it
+        // processes SetSelection, and the listener thread must
+        // already have the text to serve. Rolled back on error.
+        let previous = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = (
+                state.own_text.clone(),
+                state.session_is_owner,
+                state.owner_mime_types.clone(),
+            );
+            state.own_text = Some(text.to_owned());
+            state.session_is_owner = true;
+            state.owner_mime_types = Some(TEXT_MIME_TYPES.iter().map(|s| s.to_string()).collect());
+            previous
+        };
+        let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+        options.insert("mime_types", Value::from(TEXT_MIME_TYPES.to_vec()));
+        let result = self.conn.call_method(
+            Some(PORTAL_DEST),
+            PORTAL_PATH,
+            Some(CLIPBOARD_IFACE),
+            "SetSelection",
+            &(self.session.clone(), options),
+        );
+        if let Err(e) = result {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // Only roll back if nothing newer replaced our state
+            // meanwhile (a later set or an owner change wins).
+            if state.own_text.as_deref() == Some(text) && state.session_is_owner {
+                state.own_text = previous.0;
+                state.session_is_owner = previous.1;
+                state.owner_mime_types = previous.2;
+            }
+            return Err(err("portal SetSelection call", e));
+        }
+        Ok(())
+    }
+
+    /// Clear by advertising empty text: the spec does not define
+    /// `SetSelection` with no MIME types as a clear, and an empty
+    /// text selection reads back as `Some("")` like the
+    /// Windows/macOS backends (and the mock) instead of vanishing.
+    pub fn clear(&self) -> PortalResult<()> {
+        self.set_text("")
+    }
+}
+
+/// Pick the MIME type to read from an owner's advertised list.
+/// Pure, for unit tests.
+fn pick_read_mime<'a>(owner_mime_types: &[String]) -> Option<&'a str> {
+    READABLE_TEXT_MIME_TYPES
+        .into_iter()
+        .find(|mime| owner_mime_types.iter().any(|t| t == mime))
+}
+
+/// Clipboard bytes -> text: UTF-8, lossy on invalid sequences
+/// (a `text/plain` owner may not be UTF-8 in practice), with one
+/// trailing NUL stripped (some owners include the terminator).
+fn decode_clipboard_text(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_suffix(b"\0").unwrap_or(bytes);
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Drain `fd` to EOF with a deadline and a size cap. The fd is a
+/// pipe to the selection owner; a stalled owner must not wedge
+/// playback, so reads are non-blocking polls.
+fn read_fd_with_deadline(fd: OwnedFd, deadline: Duration) -> PortalResult<Vec<u8>> {
+    // SAFETY: fd is a valid owned descriptor; fcntl only toggles
+    // O_NONBLOCK on it.
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    // SAFETY: ownership of the descriptor moves into the File.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd.into_raw_fd()) };
+    let start = Instant::now();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return Ok(out),
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                if out.len() > MAX_CLIPBOARD_BYTES {
+                    return Err(format!(
+                        "portal clipboard text exceeds {MAX_CLIPBOARD_BYTES} bytes"
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if start.elapsed() >= deadline {
+                    return Err("portal SelectionRead timed out".to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(err("portal SelectionRead fd read", e)),
+        }
+    }
+}
+
+/// Serve `SelectionTransfer` / track `SelectionOwnerChanged` for
+/// one session. Signals for other sessions (a re-established
+/// session shares the bus) are ignored.
+fn spawn_listener(
+    conn: Connection,
+    session: OwnedObjectPath,
+    state: Arc<Mutex<ClipboardState>>,
+    alive: Arc<AtomicBool>,
+) {
+    let Ok(rule) = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(CLIPBOARD_IFACE)
+        .and_then(|b| b.path(PORTAL_PATH))
+        .map(|b| b.build())
+    else {
+        return;
+    };
+    let Ok(iter) = MessageIterator::for_match_rule(rule, &conn, Some(16)) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        for msg in iter {
+            let Ok(msg) = msg else { break };
+            let Some(member) = msg.header().member().map(|m| m.to_string()) else {
+                continue;
+            };
+            match member.as_str() {
+                "SelectionOwnerChanged" => {
+                    let Ok((changed_session, options)) = msg
+                        .body()
+                        .deserialize::<(OwnedObjectPath, HashMap<String, OwnedValue>)>()
+                    else {
+                        continue;
+                    };
+                    if changed_session != session {
+                        continue;
+                    }
+                    let is_owner = options
+                        .get("session_is_owner")
+                        .and_then(|v| bool::try_from(v.clone()).ok())
+                        .unwrap_or(false);
+                    let mime_types = options
+                        .get("mime_types")
+                        .and_then(|v| Vec::<String>::try_from(v.clone()).ok());
+                    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.session_is_owner = is_owner;
+                    if is_owner {
+                        if let Some(types) = mime_types {
+                            state.owner_mime_types = Some(types);
+                        }
+                    } else {
+                        // Someone else owns it now; our copy is stale.
+                        state.own_text = None;
+                        state.owner_mime_types = Some(mime_types.unwrap_or_default());
+                    }
+                }
+                "SelectionTransfer" => {
+                    let Ok((transfer_session, mime, serial)) =
+                        msg.body().deserialize::<(OwnedObjectPath, String, u32)>()
+                    else {
+                        continue;
+                    };
+                    if transfer_session != session {
+                        continue;
+                    }
+                    // Writing to the requester's pipe can block on a
+                    // slow reader; never stall the signal loop (an
+                    // OwnerChanged behind it would be delayed).
+                    let conn = conn.clone();
+                    let session = session.clone();
+                    let state = Arc::clone(&state);
+                    let alive = Arc::clone(&alive);
+                    std::thread::spawn(move || {
+                        serve_transfer(&conn, &session, &state, &alive, &mime, serial);
+                    });
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
+/// Answer one `SelectionTransfer`: `SelectionWrite` for the fd,
+/// write our text, `SelectionWriteDone` with the verdict. A
+/// request we cannot serve (unknown MIME type, no longer owner,
+/// session dropped) is answered `success = false`, per spec.
+fn serve_transfer(
+    conn: &Connection,
+    session: &OwnedObjectPath,
+    state: &Arc<Mutex<ClipboardState>>,
+    alive: &Arc<AtomicBool>,
+    mime: &str,
+    serial: u32,
+) {
+    let text = if alive.load(Ordering::SeqCst) && READABLE_TEXT_MIME_TYPES.contains(&mime) {
+        let state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.session_is_owner {
+            state.own_text.clone()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some(text) = text else {
+        selection_write_done(conn, session, serial, false);
+        return;
+    };
+    let fd = conn
+        .call_method(
+            Some(PORTAL_DEST),
+            PORTAL_PATH,
+            Some(CLIPBOARD_IFACE),
+            "SelectionWrite",
+            &(session.clone(), serial),
+        )
+        .and_then(|reply| {
+            reply
+                .body()
+                .deserialize::<ZOwnedFd>()
+                .map_err(zbus::Error::from)
+        });
+    let success = match fd {
+        Ok(fd) => {
+            // SAFETY: ownership of the descriptor moves into the File.
+            let mut file = unsafe { std::fs::File::from_raw_fd(OwnedFd::from(fd).into_raw_fd()) };
+            let written = file.write_all(text.as_bytes()).and_then(|_| file.flush());
+            // Closing the fd is the EOF the reader waits for; drop
+            // before Done so the portal can finish the transfer.
+            drop(file);
+            written.is_ok()
+        }
+        Err(_) => false,
+    };
+    selection_write_done(conn, session, serial, success);
+}
+
+fn selection_write_done(conn: &Connection, session: &OwnedObjectPath, serial: u32, success: bool) {
+    let _ = conn.call_method(
+        Some(PORTAL_DEST),
+        PORTAL_PATH,
+        Some(CLIPBOARD_IFACE),
+        "SelectionWriteDone",
+        &(session.clone(), serial, success),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_read_mime_prefers_utf8_and_rejects_non_text() {
+        let types = vec!["image/png".to_owned(), "text/plain".to_owned()];
+        assert_eq!(pick_read_mime(&types), Some("text/plain"));
+        let types = vec![
+            "text/plain".to_owned(),
+            "text/plain;charset=utf-8".to_owned(),
+        ];
+        assert_eq!(pick_read_mime(&types), Some("text/plain;charset=utf-8"));
+        assert_eq!(pick_read_mime(&["image/png".to_owned()]), None);
+        assert_eq!(pick_read_mime(&[]), None);
+    }
+
+    #[test]
+    fn decode_clipboard_text_strips_one_trailing_nul_and_is_lossy() {
+        assert_eq!(decode_clipboard_text(b"hello\0"), "hello");
+        assert_eq!(decode_clipboard_text(b"hello"), "hello");
+        assert_eq!(decode_clipboard_text(b""), "");
+        assert_eq!(decode_clipboard_text(&[0xff, b'a']), "\u{fffd}a");
+    }
+
+    #[test]
+    fn read_fd_with_deadline_drains_pipe_and_times_out_on_stall() {
+        use std::os::unix::net::UnixStream;
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        writer.write_all(b"clip text").unwrap();
+        drop(writer);
+        let bytes = read_fd_with_deadline(OwnedFd::from(reader), Duration::from_secs(2)).unwrap();
+        assert_eq!(bytes, b"clip text");
+
+        // Writer held open, nothing sent: deadline, not a hang.
+        let (_writer, reader) = UnixStream::pair().unwrap();
+        let err =
+            read_fd_with_deadline(OwnedFd::from(reader), Duration::from_millis(100)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+    }
+}

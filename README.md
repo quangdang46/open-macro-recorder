@@ -63,9 +63,12 @@ macOS, and Linux.
   portal + libei (consent dialog; capture is barrier-triggered —
   push the pointer against a screen edge to start, and input is
   diverted from the desktop while capture is active, so it is not
-  equivalent to X11 recording), and screen capture reads PipeWire
+  equivalent to X11 recording), screen capture reads PipeWire
   frames from the granted monitor stream (same consent as input
-  injection, no second dialog)
+  injection, no second dialog), and text clipboard goes through
+  the Clipboard portal on that same session (the selection lives
+  while the session does; a clipboard-only macro therefore pays
+  the same one-time consent dialog)
 
 ## Screenshots
 
@@ -148,8 +151,8 @@ Still in progress: final pixel-level UI verification (screenshots above are
 from Linux/X11), real-desktop smoke tests on Windows/macOS (including
 verifying the Wayland portal paths — RemoteDesktop injection,
 GlobalShortcuts hotkeys, InputCapture recording, PipeWire screen
-capture — against real GNOME/KDE consent dialogs), and metafile
-glyph-text rendering.
+capture, Clipboard selection — against real GNOME/KDE consent
+dialogs), and metafile glyph-text rendering.
 
 ## Contributing
 
