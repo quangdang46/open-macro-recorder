@@ -14,6 +14,8 @@ mod headless;
 mod linux;
 #[cfg(target_os = "linux")]
 mod linux_wayland;
+#[cfg(target_os = "linux")]
+mod linux_wayland_hotkeys;
 #[cfg(target_os = "macos")]
 pub mod macos;
 mod mock;

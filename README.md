@@ -58,8 +58,9 @@ macOS, and Linux.
   (event taps), and Linux/X11 (XInput2 recording, EWMH window control,
   screen capture); on Wayland-native sessions input injection goes
   through the xdg-desktop-portal RemoteDesktop interface (one consent
-  dialog, then a saved restore token), while recording/capture there
-  are still in progress
+  dialog, then a saved restore token) and global hotkeys through the
+  GlobalShortcuts portal, while recording/capture there are still in
+  progress
 
 ## Screenshots
 

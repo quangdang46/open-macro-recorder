@@ -33,10 +33,12 @@
 //!
 //! Honest limits: the portal cannot report the cursor position (we
 //! remember the last position we injected and report that), cannot
-//! block physical input, and says nothing about windows — recording,
-//! global hotkeys (InputCapture/GlobalShortcuts portals), capture
-//! (PipeWire), clipboard (RemoteDesktop v2 selection) and window ops
-//! stay unavailable on Wayland-native and keep their diagnostics.
+//! block physical input, and says nothing about windows — recording
+//! (InputCapture portal), capture (PipeWire), clipboard
+//! (RemoteDesktop v2 selection) and window ops stay unavailable on
+//! Wayland-native and keep their diagnostics. Global hotkeys have
+//! their own client in `linux_wayland_hotkeys.rs`
+//! (GlobalShortcuts portal).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -47,11 +49,11 @@ use zbus::blocking::{Connection, MessageIterator};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::MatchRule;
 
-const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
-const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+pub(crate) const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
+pub(crate) const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const REMOTE_DESKTOP_IFACE: &str = "org.freedesktop.portal.RemoteDesktop";
 const SCREENCAST_IFACE: &str = "org.freedesktop.portal.ScreenCast";
-const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
+pub(crate) const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 
 /// Device type bits (`SelectDevices` `types`, `Start` `devices`).
 const DEVICE_KEYBOARD: u32 = 1;
@@ -90,7 +92,7 @@ pub struct PortalInjector {
     last_pos: Option<(i32, i32)>,
 }
 
-type PortalResult<T> = Result<T, String>;
+pub(crate) type PortalResult<T> = Result<T, String>;
 
 fn err(context: &str, e: impl std::fmt::Display) -> String {
     format!("{context}: {e}")
@@ -98,7 +100,7 @@ fn err(context: &str, e: impl std::fmt::Display) -> String {
 
 /// Token unique enough for handle tokens (portal requires
 /// `[A-Za-z0-9_]`): pid + a process-wide counter.
-fn handle_token(tag: &str) -> String {
+pub(crate) fn handle_token(tag: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -111,9 +113,74 @@ fn handle_token(tag: &str) -> String {
 /// Subscribing to the `Response` signal on this path *before* the
 /// method call closes the race where a fast portal answers before we
 /// start listening.
-fn request_path(unique_name: &str, token: &str) -> String {
+pub(crate) fn request_path(unique_name: &str, token: &str) -> String {
     let sender = unique_name.trim_start_matches(':').replace('.', "_");
     format!("/org/freedesktop/portal/desktop/request/{sender}/{token}")
+}
+
+/// One portal request round-trip (shared by the RemoteDesktop
+/// injection client below and the GlobalShortcuts hotkey client):
+/// subscribe to the `Response`
+/// signal on the predictable request path for `token` (which the
+/// caller already placed in the call's `handle_token` option),
+/// then call the method and wait for the signal. Subscribing
+/// before the call closes the race where a fast portal answers
+/// before we start listening.
+pub(crate) fn portal_request<B>(
+    conn: &Connection,
+    token: &str,
+    iface: &str,
+    method: &str,
+    body: &B,
+    timeout: Duration,
+) -> PortalResult<HashMap<String, OwnedValue>>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+{
+    let unique = conn
+        .unique_name()
+        .ok_or("session bus connection has no unique name")?
+        .to_string();
+    let want = request_path(&unique, token);
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(REQUEST_IFACE)
+        .map_err(|e| err("match rule", e))?
+        .member("Response")
+        .map_err(|e| err("match rule", e))?
+        .path(want.as_str())
+        .map_err(|e| err("match rule", e))?
+        .build();
+    let iter = MessageIterator::for_match_rule(rule, conn, Some(1))
+        .map_err(|e| err("subscribe to portal Response", e))?;
+    let (tx, rx) = mpsc::channel::<(u32, HashMap<String, OwnedValue>)>();
+    std::thread::spawn(move || {
+        for msg in iter {
+            let Ok(msg) = msg else { break };
+            if let Ok(parsed) = msg
+                .body()
+                .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+            {
+                let _ = tx.send(parsed);
+                break;
+            }
+        }
+    });
+
+    conn.call_method(Some(PORTAL_DEST), PORTAL_PATH, Some(iface), method, body)
+        .map_err(|e| err(&format!("portal {method} call"), e))?;
+
+    match rx.recv_timeout(timeout) {
+        Ok((0, results)) => Ok(results),
+        Ok((1, _)) => Err(format!("portal {method} cancelled by the user")),
+        Ok((code, _)) => Err(format!("portal {method} failed (response {code})")),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(format!("portal {method} timed out waiting for Response"))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(format!("portal {method}: Response stream closed"))
+        }
+    }
 }
 
 impl PortalInjector {
@@ -141,7 +208,7 @@ impl PortalInjector {
         let session_token = handle_token("session");
         options.insert("handle_token", Value::from(token.as_str()));
         options.insert("session_handle_token", Value::from(session_token.as_str()));
-        let results = Self::request(
+        let results = portal_request(
             &conn,
             &token,
             REMOTE_DESKTOP_IFACE,
@@ -163,7 +230,7 @@ impl PortalInjector {
         if let Some(token) = &restore_token {
             options.insert("restore_token", Value::from(token.as_str()));
         }
-        Self::request(
+        portal_request(
             &conn,
             &token,
             REMOTE_DESKTOP_IFACE,
@@ -187,7 +254,7 @@ impl PortalInjector {
         if let Some(token) = &restore_token {
             options.insert("restore_token", Value::from(token.as_str()));
         }
-        Self::request(
+        portal_request(
             &conn,
             &token,
             SCREENCAST_IFACE,
@@ -202,7 +269,7 @@ impl PortalInjector {
         let token = handle_token("start");
         let mut options: HashMap<&str, Value<'_>> = HashMap::new();
         options.insert("handle_token", Value::from(token.as_str()));
-        let results = Self::request(
+        let results = portal_request(
             &conn,
             &token,
             REMOTE_DESKTOP_IFACE,
@@ -241,69 +308,6 @@ impl PortalInjector {
             devices,
             last_pos: None,
         })
-    }
-
-    /// One portal request round-trip: subscribe to the `Response`
-    /// signal on the predictable request path for `token` (which the
-    /// caller already placed in the call's `handle_token` option),
-    /// then call the method and wait for the signal. Subscribing
-    /// before the call closes the race where a fast portal answers
-    /// before we start listening.
-    fn request<B>(
-        conn: &Connection,
-        token: &str,
-        iface: &str,
-        method: &str,
-        body: &B,
-        timeout: Duration,
-    ) -> PortalResult<HashMap<String, OwnedValue>>
-    where
-        B: serde::Serialize + zbus::zvariant::DynamicType,
-    {
-        let unique = conn
-            .unique_name()
-            .ok_or("session bus connection has no unique name")?
-            .to_string();
-        let want = request_path(&unique, token);
-        let rule = MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .interface(REQUEST_IFACE)
-            .map_err(|e| err("match rule", e))?
-            .member("Response")
-            .map_err(|e| err("match rule", e))?
-            .path(want.as_str())
-            .map_err(|e| err("match rule", e))?
-            .build();
-        let iter = MessageIterator::for_match_rule(rule, conn, Some(1))
-            .map_err(|e| err("subscribe to portal Response", e))?;
-        let (tx, rx) = mpsc::channel::<(u32, HashMap<String, OwnedValue>)>();
-        std::thread::spawn(move || {
-            for msg in iter {
-                let Ok(msg) = msg else { break };
-                if let Ok(parsed) = msg
-                    .body()
-                    .deserialize::<(u32, HashMap<String, OwnedValue>)>()
-                {
-                    let _ = tx.send(parsed);
-                    break;
-                }
-            }
-        });
-
-        conn.call_method(Some(PORTAL_DEST), PORTAL_PATH, Some(iface), method, body)
-            .map_err(|e| err(&format!("portal {method} call"), e))?;
-
-        match rx.recv_timeout(timeout) {
-            Ok((0, results)) => Ok(results),
-            Ok((1, _)) => Err(format!("portal {method} cancelled by the user")),
-            Ok((code, _)) => Err(format!("portal {method} failed (response {code})")),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                Err(format!("portal {method} timed out waiting for Response"))
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(format!("portal {method}: Response stream closed"))
-            }
-        }
     }
 
     fn notify<B>(&self, method: &str, body: &B) -> PortalResult<()>
@@ -457,7 +461,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn request_path_escapes_unique_name() {
+    pub(crate) fn request_path_escapes_unique_name() {
         assert_eq!(
             request_path(":1.42", "tok"),
             "/org/freedesktop/portal/desktop/request/1_42/tok"

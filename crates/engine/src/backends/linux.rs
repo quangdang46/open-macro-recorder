@@ -10,7 +10,9 @@
 //! it reaches XWayland clients only. On a Wayland-native session
 //! (no XWayland) input injection goes through the xdg-desktop-portal
 //! RemoteDesktop interface instead (`linux_wayland.rs`: consent
-//! dialog once, restore token after); recording, hotkeys, capture,
+//! dialog once, restore token after) and global hotkeys go through
+//! the GlobalShortcuts portal (`linux_wayland_hotkeys.rs`: consent
+//! dialog, compositor-chosen triggers); recording, capture,
 //! clipboard and window ops still have no native path there. The session is
 //! classified up front ([`linux_session`]: X11 / Wayland+XWayland /
 //! Wayland-native / headless) and every degraded or partial mode
@@ -41,6 +43,7 @@ use x11rb::rust_connection::RustConnection;
 
 use super::headless::HeadlessHost;
 use super::linux_wayland::{PortalInjector, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
+use super::linux_wayland_hotkeys::PortalHotkeyClient;
 use super::screen_iface::capture_rect_within_limits;
 use crate::host::{InputWatch, PlatformHost, ScreenCapture, ScreenCaptureRgb24};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
@@ -81,6 +84,11 @@ pub struct LinuxHost {
     /// dialog, so it happens on first injected event, never at
     /// startup or for a mere geometry query.
     portal: Mutex<Option<Option<PortalInjector>>>,
+    /// Lazily-spawned GlobalShortcuts portal hotkey manager for
+    /// Wayland-native sessions, where `XGrabKey` cannot work.
+    /// Spawned on first hotkey registration; the manager itself
+    /// connects and binds (consent dialog) asynchronously.
+    portal_hotkeys: Mutex<Option<PortalHotkeyClient>>,
     last_injected_ms: AtomicI64,
 }
 
@@ -95,6 +103,7 @@ impl LinuxHost {
             hotkeys: Mutex::new(None),
             block: Mutex::new(None),
             portal: Mutex::new(None),
+            portal_hotkeys: Mutex::new(None),
             last_injected_ms: AtomicI64::new(0),
         }
     }
@@ -189,19 +198,20 @@ impl LinuxHost {
     }
 }
 
-/// Whether input injection should go through the portal instead of
-/// X11: by default exactly on Wayland-native (where X11 injection is
-/// a no-op); `OPENRECORDER_WAYLAND_PORTAL=1` forces it in an
-/// XWayland session too (reaches native windows, at the cost of the
-/// consent dialog), `=0` disables it everywhere.
-fn portal_injection_enabled() -> bool {
-    portal_injection_decision(
+/// Whether portal paths (RemoteDesktop injection, GlobalShortcuts
+/// hotkeys) should be used instead of X11: by default exactly on
+/// Wayland-native (where the X11 paths are no-ops);
+/// `OPENRECORDER_WAYLAND_PORTAL=1` forces them in an XWayland
+/// session too (reaches native windows, at the cost of the consent
+/// dialogs), `=0` disables them everywhere.
+fn portal_enabled() -> bool {
+    portal_decision(
         std::env::var("OPENRECORDER_WAYLAND_PORTAL").ok().as_deref(),
         linux_session(),
     )
 }
 
-fn portal_injection_decision(env: Option<&str>, session: LinuxSession) -> bool {
+fn portal_decision(env: Option<&str>, session: LinuxSession) -> bool {
     match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "true" | "yes") => true,
         Some("0" | "false" | "no") => false,
@@ -1062,10 +1072,12 @@ pub fn linux_session_diagnostic(session: LinuxSession) -> Option<&'static str> {
             "openrecorder: warning: native Wayland session without XWayland \
              (no X11 DISPLAY) — input injection goes through the \
              xdg-desktop-portal RemoteDesktop interface (consent dialog on \
-             first playback, restore token after), but recording, global \
-             hotkeys, screen capture, window operations, clipboard and \
-             dialog modality are unavailable; the GUI itself still runs. \
-             Enable XWayland or use an X11 session for full function \
+             first playback, restore token after) and global hotkeys \
+             through the GlobalShortcuts portal (consent dialog, the \
+             desktop may bind different triggers), but recording, screen \
+             capture, window operations, clipboard and dialog modality \
+             are unavailable; the GUI itself still runs. Enable XWayland \
+             or use an X11 session for full function \
              (see internal notes B1/BJ1)"
         }
         LinuxSession::Headless => {
@@ -2538,7 +2550,7 @@ impl PlatformHost for LinuxHost {
     // ---- cursor / mouse ----
     fn set_cursor_pos(&self, x: i32, y: i32) {
         self.stamp_injected();
-        if portal_injection_enabled() {
+        if portal_enabled() {
             self.with_portal(|p| {
                 if p.has_pointer() {
                     p.pointer_move_absolute(x, y)
@@ -2553,7 +2565,7 @@ impl PlatformHost for LinuxHost {
         });
     }
     fn get_cursor_pos(&self) -> Option<(i32, i32)> {
-        if portal_injection_enabled() {
+        if portal_enabled() {
             // The portal has no cursor query; report the last
             // position we injected (None until the first move, and
             // never establish a session just to answer this).
@@ -2582,7 +2594,7 @@ impl PlatformHost for LinuxHost {
                 // Windows: positive vertical delta = wheel up/away;
                 // enigo: positive = scroll down. Horizontal agrees
                 // (positive = right) on both.
-                if portal_injection_enabled() {
+                if portal_enabled() {
                     // Portal discrete steps: positive = down/right.
                     // Windows vertical delta positive = up, horizontal
                     // positive = right.
@@ -2619,7 +2631,7 @@ impl PlatformHost for LinuxHost {
                     MouseEventCodes::RightClick => (Button::Right, Direction::Click),
                     _ => unreachable!("wheel/move/other handled above"),
                 };
-                if portal_injection_enabled() {
+                if portal_enabled() {
                     let btn = match button {
                         Button::Left => BTN_LEFT,
                         Button::Right => BTN_RIGHT,
@@ -2650,7 +2662,7 @@ impl PlatformHost for LinuxHost {
 
     // ---- keyboard ----
     fn send_key(&self, vk: i32, event: KeyboardEventType) {
-        if portal_injection_enabled() {
+        if portal_enabled() {
             let Some(keysym) = vk_to_keysym(vk) else {
                 return;
             };
@@ -2690,6 +2702,24 @@ impl PlatformHost for LinuxHost {
         mods: HotkeyModifiers,
         on_press: Box<dyn FnMut() + Send>,
     ) -> bool {
+        if portal_enabled() {
+            // Wayland-native: XGrabKey cannot work, so chords go
+            // through the GlobalShortcuts portal. Registration is
+            // queued asynchronously there (consent dialog); the
+            // manager logs the compositor's actual verdict instead
+            // of this call pretending to know it.
+            let mut slot = self
+                .portal_hotkeys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = PortalHotkeyClient::spawn();
+            }
+            return match slot.as_ref() {
+                Some(client) => client.register(vk, mods, on_press),
+                None => false,
+            };
+        }
         let mut slot = self.hotkeys.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some(HotkeyClient::spawn());
@@ -2700,12 +2730,31 @@ impl PlatformHost for LinuxHost {
         }
     }
     fn unregister_hotkey(&self, vk: i32, mods: HotkeyModifiers) {
+        // Route to whichever client exists (the env gate cannot
+        // flip mid-process in practice, but a chord must never be
+        // stranded on the other path).
+        if let Some(client) = self
+            .portal_hotkeys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            client.unregister(vk, mods);
+        }
         let slot = self.hotkeys.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(client) = slot.as_ref().and_then(|o| o.as_ref()) {
             let _ = client.tx.send(HotkeyOp::Unregister { vk, mods });
         }
     }
     fn unregister_hotkeys(&self) {
+        if let Some(client) = self
+            .portal_hotkeys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            client.unregister_all();
+        }
         let slot = self.hotkeys.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(client) = slot.as_ref().and_then(|o| o.as_ref()) {
             let _ = client.tx.send(HotkeyOp::UnregisterAll);
@@ -2779,7 +2828,7 @@ impl PlatformHost for LinuxHost {
 
     // ---- screen geometry + capture ----
     fn screen_width(&self) -> i32 {
-        if portal_injection_enabled() {
+        if portal_enabled() {
             // Only from an established session: a geometry query
             // must not pop the consent dialog by itself.
             return self
@@ -2790,7 +2839,7 @@ impl PlatformHost for LinuxHost {
             .unwrap_or(0)
     }
     fn screen_height(&self) -> i32 {
-        if portal_injection_enabled() {
+        if portal_enabled() {
             return self
                 .portal_if_established(|p| p.streams().first().map(|s| s.height).unwrap_or(0))
                 .unwrap_or(0);
@@ -3044,22 +3093,22 @@ mod tests {
     }
 
     #[test]
-    fn portal_injection_decision_matrix() {
+    fn portal_decision_matrix() {
         use LinuxSession::*;
         // Default: portal exactly where X11 injection is a no-op.
-        assert!(portal_injection_decision(None, WaylandNative));
-        assert!(!portal_injection_decision(None, WaylandXWayland));
-        assert!(!portal_injection_decision(None, X11));
-        assert!(!portal_injection_decision(None, Headless));
+        assert!(portal_decision(None, WaylandNative));
+        assert!(!portal_decision(None, WaylandXWayland));
+        assert!(!portal_decision(None, X11));
+        assert!(!portal_decision(None, Headless));
         // Explicit override wins both ways (force in XWayland
         // sessions to reach native windows; opt out on native).
-        assert!(portal_injection_decision(Some("1"), WaylandXWayland));
-        assert!(portal_injection_decision(Some(" true "), X11));
-        assert!(!portal_injection_decision(Some("0"), WaylandNative));
-        assert!(!portal_injection_decision(Some("no"), WaylandNative));
+        assert!(portal_decision(Some("1"), WaylandXWayland));
+        assert!(portal_decision(Some(" true "), X11));
+        assert!(!portal_decision(Some("0"), WaylandNative));
+        assert!(!portal_decision(Some("no"), WaylandNative));
         // Garbage falls back to the session default.
-        assert!(portal_injection_decision(Some("banana"), WaylandNative));
-        assert!(!portal_injection_decision(Some(""), X11));
+        assert!(portal_decision(Some("banana"), WaylandNative));
+        assert!(!portal_decision(Some(""), X11));
     }
 
     #[test]
@@ -3073,6 +3122,7 @@ mod tests {
         let native = linux_session_diagnostic(LinuxSession::WaylandNative).unwrap();
         assert!(native.contains("without XWayland"), "{native}");
         assert!(native.contains("RemoteDesktop"), "{native}");
+        assert!(native.contains("GlobalShortcuts"), "{native}");
         assert!(native.contains("Enable XWayland"), "{native}");
         let headless = linux_session_diagnostic(LinuxSession::Headless).unwrap();
         assert!(headless.contains("headless"), "{headless}");
@@ -3416,8 +3466,8 @@ mod tests {
         assert_eq!(keysym_to_vk(0xFFEA), Some(0xA5)); // Alt_R
         assert_eq!(keysym_to_vk(0x21), None); // '!' shifted: base key wins
         assert_eq!(keysym_to_vk(0), None); // NoSymbol
-        // Media VKs round-trip through their XF86 keysyms (portal
-        // injection + X11 recording both use the pair).
+                                           // Media VKs round-trip through their XF86 keysyms (portal
+                                           // injection + X11 recording both use the pair).
         for vk in [0xAD, 0xAE, 0xAF, 0xB0, 0xB1, 0xB2, 0xB3, 0x0C, 0x6C] {
             let ks = vk_to_keysym(vk).unwrap();
             assert_eq!(keysym_to_vk(ks), Some(vk), "vk {vk:#x}");
