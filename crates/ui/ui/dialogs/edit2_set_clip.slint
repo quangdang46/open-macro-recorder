@@ -82,8 +82,15 @@ export component EditSetClipForm inherits EditDialogBase {
     /// TextBox).
     public function focus-primary() {
         dlg-keys.field-focus-claimed = true;
-        clip-edit.focus-input();
-        clip-edit.select-all-input();
+        // Prompt mode disables txClipboardText: focus the enabled prompt
+        // field instead, or the claimed-but-dead focus kills Enter/Esc.
+        if (root.prompt-for-value) {
+            prompt-edit.focus-input();
+            prompt-edit.select-all-input();
+        } else {
+            clip-edit.focus-input();
+            clip-edit.select-all-input();
+        }
     }
 
     /// `SaveCommand` validation rejections call `Control.Focus()`

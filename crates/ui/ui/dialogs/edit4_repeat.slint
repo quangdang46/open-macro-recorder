@@ -96,7 +96,7 @@ export component EditRepeatForm inherits EditDialogBase {
         arrow-next => { root.repeat-mode = 2; rb-clipboard.focus-control(); }
     }
     // tbPromptText (255,124,187x20) — enabled only in prompt mode.
-    DlgEdit {
+    prompt-edit := DlgEdit {
         x: 255px;
         y: 124px;
         width: 187px;
@@ -123,8 +123,21 @@ export component EditRepeatForm inherits EditDialogBase {
     /// NumericUpDown).
     public function focus-primary() {
         dlg-keys.field-focus-claimed = true;
-        count-edit.focus-input();
-        count-edit.select-all-input();
+        // Only number mode enables txtRepeatCount; other modes focus their
+        // enabled field (clipboard mode has none, so its checked radio),
+        // or the claimed-but-dead focus kills Enter/Esc.
+        if (root.repeat-mode == 1) {
+            prompt-edit.focus-input();
+            prompt-edit.select-all-input();
+        } else if (root.repeat-mode == 2) {
+            rb-clipboard.focus-control();
+        } else if (root.repeat-mode == 3) {
+            upper-edit.focus-input();
+            upper-edit.select-all-input();
+        } else {
+            count-edit.focus-input();
+            count-edit.select-all-input();
+        }
     }
 
     /// `SaveCommand` validation rejections call `Control.Focus()`

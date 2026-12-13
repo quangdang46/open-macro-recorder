@@ -127,8 +127,14 @@ export component EditIfClipForm inherits EditDialogBase {
     /// select the whole text (`BaseEditForm.ActiveControl` on a TextBox).
     public function focus-primary() {
         dlg-keys.field-focus-claimed = true;
-        tx-clip.focus-input();
-        tx-clip.select-all-input();
+        // Empty mode disables txClipboardText: focus its checked radio
+        // instead, or the claimed-but-dead focus kills Enter/Esc.
+        if (root.compare-mode == 3) {
+            rb-empty.focus-control();
+        } else {
+            tx-clip.focus-input();
+            tx-clip.select-all-input();
+        }
     }
 
     /// `SaveCommand` validation rejections call `Control.Focus()`

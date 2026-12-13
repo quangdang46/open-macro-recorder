@@ -39,6 +39,23 @@ fn positional_args<'a>(argv: &'a [String]) -> Vec<&'a String> {
     }
 }
 
+/// Unknown dash-args before `--` (`-h`/`--help` excluded — handled in
+/// `main`). Only consulted for the bare template: a compiled exe ignores
+/// argv entirely (reference parity), but the template's file-arg extension
+/// must not silently swallow a typo'd flag and play the macro anyway —
+/// playback injects input, so `openrecorder-run --bogus file.mcr` is a
+/// usage error, not a play.
+fn unknown_flags<'a>(argv: &'a [String]) -> Vec<&'a String> {
+    let region = match argv.iter().position(|a| a == "--") {
+        Some(i) => &argv[..i],
+        None => argv,
+    };
+    region
+        .iter()
+        .filter(|a| a.starts_with('-') && *a != "-h" && *a != "--help")
+        .collect()
+}
+
 fn payload_arg() -> Result<Option<(String, app::PayloadSource)>> {
     // `--` ends option scanning so dash-leading filenames work
     // (`openrecorder-run -- -odd.mcr`); the specified behaviour runner ignores
@@ -172,6 +189,17 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
+    // Bare template + unknown flag: usage error instead of silently
+    // dropping the flag and playing (or reporting "No embedded macro").
+    // A compiled exe (embedded payload present) still ignores argv.
+    if no_embedded {
+        let unknown = unknown_flags(&args);
+        if let Some(flag) = unknown.first() {
+            eprintln!("openrecorder-run: unknown option {flag}");
+            eprintln!("{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    }
     // Panic net: a backend/engine panic must not unwind out of `main`
     // with a bare abort — report it like the other binaries' catch-all.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self_bytes))) {
@@ -218,5 +246,16 @@ mod tests {
         // Bare `--` adds no positional.
         assert!(positional_args(&argv(&["--"])).is_empty());
         assert!(positional_args(&argv(&[])).is_empty());
+    }
+
+    #[test]
+    fn unknown_flags_rejects_typos_but_not_help_or_dash_files() {
+        assert_eq!(unknown_flags(&argv(&["--bogus", "x.mcr"])).len(), 1);
+        assert_eq!(unknown_flags(&argv(&["-x"])).len(), 1);
+        assert!(unknown_flags(&argv(&["-h", "--help", "x.mcr"])).is_empty());
+        // After `--` a dash name is a positional file, never a flag.
+        assert!(unknown_flags(&argv(&["--", "--bogus"])).is_empty());
+        assert!(unknown_flags(&argv(&["x.mcr"])).is_empty());
+        assert!(unknown_flags(&argv(&[])).is_empty());
     }
 }
