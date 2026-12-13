@@ -185,8 +185,8 @@ export component EditIfImageForm inherits EditDialogBase {
         y: 286px;
         width: 39px;
         text <=> root.left-text;
-        min-value: 0;
-        max-value: 10000;
+        min-value: -100000;
+        max-value: 100000;
         enabled: root.specific-region;
     }
     Text {
@@ -201,8 +201,8 @@ export component EditIfImageForm inherits EditDialogBase {
         y: 286px;
         width: 39px;
         text <=> root.top-text;
-        min-value: 0;
-        max-value: 10000;
+        min-value: -100000;
+        max-value: 100000;
         enabled: root.specific-region;
     }
     Text {
@@ -218,7 +218,7 @@ export component EditIfImageForm inherits EditDialogBase {
         width: 39px;
         text <=> root.width-text;
         min-value: 0;
-        max-value: 10000;
+        max-value: 100000;
         enabled: root.specific-region;
     }
     Text {
@@ -234,7 +234,7 @@ export component EditIfImageForm inherits EditDialogBase {
         width: 39px;
         text <=> root.height-text;
         min-value: 0;
-        max-value: 10000;
+        max-value: 100000;
         enabled: root.specific-region;
     }
     DlgButton {

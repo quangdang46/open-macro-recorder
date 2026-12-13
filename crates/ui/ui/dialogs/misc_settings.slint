@@ -107,6 +107,7 @@ export component SettingsForm inherits DialogWindow {
     // trackBar1.Value (1..9); Rust maps PlaybackSpeed = 10 - value.
     in-out property <float> speed-position: 1.0;
     in-out property <int> number-of-playbacks: 1;
+    in-out property <string> number-of-playbacks-text: "1";
 
     // ---- Keyboard shortcuts tab (tabPage4) -------------------------------
     // HotkeyControl chord state per action (vk-code + modifier-flags).
@@ -533,6 +534,7 @@ export component SettingsForm inherits DialogWindow {
                 y: 19px;
                 width: 66px;
                 value <=> root.number-of-playbacks;
+                text <=> root.number-of-playbacks-text;
                 min-value: 0;
                 max-value: 99999;
             }

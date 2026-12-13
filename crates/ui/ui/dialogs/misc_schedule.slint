@@ -26,7 +26,9 @@ export component ScheduleForm inherits DialogWindow {
     // frequency: 0=Daily 1=Weekly 2=Monthly 3=One time 4=Every (h+min).
     in-out property <int> frequency: 3;
     in-out property <int> hours: 0;
+    in-out property <string> hours-text: "0";
     in-out property <int> minutes: 1;
+    in-out property <string> minutes-text: "1";
     // `dateTimePicker1`: the desktop UI DateTimePicker @ (242,74,149x20),
     // Format=Custom(8), CustomFormat="yyyy-MM-dd  HH:mm" (note the TWO
     // spaces between date and time). The C# control shows a dropdown
@@ -178,6 +180,7 @@ export component ScheduleForm inherits DialogWindow {
             y: 110px;
             width: 36px;
             value <=> root.hours;
+            text <=> root.hours-text;
             min-value: 0;
             max-value: 23;
             enabled: root.frequency == 4;
@@ -195,6 +198,7 @@ export component ScheduleForm inherits DialogWindow {
             y: 110px;
             width: 36px;
             value <=> root.minutes;
+            text <=> root.minutes-text;
             min-value: 1;
             max-value: 59;
             enabled: root.frequency == 4;

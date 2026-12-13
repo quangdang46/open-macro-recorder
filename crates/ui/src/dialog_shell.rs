@@ -2398,6 +2398,9 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
                             dialogs_misc::ScheduleError::InvalidFirstRun => {
                                 "first run must be yyyy-MM-dd  HH:mm".to_string()
                             }
+                            dialogs_misc::ScheduleError::InvalidNumber(field) => {
+                                format!("Invalid number in \"{field}\".")
+                            }
                         };
                         message_dialog()
                             .set_title("Schedule")
@@ -3748,13 +3751,22 @@ fn show_prompt_form(
         let modal_once = modal_once.clone();
         form.on_ok(move || {
             crate::dialog_shell::guard_dialog_action(|| {
-                if let (Some(mc), false) = (&modal_ctx, modal_once.replace(true)) {
-                    modal_dialog_close(mc);
-                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
                 let spec = dialogs_misc::prompt_spec_from_form(&f);
+                // U2: cleared/garbage integer text keeps the prompt
+                // open (before consuming the modal once-guard)
+                // instead of silently returning the previous value.
+                if spec.mode == dialogs_misc::PromptMode::Integer
+                    && spec.validated_int_result().is_none()
+                {
+                    notify_user_titled("Invalid number.", "Error");
+                    return;
+                }
+                if let (Some(mc), false) = (&modal_ctx, modal_once.replace(true)) {
+                    modal_dialog_close(mc);
+                }
                 let _ = f.hide();
                 on_result(spec, true);
             })
@@ -3841,6 +3853,7 @@ fn open_bulk_timeouts_dialog(ctx: &ShellCtx) {
         &dialogs_misc::BulkTimeoutsDraft {
             mode: 0,
             milliseconds: 0,
+            milliseconds_text: "0".into(),
         },
         &form,
     );
@@ -3858,10 +3871,16 @@ fn open_bulk_timeouts_dialog(ctx: &ShellCtx) {
                 // still reports the fault.
                 let draft = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let draft = dialogs_misc::bulk_draft_from_form(&f);
-                    draft.to_result()
+                    // U2: invalid text rejects — applying the stale
+                    // value here would reset delays destructively.
+                    draft.validated_result()
                 }));
                 let (mode, value) = match draft {
-                    Ok(v) => v,
+                    Ok(Some(v)) => v,
+                    Ok(None) => {
+                        notify_user_titled("Invalid number in \"Milliseconds\".", "Error");
+                        return;
+                    }
                     Err(payload) => {
                         modal_dialog_close(&ctx2);
                         let _ = f.hide();

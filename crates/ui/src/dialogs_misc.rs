@@ -94,6 +94,16 @@ pub const MAX_NUMBER_OF_PLAYBACKS: i32 = 99999;
 /// Verbatim `lnkSmartRec_LinkClicked` MessageBox text.
 pub const SMART_REC_INFO_TEXT: &str = "By default Macro Recorder records mouse actions in absolute\r\ncoordinates (i.e. coordinates relative to the top left corner of the screen).\r\n\r\nCheck this option and Macro Recorder will\r\nattempt to record window-relative coordinates when necessary.\r\n\r\nE.g. - when you perform actions with your desktop or taskbar,\r\nMacro Recorder will record absolute screen coordinates. But as soon\r\nas you switch to a specific window, Macro Recorder will start\r\nrecording your actions in window-relative coordinates.\r\nSee the manual for more info.";
 
+/// Parse a `WinSpinInt` text for an OK path (U2): the widget only
+/// syncs its int `value` for plain-float text, so cleared/garbage
+/// text (or `1,000`) must be parsed here — `None` rejects and keeps
+/// the dialog open instead of silently applying the previous value.
+/// Same `decimal.Parse` rules + designer clamp as the edit dialogs.
+pub(crate) fn parse_spin_text(text: &str, min: i32, max: i32) -> Option<i32> {
+    crate::dialogs_edit1::parse_updown_decimal(text)
+        .map(|v| v.trunc().clamp(min as f64, max as f64) as i32)
+}
+
 /// The in-out properties of `misc_settings.slint` as plain Rust state —
 /// the editable half of `SettingsForm`. Window-geometry fields are NOT
 /// part of the dialog (C# doesn't edit them either).
@@ -123,6 +133,8 @@ pub struct SettingsDraft {
     /// `trackBar1.Value` (1..=9); maps to `PlaybackSpeed = 10 - value`.
     pub speed_position: i32,
     pub number_of_playbacks: i32,
+    /// Verbatim `tbNumberOfPlaybacks` text (U2) — parsed on OK.
+    pub number_of_playbacks_text: String,
     // ---- Keyboard shortcuts tab ----
     pub pause_play: HotkeyChord,
     pub abort_play: HotkeyChord,
@@ -154,6 +166,7 @@ impl SettingsDraft {
             playback_ignore_timeouts: settings.playback_ignore_timeouts,
             speed_position: speed_position_from_playback_speed(settings.playback_speed),
             number_of_playbacks: settings.number_of_playbacks,
+            number_of_playbacks_text: settings.number_of_playbacks.to_string(),
             pause_play: HotkeyChord::from_settings(
                 settings.pause_play_key,
                 settings.pause_play_key_mod,
@@ -252,9 +265,19 @@ impl SettingsDraft {
 
     /// `btnOK_Click` end-to-end: validate, then write into `settings`.
     /// Returns the conflict (dialog stays open) or `Ok` after applying.
+    /// Unparseable playbacks text rejects the same way (U2) — the
+    /// message rides the same error channel the shell already shows.
     pub fn commit(&self, settings: &mut Settings) -> Result<(), HotkeyConflict> {
+        let number_of_playbacks =
+            parse_spin_text(&self.number_of_playbacks_text, 0, MAX_NUMBER_OF_PLAYBACKS).ok_or(
+                HotkeyConflict {
+                    message: "Invalid number in \"Number of playbacks\".",
+                },
+            )?;
         self.validate_hotkeys()?;
-        self.apply_to_settings(settings);
+        let mut draft = self.clone();
+        draft.number_of_playbacks = number_of_playbacks;
+        draft.apply_to_settings(settings);
         Ok(())
     }
 }
@@ -306,6 +329,7 @@ pub fn settings_draft_from_form(form: &SettingsForm) -> SettingsDraft {
         playback_ignore_timeouts: form.get_playback_ignore_timeouts(),
         speed_position: form.get_speed_position() as i32,
         number_of_playbacks: form.get_number_of_playbacks(),
+        number_of_playbacks_text: form.get_number_of_playbacks_text().to_string(),
         pause_play: HotkeyChord::from_i32(
             form.get_hk_pause_play_vk(),
             form.get_hk_pause_play_mods(),
@@ -350,6 +374,7 @@ pub fn apply_settings_draft_to_form(draft: &SettingsDraft, form: &SettingsForm) 
     form.set_playback_ignore_timeouts(draft.playback_ignore_timeouts);
     form.set_speed_position(draft.speed_position as f32);
     form.set_number_of_playbacks(draft.number_of_playbacks);
+    form.set_number_of_playbacks_text(draft.number_of_playbacks.to_string().into());
     form.set_hk_pause_play_vk(draft.pause_play.vk);
     form.set_hk_pause_play_mods(draft.pause_play.mods_i32());
     form.set_hk_abort_play_vk(draft.abort_play.vk);
@@ -443,6 +468,9 @@ pub struct PromptSpec {
     pub min_value: i32,
     pub max_value: i32,
     pub int_value: i32,
+    /// Verbatim integer-spin text read back from the form (U2);
+    /// empty for specs that never went through a form.
+    pub int_text: String,
     pub string_value: String,
 }
 
@@ -457,6 +485,7 @@ impl PromptSpec {
             min_value: PROMPT_DEFAULT_MIN,
             max_value: PROMPT_DEFAULT_MAX,
             int_value: PROMPT_DEFAULT_INT,
+            int_text: String::new(),
             string_value: String::new(),
         }
     }
@@ -531,6 +560,15 @@ impl PromptSpec {
         self.int_value.clamp(self.min_value, self.max_value)
     }
 
+    /// OK-path validation (U2): parse the verbatim spin text.
+    /// `None` = cleared/garbage text — the shell keeps the prompt
+    /// open instead of silently using the previous value. Dismiss
+    /// paths keep using [`Self::int_result`] (C# reads `Value`
+    /// after any close, and invalid text reverts there).
+    pub fn validated_int_result(&self) -> Option<i32> {
+        parse_spin_text(&self.int_text, self.min_value, self.max_value)
+    }
+
     /// `StringValue`.
     pub fn string_result(&self) -> String {
         self.string_value.clone()
@@ -547,7 +585,15 @@ pub fn prompt_spec_from_form(form: &PromptForm) -> PromptSpec {
         ok_button_text: form.get_ok_button_text().to_string(),
         min_value: form.get_min_value(),
         max_value: form.get_max_value(),
-        int_value: form.get_int_value(),
+        // Parseable text (incl. `1,000`) wins over the widget int,
+        // which only syncs for plain-float text (U2).
+        int_value: parse_spin_text(
+            form.get_int_value_text().as_ref(),
+            form.get_min_value(),
+            form.get_max_value(),
+        )
+        .unwrap_or_else(|| form.get_int_value()),
+        int_text: form.get_int_value_text().to_string(),
         string_value: form.get_string_value().to_string(),
     }
 }
@@ -562,6 +608,7 @@ pub fn apply_prompt_spec_to_form(spec: &PromptSpec, form: &PromptForm) {
     form.set_min_value(spec.min_value);
     form.set_max_value(spec.max_value);
     form.set_int_value(spec.int_value);
+    form.set_int_value_text(spec.int_value.to_string().into());
     form.set_string_value(spec.string_value.as_str().into());
 }
 
@@ -777,6 +824,10 @@ pub const OPEN_TASK_SCHEDULER_ARGS: &str = "schedtasks";
 pub enum ScheduleError {
     /// Dialog shown without a saved `.mcr` (menu guards this upstream).
     MissingMacroFile,
+    /// Every-interval spin text didn't parse (U2); payload names the
+    /// field. Only validated in Every mode, where the fields are
+    /// enabled.
+    InvalidNumber(&'static str),
     /// The schedule draft's first-run text did not parse as
     /// `"yyyy-MM-dd  HH:mm"` — reachable through the picker UI when the
     /// user types an invalid/cleared date and commits with Enter/OK
@@ -793,6 +844,9 @@ pub struct ScheduleDraft {
     pub frequency: ScheduleFrequency,
     pub hours: i32,
     pub minutes: i32,
+    /// Verbatim Every-interval spin texts (U2) — parsed in `to_spec`.
+    pub hours_text: String,
+    pub minutes_text: String,
     /// `dateTimePicker1.Value` as `"yyyy-MM-dd  HH:mm"`.
     pub first_run_text: String,
     pub macro_file_path: String,
@@ -804,6 +858,8 @@ impl ScheduleDraft {
             frequency: spec.frequency,
             hours: spec.hours,
             minutes: spec.minutes,
+            hours_text: spec.hours.to_string(),
+            minutes_text: spec.minutes.to_string(),
             first_run_text: spec.first_run.format(),
             macro_file_path: macro_file_path.to_string(),
         }
@@ -813,10 +869,23 @@ impl ScheduleDraft {
     pub fn to_spec(&self) -> Result<ScheduleSpec, ScheduleError> {
         let first_run =
             FirstRunDateTime::parse(&self.first_run_text).ok_or(ScheduleError::InvalidFirstRun)?;
+        // Hours/minutes fields are enabled only in Every mode;
+        // validate their text only there so a stale invalid text
+        // can't wedge OK in other modes (E4 principle).
+        let (hours, minutes) = if self.frequency == ScheduleFrequency::Every {
+            (
+                parse_spin_text(&self.hours_text, 0, 23)
+                    .ok_or(ScheduleError::InvalidNumber("Hours"))?,
+                parse_spin_text(&self.minutes_text, 1, 59)
+                    .ok_or(ScheduleError::InvalidNumber("Minutes"))?,
+            )
+        } else {
+            (self.hours.clamp(0, 23), self.minutes.clamp(1, 59))
+        };
         Ok(ScheduleSpec {
             frequency: self.frequency,
-            hours: self.hours.clamp(0, 23),
-            minutes: self.minutes.clamp(1, 59),
+            hours,
+            minutes,
             first_run,
         })
     }
@@ -846,6 +915,8 @@ pub fn schedule_draft_from_form(form: &ScheduleForm) -> ScheduleDraft {
         frequency: ScheduleFrequency::from_i32(form.get_frequency()),
         hours: form.get_hours(),
         minutes: form.get_minutes(),
+        hours_text: form.get_hours_text().to_string(),
+        minutes_text: form.get_minutes_text().to_string(),
         first_run_text: resolve_first_run_text(form.get_first_run_edit_text().as_ref()),
         macro_file_path: form.get_macro_file_path().to_string(),
     }
@@ -854,7 +925,9 @@ pub fn schedule_draft_from_form(form: &ScheduleForm) -> ScheduleDraft {
 pub fn apply_schedule_draft_to_form(draft: &ScheduleDraft, form: &ScheduleForm) {
     form.set_frequency(draft.frequency.to_i32());
     form.set_hours(draft.hours);
+    form.set_hours_text(draft.hours.to_string().into());
     form.set_minutes(draft.minutes);
+    form.set_minutes_text(draft.minutes.to_string().into());
     // C# assigns `dateTimePicker1.Value` directly; the .slint picker takes
     // the same y/m/d/h/m parts, so parse the draft text here. Draft text
     // is always `format()` output, but fall back to `now()` (the specified
@@ -1064,10 +1137,14 @@ pub const BULK_MAX_MILLISECONDS: i32 = 100000;
 /// Form-facing draft. `mode` is the radio index: 0=All, 1=NotLess,
 /// 2=NotGreater (the `.slint` `mode` property; C# enum order is
 /// All=0, NotLess=1, NotGreater=2 — same thing).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BulkTimeoutsDraft {
     pub mode: i32,
     pub milliseconds: i32,
+    /// Verbatim `ntbMilliseconds` text (U2) — parsed on OK. This is
+    /// the destructive one: cleared/garbage text + "Reset all" used
+    /// to silently reset every delay to the stale value.
+    pub milliseconds_text: String,
 }
 
 impl BulkTimeoutsDraft {
@@ -1075,6 +1152,13 @@ impl BulkTimeoutsDraft {
     /// the up-down (already range-limited by the widget).
     pub fn to_result(self) -> (DelayResetMode, i32) {
         (delay_mode_from_dialog(self.mode), self.milliseconds)
+    }
+
+    /// OK-path validation (U2): parse the verbatim text; `None`
+    /// keeps the dialog open instead of applying the stale value.
+    pub fn validated_result(&self) -> Option<(DelayResetMode, i32)> {
+        parse_spin_text(&self.milliseconds_text, 0, BULK_MAX_MILLISECONDS)
+            .map(|ms| (delay_mode_from_dialog(self.mode), ms))
     }
 }
 
@@ -1104,12 +1188,15 @@ pub fn bulk_draft_from_form(form: &BulkEditTimeoutsForm) -> BulkTimeoutsDraft {
     BulkTimeoutsDraft {
         mode: form.get_mode(),
         milliseconds: form.get_milliseconds(),
+        milliseconds_text: form.get_milliseconds_text().to_string(),
     }
 }
 
 pub fn apply_bulk_draft_to_form(draft: &BulkTimeoutsDraft, form: &BulkEditTimeoutsForm) {
     form.set_mode(draft.mode);
-    form.set_milliseconds(draft.milliseconds.clamp(0, BULK_MAX_MILLISECONDS));
+    let milliseconds = draft.milliseconds.clamp(0, BULK_MAX_MILLISECONDS);
+    form.set_milliseconds(milliseconds);
+    form.set_milliseconds_text(milliseconds.to_string().into());
 }
 
 // ===========================================================================
@@ -1394,6 +1481,57 @@ mod tests {
     }
 
     #[test]
+    fn spin_text_invalid_rejects_instead_of_stale_value() {
+        // U2: cleared/garbage WinSpinInt text must reject on OK in
+        // every misc dialog that bound only the int `value`.
+        // Settings playbacks.
+        let mut draft = SettingsDraft::from_settings(&Settings::default());
+        draft.number_of_playbacks_text = "".into();
+        let mut settings = Settings::default();
+        assert!(draft.commit(&mut settings).is_err());
+        draft.number_of_playbacks_text = "abc".into();
+        assert!(draft.commit(&mut settings).is_err());
+        draft.number_of_playbacks_text = "1,000".into(); // group sep parses
+        draft.commit(&mut settings).unwrap();
+        assert_eq!(settings.number_of_playbacks, 1000);
+
+        // Bulk timeouts (destructive Reset-all path).
+        let bulk = BulkTimeoutsDraft {
+            mode: 0,
+            milliseconds: 500,
+            milliseconds_text: "".into(),
+        };
+        assert_eq!(bulk.validated_result(), None);
+        let bulk = BulkTimeoutsDraft {
+            milliseconds_text: "250".into(),
+            ..bulk
+        };
+        assert_eq!(bulk.validated_result(), Some((DelayResetMode::All, 250)));
+
+        // Integer prompt.
+        let mut spec = PromptSpec::for_play_count();
+        spec.int_text = "xyz".into();
+        assert_eq!(spec.validated_int_result(), None);
+        spec.int_text = "3".into();
+        assert_eq!(spec.validated_int_result(), Some(3));
+
+        // Schedule Every interval; invalid text in a non-Every mode
+        // (fields disabled) must not wedge OK.
+        let mut draft = ScheduleDraft::from_spec(&spec_for(ScheduleFrequency::Every), "/tmp/x.mcr");
+        draft.hours_text = "".into();
+        assert_eq!(
+            draft.to_spec().unwrap_err(),
+            ScheduleError::InvalidNumber("Hours")
+        );
+        draft.hours_text = "2".into();
+        draft.minutes_text = "1,000".into();
+        assert_eq!(draft.to_spec().unwrap().minutes, 59); // clamped
+        let mut draft = ScheduleDraft::from_spec(&spec_for(ScheduleFrequency::Daily), "/tmp/x.mcr");
+        draft.hours_text = "garbage".into();
+        assert!(draft.to_spec().is_ok());
+    }
+
+    #[test]
     fn prompt_int_result_clamps_to_range() {
         let mut spec = PromptSpec::for_bulk_coord_delta(false);
         spec.int_value = 99999;
@@ -1584,6 +1722,7 @@ mod tests {
         let draft = BulkTimeoutsDraft {
             mode: 2,
             milliseconds: 500,
+            milliseconds_text: "500".into(),
         };
         assert_eq!(draft.to_result(), (DelayResetMode::NotGreater, 500));
     }

@@ -7,7 +7,10 @@ import { WinKeyScope, WinFocusRect } from "../edit_dialog_base.slint";
 // ---------------------------------------------------------------------------
 // NumericUpDown approximation: sunken edit field + up/down spinner buttons.
 // `value` is clamped to [min-value, max-value] and mirrored into `text`;
-// typed input stays verbatim in `text` (Rust side parses on OK).
+// typed input stays verbatim in `text`. Dialogs MUST bind `text` (not only
+// `value`) and let Rust parse/reject it on OK: text that is not a plain
+// float ("", "abc", "1,000") never syncs into `value`, so reading `value`
+// alone would silently apply the previous number (U2/E1).
 // ---------------------------------------------------------------------------
 export component WinSpinInt inherits Rectangle {
     in-out property <int> value: 0;

@@ -26,6 +26,7 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
     // 2 = NotGreater. Value = milliseconds.
     in-out property <int> mode: 0;
     in-out property <int> milliseconds: 0;
+    in-out property <string> milliseconds-text: "0";
 
     callback ok();
     callback cancel();
@@ -61,6 +62,7 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
         y: 55px;
         width: 120px;
         value <=> root.milliseconds;
+        text <=> root.milliseconds-text;
         min-value: 0;
         max-value: 100000;
     }

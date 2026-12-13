@@ -577,6 +577,10 @@ impl IfClipDraft {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IfCurIterDraft {
     pub iteration: i64,
+    /// Verbatim `WinSpinInt` text (E1): the widget only syncs `value`
+    /// for plain-float text, so OK must parse this — cleared/garbage
+    /// text rejects instead of silently keeping the old iteration.
+    pub iteration_text: String,
     pub mod_check: bool,
 }
 
@@ -587,13 +591,18 @@ impl IfCurIterDraft {
         let EditDialogFields::IfCurIter(f) = cmd.edit_dialog_fields()? else {
             return None;
         };
+        let iteration = f.iteration_number.clamp(IF_ITER_MIN, IF_ITER_MAX);
         Some(Self {
-            iteration: f.iteration_number.clamp(IF_ITER_MIN, IF_ITER_MAX),
+            iteration,
+            iteration_text: iteration.to_string(),
             mod_check: f.mod_flag,
         })
     }
 
-    /// `SaveCommand` — no validation; both fields stored.
+    /// `SaveCommand` — both fields stored. The C# NumericUpDown can't
+    /// hold invalid text (it reverts on validation); the free-text port
+    /// rejects unparseable text and keeps the dialog open, like the
+    /// edit1/edit2 dialogs (E1).
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         if !matches!(
             cmd.edit_dialog_fields(),
@@ -601,8 +610,14 @@ impl IfCurIterDraft {
         ) {
             return Err(DialogReject::WrongCommand);
         }
+        let iteration = crate::dialogs_edit1::parse_clamped(
+            &self.iteration_text,
+            IF_ITER_MIN,
+            IF_ITER_MAX,
+            "Iteration number",
+        )?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfCurIter(IfCurIterDialogFields {
-            iteration_number: self.iteration,
+            iteration_number: iteration,
             mod_flag: self.mod_check,
         }));
         Ok(())
@@ -649,12 +664,15 @@ impl IfCurIterDraft {
     pub fn from_form(form: &EditIfCurIterForm) -> Self {
         Self {
             iteration: form.get_iteration() as i64,
+            iteration_text: form.get_iteration_text().to_string(),
             mod_check: form.get_mod_check(),
         }
     }
 
     pub fn apply_to_form(&self, form: &EditIfCurIterForm) {
-        form.set_iteration(self.iteration.clamp(IF_ITER_MIN, IF_ITER_MAX) as i32);
+        let iteration = self.iteration.clamp(IF_ITER_MIN, IF_ITER_MAX);
+        form.set_iteration(iteration as i32);
+        form.set_iteration_text(iteration.to_string().into());
         form.set_mod_check(self.mod_check);
     }
 }
@@ -1156,8 +1174,12 @@ impl RasDraft {
 pub struct RepeatDraft {
     pub repeat_mode: i32,
     pub repeat_count: i64,
+    /// Verbatim `WinSpinInt` texts (E1) — see
+    /// [`IfCurIterDraft::iteration_text`].
+    pub repeat_count_text: String,
     pub prompt_text: String,
     pub random_upper_limit: i64,
+    pub random_upper_limit_text: String,
 }
 
 impl RepeatDraft {
@@ -1178,11 +1200,15 @@ impl RepeatDraft {
         } else {
             0
         };
+        let repeat_count = f.repeat_count.clamp(0, REPEAT_COUNT_MAX);
+        let random_upper_limit = f.random_repeats_upper_limit.clamp(0, REPEAT_UPPER_MAX);
         Some(Self {
             repeat_mode,
-            repeat_count: f.repeat_count.clamp(0, REPEAT_COUNT_MAX),
+            repeat_count,
+            repeat_count_text: repeat_count.to_string(),
             prompt_text: f.prompt_text,
-            random_upper_limit: f.random_repeats_upper_limit.clamp(0, REPEAT_UPPER_MAX),
+            random_upper_limit,
+            random_upper_limit_text: random_upper_limit.to_string(),
         })
     }
 
@@ -1194,15 +1220,36 @@ impl RepeatDraft {
         if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Repeat(_))) {
             return Err(DialogReject::WrongCommand);
         }
+        // Only the ACTIVE mode's spin field is validated: the other is
+        // disabled in the form, and rejecting on its text would wedge
+        // OK on a field the user can't edit (E4 principle). Inactive
+        // values keep the widget-synced int.
+        let repeat_count = if self.repeat_mode == 0 {
+            crate::dialogs_edit1::parse_clamped(
+                &self.repeat_count_text,
+                0,
+                REPEAT_COUNT_MAX,
+                "Number of times to repeat",
+            )?
+        } else {
+            self.repeat_count
+        };
+        let random_upper_limit = if self.repeat_mode == 3 {
+            crate::dialogs_edit1::parse_clamped(
+                &self.random_upper_limit_text,
+                0,
+                REPEAT_UPPER_MAX,
+                "Random repeat upper limit",
+            )?
+        } else {
+            self.random_upper_limit
+        };
         // `EditRepeatForm.SaveCommand` rejects on the NumericUpDown's
-        // raw `.Text == "0"` string, so "0.0"/"00" would PASS its
-        // validation. Residual: `EditRepeatForm` only exposes the parsed
-        // `repeat-count`/`random-upper-limit` ints — the verbatim spin
-        // text stays inside `WinSpinInt` and isn't bound to a root
-        // property — so this checks the parsed value and also rejects
-        // "0.0"/"00"-style inputs the specified would accept.
-        if (self.repeat_mode == 0 && self.repeat_count == 0)
-            || (self.repeat_mode == 3 && self.random_upper_limit == 0)
+        // raw `.Text == "0"` string, so "0.0"/"00" PASS its validation
+        // (and store 0). The verbatim text is exposed now (E1), so
+        // keep that quirk instead of checking the parsed value.
+        if (self.repeat_mode == 0 && self.repeat_count_text == "0")
+            || (self.repeat_mode == 3 && self.random_upper_limit_text == "0")
         {
             // C# focuses txtRepeatCount for rbNumber and
             // txtRandomRepeatNumberUpperLimit for rbRandom.
@@ -1216,12 +1263,12 @@ impl RepeatDraft {
             });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Repeat(RepeatDialogFields {
-            repeat_count: self.repeat_count,
+            repeat_count,
             prompt_number_repeats: self.repeat_mode == 1,
             clipboard_number_repeats: self.repeat_mode == 2,
             prompt_text: self.prompt_text.clone(),
             random_number_repeats: self.repeat_mode == 3,
-            random_repeats_upper_limit: self.random_upper_limit,
+            random_repeats_upper_limit: random_upper_limit,
         }));
         Ok(())
     }
@@ -1236,16 +1283,22 @@ impl RepeatDraft {
         Self {
             repeat_mode: form.get_repeat_mode(),
             repeat_count: form.get_repeat_count() as i64,
+            repeat_count_text: form.get_repeat_count_text().to_string(),
             prompt_text: form.get_prompt_text().to_string(),
             random_upper_limit: form.get_random_upper_limit() as i64,
+            random_upper_limit_text: form.get_random_upper_limit_text().to_string(),
         }
     }
 
     pub fn apply_to_form(&self, form: &EditRepeatForm) {
         form.set_repeat_mode(self.repeat_mode);
-        form.set_repeat_count(self.repeat_count.clamp(0, REPEAT_COUNT_MAX) as i32);
+        let repeat_count = self.repeat_count.clamp(0, REPEAT_COUNT_MAX);
+        form.set_repeat_count(repeat_count as i32);
+        form.set_repeat_count_text(repeat_count.to_string().into());
         form.set_prompt_text(self.prompt_text.as_str().into());
-        form.set_random_upper_limit(self.random_upper_limit.clamp(0, REPEAT_UPPER_MAX) as i32);
+        let random_upper_limit = self.random_upper_limit.clamp(0, REPEAT_UPPER_MAX);
+        form.set_random_upper_limit(random_upper_limit as i32);
+        form.set_random_upper_limit_text(random_upper_limit.to_string().into());
     }
 }
 
@@ -2996,6 +3049,7 @@ mod tests {
 
         let d = IfCurIterDraft {
             iteration: 7,
+            iteration_text: "7".into(),
             mod_check: false,
         };
         d.commit(&cmd).unwrap();
@@ -3327,6 +3381,7 @@ mod tests {
             RepeatDraft {
                 repeat_mode: 0,
                 repeat_count: 0,
+                repeat_count_text: "0".into(),
                 ..Default::default()
             }
             .commit(&shared_cmd),
@@ -3341,6 +3396,7 @@ mod tests {
                 repeat_mode: 3,
                 repeat_count: 0,
                 random_upper_limit: 0,
+                random_upper_limit_text: "0".into(),
                 ..Default::default()
             }
             .commit(&shared_cmd),
@@ -3360,6 +3416,87 @@ mod tests {
             .commit(&shared_cmd)
             .unwrap();
         }
+    }
+
+    #[test]
+    fn spin_text_invalid_rejects_instead_of_stale_value() {
+        // E1: Repeat/IF Iteration bound only the int `value`, so
+        // cleared/garbage text silently kept the old number on OK.
+        let shared_cmd = shared(RepeatCommand::new());
+        for text in ["", "abc", "1e3"] {
+            assert_eq!(
+                RepeatDraft {
+                    repeat_mode: 0,
+                    repeat_count: 5,
+                    repeat_count_text: text.into(),
+                    ..Default::default()
+                }
+                .commit(&shared_cmd),
+                Err(DialogReject::InvalidNumber("Number of times to repeat")),
+                "text {text:?}"
+            );
+        }
+        // Group separators parse like decimal.Parse.
+        RepeatDraft {
+            repeat_mode: 0,
+            repeat_count: 5,
+            repeat_count_text: "1,000".into(),
+            ..Default::default()
+        }
+        .commit(&shared_cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&shared_cmd),
+            EditDialogFields::Repeat(ref f) if f.repeat_count == 1000
+        ));
+        // C# Text == "0" quirk: "0.0" passes the zero gate (stores 0).
+        RepeatDraft {
+            repeat_mode: 0,
+            repeat_count: 5,
+            repeat_count_text: "0.0".into(),
+            ..Default::default()
+        }
+        .commit(&shared_cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&shared_cmd),
+            EditDialogFields::Repeat(ref f) if f.repeat_count == 0
+        ));
+        // Invalid text in the DISABLED mode's field must not wedge OK.
+        RepeatDraft {
+            repeat_mode: 1,
+            repeat_count_text: "garbage".into(),
+            random_upper_limit_text: "garbage".into(),
+            ..Default::default()
+        }
+        .commit(&shared_cmd)
+        .unwrap();
+
+        // IF ITERATION.
+        let shared_cmd = shared(IfCurIterCommand {
+            iteration_number: 3,
+            mod_flag: false,
+        });
+        assert_eq!(
+            IfCurIterDraft {
+                iteration: 3,
+                iteration_text: "".into(),
+                mod_check: false,
+            }
+            .commit(&shared_cmd),
+            Err(DialogReject::InvalidNumber("Iteration number"))
+        );
+        IfCurIterDraft {
+            iteration: 3,
+            iteration_text: "2,000".into(),
+            mod_check: false,
+        }
+        .commit(&shared_cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&shared_cmd),
+            EditDialogFields::IfCurIter(ref f) if f.iteration_number == 2000
+        ));
     }
 
     #[test]

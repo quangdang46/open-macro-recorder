@@ -15,7 +15,7 @@
 //! - On-disk colour is DECIMAL `0xRRGGBB` (`to_line` writes `{}`); the
 //!   dialog text/swatch are HEX `"X6"` (`tbRGBColor`, `Color.ToString`).
 //! - FIND PIXEL / IF PIXEL FOUND rect file order is `T : L : B : R`
-//!   (edges); the NumericUpDowns clamp to 0..=10000.
+//!   (edges); coordinate fields preserve ±100000 (E2).
 //! - FIND IMAGE / IF IMAGE region file order is `L;T;W;H` (x,y,w,h) and
 //!   the OK path writes `Rect(left, top, left+w, top+h)` edges.
 //! - `btnTest` (`BaseEditIfForm`) runs `SaveCommand()` then
@@ -31,8 +31,12 @@
 //! - `SaveCommand` colour gate: C# only checks `Trim()==""` and lets
 //!   `Convert.ToUInt32` throw on garbage hex; we reject unparseable text
 //!   with the same message up front.
-//! - NumericUpDown fields can't hold non-numeric text in C#; free text
-//!   that doesn't parse falls back to 0 before range clamping.
+//! - NumericUpDown fields can't hold non-numeric text in C# (it reverts
+//!   on validation); free text that doesn't parse rejects on OK and
+//!   keeps the dialog open, like edit1/edit2 (E2). Coordinate fields
+//!   accept ±100000 instead of the designer 0..=10000 so stored
+//!   multi-monitor rects (negative / >10000) survive an edit instead
+//!   of being silently clamped on load/OK.
 //! - The picImage preview is an RGB8 [`slint::Image`] built from the
 //!   stored bytes (C# keeps a `Bitmap`); byte content is unchanged.
 //! - FIND IMAGE re-encodes `_selectedBitmap` on every OK in C#; we keep
@@ -170,27 +174,37 @@ pub fn rgb_swatch(text: &str) -> Option<slint::Color> {
 // NumericUpDown read-back
 // ---------------------------------------------------------------------------
 
-/// NumericUpDown.Value semantics: the control only holds decimals inside
-/// `[min, max]`. Free text parses like `decimal.Parse` (fraction
-/// truncates, `,` group separators) and unparseable input falls back to
-/// 0 before the clamp — C# reverts to the previous value instead
-/// (DIVERGENCE — see module docs).
-fn updown_value(text: &str, min: i32, max: i32) -> i32 {
+/// NumericUpDown.Value read-back for an ENABLED field: free text parses
+/// like `decimal.Parse` (fraction truncates, `,` group separators),
+/// clamps to `[min, max]`, and unparseable input rejects (E2) — the
+/// previous silent fallback to 0 destroyed the stored value on OK.
+fn updown_value(text: &str, min: i32, max: i32, field: &'static str) -> Result<i32, DialogReject> {
+    crate::dialogs_edit1::parse_clamped(text, min as i64, max as i64, field).map(|v| v as i32)
+}
+
+/// Lenient read-back for a DISABLED field group (rect fields while
+/// `cbRectangle` is off): OK must not wedge on text the user can't
+/// edit (E4 principle), so unparseable text falls back to 0. Parseable
+/// stored values round-trip through the widened coordinate range.
+fn updown_value_lenient(text: &str, min: i32, max: i32) -> i32 {
     crate::dialogs_edit1::parse_updown_decimal(text)
         .unwrap_or(0.0)
         .trunc()
         .clamp(min as f64, max as f64) as i32
 }
 
-/// The rect NumericUpDowns (`tbTop`/`tbLeft`/`tbBottom`/`tbRight`) all use
-/// the designer range 0..=10000.
-const COORD_MAX: i32 = 10_000;
+/// Coordinate range for rect/region edges. The designer range is
+/// 0..=10000 (C# throws loading stored values outside it); widened so
+/// multi-monitor rects with negative or >10000 edges are preserved
+/// instead of silently clamped (E2).
+const COORD_MAX: i32 = 100_000;
 /// `numSimilarity` default NumericUpDown range 0..=100.
 const SIMILARITY_MAX: i32 = 100;
-/// `tbX`/`tbY` on EditIfPixelForm: `Minimum = -10000`, `Maximum = 10000`
-/// (the designer decimal `{10000, 0, 0, int.MinValue}` is -10000, not
-/// `int.MinValue` — the sign flag applies to the whole 96-bit value).
-const PIXEL_XY_MAX: i32 = 10_000;
+/// `tbX`/`tbY` on EditIfPixelForm: designer `Minimum = -10000`,
+/// `Maximum = 10000` (the designer decimal `{10000, 0, 0, int.MinValue}`
+/// is -10000, not `int.MinValue` — the sign flag applies to the whole
+/// 96-bit value). Widened to ±100000 like the rect edges (E2).
+const PIXEL_XY_MAX: i32 = 100_000;
 
 // ---------------------------------------------------------------------------
 // Cursor pixel sampling (F2 pick + ColorPickerForm)
@@ -417,14 +431,25 @@ impl PixelSearchDraft {
 
     /// `SaveCommand` rect write — unconditional like the specified (the
     /// `RectangleToSearchIn` is written even when `cbRectangle` is off).
-    /// File order is `T:L:B:R`; `Rect` stores edges.
-    pub fn rect(&self) -> Rect {
-        Rect::new(
-            updown_value(&self.left_text, 0, COORD_MAX),
-            updown_value(&self.top_text, 0, COORD_MAX),
-            updown_value(&self.right_text, 0, COORD_MAX),
-            updown_value(&self.bottom_text, 0, COORD_MAX),
-        )
+    /// File order is `T:L:B:R`; `Rect` stores edges. Invalid text
+    /// rejects only while the rect fields are enabled
+    /// (`search_rect`); disabled fields use the lenient read-back.
+    pub fn rect(&self) -> Result<Rect, DialogReject> {
+        if self.search_rect {
+            Ok(Rect::new(
+                updown_value(&self.left_text, -COORD_MAX, COORD_MAX, "Left")?,
+                updown_value(&self.top_text, -COORD_MAX, COORD_MAX, "Top")?,
+                updown_value(&self.right_text, -COORD_MAX, COORD_MAX, "Right")?,
+                updown_value(&self.bottom_text, -COORD_MAX, COORD_MAX, "Bottom")?,
+            ))
+        } else {
+            Ok(Rect::new(
+                updown_value_lenient(&self.left_text, -COORD_MAX, COORD_MAX),
+                updown_value_lenient(&self.top_text, -COORD_MAX, COORD_MAX),
+                updown_value_lenient(&self.right_text, -COORD_MAX, COORD_MAX),
+                updown_value_lenient(&self.bottom_text, -COORD_MAX, COORD_MAX),
+            ))
+        }
     }
 
     /// `btnCaptureRect_Click` — `SelectorUtils.CaptureRectangle` returns a
@@ -438,16 +463,23 @@ impl PixelSearchDraft {
 
     /// `SaveCommand` colour gate — empty OR unparseable hex is rejected
     /// with the verbatim MessageBox text (see module internal notes).
-    pub fn color(&self) -> Result<u32, &'static str> {
-        parse_color_hex(&self.rgb_text).ok_or(INVALID_COLOR_MESSAGE)
+    pub fn color(&self) -> Result<u32, DialogReject> {
+        parse_color_hex(&self.rgb_text).ok_or(DialogReject::MessageFocused {
+            text: INVALID_COLOR_MESSAGE,
+            focus: "rgb",
+        })
     }
 
     /// `SaveCommand` for `FindPixelCommand`.
-    pub fn apply_to_find_pixel(&self, cmd: &mut FindPixelCommand) -> Result<(), &'static str> {
-        cmd.color = self.color()?;
+    pub fn apply_to_find_pixel(&self, cmd: &mut FindPixelCommand) -> Result<(), DialogReject> {
+        // Parse everything before mutating — a rejected save leaves
+        // the command untouched (PreventFormClose semantics).
+        let color = self.color()?;
+        let rect = self.rect()?;
+        cmd.color = color;
         cmd.foreground_window_only = self.search_in;
         cmd.search_in_rect = self.search_rect;
-        cmd.rectangle_to_search_in = self.rect();
+        cmd.rectangle_to_search_in = rect;
         Ok(())
     }
 
@@ -455,11 +487,13 @@ impl PixelSearchDraft {
     pub fn apply_to_if_pixel_found(
         &self,
         cmd: &mut IfPixelFoundCommand,
-    ) -> Result<(), &'static str> {
-        cmd.color = self.color()?;
+    ) -> Result<(), DialogReject> {
+        let color = self.color()?;
+        let rect = self.rect()?;
+        cmd.color = color;
         cmd.foreground_window_only = self.search_in;
         cmd.search_in_rect = self.search_rect;
-        cmd.rectangle_to_search_in = self.rect();
+        cmd.rectangle_to_search_in = rect;
         Ok(())
     }
 
@@ -475,15 +509,13 @@ impl PixelSearchDraft {
         ) {
             return Err(DialogReject::WrongCommand);
         }
-        let color = self.color().map_err(|_| DialogReject::MessageFocused {
-            text: INVALID_COLOR_MESSAGE,
-            focus: "rgb",
-        })?;
+        let color = self.color()?;
+        let rectangle_to_search_in = self.rect()?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfPixelFound(IfPixelFoundDialogFields {
             color,
             foreground_window_only: self.search_in,
             search_in_rect: self.search_rect,
-            rectangle_to_search_in: self.rect(),
+            rectangle_to_search_in,
         }));
         Ok(())
     }
@@ -527,7 +559,7 @@ impl PixelSearchDraft {
     /// Fresh command for `replace_command` (edit dialogs can't mutate the
     /// trait-object slot, so OK builds a replacement like the specified
     /// `edited != cmd` path).
-    pub fn build_find_pixel(&self) -> Result<FindPixelCommand, &'static str> {
+    pub fn build_find_pixel(&self) -> Result<FindPixelCommand, DialogReject> {
         let mut cmd = FindPixelCommand {
             color: 0,
             foreground_window_only: false,
@@ -539,7 +571,7 @@ impl PixelSearchDraft {
     }
 
     /// Fresh `IfPixelFoundCommand` — see [`Self::build_find_pixel`].
-    pub fn build_if_pixel_found(&self) -> Result<IfPixelFoundCommand, &'static str> {
+    pub fn build_if_pixel_found(&self) -> Result<IfPixelFoundCommand, DialogReject> {
         let mut cmd = IfPixelFoundCommand {
             color: 0,
             foreground_window_only: false,
@@ -551,13 +583,13 @@ impl PixelSearchDraft {
     }
 
     /// Wrap a built command for `AppState::replace_command`.
-    pub fn build_find_pixel_shared(&self) -> Result<SharedCommand, &'static str> {
+    pub fn build_find_pixel_shared(&self) -> Result<SharedCommand, DialogReject> {
         Ok(mcr::shared_command(self.build_find_pixel()?))
     }
 
     /// Wrap a built `IfPixelFoundCommand` — see
     /// [`Self::build_find_pixel_shared`].
-    pub fn build_if_pixel_found_shared(&self) -> Result<SharedCommand, &'static str> {
+    pub fn build_if_pixel_found_shared(&self) -> Result<SharedCommand, DialogReject> {
         Ok(mcr::shared_command(self.build_if_pixel_found()?))
     }
 
@@ -710,19 +742,24 @@ impl IfPixelColorDraft {
     /// [`Self::apply_to`] (concrete OK-path build) and [`Self::apply`]
     /// (trait-object `btnTest` path). Colour gate first like the specified
     /// (`X`/`Y`/flags are only written when the colour parses).
-    fn dialog_fields(&self) -> Result<IfPixelColorDialogFields, &'static str> {
+    fn dialog_fields(&self) -> Result<IfPixelColorDialogFields, DialogReject> {
+        // Colour gate first like the specified.
+        let color = parse_color_hex(&self.rgb_text).ok_or(DialogReject::MessageFocused {
+            text: INVALID_COLOR_MESSAGE,
+            focus: "rgb",
+        })?;
         Ok(IfPixelColorDialogFields {
             relative_coordinates: self.relative_coords,
-            x: updown_value(&self.x_text, -PIXEL_XY_MAX, PIXEL_XY_MAX),
-            y: updown_value(&self.y_text, -PIXEL_XY_MAX, PIXEL_XY_MAX),
-            color: parse_color_hex(&self.rgb_text).ok_or(INVALID_COLOR_MESSAGE)?,
+            x: updown_value(&self.x_text, -PIXEL_XY_MAX, PIXEL_XY_MAX, "X")?,
+            y: updown_value(&self.y_text, -PIXEL_XY_MAX, PIXEL_XY_MAX, "Y")?,
+            color,
             not_equals: self.not_equals,
         })
     }
 
     /// `SaveCommand` — colour gate first like the specified (X/Y/flags are only
     /// written when the colour parses).
-    pub fn apply_to(&self, cmd: &mut IfPixelColorCommand) -> Result<(), &'static str> {
+    pub fn apply_to(&self, cmd: &mut IfPixelColorCommand) -> Result<(), DialogReject> {
         let f = self.dialog_fields()?;
         cmd.color = f.color;
         cmd.x = f.x;
@@ -744,18 +781,13 @@ impl IfPixelColorDraft {
         ) {
             return Err(DialogReject::WrongCommand);
         }
-        let f = self
-            .dialog_fields()
-            .map_err(|_| DialogReject::MessageFocused {
-                text: INVALID_COLOR_MESSAGE,
-                focus: "rgb",
-            })?;
+        let f = self.dialog_fields()?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfPixelColor(f));
         Ok(())
     }
 
     /// Fresh command for `replace_command`.
-    pub fn build(&self) -> Result<IfPixelColorCommand, &'static str> {
+    pub fn build(&self) -> Result<IfPixelColorCommand, DialogReject> {
         let mut cmd = IfPixelColorCommand {
             relative_coordinates: false,
             x: 0,
@@ -904,12 +936,14 @@ impl ImageRegionFields {
     }
 
     /// `SaveCommand`: `new Rect(left, top, left + width, top + height)`.
-    pub fn rect(&self) -> Rect {
-        let left = updown_value(&self.left_text, 0, COORD_MAX);
-        let top = updown_value(&self.top_text, 0, COORD_MAX);
-        let w = updown_value(&self.width_text, 0, COORD_MAX);
-        let h = updown_value(&self.height_text, 0, COORD_MAX);
-        Rect::new(left, top, left + w, top + h)
+    /// Only called while the region fields are enabled (specific-region
+    /// mode), so invalid text rejects (E2).
+    pub fn rect(&self) -> Result<Rect, DialogReject> {
+        let left = updown_value(&self.left_text, -COORD_MAX, COORD_MAX, "Left")?;
+        let top = updown_value(&self.top_text, -COORD_MAX, COORD_MAX, "Top")?;
+        let w = updown_value(&self.width_text, 0, COORD_MAX, "Width")?;
+        let h = updown_value(&self.height_text, 0, COORD_MAX, "Height")?;
+        Ok(Rect::new(left, top, left + w, top + h))
     }
 
     /// `btnCaptureRect_Click` — writes Top/Left/Width/Height.
@@ -992,31 +1026,29 @@ impl FindImageDraft {
     }
 
     /// `SaveCommand` — "No image specified" gate first like the specified.
-    pub fn apply_to(&self, cmd: &mut FindImageCommand) -> Result<(), &'static str> {
+    pub fn apply_to(&self, cmd: &mut FindImageCommand) -> Result<(), DialogReject> {
         if !image_bytes_usable(&self.image_bytes) {
-            return Err(NO_IMAGE_MESSAGE);
+            return Err(DialogReject::MessageFocused {
+                text: NO_IMAGE_MESSAGE,
+                focus: "capture",
+            });
         }
+        // Parse before mutating — rejected save leaves cmd untouched.
+        let similarity = updown_value(&self.similarity_text, 0, SIMILARITY_MAX, "Similarity")?;
+        let search_region = if self.region_index == 2 {
+            Some(self.region.rect()?)
+        } else {
+            None
+        };
         cmd.image_bytes = self.image_bytes.clone();
-        cmd.similarity = updown_value(&self.similarity_text, 0, SIMILARITY_MAX);
-        match self.region_index {
-            1 => {
-                cmd.foreground_window_only = true;
-                cmd.search_region = None;
-            }
-            2 => {
-                cmd.foreground_window_only = false;
-                cmd.search_region = Some(self.region.rect());
-            }
-            _ => {
-                cmd.foreground_window_only = false;
-                cmd.search_region = None;
-            }
-        }
+        cmd.similarity = similarity;
+        cmd.foreground_window_only = self.region_index == 1;
+        cmd.search_region = search_region;
         Ok(())
     }
 
     /// Fresh command for `replace_command`.
-    pub fn build(&self) -> Result<FindImageCommand, &'static str> {
+    pub fn build(&self) -> Result<FindImageCommand, DialogReject> {
         let mut cmd = FindImageCommand::default();
         self.apply_to(&mut cmd)?;
         Ok(cmd)
@@ -1141,17 +1173,20 @@ impl IfImageDraft {
     /// [`Self::apply_to`] (concrete OK-path build) and [`Self::apply`]
     /// (trait-object `btnTest` path). "No image specified" gate first
     /// like the specified.
-    fn dialog_fields(&self) -> Result<IfImageDialogFields, &'static str> {
+    fn dialog_fields(&self) -> Result<IfImageDialogFields, DialogReject> {
         if !image_bytes_usable(&self.image_bytes) {
-            return Err(NO_IMAGE_MESSAGE);
+            return Err(DialogReject::MessageFocused {
+                text: NO_IMAGE_MESSAGE,
+                focus: "capture",
+            });
         }
         Ok(IfImageDialogFields {
             image_bytes: self.image_bytes.clone(),
             position_mouse_to_img: self.position_mouse,
-            similarity: updown_value(&self.similarity_text, 0, SIMILARITY_MAX),
+            similarity: updown_value(&self.similarity_text, 0, SIMILARITY_MAX, "Similarity")?,
             not_found: self.not_found,
             search_region: if self.region_index == 1 {
-                Some(self.region.rect())
+                Some(self.region.rect()?)
             } else {
                 None
             },
@@ -1159,7 +1194,7 @@ impl IfImageDraft {
     }
 
     /// `SaveCommand` — "No image specified" gate first like the specified.
-    pub fn apply_to(&self, cmd: &mut IfImageCommand) -> Result<(), &'static str> {
+    pub fn apply_to(&self, cmd: &mut IfImageCommand) -> Result<(), DialogReject> {
         let f = self.dialog_fields()?;
         cmd.image_bytes = f.image_bytes;
         cmd.position_mouse_to_img = f.position_mouse_to_img;
@@ -1178,18 +1213,13 @@ impl IfImageDraft {
         if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::IfImage(_))) {
             return Err(DialogReject::WrongCommand);
         }
-        let f = self
-            .dialog_fields()
-            .map_err(|_| DialogReject::MessageFocused {
-                text: NO_IMAGE_MESSAGE,
-                focus: "capture",
-            })?;
+        let f = self.dialog_fields()?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfImage(f));
         Ok(())
     }
 
     /// Fresh command for `replace_command`.
-    pub fn build(&self) -> Result<IfImageCommand, &'static str> {
+    pub fn build(&self) -> Result<IfImageCommand, DialogReject> {
         let mut cmd = IfImageCommand {
             image_bytes: None,
             position_mouse_to_img: false,
@@ -1411,11 +1441,15 @@ fn hooks_with_prevent_close(
     hooks
 }
 
-// `focus-field` forwarders — the batch-3 IF dialogs whose C#
-// `SaveCommand` calls `Control.Focus()` on the offending field (the
-// FIND dialogs have no test path and keep the inline
-// `invoke_focus_field` calls on their OK handlers).
-impl_focus_field!(EditIfPixelForm, EditIfPixelFoundForm, EditIfImageForm);
+// `focus-field` forwarders — the batch-3 dialogs whose C#
+// `SaveCommand` calls `Control.Focus()` on the offending field.
+impl_focus_field!(
+    EditFindPixelForm,
+    EditFindImageForm,
+    EditIfPixelForm,
+    EditIfPixelFoundForm,
+    EditIfImageForm
+);
 
 /// `MessageBox.Show` for the `SaveCommand` rejection paths — the
 /// C# keeps the dialog open, so callers only notify.
@@ -1756,17 +1790,17 @@ const OVERLAY_DRAG_POLL: Duration = Duration::from_millis(10);
 /// `mouse-x/y` values already written stay in effect). The window is
 /// pinned to the primary-display origin, but `Window::position()` is
 /// still subtracted so a failed pin can't skew the mapping.
-fn overlay_cursor_logical(
-    host: &dyn PlatformHost,
-    form: &ImageOverlayForm,
-) -> Option<(f32, f32)> {
+fn overlay_cursor_logical(host: &dyn PlatformHost, form: &ImageOverlayForm) -> Option<(f32, f32)> {
     let (cx, cy) = host.get_cursor_pos()?;
     let pos = form.window().position();
     let sf = form.window().scale_factor().max(f32::EPSILON);
     #[cfg(windows)]
     {
         // Engine px and `PhysicalPosition` are both physical px.
-        Some(((cx as f32 - pos.x as f32) / sf, (cy as f32 - pos.y as f32) / sf))
+        Some((
+            (cx as f32 - pos.x as f32) / sf,
+            (cy as f32 - pos.y as f32) / sf,
+        ))
     }
     #[cfg(not(windows))]
     {
@@ -1935,12 +1969,7 @@ fn open_region_overlay(
                 // The poll chain only runs while a drag is live, so
                 // each press (re)arms it; `running` dedups against a
                 // still-winding-down chain.
-                overlay_drag_poll(
-                    weak.clone(),
-                    host.clone(),
-                    last.clone(),
-                    running.clone(),
-                );
+                overlay_drag_poll(weak.clone(), host.clone(), last.clone(), running.clone());
             })
         });
     }
@@ -2043,9 +2072,8 @@ pub fn open_edit_find_pixel(
                     Ok(new_cmd) => {
                         finish_dialog(&weak, &session, DialogOutcome::Confirmed, Some(new_cmd));
                     }
-                    Err(message) => {
-                        f.invoke_focus_field("rgb".into());
-                        notify_request(&hooks, NotifyRequest::error(message));
+                    Err(reject) => {
+                        notify_reject_focus(&f, &hooks, &reject);
                     }
                 }
             })
@@ -2198,10 +2226,9 @@ pub fn open_edit_if_pixel_found(
                     Ok(new_cmd) => {
                         finish_dialog(&weak, &session, DialogOutcome::Confirmed, Some(new_cmd));
                     }
-                    Err(message) => {
+                    Err(reject) => {
                         let _ = take_prevent_close(&session);
-                        f.invoke_focus_field("rgb".into());
-                        notify_request(&hooks, NotifyRequest::error(message));
+                        notify_reject_focus(&f, &hooks, &reject);
                     }
                 }
             })
@@ -2403,10 +2430,9 @@ pub fn open_edit_if_pixel(
                             Some(mcr::shared_command(cmd)),
                         );
                     }
-                    Err(message) => {
+                    Err(reject) => {
                         let _ = take_prevent_close(&session);
-                        f.invoke_focus_field("rgb".into());
-                        notify_request(&hooks, NotifyRequest::error(message));
+                        notify_reject_focus(&f, &hooks, &reject);
                     }
                 }
             })
@@ -2576,9 +2602,8 @@ pub fn open_edit_find_image(
                             Some(mcr::shared_command(cmd)),
                         );
                     }
-                    Err(message) => {
-                        f.invoke_focus_field("capture".into());
-                        notify_request(&hooks, NotifyRequest::error(message));
+                    Err(reject) => {
+                        notify_reject_focus(&f, &hooks, &reject);
                     }
                 }
             })
@@ -2727,10 +2752,9 @@ pub fn open_edit_if_image(
                             Some(mcr::shared_command(cmd)),
                         );
                     }
-                    Err(message) => {
+                    Err(reject) => {
                         let _ = take_prevent_close(&session);
-                        f.invoke_focus_field("capture".into());
-                        notify_request(&hooks, NotifyRequest::error(message));
+                        notify_reject_focus(&f, &hooks, &reject);
                     }
                 }
             })
@@ -3000,47 +3024,77 @@ mod tests {
             search_in_rect: false,
             rectangle_to_search_in: Rect::EMPTY,
         };
-        assert_eq!(d.apply_to_find_pixel(&mut cmd), Err(INVALID_COLOR_MESSAGE));
+        let invalid_color = Err(DialogReject::MessageFocused {
+            text: INVALID_COLOR_MESSAGE,
+            focus: "rgb",
+        });
+        assert_eq!(d.apply_to_find_pixel(&mut cmd), invalid_color);
         assert_eq!(cmd.color, 0x123); // untouched like PreventFormClose
         d.rgb_text = "nothex".into();
-        assert_eq!(d.apply_to_find_pixel(&mut cmd), Err(INVALID_COLOR_MESSAGE));
+        assert_eq!(d.apply_to_find_pixel(&mut cmd), invalid_color);
     }
 
     #[test]
-    fn pixel_search_updown_clamps() {
-        let d = PixelSearchDraft {
+    fn pixel_search_updown_preserves_and_rejects() {
+        // E2: multi-monitor edges (negative / >10000) round-trip
+        // instead of clamping to the designer 0..=10000.
+        let mut d = PixelSearchDraft {
             rgb_text: "FFFFFF".into(),
-            top_text: "99999".into(),  // > 10000 -> clamp
-            left_text: "-5".into(),    // < 0 -> clamp
-            bottom_text: "abc".into(), // unparseable -> 0
+            search_rect: true,
+            top_text: "99999".into(),
+            left_text: "-1920".into(),
+            bottom_text: "1080".into(),
             right_text: "42".into(),
             ..Default::default()
         };
-        assert_eq!(d.rect(), Rect::new(0, 10_000, 42, 0));
+        assert_eq!(d.rect(), Ok(Rect::new(-1920, 99_999, 42, 1080)));
+        // Unparseable enabled field rejects instead of silently
+        // writing 0 (the old silent-0 fallback).
+        d.bottom_text = "abc".into();
+        assert_eq!(d.rect(), Err(DialogReject::InvalidNumber("Bottom")));
+        d.bottom_text = "".into();
+        assert_eq!(d.rect(), Err(DialogReject::InvalidNumber("Bottom")));
+        // Same text with the rect group disabled must not wedge OK
+        // (E4 principle) — lenient fallback for the disabled group.
+        d.search_rect = false;
+        assert_eq!(d.rect(), Ok(Rect::new(-1920, 99_999, 42, 0)));
     }
 
     #[test]
     fn updown_value_numericupdown_semantics() {
         // `updown_value` = NumericUpDown.Value read-back: `decimal.Parse`
         // (`,` group separators ok, exponent/NaN rejected), `.trunc()`
-        // toward zero like `(int)numX.Value`, then Minimum/Maximum clamp.
-        assert_eq!(updown_value("42", 0, 100), 42);
-        assert_eq!(updown_value("12.9", 0, 100), 12);
-        assert_eq!(updown_value("-12.9", -100, 100), -12);
-        assert_eq!(updown_value("1,234", 0, 10_000), 1234);
-        assert_eq!(updown_value("abc", 0, 100), 0); // unparseable -> 0
-        assert_eq!(updown_value("", 0, 100), 0);
-        assert_eq!(updown_value("1e3", 0, 10_000), 0); // decimal.Parse rejects exponents
-        assert_eq!(updown_value("999", 0, 100), 100);
-        assert_eq!(updown_value("-999", -100, 100), -100);
+        // toward zero like `(int)numX.Value`, then Minimum/Maximum
+        // clamp. Unparseable text REJECTS (E2) instead of the old
+        // silent fallback to 0.
+        assert_eq!(updown_value("42", 0, 100, "F"), Ok(42));
+        assert_eq!(updown_value("12.9", 0, 100, "F"), Ok(12));
+        assert_eq!(updown_value("-12.9", -100, 100, "F"), Ok(-12));
+        assert_eq!(updown_value("1,234", 0, 10_000, "F"), Ok(1234));
+        assert_eq!(
+            updown_value("abc", 0, 100, "F"),
+            Err(DialogReject::InvalidNumber("F"))
+        );
+        assert_eq!(
+            updown_value("", 0, 100, "F"),
+            Err(DialogReject::InvalidNumber("F"))
+        );
+        // decimal.Parse rejects exponents.
+        assert_eq!(
+            updown_value("1e3", 0, 10_000, "F"),
+            Err(DialogReject::InvalidNumber("F"))
+        );
+        assert_eq!(updown_value("999", 0, 100, "F"), Ok(100));
+        assert_eq!(updown_value("-999", -100, 100, "F"), Ok(-100));
     }
 
     #[test]
-    fn pixel_search_out_of_range_load_verbatim_ok_clamps() {
-        // T4 clamp sweep (audit w4 §4.4 / w3-edit-flow-e2e F1): the specified
-        // `NumericUpDown.Value = <stored>` setter THROWS on out-of-range
-        // `.mcr` rect values and the dialog fails to open; this implementation keeps
-        // the raw text on load and silently clamps on OK write-back.
+    fn pixel_search_out_of_range_load_verbatim_ok_preserves() {
+        // The specified `NumericUpDown.Value = <stored>` setter THROWS
+        // on out-of-designer-range `.mcr` rect values and the dialog
+        // fails to open; this implementation keeps the raw text on
+        // load and (E2) preserves it on OK within ±100000 instead of
+        // silently clamping to 0..=10000.
         // Rect file/edge order: Rect::new(left, top, right, bottom).
         let cmd = FindPixelCommand {
             color: 0xFF8000,
@@ -3062,9 +3116,12 @@ mod tests {
             rectangle_to_search_in: Rect::EMPTY,
         };
         d.apply_to_find_pixel(&mut out).unwrap();
-        // OK writes the CLAMPED rect back — silent .mcr rewrite of the
-        // stored -5/20000/30000 (designer range 0..=10000 per edge).
-        assert_eq!(out.rectangle_to_search_in, Rect::new(0, 10_000, 50, 10_000));
+        // OK writes the stored rect back verbatim (E2) — no silent
+        // .mcr rewrite of -5/20000/30000.
+        assert_eq!(
+            out.rectangle_to_search_in,
+            Rect::new(-5, 20_000, 50, 30_000)
+        );
     }
 
     #[test]
@@ -3162,7 +3219,13 @@ mod tests {
         let mut bad = d.clone();
         bad.rgb_text = "".into();
         let before = (cmd.x, cmd.y, cmd.color);
-        assert_eq!(bad.apply_to(&mut cmd), Err(INVALID_COLOR_MESSAGE));
+        assert_eq!(
+            bad.apply_to(&mut cmd),
+            Err(DialogReject::MessageFocused {
+                text: INVALID_COLOR_MESSAGE,
+                focus: "rgb",
+            })
+        );
         assert_eq!((cmd.x, cmd.y, cmd.color), before);
     }
 
@@ -3180,11 +3243,11 @@ mod tests {
     }
 
     #[test]
-    fn if_pixel_color_xy_clamp_pm_10000_on_apply() {
-        // T4 clamp sweep: `tbX`/`tbY` designer range is -10000..=10000.
-        // `numericUpDown.Value = <stored>` throws on out-of-range
-        // `.mcr` coords (dialog fails to open); this implementation stores the raw
-        // text on load and clamps silently on OK (`dialog_fields`).
+    fn if_pixel_color_xy_preserved_on_apply() {
+        // `tbX`/`tbY` designer range is -10000..=10000 and
+        // `numericUpDown.Value = <stored>` throws outside it; this
+        // implementation stores raw text on load and preserves it on
+        // OK within ±100000 (E2, multi-monitor coords).
         let cmd = IfPixelColorCommand {
             relative_coordinates: false,
             x: 50_000,
@@ -3204,25 +3267,29 @@ mod tests {
             not_equals: false,
         };
         d.apply_to(&mut out).unwrap();
-        assert_eq!(out.x, 10_000);
-        assert_eq!(out.y, -10_000);
+        assert_eq!(out.x, 50_000);
+        assert_eq!(out.y, -50_000);
 
-        // Free-text edges through the same read-back.
+        // Free-text edges: fraction truncates; unparseable rejects
+        // and leaves the command untouched (E2 silent-0 fix).
         let mut d2 = IfPixelColorDraft {
             rgb_text: "0000FF".into(),
             ..Default::default()
         };
-        d2.x_text = "20000.9".into(); // trunc -> 20000 -> clamp
-        d2.y_text = "abc".into(); // unparseable -> 0
+        d2.x_text = "20000.9".into();
+        d2.y_text = "abc".into();
         let mut out2 = IfPixelColorCommand {
             relative_coordinates: false,
-            x: 0,
-            y: 0,
+            x: 7,
+            y: 8,
             color: 0,
             not_equals: false,
         };
-        d2.apply_to(&mut out2).unwrap();
-        assert_eq!((out2.x, out2.y), (10_000, 0));
+        assert_eq!(
+            d2.apply_to(&mut out2),
+            Err(DialogReject::InvalidNumber("Y"))
+        );
+        assert_eq!((out2.x, out2.y), (7, 8));
     }
 
     #[test]
@@ -3243,32 +3310,25 @@ mod tests {
         //    coords when relative), so this asymmetry is unreachable in
         //    the real open path — pinned here so it can't silently
         //    worsen.
-        let d = if_pixel_color_draft_from_line(
-            "IF PIXEL COLOR EQUALS : 10 : R20 : 255 : 0",
-        )
-        .expect("draft accepts R on Y");
+        let d = if_pixel_color_draft_from_line("IF PIXEL COLOR EQUALS : 10 : R20 : 255 : 0")
+            .expect("draft accepts R on Y");
         assert_eq!(d.x_text, "10");
         assert_eq!(d.y_text, "20");
         assert!(d.relative_coords);
         // Engine side: the same line FAILS to parse as a command.
-        assert!(mcr::parse_command_string_auto(
-            "IF PIXEL COLOR EQUALS : 10 : R20 : 255 : 0"
-        )
-        .is_err());
+        assert!(
+            mcr::parse_command_string_auto("IF PIXEL COLOR EQUALS : 10 : R20 : 255 : 0").is_err()
+        );
 
-        let d2 = if_pixel_color_draft_from_line(
-            "IF PIXEL COLOR EQUALS : R10 : 20 : 255 : 0",
-        )
-        .unwrap();
+        let d2 =
+            if_pixel_color_draft_from_line("IF PIXEL COLOR EQUALS : R10 : 20 : 255 : 0").unwrap();
         assert_eq!((d2.x_text.as_str(), d2.y_text.as_str()), ("10", "20"));
         assert!(d2.relative_coords);
         // Engine side: X loses `R`, Y loses its first char blindly ->
         // y parses "0".
-        let parsed = mcr::parse_command_string_auto(
-            "IF PIXEL COLOR EQUALS : R10 : 20 : 255 : 0",
-        )
-        .unwrap()
-        .expect("engine parses the X-prefixed line");
+        let parsed = mcr::parse_command_string_auto("IF PIXEL COLOR EQUALS : R10 : 20 : 255 : 0")
+            .unwrap()
+            .expect("engine parses the X-prefixed line");
         let guard = parsed.lock().unwrap_or_else(|e| e.into_inner());
         let Some(EditDialogFields::IfPixelColor(f)) = guard.edit_dialog_fields() else {
             panic!("expected IF PIXEL COLOR EQUALS");
@@ -3278,17 +3338,13 @@ mod tests {
         drop(guard);
 
         // Canonical both-prefixed form agrees on both sides.
-        let d3 = if_pixel_color_draft_from_line(
-            "IF PIXEL COLOR EQUALS : R10 : R20 : 255 : 0",
-        )
-        .unwrap();
+        let d3 =
+            if_pixel_color_draft_from_line("IF PIXEL COLOR EQUALS : R10 : R20 : 255 : 0").unwrap();
         assert_eq!((d3.x_text.as_str(), d3.y_text.as_str()), ("10", "20"));
         assert!(d3.relative_coords);
-        let parsed3 = mcr::parse_command_string_auto(
-            "IF PIXEL COLOR EQUALS : R10 : R20 : 255 : 0",
-        )
-        .unwrap()
-        .unwrap();
+        let parsed3 = mcr::parse_command_string_auto("IF PIXEL COLOR EQUALS : R10 : R20 : 255 : 0")
+            .unwrap()
+            .unwrap();
         let guard3 = parsed3.lock().unwrap_or_else(|e| e.into_inner());
         let Some(EditDialogFields::IfPixelColor(f3)) = guard3.edit_dialog_fields() else {
             panic!("expected IF PIXEL COLOR EQUALS");
@@ -3312,7 +3368,7 @@ mod tests {
             height_text: "40".into(),
         };
         // SaveCommand: Rect(left, top, left+w, top+h) edges.
-        assert_eq!(f.rect(), Rect::new(10, 20, 40, 60));
+        assert_eq!(f.rect(), Ok(Rect::new(10, 20, 40, 60)));
         assert_eq!(
             ImageRegionFields::from_region_field("10;20;30;40"),
             Some(Rect::new(10, 20, 40, 60))
@@ -3327,23 +3383,23 @@ mod tests {
     }
 
     #[test]
-    fn image_region_and_similarity_clamp_on_apply() {
-        // T4 clamp sweep: the `L;T;W;H` NumericUpDowns share the
-        // 0..=10000 designer range and `numSimilarity` is 0..=100.
-        // C# throws on out-of-range stored values at Load; this implementation
-        // keeps verbatim text and clamps on OK (`rect()`/`updown_value`).
+    fn image_region_preserved_similarity_clamps_on_apply() {
+        // Region L/T preserve multi-monitor values within ±100000 and
+        // W/H within 0..=100000 (E2); `numSimilarity` keeps the
+        // 0..=100 designer clamp. C# throws on out-of-range stored
+        // values at Load; this implementation keeps verbatim text.
         let region = ImageRegionFields {
             left_text: "-10".into(),
             top_text: "5".into(),
             width_text: "60".into(),
-            height_text: "19995".into(), // > 10000 -> clamp
+            height_text: "19995".into(), // > 10000 designer max — preserved
             ..Default::default()
         };
-        // rect() = Rect(left, top, left+w, top+h) with each field clamped.
-        assert_eq!(region.rect(), Rect::new(0, 5, 60, 10_005));
+        // rect() = Rect(left, top, left+w, top+h), values preserved.
+        assert_eq!(region.rect(), Ok(Rect::new(-10, 5, 50, 20_000)));
 
-        // FIND IMAGE: stored out-of-range similarity + region round-trip
-        // through load (verbatim text) into the clamped OK write-back.
+        // FIND IMAGE: stored similarity clamps; region round-trips
+        // verbatim through load into the OK write-back.
         let bytes = test_bmp();
         let cmd = FindImageCommand {
             image_bytes: Some(bytes.clone()),
@@ -3359,7 +3415,7 @@ mod tests {
         let mut out = FindImageCommand::default();
         d.apply_to(&mut out).unwrap();
         assert_eq!(out.similarity, 100);
-        assert_eq!(out.search_region, Some(Rect::new(0, 5, 60, 10_005)));
+        assert_eq!(out.search_region, Some(Rect::new(-10, 5, 50, 20_000)));
 
         // Negative similarity clamps to 0 on the same path.
         d.similarity_text = "-7".into();
@@ -3388,7 +3444,7 @@ mod tests {
         };
         d.apply_to(&mut out).unwrap();
         assert_eq!(out.similarity, 0);
-        assert_eq!(out.search_region, Some(Rect::new(0, 0, 10_000, 5)));
+        assert_eq!(out.search_region, Some(Rect::new(0, 0, 99_999, 5)));
     }
 
     #[test]
@@ -3447,9 +3503,13 @@ mod tests {
     fn find_image_no_image_gate() {
         let mut d = FindImageDraft::default();
         let mut cmd = FindImageCommand::default();
-        assert_eq!(d.apply_to(&mut cmd), Err(NO_IMAGE_MESSAGE));
+        let no_image = Err(DialogReject::MessageFocused {
+            text: NO_IMAGE_MESSAGE,
+            focus: "capture",
+        });
+        assert_eq!(d.apply_to(&mut cmd), no_image);
         d.image_bytes = Some(b"not an image".to_vec());
-        assert_eq!(d.apply_to(&mut cmd), Err(NO_IMAGE_MESSAGE));
+        assert_eq!(d.apply_to(&mut cmd), no_image);
         // undecodable stored bytes load as "no image" like BytesToBitmap.
         let bad = FindImageCommand {
             image_bytes: Some(b"junk".to_vec()),

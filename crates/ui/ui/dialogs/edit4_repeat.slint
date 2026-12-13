@@ -26,8 +26,10 @@ export component EditRepeatForm inherits EditDialogBase {
     // repeat-mode: 0 = number, 1 = prompt, 2 = clipboard, 3 = random.
     in-out property <int> repeat-mode: 0;
     in-out property <int> repeat-count: 1;
+    in-out property <string> repeat-count-text: "1";
     in-out property <string> prompt-text: "";
     in-out property <int> random-upper-limit: 10;
+    in-out property <string> random-upper-limit-text: "10";
 
     // txtRepeatCount NumericUpDown (167,98,120x20), Maximum=100000.
     // C# TabIndex order (BaseEditForm OK=0, Cancel=1 first): txtRepeatCount(4),
@@ -45,6 +47,7 @@ export component EditRepeatForm inherits EditDialogBase {
         y: 98px;
         width: 120px;
         value <=> root.repeat-count;
+        text <=> root.repeat-count-text;
         min-value: 0;
         max-value: 100000;
         enabled: root.repeat-mode == 0;
@@ -108,6 +111,7 @@ export component EditRepeatForm inherits EditDialogBase {
         y: 179px;
         width: 43px;
         value <=> root.random-upper-limit;
+        text <=> root.random-upper-limit-text;
         min-value: 0;
         max-value: 100;
         enabled: root.repeat-mode == 3;

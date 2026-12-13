@@ -256,7 +256,12 @@ fn parse_num(text: &str) -> Option<i64> {
     parse_updown_decimal(text).map(|v| v.trunc() as i64)
 }
 
-fn parse_clamped(text: &str, min: i64, max: i64, field: &'static str) -> Result<i64, DialogReject> {
+pub(crate) fn parse_clamped(
+    text: &str,
+    min: i64,
+    max: i64,
+    field: &'static str,
+) -> Result<i64, DialogReject> {
     parse_num(text)
         .map(|v| v.clamp(min, max))
         .ok_or(DialogReject::InvalidNumber(field))

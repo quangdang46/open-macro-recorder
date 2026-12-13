@@ -34,6 +34,7 @@ export component PromptForm inherits DialogWindow {
     in-out property <int> min-value: 0;
     in-out property <int> max-value: 100000;
     in-out property <int> int-value: 1;
+    in-out property <string> int-value-text: "1";
     in-out property <string> string-value: "";
 
     callback ok();
@@ -65,6 +66,7 @@ export component PromptForm inherits DialogWindow {
         y: 43px;
         width: 75px;
         value <=> root.int-value;
+        text <=> root.int-value-text;
         min-value: root.min-value;
         max-value: root.max-value;
         visible: root.mode == 0;

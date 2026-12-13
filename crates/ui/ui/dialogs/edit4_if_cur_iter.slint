@@ -30,6 +30,7 @@ export component EditIfCurIterForm inherits EditDialogBase {
 
     // IterationNumber (NumericUpDown 1..100000, default 1) + MOD checkbox.
     in-out property <int> iteration: 1;
+    in-out property <string> iteration-text: "1";
     in-out property <bool> mod-check: false;
 
     // label1 "Iteration number:" at (62,111); numericUpDown1 at (154,109,120x20).
@@ -51,6 +52,7 @@ export component EditIfCurIterForm inherits EditDialogBase {
         y: 109px;
         width: 120px;
         value <=> root.iteration;
+        text <=> root.iteration-text;
         min-value: 1;
         max-value: 100000;
     }
