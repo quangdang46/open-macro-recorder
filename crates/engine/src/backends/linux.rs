@@ -10,10 +10,14 @@
 //! it reaches XWayland clients only. On a Wayland-native session
 //! (no XWayland) input injection goes through the xdg-desktop-portal
 //! RemoteDesktop interface instead (`linux_wayland.rs`: consent
-//! dialog once, restore token after) and global hotkeys go through
+//! dialog once, restore token after), global hotkeys go through
 //! the GlobalShortcuts portal (`linux_wayland_hotkeys.rs`: consent
-//! dialog, compositor-chosen triggers); recording, capture,
-//! clipboard and window ops still have no native path there. The session is
+//! dialog, compositor-chosen triggers), and recording goes through
+//! the InputCapture portal + libei (`linux_wayland_input_capture.rs`:
+//! consent dialog, barrier-triggered capture that diverts input
+//! from the desktop while active — not X11-equivalent recording);
+//! capture, clipboard and window ops still have no native path
+//! there. The session is
 //! classified up front ([`linux_session`]: X11 / Wayland+XWayland /
 //! Wayland-native / headless) and every degraded or partial mode
 //! says so once on stderr at first backend use — in particular a
@@ -44,6 +48,7 @@ use x11rb::rust_connection::RustConnection;
 use super::headless::HeadlessHost;
 use super::linux_wayland::{PortalInjector, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use super::linux_wayland_hotkeys::PortalHotkeyClient;
+use super::linux_wayland_input_capture::{PortalCaptureStatus, PortalInputCapture};
 use super::screen_iface::capture_rect_within_limits;
 use crate::host::{InputWatch, PlatformHost, ScreenCapture, ScreenCaptureRgb24};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
@@ -199,7 +204,8 @@ impl LinuxHost {
 }
 
 /// Whether portal paths (RemoteDesktop injection, GlobalShortcuts
-/// hotkeys) should be used instead of X11: by default exactly on
+/// hotkeys, InputCapture recording) should be used instead of X11:
+/// by default exactly on
 /// Wayland-native (where the X11 paths are no-ops);
 /// `OPENRECORDER_WAYLAND_PORTAL=1` forces them in an XWayland
 /// session too (reaches native windows, at the cost of the consent
@@ -1072,13 +1078,17 @@ pub fn linux_session_diagnostic(session: LinuxSession) -> Option<&'static str> {
             "openrecorder: warning: native Wayland session without XWayland \
              (no X11 DISPLAY) — input injection goes through the \
              xdg-desktop-portal RemoteDesktop interface (consent dialog on \
-             first playback, restore token after) and global hotkeys \
+             first playback, restore token after), global hotkeys \
              through the GlobalShortcuts portal (consent dialog, the \
-             desktop may bind different triggers), but recording, screen \
-             capture, window operations, clipboard and dialog modality \
-             are unavailable; the GUI itself still runs. Enable XWayland \
-             or use an X11 session for full function \
-             (see internal notes B1/BJ1)"
+             desktop may bind different triggers), and recording \
+             through the InputCapture portal (consent dialog; capture \
+             is barrier-triggered — push the pointer against a screen \
+             edge to start, and input is diverted from the desktop \
+             while capture is active, so it is not equivalent to X11 \
+             recording), but screen capture, window operations, \
+             clipboard and dialog modality are unavailable; the GUI \
+             itself still runs. Enable XWayland or use an X11 session \
+             for full function (see internal notes B1/BJ1)"
         }
         LinuxSession::Headless => {
             "openrecorder: warning: no X11 DISPLAY — Linux input injection, \
@@ -1785,13 +1795,18 @@ fn display_unavailable(_what: &str) -> bool {
     std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty())
 }
 
-/// RAII global-input recorder: XInput2 raw events on a dedicated
-/// thread, mirroring the macOS `MacInputRecorder` shape
-/// (`set_event_handler` + `start` -> bool + `stop`/drop).
+/// RAII global-input recorder, mirroring the macOS
+/// `MacInputRecorder` shape (`set_event_handler` + `start` -> bool
+/// + `stop`/drop). On X11/XWayland it is XInput2 raw events on a
+/// dedicated thread; on Wayland-native (or
+/// `OPENRECORDER_WAYLAND_PORTAL=1`) it is the InputCapture portal
+/// session in `linux_wayland_input_capture.rs` — barrier-triggered
+/// and input-diverting, not X11-equivalent (see that module).
 pub struct LinuxInputRecorder {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
     handler: Option<std::sync::Arc<dyn Fn(LinuxRecordedEvent) + Send + Sync>>,
+    portal: Option<PortalInputCapture>,
 }
 
 impl Default for LinuxInputRecorder {
@@ -1806,6 +1821,7 @@ impl LinuxInputRecorder {
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             join: None,
             handler: None,
+            portal: None,
         }
     }
 
@@ -1816,11 +1832,49 @@ impl LinuxInputRecorder {
         self.handler = Some(std::sync::Arc::new(handler));
     }
 
-    /// Connect and start capturing. `false` when there is no usable
-    /// X11 display or the server lacks XInput2 — the caller treats
-    /// that like the specified `Start()` returning false, never a silent
-    /// empty recording.
+    /// Connect and start capturing. On Wayland-native this blocks
+    /// on the InputCapture consent dialog and arms the pointer
+    /// barriers; `false` on denial/failure. On X11, `false` when
+    /// there is no usable display or the server lacks XInput2.
+    /// Either way the caller treats `false` like the specified
+    /// `Start()` returning false, never a silent empty recording.
     pub fn start(&mut self) -> bool {
+        if self.join.is_some() || self.portal.is_some() {
+            return true;
+        }
+        if portal_enabled() {
+            warn_session_once();
+            let handler = match &self.handler {
+                Some(h) => std::sync::Arc::clone(h),
+                None => std::sync::Arc::new(|_| {}),
+            };
+            let token_path = crate::settings_store::config_dir()
+                .map(|d| d.join("wayland-inputcapture-restore-token"));
+            return match PortalInputCapture::start(handler, token_path) {
+                Ok(portal) => {
+                    self.portal = Some(portal);
+                    true
+                }
+                Err(e) => {
+                    eprintln!(
+                        "openrecorder: warning: Wayland input recording unavailable \
+                         ({e}) — enable XWayland or use an X11 session, or check \
+                         that the desktop provides the InputCapture portal and \
+                         grant its consent dialog"
+                    );
+                    false
+                }
+            };
+        }
+        self.start_x11()
+    }
+
+    /// X11-only start, for `watch_any_input`: a barrier-triggered
+    /// portal capture that diverts desktop input is the wrong
+    /// semantics for "wait until the user touches something", so
+    /// the watch reports unsupported on Wayland-native instead of
+    /// popping a capture consent dialog.
+    fn start_x11(&mut self) -> bool {
         if self.join.is_some() {
             return true;
         }
@@ -1853,7 +1907,18 @@ impl LinuxInputRecorder {
         }
     }
 
+    /// Portal capture status when recording through InputCapture,
+    /// `None` on the X11 path. Lets callers distinguish armed
+    /// (waiting for a barrier cross) from actively capturing, and
+    /// surface revocation instead of a silently dead recording.
+    pub fn portal_status(&self) -> Option<PortalCaptureStatus> {
+        self.portal.as_ref().map(|p| p.status())
+    }
+
     pub fn stop(&mut self) {
+        if let Some(mut portal) = self.portal.take() {
+            portal.stop();
+        }
         self.stop.store(true, Ordering::SeqCst);
         if let Some(join) = self.join.take() {
             // A handler that stops its own recorder must not join
@@ -2770,7 +2835,10 @@ impl PlatformHost for LinuxHost {
                 f();
             }
         });
-        if recorder.start() {
+        // X11 only: see `LinuxInputRecorder::start_x11` — the
+        // InputCapture portal's barrier-triggered, input-diverting
+        // capture must not hijack a wait-for-user.
+        if recorder.start_x11() {
             Some(Box::new(LinuxInputWatch { recorder }))
         } else {
             None
@@ -3123,6 +3191,8 @@ mod tests {
         assert!(native.contains("without XWayland"), "{native}");
         assert!(native.contains("RemoteDesktop"), "{native}");
         assert!(native.contains("GlobalShortcuts"), "{native}");
+        assert!(native.contains("InputCapture"), "{native}");
+        assert!(native.contains("barrier-triggered"), "{native}");
         assert!(native.contains("Enable XWayland"), "{native}");
         let headless = linux_session_diagnostic(LinuxSession::Headless).unwrap();
         assert!(headless.contains("headless"), "{headless}");

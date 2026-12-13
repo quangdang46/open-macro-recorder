@@ -446,7 +446,17 @@ fn parse_streams(value: &OwnedValue) -> Vec<PortalStream> {
 
 /// Save the restore token `0600` (best-effort: a failed save only
 /// costs a consent dialog next run, never the current session).
-fn save_restore_token(path: &std::path::Path, token: &str) {
+/// Load a saved portal restore token, if present and non-empty.
+/// Shared by the RemoteDesktop and InputCapture clients (each has
+/// its own token file).
+pub(crate) fn load_restore_token(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn save_restore_token(path: &std::path::Path, token: &str) {
     use std::os::unix::fs::PermissionsExt;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);

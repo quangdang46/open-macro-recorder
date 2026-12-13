@@ -205,8 +205,9 @@ pub(crate) fn start_input_tap(
 }
 
 /// Linux: `LinuxInputRecorder` runs XInput2 raw capture on its own
-/// thread and calls the handler per global input event — feed them
-/// straight into `Inner`, like the macOS tap.
+/// thread (InputCapture portal + libei on Wayland-native) and calls
+/// the handler per global input event — feed them straight into
+/// `Inner`, like the macOS tap.
 #[cfg(target_os = "linux")]
 pub(crate) fn start_input_tap(inner: Weak<Inner>) -> Result<InputTapHandle, String> {
     use openrecorder_engine::LinuxInputRecorder;
@@ -220,8 +221,10 @@ pub(crate) fn start_input_tap(inner: Weak<Inner>) -> Result<InputTapHandle, Stri
     });
     if !recorder.start() {
         return Err(
-            "XInput2 input capture could not start — an X11 DISPLAY is required \
-             (native Wayland sessions are not reachable)."
+            "Input capture could not start — on X11 an XInput2-capable DISPLAY \
+             is required; on native Wayland the InputCapture portal must be \
+             available and its consent dialog granted (see stderr for the \
+             exact reason)."
                 .to_string(),
         );
     }

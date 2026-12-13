@@ -25,7 +25,7 @@ mod unicode_blocks;
 #[cfg(target_os = "linux")]
 pub use backends::{
     classify_linux_session, linux_session, linux_session_diagnostic, LinuxHost, LinuxInputRecorder,
-    LinuxRecordedEvent, LinuxSession,
+    LinuxRecordedEvent, LinuxSession, PortalCaptureState, PortalCaptureStatus,
 };
 pub use backends::{create_host, create_playback_host, HeadlessHost, MockHost, RecordedCall};
 #[cfg(target_os = "macos")]

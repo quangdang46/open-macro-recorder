@@ -16,6 +16,8 @@ mod linux;
 mod linux_wayland;
 #[cfg(target_os = "linux")]
 mod linux_wayland_hotkeys;
+#[cfg(target_os = "linux")]
+mod linux_wayland_input_capture;
 #[cfg(target_os = "macos")]
 pub mod macos;
 mod mock;
@@ -45,6 +47,8 @@ pub use linux::{
     linux_x11_primary_working_area, linux_x11_set_modal_dialog, LinuxHost, LinuxInputRecorder,
     LinuxRecordedEvent, LinuxSession,
 };
+#[cfg(target_os = "linux")]
+pub use linux_wayland_input_capture::{PortalCaptureState, PortalCaptureStatus};
 #[cfg(target_os = "macos")]
 pub use macos::{
     MacInputRecorder, MacOsPlaybackHost, MacosHost, RecordedInputEvent, RecordedMouseButton,

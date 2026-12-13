@@ -1,0 +1,2257 @@
+//! Input recording on native Wayland through the xdg-desktop-portal
+//! InputCapture interface + libei event transport (ENG-10
+//! Wayland-native slice 3).
+//!
+//! A Wayland compositor gives clients no XInput2/LL-hook equivalent;
+//! the sanctioned capture path is the InputCapture portal: create a
+//! session, `Start` it (consent dialog; version 2 of the interface),
+//! `ConnectToEIS` for the libei event stream, read the screen zones
+//! with `GetZones`, install pointer barriers on the zone edges with
+//! `SetPointerBarriers`, and `Enable` the session. Events then
+//! arrive over the EIS connection (read here with the pure-Rust
+//! `reis` libei implementation) and are mapped onto the same
+//! [`LinuxRecordedEvent`] stream the X11 recorder feeds the UI.
+//!
+//! The portal model is *not* the X11/Windows recording model, and
+//! this module is explicit about the differences instead of faking
+//! parity:
+//!
+//! * Capture is barrier-triggered. There is no way to activate it
+//!   immediately: after `Enable`, nothing is captured until the
+//!   pointer is pushed across a barrier (here: any screen edge).
+//!   The compositor then emits `Activated` and diverts physical
+//!   input to us — the desktop and target applications stop
+//!   receiving it while capture is active. Recorded pointer
+//!   positions are therefore synthetic: seeded from the `Activated`
+//!   cursor position and accumulated from relative libei motion,
+//!   clamped to the union of the zones. A macro recorded this way
+//!   captures the *gesture*, not a live interaction with the target
+//!   app; that is an inherent limit of the portal, documented in
+//!   the session diagnostic and README.
+//! * Consent is asynchronous and can be denied. Unlike hotkeys
+//!   (queued optimistically), recording start waits for the
+//!   portal's verdict: [`PortalInputCapture::start`] returns `Err`
+//!   on denial/failure so the UI rolls the recording session back
+//!   instead of showing a record strip over a dead capture.
+//!   `persist_mode = 2` + a restore token (0600, like the
+//!   RemoteDesktop one) makes consent a one-time dialog where the
+//!   portal supports it (interface version 2; version 1 sessions
+//!   are immediately started and cannot persist).
+//! * Revocation is respected. If the compositor closes the session
+//!   or emits `Disabled`, that is logged, reflected in
+//!   [`PortalInputCapture::status`], and nothing re-enables or
+//!   re-pops a consent dialog behind the user's back; recording
+//!   must be restarted explicitly.
+//!
+//! `watch_any_input` deliberately does *not* use this path: a
+//! barrier-triggered capture that diverts desktop input is the
+//! wrong semantics for "wait until the user touches something", so
+//! the watch stays X11-only and reports unsupported on
+//! Wayland-native, as before.
+
+use std::collections::HashMap;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+use zbus::blocking::{Connection, MessageIterator};
+use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
+use zbus::MatchRule;
+
+use super::linux::LinuxRecordedEvent;
+use super::linux_wayland::{
+    handle_token, load_restore_token, portal_request, save_restore_token, PortalResult,
+    PORTAL_DEST, PORTAL_PATH,
+};
+use super::linux_wayland_hotkeys::{APP_ID, REGISTRY_IFACE};
+use crate::primitives::MouseEventCodes;
+
+const INPUT_CAPTURE_IFACE: &str = "org.freedesktop.portal.InputCapture";
+const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
+const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
+
+/// `SupportedCapabilities` / `capabilities` bits.
+const CAP_KEYBOARD: u32 = 1;
+const CAP_POINTER: u32 = 2;
+/// `persist_mode`: 2 = permissions persist until revoked.
+const PERSIST_PERSISTENT: u32 = 2;
+
+/// Consent (`Start`) timeout: generous, like the other portal
+/// consent flows; a hung portal must still not wedge recording
+/// start forever.
+const CONSENT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Non-consent portal request timeout.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long establishment waits for the EIS handshake to complete
+/// after `Enable`. The compositor's EIS implementation answers the
+/// handshake promptly on connect; silence means a broken transport,
+/// and reporting recording as started would be a lie.
+const EIS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Lifecycle state of a portal input-capture session, as reported
+/// by [`PortalInputCapture::status`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PortalCaptureState {
+    /// No session (never started, or stopped).
+    #[default]
+    Idle,
+    /// Session creation / consent in flight.
+    Establishing,
+    /// `Enable`d: barriers armed, waiting for the pointer to
+    /// cross a screen edge. No input is captured yet.
+    Enabled,
+    /// `Activated`: the compositor is diverting physical input to
+    /// us and events are flowing.
+    Active,
+    /// The compositor emitted `Disabled`: capture will not resume
+    /// unless recording is restarted (we do not re-enable behind
+    /// the user's back).
+    Disabled,
+    /// The compositor closed the session (revoked).
+    Revoked,
+    /// Establishment or the EIS transport failed; see
+    /// `last_error`.
+    Failed,
+}
+
+/// Snapshot of the capture session for honest status reporting.
+#[derive(Clone, Debug, Default)]
+pub struct PortalCaptureStatus {
+    pub state: PortalCaptureState,
+    /// Capability bits the portal granted (`CAP_KEYBOARD` /
+    /// `CAP_POINTER`); 0 until a session is started.
+    pub capabilities: u32,
+    pub last_error: Option<String>,
+}
+
+type Handler = Arc<dyn Fn(LinuxRecordedEvent) + Send + Sync>;
+
+enum Msg {
+    Stop,
+    Activated {
+        session: String,
+        activation_id: Option<u32>,
+        cursor_position: Option<(f64, f64)>,
+    },
+    Deactivated {
+        session: String,
+    },
+    Disabled {
+        session: String,
+    },
+    ZonesChanged {
+        session: String,
+    },
+    SessionClosed {
+        path: String,
+    },
+    /// The EIS reader thread ended (EOF or transport error).
+    EisEnded(Option<String>),
+}
+
+/// Handle to a portal input-capture session running on its manager
+/// thread. Dropping it stops the session (best-effort `Release` +
+/// `Disable` + `Session.Close`).
+pub struct PortalInputCapture {
+    tx: mpsc::Sender<Msg>,
+    stop_flag: Arc<AtomicBool>,
+    /// Clone of the EIS stream, filled in once `ConnectToEIS`
+    /// returns, so `stop` can wake a reader/handshake blocked on
+    /// it even while the manager thread is still establishing.
+    eis_shutdown: Arc<Mutex<Option<UnixStream>>>,
+    status: Arc<Mutex<PortalCaptureStatus>>,
+    done_rx: mpsc::Receiver<()>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PortalInputCapture {
+    /// Establish a capture session and arm the barriers, blocking
+    /// until the portal's consent verdict is known. `Err` carries
+    /// the denial/failure reason; nothing is captured in that case
+    /// and no session is left behind.
+    pub fn start(handler: Handler, token_path: Option<PathBuf>) -> PortalResult<Self> {
+        Self::start_inner(handler, None, token_path, CONSENT_TIMEOUT)
+    }
+
+    fn start_inner(
+        handler: Handler,
+        address: Option<String>,
+        token_path: Option<PathBuf>,
+        consent_timeout: Duration,
+    ) -> PortalResult<Self> {
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let (verdict_tx, verdict_rx) = mpsc::channel::<PortalResult<()>>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let eis_shutdown = Arc::new(Mutex::new(None));
+        let status = Arc::new(Mutex::new(PortalCaptureStatus {
+            state: PortalCaptureState::Establishing,
+            ..Default::default()
+        }));
+        let manager = Manager {
+            rx,
+            tx: tx.clone(),
+            address,
+            token_path,
+            handler,
+            stop_flag: stop_flag.clone(),
+            eis_shutdown: eis_shutdown.clone(),
+            status: status.clone(),
+            conn: None,
+            session: None,
+            activation_id: None,
+            mapper: Arc::new(Mutex::new(EiMapper::default())),
+            eis_join: None,
+        };
+        let join = std::thread::Builder::new()
+            .name("LinuxPortalInputCapture".into())
+            .spawn(move || {
+                manager.run(verdict_tx);
+                let _ = done_tx.send(());
+            })
+            .map_err(|e| format!("cannot spawn input-capture thread: {e}"))?;
+        let mut this = Self {
+            tx,
+            stop_flag,
+            eis_shutdown,
+            status,
+            done_rx,
+            join: Some(join),
+        };
+        // The manager's own consent timeout bounds this wait; the
+        // extra margin covers the requests around `Start`.
+        match verdict_rx.recv_timeout(consent_timeout + REQUEST_TIMEOUT * 4) {
+            Ok(Ok(())) => Ok(this),
+            Ok(Err(e)) => {
+                this.stop();
+                Err(e)
+            }
+            Err(_) => {
+                // Gave up waiting: flag + Stop make the manager
+                // tear down whatever it eventually establishes
+                // instead of arming a capture nobody owns.
+                this.stop();
+                Err("portal input capture timed out waiting for consent".to_owned())
+            }
+        }
+    }
+
+    pub fn status(&self) -> PortalCaptureStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Release any active capture, disable, and close the session.
+    /// Bounded: if the manager is still stuck in a consent dialog
+    /// the user is ignoring, the thread is detached and tears the
+    /// session down when the dialog resolves or times out — the
+    /// caller (record stop) must not hang on it.
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let _ = self.tx.send(Msg::Stop);
+        if let Some(stream) = self
+            .eis_shutdown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        if self.done_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        } else if let Some(join) = self.join.take() {
+            std::mem::forget(join);
+        }
+    }
+}
+
+impl Drop for PortalInputCapture {
+    fn drop(&mut self) {
+        if self.join.is_some() {
+            self.stop();
+        }
+    }
+}
+
+struct Manager {
+    rx: mpsc::Receiver<Msg>,
+    tx: mpsc::Sender<Msg>,
+    address: Option<String>,
+    token_path: Option<PathBuf>,
+    handler: Handler,
+    stop_flag: Arc<AtomicBool>,
+    eis_shutdown: Arc<Mutex<Option<UnixStream>>>,
+    status: Arc<Mutex<PortalCaptureStatus>>,
+    conn: Option<Connection>,
+    session: Option<OwnedObjectPath>,
+    activation_id: Option<u32>,
+    mapper: Arc<Mutex<EiMapper>>,
+    eis_join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Manager {
+    fn run(mut self, verdict_tx: mpsc::Sender<PortalResult<()>>) {
+        match self.establish() {
+            Ok(()) => {
+                let _ = verdict_tx.send(Ok(()));
+                self.set_state(PortalCaptureState::Enabled);
+                eprintln!(
+                    "openrecorder: Wayland input capture armed via the InputCapture \
+                     portal — push the pointer against any screen edge to start \
+                     capturing; while capture is active the desktop stops receiving \
+                     input (portal limitation), release it with Esc or by stopping \
+                     the recording"
+                );
+            }
+            Err(e) => {
+                self.teardown();
+                self.set_failed(e.clone());
+                let _ = verdict_tx.send(Err(e));
+                return;
+            }
+        }
+        while let Ok(msg) = self.rx.recv() {
+            match msg {
+                Msg::Stop => break,
+                Msg::Activated {
+                    session,
+                    activation_id,
+                    cursor_position,
+                } => {
+                    if !self.is_session(&session) {
+                        continue;
+                    }
+                    self.activation_id = activation_id;
+                    if let Some((x, y)) = cursor_position {
+                        self.mapper
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .seed_cursor(x, y);
+                    }
+                    self.set_state(PortalCaptureState::Active);
+                }
+                Msg::Deactivated { session } => {
+                    if self.is_session(&session)
+                        && self.status().state == PortalCaptureState::Active
+                    {
+                        self.activation_id = None;
+                        self.set_state(PortalCaptureState::Enabled);
+                    }
+                }
+                Msg::Disabled { session } => {
+                    if self.is_session(&session) {
+                        self.activation_id = None;
+                        self.set_state(PortalCaptureState::Disabled);
+                        eprintln!(
+                            "openrecorder: warning: the desktop disabled Wayland \
+                             input capture — recording will capture nothing further; \
+                             stop and restart recording to ask again"
+                        );
+                    }
+                }
+                Msg::ZonesChanged { session } => {
+                    if self.is_session(&session)
+                        && matches!(
+                            self.status().state,
+                            PortalCaptureState::Enabled | PortalCaptureState::Active
+                        )
+                    {
+                        // Zones changed (monitor unplugged...): the
+                        // old barriers are invalid. Re-read zones,
+                        // re-install barriers (which suspends the
+                        // session) and re-Enable.
+                        if let Err(e) = self.install_barriers().and_then(|()| self.enable()) {
+                            self.set_failed(e.clone());
+                            eprintln!(
+                                "openrecorder: warning: Wayland input capture could \
+                                 not re-establish barriers after a zone change ({e}) \
+                                 — recording will capture nothing further"
+                            );
+                        }
+                    }
+                }
+                Msg::SessionClosed { path } => {
+                    if self.is_session(&path) {
+                        self.session = None;
+                        self.activation_id = None;
+                        self.set_state(PortalCaptureState::Revoked);
+                        eprintln!(
+                            "openrecorder: warning: the desktop closed the Wayland \
+                             input-capture session (revoked) — recording will capture \
+                             nothing further; stop and restart recording to ask again"
+                        );
+                        break;
+                    }
+                }
+                Msg::EisEnded(error) => {
+                    if !self.stop_flag.load(Ordering::SeqCst) {
+                        let reason = error.unwrap_or_else(|| "EIS stream closed".to_owned());
+                        self.set_failed(reason.clone());
+                        eprintln!(
+                            "openrecorder: warning: Wayland input capture event \
+                             stream ended ({reason}) — recording will capture \
+                             nothing further"
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+        self.teardown();
+        if self.status().state != PortalCaptureState::Revoked
+            && self.status().state != PortalCaptureState::Failed
+        {
+            self.set_state(PortalCaptureState::Idle);
+        }
+    }
+
+    fn status(&self) -> PortalCaptureStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_state(&self, state: PortalCaptureState) {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).state = state;
+    }
+
+    fn set_failed(&self, error: String) {
+        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        status.state = PortalCaptureState::Failed;
+        status.last_error = Some(error);
+    }
+
+    fn is_session(&self, path: &str) -> bool {
+        self.session.as_ref().is_some_and(|s| s.as_str() == path)
+    }
+
+    fn check_stop(&self) -> PortalResult<()> {
+        if self.stop_flag.load(Ordering::SeqCst) {
+            Err("input capture stopped before it was established".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn connection(&mut self) -> PortalResult<Connection> {
+        if self.conn.is_none() {
+            let conn = match &self.address {
+                Some(address) => zbus::blocking::connection::Builder::address(address.as_str())
+                    .and_then(|b| b.build())
+                    .map_err(|e| format!("session bus unavailable: {e}"))?,
+                None => {
+                    Connection::session().map_err(|e| format!("session bus unavailable: {e}"))?
+                }
+            };
+            // Best-effort app-id claim so the compositor can
+            // persist the capture approval for this app; must
+            // precede other portal requests on this connection.
+            let options: HashMap<&str, Value<'_>> = HashMap::new();
+            let _ = conn.call_method(
+                Some(PORTAL_DEST),
+                PORTAL_PATH,
+                Some(REGISTRY_IFACE),
+                "Register",
+                &(APP_ID, options),
+            );
+            spawn_signal_listeners(&conn, self.tx.clone());
+            self.conn = Some(conn);
+        }
+        Ok(self.conn.as_ref().unwrap().clone())
+    }
+
+    /// Read a `u32` property of the InputCapture interface.
+    fn property_u32(conn: &Connection, name: &str) -> PortalResult<u32> {
+        let reply = conn
+            .call_method(
+                Some(PORTAL_DEST),
+                PORTAL_PATH,
+                Some(PROPERTIES_IFACE),
+                "Get",
+                &(INPUT_CAPTURE_IFACE, name),
+            )
+            .map_err(|e| {
+                format!(
+                    "InputCapture portal unavailable (reading {name}: {e}) — the \
+                     desktop may not implement it (wlroots compositors ship none)"
+                )
+            })?;
+        let value: OwnedValue = reply
+            .body()
+            .deserialize()
+            .map_err(|e| format!("InputCapture {name} reply: {e}"))?;
+        u32::try_from(value).map_err(|e| format!("InputCapture {name} is not a u32: {e}"))
+    }
+
+    fn establish(&mut self) -> PortalResult<()> {
+        let conn = self.connection()?;
+        let version = Self::property_u32(&conn, "version")?;
+        let supported = Self::property_u32(&conn, "SupportedCapabilities")?;
+        let requested = supported & (CAP_KEYBOARD | CAP_POINTER);
+        if requested == 0 {
+            return Err(format!(
+                "InputCapture portal supports neither keyboard nor pointer \
+                 (SupportedCapabilities={supported})"
+            ));
+        }
+
+        let capabilities = if version >= 2 {
+            self.create_session_v2(&conn, requested)?
+        } else {
+            self.create_session_v1(&conn, requested)?
+        };
+        self.check_stop()?;
+        if capabilities & (CAP_KEYBOARD | CAP_POINTER) == 0 {
+            return Err("portal granted neither keyboard nor pointer capture".to_owned());
+        }
+        if capabilities & CAP_KEYBOARD == 0 {
+            eprintln!(
+                "openrecorder: warning: the desktop granted pointer-only Wayland \
+                 input capture — keystrokes will not be recorded"
+            );
+        }
+        if capabilities & CAP_POINTER == 0 {
+            eprintln!(
+                "openrecorder: warning: the desktop granted keyboard-only Wayland \
+                 input capture — mouse events will not be recorded"
+            );
+        }
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capabilities = capabilities;
+
+        // EIS transport must be connected before Enable.
+        let handshake_rx = self.connect_eis(&conn)?;
+        self.check_stop()?;
+        self.install_barriers()?;
+        self.check_stop()?;
+        self.enable()?;
+        // Honest start: the event transport must actually answer.
+        match handshake_rx.recv_timeout(EIS_HANDSHAKE_TIMEOUT) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(format!("EIS handshake failed: {e}")),
+            Err(_) => return Err("EIS handshake timed out".to_owned()),
+        }
+        self.check_stop()
+    }
+
+    /// Interface v2: `CreateSession2` (direct reply) then `Start`
+    /// (consent dialog, restore token). Returns granted
+    /// capabilities.
+    fn create_session_v2(&mut self, conn: &Connection, requested: u32) -> PortalResult<u32> {
+        let session_token = handle_token("capture_session");
+        let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+        options.insert("session_handle_token", Value::from(session_token.as_str()));
+        let reply = conn
+            .call_method(
+                Some(PORTAL_DEST),
+                PORTAL_PATH,
+                Some(INPUT_CAPTURE_IFACE),
+                "CreateSession2",
+                &(options,),
+            )
+            .map_err(|e| format!("portal CreateSession2 call: {e}"))?;
+        let results: HashMap<String, OwnedValue> = reply
+            .body()
+            .deserialize()
+            .map_err(|e| format!("portal CreateSession2 reply: {e}"))?;
+        let session: OwnedObjectPath = results
+            .get("session_handle")
+            .and_then(|v| OwnedObjectPath::try_from(v.clone()).ok())
+            .ok_or("portal CreateSession2 response carried no session_handle")?;
+        self.session = Some(session.clone());
+        self.check_stop()?;
+
+        let token = handle_token("capture_start");
+        let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+        options.insert("handle_token", Value::from(token.as_str()));
+        options.insert("capabilities", Value::from(requested));
+        options.insert("persist_mode", Value::from(PERSIST_PERSISTENT));
+        let restore = self.token_path.as_deref().and_then(load_restore_token);
+        if let Some(restore) = &restore {
+            options.insert("restore_token", Value::from(restore.as_str()));
+        }
+        let results = portal_request(
+            conn,
+            &token,
+            INPUT_CAPTURE_IFACE,
+            "Start",
+            &(session, "", options),
+            CONSENT_TIMEOUT,
+        )?;
+        self.finish_start(results)
+    }
+
+    fn finish_start(&mut self, results: HashMap<String, OwnedValue>) -> PortalResult<u32> {
+        // Persist the (possibly rotated) restore token, 0600: it
+        // is a standing grant to capture input without a dialog.
+        if let (Some(path), Some(token)) = (
+            &self.token_path,
+            results
+                .get("restore_token")
+                .and_then(|v| String::try_from(v.clone()).ok()),
+        ) {
+            save_restore_token(path, &token);
+        }
+        Ok(results
+            .get("capabilities")
+            .and_then(|v| u32::try_from(v.clone()).ok())
+            .unwrap_or(0))
+    }
+
+    /// Interface v1: deprecated `CreateSession` — the session is
+    /// immediately started (consent happens here) and cannot
+    /// persist. Returns granted capabilities.
+    fn create_session_v1(&mut self, conn: &Connection, requested: u32) -> PortalResult<u32> {
+        let token = handle_token("capture_create");
+        let session_token = handle_token("capture_session");
+        let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+        options.insert("handle_token", Value::from(token.as_str()));
+        options.insert("session_handle_token", Value::from(session_token.as_str()));
+        options.insert("capabilities", Value::from(requested));
+        let results = portal_request(
+            conn,
+            &token,
+            INPUT_CAPTURE_IFACE,
+            "CreateSession",
+            &("", options),
+            CONSENT_TIMEOUT,
+        )?;
+        let session: OwnedObjectPath = results
+            .get("session_handle")
+            .and_then(|v| OwnedObjectPath::try_from(v.clone()).ok())
+            .ok_or("portal CreateSession response carried no session_handle")?;
+        self.session = Some(session);
+        Ok(results
+            .get("capabilities")
+            .and_then(|v| u32::try_from(v.clone()).ok())
+            .unwrap_or(0))
+    }
+
+    /// `ConnectToEIS` + spawn the libei reader thread. Returns the
+    /// channel the reader reports its handshake verdict on.
+    fn connect_eis(&mut self, conn: &Connection) -> PortalResult<mpsc::Receiver<PortalResult<()>>> {
+        let session = self.session.clone().ok_or("no capture session")?;
+        let options: HashMap<&str, Value<'_>> = HashMap::new();
+        let reply = conn
+            .call_method(
+                Some(PORTAL_DEST),
+                PORTAL_PATH,
+                Some(INPUT_CAPTURE_IFACE),
+                "ConnectToEIS",
+                &(session, options),
+            )
+            .map_err(|e| format!("portal ConnectToEIS call: {e}"))?;
+        let fd: OwnedFd = reply
+            .body()
+            .deserialize()
+            .map_err(|e| format!("portal ConnectToEIS reply: {e}"))?;
+        let stream = UnixStream::from(std::os::fd::OwnedFd::from(fd));
+        if let Ok(clone) = stream.try_clone() {
+            *self.eis_shutdown.lock().unwrap_or_else(|e| e.into_inner()) = Some(clone);
+        }
+        let (handshake_tx, handshake_rx) = mpsc::channel::<PortalResult<()>>();
+        let handler = self.handler.clone();
+        let mapper = self.mapper.clone();
+        let tx = self.tx.clone();
+        let join = std::thread::Builder::new()
+            .name("LinuxPortalEisReader".into())
+            .spawn(move || eis_reader(stream, handler, mapper, handshake_tx, tx))
+            .map_err(|e| format!("cannot spawn EIS reader thread: {e}"))?;
+        self.eis_join = Some(join);
+        Ok(handshake_rx)
+    }
+
+    /// `GetZones` + `SetPointerBarriers` on every zone edge.
+    fn install_barriers(&mut self) -> PortalResult<()> {
+        let conn = self.connection()?;
+        let session = self.session.clone().ok_or("no capture session")?;
+        let token = handle_token("capture_zones");
+        let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+        options.insert("handle_token", Value::from(token.as_str()));
+        let results = portal_request(
+            &conn,
+            &token,
+            INPUT_CAPTURE_IFACE,
+            "GetZones",
+            &(session.clone(), options),
+            REQUEST_TIMEOUT,
+        )?;
+        let zones: Vec<(u32, u32, i32, i32)> = results
+            .get("zones")
+            .and_then(|v| Vec::<(u32, u32, i32, i32)>::try_from(v.clone()).ok())
+            .unwrap_or_default();
+        let zone_set: u32 = results
+            .get("zone_set")
+            .and_then(|v| u32::try_from(v.clone()).ok())
+            .ok_or("portal GetZones response carried no zone_set")?;
+        let zones: Vec<Zone> = zones
+            .into_iter()
+            .map(|(width, height, x, y)| Zone {
+                x,
+                y,
+                width: width as i32,
+                height: height as i32,
+            })
+            .filter(|z| z.width > 0 && z.height > 0)
+            .collect();
+        if zones.is_empty() {
+            return Err(
+                "portal reported no input zones — no pointer barrier can trigger \
+                 capture"
+                    .to_owned(),
+            );
+        }
+        self.mapper
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_zones(zones.clone());
+
+        let barriers = edge_barriers(&zones);
+        let payload: Vec<HashMap<&str, Value<'_>>> = barriers
+            .iter()
+            .map(|b| {
+                let mut info: HashMap<&str, Value<'_>> = HashMap::new();
+                info.insert("barrier_id", Value::from(b.id));
+                info.insert("position", Value::from(b.position));
+                info
+            })
+            .collect();
+        let token = handle_token("capture_barriers");
+        let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+        options.insert("handle_token", Value::from(token.as_str()));
+        let results = portal_request(
+            &conn,
+            &token,
+            INPUT_CAPTURE_IFACE,
+            "SetPointerBarriers",
+            &(session, options, payload, zone_set),
+            REQUEST_TIMEOUT,
+        )?;
+        let failed: Vec<u32> = results
+            .get("failed_barriers")
+            .and_then(|v| Vec::<u32>::try_from(v.clone()).ok())
+            .unwrap_or_default();
+        if failed.len() >= barriers.len() {
+            return Err("the desktop refused every pointer barrier".to_owned());
+        }
+        if !failed.is_empty() {
+            eprintln!(
+                "openrecorder: warning: the desktop refused {} of {} input-capture \
+                 pointer barriers — capture triggers on the remaining screen edges",
+                failed.len(),
+                barriers.len()
+            );
+        }
+        Ok(())
+    }
+
+    fn enable(&mut self) -> PortalResult<()> {
+        self.session_call("Enable", HashMap::new())
+    }
+
+    fn session_call(
+        &mut self,
+        method: &str,
+        options: HashMap<&str, Value<'_>>,
+    ) -> PortalResult<()> {
+        let conn = self.connection()?;
+        let session = self.session.clone().ok_or("no capture session")?;
+        conn.call_method(
+            Some(PORTAL_DEST),
+            PORTAL_PATH,
+            Some(INPUT_CAPTURE_IFACE),
+            method,
+            &(session, options),
+        )
+        .map(|_| ())
+        .map_err(|e| format!("portal {method}: {e}"))
+    }
+
+    /// Best-effort release/disable/close + EIS reader shutdown.
+    /// Every step is attempted even if an earlier one fails; the
+    /// session dies with the bus connection at process exit at the
+    /// latest.
+    fn teardown(&mut self) {
+        if let Some(session) = self.session.take() {
+            if let Some(conn) = &self.conn {
+                if self.status().state == PortalCaptureState::Active {
+                    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+                    if let Some(id) = self.activation_id {
+                        options.insert("activation_id", Value::from(id));
+                    }
+                    if let Some((x, y)) = self
+                        .mapper
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .cursor()
+                    {
+                        options.insert("cursor_position", Value::from((x, y)));
+                    }
+                    let _ = conn.call_method(
+                        Some(PORTAL_DEST),
+                        PORTAL_PATH,
+                        Some(INPUT_CAPTURE_IFACE),
+                        "Release",
+                        &(session.clone(), options),
+                    );
+                }
+                let options: HashMap<&str, Value<'_>> = HashMap::new();
+                let _ = conn.call_method(
+                    Some(PORTAL_DEST),
+                    PORTAL_PATH,
+                    Some(INPUT_CAPTURE_IFACE),
+                    "Disable",
+                    &(session.clone(), options),
+                );
+                let _ = conn.call_method(
+                    Some(PORTAL_DEST),
+                    session.as_str(),
+                    Some(SESSION_IFACE),
+                    "Close",
+                    &(),
+                );
+            }
+        }
+        self.activation_id = None;
+        if let Some(stream) = self
+            .eis_shutdown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(join) = self.eis_join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// Forward InputCapture + Session.Closed signals into the manager
+/// channel for the life of the connection.
+fn spawn_signal_listeners(conn: &Connection, tx: mpsc::Sender<Msg>) {
+    if let Ok(rule) = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(INPUT_CAPTURE_IFACE)
+        .and_then(|b| b.path(PORTAL_PATH))
+        .map(|b| b.build())
+    {
+        if let Ok(iter) = MessageIterator::for_match_rule(rule, conn, Some(16)) {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                for msg in iter {
+                    let Ok(msg) = msg else { break };
+                    let Some(member) = msg.header().member().map(|m| m.to_string()) else {
+                        continue;
+                    };
+                    let parsed = msg
+                        .body()
+                        .deserialize::<(OwnedObjectPath, HashMap<String, OwnedValue>)>()
+                        .ok();
+                    let Some((session, options)) = parsed else {
+                        continue;
+                    };
+                    let session = session.to_string();
+                    let forwarded = match member.as_str() {
+                        "Activated" => Some(Msg::Activated {
+                            session,
+                            activation_id: options
+                                .get("activation_id")
+                                .and_then(|v| u32::try_from(v.clone()).ok()),
+                            cursor_position: options
+                                .get("cursor_position")
+                                .and_then(|v| <(f64, f64)>::try_from(v.clone()).ok()),
+                        }),
+                        "Deactivated" => Some(Msg::Deactivated { session }),
+                        "Disabled" => Some(Msg::Disabled { session }),
+                        "ZonesChanged" => Some(Msg::ZonesChanged { session }),
+                        _ => None,
+                    };
+                    if let Some(forwarded) = forwarded {
+                        if tx.send(forwarded).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    }
+    if let Ok(rule) = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(SESSION_IFACE)
+        .and_then(|b| b.member("Closed"))
+        .and_then(|b| b.path_namespace("/org/freedesktop/portal/desktop/session"))
+        .map(|b| b.build())
+    {
+        if let Ok(iter) = MessageIterator::for_match_rule(rule, conn, Some(16)) {
+            std::thread::spawn(move || {
+                for msg in iter {
+                    let Ok(msg) = msg else { break };
+                    if let Some(path) = msg.header().path().map(|p| p.to_string()) {
+                        if tx.send(Msg::SessionClosed { path }).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// One screen zone from `GetZones` (`a(uuii)`: width, height,
+/// x/y offset).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Zone {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+struct Barrier {
+    id: u32,
+    position: (i32, i32, i32, i32),
+}
+
+/// Pointer barriers on all four edges of every zone, following the
+/// spec's coordinate examples: top `(x, y)-(x+w-1, y)`, bottom
+/// `(x, y+h)-(x+w-1, y+h)`, left `(x, y)-(x, y+h-1)`, right
+/// `(x+w, y)-(x+w, y+h-1)`. Interior edges of a multi-monitor
+/// layout are refused by the compositor (barriers must sit on the
+/// outside boundary of the zone union) and reported back in
+/// `failed_barriers`; the outer edges still trigger.
+fn edge_barriers(zones: &[Zone]) -> Vec<Barrier> {
+    let mut barriers = Vec::new();
+    let mut id = 0u32;
+    for z in zones {
+        for position in [
+            (z.x, z.y, z.x + z.width - 1, z.y),
+            (z.x, z.y + z.height, z.x + z.width - 1, z.y + z.height),
+            (z.x, z.y, z.x, z.y + z.height - 1),
+            (z.x + z.width, z.y, z.x + z.width, z.y + z.height - 1),
+        ] {
+            id += 1;
+            barriers.push(Barrier { id, position });
+        }
+    }
+    barriers
+}
+
+/// The libei reader thread: handshake as a receiver, bind the
+/// seat capabilities we record, then map events onto
+/// [`LinuxRecordedEvent`]s for the handler. Reports the handshake
+/// verdict once, and `Msg::EisEnded` when the stream ends.
+fn eis_reader(
+    stream: UnixStream,
+    handler: Handler,
+    mapper: Arc<Mutex<EiMapper>>,
+    handshake_tx: mpsc::Sender<PortalResult<()>>,
+    tx: mpsc::Sender<Msg>,
+) {
+    use reis::event::{DeviceCapability, EiEvent};
+    let context = match reis::ei::Context::new(stream) {
+        Ok(context) => context,
+        Err(e) => {
+            let _ = handshake_tx.send(Err(format!("EIS context: {e}")));
+            return;
+        }
+    };
+    let (_connection, events) = match context.handshake_blocking(
+        "OpenMacroRecorder",
+        reis::ei::handshake::ContextType::Receiver,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = handshake_tx.send(Err(e.to_string()));
+            return;
+        }
+    };
+    let _ = handshake_tx.send(Ok(()));
+    let mut end_error = None;
+    for event in events {
+        let event = match event {
+            Ok(event) => event,
+            Err(e) => {
+                end_error = Some(e.to_string());
+                break;
+            }
+        };
+        let input = match &event {
+            EiEvent::SeatAdded(evt) => {
+                evt.seat.bind_capabilities(
+                    DeviceCapability::Pointer
+                        | DeviceCapability::PointerAbsolute
+                        | DeviceCapability::Keyboard
+                        | DeviceCapability::Scroll
+                        | DeviceCapability::Button,
+                );
+                let _ = context.flush();
+                continue;
+            }
+            EiEvent::KeyboardKey(evt) => EiInput::Key {
+                evdev: evt.key,
+                down: evt.state == reis::ei::keyboard::KeyState::Press,
+            },
+            EiEvent::PointerMotion(evt) => EiInput::RelMotion {
+                dx: evt.dx,
+                dy: evt.dy,
+            },
+            EiEvent::PointerMotionAbsolute(evt) => EiInput::AbsMotion {
+                x: evt.dx_absolute,
+                y: evt.dy_absolute,
+            },
+            EiEvent::Button(evt) => EiInput::Button {
+                button: evt.button,
+                down: evt.state == reis::ei::button::ButtonState::Press,
+            },
+            EiEvent::ScrollDiscrete(evt) => EiInput::ScrollDiscrete {
+                dx: evt.discrete_dx,
+                dy: evt.discrete_dy,
+            },
+            EiEvent::ScrollDelta(evt) => EiInput::ScrollDelta {
+                dx: evt.dx,
+                dy: evt.dy,
+            },
+            _ => continue,
+        };
+        let recorded = mapper.lock().unwrap_or_else(|e| e.into_inner()).map(input);
+        for ev in recorded {
+            // Contain handler panics: this thread must survive a
+            // bad consumer, like the X11 capture loop.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(ev)));
+        }
+    }
+    let _ = tx.send(Msg::EisEnded(end_error));
+}
+
+/// One libei input event, reduced to what recording maps. Split
+/// from the `reis` event types so the mapping is unit-testable
+/// without a live EIS server.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EiInput {
+    Key {
+        evdev: u32,
+        down: bool,
+    },
+    RelMotion {
+        dx: f32,
+        dy: f32,
+    },
+    AbsMotion {
+        x: f32,
+        y: f32,
+    },
+    Button {
+        button: u32,
+        down: bool,
+    },
+    /// Discrete scroll in fractions/multiples of 120 per wheel
+    /// click; positive dy = down, positive dx = right (libinput
+    /// convention).
+    ScrollDiscrete {
+        dx: i32,
+        dy: i32,
+    },
+    /// Smooth scroll in logical pixels, same sign convention.
+    ScrollDelta {
+        dx: f32,
+        dy: f32,
+    },
+}
+
+/// Logical pixels of smooth scroll per wheel notch (the
+/// libinput/Wayland convention for a wheel detent). Smooth deltas
+/// accumulate against this before a notch is recorded, mirroring
+/// how X11 turns touchpad scroll into wheel button events.
+const SCROLL_DELTA_PER_NOTCH: f32 = 15.0;
+
+/// Stateful libei -> recorded-event mapping: synthetic cursor
+/// position (seeded at `Activated`, accumulated from relative
+/// motion, clamped to the zone union), smooth-scroll accumulation.
+#[derive(Default)]
+struct EiMapper {
+    zones: Vec<Zone>,
+    cursor: Option<(f32, f32)>,
+    scroll_acc_x: f32,
+    scroll_acc_y: f32,
+}
+
+impl EiMapper {
+    fn set_zones(&mut self, zones: Vec<Zone>) {
+        self.zones = zones;
+    }
+
+    fn seed_cursor(&mut self, x: f64, y: f64) {
+        self.cursor = Some(self.clamp(x as f32, y as f32));
+    }
+
+    fn cursor(&self) -> Option<(f64, f64)> {
+        self.cursor.map(|(x, y)| (f64::from(x), f64::from(y)))
+    }
+
+    fn clamp(&self, x: f32, y: f32) -> (f32, f32) {
+        if self.zones.is_empty() {
+            return (x, y);
+        }
+        let min_x = self.zones.iter().map(|z| z.x).min().unwrap() as f32;
+        let min_y = self.zones.iter().map(|z| z.y).min().unwrap() as f32;
+        let max_x = self.zones.iter().map(|z| z.x + z.width - 1).max().unwrap() as f32;
+        let max_y = self.zones.iter().map(|z| z.y + z.height - 1).max().unwrap() as f32;
+        (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+    }
+
+    fn cursor_i32(&mut self) -> (i32, i32) {
+        let (x, y) = *self.cursor.get_or_insert_with(|| {
+            // No Activated seed yet (keyboard-first capture):
+            // start from the first zone's origin rather than
+            // inventing a position elsewhere.
+            self.zones
+                .first()
+                .map(|z| (z.x as f32, z.y as f32))
+                .unwrap_or((0.0, 0.0))
+        });
+        (x.round() as i32, y.round() as i32)
+    }
+
+    fn map(&mut self, input: EiInput) -> Vec<LinuxRecordedEvent> {
+        match input {
+            EiInput::Key { evdev, down } => evdev_to_vk(evdev)
+                .map(|vk| vec![LinuxRecordedEvent::Key { vk, down }])
+                .unwrap_or_default(),
+            EiInput::RelMotion { dx, dy } => {
+                let (x, y) = self.cursor_i32();
+                let next = self.clamp(x as f32 + dx, y as f32 + dy);
+                self.cursor = Some(next);
+                vec![LinuxRecordedEvent::MouseMove {
+                    x: next.0.round() as i32,
+                    y: next.1.round() as i32,
+                }]
+            }
+            EiInput::AbsMotion { x, y } => {
+                let next = self.clamp(x, y);
+                self.cursor = Some(next);
+                vec![LinuxRecordedEvent::MouseMove {
+                    x: next.0.round() as i32,
+                    y: next.1.round() as i32,
+                }]
+            }
+            EiInput::Button { button, down } => {
+                let (x, y) = self.cursor_i32();
+                evdev_button_event(button, down, x, y).into_iter().collect()
+            }
+            EiInput::ScrollDiscrete { dx, dy } => {
+                let (x, y) = self.cursor_i32();
+                let mut out = Vec::new();
+                if dy != 0 {
+                    out.push(LinuxRecordedEvent::Scroll {
+                        // Recorded delta is WHEEL_DELTA-signed:
+                        // +120 = up; libei dy positive = down.
+                        delta: -dy,
+                        horizontal: false,
+                        x,
+                        y,
+                    });
+                }
+                if dx != 0 {
+                    out.push(LinuxRecordedEvent::Scroll {
+                        delta: dx,
+                        horizontal: true,
+                        x,
+                        y,
+                    });
+                }
+                out
+            }
+            EiInput::ScrollDelta { dx, dy } => {
+                let (x, y) = self.cursor_i32();
+                self.scroll_acc_x += dx;
+                self.scroll_acc_y += dy;
+                let mut out = Vec::new();
+                while self.scroll_acc_y.abs() >= SCROLL_DELTA_PER_NOTCH {
+                    let notch = self.scroll_acc_y.signum();
+                    self.scroll_acc_y -= notch * SCROLL_DELTA_PER_NOTCH;
+                    out.push(LinuxRecordedEvent::Scroll {
+                        delta: if notch > 0.0 { -120 } else { 120 },
+                        horizontal: false,
+                        x,
+                        y,
+                    });
+                }
+                while self.scroll_acc_x.abs() >= SCROLL_DELTA_PER_NOTCH {
+                    let notch = self.scroll_acc_x.signum();
+                    self.scroll_acc_x -= notch * SCROLL_DELTA_PER_NOTCH;
+                    out.push(LinuxRecordedEvent::Scroll {
+                        delta: if notch > 0.0 { 120 } else { -120 },
+                        horizontal: true,
+                        x,
+                        y,
+                    });
+                }
+                out
+            }
+        }
+    }
+}
+
+/// evdev button code -> recorded event shape, mirroring the X11
+/// `linux_button_event` choices (side/extra buttons record as the
+/// inert `WM_XBUTTON*` codes 523/524).
+fn evdev_button_event(button: u32, down: bool, x: i32, y: i32) -> Option<LinuxRecordedEvent> {
+    use MouseEventCodes as C;
+    let code = match (button, down) {
+        (0x110, true) => C::LeftButtonDown, // BTN_LEFT
+        (0x110, false) => C::LeftButtonUp,
+        (0x111, true) => C::RightButtonDown, // BTN_RIGHT
+        (0x111, false) => C::RightButtonUp,
+        (0x112, true) => C::MiddleButtonDown, // BTN_MIDDLE
+        (0x112, false) => C::MiddleButtonUp,
+        (0x113, true) | (0x114, true) => C::Other(523), // BTN_SIDE / BTN_EXTRA
+        (0x113, false) | (0x114, false) => C::Other(524),
+        _ => return None,
+    };
+    Some(LinuxRecordedEvent::MouseButton { code, x, y })
+}
+
+/// evdev key code (`KEY_*` in `input-event-codes.h`, what libei
+/// keyboard events carry) -> Windows VK code, aligned with the
+/// X11 backend's `keysym_to_vk` coverage. The physical key is what
+/// Windows records, so layout-dependent identity is deliberately
+/// not consulted.
+fn evdev_to_vk(code: u32) -> Option<i32> {
+    Some(match code {
+        1 => 0x1B,                               // KEY_ESC
+        2..=10 => 0x31 + (code - 2) as i32,      // KEY_1..KEY_9
+        11 => 0x30,                              // KEY_0
+        12 => 0xBD,                              // KEY_MINUS
+        13 => 0xBB,                              // KEY_EQUAL
+        14 => 0x08,                              // KEY_BACKSPACE
+        15 => 0x09,                              // KEY_TAB
+        16 => 0x51,                              // KEY_Q
+        17 => 0x57,                              // KEY_W
+        18 => 0x45,                              // KEY_E
+        19 => 0x52,                              // KEY_R
+        20 => 0x54,                              // KEY_T
+        21 => 0x59,                              // KEY_Y
+        22 => 0x55,                              // KEY_U
+        23 => 0x49,                              // KEY_I
+        24 => 0x4F,                              // KEY_O
+        25 => 0x50,                              // KEY_P
+        26 => 0xDB,                              // KEY_LEFTBRACE
+        27 => 0xDD,                              // KEY_RIGHTBRACE
+        28 => 0x0D,                              // KEY_ENTER
+        29 => 0xA2,                              // KEY_LEFTCTRL
+        30 => 0x41,                              // KEY_A
+        31 => 0x53,                              // KEY_S
+        32 => 0x44,                              // KEY_D
+        33 => 0x46,                              // KEY_F
+        34 => 0x47,                              // KEY_G
+        35 => 0x48,                              // KEY_H
+        36 => 0x4A,                              // KEY_J
+        37 => 0x4B,                              // KEY_K
+        38 => 0x4C,                              // KEY_L
+        39 => 0xBA,                              // KEY_SEMICOLON
+        40 => 0xDE,                              // KEY_APOSTROPHE
+        41 => 0xC0,                              // KEY_GRAVE
+        42 => 0xA0,                              // KEY_LEFTSHIFT
+        43 => 0xDC,                              // KEY_BACKSLASH
+        44 => 0x5A,                              // KEY_Z
+        45 => 0x58,                              // KEY_X
+        46 => 0x43,                              // KEY_C
+        47 => 0x56,                              // KEY_V
+        48 => 0x42,                              // KEY_B
+        49 => 0x4E,                              // KEY_N
+        50 => 0x4D,                              // KEY_M
+        51 => 0xBC,                              // KEY_COMMA
+        52 => 0xBE,                              // KEY_DOT
+        53 => 0xBF,                              // KEY_SLASH
+        54 => 0xA1,                              // KEY_RIGHTSHIFT
+        55 => 0x6A,                              // KEY_KPASTERISK
+        56 => 0xA4,                              // KEY_LEFTALT
+        57 => 0x20,                              // KEY_SPACE
+        58 => 0x14,                              // KEY_CAPSLOCK
+        59..=68 => 0x70 + (code - 59) as i32,    // KEY_F1..KEY_F10
+        69 => 0x90,                              // KEY_NUMLOCK
+        70 => 0x91,                              // KEY_SCROLLLOCK
+        71 => 0x67,                              // KEY_KP7
+        72 => 0x68,                              // KEY_KP8
+        73 => 0x69,                              // KEY_KP9
+        74 => 0x6D,                              // KEY_KPMINUS
+        75 => 0x64,                              // KEY_KP4
+        76 => 0x65,                              // KEY_KP5
+        77 => 0x66,                              // KEY_KP6
+        78 => 0x6B,                              // KEY_KPPLUS
+        79 => 0x61,                              // KEY_KP1
+        80 => 0x62,                              // KEY_KP2
+        81 => 0x63,                              // KEY_KP3
+        82 => 0x60,                              // KEY_KP0
+        83 => 0x6E,                              // KEY_KPDOT
+        87 => 0x7A,                              // KEY_F11
+        88 => 0x7B,                              // KEY_F12
+        96 => 0x0D,                              // KEY_KPENTER
+        97 => 0xA3,                              // KEY_RIGHTCTRL
+        98 => 0x6F,                              // KEY_KPSLASH
+        99 => 0x2C,                              // KEY_SYSRQ (Print Screen)
+        100 => 0xA5,                             // KEY_RIGHTALT
+        102 => 0x24,                             // KEY_HOME
+        103 => 0x26,                             // KEY_UP
+        104 => 0x21,                             // KEY_PAGEUP
+        105 => 0x25,                             // KEY_LEFT
+        106 => 0x27,                             // KEY_RIGHT
+        107 => 0x23,                             // KEY_END
+        108 => 0x28,                             // KEY_DOWN
+        109 => 0x22,                             // KEY_PAGEDOWN
+        110 => 0x2D,                             // KEY_INSERT
+        111 => 0x2E,                             // KEY_DELETE
+        113 => 0xAD,                             // KEY_MUTE
+        114 => 0xAE,                             // KEY_VOLUMEDOWN
+        115 => 0xAF,                             // KEY_VOLUMEUP
+        119 => 0x13,                             // KEY_PAUSE
+        121 => 0x6C,                             // KEY_KPCOMMA -> VK_SEPARATOR
+        125 => 0x5B,                             // KEY_LEFTMETA
+        126 => 0x5C,                             // KEY_RIGHTMETA
+        127 => 0x5D,                             // KEY_COMPOSE (Menu)
+        139 => 0x5D,                             // KEY_MENU
+        163 => 0xB0,                             // KEY_NEXTSONG
+        164 => 0xB3,                             // KEY_PLAYPAUSE
+        165 => 0xB1,                             // KEY_PREVIOUSSONG
+        166 => 0xB2,                             // KEY_STOPCD
+        183..=194 => 0x7C + (code - 183) as i32, // KEY_F13..KEY_F24
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evdev_keys_map_to_vk() {
+        assert_eq!(evdev_to_vk(1), Some(0x1B)); // Esc
+        assert_eq!(evdev_to_vk(30), Some(0x41)); // A
+        assert_eq!(evdev_to_vk(2), Some(0x31)); // 1
+        assert_eq!(evdev_to_vk(11), Some(0x30)); // 0
+        assert_eq!(evdev_to_vk(57), Some(0x20)); // Space
+        assert_eq!(evdev_to_vk(59), Some(0x70)); // F1
+        assert_eq!(evdev_to_vk(68), Some(0x79)); // F10
+        assert_eq!(evdev_to_vk(87), Some(0x7A)); // F11
+        assert_eq!(evdev_to_vk(183), Some(0x7C)); // F13
+        assert_eq!(evdev_to_vk(194), Some(0x87)); // F24
+        assert_eq!(evdev_to_vk(29), Some(0xA2)); // LeftCtrl
+        assert_eq!(evdev_to_vk(97), Some(0xA3)); // RightCtrl
+        assert_eq!(evdev_to_vk(125), Some(0x5B)); // LeftMeta
+        assert_eq!(evdev_to_vk(71), Some(0x67)); // KP7
+        assert_eq!(evdev_to_vk(0), None);
+        assert_eq!(evdev_to_vk(0x2C0), None); // BTN_* range is not a key
+    }
+
+    #[test]
+    fn edge_barriers_follow_spec_coordinates() {
+        let zones = [
+            Zone {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            Zone {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+        let barriers = edge_barriers(&zones);
+        assert_eq!(barriers.len(), 8);
+        // Spec examples for the left screen of a dual setup.
+        assert_eq!(barriers[0].position, (0, 0, 1919, 0)); // top
+        assert_eq!(barriers[1].position, (0, 1080, 1919, 1080)); // bottom
+        assert_eq!(barriers[2].position, (0, 0, 0, 1079)); // left
+        assert_eq!(barriers[3].position, (1920, 0, 1920, 1079)); // interior
+        assert_eq!(barriers[7].position, (3840, 0, 3840, 1079)); // right edge
+        assert!(barriers.iter().all(|b| b.id != 0));
+        let ids: Vec<u32> = barriers.iter().map(|b| b.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn mapper_accumulates_and_clamps_cursor() {
+        let mut mapper = EiMapper::default();
+        mapper.set_zones(vec![Zone {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }]);
+        // Activated seeds just outside the right edge; clamped in.
+        mapper.seed_cursor(1950.0, 540.0);
+        assert_eq!(mapper.cursor(), Some((1919.0, 540.0)));
+        let out = mapper.map(EiInput::RelMotion {
+            dx: -100.0,
+            dy: 10.0,
+        });
+        assert_eq!(out, vec![LinuxRecordedEvent::MouseMove { x: 1819, y: 550 }]);
+        // Button lands at the synthetic cursor.
+        let out = mapper.map(EiInput::Button {
+            button: 0x110,
+            down: true,
+        });
+        assert_eq!(
+            out,
+            vec![LinuxRecordedEvent::MouseButton {
+                code: MouseEventCodes::LeftButtonDown,
+                x: 1819,
+                y: 550
+            }]
+        );
+        // Absolute motion clamps to the zone union too.
+        let out = mapper.map(EiInput::AbsMotion { x: -5.0, y: 9999.0 });
+        assert_eq!(out, vec![LinuxRecordedEvent::MouseMove { x: 0, y: 1079 }]);
+    }
+
+    #[test]
+    fn mapper_scroll_signs_and_accumulation() {
+        let mut mapper = EiMapper::default();
+        mapper.set_zones(vec![Zone {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        }]);
+        mapper.seed_cursor(10.0, 10.0);
+        // Discrete: dy +120 (down) records WHEEL_DELTA -120.
+        assert_eq!(
+            mapper.map(EiInput::ScrollDiscrete { dx: 0, dy: 120 }),
+            vec![LinuxRecordedEvent::Scroll {
+                delta: -120,
+                horizontal: false,
+                x: 10,
+                y: 10
+            }]
+        );
+        assert_eq!(
+            mapper.map(EiInput::ScrollDiscrete { dx: -120, dy: 0 }),
+            vec![LinuxRecordedEvent::Scroll {
+                delta: -120,
+                horizontal: true,
+                x: 10,
+                y: 10
+            }]
+        );
+        // Smooth deltas accumulate to a notch at 15 logical px.
+        assert!(mapper
+            .map(EiInput::ScrollDelta { dx: 0.0, dy: 7.0 })
+            .is_empty());
+        assert_eq!(
+            mapper.map(EiInput::ScrollDelta { dx: 0.0, dy: 9.0 }),
+            vec![LinuxRecordedEvent::Scroll {
+                delta: -120,
+                horizontal: false,
+                x: 10,
+                y: 10
+            }]
+        );
+        // Remainder carries; reversing direction unwinds it first.
+        assert!(mapper
+            .map(EiInput::ScrollDelta { dx: 0.0, dy: -1.0 })
+            .is_empty());
+        assert_eq!(
+            mapper.map(EiInput::ScrollDelta { dx: 0.0, dy: -15.0 }),
+            vec![LinuxRecordedEvent::Scroll {
+                delta: 120,
+                horizontal: false,
+                x: 10,
+                y: 10
+            }]
+        );
+    }
+
+    // ---- fake portal + fake EIS over a private bus --------------
+    //
+    // No compositor/portal exists on the CI VM, so the protocol is
+    // verified against a stub implementing the documented
+    // InputCapture v2 contract (CreateSession2 direct reply, Start
+    // consent via Request::Response, ConnectToEIS fd, GetZones,
+    // SetPointerBarriers, Enable/Disable/Release, Activated/
+    // Disabled/ZonesChanged, Session.Close) with a real libei
+    // server (`reis` eis side) behind the fd, so the EI handshake
+    // and event mapping run over the actual wire protocol.
+    // Real-compositor consent behaviour stays a DOC-20 item.
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Clone, Default)]
+    struct FakeLog(Arc<Mutex<Vec<String>>>);
+
+    impl FakeLog {
+        fn push(&self, entry: String) {
+            self.0.lock().unwrap().push(entry);
+        }
+        fn entries(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+        fn wait_for(&self, what: &str, pred: impl Fn(&[String]) -> bool) -> Vec<String> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let entries = self.entries();
+                if pred(&entries) {
+                    return entries;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {what}; log: {entries:?}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum FakeMode {
+        Grant,
+        Deny,
+    }
+
+    enum EisCmd {
+        Key(u32, bool),
+        Motion(f32, f32),
+        Button(u32, bool),
+        ScrollDiscrete(i32, i32),
+    }
+
+    type EisCmdTx = Arc<Mutex<Option<mpsc::Sender<EisCmd>>>>;
+
+    fn fake_request_path(
+        header: &zbus::message::Header<'_>,
+        options: &HashMap<String, OwnedValue>,
+    ) -> (String, String) {
+        let sender = header.sender().map(|s| s.to_string()).unwrap_or_default();
+        let token = options
+            .get("handle_token")
+            .and_then(|v| String::try_from(v.clone()).ok())
+            .unwrap_or_else(|| "notoken".to_owned());
+        let escaped = sender.trim_start_matches(':').replace('.', "_");
+        (
+            sender,
+            format!("/org/freedesktop/portal/desktop/request/{escaped}/{token}"),
+        )
+    }
+
+    async fn fake_respond(
+        conn: &zbus::Connection,
+        sender: &str,
+        path: &str,
+        code: u32,
+        results: HashMap<String, OwnedValue>,
+    ) {
+        let _ = conn
+            .emit_signal(
+                Some(sender),
+                path,
+                "org.freedesktop.portal.Request",
+                "Response",
+                &(code, results),
+            )
+            .await;
+    }
+
+    struct FakeSession(FakeLog);
+
+    #[zbus::interface(name = "org.freedesktop.portal.Session")]
+    impl FakeSession {
+        async fn close(
+            &self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] conn: &zbus::Connection,
+        ) {
+            let path = header.path().map(|p| p.to_string()).unwrap_or_default();
+            self.0.push(format!("Close {path}"));
+            let _ = conn
+                .emit_signal(None::<&str>, path.as_str(), SESSION_IFACE, "Closed", &())
+                .await;
+        }
+    }
+
+    struct FakeRegistry(FakeLog);
+
+    #[zbus::interface(name = "org.freedesktop.host.portal.Registry")]
+    impl FakeRegistry {
+        fn register(&self, app_id: String, _options: HashMap<String, OwnedValue>) {
+            self.0.push(format!("RegistryRegister {app_id}"));
+        }
+    }
+
+    struct FakeInputCapture {
+        log: FakeLog,
+        mode: Arc<Mutex<FakeMode>>,
+        eis_cmd: EisCmdTx,
+        starts: Arc<AtomicUsize>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.portal.InputCapture")]
+    impl FakeInputCapture {
+        #[zbus(name = "version", property)]
+        fn version(&self) -> u32 {
+            2
+        }
+
+        #[zbus(property)]
+        fn supported_capabilities(&self) -> u32 {
+            CAP_KEYBOARD | CAP_POINTER
+        }
+
+        async fn create_session2(
+            &self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] conn: &zbus::Connection,
+            options: HashMap<String, OwnedValue>,
+        ) -> HashMap<String, OwnedValue> {
+            let sender = header.sender().map(|s| s.to_string()).unwrap_or_default();
+            let session_token = options
+                .get("session_handle_token")
+                .and_then(|v| String::try_from(v.clone()).ok())
+                .unwrap_or_else(|| "session".to_owned());
+            let session = format!(
+                "/org/freedesktop/portal/desktop/session/{}/{session_token}",
+                sender.trim_start_matches(':').replace('.', "_")
+            );
+            let _ = conn
+                .object_server()
+                .at(session.as_str(), FakeSession(self.log.clone()))
+                .await;
+            self.log.push(format!("CreateSession2 {session}"));
+            let mut results: HashMap<String, OwnedValue> = HashMap::new();
+            results.insert(
+                "session_handle".to_owned(),
+                OwnedValue::try_from(Value::from(
+                    OwnedObjectPath::try_from(session.as_str()).unwrap(),
+                ))
+                .unwrap(),
+            );
+            results
+        }
+
+        async fn start(
+            &self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] conn: &zbus::Connection,
+            session: OwnedObjectPath,
+            _parent: String,
+            options: HashMap<String, OwnedValue>,
+        ) -> OwnedObjectPath {
+            let (sender, path) = fake_request_path(&header, &options);
+            let caps = options
+                .get("capabilities")
+                .and_then(|v| u32::try_from(v.clone()).ok())
+                .unwrap_or(0);
+            let persist = options
+                .get("persist_mode")
+                .and_then(|v| u32::try_from(v.clone()).ok())
+                .unwrap_or(0);
+            let restore = if options.contains_key("restore_token") {
+                "present"
+            } else {
+                "none"
+            };
+            self.log.push(format!(
+                "Start {session} caps={caps} persist={persist} restore={restore}"
+            ));
+            if *self.mode.lock().unwrap() == FakeMode::Deny {
+                fake_respond(conn, &sender, &path, 1, HashMap::new()).await;
+                return OwnedObjectPath::try_from(path.as_str()).unwrap();
+            }
+            let n = self.starts.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut results: HashMap<String, OwnedValue> = HashMap::new();
+            results.insert(
+                "capabilities".to_owned(),
+                OwnedValue::try_from(Value::from(CAP_KEYBOARD | CAP_POINTER)).unwrap(),
+            );
+            results.insert(
+                "restore_token".to_owned(),
+                OwnedValue::try_from(Value::from(format!("fake-restore-token-{n}"))).unwrap(),
+            );
+            fake_respond(conn, &sender, &path, 0, results).await;
+            OwnedObjectPath::try_from(path.as_str()).unwrap()
+        }
+
+        #[zbus(name = "ConnectToEIS")]
+        fn connect_to_eis(
+            &self,
+            session: OwnedObjectPath,
+            _options: HashMap<String, OwnedValue>,
+        ) -> OwnedFd {
+            self.log.push(format!("ConnectToEIS {session}"));
+            let (client, server) = UnixStream::pair().unwrap();
+            let (cmd_tx, cmd_rx) = mpsc::channel::<EisCmd>();
+            *self.eis_cmd.lock().unwrap() = Some(cmd_tx);
+            std::thread::spawn(move || fake_eis_server(server, cmd_rx));
+            OwnedFd::from(std::os::fd::OwnedFd::from(client))
+        }
+
+        async fn get_zones(
+            &self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] conn: &zbus::Connection,
+            session: OwnedObjectPath,
+            options: HashMap<String, OwnedValue>,
+        ) -> OwnedObjectPath {
+            let (sender, path) = fake_request_path(&header, &options);
+            self.log.push(format!("GetZones {session}"));
+            let mut results: HashMap<String, OwnedValue> = HashMap::new();
+            results.insert(
+                "zones".to_owned(),
+                OwnedValue::try_from(Value::from(vec![(1920u32, 1080u32, 0i32, 0i32)])).unwrap(),
+            );
+            results.insert(
+                "zone_set".to_owned(),
+                OwnedValue::try_from(Value::from(7u32)).unwrap(),
+            );
+            fake_respond(conn, &sender, &path, 0, results).await;
+            OwnedObjectPath::try_from(path.as_str()).unwrap()
+        }
+
+        async fn set_pointer_barriers(
+            &self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] conn: &zbus::Connection,
+            session: OwnedObjectPath,
+            options: HashMap<String, OwnedValue>,
+            barriers: Vec<HashMap<String, OwnedValue>>,
+            zone_set: u32,
+        ) -> OwnedObjectPath {
+            let (sender, path) = fake_request_path(&header, &options);
+            let positions: Vec<String> = barriers
+                .iter()
+                .map(|b| {
+                    let (x1, y1, x2, y2) = b
+                        .get("position")
+                        .and_then(|v| <(i32, i32, i32, i32)>::try_from(v.clone()).ok())
+                        .unwrap_or_default();
+                    format!("({x1},{y1},{x2},{y2})")
+                })
+                .collect();
+            self.log.push(format!(
+                "SetPointerBarriers {session} zone_set={zone_set} {}",
+                positions.join(" ")
+            ));
+            let mut results: HashMap<String, OwnedValue> = HashMap::new();
+            results.insert(
+                "failed_barriers".to_owned(),
+                OwnedValue::try_from(Value::from(Vec::<u32>::new())).unwrap(),
+            );
+            fake_respond(conn, &sender, &path, 0, results).await;
+            OwnedObjectPath::try_from(path.as_str()).unwrap()
+        }
+
+        fn enable(&self, session: OwnedObjectPath, _options: HashMap<String, OwnedValue>) {
+            self.log.push(format!("Enable {session}"));
+        }
+
+        fn disable(&self, session: OwnedObjectPath, _options: HashMap<String, OwnedValue>) {
+            self.log.push(format!("Disable {session}"));
+        }
+
+        fn release(&self, session: OwnedObjectPath, options: HashMap<String, OwnedValue>) {
+            let activation = options
+                .get("activation_id")
+                .and_then(|v| u32::try_from(v.clone()).ok());
+            self.log
+                .push(format!("Release {session} activation={activation:?}"));
+        }
+
+        /// Test-only: emit a capture signal as the compositor
+        /// would.
+        async fn test_emit(
+            &self,
+            #[zbus(connection)] conn: &zbus::Connection,
+            session: String,
+            member: String,
+        ) {
+            let session_path = OwnedObjectPath::try_from(session.as_str()).unwrap();
+            let mut options: HashMap<String, OwnedValue> = HashMap::new();
+            if member == "Activated" {
+                options.insert(
+                    "activation_id".to_owned(),
+                    OwnedValue::try_from(Value::from(42u32)).unwrap(),
+                );
+                options.insert(
+                    "cursor_position".to_owned(),
+                    OwnedValue::try_from(Value::from((1919.0f64, 540.0f64))).unwrap(),
+                );
+                options.insert(
+                    "barrier_id".to_owned(),
+                    OwnedValue::try_from(Value::from(4u32)).unwrap(),
+                );
+            }
+            let _ = conn
+                .emit_signal(
+                    None::<&str>,
+                    PORTAL_PATH,
+                    INPUT_CAPTURE_IFACE,
+                    member.as_str(),
+                    &(session_path, options),
+                )
+                .await;
+        }
+
+        /// Test-only: close the session from the compositor side
+        /// (revocation).
+        async fn test_revoke(&self, #[zbus(connection)] conn: &zbus::Connection, session: String) {
+            let _ = conn
+                .emit_signal(None::<&str>, session.as_str(), SESSION_IFACE, "Closed", &())
+                .await;
+        }
+    }
+
+    /// Minimal libei server: handshake, one seat, one device with
+    /// keyboard/pointer/button/scroll, events on test command.
+    fn fake_eis_server(stream: UnixStream, cmd_rx: mpsc::Receiver<EisCmd>) {
+        use reis::event::DeviceCapability;
+        use std::os::fd::AsRawFd;
+        let context = reis::eis::Context::new(stream).unwrap();
+        let mut handshaker = reis::handshake::EisHandshaker::new(&context, 1);
+        let resp = loop {
+            if !poll_readable(context.as_raw_fd()) {
+                return;
+            }
+            if context.read().is_err() {
+                return;
+            }
+            let mut done = None;
+            while let Some(result) = context.pending_request() {
+                let reis::PendingRequestResult::Request(request) = result else {
+                    return;
+                };
+                match handshaker.handle_request(request) {
+                    Ok(Some(resp)) => done = Some(resp),
+                    Ok(None) => {}
+                    Err(_) => return,
+                }
+            }
+            if let Some(resp) = done {
+                break resp;
+            }
+        };
+        let mut converter = reis::request::EisRequestConverter::new(&context, resp, 1);
+        let connection = converter.handle().clone();
+        let _seat = connection.add_seat(
+            Some("default"),
+            DeviceCapability::Pointer
+                | DeviceCapability::PointerAbsolute
+                | DeviceCapability::Keyboard
+                | DeviceCapability::Scroll
+                | DeviceCapability::Button,
+        );
+        let _ = connection.flush();
+        let mut device: Option<reis::request::Device> = None;
+        loop {
+            // Drain client requests (seat bind etc.).
+            if poll_readable_timeout(context.as_raw_fd(), 10) {
+                match context.read() {
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
+                while let Some(result) = context.pending_request() {
+                    let reis::PendingRequestResult::Request(request) = result else {
+                        return;
+                    };
+                    if converter.handle_request(request).is_err() {
+                        return;
+                    }
+                }
+                while let Some(request) = converter.next_request() {
+                    if let reis::request::EisRequest::Bind(bind) = request {
+                        if device.is_none() {
+                            let dev = bind.seat.add_device(
+                                Some("fake"),
+                                reis::eis::device::DeviceType::Virtual,
+                                DeviceCapability::Pointer
+                                    | DeviceCapability::PointerAbsolute
+                                    | DeviceCapability::Keyboard
+                                    | DeviceCapability::Scroll
+                                    | DeviceCapability::Button,
+                                |_| {},
+                            );
+                            dev.resumed();
+                            dev.start_emulating(1);
+                            device = Some(dev);
+                        }
+                    }
+                }
+                let _ = connection.flush();
+            }
+            match cmd_rx.try_recv() {
+                Ok(cmd) => {
+                    let Some(dev) = &device else { continue };
+                    match cmd {
+                        EisCmd::Key(code, down) => {
+                            if let Some(kb) = dev.interface::<reis::eis::Keyboard>() {
+                                kb.key(
+                                    code,
+                                    if down {
+                                        reis::eis::keyboard::KeyState::Press
+                                    } else {
+                                        reis::eis::keyboard::KeyState::Released
+                                    },
+                                );
+                            }
+                        }
+                        EisCmd::Motion(dx, dy) => {
+                            if let Some(ptr) = dev.interface::<reis::eis::Pointer>() {
+                                ptr.motion_relative(dx, dy);
+                            }
+                        }
+                        EisCmd::Button(button, down) => {
+                            if let Some(btn) = dev.interface::<reis::eis::Button>() {
+                                btn.button(
+                                    button,
+                                    if down {
+                                        reis::eis::button::ButtonState::Press
+                                    } else {
+                                        reis::eis::button::ButtonState::Released
+                                    },
+                                );
+                            }
+                        }
+                        EisCmd::ScrollDiscrete(dx, dy) => {
+                            if let Some(scroll) = dev.interface::<reis::eis::Scroll>() {
+                                scroll.scroll_discrete(dx, dy);
+                            }
+                        }
+                    }
+                    dev.frame(1_000_000);
+                    let _ = connection.flush();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn poll_readable(fd: i32) -> bool {
+        poll_readable_timeout(fd, -1)
+    }
+
+    fn poll_readable_timeout(fd: i32, timeout_ms: i32) -> bool {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut pfd, 1, timeout_ms) > 0 }
+    }
+
+    fn last_session(entries: &[String]) -> String {
+        entries
+            .iter()
+            .rev()
+            .find_map(|e| e.strip_prefix("CreateSession2 ").map(str::to_owned))
+            .unwrap()
+    }
+
+    fn wait_state(client: &PortalInputCapture, want: PortalCaptureState) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while client.status().state != want {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "state {:?} != {want:?}; status {:?}",
+                client.status().state,
+                client.status()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn portal_input_capture_against_fake_portal() {
+        use std::io::{BufRead, BufReader};
+        // Private session bus; skip (not fail) where dbus-daemon is
+        // unavailable — the unit tests above still cover mapping.
+        let Ok(mut daemon) = std::process::Command::new("dbus-daemon")
+            .args([
+                "--session",
+                "--print-address=1",
+                "--print-pid=1",
+                "--nofork",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        else {
+            return;
+        };
+        struct DaemonGuard(std::process::Child);
+        impl Drop for DaemonGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+            }
+        }
+        let mut lines = BufReader::new(daemon.stdout.take().unwrap()).lines();
+        let Some(Ok(address)) = lines.next() else {
+            let _ = daemon.kill();
+            return;
+        };
+        let _daemon = DaemonGuard(daemon);
+
+        let log = FakeLog::default();
+        let mode = Arc::new(Mutex::new(FakeMode::Grant));
+        let eis_cmd: EisCmdTx = Arc::new(Mutex::new(None));
+        let server = zbus::blocking::connection::Builder::address(address.as_str())
+            .unwrap()
+            .name(PORTAL_DEST)
+            .unwrap()
+            .serve_at(
+                PORTAL_PATH,
+                FakeInputCapture {
+                    log: log.clone(),
+                    mode: mode.clone(),
+                    eis_cmd: eis_cmd.clone(),
+                    starts: Arc::new(AtomicUsize::new(0)),
+                },
+            )
+            .unwrap()
+            .serve_at(PORTAL_PATH, FakeRegistry(log.clone()))
+            .unwrap()
+            .build()
+            .unwrap();
+        let emitter = zbus::blocking::connection::Builder::address(address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+        let emit = |session: &str, member: &str| {
+            emitter
+                .call_method(
+                    Some(PORTAL_DEST),
+                    PORTAL_PATH,
+                    Some(INPUT_CAPTURE_IFACE),
+                    "TestEmit",
+                    &(session, member),
+                )
+                .unwrap();
+        };
+
+        let token_dir = std::env::temp_dir().join(format!(
+            "openrecorder-inputcapture-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&token_dir);
+        let token_path = token_dir.join("token");
+
+        let recorded: Arc<Mutex<Vec<LinuxRecordedEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let handler: Handler = {
+            let recorded = recorded.clone();
+            Arc::new(move |ev| recorded.lock().unwrap().push(ev))
+        };
+
+        // Phase A: grant — full v2 lifecycle in spec order.
+        let mut client = PortalInputCapture::start_inner(
+            handler.clone(),
+            Some(address.clone()),
+            Some(token_path.clone()),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let entries = log.entries();
+        assert_eq!(
+            entries[0], "RegistryRegister OpenMacroRecorder",
+            "{entries:?}"
+        );
+        let session_a = last_session(&entries);
+        let kinds: Vec<&str> = entries
+            .iter()
+            .map(|e| e.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "RegistryRegister",
+                "CreateSession2",
+                "Start",
+                "ConnectToEIS",
+                "GetZones",
+                "SetPointerBarriers",
+                "Enable"
+            ],
+            "{entries:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.contains("caps=3 persist=2 restore=none")),
+            "{entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| e.contains(
+                "zone_set=7 (0,0,1919,0) (0,1080,1919,1080) (0,0,0,1079) (1920,0,1920,1079)"
+            )),
+            "{entries:?}"
+        );
+        assert_eq!(client.status().state, PortalCaptureState::Enabled);
+        assert_eq!(client.status().capabilities, CAP_KEYBOARD | CAP_POINTER);
+        // Restore token persisted 0600.
+        assert_eq!(
+            std::fs::read_to_string(&token_path).unwrap(),
+            "fake-restore-token-1"
+        );
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&token_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // Activation seeds the synthetic cursor; EIS events map
+        // onto the recorded stream.
+        emit(&session_a, "Activated");
+        wait_state(&client, PortalCaptureState::Active);
+        let cmd = eis_cmd.lock().unwrap().clone().unwrap();
+        // Wait for the fake device to exist (seat bind round-trip).
+        std::thread::sleep(Duration::from_millis(200));
+        cmd.send(EisCmd::Key(30, true)).unwrap(); // KEY_A down
+        cmd.send(EisCmd::Key(30, false)).unwrap();
+        cmd.send(EisCmd::Motion(-100.0, 10.0)).unwrap();
+        cmd.send(EisCmd::Button(0x110, true)).unwrap();
+        cmd.send(EisCmd::ScrollDiscrete(0, 120)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while recorded.lock().unwrap().len() < 5 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "recorded: {:?}",
+                recorded.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![
+                LinuxRecordedEvent::Key {
+                    vk: 0x41,
+                    down: true
+                },
+                LinuxRecordedEvent::Key {
+                    vk: 0x41,
+                    down: false
+                },
+                LinuxRecordedEvent::MouseMove { x: 1819, y: 550 },
+                LinuxRecordedEvent::MouseButton {
+                    code: MouseEventCodes::LeftButtonDown,
+                    x: 1819,
+                    y: 550
+                },
+                LinuxRecordedEvent::Scroll {
+                    delta: -120,
+                    horizontal: false,
+                    x: 1819,
+                    y: 550
+                },
+            ]
+        );
+
+        // ZonesChanged re-installs barriers and re-enables.
+        emit(&session_a, "ZonesChanged");
+        log.wait_for("barrier reinstall", |e| {
+            e.iter().filter(|x| x.starts_with("Enable")).count() == 2
+        });
+
+        // Stop while active: Release(activation) + Disable + Close.
+        client.stop();
+        let entries = log.wait_for("teardown", |e| {
+            e.iter().any(|x| *x == format!("Close {session_a}"))
+        });
+        assert!(
+            entries
+                .iter()
+                .any(|e| *e == format!("Release {session_a} activation=Some(42)")),
+            "{entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| *e == format!("Disable {session_a}")),
+            "{entries:?}"
+        );
+        assert_eq!(client.status().state, PortalCaptureState::Idle);
+        drop(client);
+
+        // Phase B: consent denied — start fails honestly, the
+        // half-created session is closed, nothing is enabled.
+        *mode.lock().unwrap() = FakeMode::Deny;
+        let enables_before = log
+            .entries()
+            .iter()
+            .filter(|e| e.starts_with("Enable"))
+            .count();
+        let err = PortalInputCapture::start_inner(
+            handler.clone(),
+            Some(address.clone()),
+            Some(token_path.clone()),
+            Duration::from_secs(30),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("cancelled"), "{err}");
+        let entries = log.entries();
+        let session_b = last_session(&entries);
+        assert!(
+            entries.iter().any(|e| *e == format!("Close {session_b}")),
+            "{entries:?}"
+        );
+        assert_eq!(
+            entries.iter().filter(|e| e.starts_with("Enable")).count(),
+            enables_before
+        );
+
+        // Phase C: grant again, presenting the saved restore
+        // token; then Disabled, then revocation — neither is
+        // answered with a fresh consent pop.
+        *mode.lock().unwrap() = FakeMode::Grant;
+        let mut client = PortalInputCapture::start_inner(
+            handler,
+            Some(address.clone()),
+            Some(token_path.clone()),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let entries = log.entries();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.contains("caps=3 persist=2 restore=present")),
+            "{entries:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&token_path).unwrap(),
+            "fake-restore-token-2"
+        );
+        let session_c = last_session(&entries);
+        let starts_before = entries.iter().filter(|e| e.starts_with("Start")).count();
+        emit(&session_c, "Disabled");
+        wait_state(&client, PortalCaptureState::Disabled);
+        emitter
+            .call_method(
+                Some(PORTAL_DEST),
+                PORTAL_PATH,
+                Some(INPUT_CAPTURE_IFACE),
+                "TestRevoke",
+                &(session_c.as_str(),),
+            )
+            .unwrap();
+        wait_state(&client, PortalCaptureState::Revoked);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            log.entries()
+                .iter()
+                .filter(|e| e.starts_with("Start"))
+                .count(),
+            starts_before,
+            "revocation must not re-pop consent"
+        );
+        client.stop();
+
+        let _ = std::fs::remove_dir_all(&token_dir);
+        drop(server);
+    }
+}

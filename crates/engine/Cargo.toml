@@ -78,3 +78,10 @@ x11rb = { version = "0.13", features = ["xinput", "xtest"] }
 # RemoteDesktop interface (backends/linux_wayland.rs). Pure-Rust
 # D-Bus; already in the workspace lockfile via the UI's rfd/accesskit.
 zbus = "5"
+# Wayland-native input recording: libei event transport behind the
+# xdg-desktop-portal InputCapture interface
+# (backends/linux_wayland_input_capture.rs). Pure-Rust libei/libeis
+# protocol implementation; no default features (no async runtime —
+# the blocking event iterator is used), so it only adds
+# enumflags2/log/rustix.
+reis = "0.7"

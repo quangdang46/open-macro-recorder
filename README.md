@@ -58,9 +58,13 @@ macOS, and Linux.
   (event taps), and Linux/X11 (XInput2 recording, EWMH window control,
   screen capture); on Wayland-native sessions input injection goes
   through the xdg-desktop-portal RemoteDesktop interface (one consent
-  dialog, then a saved restore token) and global hotkeys through the
-  GlobalShortcuts portal, while recording/capture there are still in
-  progress
+  dialog, then a saved restore token), global hotkeys through the
+  GlobalShortcuts portal, and recording through the InputCapture
+  portal + libei (consent dialog; capture is barrier-triggered —
+  push the pointer against a screen edge to start, and input is
+  diverted from the desktop while capture is active, so it is not
+  equivalent to X11 recording), while screen capture there is still
+  in progress
 
 ## Screenshots
 
@@ -140,10 +144,11 @@ image/pixel search including WMF/EMF/EMF+ metafile rendering; .NET regex
 compatibility; `RUN CSHARP` via `dotnet`.
 
 Still in progress: final pixel-level UI verification (screenshots above are
-from Linux/X11), real-desktop smoke tests on Windows/macOS, native Wayland
-recording/capture/hotkeys (portal InputCapture/GlobalShortcuts + PipeWire;
-input injection via the RemoteDesktop portal works), and metafile
-glyph-text rendering.
+from Linux/X11), real-desktop smoke tests on Windows/macOS (including
+verifying the Wayland portal paths — RemoteDesktop injection,
+GlobalShortcuts hotkeys, InputCapture recording — against real
+GNOME/KDE consent dialogs), native Wayland screen capture (PipeWire),
+and metafile glyph-text rendering.
 
 ## Contributing
 

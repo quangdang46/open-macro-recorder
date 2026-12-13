@@ -66,11 +66,11 @@ use crate::primitives::HotkeyModifiers;
 
 const GLOBAL_SHORTCUTS_IFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
 const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
-const REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
+pub(crate) const REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
 /// Desktop-file basename (without `.desktop`) claimed via
-/// `Registry.Register` so compositors can persist shortcut
+/// `Registry.Register` so compositors can persist portal
 /// approvals for this app across sessions.
-const APP_ID: &str = "OpenMacroRecorder";
+pub(crate) const APP_ID: &str = "OpenMacroRecorder";
 
 /// Quiet period after the last registration change before the
 /// desired set is (re)bound, so bursts collapse into one
