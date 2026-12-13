@@ -83,6 +83,7 @@ export component EditMoveWndForm inherits EditDialogBase {
     // at the end of dlg-keys (see below).
     // cmbWindows @86,66 324x21
     windows-combo := EditableCombo {
+        field-label: "Window title";
         x: 86px;
         y: 66px;
         width: 324px;
@@ -137,6 +138,7 @@ export component EditMoveWndForm inherits EditDialogBase {
         // numX/numY/numWidth/numHeight Maximum = 10000, Minimum = 0
         // (designer defaults; negative coords are rejected like the specified).
         x-edit := WinSpinInt {
+            field-label: "X";
             x: 29px;
             y: 19px;
             width: 50px;
@@ -151,6 +153,7 @@ export component EditMoveWndForm inherits EditDialogBase {
             text: "Y:";
         }
         y-edit := WinSpinInt {
+            field-label: "Y";
             x: 29px;
             y: 45px;
             width: 50px;
@@ -165,6 +168,7 @@ export component EditMoveWndForm inherits EditDialogBase {
             text: "Height:";
         }
         h-edit := WinSpinInt {
+            field-label: "Height";
             x: 161px;
             y: 45px;
             width: 50px;
@@ -179,6 +183,7 @@ export component EditMoveWndForm inherits EditDialogBase {
             text: "Width:";
         }
         w-edit := WinSpinInt {
+            field-label: "Width";
             x: 161px;
             y: 19px;
             width: 50px;

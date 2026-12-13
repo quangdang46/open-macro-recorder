@@ -91,6 +91,7 @@ export component EditWaitForWindowForm inherits EditDialogBase {
     // for Tab order (C# TabIndex 5); its dropdown renders via the
     // ComboPopup overlay at the end of dlg-keys (see below).
     windows-combo := EditableCombo {
+        field-label: "Window title";
         x: 87px;
         y: 164px;
         width: 324px;
@@ -118,6 +119,7 @@ export component EditWaitForWindowForm inherits EditDialogBase {
         text: "Wait timeout:";
     }
     timeout-edit := WinSpinInt {
+        field-label: "Wait timeout";
         x: 87px;
         y: 286px;
         width: 120px;

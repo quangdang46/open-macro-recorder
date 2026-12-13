@@ -492,6 +492,7 @@ export component SettingsForm inherits DialogWindow {
             // Min=1 Max=9 Value=1, ticks at every value (TickFrequency=1,
             // TickStyle.BottomRight).
             WinTrackBar {
+                field-label: "Playback speed";
                 x: 119px;
                 y: 16px;
                 width: 156px;
@@ -538,6 +539,7 @@ export component SettingsForm inherits DialogWindow {
             }
             // tbNumberOfPlaybacks NumericUpDown (146,19,66x20) max 99999.
             WinSpinInt {
+                field-label: "Continuous replay times";
                 x: 146px;
                 y: 19px;
                 width: 66px;
@@ -598,6 +600,7 @@ export component SettingsForm inherits DialogWindow {
             color: #000000;
         }
         hk-pause-play := HotkeyControl {
+            field-label: "Play / Pause / Resume playback";
             x: 218px;
             y: 74px;
             width: 172px;
@@ -612,6 +615,7 @@ export component SettingsForm inherits DialogWindow {
             color: #000000;
         }
         hk-abort-play := HotkeyControl {
+            field-label: "Abort playback";
             x: 218px;
             y: 101px;
             width: 172px;
@@ -626,6 +630,7 @@ export component SettingsForm inherits DialogWindow {
             color: #000000;
         }
         hk-record := HotkeyControl {
+            field-label: "Start / Pause / Resume recording";
             x: 218px;
             y: 186px;
             width: 172px;
@@ -640,6 +645,7 @@ export component SettingsForm inherits DialogWindow {
             color: #000000;
         }
         hk-abort-rec := HotkeyControl {
+            field-label: "Abort recording";
             x: 218px;
             y: 212px;
             width: 172px;
@@ -656,6 +662,7 @@ export component SettingsForm inherits DialogWindow {
             color: #000000;
         }
         hk-step-by-step := HotkeyControl {
+            field-label: "Step-by-step playback";
             x: 218px;
             y: 127px;
             width: 172px;

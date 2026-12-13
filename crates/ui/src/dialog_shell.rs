@@ -5951,4 +5951,99 @@ mod tests {
             );
         }
     }
+
+    /// Every dialog input field must carry an accessible name: each
+    /// DlgEdit/EditableCombo/WinSpinInt/WinDateTimePicker/WinTrackBar/
+    /// HotkeyControl usage in ui/dialogs wires `field-label` from its
+    /// adjacent label text, so a screen reader never lands on an
+    /// unnamed field. Sole residual: EditTypeTextForm's editor has no
+    /// adjacent label in the original (only the dialog description),
+    /// so it stays unwired rather than inventing a name.
+    #[test]
+    fn dialog_fields_carry_accessible_labels() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let dir = root.join("dialogs");
+        const FIELDS: [&str; 6] = [
+            "DlgEdit",
+            "EditableCombo",
+            "WinSpinInt",
+            "WinDateTimePicker",
+            "WinTrackBar",
+            "HotkeyControl",
+        ];
+        let (mut total, mut wired) = (0usize, 0usize);
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "slint"))
+            .collect();
+        entries.sort();
+        for path in entries {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let slint = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = slint.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                let trimmed = line.trim();
+                let Some(comp) = FIELDS
+                    .iter()
+                    .find(|c| trimmed.contains(&format!("{c} {{")) && !trimmed.contains("component"))
+                else {
+                    continue;
+                };
+                // Brace-count (string-aware) to the end of this usage.
+                let (mut depth, mut end) = (0i32, i);
+                for (j, l) in lines.iter().enumerate().skip(i) {
+                    let (mut in_str, mut esc) = (false, false);
+                    for ch in l.chars() {
+                        if in_str {
+                            if esc {
+                                esc = false;
+                            } else if ch == '\\' {
+                                esc = true;
+                            } else if ch == '"' {
+                                in_str = false;
+                            }
+                        } else if ch == '"' {
+                            in_str = true;
+                        } else if ch == '{' {
+                            depth += 1;
+                        } else if ch == '}' {
+                            depth -= 1;
+                        }
+                    }
+                    end = j;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                total += 1;
+                if lines[i..=end].iter().any(|l| l.contains("field-label:")) {
+                    wired += 1;
+                } else {
+                    assert_eq!(
+                        name, "edit2_type_text.slint",
+                        "{name}: {comp} usage at line {} has no field-label",
+                        i + 1
+                    );
+                }
+            }
+        }
+        assert!(total >= 100, "scan found only {total} dialog fields");
+        assert!(wired >= 100, "only {wired}/{total} dialog fields labelled");
+        // The two primitives that gained `field-label` in this batch
+        // must forward it to their accessible name.
+        let widgets = std::fs::read_to_string(dir.join("misc_widgets.slint")).unwrap();
+        assert!(
+            widgets.matches("accessible-label: root.field-label").count() >= 2,
+            "WinSpinInt/WinTrackBar must forward field-label"
+        );
+        let hotkey = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/hotkey_control.slint"),
+        )
+        .unwrap();
+        assert!(
+            hotkey.contains("accessible-label: root.field-label"),
+            "HotkeyControl must forward field-label"
+        );
+    }
 }

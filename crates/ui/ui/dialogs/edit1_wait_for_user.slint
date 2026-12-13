@@ -81,6 +81,7 @@ export component EditWaitForUserForm inherits EditDialogBase {
 
         // hkWait HotkeyControl @173,83 160x20 (Text "None" default)
         hk := HotkeyControl {
+            field-label: "Keyboard shortcut to wait for";
             x: 173px;
             y: 83px;
             width: 160px;
@@ -101,6 +102,7 @@ export component EditWaitForUserForm inherits EditDialogBase {
         text: "Wait timeout:";
     }
     timeout-edit := WinSpinInt {
+        field-label: "Wait timeout";
         x: 86px;
         y: 209px;
         width: 120px;

@@ -109,6 +109,7 @@ export component EditMouseForm inherits EditDialogBase {
     // key-scope (see below).
     // cmbEventType @79,35 206x21 (DropDownList=2, 11 items incl HorizontalWheel)
     event-combo := EditableCombo {
+        field-label: "Event type";
         x: 79px;
         y: 35px;
         width: 206px;
@@ -137,6 +138,7 @@ export component EditMouseForm inherits EditDialogBase {
 
         // textX @9,19 80x20 / textY @95,19 80x20
         x-edit := WinSpinInt {
+            field-label: "Coordinates X";
             x: 9px;
             y: 19px;
             width: 80px;
@@ -147,6 +149,7 @@ export component EditMouseForm inherits EditDialogBase {
             enabled: !root.use-current-coords;
         }
         y-edit := WinSpinInt {
+            field-label: "Coordinates Y";
             x: 95px;
             y: 19px;
             width: 80px;
@@ -239,6 +242,7 @@ export component EditMouseForm inherits EditDialogBase {
             text: "Randomize coordinates by ";
         }
         rand-edit := WinSpinInt {
+            field-label: "Randomize coordinates by";
             x: 147px;
             y: 177px;
             width: 35px;
@@ -271,6 +275,7 @@ export component EditMouseForm inherits EditDialogBase {
         color: root.is-wheel-event ? #000000 : #6d6d6d;
     }
     wheel-edit := WinSpinInt {
+        field-label: "Wheel";
         x: 79px;
         y: 303px;
         width: 206px;

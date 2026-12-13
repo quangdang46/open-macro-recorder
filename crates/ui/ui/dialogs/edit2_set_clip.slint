@@ -34,6 +34,7 @@ export component EditSetClipForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
         enter-commits: !clip-edit.input-has-focus;
     clip-edit := DlgEdit {
+        field-label: "Store the following text/number in the clipboard";
         x: 37px;
         y: 113px;
         width: 455px;
@@ -69,6 +70,7 @@ export component EditSetClipForm inherits EditDialogBase {
 
     // tbPromptText @248,235 244x20
     prompt-edit := DlgEdit {
+        field-label: "Prompt the user for a value during playback";
         x: 248px;
         y: 235px;
         width: 244px;

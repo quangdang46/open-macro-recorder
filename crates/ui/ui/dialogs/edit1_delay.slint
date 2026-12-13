@@ -62,6 +62,7 @@ export component EditDelayForm inherits EditDialogBase {
         text: "Milliseconds:";
     }
     ms-edit := WinSpinInt {
+        field-label: "Milliseconds";
         x: 185px;
         y: 61px;
         width: 120px;
@@ -79,6 +80,7 @@ export component EditDelayForm inherits EditDialogBase {
         text: "Which is:";
     }
     hh-edit := WinSpinInt {
+        field-label: "hours";
         x: 185px;
         y: 120px;
         width: 120px;
@@ -93,6 +95,7 @@ export component EditDelayForm inherits EditDialogBase {
         text: "hours";
     }
     mm-edit := WinSpinInt {
+        field-label: "minutes";
         x: 185px;
         y: 146px;
         width: 120px;
@@ -106,6 +109,7 @@ export component EditDelayForm inherits EditDialogBase {
         text: "minutes";
     }
     ss-edit := WinSpinInt {
+        field-label: "seconds";
         x: 185px;
         y: 173px;
         width: 120px;
@@ -119,6 +123,7 @@ export component EditDelayForm inherits EditDialogBase {
         text: "seconds";
     }
     mss-edit := WinSpinInt {
+        field-label: "milliseconds";
         x: 185px;
         y: 199px;
         width: 120px;
@@ -151,6 +156,7 @@ export component EditDelayForm inherits EditDialogBase {
         color: root.rand-enabled ? #000000 : #6d6d6d;
     }
     rand-ms-edit := WinSpinInt {
+        field-label: "Add random milliseconds between 0 and";
         x: 334px;
         y: 277px;
         width: 110px;

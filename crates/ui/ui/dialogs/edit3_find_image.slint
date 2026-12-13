@@ -95,6 +95,7 @@ export component EditFindImageForm inherits EditDialogBase {
 
     // numSimilarity @15,181 39x20 + label4 @60,183
     sim-edit := WinSpinInt {
+        field-label: "Similarity coefficient (\"0\" means \"identical\", and is recommended)";
         x: 15px;
         y: 181px;
         width: 39px;
@@ -162,6 +163,7 @@ export component EditFindImageForm inherits EditDialogBase {
         color: root.specific-region ? #000000 : #6d6d6d;
     }
     left-edit := WinSpinInt {
+        field-label: "Left";
         x: 44px;
         y: 275px;
         width: 39px;
@@ -178,6 +180,7 @@ export component EditFindImageForm inherits EditDialogBase {
         color: root.specific-region ? #000000 : #6d6d6d;
     }
     top-edit := WinSpinInt {
+        field-label: "Top";
         x: 120px;
         y: 275px;
         width: 39px;
@@ -194,6 +197,7 @@ export component EditFindImageForm inherits EditDialogBase {
         color: root.specific-region ? #000000 : #6d6d6d;
     }
     w-edit := WinSpinInt {
+        field-label: "Width";
         x: 206px;
         y: 275px;
         width: 39px;
@@ -210,6 +214,7 @@ export component EditFindImageForm inherits EditDialogBase {
         color: root.specific-region ? #000000 : #6d6d6d;
     }
     h-edit := WinSpinInt {
+        field-label: "Height";
         x: 296px;
         y: 275px;
         width: 39px;

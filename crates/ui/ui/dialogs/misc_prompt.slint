@@ -65,6 +65,7 @@ export component PromptForm inherits DialogWindow {
 
     // numericUpDown1 at (15,43,75x20) — visible only in Integer mode.
     int-edit := WinSpinInt {
+        field-label: root.prompt-text == "" ? "Enter a value" : root.prompt-text;
         x: 15px;
         y: 43px;
         width: 75px;
@@ -80,6 +81,7 @@ export component PromptForm inherits DialogWindow {
     // ignores it and renders at font height; only StringMultiLine is
     // actually 48px tall (PromptForm_Shown sets Multiline per mode).
     text-edit := DlgEdit {
+        field-label: root.prompt-text == "" ? "Enter a value" : root.prompt-text;
         x: 13px;
         y: 31px;
         width: 267px;

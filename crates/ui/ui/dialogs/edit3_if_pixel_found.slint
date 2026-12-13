@@ -77,6 +77,7 @@ export component EditIfPixelFoundForm inherits EditDialogBase {
 
     // tbRGBColor @78,57 116x20
     rgb-edit := DlgEdit {
+        field-label: "RGB Color";
         x: 78px;
         y: 57px;
         width: 116px;
@@ -135,6 +136,7 @@ export component EditIfPixelFoundForm inherits EditDialogBase {
             color: root.search-rect ? #000000 : #6d6d6d;
         }
         top-edit := WinSpinInt {
+            field-label: "Top";
             x: 55px;
             y: 14px;
             width: 46px;
@@ -152,6 +154,7 @@ export component EditIfPixelFoundForm inherits EditDialogBase {
             color: root.search-rect ? #000000 : #6d6d6d;
         }
         left-edit := WinSpinInt {
+            field-label: "Left";
             x: 154px;
             y: 14px;
             width: 46px;
@@ -169,6 +172,7 @@ export component EditIfPixelFoundForm inherits EditDialogBase {
             color: root.search-rect ? #000000 : #6d6d6d;
         }
         bottom-edit := WinSpinInt {
+            field-label: "Bottom";
             x: 55px;
             y: 40px;
             width: 46px;
@@ -186,6 +190,7 @@ export component EditIfPixelFoundForm inherits EditDialogBase {
             color: root.search-rect ? #000000 : #6d6d6d;
         }
         right-edit := WinSpinInt {
+            field-label: "Right";
             x: 154px;
             y: 40px;
             width: 46px;

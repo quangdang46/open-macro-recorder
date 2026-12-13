@@ -505,6 +505,9 @@ export component WinTrackBar inherits Rectangle {
     in property <float> maximum: 10;
     in-out property <float> value: 0;
     in property <bool> enabled: true;
+    /// Accessible name for screen readers (adjacent label/group text);
+    /// forwarded to the focus scope's `accessible-label`.
+    in property <string> field-label: "";
 
     private property <length> thumb-w: 11px;
     private property <length> thumb-h: 17px;
@@ -534,6 +537,7 @@ export component WinTrackBar inherits Rectangle {
         height: 100%;
         enabled: root.enabled;
         accessible-role: slider;
+        accessible-label: root.field-label;
         accessible-value: root.value.to-string-unlocalized();
         accessible-value-minimum: root.minimum;
         accessible-value-maximum: root.maximum;

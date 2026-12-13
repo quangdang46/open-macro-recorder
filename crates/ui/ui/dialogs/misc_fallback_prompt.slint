@@ -69,6 +69,7 @@ export component FallbackPromptForm inherits DialogWindow {
         // File-path entry (mode 3 only): the typed path is read back
         // by the helper process on OK.
         path-edit := DlgEdit {
+            field-label: root.body-text;
             x: 12px;
             y: 64px;
             width: parent.width - 24px;

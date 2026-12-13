@@ -21,6 +21,9 @@ export component HotkeyControl inherits Rectangle {
     /// has no `enabled` of its own); disabling greys the face/border
     /// exactly like DlgEdit.
     in property <bool> enabled: true;
+    /// Accessible name for screen readers (adjacent label text);
+    /// forwarded to the inner text field's `accessible-label`.
+    in property <string> field-label: "";
     in-out property <int> vk-code: 0;
     in-out property <int> modifier-flags: 0;
 
@@ -155,6 +158,9 @@ export component HotkeyControl inherits Rectangle {
         vertical-alignment: center;
         selection-background-color: #3e89f3;
         selection-foreground-color: #ffffff;
+        accessible-label: root.field-label;
+        accessible-read-only: true;
+        accessible-enabled: root.enabled;
 
         // ------------------------------------------------------------------
         // Key handling

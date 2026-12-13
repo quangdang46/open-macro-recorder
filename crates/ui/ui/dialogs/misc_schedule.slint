@@ -189,6 +189,7 @@ export component ScheduleForm inherits DialogWindow {
         // hours NumericUpDown (62,110,36x20) max 23; "hr" (100,113);
         // minutes (119,110,36x20) 1..59; "min" (158,113).
         WinSpinInt {
+            field-label: "Every hr";
             x: 62px;
             y: 110px;
             width: 36px;
@@ -207,6 +208,7 @@ export component ScheduleForm inherits DialogWindow {
             color: root.frequency == 4 ? #000000 : #6d6d6d;
         }
         WinSpinInt {
+            field-label: "Every min";
             x: 119px;
             y: 110px;
             width: 36px;

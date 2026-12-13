@@ -43,6 +43,7 @@ export component EditRepeatForm inherits EditDialogBase {
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
     count-edit := WinSpinInt {
+        field-label: "Number of times to repeat";
         x: 167px;
         y: 98px;
         width: 120px;
@@ -97,6 +98,7 @@ export component EditRepeatForm inherits EditDialogBase {
     }
     // tbPromptText (255,124,187x20) — enabled only in prompt mode.
     prompt-edit := DlgEdit {
+        field-label: "Prompt the user for how many times to repeat";
         x: 255px;
         y: 124px;
         width: 187px;
@@ -107,6 +109,7 @@ export component EditRepeatForm inherits EditDialogBase {
     // txtRandomRepeatNumberUpperLimit (270,179,43x20), default 10;
     // designer leaves Maximum at the NumericUpDown default (100).
     upper-edit := WinSpinInt {
+        field-label: "Repeat random number of times between 0 and";
         x: 270px;
         y: 179px;
         width: 43px;

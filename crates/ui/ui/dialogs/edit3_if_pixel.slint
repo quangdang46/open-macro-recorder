@@ -72,6 +72,7 @@ export component EditIfPixelForm inherits EditDialogBase {
     // tbX @84,83 55x20 / tbY @145,83 55x20
     // tbX/tbY Maximum = 10000, Minimum = -10000.
     x-edit := WinSpinInt {
+        field-label: "Coordinates X";
         x: 84px;
         y: 83px;
         width: 55px;
@@ -80,6 +81,7 @@ export component EditIfPixelForm inherits EditDialogBase {
         max-value: 100000;
     }
     y-edit := WinSpinInt {
+        field-label: "Coordinates Y";
         x: 145px;
         y: 83px;
         width: 55px;
@@ -97,6 +99,7 @@ export component EditIfPixelForm inherits EditDialogBase {
 
     // tbRGBColor @84,115 116x20 + picColorShow @206,115 57x20
     rgb-edit := DlgEdit {
+        field-label: "RGB Color";
         x: 84px;
         y: 115px;
         width: 116px;

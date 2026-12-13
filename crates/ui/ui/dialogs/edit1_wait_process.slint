@@ -92,6 +92,7 @@ export component EditWaitProcessForm inherits EditDialogBase {
     // timeout for Tab order (C# TabIndex 23); its dropdown renders via
     // the ComboPopup overlay at the end of dlg-keys (see below).
     processes-combo := EditableCombo {
+        field-label: "Process name";
         x: 95px;
         y: 166px;
         width: 316px;
@@ -138,6 +139,7 @@ export component EditWaitProcessForm inherits EditDialogBase {
         text: "Wait timeout:";
     }
     timeout-edit := WinSpinInt {
+        field-label: "Wait timeout";
         x: 95px;
         y: 275px;
         width: 120px;
