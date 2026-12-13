@@ -77,9 +77,12 @@
 //!
 //! Faithful quirks kept from the specified:
 //!
-//! - `Load` never clears `all` and swallows every error (missing, corrupt
-//!   JSON, unknown frequency all leave the list untouched — the the desktop UI
-//!   variant *did* `Clear()`; the Avalonia one is our reference).
+//! - `Load` never clears `all` (the the desktop UI variant *did*
+//!   `Clear()`; the Avalonia one is our reference). A missing store is
+//!   a no-op and an unknown frequency falls through to Daily, but
+//!   entries now parse one by one: an unparseable entry is warned
+//!   about and preserved verbatim across `Save` instead of silently
+//!   discarding every schedule (see `ScheduledMacros::load`).
 //! - `Save` swallows I/O errors; `save()` here returns `io::Result` so
 //!   callers can log, matching `settings_store::save_settings`.
 //! - The plist `<string>` values ARE XML-escaped ([`xml_escape`]): the
@@ -447,6 +450,12 @@ impl SchedulerEnv {
 pub struct ScheduledMacros {
     /// `public static readonly List<ScheduledMacro> All`.
     pub all: Vec<ScheduledMacro>,
+    /// Entries from `scheduled.json` that failed to deserialize
+    /// (wrong-typed field, non-object entry — hand-edited or
+    /// version-skewed store), kept verbatim so [`save`](Self::save)
+    /// re-emits them instead of silently deleting the user's
+    /// schedules. They never reach `apply`/`apply_all`.
+    unparsed: Vec<serde_json::Value>,
     store_path: PathBuf,
 }
 
@@ -462,6 +471,7 @@ impl ScheduledMacros {
     pub fn at_path(store_path: PathBuf) -> Self {
         Self {
             all: Vec::new(),
+            unparsed: Vec::new(),
             store_path,
         }
     }
@@ -471,28 +481,69 @@ impl ScheduledMacros {
     }
 
     /// `Load()`: deserialize the JSON array and append to `all`.
-    /// Missing file, unreadable file and parse errors are all swallowed —
-    /// `all` is left untouched (the specified `AddRange` never runs on throw).
+    /// Missing/unreadable file is a no-op. Entries are parsed ONE BY
+    /// ONE: the previous whole-array deserialize let a single
+    /// wrong-typed entry (hand-edited or version-skewed store)
+    /// silently discard EVERY schedule, and the next `save()` then
+    /// overwrote the file without them — permanent data loss with no
+    /// log (same blast-radius class settings/recent/license already
+    /// fixed per-field/per-entry in `settings_store`). An entry that
+    /// fails to parse is kept verbatim in `unparsed`, warned about,
+    /// and re-emitted by [`save`](Self::save); a store that is not a
+    /// JSON array at all is warned about and left untouched.
     /// Note the Avalonia `Load` does NOT `Clear()` first (the the desktop UI
     /// variant did); calling `load` twice duplicates entries, verbatim.
     pub fn load(&mut self) {
         let Ok(text) = fs::read_to_string(&self.store_path) else {
             return;
         };
-        if let Ok(entries) = serde_json::from_str::<Vec<ScheduledMacro>>(&text) {
-            self.all.extend(entries);
+        let entries = match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(serde_json::Value::Array(entries)) => entries,
+            _ => {
+                eprintln!(
+                    "openrecorder: {} is not a JSON array of scheduled macros; \
+                     leaving it untouched",
+                    self.store_path.display()
+                );
+                return;
+            }
+        };
+        for entry in entries {
+            match serde_json::from_value::<ScheduledMacro>(entry.clone()) {
+                Ok(m) => self.all.push(m),
+                Err(e) => {
+                    eprintln!(
+                        "openrecorder: keeping unparseable scheduled-macro entry \
+                         in {} ({e}); it will not run until fixed",
+                        self.store_path.display()
+                    );
+                    self.unparsed.push(entry);
+                }
+            }
         }
     }
 
     /// `Save()`: create the directory and write compact JSON
     /// (`JsonSerializer.Serialize(All)` — the Avalonia variant is not
-    /// indented). Errors are returned for the caller to log.
+    /// indented), followed by any `unparsed` entries preserved
+    /// verbatim from [`load`](Self::load) so a save never silently
+    /// deletes a schedule this build could not parse. Errors are
+    /// returned for the caller to log.
     pub fn save(&self) -> io::Result<()> {
         if let Some(dir) = self.store_path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let json = serde_json::to_string(&self.all)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut parts: Vec<String> = Vec::with_capacity(self.all.len() + self.unparsed.len());
+        for m in &self.all {
+            parts.push(
+                serde_json::to_string(m)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+            );
+        }
+        for entry in &self.unparsed {
+            parts.push(entry.to_string());
+        }
+        let json = format!("[{}]", parts.join(","));
         eng::write_json_atomic(&self.store_path, &json)
     }
 
@@ -1919,6 +1970,42 @@ mod tests {
         store.load();
         store.load();
         assert_eq!(store.all.len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_one_bad_entry_keeps_valid_entries_and_preserves_bad_on_save() {
+        // One wrong-typed entry (hand-edited / version-skewed
+        // scheduled.json) must not discard every other schedule, and
+        // the next save must not silently delete the bad entry either.
+        let dir = tmpdir("badentry");
+        let path = dir.join("scheduled.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &path,
+            r#"[{"File":"/tmp/a.mcr","Frequency":"Weekly","DayOfWeek":2},
+                {"File":"/tmp/b.mcr","Frequency":"Daily","DayOfWeek":"Mon"},
+                {"File":"/tmp/c.mcr","Frequency":"Monthly","DayOfMonth":15}]"#,
+        )
+        .unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 2, "valid entries survive a bad sibling");
+        assert_eq!(store.all[0].file, "/tmp/a.mcr");
+        assert_eq!(store.all[1].file, "/tmp/c.mcr");
+
+        store.save().unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains("/tmp/a.mcr"), "{disk}");
+        assert!(disk.contains("/tmp/c.mcr"), "{disk}");
+        assert!(
+            disk.contains("/tmp/b.mcr") && disk.contains("\"Mon\""),
+            "unparsed entry preserved verbatim on save: {disk}"
+        );
+        // And a reload of the saved file still yields the two valid ones.
+        let mut reloaded = ScheduledMacros::at_path(path);
+        reloaded.load();
+        assert_eq!(reloaded.all.len(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 
