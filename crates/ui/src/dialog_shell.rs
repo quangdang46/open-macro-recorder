@@ -2723,16 +2723,22 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
 
 /// `tools.bind-hotkeys` — `ShowHotkeyBind`: when the sibling
 /// `openrecorder-launcher` binary exists next to the current exe, spawn
-/// it with `nominimize` and exit (spawn errors are swallowed, exit still
-/// happens); otherwise fall back to the display-only `HotkeyBindDialog`.
+/// it with `nominimize` and exit; otherwise fall back to the
+/// display-only `HotkeyBindDialog`. A spawn failure (binary present but
+/// not executable, ...) takes the same fallback instead of exiting
+/// into nothing.
 fn launch_hotkey_launcher(ctx: &ShellCtx) {
     let exe_name = format!("openrecorder-launcher{}", std::env::consts::EXE_SUFFIX);
     let launcher = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join(&exe_name)));
     if let Some(path) = launcher {
-        if path.is_file() {
-            let _ = std::process::Command::new(&path).arg("nominimize").spawn();
+        if path.is_file()
+            && try_spawn(
+                std::process::Command::new(&path).arg("nominimize"),
+                "hotkey launcher",
+            )
+        {
             // `Application.Exit()` runs `MainForm_FormClosing`:
             // dirty prompt + geometry write-back, same as `file.exit`.
             exit_app(ctx);
@@ -5155,10 +5161,28 @@ pub fn platform_is_admin() -> bool {
     false
 }
 
+/// Spawn a helper process (elevated relaunch, sibling launcher) and
+/// report whether it actually started. Callers that exit this instance
+/// on success MUST gate the exit on this: a failed spawn (no `pkexec`
+/// installed, sibling binary not executable, ...) previously still
+/// exited, so the menu click just made the app vanish with nothing
+/// opening in its place.
+fn try_spawn(cmd: &mut std::process::Command, what: &str) -> bool {
+    match cmd.spawn() {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("openrecorder: cannot start {what}: {e}");
+            false
+        }
+    }
+}
+
 /// `VistaSecurity.RestartElevated(arguments, exitOriginal: true)` —
 /// relaunch the binary elevated, then exit this instance like
 /// `Environment.Exit(0)` (no `FormClosing`, no dirty prompt, no geometry
-/// save — matching the specified behaviour exactly).
+/// save — matching the specified behaviour exactly). The exit only
+/// happens when the elevated helper actually spawned; on spawn failure
+/// the app stays open and says why instead of vanishing silently.
 fn restart_elevated(file: Option<&str>, sched: bool) {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
@@ -5167,73 +5191,88 @@ fn restart_elevated(file: Option<&str>, sched: bool) {
             return;
         }
     };
-    #[cfg(windows)]
-    {
-        // `ProcessStartInfo.Arguments` hands the string to
-        // `CreateProcess` verbatim; the PowerShell relay wraps both
-        // paths in single quotes, where a literal `'` must be doubled
-        // (`''`) or the quote terminates the string early and the
-        // relaunch breaks on paths like `C:\it's\macro.mcr`.
-        let ps_quote = |s: &str| s.replace('\'', "''");
-        let exe = ps_quote(&exe.display().to_string());
-        let arguments = match file {
-            Some(f) if sched => format!(" \"{f}\" /sched"),
-            Some(f) => format!(" \"{f}\""),
-            None => String::new(),
-        };
-        let command = if arguments.is_empty() {
-            format!("Start-Process -FilePath '{exe}' -Verb RunAs")
-        } else {
-            format!(
-                "Start-Process -FilePath '{exe}' -ArgumentList '{}' -Verb RunAs",
-                ps_quote(&arguments)
+    let spawned = {
+        #[cfg(windows)]
+        {
+            // `ProcessStartInfo.Arguments` hands the string to
+            // `CreateProcess` verbatim; the PowerShell relay wraps both
+            // paths in single quotes, where a literal `'` must be doubled
+            // (`''`) or the quote terminates the string early and the
+            // relaunch breaks on paths like `C:\it's\macro.mcr`.
+            let ps_quote = |s: &str| s.replace('\'', "''");
+            let exe = ps_quote(&exe.display().to_string());
+            let arguments = match file {
+                Some(f) if sched => format!(" \"{f}\" /sched"),
+                Some(f) => format!(" \"{f}\""),
+                None => String::new(),
+            };
+            let command = if arguments.is_empty() {
+                format!("Start-Process -FilePath '{exe}' -Verb RunAs")
+            } else {
+                format!(
+                    "Start-Process -FilePath '{exe}' -ArgumentList '{}' -Verb RunAs",
+                    ps_quote(&arguments)
+                )
+            };
+            try_spawn(
+                std::process::Command::new("powershell").args(["-NoProfile", "-Command", &command]),
+                "elevated relaunch",
             )
-        };
-        let _ = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &command])
-            .spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // `osascript ... with administrator privileges` is the macOS
+            // equivalent of `runas`; it prompts for the user's password.
+            // The inner command is a shell string, so every path is
+            // POSIX single-quoted first (a macro named
+            // `$(touch /tmp/pwn).mcr` must not execute as admin), then
+            // the whole script is escaped for the AppleScript string.
+            let sh_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+            let mut inner = sh_quote(&exe.display().to_string());
+            if let Some(f) = file {
+                inner.push(' ');
+                inner.push_str(&sh_quote(f));
+            }
+            if sched {
+                inner.push_str(" /sched");
+            }
+            let script = format!(
+                "do shell script \"{}\" with administrator privileges",
+                inner.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            try_spawn(
+                std::process::Command::new("osascript").args(["-e", &script]),
+                "elevated relaunch",
+            )
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            // pkexec takes argv directly — no shell, so a file path
+            // containing `$(...)`/backticks/spaces cannot break out or
+            // execute before the elevation prompt.
+            let mut cmd = std::process::Command::new("pkexec");
+            cmd.arg(&exe);
+            if let Some(f) = file {
+                cmd.arg(f);
+            }
+            if sched {
+                cmd.arg("/sched");
+            }
+            try_spawn(&mut cmd, "elevated relaunch (pkexec)")
+        }
+    };
+    if spawned {
+        let _ = slint::quit_event_loop();
+    } else {
+        message_dialog()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Restart as administrator")
+            .set_description(
+                "Could not start the elevated instance. \
+                 The application will stay open.",
+            )
+            .show();
     }
-    #[cfg(target_os = "macos")]
-    {
-        // `osascript ... with administrator privileges` is the macOS
-        // equivalent of `runas`; it prompts for the user's password.
-        // The inner command is a shell string, so every path is
-        // POSIX single-quoted first (a macro named
-        // `$(touch /tmp/pwn).mcr` must not execute as admin), then
-        // the whole script is escaped for the AppleScript string.
-        let sh_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-        let mut inner = sh_quote(&exe.display().to_string());
-        if let Some(f) = file {
-            inner.push(' ');
-            inner.push_str(&sh_quote(f));
-        }
-        if sched {
-            inner.push_str(" /sched");
-        }
-        let script = format!(
-            "do shell script \"{}\" with administrator privileges",
-            inner.replace('\\', "\\\\").replace('"', "\\\"")
-        );
-        let _ = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        // pkexec takes argv directly — no shell, so a file path
-        // containing `$(...)`/backticks/spaces cannot break out or
-        // execute before the elevation prompt.
-        let mut cmd = std::process::Command::new("pkexec");
-        cmd.arg(&exe);
-        if let Some(f) = file {
-            cmd.arg(f);
-        }
-        if sched {
-            cmd.arg("/sched");
-        }
-        let _ = cmd.spawn();
-    }
-    let _ = slint::quit_event_loop();
 }
 
 /// `file.exit`/`ConfirmDiscard` share the dirty prompt;
@@ -5485,6 +5524,29 @@ mod tests {
         assert!(claim_once(&flag));
         assert!(!claim_once(&flag));
         assert!(!claim_once(&flag));
+    }
+
+    /// Menu-wiring audit: Tools > Restart as administrator and
+    /// Tools > Bind macros to hotkeys exit this instance after spawning
+    /// a helper — a failed spawn (no `pkexec` installed, sibling
+    /// launcher not executable) must report failure so the callers
+    /// stay open / fall back instead of vanishing silently.
+    #[test]
+    fn try_spawn_reports_failure_for_missing_program() {
+        assert!(!try_spawn(
+            &mut std::process::Command::new("/nonexistent/openrecorder-helper"),
+            "test helper",
+        ));
+        #[cfg(unix)]
+        assert!(try_spawn(
+            &mut std::process::Command::new("true"),
+            "test helper"
+        ));
+        #[cfg(windows)]
+        assert!(try_spawn(
+            std::process::Command::new("cmd").args(["/C", "exit"]),
+            "test helper",
+        ));
     }
 
     /// File-lifecycle audit: Yes -> Save() -> write fails (read-only /
