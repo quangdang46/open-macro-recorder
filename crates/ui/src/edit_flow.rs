@@ -30,7 +30,7 @@
 //! - `AddRecent`'s MoveToTop SWAPS slots 0 and idx (settings_store port).
 
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use openrecorder_engine::clipboard;
 use openrecorder_engine::collection::{FileMacroParser, MacroCommandsCollection};
@@ -357,6 +357,17 @@ pub struct UndoAction {
     /// command) for adds, `"\n"`-joined `ToString()` for deletes — exactly
     /// like the specified `CommandsStr`.
     pub commands_str: String,
+    /// Identity of the live rows this action added (or, for a delete,
+    /// the rows most recently restored by its undo). The specified
+    /// `UndoDeleteAt` removes by position, so an edit-dialog change
+    /// to an added row does not stop undo removing it; matching the
+    /// payload text alone no-ops after such an edit and redo then
+    /// duplicates the row. Weak refs: rows that left the document
+    /// (record Replace, file load) simply don't resolve, keeping the
+    /// removal a no-op instead of deleting an innocent neighbour.
+    /// Empty when the caller has no live rows (empty parse/recording)
+    /// — removal then falls back to payload matching.
+    pub rows: Vec<Weak<Mutex<dyn MacroCommand>>>,
 }
 
 /// Port of `UndoEngine`: an action list plus a cursor; logging truncates
@@ -371,14 +382,43 @@ pub struct UndoEngine {
 
 impl UndoEngine {
     /// `LogAction` — drops the redo tail, appends, moves the cursor.
-    pub fn log(&mut self, kind: UndoActionKind, index: usize, commands_str: String) {
+    pub fn log(
+        &mut self,
+        kind: UndoActionKind,
+        index: usize,
+        commands_str: String,
+        rows: &[SharedCommand],
+    ) {
         self.actions.truncate(self.pos);
         self.actions.push(UndoAction {
             kind,
             index,
             commands_str,
+            rows: rows.iter().map(Arc::downgrade).collect(),
         });
         self.pos += 1;
+    }
+
+    /// Re-point an action at the fresh rows its undo/redo just
+    /// re-inserted, so the inverse removal finds them even after an
+    /// edit or move.
+    pub fn set_rows(&mut self, action_pos: usize, rows: &[SharedCommand]) {
+        if let Some(action) = self.actions.get_mut(action_pos) {
+            action.rows = rows.iter().map(Arc::downgrade).collect();
+        }
+    }
+
+    /// An edit dialog replaced a row's `Arc` in place
+    /// (`replace_command`): keep every logged identity pointing at
+    /// the live row.
+    pub fn replace_row(&mut self, old: &SharedCommand, new: &SharedCommand) {
+        for action in &mut self.actions {
+            for row in &mut action.rows {
+                if row.upgrade().is_some_and(|live| Arc::ptr_eq(&live, old)) {
+                    *row = Arc::downgrade(new);
+                }
+            }
+        }
     }
 
     pub fn undo_enabled(&self) -> bool {
@@ -390,20 +430,22 @@ impl UndoEngine {
     }
 
     /// Next action to undo (`_actionsList[_currentIndex - 1]`), cursor
-    /// already moved past it.
-    pub fn undo(&mut self) -> Option<UndoAction> {
+    /// already moved past it. The returned position lets the caller
+    /// re-point the action at re-inserted rows via `set_rows`.
+    pub fn undo(&mut self) -> Option<(usize, UndoAction)> {
         if self.pos == 0 {
             return None;
         }
         self.pos -= 1;
-        self.actions.get(self.pos).cloned()
+        self.actions.get(self.pos).cloned().map(|a| (self.pos, a))
     }
 
     /// Next action to redo (`_actionsList[_currentIndex]`).
-    pub fn redo(&mut self) -> Option<UndoAction> {
+    pub fn redo(&mut self) -> Option<(usize, UndoAction)> {
         let action = self.actions.get(self.pos)?.clone();
+        let at = self.pos;
         self.pos += 1;
-        Some(action)
+        Some((at, action))
     }
 
     /// `Reset` — clears state only; enabled flags are derived anyway.
@@ -1247,6 +1289,32 @@ impl AppState {
     /// exact match; no match (rows edited/moved apart since) is a
     /// no-op like the shrunk-list case, never a wrong-row delete.
     fn remove_payload_rows(&mut self, action: &UndoAction) {
+        // Identity first: the exact rows this action added/restored,
+        // wherever they now sit and however they were edited since.
+        // None resolving (document replaced under the entry) is a
+        // no-op, never a neighbour delete.
+        if !action.rows.is_empty() {
+            let mut indices: Vec<usize> = action
+                .rows
+                .iter()
+                .filter_map(|row| row.upgrade())
+                .filter_map(|cmd| self.collection.position_of(&cmd))
+                .collect();
+            indices.sort_unstable();
+            indices.dedup();
+            if indices.is_empty() {
+                return;
+            }
+            let removed: Vec<SharedCommand> = indices
+                .iter()
+                .filter_map(|&i| self.collection.get(i).cloned())
+                .collect();
+            indent_note_remove_indices(&self.collection, &indices, &removed);
+            self.collection.remove_indices(&indices);
+            self.remap_after_remove_indices(&indices);
+            indent_redraw_from(&self.collection, indices[0]);
+            return;
+        }
         let payload: Vec<&str> = action
             .commands_str
             .split('\n')
@@ -1286,7 +1354,7 @@ impl AppState {
     /// Port of `UndoEngine.Undo` + `MainForm.UndoBulkAdd`/`UndoDeleteAt`.
     /// Returns true when an action was applied.
     pub fn undo(&mut self) -> bool {
-        let Some(action) = self.undo.undo() else {
+        let Some((action_pos, action)) = self.undo.undo() else {
             return false;
         };
         match action.kind {
@@ -1306,7 +1374,8 @@ impl AppState {
                 // `BulkAddCommands` builds fresh `ListViewItem`s
                 // (`IndentCount` = 0) then `RedrawListViewIndent(index)`.
                 indent_note_insert(&self.collection, at, &cmds);
-                self.collection.insert_range_at(at, cmds);
+                self.collection.insert_range_at(at, cmds.iter().cloned());
+                self.undo.set_rows(action_pos, &cmds);
                 self.dirty = true;
                 // `BulkAddCommands` builds fresh `ListViewItem`s for the
                 // restored rows — they are NOT selected — while surviving
@@ -1326,7 +1395,7 @@ impl AppState {
 
     /// Port of `UndoEngine.Redo` — inverse of [`AppState::undo`].
     pub fn redo(&mut self) -> bool {
-        let Some(action) = self.undo.redo() else {
+        let Some((action_pos, action)) = self.undo.redo() else {
             return false;
         };
         match action.kind {
@@ -1338,7 +1407,8 @@ impl AppState {
                 let at = action.index.min(self.collection.len());
                 let n = cmds.len();
                 indent_note_insert(&self.collection, at, &cmds);
-                self.collection.insert_range_at(at, cmds);
+                self.collection.insert_range_at(at, cmds.iter().cloned());
+                self.undo.set_rows(action_pos, &cmds);
                 self.dirty = true;
                 // Re-added items were never selected in C# — only the
                 // surviving rows' selection/focus shift past the insert.
@@ -1541,7 +1611,12 @@ impl AppState {
         // serializing it is correct even if the row already left the
         // collection (record-Replace, file load).
         let payload = Self::serialize_commands(std::slice::from_ref(command));
-        self.undo.log(UndoActionKind::AddCommands, at, payload);
+        self.undo.log(
+            UndoActionKind::AddCommands,
+            at,
+            payload,
+            std::slice::from_ref(command),
+        );
         // `AddNewCommandToList` tail: the
         // inserted row's `IndentCount` comes from the PREVIOUS item's
         // stored value (+1 for IF/REPEAT/END IF/END REPEAT), and only a
@@ -1853,6 +1928,7 @@ impl AppState {
                 // of the indent book changes with the new Arc.
                 if let Some(old) = self.collection.get(pos).cloned() {
                     indent_note_replace(&self.collection, &old, &command);
+                    self.undo.replace_row(&old, &command);
                 }
                 self.collection.remove_at(pos);
                 self.collection.insert_at(pos, command.clone());
@@ -2006,8 +2082,12 @@ impl AppState {
                 .filter_map(|&i| self.collection.get(i).cloned())
                 .collect();
             let payload = Self::serialize_joined(&payload_cmds);
-            self.undo
-                .log(UndoActionKind::DeleteCommands, sel[0], payload);
+            self.undo.log(
+                UndoActionKind::DeleteCommands,
+                sel[0],
+                payload,
+                &payload_cmds,
+            );
         }
         // Batched removal: the per-row loop (indent-book member scan +
         // collection memmove/label scan + selection remap, each O(n))
@@ -2301,7 +2381,8 @@ impl AppState {
             .insert_range_at(ins_at, parsed.iter().cloned());
         self.dirty = true;
         let payload = Self::serialize_commands(&parsed);
-        self.undo.log(UndoActionKind::AddCommands, ins_at, payload);
+        self.undo
+            .log(UndoActionKind::AddCommands, ins_at, payload, &parsed);
         indent_redraw_from(&self.collection, ins_at);
         // `BulkAddCommands` preserves surviving `ListViewItem` selection
         // and focus — they shift past the insert (the deleted selection
@@ -2579,7 +2660,7 @@ impl AppState {
             self.dirty = true;
             let payload = Self::serialize_commands(&parsed);
             self.undo
-                .log(UndoActionKind::AddCommands, ensure_at, payload);
+                .log(UndoActionKind::AddCommands, ensure_at, payload, &parsed);
             indent_redraw_from(&self.collection, ensure_at);
             // `BulkAddCommands` preserves the existing rows' selection —
             // indices at/past the insert point shift by the added count.
@@ -3102,6 +3183,7 @@ impl AppState {
         };
         let outcome = merge_recorded(&existing, recorded.clone(), merge_mode, &sel);
         let payload = Self::serialize_commands(&recorded);
+        let recorded_rows = recorded.clone();
 
         // Apply the merge. Only a selection-anchored InsertAtCursor
         // inserts mid-list; every other mode appends at the end —
@@ -3131,8 +3213,12 @@ impl AppState {
             }
             indent_redraw_from(&self.collection, book_at);
         }
-        self.undo
-            .log(UndoActionKind::AddCommands, outcome.undo_index, payload);
+        self.undo.log(
+            UndoActionKind::AddCommands,
+            outcome.undo_index,
+            payload,
+            &recorded_rows,
+        );
         self.note_pending_safe_dirty();
         // `pending_dialog` intentionally survives the merge — see
         // `begin_record_confirmed`: the record hotkey can fire while an
@@ -3226,6 +3312,10 @@ impl AppState {
             indent_note_insert(&self.collection, at, added);
             adopt_redraw = Some(at);
         }
+        let recorded_rows: Vec<SharedCommand> = merged
+            .get(undo_index..undo_index + recorded_count)
+            .unwrap_or(&[])
+            .to_vec();
         self.collection.clear();
         for cmd in merged {
             self.collection.add(cmd);
@@ -3236,8 +3326,12 @@ impl AppState {
         if let Some(at) = adopt_redraw {
             indent_redraw_from(&self.collection, at);
         }
-        self.undo
-            .log(UndoActionKind::AddCommands, undo_index, undo_payload);
+        self.undo.log(
+            UndoActionKind::AddCommands,
+            undo_index,
+            undo_payload,
+            &recorded_rows,
+        );
         self.note_pending_safe_dirty();
         self.apply_record_selection(sel_mode, undo_index, recorded_count);
         // `BulkAddCommands` -> `EnsureVisible(index)` when the insert
@@ -4571,6 +4665,54 @@ mod tests {
         );
         assert!(state.redo());
         assert_eq!(state.collection().to_lines(), "DELAY : 1\nDELAY : 3\n");
+    }
+
+    #[test]
+    fn undo_of_add_after_edit_removes_edited_row_not_duplicate_on_redo() {
+        // Insert logs the pre-edit payload; a later edit-dialog OK
+        // (batch-3 dialogs replace the row's Arc) changes the row so
+        // its serialization no longer matches the logged payload.
+        // Undo must still remove that row (the specified removes by
+        // position) — a payload-only match no-ops, leaving the edited
+        // row behind, and redo then inserts a second copy.
+        let mut state = state_with_commands(&["COMMENT : keep"]);
+        state.set_current_index(Some(0));
+        let _ = state.insert_command("DelayCommand");
+        state.confirm_dialog();
+        assert_eq!(state.collection().len(), 2);
+        // Edit the inserted row through the replace-Arc dialog path.
+        let _ = state.edit_command(1);
+        let edited = mcr::parse_multiline("DELAY : 500").unwrap().remove(0);
+        state.replace_command(1, edited);
+        state.confirm_dialog();
+        assert_eq!(
+            state.collection().to_lines(),
+            "COMMENT : keep\nDELAY : 500\n"
+        );
+        assert!(state.undo());
+        assert_eq!(state.collection().to_lines(), "COMMENT : keep\n");
+        // Redo re-inserts the logged payload exactly once.
+        assert!(state.redo());
+        assert_eq!(state.collection().len(), 2);
+        assert_eq!(names(&state), vec!["COMMENT", "DELAY"]);
+    }
+
+    #[test]
+    fn redo_of_delete_after_editing_restored_row_removes_it() {
+        // Same hazard mirrored: delete -> undo restores the row ->
+        // edit the restored row -> redo must delete it again, not
+        // no-op on the payload mismatch and leave it behind.
+        let mut state = state_with_commands(&["DELAY : 1", "COMMENT : b"]);
+        state.set_selection(&[1]);
+        state.delete_selected(false);
+        assert!(state.undo());
+        assert_eq!(state.collection().len(), 2);
+        let _ = state.edit_command(1);
+        let edited = mcr::parse_multiline("COMMENT : edited").unwrap().remove(0);
+        state.replace_command(1, edited);
+        state.confirm_dialog();
+        assert!(state.redo());
+        assert_eq!(state.collection().to_lines(), "DELAY : 1\n");
     }
 
     #[test]
