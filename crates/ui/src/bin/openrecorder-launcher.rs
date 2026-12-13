@@ -2024,14 +2024,12 @@ fn edit_dialog_modal(
                     // non-UTF-8 name would mangle to U+FFFD and fail to
                     // open anyway; keep the field unchanged instead of
                     // writing a path that can't resolve (String-typed
-                    // residual, internal notes BD44).
+                    // residual, internal notes BD44) — but say so,
+                    // instead of the pick silently doing nothing.
                     if let Some(s) = path.to_str() {
                         form.set_path_text(s.into());
                     } else {
-                        eprintln!(
-                            "openrecorder-launcher: picked path {:?} is not valid UTF-8",
-                            path
-                        );
+                        openrecorder_ui::dialog_shell::report_non_utf8_picked_path(&path);
                     }
                 }
             });

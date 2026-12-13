@@ -42,8 +42,8 @@
 //!   [`crate::fallback_prompt`] (audit F6).
 //! - rfd's Windows backend never sets `FOS_OVERWRITEPROMPT`, so the
 //!   save pickers re-implement the desktop UI `OverwritePrompt` themselves
-//!   (`confirm_save_overwrite`, Windows-only — other rfd backends
-//!   prompt natively).
+//!   (`confirm_save_overwrite` — Windows and the typed-path fallback;
+//!   other rfd backends prompt natively).
 //! - Playback `UiRequest::ConfirmYesNo` uses the same rfd Yes/No dialog;
 //!   `PromptString`/`PromptInt` show the non-blocking
 //!   `PromptForm` and answer the worker's channel on OK/cancel.
@@ -1443,22 +1443,118 @@ const RECORD_OVERWRITE_MESSAGE: &str =
 /// Windows-only shim: AppKit `NSSavePanel`, GTK
 /// `do_overwrite_confirmation` and zenity `--confirm-overwrite` already
 /// prompt natively, and a second port-side prompt would double-ask
-/// there (audit `w3-file-flows-deep` F1).
-fn confirm_save_overwrite(path: &Path) -> bool {
-    if !cfg!(windows) || !path.exists() {
-        return true;
+/// there (audit `w3-file-flows-deep` F1). The typed-path fallback
+/// picker prompts nowhere natively, so it prompts here instead — on
+/// the FINAL path (after any `DefaultExt` append), not the typed name:
+/// typing `foo` writes `foo.mcr`, and prompting about `foo` would let
+/// an existing `foo.mcr` be replaced unconfirmed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OverwriteAnswer {
+    Proceed,
+    /// "No" — re-show the picker, like `GetSaveFileName` looping.
+    Repick,
+    /// The prompt itself could not run — abort the pick rather than
+    /// loop the picker forever.
+    Abort,
+}
+
+fn confirm_save_overwrite(path: &Path) -> OverwriteAnswer {
+    if !path.exists() {
+        return OverwriteAnswer::Proceed;
+    }
+    if crate::fallback_prompt::file_fallback_needed() {
+        use crate::fallback_prompt::{show_fallback_message, FallbackButtons, FallbackResult};
+        return match show_fallback_message(
+            "Confirm Save As",
+            &format!(
+                "\"{}\" already exists.\nDo you want to replace it?",
+                path.display()
+            ),
+            FallbackButtons::YesNo,
+        ) {
+            Some(FallbackResult::Yes) => OverwriteAnswer::Proceed,
+            Some(_) => OverwriteAnswer::Repick,
+            None => OverwriteAnswer::Abort,
+        };
+    }
+    if !cfg!(windows) {
+        return OverwriteAnswer::Proceed;
     }
     // Closest rfd surface to the OS prompt: same caption and Yes/No
     // shape; the body keeps the OS wording with the full path.
     // The OS "Confirm Save As" prompt carries a warning icon.
-    confirm_yes_no_titled_icon(
+    if confirm_yes_no_titled_icon(
         &format!(
             "\"{}\" already exists.\nDo you want to replace it?",
             path.display()
         ),
         "Confirm Save As",
         NativeMessageIcon::Warning,
-    )
+    ) {
+        OverwriteAnswer::Proceed
+    } else {
+        OverwriteAnswer::Repick
+    }
+}
+
+/// Save-picker loop shared by Save As / Compile to EXE / COPY FILE
+/// browse: pick, append `default_ext` when the name has no extension
+/// (`DefaultExt` compatibility — see [`dotnet_has_extension`]), then
+/// run the overwrite confirm on that final path. `None` = cancelled
+/// (or the confirm prompt could not run).
+fn pick_save_path(
+    mut pick: impl FnMut() -> Option<PathBuf>,
+    default_ext: Option<&str>,
+    mut confirm: impl FnMut(&Path) -> OverwriteAnswer,
+) -> Option<PathBuf> {
+    loop {
+        let path = pick()?;
+        let path = match default_ext {
+            Some(ext) if !dotnet_has_extension(&path) => {
+                let mut s = path.into_os_string();
+                s.push(".");
+                s.push(ext);
+                PathBuf::from(s)
+            }
+            _ => path,
+        };
+        match confirm(&path) {
+            OverwriteAnswer::Proceed => return Some(path),
+            OverwriteAnswer::Repick => continue,
+            OverwriteAnswer::Abort => return None,
+        }
+    }
+}
+
+/// Pick loop for the `String`-typed file API: a non-UTF-8 name can't
+/// round-trip (a U+FFFD-mangled path would open/save the wrong file),
+/// so report the rejection and re-show the picker instead of silently
+/// dropping the pick — the user just chose that file and deserves to
+/// know why nothing happened. `None` = picker cancelled.
+fn pick_utf8_path(
+    mut pick: impl FnMut() -> Option<PathBuf>,
+    mut report: impl FnMut(&Path),
+) -> Option<String> {
+    loop {
+        let path = pick()?;
+        match path.to_str() {
+            Some(s) => return Some(s.to_string()),
+            None => report(&path),
+        }
+    }
+}
+
+/// The non-UTF-8 pick rejection shown by every picker site (also the
+/// launcher's browse button, which keeps its field unchanged).
+pub fn report_non_utf8_picked_path(path: &Path) {
+    eprintln!("openrecorder: picked path {path:?} is not valid UTF-8; cannot use it");
+    message_dialog()
+        .set_level(rfd::MessageLevel::Error)
+        .set_description(
+            "The selected path is not valid UTF-8 and cannot be used. \
+             Please choose a different file.",
+        )
+        .show();
 }
 
 /// Native open-file picker, or the Slint path-entry fallback on
@@ -1548,39 +1644,15 @@ fn fallback_file_dialog(
         // and leaves the cursor where the file name goes.
         initial.push("");
     }
-    loop {
-        let path = match crate::fallback_prompt::show_fallback_file(
-            title,
-            &hint,
-            &initial.to_string_lossy(),
-        ) {
-            Some(path) => path?,
-            // Helper could not run: keep rfd's degraded answer.
-            None => return None,
-        };
-        // The native save pickers prompt before overwriting (portal /
-        // zenity `--confirm-overwrite`); the path entry must too, or
-        // a typed existing path would silently replace the file.
-        // "No" re-shows the entry, like `GetSaveFileName` looping.
-        if save && path.exists() {
-            use crate::fallback_prompt::{show_fallback_message, FallbackButtons, FallbackResult};
-            match show_fallback_message(
-                "Confirm Save As",
-                &format!(
-                    "\"{}\" already exists.\nDo you want to replace it?",
-                    path.display()
-                ),
-                FallbackButtons::YesNo,
-            ) {
-                Some(FallbackResult::Yes) => return Some(path),
-                Some(_) => {
-                    initial = path;
-                    continue;
-                }
-                None => return None,
-            }
-        }
-        return Some(path);
+    // No overwrite prompt here: the save callers run
+    // `confirm_save_overwrite` on the FINAL path (after the
+    // `DefaultExt` append), which prompts through the fallback
+    // message when this typed-path picker was used — prompting on
+    // the typed name here would confirm the wrong file.
+    match crate::fallback_prompt::show_fallback_file(title, &hint, &initial.to_string_lossy()) {
+        Some(path) => path,
+        // Helper could not run: keep rfd's degraded answer.
+        None => None,
     }
 }
 
@@ -1624,63 +1696,35 @@ fn dotnet_has_extension(path: &Path) -> bool {
 }
 
 fn pick_save_file() -> Option<PathBuf> {
-    loop {
-        let path = save_file_dialog(&[("Macro files", &["mcr"])], None, None, "Save As")?;
-        // `saveMacroDialog.DefaultExt = "mcr"` appends the extension when
-        // the typed name has none (same emulation as compile_to_exe/.exe).
-        // `dotnet_has_extension` mirrors `Path.HasExtension`, including the
-        // trailing-dot (`foo.` -> `foo..mcr`) and leading-dot (`.mcr` -> no
-        // append) edges.
-        let path = if !dotnet_has_extension(&path) {
-            let mut s = path.into_os_string();
-            s.push(".mcr");
-            PathBuf::from(s)
-        } else {
-            path
-        };
-        // `FOS_OVERWRITEPROMPT`: No re-shows `GetSaveFileName` (the OS
-        // picker loops), Cancel aborts the whole pick.
-        if confirm_save_overwrite(&path) {
-            return Some(path);
-        }
-    }
+    // `saveMacroDialog.DefaultExt = "mcr"` appends the extension when
+    // the typed name has none; the overwrite confirm then runs on
+    // that final path (see `pick_save_path`).
+    pick_save_path(
+        || save_file_dialog(&[("Macro files", &["mcr"])], None, None, "Save As"),
+        Some("mcr"),
+        confirm_save_overwrite,
+    )
 }
 
 fn pick_browse_file(target: BrowseTarget) -> Option<String> {
-    loop {
-        let path = match target {
+    // The picked path lands in a `String` command field that is
+    // written back into the `.mcr` verbatim — a non-UTF-8 name would
+    // bake U+FFFD into the file (our model is UTF-8 `String`
+    // end-to-end, documented residual BD44), so `pick_utf8_path`
+    // rejects it loudly and re-shows the picker.
+    pick_utf8_path(
+        || match target {
             // `btnBrowseTo` on COPY FILE is a SaveFileDialog in C# —
-            // `OverwritePrompt` applies here too.
-            BrowseTarget::CopyFileTo => save_file_dialog(&[], None, None, "Save As"),
+            // `OverwritePrompt` applies here too (no DefaultExt).
+            BrowseTarget::CopyFileTo => pick_save_path(
+                || save_file_dialog(&[], None, None, "Save As"),
+                None,
+                confirm_save_overwrite,
+            ),
             _ => pick_file_dialog(&[], None, None, "Open"),
-        }?;
-        if matches!(target, BrowseTarget::CopyFileTo) && !confirm_save_overwrite(&path) {
-            continue;
-        }
-        // The picked path lands in a `String` command field that is
-        // written back into the `.mcr` verbatim — a non-UTF-8 name
-        // would bake U+FFFD into the file (C#'s UTF-16 strings keep it
-        // lossless; our model is UTF-8 `String` end-to-end, documented
-        // residual BD44). Reject loudly and re-show the picker rather
-        // than silently corrupt the macro.
-        match path.to_str() {
-            Some(s) => return Some(s.to_string()),
-            None => {
-                eprintln!(
-                    "openrecorder: picked path {:?} is not valid UTF-8; cannot store in a .mcr field",
-                    path
-                );
-                message_dialog()
-                    .set_level(rfd::MessageLevel::Error)
-                    .set_description(
-                        "The selected path is not valid UTF-8 and cannot be \
-                         stored in a macro file. Please choose a different file.",
-                    )
-                    .show();
-                continue;
-            }
-        }
-    }
+        },
+        report_non_utf8_picked_path,
+    )
 }
 
 // ===========================================================================
@@ -2369,10 +2413,11 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
         }
         DialogKind::EditPlayMacro => {
             // Same non-UTF-8 guard as `pick_browse_file` — the result is
-            // stored in a `String` command field written back to `.mcr`.
-            let browse: Rc<dyn Fn() -> Option<String>> = Rc::new(|| {
-                pick_open_file().and_then(|p| p.to_str().map(str::to_string))
-            });
+            // stored in a `String` command field written back to `.mcr`,
+            // so a non-UTF-8 pick is reported and the picker re-shown
+            // instead of silently leaving the field unchanged.
+            let browse: Rc<dyn Fn() -> Option<String>> =
+                Rc::new(|| pick_utf8_path(pick_open_file, report_non_utf8_picked_path));
             edit14!(|cb| {
                 dialogs_edit4::open_edit_play_macro(
                     cmd.clone(),
@@ -2759,32 +2804,16 @@ fn launch_hotkey_launcher(ctx: &ShellCtx) {
 /// trial-cap reminder when unlicensed (>30 commands), then
 /// `"Build successful"`/`"Build complete"`.
 fn compile_to_exe(ctx: &ShellCtx) {
-    // `saveFileDialog1` loops like `GetSaveFileName`: a "No" on the
-    // overwrite prompt re-shows the picker, Cancel returns silently.
-    let output = loop {
-        let Some(path) =
-            save_file_dialog(&[("EXE files", &["exe"])], None, None, "Save As")
-        else {
-            return; // Cancel — C# `fileName == ""` returns silently.
-        };
-        // `saveFileDialog1.DefaultExt = "exe"` — the desktop UI appends it when
-        // the typed name has no extension; rfd does not.
-        // `dotnet_has_extension` mirrors `Path.HasExtension`: `foo.` gets
-        // `.exe` appended (`foo..exe`, the the desktop UI quirk) while `.exe`
-        // does NOT (`.exe.exe` would diverge).
-        let output = if !dotnet_has_extension(&path) {
-            let mut name = path
-                .file_name()
-                .unwrap_or_else(|| std::ffi::OsStr::new(""))
-                .to_os_string();
-            name.push(".exe");
-            path.with_file_name(name)
-        } else {
-            path
-        };
-        if confirm_save_overwrite(&output) {
-            break output;
-        }
+    // `saveFileDialog1.DefaultExt = "exe"` appends the extension when
+    // the typed name has none; the overwrite confirm runs on that
+    // final path, a "No" re-shows the picker, Cancel returns silently
+    // (C# `fileName == ""`).
+    let Some(output) = pick_save_path(
+        || save_file_dialog(&[("EXE files", &["exe"])], None, None, "Save As"),
+        Some("exe"),
+        confirm_save_overwrite,
+    ) else {
+        return;
     };
 
     let (commands, compile_settings) = {
@@ -4666,15 +4695,12 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             }
         }
         MenuOutcome::PickOpenFile => {
-            if let Some(path) = pick_open_file() {
-                // Non-UTF-8 names can't round-trip through the
-                // `String`-typed file API — skip rather than show a
-                // "Cannot load" dialog for a U+FFFD-mangled path.
-                let Some(name) = path.to_str() else {
-                    eprintln!("openrecorder: picked path {path:?} is not valid UTF-8");
-                    return;
-                };
-                let outcome = ctx.state.borrow_mut().open_file(name);
+            // Non-UTF-8 names can't round-trip through the
+            // `String`-typed file API — report and re-show the picker
+            // rather than silently dropping the pick (or showing a
+            // "Cannot load" dialog for a U+FFFD-mangled path).
+            if let Some(name) = pick_utf8_path(pick_open_file, report_non_utf8_picked_path) {
+                let outcome = ctx.state.borrow_mut().open_file(&name);
                 match outcome {
                     FileOutcome::Loaded { .. } => post_dialog(ctx),
                     FileOutcome::NotFound => ctx.refresh.set(true),
@@ -4683,10 +4709,10 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
                         // throws out of `LoadFile` -> unhandled-exception
                         // dialog. This implementation can't reproduce the .NET crash
                         // box; an error dialog is the closest surface.
-                        eprintln!("openrecorder: cannot load {}: {e}", path.display());
+                        eprintln!("openrecorder: cannot load {name}: {e}");
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
-                            .set_description(format!("Cannot load {}:\n{e}", path.display()))
+                            .set_description(format!("Cannot load {name}:\n{e}"))
                             .show();
                         ctx.refresh.set(true);
                     }
@@ -4704,22 +4730,19 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             ctx.refresh.set(true);
         }
         MenuOutcome::PickSaveFile => {
-            if let Some(path) = pick_save_file() {
-                // Same non-UTF-8 guard — `save_as_file` would otherwise
-                // create a NEW file under the U+FFFD-mangled name.
-                let Some(name) = path.to_str() else {
-                    eprintln!("openrecorder: picked path {path:?} is not valid UTF-8");
-                    return;
-                };
+            // Same non-UTF-8 guard — `save_as_file` would otherwise
+            // create a NEW file under the U+FFFD-mangled name; report
+            // and re-show the picker instead of silently not saving.
+            if let Some(name) = pick_utf8_path(pick_save_file, report_non_utf8_picked_path) {
                 // `SaveAS` tail — rewrites `Text` (drops the license
                 // suffix) before `SaveFile` writes the bytes.
-                match ctx.state.borrow_mut().save_as_file(name) {
+                match ctx.state.borrow_mut().save_as_file(&name) {
                     Ok(()) => post_dialog(ctx),
                     // Reference `SaveFile` catch -> `MessageBox.Show(ex.Message,
                     // "Error")`; the specified behaviour crashes (no try/catch). Surface
                     // the io error instead of only logging it.
                     Err(e) => {
-                        eprintln!("openrecorder: cannot save {}: {e}", path.display());
+                        eprintln!("openrecorder: cannot save {name}: {e}");
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
                             .set_title("Error")
@@ -4730,20 +4753,16 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             }
         }
         MenuOutcome::PickImportFile => {
-            if let Some(path) = pick_open_file() {
-                let Some(name) = path.to_str() else {
-                    eprintln!("openrecorder: picked path {path:?} is not valid UTF-8");
-                    return;
-                };
-                let outcome = ctx.state.borrow_mut().import_file(name);
+            if let Some(name) = pick_utf8_path(pick_open_file, report_non_utf8_picked_path) {
+                let outcome = ctx.state.borrow_mut().import_file(&name);
                 match outcome {
                     FileOutcome::Loaded { .. } => post_dialog(ctx),
                     FileOutcome::NotFound => ctx.refresh.set(true),
                     FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
-                        eprintln!("openrecorder: cannot import {}: {e}", path.display());
+                        eprintln!("openrecorder: cannot import {name}: {e}");
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
-                            .set_description(format!("Cannot import {}:\n{e}", path.display()))
+                            .set_description(format!("Cannot import {name}:\n{e}"))
                             .show();
                         ctx.refresh.set(true);
                     }
@@ -4897,15 +4916,14 @@ fn save_for_close(ctx: &ShellCtx) -> SaveForClose {
     } else if !empty {
         // Untitled `Save()` routes through `SaveAS` — the picked
         // path rewrites `Text`, dropping the license suffix.
-        match pick_save_file() {
+        // A non-UTF-8 pick is reported and the picker re-shown; only
+        // an actual picker cancel reaches `PickerCancelled` (before,
+        // it silently aborted the close with no explanation).
+        match pick_utf8_path(pick_save_file, report_non_utf8_picked_path) {
             None => SaveForClose::PickerCancelled,
-            Some(path) => {
-                let Some(name) = path.to_str() else {
-                    eprintln!("openrecorder: picked path {path:?} is not valid UTF-8");
-                    return SaveForClose::Failed;
-                };
-                if let Err(e) = ctx.state.borrow_mut().save_as_file(name) {
-                    eprintln!("openrecorder: cannot save {}: {e}", path.display());
+            Some(name) => {
+                if let Err(e) = ctx.state.borrow_mut().save_as_file(&name) {
+                    eprintln!("openrecorder: cannot save {name}: {e}");
                     message_dialog()
                         .set_level(rfd::MessageLevel::Error)
                         .set_title("Error")
@@ -5565,6 +5583,78 @@ mod tests {
         assert!(close_may_proceed_after_yes(SaveForClose::Saved));
         assert!(close_may_proceed_after_yes(SaveForClose::PickerCancelled));
         assert!(!close_may_proceed_after_yes(SaveForClose::Failed));
+    }
+
+    /// File-ops audit: a non-UTF-8 picked path used to be skipped
+    /// silently (eprintln only) on the Open/Save As/Import/save-on-close
+    /// paths — the picker just vanished. The pick must report the
+    /// rejection and re-show the picker, like the browse picker already
+    /// did; cancelling the re-shown picker is a plain cancel.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_pick_reports_and_repicks() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/bad-\xff.mcr".to_vec()));
+        let mut picks = vec![Some(bad), Some(PathBuf::from("/tmp/good.mcr"))].into_iter();
+        let reports = Cell::new(0);
+        let picked = pick_utf8_path(
+            || picks.next().flatten(),
+            |_| reports.set(reports.get() + 1),
+        );
+        assert_eq!(picked.as_deref(), Some("/tmp/good.mcr"));
+        assert_eq!(reports.get(), 1);
+
+        let bad = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/bad-\xff.mcr".to_vec()));
+        let mut picks = vec![Some(bad), None].into_iter();
+        let reports = Cell::new(0);
+        let picked = pick_utf8_path(
+            || picks.next().flatten(),
+            |_| reports.set(reports.get() + 1),
+        );
+        assert_eq!(picked, None);
+        assert_eq!(reports.get(), 1);
+    }
+
+    /// File-ops audit: the fallback (typed-path) save prompt checked
+    /// existence of the TYPED name, but `DefaultExt` appends `.mcr`/
+    /// `.exe` afterwards — typing `foo` could silently overwrite an
+    /// existing `foo.mcr` with no prompt, or prompt about `foo` while
+    /// writing `foo.mcr`. The overwrite confirm must see the FINAL
+    /// path, and No must re-show the picker.
+    #[test]
+    fn save_pick_confirms_final_default_ext_path() {
+        let mut picks = vec![
+            Some(PathBuf::from("/tmp/foo")),
+            Some(PathBuf::from("/tmp/bar.mcr")),
+        ]
+        .into_iter();
+        let mut confirmed: Vec<PathBuf> = Vec::new();
+        let picked = pick_save_path(
+            || picks.next().flatten(),
+            Some("mcr"),
+            |path| {
+                confirmed.push(path.to_path_buf());
+                if confirmed.len() == 1 {
+                    OverwriteAnswer::Repick
+                } else {
+                    OverwriteAnswer::Proceed
+                }
+            },
+        );
+        assert_eq!(picked, Some(PathBuf::from("/tmp/bar.mcr")));
+        assert_eq!(
+            confirmed,
+            vec![PathBuf::from("/tmp/foo.mcr"), PathBuf::from("/tmp/bar.mcr")]
+        );
+
+        // Abort (prompt helper unavailable) cancels the whole pick
+        // instead of looping the picker forever.
+        let picked = pick_save_path(
+            || Some(PathBuf::from("/tmp/foo")),
+            Some("exe"),
+            |_| OverwriteAnswer::Abort,
+        );
+        assert_eq!(picked, None);
     }
 
     /// DOC-10 / internal notes W9 residual: a real window position of
