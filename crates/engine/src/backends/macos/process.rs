@@ -17,7 +17,9 @@
 
 use std::mem::{offset_of, size_of};
 
-use crate::backends::process_match::{process_name_matches, process_name_matches_checked};
+use crate::backends::process_match::{
+    process_name_matches, process_name_matches_checked, restore_truncated_process_name,
+};
 
 /// Mirror of XNU `struct extern_proc` (bsd/sys/proc.h) — only the
 /// layout matters; we never dereference the pointer fields. Field order
@@ -86,6 +88,7 @@ const _: () = assert!(offset_of!(ExternProc, p_pid) == 40);
 const _: () = assert!(size_of::<KinfoProc>() == 648);
 
 const P_COMM_OFFSET: usize = offset_of!(ExternProc, p_comm);
+const P_PID_OFFSET: usize = offset_of!(ExternProc, p_pid);
 const KINFO_PROC_SIZE: usize = size_of::<KinfoProc>();
 /// `MAXCOMLEN + 1` — `p_comm` field width.
 const P_COMM_LEN: usize = size_of::<[libc::c_char; 17]>();
@@ -161,6 +164,23 @@ pub(crate) fn process_names() -> Vec<String> {
         // same coverage as `Process.GetProcesses`.
         let name = comm_name(&record[P_COMM_OFFSET..P_COMM_OFFSET + P_COMM_LEN]);
         if !name.is_empty() {
+            // `p_comm` truncates at MAXCOMLEN (16) chars: a
+            // longer-named process would only match its prefix.
+            // Restore the full exe basename when it proves the
+            // truncation (same rule as the Linux scan); processes
+            // owned by other users refuse `proc_pidpath` and keep
+            // the truncated name.
+            let name = if name.len() == libc::MAXCOMLEN {
+                let pid = i32::from_ne_bytes(
+                    record[P_PID_OFFSET..P_PID_OFFSET + 4]
+                        .try_into()
+                        .unwrap_or([0; 4]),
+                );
+                let exe = exe_basename(pid);
+                restore_truncated_process_name(&name, exe.as_deref(), libc::MAXCOMLEN)
+            } else {
+                name
+            };
             names.push(name);
         }
     }
@@ -174,6 +194,32 @@ fn comm_name(field: &[u8]) -> String {
     // Process names are ASCII in practice; lossy keeps hostile bytes
     // from ever panicking (never-crash rule).
     String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+/// Executable basename for `pid` via libproc `proc_pidpath`, or
+/// `None` when the kernel refuses (other user's process, pid 0,
+/// exited mid-scan) — the caller keeps the truncated `p_comm` then.
+fn exe_basename(pid: libc::pid_t) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: buf is writable for its full length; proc_pidpath
+    // writes at most `buffersize` bytes, NUL-terminated.
+    let rc = unsafe {
+        libc::proc_pidpath(
+            pid,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len() as u32,
+        )
+    };
+    if rc <= 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let path = String::from_utf8_lossy(&buf[..end]).into_owned();
+    let base = path.rsplit('/').next().unwrap_or("");
+    (!base.is_empty()).then(|| base.to_string())
 }
 
 /// `PlatformHost::process_exists` — shared three-stage matcher over the

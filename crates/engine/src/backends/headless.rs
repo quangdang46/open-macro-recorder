@@ -474,6 +474,18 @@ fn linux_process_names() -> Vec<String> {
                 return None;
             }
             let comm = std::fs::read(format!("/proc/{pid}/comm")).ok()?;
+            // A zombie/dead process has exited — only its exit status
+            // lingers until the parent reaps it, but `comm` stays
+            // readable, so without this check `WAIT FOR PROCESS ...
+            // disappear` hangs until the parent wait()s (never, for a
+            // long-running parent that doesn't reap). An unreadable
+            // stat keeps the process: dropping a live one on a
+            // transient read failure is the worse error.
+            if let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) {
+                if linux_process_state_is_dead(&stat) {
+                    return None;
+                }
+            }
             let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
             linux_process_name(&comm, exe.as_deref())
         })
@@ -485,10 +497,14 @@ fn linux_process_names() -> Vec<String> {
 /// See [`linux_process_names`] for the truncation-proof rule.
 #[cfg(target_os = "linux")]
 fn linux_process_name(comm: &[u8], exe: Option<&std::path::Path>) -> Option<String> {
-    let comm = match comm.iter().rposition(|b| *b != b'\n' && *b != 0) {
-        Some(end) => &comm[..=end],
-        None => return None,
-    };
+    // `/proc/<pid>/comm` is the exact name plus ONE trailing newline.
+    // Strip only that newline: spaces (or a trailing newline) inside
+    // the name itself are part of the name — trimming made
+    // `IF PROCESS EXISTS "my app "` miss its process.
+    let comm = comm.strip_suffix(b"\n").unwrap_or(comm);
+    if comm.is_empty() {
+        return None;
+    }
     if comm.len() == 15 {
         if let Some(base) = exe
             .and_then(|p| p.file_name())
@@ -501,8 +517,21 @@ fn linux_process_name(comm: &[u8], exe: Option<&std::path::Path>) -> Option<Stri
             }
         }
     }
-    let name = String::from_utf8_lossy(comm).trim().to_string();
-    (!name.is_empty()).then_some(name)
+    Some(String::from_utf8_lossy(comm).into_owned())
+}
+
+/// True when `/proc/<pid>/stat` reports an exited process: state `Z`
+/// (zombie) or `X`/`x` (dead). The state field follows the LAST `)` —
+/// the parenthesised comm before it may contain spaces and parens.
+/// Unparseable input is not dead (keep the process; see caller).
+#[cfg(target_os = "linux")]
+fn linux_process_state_is_dead(stat: &[u8]) -> bool {
+    let Some(close) = stat.iter().rposition(|b| *b == b')') else {
+        return false;
+    };
+    let rest = &stat[close + 1..];
+    let rest = rest.strip_prefix(b" ").unwrap_or(rest);
+    matches!(rest.first(), Some(b'Z' | b'X' | b'x'))
 }
 
 impl PlaybackHost for HeadlessHost {
@@ -761,6 +790,34 @@ mod tests {
             Some("verylongprocess")
         );
         assert_eq!(linux_process_name(b"\n", None), None);
+        // comm is the exact process name: leading/trailing spaces are
+        // part of it (exe basename / prctl name), not padding to trim.
+        // Trimming made `IF PROCESS EXISTS "my app "` miss and dropped
+        // an all-spaces name from the scan entirely.
+        assert_eq!(
+            linux_process_name(b"my app \n", None).as_deref(),
+            Some("my app ")
+        );
+        assert_eq!(linux_process_name(b"  \n", None).as_deref(), Some("  "));
+    }
+
+    /// A zombie has exited — only its exit status lingers until the
+    /// parent reaps it. Counting it as existing makes
+    /// `WAIT FOR PROCESS ... disappear` hang (timeout 0) whenever the
+    /// parent is a long-running app that never wait()s.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_process_state_dead_only_for_zombie_and_dead() {
+        // comm in parens may itself contain spaces and parens; the
+        // state field follows the LAST ')'.
+        assert!(linux_process_state_is_dead(
+            b"35436 (python3) Z 35432 35432 0"
+        ));
+        assert!(linux_process_state_is_dead(b"12 (a) b) X 1 2 3"));
+        assert!(!linux_process_state_is_dead(b"12 (sleep) S 1 2 3"));
+        assert!(!linux_process_state_is_dead(b"12 (weird ) name) R 1"));
+        assert!(!linux_process_state_is_dead(b"garbage"));
+        assert!(!linux_process_state_is_dead(b""));
     }
 
     /// OPEN FILE launches a program the way the shell does: playback

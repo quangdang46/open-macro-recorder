@@ -131,6 +131,30 @@ pub(crate) fn process_name_matches_checked(
     Some(names.iter().any(|n| like(n, stripped.as_ref())))
 }
 
+/// Restore a kernel-truncated process name from the executable
+/// basename — the macOS `p_comm` field holds at most `MAXCOMLEN`
+/// (16) chars, so a longer-named process only ever matched its
+/// 16-char prefix and `IF PROCESS EXISTS "<full name>"` missed it
+/// (the Linux scan already restores its 15-byte `comm` the same
+/// way). The prefix proof keeps independently-set names intact: the
+/// basename replaces `comm` only when `comm` is exactly its
+/// truncated prefix.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn restore_truncated_process_name(
+    comm: &str,
+    exe_basename: Option<&str>,
+    trunc_len: usize,
+) -> String {
+    if comm.len() == trunc_len {
+        if let Some(base) = exe_basename {
+            if base.len() > trunc_len && base.starts_with(comm) {
+                return base.to_string();
+            }
+        }
+    }
+    comm.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +348,34 @@ mod tests {
         assert!(process_name_matches(&long_s, "SERVER", false));
         let dotless = vec!["fırefox".to_string()];
         assert!(process_name_matches(&dotless, "FIREFOX", false));
+    }
+
+    #[test]
+    fn restore_truncated_process_name_needs_prefix_proof() {
+        // macOS p_comm: 16-char truncation of a longer exe basename.
+        assert_eq!(
+            restore_truncated_process_name("verylongprocessn", Some("verylongprocessname123"), 16),
+            "verylongprocessname123"
+        );
+        // Exactly-at-limit and short names keep comm even with an exe
+        // basename available (independently-set name / script).
+        assert_eq!(
+            restore_truncated_process_name("verylongprocessn", Some("verylongprocessn"), 16),
+            "verylongprocessn"
+        );
+        assert_eq!(
+            restore_truncated_process_name("my-script-name12", Some("python3"), 16),
+            "my-script-name12"
+        );
+        assert_eq!(
+            restore_truncated_process_name("Safari", Some("Safari"), 16),
+            "Safari"
+        );
+        // No exe path (other user's process): truncated comm stands.
+        assert_eq!(
+            restore_truncated_process_name("verylongprocessn", None, 16),
+            "verylongprocessn"
+        );
     }
 
     #[test]
