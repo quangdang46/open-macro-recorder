@@ -1694,7 +1694,10 @@ fn class_escape_pred(kind: char) -> Pred {
 /// Unicode block table; categories/scripts delegate to the `regex`
 /// crate. An unknown name is invalid in .NET too.
 fn unicode_property_pred(name: &str, negated: bool) -> Result<Pred, BalancingError> {
-    if name.len() > 2 && name[..2].eq_ignore_ascii_case("is") {
+    // `get(..2)`, not `name[..2]`: a crafted `\p{€}` / `\p{😀x}` name
+    // starts with a multibyte char, and slicing at byte 2 panicked
+    // instead of reporting the unknown property as invalid.
+    if name.len() > 2 && name.get(..2).is_some_and(|h| h.eq_ignore_ascii_case("is")) {
         if let Some(ranges) = block_ranges(&normalise_block_name(&name[2..])) {
             let ranges: Vec<(u32, u32)> = ranges.to_vec();
             return Ok(Box::new(move |c: char| {
@@ -2039,5 +2042,22 @@ mod tests {
         assert!(!matches(r"^(?>ab|a)b(?<d>c)(?<-d>)$", "abc"));
         // Unanchored search finds the balanced substring.
         assert!(matches(r"\((?<d>)a\)(?<-d>)", "xx(a)yy"));
+    }
+
+    #[test]
+    fn multibyte_property_name_is_invalid_not_panic() {
+        // `\p{€}` routed here by a balancing group / class subtraction
+        // used to panic slicing the name at byte 2 (inside '€'); an
+        // unknown property is invalid in .NET too, so it must surface
+        // as `Invalid`, exactly like the non-balancing routing.
+        for pat in [r"(?<d>x)(?<-d>y)\p{€}", r"[a-[b]]\p{😀x}", r"\p{€€}"] {
+            assert!(
+                matches!(
+                    BalancingRegex::compile(pat, true),
+                    Err(BalancingError::Invalid(_))
+                ),
+                "{pat:?} must be Invalid, not a panic"
+            );
+        }
     }
 }

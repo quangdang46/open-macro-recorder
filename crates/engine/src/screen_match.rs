@@ -20933,7 +20933,12 @@ fn needle_cache() -> &'static Mutex<std::collections::HashMap<Vec<u8>, Option<Ar
 
 /// [`decode_to_rgb24`] with the per-payload cache described above.
 pub(crate) fn decode_needle_cached(encoded: &[u8]) -> Option<Arc<Rgb24Image>> {
-    let mut map = needle_cache().lock().unwrap();
+    // Recover from poisoning instead of `unwrap()`: the decode below
+    // runs while the lock is held, so a panic inside it (hostile
+    // needle bytes) would otherwise poison the cache and make every
+    // later FIND IMAGE / IF IMAGE panic until restart. The map is a
+    // pure cache — its contents stay valid across a poisoned lock.
+    let mut map = needle_cache().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(hit) = map.get(encoded) {
         return hit.clone();
     }
@@ -63840,5 +63845,18 @@ mod tests {
         let events = host.events.lock().unwrap();
         assert_eq!(events[0], format!("cursor:{},0", UX0 + 140));
         assert_eq!(events[1], format!("cursor:{},0", UX0 + 10));
+    }
+
+    #[test]
+    fn needle_cache_recovers_from_poisoned_lock() {
+        // A panic while the cache lock is held (the decode runs under
+        // it) must not make every later needle decode panic: the
+        // cache is pure, so poison recovery keeps FIND IMAGE working.
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = needle_cache().lock().unwrap();
+            panic!("simulated decode panic under the cache lock");
+        });
+        assert!(needle_cache().is_poisoned());
+        assert!(decode_needle_cached(b"not an image").is_none());
     }
 }
