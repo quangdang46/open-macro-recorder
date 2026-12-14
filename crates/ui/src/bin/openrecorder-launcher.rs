@@ -239,6 +239,29 @@ fn main() -> ExitCode {
 }
 
 fn main_inner() -> ExitCode {
+    // `--help`/`--version` first arg: print and exit instead of
+    // launching the GUI (headless that panicked and exited 0).
+    let first_arg = openrecorder_app::cli::env_args_lossy().nth(1);
+    match openrecorder_app::cli::info_flag(first_arg.as_deref()) {
+        Some(openrecorder_app::cli::InfoFlag::Help) => {
+            println!(
+                "usage: openrecorder-launcher [nominimize]\n       \
+                 openrecorder-launcher --help | --version\n\n\
+                 nominimize  start with the launcher window visible \
+                 even when StartLauncherMinimized is set"
+            );
+            return ExitCode::SUCCESS;
+        }
+        Some(openrecorder_app::cli::InfoFlag::Version) => {
+            println!(
+                "{}",
+                openrecorder_app::cli::version_line("openrecorder-launcher")
+            );
+            return ExitCode::SUCCESS;
+        }
+        None => {}
+    }
+
     // Snapshot the OS dark-mode flag before any appearance override —
     // caption chrome follows the system appearance.
     openrecorder_ui::strips::init_chrome_dark();

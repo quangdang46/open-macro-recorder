@@ -370,6 +370,28 @@ fn main_inner() -> ExitCode {
     // panic net in `main` masked it as exit 0.
     let cli = app::cli::parse_cli_args(app::cli::env_args_lossy().skip(1));
 
+    // `--help`/`--version` first arg: print and exit instead of
+    // launching the GUI (headless that panicked and exited 0).
+    match app::cli::info_flag(cli.raw.first().map(String::as_str)) {
+        Some(app::cli::InfoFlag::Help) => {
+            println!(
+                "usage: openrecorder [file.mcr] [/a] [/c] [/sched]\n       \
+                 openrecorder --play <file.mcr>\n       \
+                 openrecorder --help | --version\n\n\
+                 /a      autoplay the .mcr argument on start\n\
+                 /c      close after autoplay finishes\n\
+                 /sched  open the scheduler for the .mcr argument\n\
+                 --play  play the macro headlessly (no GUI) and exit"
+            );
+            return ExitCode::SUCCESS;
+        }
+        Some(app::cli::InfoFlag::Version) => {
+            println!("{}", app::cli::version_line("openrecorder"));
+            return ExitCode::SUCCESS;
+        }
+        None => {}
+    }
+
     // Bare `--play` (no file) is a usage error, not a GUI launch: a
     // scheduled `--play` whose file argument expanded away must fail
     // loudly (exit 1) instead of opening the GUI / forwarding to the

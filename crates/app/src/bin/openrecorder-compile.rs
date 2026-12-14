@@ -143,6 +143,7 @@ fn confirm_overwrite<R: BufRead, W: Write>(
 #[derive(Debug)]
 enum Parsed {
     Help,
+    Version,
     Args(Args),
 }
 
@@ -273,6 +274,10 @@ fn parse_args_from(argv: &[String], mut args: Args) -> Result<Parsed> {
                 bail!("unknown option `{arg}`\n{USAGE}");
             }
             "-h" | "--help" => return Ok(Parsed::Help),
+            "-V" | "--version" if inline_val.is_some() => {
+                bail!("unknown option `{arg}`\n{USAGE}");
+            }
+            "-V" | "--version" => return Ok(Parsed::Version),
             _ if name.starts_with('-') => bail!("unknown option `{arg}`\n{USAGE}"),
             _ => positional.push(arg.to_string()),
         }
@@ -335,6 +340,13 @@ fn run() -> Result<()> {
     let args = match parse_args()? {
         Parsed::Help => {
             println!("{USAGE}");
+            return Ok(());
+        }
+        Parsed::Version => {
+            println!(
+                "{}",
+                openrecorder_app::cli::version_line("openrecorder-compile")
+            );
             return Ok(());
         }
         Parsed::Args(a) => a,
@@ -483,6 +495,7 @@ mod tests {
         match parsed {
             Parsed::Args(a) => a,
             Parsed::Help => panic!("expected Args, got Help"),
+            Parsed::Version => panic!("expected Args, got Version"),
         }
     }
 
@@ -644,6 +657,9 @@ mod tests {
     fn help_returns_parsed_help() {
         assert!(matches!(parse(&["--help"]), Ok(Parsed::Help)));
         assert!(matches!(parse(&["-h"]), Ok(Parsed::Help)));
+        assert!(matches!(parse(&["--version"]), Ok(Parsed::Version)));
+        assert!(matches!(parse(&["-V"]), Ok(Parsed::Version)));
+        assert!(parse(&["--version=x"]).is_err());
     }
 
     #[test]

@@ -52,7 +52,9 @@ fn unknown_flags<'a>(argv: &'a [String]) -> Vec<&'a String> {
     };
     region
         .iter()
-        .filter(|a| a.starts_with('-') && *a != "-h" && *a != "--help")
+        .filter(|a| {
+            a.starts_with('-') && *a != "-h" && *a != "--help" && *a != "-V" && *a != "--version"
+        })
         .collect()
 }
 
@@ -180,6 +182,7 @@ fn main() -> ExitCode {
         None => &args[..],
     };
     let help = help_region.iter().any(|a| a == "-h" || a == "--help");
+    let version = help_region.iter().any(|a| a == "-V" || a == "--version");
     let has_positional = !positional_args(&args).is_empty();
     // Read the own-exe image once up front — `run` needs it either way,
     // and the help-check below reuses the same bytes instead of a
@@ -196,6 +199,10 @@ fn main() -> ExitCode {
     );
     if help && !has_positional && no_embedded {
         println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if version && !has_positional && no_embedded {
+        println!("{}", app::cli::version_line("openrecorder-run"));
         return ExitCode::SUCCESS;
     }
     // Bare template + unknown flag: usage error instead of silently

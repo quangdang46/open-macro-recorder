@@ -111,6 +111,32 @@ impl CliArgs {
     }
 }
 
+/// `--help`/`--version` as the FIRST argument (the `--play` position).
+/// The GUI binaries used to ignore these and launch the GUI — headless
+/// that panicked in backend init and still exited 0 — and the CLI
+/// tools rejected `--version` as an unknown option. Only the first
+/// argument counts, so `openrecorder file.mcr --help` keeps the
+/// specified behaviour of opening the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfoFlag {
+    Help,
+    Version,
+}
+
+pub fn info_flag(first_arg: Option<&str>) -> Option<InfoFlag> {
+    match first_arg {
+        Some("-h" | "--help") => Some(InfoFlag::Help),
+        Some("-V" | "--version") => Some(InfoFlag::Version),
+        _ => None,
+    }
+}
+
+/// `<name> <version>` from the workspace package version — the same
+/// 0.1.0 the About dialog shows as 0.1.0.0.
+pub fn version_line(name: &str) -> String {
+    format!("{name} {}", env!("CARGO_PKG_VERSION"))
+}
+
 /// `std::env::args()` panics on non-UTF-8 argv; C#
 /// `Environment.GetCommandLineArgs()` is lossless UTF-16. Decode via
 /// `args_os` + `to_string_lossy` (unpaired surrogates become U+FFFD —
@@ -567,6 +593,18 @@ mod tests {
         // Case-sensitive.
         let a = parse_cli_args(["--PLAY", "x.mcr"]);
         assert_eq!(a.headless_play, None);
+    }
+
+    #[test]
+    fn info_flag_only_as_first_arg() {
+        assert_eq!(info_flag(Some("--help")), Some(InfoFlag::Help));
+        assert_eq!(info_flag(Some("-h")), Some(InfoFlag::Help));
+        assert_eq!(info_flag(Some("--version")), Some(InfoFlag::Version));
+        assert_eq!(info_flag(Some("-V")), Some(InfoFlag::Version));
+        assert_eq!(info_flag(Some("x.mcr")), None);
+        assert_eq!(info_flag(Some("--play")), None);
+        assert_eq!(info_flag(None), None);
+        assert!(version_line("openrecorder").starts_with("openrecorder 0."));
     }
 
     #[test]

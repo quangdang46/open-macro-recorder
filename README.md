@@ -24,7 +24,7 @@ input, logic, screen search, windows, files, and system actions — on Windows,
 macOS, and Linux.
 
 > **Status: active development.** The engine, playback, recording, and most
-> features work today (900+ automated tests). The UI is feature-complete in
+> features work today (1,600+ automated tests). The UI is feature-complete in
 > code; final real-desktop verification on Windows/macOS is still in
 > progress. See [Project status](#project-status) for an honest breakdown.
 
@@ -102,9 +102,9 @@ OpenMacroRecorder aims to be the open alternative:
 
 ## Build from source
 
-Requirements: a recent stable [Rust toolchain](https://rustup.rs/) and, for
-the GUI, a machine with **more than 8 GB of RAM** (the Slint UI crate is
-memory-hungry to compile).
+Requirements: a recent stable [Rust toolchain](https://rustup.rs/). The
+generated Slint code is split across several widget crates, so the GUI
+builds within about 6 GB of RAM; on memory-tight machines add `-j1`.
 
 ```bash
 git clone https://github.com/quangdang46/open-macro-recorder.git
@@ -134,11 +134,28 @@ crates/
   engine/   Core: command model, .mcr parse/serialize, playback, recording,
             settings, platform backends, image/metafile matching
   ui/       Slint frontend: recorder, editor dialogs, launcher, play strip
+  ui-*-widgets/  Generated Slint code, split out to bound build memory
   app/      CLI, .mcr association, scheduler, compile-to-EXE + runner
 ```
 
 The engine is UI-independent and fully testable headlessly; the Slint UI is a
 thin shell over it.
+
+## Command line
+
+Building the workspace produces four executables (in `target/release/`):
+
+```bash
+openrecorder [file.mcr] [/a] [/c] [/sched]   # GUI; /a autoplay, /c close
+                                             # after autoplay, /sched scheduler
+openrecorder --play <file.mcr>               # play headlessly, no GUI
+openrecorder-launcher [nominimize]           # hotkey macro launcher
+openrecorder-compile <in.mcr> -o <out.exe>   # compile a macro to a
+                                             # standalone executable
+openrecorder-run [file.mcr]                  # play a macro / compiled exe
+```
+
+Every executable accepts `--help` and `--version` as its first argument.
 
 ## Project status
 
