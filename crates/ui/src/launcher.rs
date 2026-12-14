@@ -276,6 +276,7 @@ impl LauncherStore {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
+        openrecorder_engine::preserve_corrupt_store(path, openrecorder_engine::StoreShape::Object);
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         openrecorder_engine::write_json_atomic(path, &json)
@@ -540,6 +541,9 @@ mod tests {
         let corrupt = dir.join("bad.json");
         fs::write(&corrupt, "{not json").unwrap();
         assert_eq!(LauncherStore::load_from(&corrupt), LauncherStore::default());
+        // Saving over the corrupt store preserves its bytes as .bak.
+        LauncherStore::default().save_to(&corrupt).unwrap();
+        assert_eq!(fs::read(dir.join("bad.json.bak")).unwrap(), b"{not json");
         let _ = fs::remove_dir_all(&dir);
     }
 

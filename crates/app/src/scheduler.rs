@@ -562,6 +562,9 @@ impl ScheduledMacros {
         if let Some(dir) = self.store_path.parent() {
             fs::create_dir_all(dir)?;
         }
+        // A non-array store loads as empty (see `load`); preserve its
+        // bytes before this save replaces it, like the other stores.
+        eng::preserve_corrupt_store(&self.store_path, eng::StoreShape::Array);
         let mut parts: Vec<String> = Vec::with_capacity(self.all.len() + self.unparsed.len());
         for m in &self.all {
             parts.push(
@@ -2188,6 +2191,14 @@ mod tests {
         fs::write(&path, "{not json").unwrap();
         store.load();
         assert!(store.all.is_empty());
+
+        // Saving over the corrupt store preserves its bytes as .bak
+        // instead of destroying them silently.
+        store.save().unwrap();
+        assert_eq!(
+            fs::read(dir.join("scheduled.json.bak")).unwrap(),
+            b"{not json"
+        );
 
         // STJ accepts any Frequency string (the specified field is a plain
         // string) — an unknown value falls through to Daily, so the

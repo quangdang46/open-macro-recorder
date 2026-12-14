@@ -70,6 +70,76 @@ pub fn read_store_text(path: &Path) -> io::Result<String> {
     Ok(crate::mcr::decode_csharp_bytes(&fs::read(path)?))
 }
 
+/// Top-level JSON shape a store file must have to be loadable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreShape {
+    Object,
+    Array,
+}
+
+/// Preserve a corrupt store file before a save overwrites it.
+///
+/// Loads are infallible: a truncated/hand-mangled store (missing
+/// closing brace, `NaN`, a sync-conflict splice) loads as
+/// defaults/empty, and the first save after that used to replace the
+/// file wholesale — destroying settings/schedules/credentials that
+/// were still mostly recoverable by hand, with no log line. When the
+/// existing file is non-empty but does not parse as the store's
+/// expected shape, copy its exact bytes to `<file>.bak` (owner-only
+/// on unix, like the stores themselves — `license.json.bak` holds the
+/// same credentials) and warn on stderr, so the user can recover the
+/// original values. A valid-shaped file, an empty file and a missing
+/// file preserve nothing; an identical `.bak` is left alone, a stale
+/// one is replaced by the newest corrupt content. Best-effort: a
+/// failed backup never blocks the save the user asked for.
+pub fn preserve_corrupt_store(path: &Path, shape: StoreShape) {
+    let Ok(bytes) = fs::read(path) else {
+        return;
+    };
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return;
+    }
+    let text = crate::mcr::decode_csharp_bytes(&bytes);
+    let loadable = matches!(
+        (serde_json::from_str::<serde_json::Value>(&text), shape),
+        (Ok(serde_json::Value::Object(_)), StoreShape::Object)
+            | (Ok(serde_json::Value::Array(_)), StoreShape::Array)
+    );
+    if loadable {
+        return;
+    }
+    let mut bak_os = path.as_os_str().to_os_string();
+    bak_os.push(".bak");
+    let bak = PathBuf::from(bak_os);
+    if fs::read(&bak).is_ok_and(|existing| existing == bytes) {
+        return;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let written = opts
+        .open(&bak)
+        .and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_all()));
+    match written {
+        Ok(()) => eprintln!(
+            "openrecorder: {} is corrupt and could not be loaded; \
+             original preserved at {}",
+            path.display(),
+            bak.display()
+        ),
+        Err(e) => eprintln!(
+            "openrecorder: {} is corrupt and could not be loaded; \
+             preserving it at {} failed: {e}",
+            path.display(),
+            bak.display()
+        ),
+    }
+}
+
 /// `<config>/OpenMacroRecorder` — `BaseDirs::config_dir()` maps to
 /// `%AppData%` (Roaming) on Windows, `~/Library/Application Support` on
 /// macOS and `$XDG_CONFIG_HOME`/`~/.config` on Linux, matching
@@ -764,6 +834,7 @@ pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
+    preserve_corrupt_store(path, StoreShape::Object);
     let _save_lock = acquire_settings_save_lock(path);
     let ours = settings_to_json_map(settings)?;
     let merged = merge_settings_document(path, &ours);
@@ -889,18 +960,21 @@ pub fn load_recent_files_from(path: &Path) -> Vec<String> {
     // slots and break `add_recent_file`'s uniqueness assumption.
     // Keep the first (most recent) occurrence. Equivalent spellings
     // (`/macros/./a.mcr` vs `/macros/a.mcr`) count as repeats — the
-    // same file must not hold two of the five slots.
-    let mut seen: Vec<String> = Vec::new();
-    files.retain(|f| {
-        if seen.iter().any(|s| same_recent_path(s, f)) {
-            false
-        } else {
-            seen.push(f.clone());
-            true
+    // same file must not hold two of the five slots. Stop scanning
+    // once the cap is full: the result is exactly the first
+    // `MAX_RECENT_FILES` unique entries, and deduping a huge
+    // hand-edited/sync-duplicated list first was quadratic (5k
+    // unique entries took ~14s of startup, 50k minutes).
+    let mut deduped: Vec<String> = Vec::with_capacity(MAX_RECENT_FILES);
+    for f in files {
+        if deduped.len() >= MAX_RECENT_FILES {
+            break;
         }
-    });
-    files.truncate(MAX_RECENT_FILES);
-    files
+        if !deduped.iter().any(|s| same_recent_path(s, &f)) {
+            deduped.push(f);
+        }
+    }
+    deduped
 }
 
 pub fn save_recent_files(files: &[String]) -> io::Result<()> {
@@ -922,6 +996,7 @@ pub fn save_recent_files_to(path: &Path, files: &[String]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
+    preserve_corrupt_store(path, StoreShape::Array);
     let json =
         serde_json::to_string(files).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     write_json_atomic(path, &json)
@@ -1094,6 +1169,7 @@ pub fn save_license_to(path: &Path, record: &LicenseRecord) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
+    preserve_corrupt_store(path, StoreShape::Object);
     let json =
         serde_json::to_string(record).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     // Email+Code credentials: `write_json_atomic` creates the tmp file
@@ -1477,6 +1553,91 @@ mod tests {
         let loaded = load_settings_from(&path);
         assert_eq!(loaded.playback_speed, Settings::default().playback_speed);
         assert_eq!(loaded.pause_play_key, 0x50);
+    }
+
+    #[test]
+    fn corrupt_store_preserved_as_bak_on_save() {
+        // A truncated store loads as defaults; the first save must
+        // not destroy the (mostly recoverable) original bytes.
+        let path = temp_file("corrupt-bak-settings");
+        let original = b"{\"PlaybackSpeed\": 9, \"NumberOfPlaybacks\": 7";
+        fs::write(&path, original).unwrap();
+        let loaded = load_settings_from(&path);
+        save_settings_to(&path, &loaded).unwrap();
+        let bak = path.with_file_name("data.json.bak");
+        assert_eq!(fs::read(&bak).unwrap(), original);
+        // The store itself now holds valid JSON again.
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap()).is_ok()
+        );
+
+        // Recent (array shape) and license (object shape) alike.
+        let path = temp_file("corrupt-bak-recent");
+        fs::write(&path, b"[\"/a.mcr\", \"/b.mcr\"").unwrap();
+        save_recent_files_to(&path, &["/c.mcr".to_string()]).unwrap();
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            b"[\"/a.mcr\", \"/b.mcr\""
+        );
+
+        let path = temp_file("corrupt-bak-license");
+        fs::write(&path, b"{\"Email\": \"a@b.c\", \"Code\": \"XYZ").unwrap();
+        save_license_to(&path, &LicenseRecord::default()).unwrap();
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            b"{\"Email\": \"a@b.c\", \"Code\": \"XYZ"
+        );
+    }
+
+    #[test]
+    fn valid_or_empty_store_not_preserved_on_save() {
+        let path = temp_file("valid-no-bak");
+        fs::write(&path, b"{\"PlaybackSpeed\": 9}").unwrap();
+        save_settings_to(&path, &load_settings_from(&path)).unwrap();
+        assert!(!path.with_file_name("data.json.bak").exists());
+
+        let path = temp_file("empty-no-bak");
+        fs::write(&path, b"  \n").unwrap();
+        save_settings_to(&path, &Settings::default()).unwrap();
+        assert!(!path.with_file_name("data.json.bak").exists());
+
+        // Wrong shape counts as corrupt even though it parses.
+        let path = temp_file("wrong-shape-bak");
+        fs::write(&path, b"[{\"PlaybackSpeed\": 9}]").unwrap();
+        save_settings_to(&path, &Settings::default()).unwrap();
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            b"[{\"PlaybackSpeed\": 9}]"
+        );
+    }
+
+    #[test]
+    fn huge_recent_list_loads_first_five_unique() {
+        // Regression: dedup ran over the whole list before truncating
+        // (quadratic — 5k unique entries took ~14s at startup).
+        let path = temp_file("recent-huge");
+        let entries: Vec<String> = (0..20_000).map(|i| format!("/macros/m{i}.mcr")).collect();
+        fs::write(&path, serde_json::to_string(&entries).unwrap()).unwrap();
+        assert_eq!(
+            load_recent_files_from(&path),
+            vec![
+                "/macros/m0.mcr",
+                "/macros/m1.mcr",
+                "/macros/m2.mcr",
+                "/macros/m3.mcr",
+                "/macros/m4.mcr"
+            ]
+        );
+        // Duplicates before the cap still yield the first five unique.
+        fs::write(
+            &path,
+            r#"["/a.mcr","/a.mcr","/a.mcr","/b.mcr","/c.mcr","/d.mcr","/e.mcr","/f.mcr"]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_recent_files_from(&path),
+            vec!["/a.mcr", "/b.mcr", "/c.mcr", "/d.mcr", "/e.mcr"]
+        );
     }
 
     #[test]

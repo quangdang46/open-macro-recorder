@@ -747,6 +747,7 @@ pub fn save_launcher_settings_to(path: &Path, store: &LauncherSettingsStore) -> 
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
+    settings_store::preserve_corrupt_store(path, settings_store::StoreShape::Object);
     let json = serde_json::to_string_pretty(store)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     settings_store::write_json_atomic(path, &json)
