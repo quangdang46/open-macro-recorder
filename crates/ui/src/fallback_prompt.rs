@@ -613,6 +613,12 @@ pub fn run_helper_if_requested() -> Option<i32> {
 }
 
 fn run_helper_prompt(req: &HelperRequest) -> i32 {
+    // The helper is a fresh process: the parent's chrome-dark
+    // snapshot does not cross the spawn, and both binaries return
+    // from `run_helper_if_requested` before their own
+    // `init_chrome_dark`. Snapshot here so the caption follows the
+    // system theme like every other window.
+    crate::strips::init_chrome_dark();
     let form = match FallbackPromptForm::new() {
         Ok(form) => form,
         Err(e) => {
@@ -620,6 +626,7 @@ fn run_helper_prompt(req: &HelperRequest) -> i32 {
             return 1;
         }
     };
+    form.set_chrome_dark(crate::strips::chrome_dark());
     form.set_window_title(req.title.clone().into());
     form.set_mode(req.mode);
     form.set_body_text(req.text.clone().into());

@@ -23,7 +23,8 @@ use openrecorder_engine::{hotkey_string, PlaybackEvent, Settings};
 static CHROME_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Call once at startup on the main thread, before
-/// `force_light_appearance`. No-op off macOS (always light there).
+/// `force_light_appearance`. Always light on Windows (parity — see
+/// `detect_dark_mode_inner`); macOS/Linux follow the system theme.
 pub fn init_chrome_dark() {
     CHROME_DARK.store(detect_dark_mode(), std::sync::atomic::Ordering::Relaxed);
 }
@@ -51,8 +52,163 @@ fn detect_dark_mode_inner() -> bool {
     name.isEqualToString(dark)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn detect_dark_mode_inner() -> bool {
+    linux_dark_mode()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn detect_dark_mode_inner() -> bool {
+    // Windows: the reference is a WinForms app whose native caption
+    // stays light under Windows dark mode (no immersive-dark opt-in),
+    // so the custom caption stays light too — parity, not a gap.
+    false
+}
+
+/// Linux has no single dark-mode API: GNOME exposes
+/// `org.gnome.desktop.interface color-scheme`, GTK honours the
+/// `GTK_THEME` override and `gtk-application-prefer-dark-theme` in
+/// settings.ini, KDE records its scheme in kdeglobals. Native Linux
+/// titlebars follow the system theme, so the custom caption does too
+/// (same rule as macOS above); the client area stays light.
+#[cfg(target_os = "linux")]
+fn linux_dark_mode() -> bool {
+    // An explicit GTK_THEME is what GTK apps themselves render with,
+    // light or dark — it wins over every desktop setting.
+    if let Ok(theme) = std::env::var("GTK_THEME") {
+        if !theme.trim().is_empty() {
+            return gtk_theme_name_is_dark(&theme);
+        }
+    }
+    if gsettings_prefers_dark() {
+        return true;
+    }
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
+    let Some(config) = config else {
+        return false;
+    };
+    for ini in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
+        if let Ok(text) = std::fs::read_to_string(config.join(ini)) {
+            if gtk_settings_ini_prefers_dark(&text) {
+                return true;
+            }
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(config.join("kdeglobals")) {
+        if kdeglobals_is_dark(&text) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `gsettings get org.gnome.desktop.interface color-scheme` prints
+/// `'prefer-dark'` / `'prefer-light'` / `'default'`. Only the dark
+/// answer is authoritative here: on a KDE session gsettings happily
+/// reports `'default'` while the desktop is dark, so a non-dark
+/// answer falls through to the file checks. Bounded wait — a wedged
+/// dconf service must not hang startup.
+#[cfg(target_os = "linux")]
+fn gsettings_prefers_dark() -> bool {
+    use std::io::Read;
+    let Ok(mut child) = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut out);
+    }
+    gsettings_color_scheme_is_dark(&out)
+}
+
+/// GTK theme names carry the variant as a suffix: `Adwaita:dark`
+/// (GTK_THEME syntax), `Adwaita-dark`, `Yaru-dark`, `Breeze-Dark`.
+#[cfg(any(target_os = "linux", test))]
+fn gtk_theme_name_is_dark(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    name == "dark" || name.ends_with(":dark") || name.ends_with("-dark") || name.ends_with("_dark")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn gsettings_color_scheme_is_dark(stdout: &str) -> bool {
+    stdout.trim().trim_matches('\'') == "prefer-dark"
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn gtk_settings_ini_prefers_dark(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        if line.starts_with('#') || line.starts_with(';') {
+            return false;
+        }
+        match line.split_once('=') {
+            Some((key, value)) => {
+                key.trim() == "gtk-application-prefer-dark-theme"
+                    && matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1")
+            }
+            None => false,
+        }
+    })
+}
+
+/// KDE: `[General] ColorScheme=BreezeDark` names the scheme; custom
+/// schemes may not say "dark", so also read the window background
+/// colour KDE writes under `[Colors:Window] BackgroundNormal=r,g,b`
+/// and treat a dark background as a dark scheme.
+#[cfg(any(target_os = "linux", test))]
+fn kdeglobals_is_dark(text: &str) -> bool {
+    let mut section = "";
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name;
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if section == "General" && key == "ColorScheme" {
+            if value.to_ascii_lowercase().contains("dark") {
+                return true;
+            }
+        }
+        if section == "Colors:Window" && key == "BackgroundNormal" {
+            let rgb: Vec<f32> = value
+                .split(',')
+                .filter_map(|p| p.trim().parse::<f32>().ok())
+                .collect();
+            if rgb.len() == 3 {
+                // Rec. 601 luma; Breeze dark is ~35, light ~239.
+                let luma = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+                if luma < 128.0 {
+                    return true;
+                }
+            }
+        }
+    }
     false
 }
 
@@ -2527,6 +2683,69 @@ mod tests {
     }
 
     // ---- RecordStripState ----
+
+    // ---- Linux dark-mode detection parsers ----
+
+    #[test]
+    fn gtk_theme_dark_variants() {
+        for dark in [
+            "Adwaita:dark",
+            "Adwaita-dark",
+            "Yaru-dark",
+            "Breeze-Dark",
+            "dark",
+        ] {
+            assert!(gtk_theme_name_is_dark(dark), "{dark}");
+        }
+        for light in ["Adwaita", "Yaru", "Breeze", "Adwaita:light", "Darkroom"] {
+            assert!(!gtk_theme_name_is_dark(light), "{light}");
+        }
+    }
+
+    #[test]
+    fn gsettings_color_scheme_dark_only_on_prefer_dark() {
+        assert!(gsettings_color_scheme_is_dark("'prefer-dark'\n"));
+        assert!(!gsettings_color_scheme_is_dark("'prefer-light'\n"));
+        assert!(!gsettings_color_scheme_is_dark("'default'\n"));
+        assert!(!gsettings_color_scheme_is_dark(""));
+    }
+
+    #[test]
+    fn gtk_settings_ini_prefer_dark() {
+        assert!(gtk_settings_ini_prefers_dark(
+            "[Settings]\ngtk-application-prefer-dark-theme=true\n"
+        ));
+        assert!(gtk_settings_ini_prefers_dark(
+            "gtk-application-prefer-dark-theme = 1"
+        ));
+        assert!(!gtk_settings_ini_prefers_dark(
+            "gtk-application-prefer-dark-theme=false"
+        ));
+        assert!(!gtk_settings_ini_prefers_dark(
+            "#gtk-application-prefer-dark-theme=true"
+        ));
+        assert!(!gtk_settings_ini_prefers_dark(
+            "[Settings]\ngtk-theme-name=Adwaita"
+        ));
+    }
+
+    #[test]
+    fn kdeglobals_dark_scheme_and_background() {
+        assert!(kdeglobals_is_dark("[General]\nColorScheme=BreezeDark\n"));
+        assert!(!kdeglobals_is_dark("[General]\nColorScheme=BreezeLight\n"));
+        // Custom scheme name without "dark": dark window background wins.
+        assert!(kdeglobals_is_dark(
+            "[General]\nColorScheme=MyScheme\n[Colors:Window]\nBackgroundNormal=35,38,41\n"
+        ));
+        assert!(!kdeglobals_is_dark(
+            "[Colors:Window]\nBackgroundNormal=239,240,241\n"
+        ));
+        // BackgroundNormal outside Colors:Window (e.g. a dark tooltip
+        // in a light scheme) must not flip the caption.
+        assert!(!kdeglobals_is_dark(
+            "[Colors:Tooltip]\nBackgroundNormal=35,38,41\n"
+        ));
+    }
 
     #[test]
     fn record_pause_text_follows_state() {
