@@ -1,0 +1,117 @@
+# Remaining work
+
+Paused intentionally on 2026-12-14 (Asia/Saigon). Resume from this file;
+nothing here is claimed done until it is verified on the target platform.
+
+## Snapshot at pause
+
+- Branch `main`, latest pushed commit before this file: `bc26276`
+  (text-field context menu and classic edit shortcuts).
+- Most recent verified counts: ui lib 565/0, app lib 153/0,
+  scheduler 66/0, engine lib 865/0 (one known flaky C# stub test passes
+  when run separately).
+- Last overall VM verification (2026-12-13): 1698 passed / 0 failed /
+  9 ignored across engine, app and ui, real binaries built, Xvfb GUI
+  smoke, `windows-gnu` and `aarch64-apple-darwin` cross-checks passed.
+  That is VM evidence only — not a claim that every platform is 100%.
+
+## Decisions needed from the maintainer
+
+1. **Bundle Liberation Sans?** Bundle the font (OFL, roughly 825 KB for
+   two faces or 1.65 MB for four, plus the license notice) so Linux
+   machines without Liberation/Arimo/Tahoma do not fall back to a wider
+   font that can clip labels — or keep system-font fallback only.
+2. **Culture/locale:** keep the current en-US pin for number/date
+   parsing and formatting, or follow the system locale. Needs a
+   decision plus reference behaviour to pin the details.
+
+## Real-machine verification still outstanding
+
+None of the following can be proven on the current VM; each item needs
+evidence from the named platform before it is marked done.
+
+### Windows (real machine)
+
+- Trial gate, all edit/misc dialogs owner-modal behaviour, low-level
+  hook recording/playback, global hotkeys, `block_input`, playback
+  strip, scheduled tasks actually firing, compile-to-EXE end to end,
+  native message-box icons, `RUN CSHARP` with a real .NET SDK,
+  `.mcr` file association and single-instance behaviour,
+  restart-as-admin, tray icon, file-watch event multiplicity,
+  console handler / stuck BlockInput state, alternate data streams
+  and ACL preservation on save.
+
+### macOS (real machine)
+
+- Owner-modal overlay, event tap including sleep/wake re-enable, TCC
+  permission prompts, playback strip keys, launchd scheduling,
+  `.app` association, VPN detection, `OPEN FILE --args`, VK_CLEAR and
+  browser/launch virtual keys, tray, CGEventPost held-state,
+  injection for OEM_102/Insert/Apps/NumLock/media keys, xattr/Finder
+  tags, multiline `IF CLIPBOARD`.
+
+### Linux desktop (real GNOME/KDE)
+
+- Wayland portal consent flows for injection, capture, clipboard,
+  global shortcuts and input capture; restore token must not
+  re-prompt; `clipboard_enabled` on session restore; KDE MemFd vs
+  DmaBuf capture; wlroots degradation; portal permission revoke;
+  multi-monitor offsets; X11 desktop operations; `WAIT FOR CURSOR`
+  theme names; machines with poor font fallback; AltGr/RMENU keysym;
+  pkexec admin path; clipboard-manager interaction; 100k-row GUI
+  scrolling; real screen reader pass; live theme flip on a real
+  desktop; daemon behaviour across DST and suspend.
+
+## Known residuals that are fixable without new hardware
+
+- Theme: portal `SettingChanged` instant flip (currently throttled to
+  at most 3 s); text-only font scaling accessibility (fixed 11 px, no
+  overflow); Windows high-contrast not deeply audited.
+- Text-field context menu: no Delete row yet; Undo/Paste not greyed
+  by undo-stack/clipboard state; right-click does not move the caret
+  (TextInput API limit).
+- Shift+marquee additive selection is an approximation, not yet
+  pinned against reference behaviour.
+- Linux has no tray backend; minimise falls back instead.
+- Mouse-offsets anchor behaviour through pause is not yet pinned.
+- `Recorder::clear()` has no UI caller.
+- `write_file_atomic` rename-failure fallback; orphan temp files have
+  no startup sweep; hardlink compile output == source and hardlink
+  store/compile atomicity break the link; read-only-directory COPY
+  fallback can still truncate in place on ENOSPC (documented
+  tradeoff).
+- Launcher typed relative-path persistence; URL starting with `-`
+  passed to xdg-open; IME virtual key is `None` on Linux.
+- launchd/cron recurring jobs: first run can miss the start date.
+- Windows: Job Object so `kill -9` does not orphan child processes.
+- JSON store salvage limits: files over 4 MiB, nesting deeper than
+  512, JSONC, or two concatenated documents fall back to defaults
+  plus a `.bak` copy.
+- UTF-32 without BOM `.mcr` opens empty by design; cp1258/SJIS/GBK
+  are out of scope; FIFO/device input can block indefinitely.
+- Import picker during Replace recording keeps the old macro plus the
+  imported rows.
+- chown success is unverified (sandbox lacks CAP_CHOWN); macOS xattr
+  handling is compile-checked only.
+
+## Hard platform limits (documented, not bugs)
+
+- Wayland: window operations, `block_input`, any-input and
+  window-list are not available; the app warns instead.
+- Metafile rendering: real glyph text fails cleanly (needs a font
+  rasteriser and reference renders); exact GDI halftone is
+  approximated; custom line caps beyond the filled-arrow/Default-fill
+  subset, caps under an anisotropic tip, and image effects beyond
+  ColorLookupTable are not implemented.
+
+## How to resume
+
+1. `git pull`, confirm a clean tree on `main`, and check for open PRs.
+2. Clean `target/` if it has grown again (it was 33 GB at pause);
+   never clean while cargo is running, and run only one cargo
+   process at a time.
+3. Pick the highest-priority open item above: maintainer decision,
+   then real-machine verification, then VM-fixable residuals.
+4. Verify with the relevant crate tests plus a real binary/Xvfb smoke
+   for UI changes; commit small, push frequently.
+5. Update this file as items close; delete it when nothing remains.
