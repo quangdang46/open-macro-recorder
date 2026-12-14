@@ -331,6 +331,32 @@ fn should_exit_after_save(
     }
 }
 
+/// What the "Minimize to tray" toolbar button does, by shell state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MinimizeToTrayAction {
+    /// A modal dialog disables the owner — it cannot be minimised
+    /// in any form while the dialog is up.
+    Ignore,
+    /// A tray icon exists to restore from: hide the window and show
+    /// the icon (`MainForm_Resize`).
+    HideToTray,
+    /// No tray icon to restore from (no tray backend, e.g. Linux,
+    /// or tray creation failed): hiding would strand the window,
+    /// so minimize normally — taskbar/Dock restore still works and
+    /// the button is not silently dead.
+    Minimize,
+}
+
+fn minimize_to_tray_action(dialog_open: bool, have_tray: bool) -> MinimizeToTrayAction {
+    if dialog_open {
+        MinimizeToTrayAction::Ignore
+    } else if have_tray {
+        MinimizeToTrayAction::HideToTray
+    } else {
+        MinimizeToTrayAction::Minimize
+    }
+}
+
 /// The `confirm` prompt for [`should_exit_after_save`] — Yes exits
 /// and loses the unsaved hotkey changes, No stays in the launcher.
 fn confirm_exit_despite_save_failure(e: &std::io::Error) -> bool {
@@ -671,30 +697,38 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             // already set `hidden = true`.)
             guard_ui_action(|| {
                 let Some(win) = weak.upgrade() else { return };
-                if state_mt.borrow().dialog_open {
-                    // `ShowDialog` disables the owner — it can't be
-                    // minimised to tray while a dialog is modal. Undo
-                    // the .slint-side `hidden = true` so the property
-                    // stays consistent with the still-visible window.
-                    win.set_hidden(false);
-                    return;
-                }
                 #[cfg(any(windows, target_os = "macos"))]
                 let have_tray = tray.borrow().as_ref().is_some();
                 #[cfg(not(any(windows, target_os = "macos")))]
                 let have_tray = false;
-                if !have_tray {
-                    // No tray icon to restore from (creation failed or
-                    // no tray backend) — hiding would strand the window.
-                    // Undo the .slint-side `hidden = true`.
-                    win.set_hidden(false);
-                    return;
-                }
-                let _ = win.hide();
-                #[cfg(any(windows, target_os = "macos"))]
-                {
-                    if let Some(t) = tray.borrow().as_ref() {
-                        t.set_visible(true);
+                match minimize_to_tray_action(state_mt.borrow().dialog_open, have_tray) {
+                    MinimizeToTrayAction::Ignore => {
+                        // `ShowDialog` disables the owner — it can't
+                        // be minimised while a dialog is modal. Undo
+                        // the .slint-side `hidden = true` so the
+                        // property stays consistent with the
+                        // still-visible window.
+                        win.set_hidden(false);
+                    }
+                    MinimizeToTrayAction::Minimize => {
+                        // No tray icon to restore from (creation
+                        // failed or no tray backend) — hiding would
+                        // strand the window, so minimize normally
+                        // instead of leaving the button dead. Undo
+                        // the .slint-side `hidden = true` first: the
+                        // window is iconic, not tray-hidden, and the
+                        // tick's minimise-to-tray poll keys on it.
+                        win.set_hidden(false);
+                        win.window().set_minimized(true);
+                    }
+                    MinimizeToTrayAction::HideToTray => {
+                        let _ = win.hide();
+                        #[cfg(any(windows, target_os = "macos"))]
+                        {
+                            if let Some(t) = tray.borrow().as_ref() {
+                                t.set_visible(true);
+                            }
+                        }
                     }
                 }
             });
@@ -2329,8 +2363,9 @@ fn set_dock_icon() {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_delete_remap, click_selection, recover_edit_dialog_open_failure, row_entry,
-        should_exit_after_save, sorted_row_order, type_ahead_active, HotkeyEntry, LauncherState,
+        apply_delete_remap, click_selection, minimize_to_tray_action,
+        recover_edit_dialog_open_failure, row_entry, should_exit_after_save, sorted_row_order,
+        type_ahead_active, HotkeyEntry, LauncherState, MinimizeToTrayAction,
     };
     use openrecorder_ui::launcher_runtime::GHOST_ROW_ID_BASE;
     use std::cell::RefCell;
@@ -2638,6 +2673,31 @@ mod tests {
         };
         assert!(!should_exit_after_save(err(), |_| false));
         assert!(should_exit_after_save(err(), |_| true));
+    }
+
+    /// "Minimize to tray" with no tray to restore from (Linux has no
+    /// tray backend; creation can also fail on Windows/macOS) must
+    /// still minimize normally — the old code silently undid the
+    /// hide and the button appeared dead. A modal dialog still
+    /// blocks every form of minimize.
+    #[test]
+    fn minimize_to_tray_without_tray_minimizes_normally() {
+        assert_eq!(
+            minimize_to_tray_action(false, true),
+            MinimizeToTrayAction::HideToTray
+        );
+        assert_eq!(
+            minimize_to_tray_action(false, false),
+            MinimizeToTrayAction::Minimize
+        );
+        assert_eq!(
+            minimize_to_tray_action(true, true),
+            MinimizeToTrayAction::Ignore
+        );
+        assert_eq!(
+            minimize_to_tray_action(true, false),
+            MinimizeToTrayAction::Ignore
+        );
     }
 
     /// A panic while opening the edit dialog (after

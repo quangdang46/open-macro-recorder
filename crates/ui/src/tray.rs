@@ -36,7 +36,14 @@
 //! platforms the launcher still runs windowed — documented in
 //! internal design notes E6.
 
-use std::path::{Path, PathBuf};
+/// The launcher `app.ico`, embedded in the binary. The tray icon
+/// must not be read from the build machine's source tree at runtime:
+/// on any other machine that path does not exist, the tray slot
+/// renders blank, and the launcher — which starts minimized to the
+/// tray by default — looks like it never started. Same embedding
+/// the Dock icon already uses (`include_bytes!` in the launcher
+/// bin).
+pub const TRAY_ICON_ICO: &[u8] = include_bytes!("../../../assets/launcher/app.ico");
 
 /// `_notifyIcon1.Text` — verbatim.
 pub const TRAY_TOOLTIP: &str = "Hotkey Macro Launcher";
@@ -87,34 +94,31 @@ pub enum TrayEvent {
     Exit,
 }
 
-/// `<repo>/assets/launcher/app.ico` — `Icons.LoadAppIcon()` reads the
-/// same file in C# (`MainForm.ico` embedded resource; this implementation keeps the
-/// extracted asset).
-pub fn default_icon_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/launcher/app.ico")
-}
-
-/// Decode an `.ico`/image file to the RGBA buffer `tray_icon::Icon`
+/// Decode `.ico`/image bytes to the RGBA buffer `tray_icon::Icon`
 /// wants. the desktop UI `NotifyIcon` picks a size-appropriate frame (~16-32px
 /// for the tray); `image` 0.25's `IcoDecoder::new` always selects the
 /// highest-bpp/largest `DirEntry` (`best_entry` is private — no frame
 /// selection API is exposed), so `load_from_memory` hands the tray a
 /// larger frame than the desktop UI would. Residual: the OS downscales it;
 /// picking a ~32px frame would need a hand-rolled ICO directory parse.
-pub fn icon_rgba(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let image = image::load_from_memory(&bytes).map_err(|e| format!("decode icon: {e}"))?;
+pub fn icon_rgba_from_bytes(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    let image = image::load_from_memory(bytes).map_err(|e| format!("decode icon: {e}"))?;
     let rgba = image.to_rgba8();
     let (w, h) = rgba.dimensions();
     Ok((rgba.into_raw(), w, h))
 }
 
+/// The embedded [`TRAY_ICON_ICO`] decoded for the tray — no
+/// filesystem access, so the icon exists wherever the binary runs.
+pub fn embedded_icon_rgba() -> Result<(Vec<u8>, u32, u32), String> {
+    icon_rgba_from_bytes(TRAY_ICON_ICO)
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 mod imp {
-    use super::{default_icon_path, icon_rgba, TrayEvent, TrayMenuItem, TRAY_TOOLTIP};
+    use super::{icon_rgba_from_bytes, TrayEvent, TrayMenuItem, TRAY_ICON_ICO, TRAY_TOOLTIP};
     #[cfg(target_os = "macos")]
     use std::cell::Cell;
-    use std::path::Path;
     #[cfg(target_os = "macos")]
     use std::time::{Duration, Instant};
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -161,18 +165,19 @@ mod imp {
     }
 
     impl LauncherTray {
-        /// Build with the default `app.ico`. A missing/undecodable icon
-        /// logs to stderr and builds without one rather than failing
-        /// startup (the specified `Icons.LoadAppIcon` would throw, but a tray
-        /// icon is non-essential chrome).
+        /// Build with the embedded `app.ico` ([`TRAY_ICON_ICO`]). An
+        /// undecodable icon logs to stderr and builds without one
+        /// rather than failing startup (the specified
+        /// `Icons.LoadAppIcon` would throw, but a tray icon is
+        /// non-essential chrome).
         pub fn new() -> Result<Self, String> {
-            Self::with_icon_path(Some(&default_icon_path()))
+            Self::with_icon_bytes(Some(TRAY_ICON_ICO))
         }
 
-        /// `with_icon_path(None)` skips the icon entirely.
-        pub fn with_icon_path(path: Option<&Path>) -> Result<Self, String> {
-            let icon = match path {
-                Some(p) => match icon_rgba(p).and_then(|(rgba, w, h)| {
+        /// `with_icon_bytes(None)` skips the icon entirely.
+        pub fn with_icon_bytes(bytes: Option<&[u8]>) -> Result<Self, String> {
+            let icon = match bytes {
+                Some(b) => match icon_rgba_from_bytes(b).and_then(|(rgba, w, h)| {
                     Icon::from_rgba(rgba, w, h).map_err(|e| format!("icon rgba: {e}"))
                 }) {
                     Ok(icon) => Some(icon),
@@ -353,5 +358,17 @@ mod tests {
         assert_eq!(tray_menu_label(TrayMenuItem::Exit), Some("Exit"));
         assert_eq!(tray_menu_label(TrayMenuItem::Separator), None);
         assert_eq!(TRAY_TOOLTIP, "Hotkey Macro Launcher");
+    }
+
+    #[test]
+    fn embedded_tray_icon_decodes_without_filesystem() {
+        // The shipped binary must carry the tray icon itself: reading
+        // it from the build machine's source tree leaves a blank
+        // tray slot on every other machine (and the launcher starts
+        // minimized to that slot by default).
+        let (rgba, w, h) = embedded_icon_rgba().expect("embedded tray icon decodes");
+        assert!(w > 0 && h > 0);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        assert!(rgba.chunks_exact(4).any(|px| px[3] > 0));
     }
 }
