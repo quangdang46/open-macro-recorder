@@ -2718,6 +2718,20 @@ impl AppState {
             self.title_set = true;
             self.title_license_suffix = false;
             self.sync_file_watch(&resolved);
+            // Drop reload prompts queued while the tick was blocked
+            // (native picker/prompt up) for a change this load has
+            // already incorporated — but only while the file still
+            // holds exactly what was just read; if it changed again
+            // during the load, the queued prompt must still fire.
+            if let Some(w) = &self.file_watch {
+                if w.watched_path() == crate::file_watch::canon(std::path::Path::new(&resolved))
+                    && mcr::read_text_csharp(&resolved)
+                        .map(|cur| cur == text)
+                        .unwrap_or(false)
+                {
+                    w.clear_pending();
+                }
+            }
             self.dirty = false;
             self.undo.reset();
             // `Items.Clear()` + `BulkAddCommands(.., 0)` — every
@@ -2834,6 +2848,21 @@ impl AppState {
             w.end_self_write();
         }
         written?;
+        // Drop reload prompts queued while the tick was blocked
+        // (native picker/prompt up) for an external change this save
+        // has just overwritten — prompting afterwards would offer to
+        // "reload" the just-saved content over edits made since.
+        // Only while the file still holds exactly what was written;
+        // a change landing after the write must still prompt.
+        if let Some(w) = &self.file_watch {
+            if w.watched_path() == crate::file_watch::canon(std::path::Path::new(path))
+                && std::fs::read(path)
+                    .map(|cur| cur == text.as_bytes())
+                    .unwrap_or(false)
+            {
+                w.clear_pending();
+            }
+        }
         self.file_path = Some(absolutize_path(path));
         self.title_set = true;
         self.dirty = false;
@@ -5778,6 +5807,90 @@ mod tests {
         }
         assert!(!events.is_empty(), "retried watcher never delivered");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An external-change event queued while the shell tick is blocked
+    /// (native file picker / reload prompt up) must not prompt after
+    /// the user has already saved over it or reloaded the file: the
+    /// queued prompt is stale, and answering Yes would reload the
+    /// just-saved content over any edits made since. A genuinely new
+    /// external change afterwards must still prompt.
+    #[test]
+    fn stale_file_watch_prompt_cleared_by_save_and_reload() {
+        for reload in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "orw-stale-{}-{}",
+                std::process::id(),
+                if reload { "reload" } else { "save" }
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("macro.mcr");
+            let path_str = path.to_string_lossy().into_owned();
+            std::fs::write(&path, "DELAY : 1\n").unwrap();
+
+            let mut state = AppState::new();
+            assert!(matches!(
+                state.open_file(&path_str),
+                FileOutcome::Loaded { .. }
+            ));
+            let _ = state.take_file_watch_events();
+
+            // External change queues while the tick is "blocked".
+            std::fs::write(&path, "DELAY : 2\n").unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while state
+                .file_watch
+                .as_ref()
+                .map(|w| w.pending_len())
+                .unwrap_or(0)
+                == 0
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert!(
+                state
+                    .file_watch
+                    .as_ref()
+                    .map(|w| w.pending_len())
+                    .unwrap_or(0)
+                    > 0,
+                "external change never queued"
+            );
+
+            if reload {
+                // User reopens the same file: fresh content loaded.
+                assert!(matches!(
+                    state.open_file(&path_str),
+                    FileOutcome::Loaded { .. }
+                ));
+            } else {
+                // User saves over the external change.
+                state.save_file(&path_str).unwrap();
+            }
+            assert!(
+                state.take_file_watch_events().is_empty(),
+                "stale reload prompt survived {}",
+                if reload { "reload" } else { "save" }
+            );
+
+            // Sentinel: a new external change still queues a prompt.
+            std::fs::write(&path, "DELAY : 3\n").unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut events = Vec::new();
+            while events.is_empty() && std::time::Instant::now() < deadline {
+                events = state.take_file_watch_events();
+                if events.is_empty() {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+            assert!(
+                !events.is_empty(),
+                "external change after save/reload missed"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

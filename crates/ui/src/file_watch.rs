@@ -21,6 +21,16 @@
 //!   still holds precisely those bytes. An external write landing
 //!   between our write and its echo changes the content, so its event
 //!   always fires; timestamp collisions cannot suppress it.
+//! - Queued prompts coalesce per path (one external save routinely
+//!   raises several `Changed` events; prompting once per event repeats
+//!   the identical modal, including after a Yes reload), and a
+//!   successful load/save of the watched file clears queued prompts
+//!   while the file still holds exactly the loaded/saved content —
+//!   the tick can be blocked by a native dialog while an event
+//!   queues, and by the time it drains the user may
+//!   already have reloaded or saved over that change, so the prompt
+//!   would be stale (Yes would reload the just-saved content over
+//!   edits made since).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -69,7 +79,7 @@ const SELF_WRITE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 pub struct FileWatch {
     /// Keeps the OS watch alive; events flow through `pending`.
     _watcher: notify::RecommendedWatcher,
-    /// Canonical paths with unhandled `Changed` events, in order.
+    /// Paths with unhandled `Changed` events, coalesced per path.
     pending: Arc<Mutex<Vec<PathBuf>>>,
     /// Canonical path -> (bytes of our last write, write time); a
     /// `Changed` event is our own echo while the file still holds
@@ -111,7 +121,7 @@ pub struct FileWatch {
 #[allow(clippy::too_many_arguments)]
 fn notify_cb(
     res: notify::Result<notify::Event>,
-    file_name: &std::ffi::OsStr,
+    watched: &Path,
     pending: &Mutex<Vec<PathBuf>>,
     self_writes: &Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>>,
     writing: &AtomicBool,
@@ -151,8 +161,10 @@ fn notify_cb(
     }
     for p in event.paths {
         // Only react to the watched file itself (the watcher
-        // covers the whole directory, like FSW's Filter).
-        if p.file_name() != Some(file_name) {
+        // covers the whole directory, like FSW's Filter). Match
+        // the full path, not just the name: a same-named file in
+        // a subdirectory must not prompt for the open macro.
+        if !event_path_matches(&p, watched) {
             continue;
         }
         // Drop our own save echo: the file's bytes still equal
@@ -173,9 +185,43 @@ fn notify_cb(
         if is_self_write {
             continue;
         }
-        // `FileSystemWatcher.Changed` raises one modal
-        // per event with NO debounce — queue every event.
-        pending.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+        // Coalesce: one external save routinely raises several
+        // `Changed` events (truncate + write + close), and the
+        // shell prompts once per queued entry — queueing every
+        // event repeats the identical "Reload?" modal, including
+        // after the user already answered Yes and reloaded. A
+        // change landing while that prompt is up queues afresh
+        // once the queue has drained.
+        let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+        if !pending.contains(&p) {
+            pending.push(p);
+        }
+    }
+}
+
+/// Whether a notify event path is the watched file. Compares the
+/// parent-canonicalized spelling (final component NOT resolved, so
+/// replacing the watched file with a symlink still counts as a
+/// change to it) against the canonical `watched` path — event paths
+/// may spell the parent through a symlink or, on Windows, without
+/// the `\\?\` prefix `canonicalize` adds. On case-insensitive
+/// filesystems the event may also carry a different case than the
+/// path the file was opened with.
+fn event_path_matches(event_path: &Path, watched: &Path) -> bool {
+    let candidate = match (event_path.parent(), event_path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => canon(parent).join(name),
+        _ => event_path.to_path_buf(),
+    };
+    if candidate == watched {
+        return true;
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        candidate.to_string_lossy().to_lowercase() == watched.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        false
     }
 }
 
@@ -200,7 +246,8 @@ impl FileWatch {
         if parent.as_os_str().is_empty() {
             return None;
         }
-        let file_name = path.file_name()?.to_os_string();
+        let _ = path.file_name()?;
+        let watched_cb = path.to_path_buf();
 
         let pending: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
         let self_writes: Arc<Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>>> =
@@ -218,7 +265,7 @@ impl FileWatch {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 notify_cb(
                     res,
-                    &file_name,
+                    &watched_cb,
                     &pending_cb,
                     &self_writes_cb,
                     &writing_cb,
@@ -278,6 +325,23 @@ impl FileWatch {
     /// Drain queued change events (called from the shell tick).
     pub fn take_pending(&self) -> Vec<PathBuf> {
         std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Drop queued prompts without showing them. Callers must first
+    /// verify the file still holds exactly the content they just
+    /// loaded/saved — then every queued prompt refers to a change
+    /// already incorporated or overwritten, and a change landing
+    /// after the check queues (and prompts) afresh.
+    pub fn clear_pending(&self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Queued prompt count (for tests/diagnostics).
+    pub fn pending_len(&self) -> usize {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Whether the backend reported an error after arming — the
@@ -446,7 +510,7 @@ mod tests {
         let _ = w.take_pending();
         // Sentinel modify on the watched file proves the watcher is
         // delivering; the queue must then contain ONLY the watched
-        // path — `b.mcr` events are filtered out by file_name inside
+        // path — `b.mcr` events are filtered out by path inside
         // `notify_cb`, so any other path here is a real leak.
         std::fs::write(&other, "DELAY : 9\n").unwrap();
         std::fs::write(&file, "DELAY : 2\n").unwrap();
@@ -519,7 +583,7 @@ mod tests {
         let self_writes: Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>> =
             Mutex::new(HashMap::new());
         let writing = AtomicBool::new(false);
-        let file_name = file.file_name().unwrap();
+        let watched = canon(&file);
         let fire = |mode: RenameMode, paths: Vec<PathBuf>| {
             let mut ev = notify::Event::new(EventKind::Modify(ModifyKind::Name(mode)));
             for p in paths {
@@ -527,7 +591,7 @@ mod tests {
             }
             notify_cb(
                 Ok(ev),
-                file_name,
+                &watched,
                 &pending,
                 &self_writes,
                 &writing,
@@ -536,11 +600,19 @@ mod tests {
         };
 
         fire(RenameMode::To, vec![canon(&file)]);
+        assert_eq!(
+            pending.lock().unwrap().len(),
+            1,
+            "rename-over (To) must queue"
+        );
+        // Drain like the shell tick; a second event for the same
+        // path while one is still queued coalesces into it.
+        pending.lock().unwrap().clear();
         fire(RenameMode::Any, vec![canon(&file)]);
         assert_eq!(
             pending.lock().unwrap().len(),
-            2,
-            "rename-over (To/Any) must queue"
+            1,
+            "rename-over (Any) must queue"
         );
 
         fire(RenameMode::From, vec![canon(&file)]);
@@ -550,7 +622,7 @@ mod tests {
         );
         assert_eq!(
             pending.lock().unwrap().len(),
-            2,
+            1,
             "rename-away (From/Both) must not queue"
         );
 
@@ -571,7 +643,7 @@ mod tests {
         let self_writes: Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>> =
             Mutex::new(HashMap::new());
         let writing = AtomicBool::new(false);
-        let file_name = file.file_name().unwrap();
+        let watched = canon(&file);
         let event =
             || notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(canon(&file));
 
@@ -583,7 +655,7 @@ mod tests {
             .insert(canon(&file), (bytes.clone(), std::time::Instant::now()));
         notify_cb(
             Ok(event()),
-            file_name,
+            &watched,
             &pending,
             &self_writes,
             &writing,
@@ -605,7 +677,7 @@ mod tests {
             .insert(canon(&file), (bytes.clone(), stale));
         notify_cb(
             Ok(event()),
-            file_name,
+            &watched,
             &pending,
             &self_writes,
             &writing,
@@ -618,7 +690,9 @@ mod tests {
         );
 
         // Fresh entry but the file's bytes changed (external overwrite
-        // before the echo) -> must fire.
+        // before the echo) -> must fire. Drain first: a second event
+        // for the same path would coalesce into the queued one.
+        pending.lock().unwrap().clear();
         std::fs::write(&file, "DELAY : 9\n").unwrap();
         self_writes
             .lock()
@@ -626,7 +700,7 @@ mod tests {
             .insert(canon(&file), (bytes, std::time::Instant::now()));
         notify_cb(
             Ok(event()),
-            file_name,
+            &watched,
             &pending,
             &self_writes,
             &writing,
@@ -634,7 +708,7 @@ mod tests {
         );
         assert_eq!(
             pending.lock().unwrap().len(),
-            2,
+            1,
             "self-write entry swallowed an external overwrite"
         );
 
@@ -653,7 +727,7 @@ mod tests {
         let dead = AtomicBool::new(false);
         notify_cb(
             Err(notify::Error::generic("watch limit reached")),
-            std::ffi::OsStr::new("macro.mcr"),
+            Path::new("/tmp/macro.mcr"),
             &pending,
             &self_writes,
             &writing,
@@ -661,6 +735,81 @@ mod tests {
         );
         assert!(dead.load(Ordering::SeqCst), "backend error not recorded");
         assert!(pending.lock().unwrap().is_empty());
+    }
+
+    /// One external save routinely produces several `Modify` events
+    /// (truncate + write + close, Windows `ReadDirectoryChanges`
+    /// repeats). While a prompt for the path is still queued, further
+    /// events for the same path must coalesce into it — otherwise the
+    /// shell shows the identical "Reload?" prompt once per event,
+    /// including after the user already answered Yes and reloaded.
+    #[test]
+    fn notify_cb_coalesces_duplicate_pending_events() {
+        let dir = std::env::temp_dir().join(format!("orw-coalesce-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("macro.mcr");
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+
+        let pending: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let self_writes: Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>> =
+            Mutex::new(HashMap::new());
+        let writing = AtomicBool::new(false);
+        let watched = canon(&file);
+        for _ in 0..3 {
+            let ev = notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(canon(&file));
+            notify_cb(
+                Ok(ev),
+                &watched,
+                &pending,
+                &self_writes,
+                &writing,
+                &AtomicBool::new(false),
+            );
+        }
+        assert_eq!(
+            pending.lock().unwrap().len(),
+            1,
+            "duplicate events for one external save queued multiple prompts"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The filter must match the watched FILE, not just its name: an
+    /// event for a same-named file in a subdirectory (recursive
+    /// backends can deliver those) is not an external change to the
+    /// open macro and must not prompt — Yes would reload the unchanged
+    /// file over unsaved edits.
+    #[test]
+    fn notify_cb_ignores_same_named_file_in_subdirectory() {
+        let dir = std::env::temp_dir().join(format!("orw-subdir-{}", std::process::id()));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = dir.join("macro.mcr");
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+        let namesake = sub.join("macro.mcr");
+        std::fs::write(&namesake, "DELAY : 9\n").unwrap();
+
+        let pending: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let self_writes: Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>> =
+            Mutex::new(HashMap::new());
+        let writing = AtomicBool::new(false);
+        let watched = canon(&file);
+        let ev = notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(canon(&namesake));
+        notify_cb(
+            Ok(ev),
+            &watched,
+            &pending,
+            &self_writes,
+            &writing,
+            &AtomicBool::new(false),
+        );
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "same-named file in subdirectory queued a reload prompt"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
