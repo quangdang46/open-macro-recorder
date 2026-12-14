@@ -54,6 +54,28 @@ export component WinSpinInt inherits Rectangle {
     // band = 20px of accumulated delta.
     private property <length> wheel-delta: 0px;
 
+    // Hold-to-repeat for the spinner buttons (`UpDownBase`): the
+    // value steps on mouse-DOWN, the first repeat fires after
+    // DefaultTimerInterval (500ms) and each tick shrinks the
+    // interval \u00d77/10 (integer math, floor 1ms). Dragging off the
+    // pressed half pauses (capture retained); dragging back in
+    // restarts at 500ms with no immediate step; release ends it.
+    // Packed state (this component is inlined into every dialog
+    // compilation unit, so keep generated code lean): 0 idle,
+    // \u00b11 repeating up/down, \u00b12 captured-but-paused.
+    private property <int> spin-state: 0;
+    private property <int> spin-interval-ms: 500;
+    spin-repeat-timer := Timer {
+        interval: root.spin-interval-ms * 1ms;
+        running: (root.spin-state == 1 || root.spin-state == -1)
+            && root.enabled;
+        triggered => {
+            root.value += root.spin-state;
+            root.spin-interval-ms =
+                max(root.spin-interval-ms * 7 / 10, 1);
+        }
+    }
+
     // Bottom-most full-size TouchArea declared FIRST so every painted
     // sibling (field, spinner halves) gets first refusal on wheel and
     // presses: TextInput/spinner TouchAreas ignore Wheel and grab
@@ -209,7 +231,9 @@ export component WinSpinInt inherits Rectangle {
             y: 0px;
             width: 100%;
             height: parent.height / 2;
-            background: up-touch.has-hover && root.enabled ? #d6d6d6 : transparent;
+            background: !root.enabled ? transparent
+                : root.spin-state == 1 ? #c4c4c4
+                : up-touch.has-hover ? #d6d6d6 : transparent;
             Text {
                 text: "▲";
                 font-size: 6px;
@@ -221,11 +245,30 @@ export component WinSpinInt inherits Rectangle {
             }
             up-touch := TouchArea {
                 enabled: root.enabled;
-                clicked => {
-                    root.value += 1;
-                    // the desktop UI focuses the NumericUpDown when its spinner
-                    // buttons are clicked — keeps arrows live too.
-                    field.focus();
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down
+                            && ev.button == PointerEventButton.left) {
+                        root.value += 1;
+                        root.spin-state = 1;
+                        root.spin-interval-ms = 500;
+                        field.focus();
+                    } else if (ev.kind == PointerEventKind.move
+                            && root.spin-state != 0) {
+                        if (self.mouse-x >= 0px && self.mouse-x < self.width
+                            && self.mouse-y >= 0px
+                            && self.mouse-y < self.height) {
+                            if (root.spin-state == 2) {
+                                root.spin-state = 1;
+                                root.spin-interval-ms = 500;
+                            }
+                        } else if (root.spin-state == 1) {
+                            root.spin-state = 2;
+                        }
+                    } else if (ev.kind == PointerEventKind.up
+                            && ev.button == PointerEventButton.left
+                            && root.spin-state > 0) {
+                        root.spin-state = 0;
+                    }
                 }
             }
         }
@@ -233,7 +276,9 @@ export component WinSpinInt inherits Rectangle {
             y: parent.height / 2;
             width: 100%;
             height: parent.height / 2;
-            background: down-touch.has-hover && root.enabled ? #d6d6d6 : transparent;
+            background: !root.enabled ? transparent
+                : root.spin-state == -1 ? #c4c4c4
+                : down-touch.has-hover ? #d6d6d6 : transparent;
             Text {
                 text: "▼";
                 font-size: 6px;
@@ -245,9 +290,30 @@ export component WinSpinInt inherits Rectangle {
             }
             down-touch := TouchArea {
                 enabled: root.enabled;
-                clicked => {
-                    root.value -= 1;
-                    field.focus();
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down
+                            && ev.button == PointerEventButton.left) {
+                        root.value -= 1;
+                        root.spin-state = -1;
+                        root.spin-interval-ms = 500;
+                        field.focus();
+                    } else if (ev.kind == PointerEventKind.move
+                            && root.spin-state != 0) {
+                        if (self.mouse-x >= 0px && self.mouse-x < self.width
+                            && self.mouse-y >= 0px
+                            && self.mouse-y < self.height) {
+                            if (root.spin-state == -2) {
+                                root.spin-state = -1;
+                                root.spin-interval-ms = 500;
+                            }
+                        } else if (root.spin-state == -1) {
+                            root.spin-state = -2;
+                        }
+                    } else if (ev.kind == PointerEventKind.up
+                            && ev.button == PointerEventButton.left
+                            && root.spin-state < 0) {
+                        root.spin-state = 0;
+                    }
                 }
             }
         }

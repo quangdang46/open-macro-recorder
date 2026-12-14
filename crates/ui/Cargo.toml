@@ -9,6 +9,7 @@ openrecorder-app = { path = "../app" }
 # Generated Slint code, split out for BUILD-1 (see those crates).
 openrecorder-ui-main-widgets = { path = "../ui-main-widgets" }
 openrecorder-ui-edit-widgets = { path = "../ui-edit-widgets" }
+openrecorder-ui-edit34-widgets = { path = "../ui-edit34-widgets" }
 openrecorder-ui-misc-widgets = { path = "../ui-misc-widgets" }
 openrecorder-engine = { path = "../engine" }
 slint.workspace = true

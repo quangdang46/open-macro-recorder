@@ -1,4 +1,4 @@
-// Generated-only crate: compile the Edit*Form dialog .slint entry
+// Generated-only crate: compile the Edit*Form (base/edit1/edit2) dialog .slint entry
 // points (sources live in ../ui/ui/, shared with the misc/launcher
 // dialogs that import edit_dialog_base.slint). See Cargo.toml.
 fn main() {
@@ -57,40 +57,4 @@ fn main() {
     slint_build::compile("../ui/ui/dialogs/edit2_type_date.slint").unwrap();
     println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit2_type_envir.slint");
     slint_build::compile("../ui/ui/dialogs/edit2_type_envir.slint").unwrap();
-    println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit3_find_pixel.slint");
-    slint_build::compile("../ui/ui/dialogs/edit3_find_pixel.slint").unwrap();
-    println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit3_if_pixel.slint");
-    slint_build::compile("../ui/ui/dialogs/edit3_if_pixel.slint").unwrap();
-    println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit3_if_pixel_found.slint");
-    slint_build::compile("../ui/ui/dialogs/edit3_if_pixel_found.slint").unwrap();
-    println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit3_find_image.slint");
-    slint_build::compile("../ui/ui/dialogs/edit3_find_image.slint").unwrap();
-    println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit3_if_image.slint");
-    slint_build::compile("../ui/ui/dialogs/edit3_if_image.slint").unwrap();
-    println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit4_if_message.slint");
-    slint_build::compile("../ui/ui/dialogs/edit4_if_message.slint").unwrap();
-    println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit4_if_clip.slint");
-    slint_build::compile("../ui/ui/dialogs/edit4_if_clip.slint").unwrap();
-    println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit4_if_cur_iter.slint");
-    slint_build::compile("../ui/ui/dialogs/edit4_if_cur_iter.slint").unwrap();
-    println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit4_repeat.slint");
-    slint_build::compile("../ui/ui/dialogs/edit4_repeat.slint").unwrap();
-    println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit4_goto.slint");
-    slint_build::compile("../ui/ui/dialogs/edit4_goto.slint").unwrap();
-    println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit4_label.slint");
-    slint_build::compile("../ui/ui/dialogs/edit4_label.slint").unwrap();
-    println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit4_comment.slint");
-    slint_build::compile("../ui/ui/dialogs/edit4_comment.slint").unwrap();
-    println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit4_shutdown.slint");
-    slint_build::compile("../ui/ui/dialogs/edit4_shutdown.slint").unwrap();
-    println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit4_ras.slint");
-    slint_build::compile("../ui/ui/dialogs/edit4_ras.slint").unwrap();
-    println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit4_message_box.slint");
-    slint_build::compile("../ui/ui/dialogs/edit4_message_box.slint").unwrap();
-    println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit4_url.slint");
-    slint_build::compile("../ui/ui/dialogs/edit4_url.slint").unwrap();
-    println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit4_play_macro.slint");
-    slint_build::compile("../ui/ui/dialogs/edit4_play_macro.slint").unwrap();
-    println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit4_csharp.slint");
-    slint_build::compile("../ui/ui/dialogs/edit4_csharp.slint").unwrap();
 }

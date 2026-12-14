@@ -195,6 +195,62 @@ export component CommandList inherits Rectangle {
     private property <length> drag-start-y: 0px;
     private property <length> drag-start-scroll: 0px;
 
+    // Hold-to-repeat for the scrollbar arrows / track page zones
+    // (Win32 scrollbar): the line/page step fires on mouse-down,
+    // the first repeat after 200ms, then every 50ms while held.
+    // Moving the pointer out of the pressed zone pauses the repeat
+    // (capture retained); paging also stops once the thumb reaches
+    // the press point. Action: -2 page-up, -1 line-up, 1 line-down,
+    // 2 page-down, 0 = not held.
+    private property <int> sb-repeat-action: 0;
+    private property <bool> sb-inside: false;
+    private property <bool> sb-repeat-live: false;
+    private property <length> sb-press-y: 0px;
+    function sb-step() {
+        if (!root.scroll-enabled) { return; }
+        if (root.sb-repeat-action == -1) {
+            flick.content-y = min(flick.content-y + root.row-h, 0px);
+        } else if (root.sb-repeat-action == 1) {
+            flick.content-y = max(flick.content-y - root.row-h,
+                                  -root.max-scroll);
+        } else if (root.sb-repeat-action == -2) {
+            // Stop paging once the thumb reaches the pointer.
+            if (root.sb-press-y < root.arrow-h + root.thumb-y) {
+                flick.content-y = min(
+                    flick.content-y + (root.view-h - root.row-h), 0px);
+            }
+        } else if (root.sb-repeat-action == 2) {
+            if (root.sb-press-y
+                    > root.arrow-h + root.thumb-y + root.thumb-h) {
+                flick.content-y = max(
+                    flick.content-y - (root.view-h - root.row-h),
+                    -root.max-scroll);
+            }
+        }
+    }
+    function sb-arm(action: int, press-y: length) {
+        root.sb-repeat-action = action;
+        root.sb-inside = true;
+        root.sb-repeat-live = false;
+        root.sb-press-y = press-y;
+        root.sb-step();
+    }
+    sb-repeat-delay := Timer {
+        interval: 200ms;
+        running: root.sb-repeat-action != 0 && root.sb-inside
+            && !root.sb-repeat-live;
+        triggered => {
+            root.sb-repeat-live = true;
+            root.sb-step();
+        }
+    }
+    sb-repeat-timer := Timer {
+        interval: 50ms;
+        running: root.sb-repeat-action != 0 && root.sb-inside
+            && root.sb-repeat-live;
+        triggered => { root.sb-step(); }
+    }
+
     // Row drag-reorder state (listCommands_ItemDrag/DragOver/DragDrop).
     private property <length> press-x: 0px;
     private property <length> press-y: 0px;
@@ -893,8 +949,16 @@ export component CommandList inherits Rectangle {
                 if (ev.kind == PointerEventKind.down
                         && ev.button == PointerEventButton.left
                         && root.scroll-enabled) {
-                    flick.content-y = min(
-                        flick.content-y + (root.view-h - root.row-h), 0px);
+                    root.sb-arm(-2, root.arrow-h + self.mouse-y);
+                } else if (ev.kind == PointerEventKind.move
+                        && root.sb-repeat-action == -2) {
+                    root.sb-inside = self.mouse-x >= 0px
+                        && self.mouse-x < self.width
+                        && self.mouse-y >= 0px
+                        && self.mouse-y < self.height;
+                } else if (ev.kind == PointerEventKind.up
+                        && ev.button == PointerEventButton.left) {
+                    root.sb-repeat-action = 0;
                 }
             }
         }
@@ -908,9 +972,17 @@ export component CommandList inherits Rectangle {
                 if (ev.kind == PointerEventKind.down
                         && ev.button == PointerEventButton.left
                         && root.scroll-enabled) {
-                    flick.content-y = max(
-                        flick.content-y - (root.view-h - root.row-h),
-                        -root.max-scroll);
+                    root.sb-arm(2, root.arrow-h + root.thumb-y
+                        + root.thumb-h + self.mouse-y);
+                } else if (ev.kind == PointerEventKind.move
+                        && root.sb-repeat-action == 2) {
+                    root.sb-inside = self.mouse-x >= 0px
+                        && self.mouse-x < self.width
+                        && self.mouse-y >= 0px
+                        && self.mouse-y < self.height;
+                } else if (ev.kind == PointerEventKind.up
+                        && ev.button == PointerEventButton.left) {
+                    root.sb-repeat-action = 0;
                 }
             }
         }
@@ -989,9 +1061,20 @@ export component CommandList inherits Rectangle {
             up-ta := TouchArea {
                 x: 0px;
                 width: parent.width - 8px;
-                clicked => {
-                    if (root.scroll-enabled) {
-                        flick.content-y = min(flick.content-y + root.row-h, 0px);
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down
+                            && ev.button == PointerEventButton.left
+                            && root.scroll-enabled) {
+                        root.sb-arm(-1, self.mouse-y);
+                    } else if (ev.kind == PointerEventKind.move
+                            && root.sb-repeat-action == -1) {
+                        root.sb-inside = self.mouse-x >= 0px
+                            && self.mouse-x < self.width
+                            && self.mouse-y >= 0px
+                            && self.mouse-y < self.height;
+                    } else if (ev.kind == PointerEventKind.up
+                            && ev.button == PointerEventButton.left) {
+                        root.sb-repeat-action = 0;
                     }
                 }
             }
@@ -1019,10 +1102,20 @@ export component CommandList inherits Rectangle {
             down-ta := TouchArea {
                 x: 0px;
                 width: parent.width - 8px;
-                clicked => {
-                    if (root.scroll-enabled) {
-                        flick.content-y = max(flick.content-y - root.row-h,
-                                              -root.max-scroll);
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down
+                            && ev.button == PointerEventButton.left
+                            && root.scroll-enabled) {
+                        root.sb-arm(1, self.mouse-y);
+                    } else if (ev.kind == PointerEventKind.move
+                            && root.sb-repeat-action == 1) {
+                        root.sb-inside = self.mouse-x >= 0px
+                            && self.mouse-x < self.width
+                            && self.mouse-y >= 0px
+                            && self.mouse-y < self.height;
+                    } else if (ev.kind == PointerEventKind.up
+                            && ev.button == PointerEventButton.left) {
+                        root.sb-repeat-action = 0;
                     }
                 }
             }

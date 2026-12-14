@@ -4,6 +4,7 @@ members = [
     "crates/engine",
     "crates/ui",
     "crates/ui-edit-widgets",
+    "crates/ui-edit34-widgets",
     "crates/ui-main-widgets",
     "crates/ui-misc-widgets",
     "crates/spike",
@@ -101,6 +102,8 @@ strip = true
 [profile.dev.package.openrecorder-ui-main-widgets]
 debug = 0
 [profile.dev.package.openrecorder-ui-edit-widgets]
+debug = 0
+[profile.dev.package.openrecorder-ui-edit34-widgets]
 debug = 0
 [profile.dev.package.openrecorder-ui-misc-widgets]
 debug = 0

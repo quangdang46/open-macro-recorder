@@ -1,0 +1,19 @@
+[package]
+name = "openrecorder-ui-edit34-widgets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Generated-only crate (BUILD-1 split): holds the Slint-generated code
+# for the edit3/edit4 Edit*Form dialogs. They used to share
+# openrecorder-ui-edit-widgets with edit_dialog_base + edit1/edit2, but
+# that crate sat right at the rustc memory cap of 6 GB machines and a
+# shared-widget Timer (NumericUpDown hold-to-repeat, inlined into every
+# dialog) pushed it over. The .slint sources stay in crates/ui/ui/;
+# this crate only owns the slint_build::compile() calls and the
+# include!s. openrecorder-ui re-exports everything from here.
+[dependencies]
+slint.workspace = true
+
+[build-dependencies]
+slint-build = "1"

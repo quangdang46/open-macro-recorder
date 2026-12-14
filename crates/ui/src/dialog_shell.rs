@@ -7253,6 +7253,52 @@ mod tests {
         assert!(misc.contains("field.cut()") && misc.contains("field.paste()"));
     }
 
+    /// Hold-to-repeat parity for the controls the native toolkit
+    /// auto-repeats while the left button is held: the NumericUpDown
+    /// spinner (step on mouse-down, first repeat after 500ms, then
+    /// the interval shrinks ×7/10 per tick down to 1ms — UpDownBase
+    /// DefaultTimerInterval/TimerHandler) and the ListView vertical
+    /// scrollbar arrows + track page zones (step/page on mouse-down,
+    /// first repeat after 200ms, then every 50ms, pausing while the
+    /// pointer is outside the pressed zone and, for paging, once the
+    /// thumb reaches the pointer). Plain push buttons do NOT
+    /// auto-repeat natively, so DlgButton stays click-only.
+    #[test]
+    fn hold_to_repeat_spin_and_scrollbar_parity() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let read = |rel: &str| std::fs::read_to_string(ui.join(rel)).unwrap();
+
+        let misc = read("dialogs/misc_widgets.slint");
+        assert!(
+            misc.contains("spin-repeat-timer"),
+            "WinSpinInt spinner must auto-repeat while held"
+        );
+        assert!(
+            misc.contains("spin-interval-ms: 500"),
+            "spinner first repeat must wait the native 500ms"
+        );
+        assert!(
+            misc.contains("* 7 / 10"),
+            "spinner repeat interval must accelerate ×7/10 per tick"
+        );
+
+        for rel in ["command_list.slint", "launcher_window.slint"] {
+            let src = read(rel);
+            assert!(
+                src.contains("sb-repeat-delay"),
+                "{rel} scrollbar must arm the 200ms first-repeat delay"
+            );
+            assert!(
+                src.contains("interval: 200ms") && src.contains("interval: 50ms"),
+                "{rel} scrollbar repeat must be 200ms then 50ms"
+            );
+            assert!(
+                src.contains("sb-repeat-action"),
+                "{rel} scrollbar arrows/page zones must hold-to-repeat"
+            );
+        }
+    }
+
     #[test]
     #[should_panic(expected = "startup trial dialog")]
     fn startup_gate_form_failure_is_fatal() {

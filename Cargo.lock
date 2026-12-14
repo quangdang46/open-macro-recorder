@@ -4263,6 +4263,7 @@ dependencies = [
  "openrecorder-app",
  "openrecorder-engine",
  "openrecorder-ui-edit-widgets",
+ "openrecorder-ui-edit34-widgets",
  "openrecorder-ui-main-widgets",
  "openrecorder-ui-misc-widgets",
  "raw-window-handle",
@@ -4278,6 +4279,14 @@ dependencies = [
 
 [[package]]
 name = "openrecorder-ui-edit-widgets"
+version = "0.1.0"
+dependencies = [
+ "slint",
+ "slint-build",
+]
+
+[[package]]
+name = "openrecorder-ui-edit34-widgets"
 version = "0.1.0"
 dependencies = [
  "slint",

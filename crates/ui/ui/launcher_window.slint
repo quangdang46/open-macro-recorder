@@ -356,6 +356,64 @@ export component LauncherWindow inherits DialogWindow {
             // the bar is always rendered, disabled when content fits.
             private property <bool> scroll-enabled: listview.content-h > listview.view-h;
 
+            // Hold-to-repeat for the scrollbar arrows / track page
+            // zones (Win32 scrollbar, same as command_list.slint):
+            // step on mouse-down, first repeat after 200ms, then
+            // every 50ms while held; moving out of the pressed zone
+            // pauses, paging stops once the thumb reaches the press
+            // point. Action: -2 page-up, -1 line-up, 1 line-down,
+            // 2 page-down, 0 = not held.
+            private property <int> sb-repeat-action: 0;
+            private property <bool> sb-inside: false;
+            private property <bool> sb-repeat-live: false;
+            private property <length> sb-press-y: 0px;
+            function sb-step() {
+                if (!listview.scroll-enabled) { return; }
+                if (listview.sb-repeat-action == -1) {
+                    flick.content-y = min(
+                        flick.content-y + listview.row-h, 0px);
+                } else if (listview.sb-repeat-action == 1) {
+                    flick.content-y = max(
+                        flick.content-y - listview.row-h,
+                        -listview.max-scroll);
+                } else if (listview.sb-repeat-action == -2) {
+                    if (listview.sb-press-y
+                            < listview.arrow-h + listview.thumb-y) {
+                        flick.content-y = min(flick.content-y
+                            + (listview.view-h - listview.row-h), 0px);
+                    }
+                } else if (listview.sb-repeat-action == 2) {
+                    if (listview.sb-press-y > listview.arrow-h
+                            + listview.thumb-y + listview.thumb-h) {
+                        flick.content-y = max(flick.content-y
+                            - (listview.view-h - listview.row-h),
+                            -listview.max-scroll);
+                    }
+                }
+            }
+            function sb-arm(action: int, press-y: length) {
+                listview.sb-repeat-action = action;
+                listview.sb-inside = true;
+                listview.sb-repeat-live = false;
+                listview.sb-press-y = press-y;
+                listview.sb-step();
+            }
+            sb-repeat-delay := Timer {
+                interval: 200ms;
+                running: listview.sb-repeat-action != 0
+                    && listview.sb-inside && !listview.sb-repeat-live;
+                triggered => {
+                    listview.sb-repeat-live = true;
+                    listview.sb-step();
+                }
+            }
+            sb-repeat-timer := Timer {
+                interval: 50ms;
+                running: listview.sb-repeat-action != 0
+                    && listview.sb-inside && listview.sb-repeat-live;
+                triggered => { listview.sb-step(); }
+            }
+
             // ---- marquee (selection rectangle) state -------------------
             // Unlike command_list.slint (one persistent pointer layer),
             // the launcher keeps per-row TouchAreas and the empty-area
@@ -899,8 +957,17 @@ export component LauncherWindow inherits DialogWindow {
                         if (ev.kind == PointerEventKind.down
                                 && ev.button == PointerEventButton.left
                                 && listview.scroll-enabled) {
-                            flick.content-y = min(
-                                flick.content-y + (listview.view-h - listview.row-h), 0px);
+                            listview.sb-arm(-2,
+                                listview.arrow-h + self.mouse-y);
+                        } else if (ev.kind == PointerEventKind.move
+                                && listview.sb-repeat-action == -2) {
+                            listview.sb-inside = self.mouse-x >= 0px
+                                && self.mouse-x < self.width
+                                && self.mouse-y >= 0px
+                                && self.mouse-y < self.height;
+                        } else if (ev.kind == PointerEventKind.up
+                                && ev.button == PointerEventButton.left) {
+                            listview.sb-repeat-action = 0;
                         }
                     }
                 }
@@ -914,9 +981,18 @@ export component LauncherWindow inherits DialogWindow {
                         if (ev.kind == PointerEventKind.down
                                 && ev.button == PointerEventButton.left
                                 && listview.scroll-enabled) {
-                            flick.content-y = max(
-                                flick.content-y - (listview.view-h - listview.row-h),
-                                -listview.max-scroll);
+                            listview.sb-arm(2, listview.arrow-h
+                                + listview.thumb-y + listview.thumb-h
+                                + self.mouse-y);
+                        } else if (ev.kind == PointerEventKind.move
+                                && listview.sb-repeat-action == 2) {
+                            listview.sb-inside = self.mouse-x >= 0px
+                                && self.mouse-x < self.width
+                                && self.mouse-y >= 0px
+                                && self.mouse-y < self.height;
+                        } else if (ev.kind == PointerEventKind.up
+                                && ev.button == PointerEventButton.left) {
+                            listview.sb-repeat-action = 0;
                         }
                     }
                 }
@@ -999,9 +1075,20 @@ export component LauncherWindow inherits DialogWindow {
                         x: 0px;
                         width: parent.width - 8px;
                         height: 100%;
-                        clicked => {
-                            if (listview.scroll-enabled) {
-                                flick.content-y = min(flick.content-y + listview.row-h, 0px);
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down
+                                    && ev.button == PointerEventButton.left
+                                    && listview.scroll-enabled) {
+                                listview.sb-arm(-1, self.mouse-y);
+                            } else if (ev.kind == PointerEventKind.move
+                                    && listview.sb-repeat-action == -1) {
+                                listview.sb-inside = self.mouse-x >= 0px
+                                    && self.mouse-x < self.width
+                                    && self.mouse-y >= 0px
+                                    && self.mouse-y < self.height;
+                            } else if (ev.kind == PointerEventKind.up
+                                    && ev.button == PointerEventButton.left) {
+                                listview.sb-repeat-action = 0;
                             }
                         }
                     }
@@ -1030,10 +1117,20 @@ export component LauncherWindow inherits DialogWindow {
                         x: 0px;
                         width: parent.width - 8px;
                         height: 100%;
-                        clicked => {
-                            if (listview.scroll-enabled) {
-                                flick.content-y = max(flick.content-y - listview.row-h,
-                                                      -listview.max-scroll);
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down
+                                    && ev.button == PointerEventButton.left
+                                    && listview.scroll-enabled) {
+                                listview.sb-arm(1, self.mouse-y);
+                            } else if (ev.kind == PointerEventKind.move
+                                    && listview.sb-repeat-action == 1) {
+                                listview.sb-inside = self.mouse-x >= 0px
+                                    && self.mouse-x < self.width
+                                    && self.mouse-y >= 0px
+                                    && self.mouse-y < self.height;
+                            } else if (ev.kind == PointerEventKind.up
+                                    && ev.button == PointerEventButton.left) {
+                                listview.sb-repeat-action = 0;
                             }
                         }
                     }
