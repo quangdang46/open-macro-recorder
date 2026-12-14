@@ -2125,10 +2125,28 @@ fn run_system_command(argv: &[&str], timeout: std::time::Duration) -> Result<(),
     let mut child = std::process::Command::new(prog)
         .args(args)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
+        // Stdout is never read — piping it without draining
+        // deadlocks a verbose tool on the ~64 KiB pipe buffer
+        // until the timeout kills it. Stderr is drained by a
+        // thread for the same reason; only its first non-empty
+        // line is kept for the error message.
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to run {prog}: {e}"))?;
+    let stderr_first_line = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            let mut first = String::new();
+            for line in std::io::BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                if first.is_empty() && !line.trim().is_empty() {
+                    first = line.trim().to_string();
+                }
+            }
+            first
+        })
+    });
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -2136,16 +2154,8 @@ fn run_system_command(argv: &[&str], timeout: std::time::Duration) -> Result<(),
                 if status.success() {
                     return Ok(());
                 }
-                let detail = child
-                    .wait_with_output()
-                    .ok()
-                    .and_then(|out| {
-                        String::from_utf8_lossy(&out.stderr)
-                            .lines()
-                            .map(str::trim)
-                            .find(|line| !line.is_empty())
-                            .map(str::to_string)
-                    })
+                let detail = stderr_first_line
+                    .and_then(|t| t.join().ok())
                     .unwrap_or_default();
                 return Err(if detail.is_empty() {
                     format!("{prog} exited with {status}")
@@ -4823,6 +4833,32 @@ mod tests {
             std::time::Duration::from_secs(5)
         )
         .is_err());
+    }
+
+    #[test]
+    fn system_command_drains_output_instead_of_deadlocking_on_full_pipe() {
+        // Regression: stdout/stderr were piped but only read after
+        // exit, so a tool writing more than the pipe buffer
+        // (~64 KiB) blocked forever and was killed at the timeout —
+        // a verbose `nmcli connection up` (RASCONNECT) would hang
+        // the macro for the full 65 s and then report a bogus
+        // timeout instead of its real result.
+        let spew = "i=0; while [ $i -lt 4000 ]; do \
+                    echo 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; \
+                    echo 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy' >&2; \
+                    i=$((i+1)); done; echo 'real failure' >&2; exit 3";
+        let err = run_system_command(&["/bin/sh", "-c", spew], std::time::Duration::from_secs(10))
+            .unwrap_err();
+        assert!(err.contains("exit status: 3"), "{err}");
+        // Success with heavy output also completes.
+        let spew_ok = "i=0; while [ $i -lt 4000 ]; do \
+                       echo 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; \
+                       i=$((i+1)); done; exit 0";
+        assert!(run_system_command(
+            &["/bin/sh", "-c", spew_ok],
+            std::time::Duration::from_secs(10)
+        )
+        .is_ok());
     }
 
     #[test]

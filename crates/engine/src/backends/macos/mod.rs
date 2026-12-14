@@ -874,9 +874,21 @@ impl PlatformHost for MacosHost {
         );
     }
 
-    /// `ConnectVpn` -> `scutil --nc start <name>`.
+    /// `ConnectVpn` -> `scutil --nc start <name>`. A failure is a
+    /// playback error, like the Linux `nmcli` arm: the following
+    /// commands must not run believing the VPN is up. `run_tool`
+    /// only logged to stderr, which a GUI-launched app never shows,
+    /// so an unknown connection name silently did nothing. The
+    /// bound matches Linux's `--wait 60` plus margin — a credential
+    /// prompt needs longer than `run_tool`'s 5 s.
     fn connect_vpn(&self, name: &str) {
-        run_tool("/usr/sbin/scutil", &["--nc", "start", name]);
+        let mut cmd = Command::new("/usr/sbin/scutil");
+        cmd.args(crate::backends::macos_connect_vpn_argv(name));
+        match output_with_timeout(cmd, Duration::from_secs(65)) {
+            Some(out) if out.status.success() => {}
+            Some(out) => panic!("scutil exited with {} connecting to {name:?}", out.status),
+            None => panic!("scutil did not finish connecting to {name:?}"),
+        }
     }
 
     /// No macOS equivalent of Win32 BlockInput. `CGEventTap` posting
@@ -1090,8 +1102,10 @@ fn window_state_script(owner: &str, name: &str, state: i32) -> String {
 }
 
 /// `Run` waits `WaitForExit(5000)` — same bounded-wait contract.
-/// Only used for open/lock/VPN, where a nonzero exit is a real
-/// failure the user should hear about, not silent success.
+/// Only used for the unchecked open/lock paths, where the
+/// specified behaviour also discarded the result; the checked
+/// variants (`open_url_checked`, `connect_vpn`) surface failures
+/// themselves instead of relying on this log line.
 fn run_tool(exe: &str, args: &[&str]) {
     let mut cmd = Command::new(exe);
     cmd.args(args);

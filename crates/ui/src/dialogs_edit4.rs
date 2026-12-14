@@ -1155,12 +1155,24 @@ fn capture_tool(argv: &[&str]) -> Option<String> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    // Drain stdout concurrently: reading it only after exit
+    // deadlocks a tool whose listing exceeds the ~64 KiB pipe
+    // buffer (thousands of connections) until the timeout kills
+    // it and the combo comes up empty.
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        let mut stdout = stdout;
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
-                let out = child.wait_with_output().ok()?;
-                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+                let out = reader.join().ok()?;
+                return Some(String::from_utf8_lossy(&out).into_owned());
             }
             Ok(Some(_)) => return None,
             Ok(None) if std::time::Instant::now() < deadline => {
@@ -4028,6 +4040,22 @@ mod tests {
             vec!["Office VPN".to_string(), "Dial-Up".to_string()]
         );
         assert!(parse_scutil_connections("").is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ras_capture_tool_drains_large_output() {
+        // Regression: stdout was read only after exit, so a listing
+        // larger than the pipe buffer deadlocked until the 3 s
+        // timeout and the RAS combo came up empty.
+        let out = capture_tool(&[
+            "/bin/sh",
+            "-c",
+            "i=0; while [ $i -lt 4000 ]; do \
+             echo 'Office VPN:vpn-xxxxxxxxxxxxxxxxxxxxxxxx'; i=$((i+1)); done",
+        ])
+        .expect("large listing captured");
+        assert_eq!(out.lines().count(), 4000);
     }
 
     #[test]

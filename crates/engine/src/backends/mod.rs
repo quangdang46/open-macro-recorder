@@ -191,6 +191,15 @@ pub(crate) fn macos_open_file_argv(path: &str, arguments: &str) -> Vec<String> {
     argv
 }
 
+/// Argv for macOS `RASCONNECT` (`scutil --nc start <name>`): the
+/// connection name is one verbatim positional argument, spaces and
+/// all. Pure and compiled everywhere so it is unit-testable
+/// off-macOS, like [`macos_open_file_argv`].
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn macos_connect_vpn_argv(name: &str) -> Vec<String> {
+    vec!["--nc".to_string(), "start".to_string(), name.to_string()]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +231,14 @@ mod tests {
             macos_open_file_argv("/tmp/notes.txt", "   "),
             vec!["/tmp/notes.txt"]
         );
+    }
+
+    #[test]
+    fn macos_connect_vpn_argv_keeps_name_verbatim() {
+        assert_eq!(
+            macos_connect_vpn_argv("Office VPN"),
+            vec!["--nc", "start", "Office VPN"]
+        );
+        assert_eq!(macos_connect_vpn_argv(""), vec!["--nc", "start", ""]);
     }
 }
