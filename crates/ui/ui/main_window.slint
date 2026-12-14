@@ -253,8 +253,8 @@ export component MainWindow inherits Window {
         ];
 
     in property <[MenuNode1]> menu-items-view: [
-            { label: "Show \"standard\" toolbar", tip: "", action: "view.toggle-standard-toolbar", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: root.standard-toolbar-visible, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
-            { label: "Show \"insert\" toolbar", tip: "", action: "view.toggle-insert-toolbar", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: root.insert-toolbar-visible, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
+            { label: "Show \"standard\" toolbar", tip: "", action: "view.toggle-standard-toolbar", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checkable: true, checked: root.standard-toolbar-visible, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
+            { label: "Show \"insert\" toolbar", tip: "", action: "view.toggle-insert-toolbar", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checkable: true, checked: root.insert-toolbar-visible, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
         ];
 
     in property <[MenuNode1]> menu-items-insert: [

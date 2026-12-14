@@ -6622,7 +6622,7 @@ mod tests {
         assert!(
             strip.matches("accessible-label: item.label;").count() >= 3
                 && strip.contains("accessible-enabled: item.enabled;")
-                && strip.contains("accessible-checkable: item.checked;")
+                && strip.contains("accessible-checkable: item.checkable || item.checked;")
                 && strip.contains("accessible-expanded: root.open-sub == i;")
                 && strip.contains("accessible-label: t;"),
             "menu rows need label/enabled/checked/expanded state"
@@ -6685,6 +6685,78 @@ mod tests {
                 && launcher.contains("accessible-role: list-item;"),
             "launcher toolbar/header/checkbox/rows need accessible actions"
         );
+    }
+
+    /// Menu checkable audit (residual of the main-surface batch):
+    /// toggle rows exposed `accessible-checkable` only while checked,
+    /// because the menu model could not distinguish a toggle row from
+    /// a plain row once unchecked — a screen reader could not tell
+    /// the row was toggleable at all. The model now carries an
+    /// explicit `checkable` flag at every depth; the only toggle rows
+    /// in the app are the two View toolbar rows (context menu, caret
+    /// dropdowns and palette have no checked state), and plain rows
+    /// must stay non-checkable.
+    #[test]
+    fn menu_toggle_rows_are_checkable_even_when_unchecked() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap();
+
+        let strip = read("ui/menu_strip.slint");
+        assert_eq!(
+            strip.matches("checkable: bool,").count(),
+            3,
+            "MenuLeafItem/MenuNode2/MenuNode1 all need a checkable flag"
+        );
+        assert_eq!(
+            strip
+                .matches("accessible-checkable: item.checkable || item.checked;")
+                .count(),
+            3,
+            "leaf/mid/drop panels must expose checkable for toggle rows \
+             regardless of checked state"
+        );
+        assert_eq!(
+            strip.matches("accessible-checked: item.checked;").count(),
+            3,
+            "accessible-checked must keep reflecting the real state"
+        );
+        assert!(
+            !strip.contains("accessible-checkable: item.checked;"),
+            "checkable must not collapse to the checked state"
+        );
+
+        let main = read("ui/main_window.slint");
+        assert_eq!(
+            main.matches("checkable: true").count(),
+            2,
+            "exactly the two View toolbar toggle rows are checkable"
+        );
+        for (action, state) in [
+            ("view.toggle-standard-toolbar", "root.standard-toolbar-visible"),
+            ("view.toggle-insert-toolbar", "root.insert-toolbar-visible"),
+        ] {
+            let row = main
+                .lines()
+                .find(|l| l.contains(action))
+                .unwrap_or_else(|| panic!("toggle row missing: {action}"));
+            assert!(
+                row.contains("checkable: true") && row.contains(&format!("checked: {state}")),
+                "toggle row {action} must be checkable with checked bound to {state}"
+            );
+        }
+        assert!(
+            !main.contains("checkable: false"),
+            "plain rows rely on the struct default (false), not literals"
+        );
+
+        // No other menu surface has toggle rows: nothing there may
+        // claim checkable state.
+        for rel in ["ui/context_menu.slint", "ui/menus.slint", "ui/palette_rail.slint"] {
+            assert!(
+                !read(rel).contains("checkable"),
+                "{rel} has no toggle rows and must not expose checkable"
+            );
+        }
     }
 
     #[test]

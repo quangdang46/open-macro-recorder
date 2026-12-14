@@ -71,6 +71,7 @@ export struct MenuLeafItem {
     icon: image,             // menu icon (_none.png = none)
     enabled: bool,
     checked: bool,           // View-menu checkmarks
+    checkable: bool,         // toggle row (checkable even unchecked)
     sep: bool,
     kind: int,               // 0 = menu-action, 1 = insert-command
     visible: bool,
@@ -86,6 +87,7 @@ export struct MenuNode2 {
     icon: image,
     enabled: bool,
     checked: bool,
+    checkable: bool,         // toggle row (checkable even unchecked)
     sep: bool,
     kind: int,
     visible: bool,
@@ -105,6 +107,7 @@ export struct MenuNode1 {
     icon: image,
     enabled: bool,
     checked: bool,
+    checkable: bool,         // toggle row (checkable even unchecked)
     sep: bool,
     kind: int,
     visible: bool,
@@ -239,7 +242,7 @@ export component MenuLeafPanel inherits Rectangle {
                 accessible-label: item.label;
                 accessible-description: item.shortcut;
                 accessible-enabled: item.enabled;
-                accessible-checkable: item.checked;
+                accessible-checkable: item.checkable || item.checked;
                 accessible-checked: item.checked;
                 accessible-action-default => {
                     if (item.enabled && item.action != "") {
@@ -422,7 +425,7 @@ export component MenuMidPanel inherits Rectangle {
                 accessible-label: item.label;
                 accessible-description: item.shortcut;
                 accessible-enabled: item.enabled;
-                accessible-checkable: item.checked;
+                accessible-checkable: item.checkable || item.checked;
                 accessible-checked: item.checked;
                 accessible-expandable: has-popup;
                 accessible-expanded: root.open-sub == i;
@@ -863,7 +866,7 @@ export component MenuDropPanel inherits Rectangle {
                     accessible-label: item.label;
                     accessible-description: item.shortcut;
                     accessible-enabled: item.enabled;
-                    accessible-checkable: item.checked;
+                    accessible-checkable: item.checkable || item.checked;
                     accessible-checked: item.checked;
                     accessible-expandable: has-popup;
                     accessible-expanded: root.open-sub == i;
