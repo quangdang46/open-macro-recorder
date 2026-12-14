@@ -488,39 +488,40 @@ pub fn compile_commands(
     let exe = append_payload(&template, payload.as_bytes());
     // Write-then-rename so a crash mid-write can't leave a truncated
     // exe that fails payload extraction (settings_store precedent).
-    // Unique tmp name + cleanup on every failure path — a fixed
-    // `<output>.tmp` lets concurrent compiles collide and orphans the
-    // tmp on write/chmod/rename errors.
-    let mut tmp_name = output.as_os_str().to_os_string();
-    tmp_name.push(format!(
-        ".tmp.{}.{:x}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let tmp = std::path::PathBuf::from(tmp_name);
-    // Report the OUTPUT path on failure, not the internal tmp name —
-    // "cannot write /no/dir/out.exe.tmp.1234.abcd" sends users hunting
-    // for a file they never asked for.
-    let write_result = std::fs::write(&tmp, &exe)
-        .with_context(|| format!("cannot write {}", output.display()))
-        .and_then(|()| {
-            // The output must be directly executable (the specified `asm.Write`
-            // produces a runnable .exe; on Unix the template's mode isn't
-            // carried over by `fs::write`, which creates 0644).
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-                    .with_context(|| format!("cannot chmod {}", output.display()))?;
-            }
-            Ok(())
-        });
+    // The tmp is created `create_new` + owner-only (see
+    // `create_compile_tmp`): the old `fs::write` on a predictable
+    // `<output>.tmp.<pid>.<nanos>` name followed a pre-planted
+    // symlink in a shared output directory, truncating its target
+    // with exe bytes and chmodding it 0755 before the rename landed
+    // the symlink itself on the output. Report the OUTPUT path on
+    // failure, not the internal tmp name — "cannot write
+    // /no/dir/out.exe.tmp.1234.abcd" sends users hunting for a file
+    // they never asked for.
+    let (tmp, mut tmp_file) = create_compile_tmp(output)
+        .with_context(|| format!("cannot write {}", output.display()))?;
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        tmp_file.write_all(&exe)?;
+        // Fsync before the rename (write_json_atomic precedent):
+        // without it a power loss right after a reported-successful
+        // compile could leave a zero-length or stale exe.
+        tmp_file.sync_all()?;
+        // The output must be directly executable (the specified
+        // `asm.Write` produces a runnable .exe). Widen from the
+        // owner-only creation mode only once the content is durable,
+        // so a crash mid-write orphans a private tmp, not a
+        // world-readable copy of the macro payload.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp_file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    })();
+    drop(tmp_file);
     if let Err(e) = write_result {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+        return Err(e).with_context(|| format!("cannot write {}", output.display()));
     }
     // `std::fs::rename` maps to MoveFileExW(REPLACE_EXISTING|COPY_ALLOWED|
     // WRITE_THROUGH) on Windows — it DOES replace an existing file
@@ -530,12 +531,75 @@ pub fn compile_commands(
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("cannot write {}", output.display()));
     }
+    sync_parent_dir(output);
 
     Ok(CompileReport {
         total_commands,
         compiled_commands: compiled.len(),
         truncated,
     })
+}
+
+/// Create the compile tmp sibling exclusively: unique name (pid +
+/// counter + nanos, the `write_json_atomic` scheme), `create_new` so
+/// a pre-planted file or symlink at a guessed name is never followed
+/// or truncated, owner-only on unix until the caller widens it to
+/// 0755 after the content is synced. A name collision (planted or
+/// accidental) retries with a fresh name instead of failing the
+/// compile; any other error is returned at once.
+fn create_compile_tmp(output: &Path) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut last_err = None;
+    for _ in 0..16 {
+        let mut tmp_name = output.as_os_str().to_os_string();
+        tmp_name.push(format!(
+            ".tmp.{}.{:x}.{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let tmp = std::path::PathBuf::from(tmp_name);
+        match open_compile_tmp_exclusive(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.expect("collision loop always records the error"))
+}
+
+/// Single exclusive-create attempt for [`create_compile_tmp`].
+fn open_compile_tmp_exclusive(tmp: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(tmp)
+}
+
+/// Fsync the parent directory so the rename into it is durable —
+/// same best-effort helper as `settings_store`'s (private there):
+/// the tmp data was synced before the rename, but without a
+/// directory sync a power loss can still roll the entry back.
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        let dir = match path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        if let Ok(dir_file) = std::fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// the specification port: split the settings trailer, parse the
@@ -1981,6 +2045,74 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("is a directory"), "unexpected error {msg}");
         assert!(out_dir.is_dir());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn compile_tmp_create_is_exclusive_and_private() {
+        // The tmp name is guessable (pid + time), so creation must
+        // never follow a pre-planted symlink or truncate an existing
+        // file in a shared output directory — the old `fs::write`
+        // did both, then chmodded the victim 0755.
+        let tmp = std::env::temp_dir().join(format!("or_compile_excl_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let victim = tmp.join("victim.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        let planted = tmp.join("out.exe.tmp.planted");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(&planted, "keep me too").unwrap();
+        let err = open_compile_tmp_exclusive(&planted).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+
+        // Fresh tmp: unique name, owner-only until widened.
+        let out = tmp.join("out.exe");
+        let (path_a, file_a) = create_compile_tmp(&out).unwrap();
+        let (path_b, _file_b) = create_compile_tmp(&out).unwrap();
+        assert_ne!(path_a, path_b);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = file_a.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn compile_output_executable_no_tmp_litter() {
+        let tmp = std::env::temp_dir().join(format!("or_compile_ok_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = tmp.join("runner-fake");
+        let mut template = b"\x7fELF\x02\x01\x01\x00FAKE-ELF".to_vec();
+        template.extend_from_slice(RUNNER_TEMPLATE_MARKER);
+        std::fs::write(&runner, &template).unwrap();
+        let out = tmp.join("out.exe");
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        compile_commands(
+            &commands,
+            &out,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(bytes.starts_with(&template));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+        let litter: Vec<_> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(litter.is_empty(), "tmp litter: {litter:?}");
         std::fs::remove_dir_all(&tmp).ok();
     }
 }
