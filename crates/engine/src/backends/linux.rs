@@ -189,9 +189,13 @@ fn serve_clipboard_helper() -> i32 {
 pub struct LinuxHost {
     /// Process scan / open-url / open-file / tick clock.
     inner: HeadlessHost,
-    /// Lazily-connected X11 injector. Outer `None` = not tried yet,
-    /// `Some(None)` = tried and unavailable (warned once, do not
-    /// retry on every command of a macro).
+    /// Lazily-connected X11 injector. Outer `None` = not connected
+    /// yet (or the last connect failed — failures are NOT cached,
+    /// like the clipboard below, so a host first touched before
+    /// the X server/XWayland socket was ready recovers on the
+    /// next command instead of staying dead for the process's
+    /// lifetime; the warning still fires only once, and a missing
+    /// local display fails fast); `Some(Some(_))` = connected.
     enigo: Mutex<Option<Option<Enigo>>>,
     /// Lazily-opened clipboard, kept alive for the host's lifetime:
     /// on X11 the selection owner must stay connected or the copied
@@ -214,8 +218,9 @@ pub struct LinuxHost {
     /// the host's whole lifetime.
     clipboard_helper_failed_at: Mutex<Option<std::time::Instant>>,
     /// Lazily-connected x11rb connection for screen capture, cached
-    /// like `enigo` (outer `None` = not tried, `Some(None)` = tried
-    /// and unavailable). Kept separate from enigo's connection:
+    /// like `enigo` (outer `None` = not connected yet or last
+    /// connect failed and will be retried, `Some(Some(_))` =
+    /// connected). Kept separate from enigo's connection:
     /// enigo does not expose its transport, and FIND PIXEL/IMAGE
     /// loops must not reconnect per capture.
     x11: Mutex<Option<Option<X11Capture>>>,
@@ -224,7 +229,8 @@ pub struct LinuxHost {
     /// whole enigo scroll clicks instead of being rounded away.
     wheel_residual: Mutex<(i32, i32)>,
     /// Lazily-spawned XGrabKey hotkey thread, cached like `enigo`
-    /// (outer `None` = not tried, `Some(None)` = unavailable).
+    /// (outer `None` = not spawned yet or last spawn failed and
+    /// will be retried on the next registration).
     hotkeys: Mutex<Option<Option<HotkeyClient>>>,
     /// Live `block_input(true)` grab thread, if input is currently
     /// blocked by this host. `None` = not blocked (the common case;
@@ -314,7 +320,13 @@ impl LinuxHost {
     fn with_enigo<T>(&self, f: impl FnOnce(&mut Enigo) -> T) -> Option<T> {
         let mut slot = self.enigo.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
-            *slot = Some(connect_enigo());
+            // Failure is not cached (see the field doc): retry on
+            // the next command so a transiently absent X server
+            // does not kill injection for the process's lifetime.
+            *slot = connect_enigo().map(Some);
+            if slot.is_none() {
+                return None;
+            }
         }
         slot.as_mut().and_then(|o| o.as_mut()).map(f)
     }
@@ -461,7 +473,12 @@ impl LinuxHost {
     fn with_x11<T>(&self, f: impl FnOnce(&X11Capture) -> T) -> Option<T> {
         let mut slot = self.x11.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
-            *slot = Some(connect_x11());
+            // Failure is not cached (see the field doc), matching
+            // `with_enigo`/`with_clipboard`.
+            *slot = connect_x11().map(Some);
+            if slot.is_none() {
+                return None;
+            }
         }
         slot.as_ref().and_then(|o| o.as_ref()).map(f)
     }
@@ -4017,7 +4034,11 @@ impl PlatformHost for LinuxHost {
         }
         let mut slot = self.hotkeys.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
-            *slot = Some(HotkeyClient::spawn());
+            // Failure is not cached (see the field doc), matching
+            // the portal-hotkeys path above: a registration made
+            // before the X server was ready must not strand every
+            // later registration.
+            *slot = HotkeyClient::spawn().map(Some);
         }
         match slot.as_ref().and_then(|o| o.as_ref()) {
             Some(client) => client.register(vk, mods, on_press),
@@ -5843,6 +5864,50 @@ mod tests {
             Some("recovered-clipboard")
         );
         host.clipboard_clear();
+    }
+
+    /// Same transient-failure recovery for the injector (enigo),
+    /// the capture/window connection (x11rb) and the hotkey
+    /// thread: a host first touched before the X server/XWayland
+    /// socket is ready (GUI autostart) must not stay dead for
+    /// injection, cursor, screen size, capture and hotkeys for
+    /// the process's lifetime. Mutates `DISPLAY`, so run it
+    /// alone: `xvfb-run -a cargo test -p openrecorder-engine
+    /// --lib -- --ignored --exact
+    /// backends::linux::tests::linux_host_recovers_after_transient_display_failure`
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run); mutates DISPLAY, run alone"]
+    fn linux_host_recovers_after_transient_display_failure() {
+        use crate::primitives::HotkeyModifiers as M;
+        let real_display = std::env::var_os("DISPLAY").expect("DISPLAY required");
+        // First use against a display with no server: everything
+        // X11-backed reports unavailable, honestly.
+        std::env::set_var("DISPLAY", ":9876");
+        let host = LinuxHost::new();
+        let dead_width = host.screen_width();
+        let dead_cursor = host.get_cursor_pos();
+        let dead_capture = host.capture_screen_rgb24_located(Rect::new(0, 0, 10, 10));
+        let dead_hotkey = host.try_register_hotkey(0x78, M(1 | 4), Box::new(|| {}));
+        // The server appears; the same host must recover on every
+        // path, not just the clipboard.
+        std::env::set_var("DISPLAY", &real_display);
+        assert_eq!(dead_width, 0);
+        assert_eq!(dead_cursor, None);
+        assert!(dead_capture.is_none());
+        assert!(!dead_hotkey);
+        assert!(host.screen_width() > 0, "screen size must recover");
+        host.set_cursor_pos(123, 45);
+        assert_eq!(host.get_cursor_pos(), Some((123, 45)));
+        assert!(
+            host.capture_screen_rgb24_located(Rect::new(0, 0, 10, 10))
+                .is_some(),
+            "capture must recover"
+        );
+        assert!(
+            host.try_register_hotkey(0x78, M(1 | 4), Box::new(|| {})),
+            "hotkey registration must recover"
+        );
+        host.unregister_hotkey(0x78, M(1 | 4));
     }
 
     /// Real X11 round-trip — run under a virtual display:
