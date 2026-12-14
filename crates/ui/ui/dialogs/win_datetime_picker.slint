@@ -128,6 +128,25 @@ export component WinDateTimePicker inherits Rectangle {
             root.focus-day = root.day;
         }
     }
+    // Disabling the picker closes its calendar, like disabling a
+    // combo closes the dropdown — no clickable popup under a
+    // disabled field.
+    changed enabled => { if (!root.enabled) { root.popup-open = false; } }
+
+    // Commit a calendar day (click and accessible action share
+    // this): spill cells navigate to their month first, like
+    // the desktop UI. Stays inside MinDate/MaxDate (1753..9998);
+    // the constructed month/day are always valid.
+    function pick-day(ty: int, tm: int, td: int) {
+        if (ty >= 1753 && ty <= 9998) {
+            root.year = ty;
+            root.month = tm;
+            root.day = td;
+            root.view-year = ty;
+            root.view-month = tm;
+        }
+        root.popup-open = false;
+    }
 
     function sync-view-to-focus() {
         root.view-year = root.focus-year;
@@ -314,6 +333,9 @@ export component WinDateTimePicker inherits Rectangle {
         accessible-expandable: true;
         accessible-expanded: root.popup-open;
         accessible-enabled: root.enabled;
+        // Screen-reader expand mirrors Alt+Down/F4-open (open-only;
+        // Slint has no collapse action — Esc/click close).
+        accessible-action-expand => { if (root.enabled) { root.popup-open = true; } }
         // Alt+Down / F4 toggles the calendar, Esc closes it — the
         // desktop UI DateTimePicker keyboard contract. While open,
         // MonthCalendar keys move the focus day and Enter commits
@@ -465,6 +487,10 @@ export component WinDateTimePicker inherits Rectangle {
             height: root.header-h;
 
             py := Rectangle {
+                accessible-role: button;
+                accessible-label: "Previous year";
+                accessible-enabled: root.enabled && root.can-prev-year;
+                accessible-action-default => { if (root.enabled && root.can-prev-year) { root.nav-year(-1); } }
                 x: 2px;
                 y: 1px;
                 width: 15px;
@@ -486,6 +512,10 @@ export component WinDateTimePicker inherits Rectangle {
                 }
             }
             pm := Rectangle {
+                accessible-role: button;
+                accessible-label: "Previous month";
+                accessible-enabled: root.enabled && root.can-prev-month;
+                accessible-action-default => { if (root.enabled && root.can-prev-month) { root.nav-month(-1); } }
                 x: 18px;
                 y: 1px;
                 width: 15px;
@@ -507,6 +537,10 @@ export component WinDateTimePicker inherits Rectangle {
                 }
             }
             nm := Rectangle {
+                accessible-role: button;
+                accessible-label: "Next month";
+                accessible-enabled: root.enabled && root.can-next-month;
+                accessible-action-default => { if (root.enabled && root.can-next-month) { root.nav-month(1); } }
                 x: parent.width - 33px;
                 y: 1px;
                 width: 15px;
@@ -528,6 +562,10 @@ export component WinDateTimePicker inherits Rectangle {
                 }
             }
             ny := Rectangle {
+                accessible-role: button;
+                accessible-label: "Next year";
+                accessible-enabled: root.enabled && root.can-next-year;
+                accessible-action-default => { if (root.enabled && root.can-next-year) { root.nav-year(1); } }
                 x: parent.width - 17px;
                 y: 1px;
                 width: 15px;
@@ -635,6 +673,10 @@ export component WinDateTimePicker inherits Rectangle {
                     cy == root.focus-year && cm == root.focus-month
                     && cd == root.focus-day;
 
+                accessible-role: button;
+                accessible-label: day-cell.cy.to-string-unlocalized() + "-" + root.pad2(day-cell.cm) + "-" + root.pad2(day-cell.cd);
+                accessible-enabled: root.enabled;
+                accessible-action-default => { if (root.enabled) { root.pick-day(day-cell.cy, day-cell.cm, day-cell.cd); } }
                 background: foc ? #0078d7
                     : sel ? #cce4f7
                     : cell-touch.has-hover && root.enabled ? #dcebfa
@@ -658,35 +700,7 @@ export component WinDateTimePicker inherits Rectangle {
                     // No `mouse-cursor`: C# has zero `Cursors.Hand` —
                     // calendar day cells show the default arrow.
                     clicked => {
-                        // Commit the clicked cell's real y/m/d — spill
-                        // cells navigate to their month first, like
-                        // the desktop UI. All reads happen before any write so
-                        // `dim`/`prev-dim` still describe the viewed
-                        // month.
-                        let tn = day-cell.n;
-                        let tdim = root.dim;
-                        let tprev = root.prev-dim;
-                        let ty = tn < 1
-                            ? (root.view-month == 1 ? root.view-year - 1 : root.view-year)
-                            : tn > tdim
-                                ? (root.view-month == 12 ? root.view-year + 1 : root.view-year)
-                                : root.view-year;
-                        let tm = tn < 1
-                            ? (root.view-month == 1 ? 12 : root.view-month - 1)
-                            : tn > tdim
-                                ? (root.view-month == 12 ? 1 : root.view-month + 1)
-                                : root.view-month;
-                        let td = tn < 1 ? tprev + tn : tn > tdim ? tn - tdim : tn;
-                        // Stay inside MinDate/MaxDate (1753..9998); the
-                        // constructed month/day are always valid.
-                        if (ty >= 1753 && ty <= 9998) {
-                            root.year = ty;
-                            root.month = tm;
-                            root.day = td;
-                            root.view-year = ty;
-                            root.view-month = tm;
-                        }
-                        root.popup-open = false;
+                        root.pick-day(day-cell.cy, day-cell.cm, day-cell.cd);
                     }
                 }
             }

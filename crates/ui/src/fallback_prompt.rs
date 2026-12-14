@@ -46,8 +46,14 @@
 //!
 //! If the helper itself cannot run (spawn failure, no display), the
 //! caller gets `None` and keeps the previous degraded answer
-//! (Cancel / no file) with a stderr note — never worse than before.
-
+//! (Cancel / no file) — never worse than before. That failure is
+//! the last error channel dying, so it must not be silent: the
+//! parent captures the helper's stderr, and every failure path
+//! (spawn, stdin, wait, exit status, malformed answer) appends a
+//! structured record to `fallback-prompt.log` in the config dir
+//! (stderr is invisible in the GUI) in addition to the stderr note.
+/// The prompt body/path are not logged — mode, title and reason
+/// are enough to diagnose without copying macro text to disk.
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -370,29 +376,111 @@ pub fn file_fallback_needed() -> bool {
 // Parent side: spawn the helper, block for its answer.
 // ---------------------------------------------------------------------------
 
+/// Append one structured failure record to `path`, creating the
+/// parent dir. The log is capped: past 256 KiB it restarts fresh
+/// instead of growing without bound (a helper that dies on every
+/// prompt must not fill the disk). Best-effort — a log failure
+/// leaves the stderr note as the only trace, never a panic.
+fn append_failure_log(path: &std::path::Path, line: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let oversized = std::fs::metadata(path).is_ok_and(|m| m.len() > 256 * 1024);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true);
+    if oversized {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    if let Ok(mut file) = opts.open(path) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// One log record: `ts=<unix-secs> mode=<n> title=<escaped>
+/// reason=<escaped>` — single line, same escaping as the wire
+/// protocol, so titles/reasons with newlines stay parseable.
+fn format_failure_log(ts: u64, req: &HelperRequest, reason: &str) -> String {
+    format!(
+        "ts={ts} mode={} title={} reason={}",
+        req.mode,
+        escape(&req.title),
+        escape(reason)
+    )
+}
+
+/// Report a dead helper: stderr note plus the structured log in
+/// the config dir (`fallback-prompt.log` next to the settings).
+/// This is the report channel for the last error channel — the
+/// error box itself routes through this same fallback on Linux
+/// without zenity, so it cannot report its own death.
+fn log_helper_failure(req: &HelperRequest, reason: &str) {
+    eprintln!(
+        "openrecorder: fallback prompt helper failed (mode={}, title={:?}): {reason}",
+        req.mode, req.title
+    );
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some(dir) = openrecorder_engine::settings_store::config_dir() {
+        append_failure_log(
+            &dir.join("fallback-prompt.log"),
+            &format_failure_log(ts, req, reason),
+        );
+    }
+}
+
 fn run_helper(req: &HelperRequest) -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
+    match run_helper_inner(req) {
+        Ok(out) => Some(out),
+        Err(reason) => {
+            log_helper_failure(req, &reason);
+            None
+        }
+    }
+}
+
+fn run_helper_inner(req: &HelperRequest) -> Result<String, String> {
+    let exe =
+        std::env::current_exe().map_err(|e| format!("cannot resolve own executable path: {e}"))?;
     let mut child = Command::new(exe)
         .arg(HELPER_FLAG)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        // Captured so the helper's own reason (cannot create/show
+        // the prompt, event-loop failure) lands in the log instead
+        // of the parent's invisible stderr.
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| eprintln!("openrecorder: cannot spawn fallback prompt helper: {e}"))
-        .ok()?;
+        .map_err(|e| format!("cannot spawn fallback prompt helper: {e}"))?;
     child
         .stdin
-        .take()?
+        .take()
+        .ok_or_else(|| "fallback prompt helper stdin unavailable".to_string())?
         .write_all(encode_request(req).as_bytes())
-        .ok()?;
-    let output = child.wait_with_output().ok()?;
+        .map_err(|e| format!("cannot write fallback prompt request: {e}"))?;
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("cannot wait for fallback prompt helper: {e}"))?;
     if !output.status.success() {
-        eprintln!(
-            "openrecorder: fallback prompt helper exited with {}",
-            output.status
-        );
-        return None;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!("fallback prompt helper exited with {}", output.status)
+        } else {
+            // Bound the record: the helper's note is one line, but
+            // a backend dump must not bloat the log.
+            let detail: String = detail.chars().take(500).collect();
+            format!(
+                "fallback prompt helper exited with {}: {detail}",
+                output.status
+            )
+        });
     }
-    String::from_utf8(output.stdout).ok()
+    String::from_utf8(output.stdout)
+        .map_err(|e| format!("fallback prompt helper answer is not UTF-8: {e}"))
 }
 
 /// Show a fallback message prompt. `None` = helper could not run;
@@ -407,14 +495,21 @@ pub fn show_fallback_message(
         FallbackButtons::YesNo => 1,
         FallbackButtons::YesNoCancel => 2,
     };
-    let out = run_helper(&HelperRequest {
+    let req = HelperRequest {
         mode,
         title: title.to_string(),
         text: text.to_string(),
         initial_path: String::new(),
-    })?;
-    let value = out.trim().strip_prefix("result=")?;
-    FallbackResult::from_str(value)
+    };
+    let out = run_helper(&req)?;
+    let parsed = out
+        .trim()
+        .strip_prefix("result=")
+        .and_then(FallbackResult::from_str);
+    if parsed.is_none() {
+        log_helper_failure(&req, "malformed fallback prompt answer");
+    }
+    parsed
 }
 
 /// Show the fallback file-path entry. Outer `None` = helper could
@@ -442,14 +537,19 @@ fn expand_tilde(path: &str, home: Option<&OsStr>) -> PathBuf {
 }
 
 pub fn show_fallback_file(title: &str, hint: &str, initial_path: &str) -> Option<Option<PathBuf>> {
-    let out = run_helper(&HelperRequest {
+    let req = HelperRequest {
         mode: 3,
         title: title.to_string(),
         text: hint.to_string(),
         initial_path: initial_path.to_string(),
-    })?;
+    };
+    let out = run_helper(&req)?;
     let mut lines = out.lines();
-    match lines.next()?.strip_prefix("result=")? {
+    let Some(tag) = lines.next().and_then(|l| l.strip_prefix("result=")) else {
+        log_helper_failure(&req, "malformed fallback prompt answer");
+        return None;
+    };
+    match tag {
         "cancel" => Some(None),
         "path" => {
             let path = unescape(lines.next().unwrap_or(""));
@@ -463,7 +563,10 @@ pub fn show_fallback_file(title: &str, hint: &str, initial_path: &str) -> Option
                 )))
             }
         }
-        _ => None,
+        _ => {
+            log_helper_failure(&req, "malformed fallback prompt answer");
+            None
+        }
     }
 }
 
@@ -480,7 +583,8 @@ pub fn run_helper_if_requested() -> Option<i32> {
         return None;
     }
     let mut input = String::new();
-    if std::io::stdin().read_to_string(&mut input).is_err() {
+    if let Err(e) = std::io::stdin().read_to_string(&mut input) {
+        eprintln!("openrecorder: cannot read fallback prompt request: {e}");
         return Some(2);
     }
     let Some(req) = decode_request(&input) else {
@@ -531,7 +635,8 @@ fn run_helper_prompt(req: &HelperRequest) -> i32 {
         return 1;
     }
     form.invoke_focus_primary();
-    if slint::run_event_loop().is_err() {
+    if let Err(e) = slint::run_event_loop() {
+        eprintln!("openrecorder: fallback prompt event loop failed: {e}");
         return 1;
     }
     match answer.get().and_then(FallbackResult::from_code) {
@@ -544,7 +649,10 @@ fn run_helper_prompt(req: &HelperRequest) -> i32 {
             println!("result={}", result.as_str());
             0
         }
-        None => 1,
+        None => {
+            eprintln!("openrecorder: fallback prompt closed without an answer");
+            1
+        }
     }
 }
 
@@ -684,6 +792,36 @@ mod tests {
             expand_tilde("~/m.mcr", Some(OsStr::new(""))),
             PathBuf::from("~/m.mcr")
         );
+    }
+
+    #[test]
+    fn failure_log_appends_and_rotates() {
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-fallback-log-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("fallback-prompt.log");
+        let req = HelperRequest {
+            mode: 1,
+            title: "Confirm\nSave".to_string(),
+            text: "secret macro text".to_string(),
+            initial_path: "/secret/path".to_string(),
+        };
+        let line = format_failure_log(123, &req, "spawn failed: no\nsuch file");
+        // Single line, escaped, and the prompt body/path never log.
+        assert!(!line.contains('\n'), "{line}");
+        assert!(line.contains("ts=123 mode=1"), "{line}");
+        assert!(!line.contains("secret"), "{line}");
+        append_failure_log(&path, &line);
+        append_failure_log(&path, "second");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        // Past the cap the log restarts instead of growing forever.
+        std::fs::write(&path, "x".repeat(300 * 1024)).unwrap();
+        append_failure_log(&path, "fresh");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

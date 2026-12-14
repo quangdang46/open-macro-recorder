@@ -6484,6 +6484,71 @@ mod tests {
         );
     }
 
+    /// Combo accessible-expand audit (residual of the checkable
+    /// batch): both combobox-role widgets declared
+    /// expandable/expanded but had no expand action, so a screen
+    /// reader could see the dropdown state yet never open it.
+    /// Expand must mirror the caret/F4 semantics (enabled-guarded,
+    /// open-only — Slint has no collapse action), dropdown items
+    /// must respect enabled, disabling a combo/picker must close
+    /// its popup, and the calendar popup's nav/day cells need
+    /// accessible actions like their click handlers. A dead
+    /// fallback-prompt helper must leave a structured log record:
+    /// it is the last error channel, so stderr alone (invisible in
+    /// the GUI) is a silent failure.
+    #[test]
+    fn combo_expand_and_fallback_helper_failure_surface() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let base = std::fs::read_to_string(dir.join("ui/edit_dialog_base.slint")).unwrap();
+        assert!(
+            base.contains(
+                "accessible-action-expand => { if (root.enabled && root.values.length > 0) { root.open = true; ti.focus(); } }"
+            ),
+            "EditableCombo accessible expand must open like F4/caret when enabled"
+        );
+        assert!(
+            base.contains("changed enabled => { if (!root.enabled) { root.open = false; } }"),
+            "disabling EditableCombo must close its dropdown"
+        );
+        assert!(
+            base.contains("accessible-action-default => {\n                    if (root.enabled) {"),
+            "dropdown item accessible action must respect enabled"
+        );
+        let picker =
+            std::fs::read_to_string(dir.join("ui/dialogs/win_datetime_picker.slint")).unwrap();
+        assert!(
+            picker.contains(
+                "accessible-action-expand => { if (root.enabled) { root.popup-open = true; } }"
+            ),
+            "WinDateTimePicker accessible expand must open the calendar when enabled"
+        );
+        assert!(
+            picker
+                .contains("changed enabled => { if (!root.enabled) { root.popup-open = false; } }"),
+            "disabling WinDateTimePicker must close its calendar"
+        );
+        for label in [
+            "Previous year",
+            "Previous month",
+            "Next month",
+            "Next year",
+        ] {
+            assert!(
+                picker.contains(&format!("accessible-label: \"{label}\"")),
+                "calendar nav accessible label missing: {label}"
+            );
+        }
+        assert!(
+            picker.contains("accessible-action-default => { if (root.enabled) { root.pick-day(day-cell.cy, day-cell.cm, day-cell.cd); } }"),
+            "calendar day accessible action must commit like click when enabled"
+        );
+        let fallback = std::fs::read_to_string(dir.join("src/fallback_prompt.rs")).unwrap();
+        assert!(
+            fallback.contains("fallback-prompt.log") && fallback.contains("log_helper_failure"),
+            "dead fallback helper must leave a structured log record"
+        );
+    }
+
     #[test]
     #[should_panic(expected = "startup trial dialog")]
     fn startup_gate_form_failure_is_fatal() {

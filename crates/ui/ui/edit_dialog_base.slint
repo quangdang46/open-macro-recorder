@@ -677,6 +677,11 @@ export component EditableCombo inherits Rectangle {
             root.ensure-highlight-visible();
         }
     }
+    // Disabling the combo closes its dropdown (the desktop UI): an
+    // open list under a disabled field would stay clickable /
+    // accessibility-activatable, incl. the external ComboPopup
+    // overlay bound to this `open`.
+    changed enabled => { if (!root.enabled) { root.open = false; } }
     // Keyboard highlight must stay inside the dropdown viewport
     // (112-item lists overflow the 200px cap): scroll just enough.
     private property <length> dd-viewport-y: 0px;
@@ -998,6 +1003,10 @@ export component EditableCombo inherits Rectangle {
             accessible-expanded: root.open;
             accessible-enabled: root.enabled;
             accessible-read-only: root.read-only;
+            // Screen-reader expand mirrors F4/caret-open (open-only;
+            // Slint has no collapse action — Esc/click close, and
+            // accessible-expanded reports the state).
+            accessible-action-expand => { if (root.enabled && root.values.length > 0) { root.open = true; ti.focus(); } }
 
             // the desktop UI closes the dropdown when focus leaves the ComboBox.
             changed has-focus => {
@@ -1094,10 +1103,12 @@ export component EditableCombo inherits Rectangle {
                 accessible-item-selectable: true;
                 accessible-item-selected: i == root.current-index;
                 accessible-action-default => {
-                    root.text = item;
-                    root.current-index = i;
-                    root.open = false;
-                    root.activated(item);
+                    if (root.enabled) {
+                        root.text = item;
+                        root.current-index = i;
+                        root.open = false;
+                        root.activated(item);
+                    }
                 }
                 background: (item-touch.has-hover || i == root.highlighted-index)
                     ? #316ac5 : transparent;
