@@ -876,6 +876,38 @@ pub fn message_dialog() -> NativeMessageDialog {
     }
 }
 
+/// Open an external link (Help contents / Online support / purchase /
+/// upgrade / pricing) and report failure instead of swallowing it.
+/// `Process.Start(url)` throws when no handler/browser exists; the
+/// unchecked `open_url` discarded the shell's failure on every
+/// platform (`xdg-open`/`open` nonzero exit, `ShellExecuteW` <= 32),
+/// so the click silently did nothing. `report` is injectable for
+/// tests; production shows the error box (over the still-open modal
+/// Trial/UpdateFail sheet, like the register-invalid box).
+fn open_url_or_report(
+    host: &dyn eng::PlatformHost,
+    url: &str,
+    report: impl FnOnce(String),
+) -> bool {
+    match host.open_url_checked(url) {
+        Ok(()) => true,
+        Err(e) => {
+            report(format!("Could not open {url}: {e}"));
+            false
+        }
+    }
+}
+
+fn open_url_reported(host: &dyn eng::PlatformHost, url: &str) {
+    open_url_or_report(host, url, |msg| {
+        message_dialog()
+            .set_title("Error")
+            .set_description(msg)
+            .set_level(rfd::MessageLevel::Warning)
+            .show();
+    });
+}
+
 fn rfd_message_dialog() -> rfd::MessageDialog {
     let dialog = rfd::MessageDialog::new();
     let parent = PARENT_WINDOW.with(|p| {
@@ -2982,9 +3014,7 @@ fn apply_register_result(
                     licensing::TRIAL_SERIAL_EXPIRED_TITLE,
                 ) =>
         {
-            ctx.recorder
-                .host()
-                .open_url(dialogs_misc::TRIAL_UPGRADE_URL);
+            open_url_reported(&**ctx.recorder.host(), dialogs_misc::TRIAL_UPGRADE_URL);
             false
         }
         _ => false,
@@ -3058,7 +3088,7 @@ fn open_register_dialog(ctx: &ShellCtx) {
             crate::dialog_shell::guard_dialog_action(|| {
                 // `btnPurchase_Click` only opens the URL — the dialog
                 // stays open.
-                host.open_url(dialogs_misc::TRIAL_PURCHASE_URL);
+                open_url_reported(&*host, dialogs_misc::TRIAL_PURCHASE_URL);
                 let _ = weak.upgrade();
             })
         });
@@ -3197,7 +3227,7 @@ fn open_startup_trial_gate(ctx: &ShellCtx) {
             crate::dialog_shell::guard_dialog_action(|| {
                 // `btnPurchase_Click` only opens the URL — the dialog
                 // stays open.
-                host.open_url(dialogs_misc::TRIAL_PURCHASE_URL);
+                open_url_reported(&*host, dialogs_misc::TRIAL_PURCHASE_URL);
                 let _ = weak.upgrade();
             })
         });
@@ -3493,9 +3523,10 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
                             // `btnOK_Click`: `Process.Start(url)` then
                             // `Thread.Sleep(4000)` — the dialog stays open
                             // (frozen) for 4s before `AcceptButton` closes it.
-                            ctx3.recorder
-                                .host()
-                                .open_url(dialogs_misc::TRIAL_PURCHASE_URL);
+                            open_url_reported(
+                                &**ctx3.recorder.host(),
+                                dialogs_misc::TRIAL_PURCHASE_URL,
+                            );
                             let weak2 = f.as_weak();
                             let ctx4 = ctx3.clone();
                             let modal_closed = modal_closed.clone();
@@ -4816,7 +4847,7 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             MiscDialog::Register => open_register_dialog(ctx),
             MiscDialog::CheckUpdates => open_check_updates_dialog(ctx),
         },
-        MenuOutcome::OpenUrl(url) => ctx.recorder.host().open_url(&url),
+        MenuOutcome::OpenUrl(url) => open_url_reported(&**ctx.recorder.host(), &url),
         MenuOutcome::OpenExternal(path) => {
             // `edit.in-notepad` — `Process.Start(file)` opens the
             // associated editor; `PlatformHost::open_file` is the same
@@ -5539,6 +5570,37 @@ pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Help/About/license audit: external links (Help contents,
+    /// Online support, purchase, upgrade, pricing) used unchecked
+    /// `open_url`, so a missing browser/handler made the click
+    /// silently do nothing. Failure must report (naming the URL);
+    /// success must not.
+    #[test]
+    fn open_url_failure_is_reported_not_silent() {
+        use openrecorder_engine::backends::MockHost;
+        let mut host = MockHost::new();
+        host.open_url_checked_result = Some(Err("no handler".into()));
+        let mut reported = Vec::new();
+        assert!(!open_url_or_report(
+            &host,
+            "https://example.com/help",
+            |msg| reported.push(msg),
+        ));
+        assert_eq!(reported.len(), 1);
+        assert!(
+            reported[0].contains("https://example.com/help"),
+            "{reported:?}"
+        );
+        assert!(reported[0].contains("no handler"), "{reported:?}");
+
+        let host = MockHost::new();
+        let mut reported = Vec::new();
+        assert!(open_url_or_report(&host, "https://example.com", |msg| {
+            reported.push(msg)
+        }));
+        assert!(reported.is_empty());
+    }
 
     /// U8: UpdateFail OK is single-shot — the second claim (repeat
     /// OK during the CheckPricing 4s window) is refused.

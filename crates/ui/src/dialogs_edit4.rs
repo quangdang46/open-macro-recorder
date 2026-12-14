@@ -1526,12 +1526,23 @@ impl UrlDraft {
         &self,
         _cmd: &SharedCommand,
         host: &dyn PlatformHost,
-        _hooks: &EditDialogHooks,
+        hooks: &EditDialogHooks,
     ) -> Option<()> {
         if self.url.trim().is_empty() {
             return None;
         }
-        host.open_url(&self.url);
+        // `Process.Start(url)` throws when no handler/browser exists;
+        // the unchecked `open_url` discarded that, so a failed Test
+        // launch silently did nothing. Surface it like the other
+        // dialog errors (the dialog itself stays open).
+        if let Err(e) = host.open_url_checked(&self.url) {
+            if let Some(notify) = &hooks.notify {
+                notify(NotifyRequest::error(format!(
+                    "Could not open {}: {e}",
+                    self.url
+                )));
+            }
+        }
         Some(())
     }
 
@@ -3835,6 +3846,36 @@ mod tests {
             }
         };
         assert_eq!(stored_url, "https://stored.example");
+    }
+
+    #[test]
+    fn url_test_launch_failure_is_reported_not_silent() {
+        // Help/About/license audit: `Process.Start(url)` throws when
+        // no handler/browser exists; the unchecked `open_url` path
+        // discarded that failure, so Test launch (like the Help /
+        // purchase links) silently did nothing. The failure must
+        // surface through the dialog's notify hook, naming the URL.
+        let cmd = shared(UrlCommand {
+            url: "https://stored.example".into(),
+        });
+        let mut host = MockHost::new();
+        host.open_url_checked_result = Some(Err("no handler".into()));
+        let reported = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = reported.clone();
+        let hooks = EditDialogHooks {
+            notify: Some(std::rc::Rc::new(move |req| {
+                sink.borrow_mut().push(req.text);
+            })),
+            ..Default::default()
+        };
+        UrlDraft {
+            url: "https://example.com".into(),
+        }
+        .test_launch(&cmd, &host, &hooks);
+        let reported = reported.borrow();
+        assert_eq!(reported.len(), 1, "launch failure must be reported");
+        assert!(reported[0].contains("https://example.com"), "{reported:?}");
+        assert!(reported[0].contains("no handler"), "{reported:?}");
     }
 
     // -- wrong-command guards -------------------------------------------------

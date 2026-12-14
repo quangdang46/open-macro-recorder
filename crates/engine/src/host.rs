@@ -352,8 +352,9 @@ pub trait PlatformHost: Send + Sync {
     fn open_url(&self, _url: &str) {}
     /// `OPEN WEBSITE` error surface: the specified `Process.Start(url)` throws
     /// `Win32Exception` on launch failure (unhandled -> engine error).
-    /// Defaults to assuming success — UI link paths use `open_url` and
-    /// don't need the check; only the command calls this.
+    /// Defaults to assuming success for hosts with no launcher; the
+    /// real backends override it, and both `OPEN WEBSITE` and the UI
+    /// link paths (Help/purchase/upgrade) report its failure.
     fn open_url_checked(&self, url: &str) -> Result<(), String> {
         self.open_url(url);
         Ok(())
