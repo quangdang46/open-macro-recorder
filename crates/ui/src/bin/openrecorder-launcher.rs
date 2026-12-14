@@ -310,6 +310,55 @@ fn guard_ui_action(f: impl FnOnce()) {
     let _ = guard_ui_callback(f);
 }
 
+/// Exit gate for `SaveHotkeysToRegistry` on the close/exit paths.
+/// Hotkey add/edit/delete/toggle only persist on exit, so a failed
+/// save (read-only config dir, full disk) used to quit anyway after
+/// an `eprintln!` nobody sees in the GUI — every change from the
+/// session silently lost. Exit now proceeds only when the save
+/// succeeded or `confirm` (the "exit anyway?" prompt) says yes;
+/// staying lets the user fix the cause and close again to retry,
+/// same surfacing policy as the Settings dialog's save error (U6).
+fn should_exit_after_save(
+    save: std::io::Result<()>,
+    confirm: impl FnOnce(&std::io::Error) -> bool,
+) -> bool {
+    match save {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("openrecorder-launcher: cannot save hotkeys: {e}");
+            confirm(&e)
+        }
+    }
+}
+
+/// The `confirm` prompt for [`should_exit_after_save`] — Yes exits
+/// and loses the unsaved hotkey changes, No stays in the launcher.
+fn confirm_exit_despite_save_failure(e: &std::io::Error) -> bool {
+    openrecorder_ui::dialog_shell::native_message_box(
+        "Error",
+        &format!(
+            "Could not save hotkeys: {e}\n\n\
+             Your hotkey changes will be lost if you exit now. \
+             Exit anyway?"
+        ),
+        openrecorder_ui::dialog_shell::NativeMessageIcon::Error,
+        openrecorder_ui::dialog_shell::NativeMessageButtons::YesNo,
+    ) == openrecorder_ui::dialog_shell::NativeMessageResult::Yes
+}
+
+/// Surface a launcher dialog that could not be created/shown —
+/// previously these clicks only `eprintln!`'d (invisible in the GUI)
+/// and appeared to do nothing.
+fn report_dialog_failure(what: &str, e: &slint::PlatformError) {
+    eprintln!("openrecorder-launcher: cannot {what}: {e}");
+    openrecorder_ui::dialog_shell::native_message_box(
+        "Error",
+        &format!("Could not {what}: {e}"),
+        openrecorder_ui::dialog_shell::NativeMessageIcon::Error,
+        openrecorder_ui::dialog_shell::NativeMessageButtons::Ok,
+    );
+}
+
 fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     // `StartMinimized && arg[1] != "nominimize"` — computed before the
     // tray icon exists so `NotifyIcon.Visible` starts hidden instead of
@@ -557,10 +606,19 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         // pause poll) before unregistering the playback hotkeys — stop
         // the engine first, same ordering as `playback_strip_close`.
         let runtime = state.borrow().runtime.clone();
-        runtime.playback_strip_close();
-        if let Err(e) = runtime.save() {
-            eprintln!("openrecorder-launcher: cannot save hotkeys: {e}");
+        // Save BEFORE stopping playback: on a save failure the user
+        // may stay (see `should_exit_after_save`), and then nothing
+        // should have been torn down. Latch `dialog_open` around the
+        // prompt like `delete_selected` so its modal loop can't stack
+        // a second exit/confirm.
+        let was_dialog_open = state.borrow().dialog_open;
+        state.borrow_mut().dialog_open = true;
+        let exit = should_exit_after_save(runtime.save(), confirm_exit_despite_save_failure);
+        state.borrow_mut().dialog_open = was_dialog_open;
+        if !exit {
+            return;
         }
+        runtime.playback_strip_close();
         let _ = slint::quit_event_loop();
     }
 
@@ -582,10 +640,14 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 if state_close.borrow().dialog_open {
                     return slint::CloseRequestResponse::KeepWindowShown;
                 }
-                runtime.playback_strip_close();
-                if let Err(e) = runtime.save() {
-                    eprintln!("openrecorder-launcher: cannot save hotkeys: {e}");
+                // Save failure + "don't exit" vetoes the close so the
+                // user can fix the cause and close again to retry —
+                // quitting would silently drop every hotkey change
+                // from the session (they only persist here).
+                if !should_exit_after_save(runtime.save(), confirm_exit_despite_save_failure) {
+                    return slint::CloseRequestResponse::KeepWindowShown;
                 }
+                runtime.playback_strip_close();
                 let _ = slint::quit_event_loop();
                 slint::CloseRequestResponse::HideWindow
             })
@@ -1821,7 +1883,11 @@ fn open_edit_dialog(
     let form = match LauncherEditHotkeyForm::new() {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("openrecorder-launcher: cannot create edit dialog: {e}");
+            // Same cleanup as Cancel/show-failure: without it the
+            // `btnNew_Click` placeholder survives as a stray empty
+            // row that then persists on exit.
+            cancel_new_entry(state, index, is_new, &window_weak);
+            report_dialog_failure("create edit dialog", &e);
             return;
         }
     };
@@ -2053,13 +2119,13 @@ fn edit_dialog_modal(
             form.invoke_focus_path();
         }
         Err(e) => {
-            eprintln!("openrecorder-launcher: cannot show edit dialog: {e}");
             launcher_dialog_closed(&state);
             state.borrow().runtime.register_all();
             // Same cleanup the Cancel/X paths run — without it the
             // `btnNew_Click` placeholder entry would survive as a
             // stray empty row.
             cancel_new_entry(&state, index, is_new, window_weak);
+            report_dialog_failure("show edit dialog", &e);
         }
     }
 }
@@ -2108,8 +2174,8 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
     let form = match LauncherSettingsForm::new() {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("openrecorder-launcher: cannot create settings dialog: {e}");
             launcher_dialog_closed(&state);
+            report_dialog_failure("create settings dialog", &e);
             return;
         }
     };
@@ -2196,8 +2262,8 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
             form.invoke_focus_primary();
         }
         Err(e) => {
-            eprintln!("openrecorder-launcher: cannot show settings dialog: {e}");
             launcher_dialog_closed(&state);
+            report_dialog_failure("show settings dialog", &e);
         }
     }
 }
@@ -2226,7 +2292,10 @@ fn set_dock_icon() {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_delete_remap, click_selection, row_entry, sorted_row_order, HotkeyEntry};
+    use super::{
+        apply_delete_remap, click_selection, row_entry, should_exit_after_save, sorted_row_order,
+        HotkeyEntry,
+    };
     use openrecorder_ui::launcher_runtime::GHOST_ROW_ID_BASE;
     use std::collections::BTreeSet;
 
@@ -2493,5 +2562,29 @@ mod tests {
         let (sel, anchor) = click_selection(&view_order, &selection, Some(2), 0, true, false);
         assert_eq!(sel, BTreeSet::from([0]));
         assert_eq!(anchor, Some(2));
+    }
+
+    /// Save-on-exit failure must not silently quit and drop every
+    /// hotkey change made this session (the old code only eprintln'd,
+    /// invisible in the GUI): exit proceeds only on save success or
+    /// an explicit "exit anyway" confirmation.
+    #[test]
+    fn save_failure_blocks_exit_until_confirmed() {
+        use std::cell::Cell;
+        let asked = Cell::new(false);
+        assert!(should_exit_after_save(Ok(()), |_| {
+            asked.set(true);
+            false
+        }));
+        assert!(!asked.get(), "no prompt when the save succeeded");
+
+        let err = || {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "ro",
+            ))
+        };
+        assert!(!should_exit_after_save(err(), |_| false));
+        assert!(should_exit_after_save(err(), |_| true));
     }
 }

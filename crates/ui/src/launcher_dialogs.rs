@@ -346,15 +346,25 @@ pub fn commit_settings(runtime: &LauncherRuntime, draft: &LauncherSettingsDraft)
             auto_start: draft.auto_start,
         }),
     )?;
-    runtime.set_start_minimized(draft.start_minimized);
-    step("launcher.json", runtime.save_store())?;
-    runtime.apply_engine_settings(&settings);
+    // Persist `StartLauncherMinimized` through a store CLONE: mutating
+    // the runtime first meant a failed save + Cancel still left the
+    // new value in memory, and the save-on-exit then persisted the
+    // cancelled change. The runtime only adopts it once the write
+    // (and every later step) succeeded.
+    let mut store = runtime.store();
+    store.start_minimized = draft.start_minimized;
+    step("launcher.json", store.save_store())?;
     // `Settings.AutoStart` setter — writes/deletes the OS login-item
     // registration, now only once every store above persisted.
     step(
         "autostart registration",
         apply_auto_start_platform(draft.auto_start),
     )?;
+    runtime.set_start_minimized(draft.start_minimized);
+    // Live engine settings likewise apply only after every persist
+    // step succeeded — a failed OK + Cancel must not leave the new
+    // abort chord/hide-play-wnd active for the rest of the session.
+    runtime.apply_engine_settings(&settings);
     Ok(())
 }
 
