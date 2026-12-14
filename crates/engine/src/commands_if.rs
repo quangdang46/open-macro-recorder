@@ -16,8 +16,8 @@ use crate::commands::flow::skip_to_else_or_endif;
 use crate::dotnet_regex::{compile_user_regex, fancy_is_match, UserRegex};
 use crate::primitives::{ClipboardCompareType, Rect};
 use crate::screen_match::{
-    capture_with_cursor_park_located, decode_needle_cached, find_pixel, get_bitmap_as_base64,
-    get_pixel_color, is_decodable_image, search_bitmap, set_cursor_to_match,
+    capture_with_cursor_park_located, decode_needle_cached, established_screen_bounds, find_pixel,
+    get_bitmap_as_base64, get_pixel_color, is_decodable_image, search_bitmap, set_cursor_to_match,
 };
 
 /// Shared `IfMacroCommand.ProcessCommand`: `None` (continue) when the
@@ -971,7 +971,7 @@ impl IfImageCommand {
         // open-recorder-rs-0uv; negative origins included on macOS).
         let region = self
             .search_region
-            .unwrap_or_else(|| ctx.host.screen_bounds());
+            .unwrap_or_else(|| established_screen_bounds(ctx.host));
         // Origin-aware capture (bead open-recorder-rs-74h) + cached needle
         // decode (bead open-recorder-rs-fci) — same rationale as FIND IMAGE.
         let Some(cap) = capture_with_cursor_park_located(region, ctx.host) else {
@@ -1105,7 +1105,9 @@ impl IfImageCommand {
         // first and returns `NOTFound` — an intentional robustness fix;
         // we match the specified behaviour/reference ordering instead). This mirrors
         // the private `evaluate` above.
-        let region = self.search_region.unwrap_or_else(|| host.screen_bounds());
+        let region = self
+            .search_region
+            .unwrap_or_else(|| established_screen_bounds(host));
         // Same capture-before-decode ordering as `evaluate` above (the
         // `EvaluateCondition` still calls `CaptureWithCursorPark` even
         // when the stored image cannot be decoded). Origin-aware capture

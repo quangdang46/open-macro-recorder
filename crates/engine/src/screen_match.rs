@@ -20996,7 +20996,7 @@ pub fn get_pixel_color(x: i32, y: i32, host: &dyn PlatformHost) -> Option<u32> {
     // macOS's 1x1 capture already returns None off-screen); only this
     // port-invented fallback is gated (ENG-4, audit
     // runtime-image-commands #7).
-    let b = host.screen_bounds();
+    let b = established_screen_bounds(host);
     if x < b.left || x >= b.right || y < b.top || y >= b.bottom {
         return None;
     }
@@ -21021,6 +21021,31 @@ pub fn get_pixel_color(x: i32, y: i32, host: &dyn PlatformHost) -> Option<u32> {
     Some(((b[i] as u32) << 16) | ((b[i + 1] as u32) << 8) | b[i + 2] as u32)
 }
 
+/// `screen_bounds` for a screen SEARCH, establishing a lazy capture
+/// backend first when the bounds are still empty. On Wayland-native
+/// the portal session is established (consent dialog) by the first
+/// capture/injection, and `screen_bounds` deliberately reports
+/// EMPTY before that — a geometry query must not pop consent by
+/// itself. A search command is not a geometry query: gating on the
+/// empty bounds before any capture made FIND PIXEL / IF PIXEL FOUND
+/// never match (and never establish) when they were the macro's
+/// first portal user, and made whole-screen FIND/IF IMAGE miss on
+/// first use then work on repeat. So when bounds are empty, attempt
+/// a 1×1 capture purely to let the backend establish, then re-read
+/// the bounds. The probe result is discarded: the granted monitor
+/// need not contain (0,0), and establishment — not the pixel — is
+/// the point. Backends with a real display never take the probe
+/// path; headless/denied backends cache their failure, so the probe
+/// stays cheap and bounds simply stay empty.
+pub(crate) fn established_screen_bounds(host: &dyn PlatformHost) -> Rect {
+    let bounds = host.screen_bounds();
+    if bounds.width() > 0 && bounds.height() > 0 {
+        return bounds;
+    }
+    let _ = host.capture_screen_rgb24_located(Rect::new(0, 0, 1, 1));
+    host.screen_bounds()
+}
+
 /// Port of `FindPixelCommand.FindPixel`: scan row-major for the first pixel
 /// exactly equal to `color` (0xRRGGBB) and return absolute screen coords.
 /// Region: foreground-window rect when `foreground_window_only`, else the
@@ -21040,7 +21065,7 @@ pub fn find_pixel(
     // same absolute edges `screen_width`/`screen_height` report, but
     // `left`/`top` carry the true (possibly negative) origin the old
     // `max(0)` clamps used to discard.
-    let bounds = host.screen_bounds();
+    let bounds = established_screen_bounds(host);
     if bounds.width() <= 0 || bounds.height() <= 0 {
         return None;
     }
@@ -21288,7 +21313,7 @@ pub fn image_search_region_raw(
         // `new Rectangle(0, 0, PrimaryScreen.Bounds.W/H)` — this implementation's
         // C6 union equivalent is `screen_bounds`, whose origin can be
         // negative on multi-monitor macOS (bead open-recorder-rs-0uv).
-        Some(search_region.unwrap_or_else(|| host.screen_bounds()))
+        Some(search_region.unwrap_or_else(|| established_screen_bounds(host)))
     }
 }
 
@@ -21549,6 +21574,102 @@ mod tests {
         assert_eq!(
             find_pixel(0x010203, false, true, Rect::new(0, 0, 99, 99), &host),
             Some((3, 3))
+        );
+    }
+
+    /// Wayland-portal-shaped host: `screen_bounds` is EMPTY until the
+    /// first capture establishes the session (consent), after which
+    /// the granted monitor geometry appears — the Linux backend's
+    /// lazy portal (`screen_bounds` must not pop consent by itself,
+    /// `portal_capture` establishes on capture).
+    struct LazyBoundsHost {
+        established: std::sync::atomic::AtomicBool,
+    }
+
+    impl PlatformHost for LazyBoundsHost {
+        fn screen_width(&self) -> i32 {
+            if self.established.load(std::sync::atomic::Ordering::SeqCst) {
+                4
+            } else {
+                0
+            }
+        }
+        fn screen_height(&self) -> i32 {
+            if self.established.load(std::sync::atomic::Ordering::SeqCst) {
+                3
+            } else {
+                0
+            }
+        }
+        fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
+            // First capture establishes the session, then crops.
+            self.established
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let left = rect.left.clamp(0, 4);
+            let top = rect.top.clamp(0, 3);
+            let right = rect.right.clamp(0, 4);
+            let bottom = rect.bottom.clamp(0, 3);
+            if right <= left || bottom <= top {
+                return None;
+            }
+            let mut rgb24 = vec![0u8; ((right - left) * (bottom - top) * 3) as usize];
+            if left <= 2 && 2 < right && top <= 1 && 1 < bottom {
+                let i = (((1 - top) * (right - left) + (2 - left)) * 3) as usize;
+                rgb24[i] = 0x12;
+                rgb24[i + 1] = 0x34;
+                rgb24[i + 2] = 0x56;
+            }
+            Some(ScreenCaptureRgb24 {
+                width: right - left,
+                height: bottom - top,
+                rgb24,
+            })
+        }
+        fn capture_screen_rgb24_located(&self, rect: Rect) -> Option<ScreenCapture> {
+            let image = self.capture_screen_rgb24(rect)?;
+            Some(ScreenCapture {
+                origin_x: rect.left.clamp(0, 4),
+                origin_y: rect.top.clamp(0, 3),
+                image,
+            })
+        }
+    }
+
+    #[test]
+    fn find_pixel_first_call_establishes_lazy_capture_backend() {
+        // FIND PIXEL / IF PIXEL FOUND as the macro's first screen
+        // command on Wayland-native: bounds are empty until capture
+        // establishes the portal session, so gating on bounds BEFORE
+        // any capture makes the command never match (and never pop
+        // consent) unless an earlier command established the session.
+        let host = LazyBoundsHost {
+            established: std::sync::atomic::AtomicBool::new(false),
+        };
+        assert_eq!(
+            find_pixel(0x123456, false, false, Rect::EMPTY, &host),
+            Some((2, 1))
+        );
+        // Explicit-rect form on a fresh (unestablished) host too.
+        let host = LazyBoundsHost {
+            established: std::sync::atomic::AtomicBool::new(false),
+        };
+        assert_eq!(
+            find_pixel(0x123456, false, true, Rect::new(0, 0, 3, 2), &host),
+            Some((2, 1))
+        );
+    }
+
+    #[test]
+    fn image_whole_screen_region_establishes_lazy_capture_backend() {
+        // FIND IMAGE whole-screen as the first screen command: the
+        // region must be the real screen, not the pre-consent empty
+        // bounds (which capture-then-crop would miss on first use).
+        let host = LazyBoundsHost {
+            established: std::sync::atomic::AtomicBool::new(false),
+        };
+        assert_eq!(
+            image_search_region_raw(false, None, &host),
+            Some(Rect::new(0, 0, 4, 3))
         );
     }
 
