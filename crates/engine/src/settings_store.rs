@@ -869,9 +869,18 @@ pub fn load_recent_files_from(path: &Path) -> Vec<String> {
     files.retain(|f| !f.is_empty());
     // A hand-edited list can repeat a path; duplicates waste menu
     // slots and break `add_recent_file`'s uniqueness assumption.
-    // Keep the first (most recent) occurrence.
-    let mut seen = std::collections::HashSet::new();
-    files.retain(|f| seen.insert(f.clone()));
+    // Keep the first (most recent) occurrence. Equivalent spellings
+    // (`/macros/./a.mcr` vs `/macros/a.mcr`) count as repeats — the
+    // same file must not hold two of the five slots.
+    let mut seen: Vec<String> = Vec::new();
+    files.retain(|f| {
+        if seen.iter().any(|s| same_recent_path(s, f)) {
+            false
+        } else {
+            seen.push(f.clone());
+            true
+        }
+    });
     files.truncate(MAX_RECENT_FILES);
     files
 }
@@ -900,13 +909,30 @@ pub fn save_recent_files_to(path: &Path, files: &[String]) -> io::Result<()> {
     write_json_atomic(path, &json)
 }
 
+/// Whether two Recent spellings name the same file lexically:
+/// component-wise equality ignoring `.` segments and doubled
+/// separators (`Path::components` already collapses both, except a
+/// leading `./`). `..` is NOT collapsed — resolving it lexically
+/// would be wrong across symlinks — and case is significant, so
+/// `A.mcr`/`a.mcr` stay distinct entries like the specified
+/// string comparison.
+fn same_recent_path(a: &str, b: &str) -> bool {
+    fn components(p: &str) -> Vec<std::path::Component<'_>> {
+        Path::new(p)
+            .components()
+            .filter(|c| *c != std::path::Component::CurDir)
+            .collect()
+    }
+    components(a) == components(b)
+}
+
 /// Port of `MainForm.AddRecent`'s `MoveToTop` quirk — NOT a true MRU:
 /// - already first: unchanged;
 /// - present at index `idx > 0`: **swap** slots 0 and `idx`;
 /// - absent: appended at the end, or — when the list is full — the last
 ///   entry is dropped and the path inserted at index 0.
 pub fn add_recent_file(files: &mut Vec<String>, path: &str) {
-    match files.iter().position(|f| f == path) {
+    match files.iter().position(|f| same_recent_path(f, path)) {
         Some(0) => {}
         Some(idx) => files.swap(0, idx),
         None => {
@@ -1506,6 +1532,29 @@ mod tests {
         let path = temp_file("recent-dedupe");
         fs::write(&path, br#"["/a.mcr","/a.mcr","/b.mcr","/a.mcr"]"#).unwrap();
         assert_eq!(load_recent_files_from(&path), ["/a.mcr", "/b.mcr"]);
+    }
+
+    #[test]
+    fn recent_files_dedupe_equivalent_spellings() {
+        // The same file reached via a `./` or doubled-separator
+        // spelling (CLI arg, hand-edited/imported store) must not
+        // occupy two of the five Recent slots next to the clean
+        // spelling the file picker produces.
+        let path = temp_file("recent-dedupe-equiv");
+        fs::write(
+            &path,
+            br#"["/macros/./a.mcr","/macros/a.mcr","/macros//b.mcr","/macros/b.mcr"]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_recent_files_from(&path),
+            ["/macros/./a.mcr", "/macros//b.mcr"]
+        );
+        // Recording the clean spelling swaps the existing entry to
+        // the front instead of appending a duplicate.
+        let mut files = vec!["/macros/x.mcr".to_string(), "/macros/./a.mcr".to_string()];
+        add_recent_file(&mut files, "/macros/a.mcr");
+        assert_eq!(files, ["/macros/./a.mcr", "/macros/x.mcr"]);
     }
 
     #[test]

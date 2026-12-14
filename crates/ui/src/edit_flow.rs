@@ -3878,10 +3878,15 @@ fn resolve_path(path: &str) -> String {
     // trigger; `Path.Combine` still returns a rooted second argument
     // unchanged, which `Path::join` mirrors (absolute `path` wins).
     if !path.contains(':') {
-        if let Ok(cwd) = std::env::current_dir() {
-            return cwd.join(path).to_string_lossy().into_owned();
-        }
-        return path.to_string();
+        // `Path.Combine(CurrentDirectory, path)` absolutizes; go
+        // through `absolutize_path` instead of a raw `cwd.join` so
+        // `./a.mcr` / `sub//a.mcr` store the same clean spelling
+        // the picker produces instead of `<cwd>/./a.mcr` — the
+        // unclean form landed in `_strCurrentFile`/Recent as a
+        // duplicate entry for the same file. (`..` segments are
+        // kept: collapsing them lexically is wrong across
+        // symlinks.)
+        return absolutize_path(path);
     }
     // The colon branch assumes a drive-qualified spelling and uses it
     // verbatim. That assumption breaks wherever a colon-bearing path
@@ -5792,6 +5797,17 @@ mod tests {
         let abs = std::env::temp_dir().join("a:b.mcr");
         let abs_str = abs.to_str().unwrap();
         assert_eq!(resolve_path(abs_str), abs_str);
+    }
+
+    #[test]
+    fn open_dot_slash_relative_path_resolves_to_clean_spelling() {
+        // `openrecorder ./a.mcr` (or a forwarded `./a.mcr`) used to
+        // store `<cwd>/./a.mcr` as `_strCurrentFile` and in Recent —
+        // a second, uglier entry for the same file next to the clean
+        // spelling the picker produces, wasting one of five slots.
+        assert_eq!(resolve_path("./a.mcr"), resolve_path("a.mcr"));
+        assert_eq!(resolve_path("sub//a.mcr"), resolve_path("sub/a.mcr"));
+        assert!(!resolve_path("./a.mcr").contains("/./"));
     }
 
     #[test]

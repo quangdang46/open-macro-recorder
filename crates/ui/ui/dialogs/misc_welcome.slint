@@ -46,6 +46,45 @@ export component WelcomeForm inherits DialogWindow {
     // selection until the user picks one).
     private property <int> sel-index: -1;
 
+    // ListBox scroll state. The designer box is 56px tall at 14px per
+    // item, so only 4 of the up-to-5 recent files fit at the default
+    // size; the desktop UI ListBox shows a vertical scrollbar for the
+    // overflow (ScrollAlwaysVisible=false still shows it when needed).
+    // Without one the 5th entry was clipped and unclickable until the
+    // window was manually enlarged.
+    private property <int> scroll-row: 0;
+    private property <int> visible-rows:
+        Math.max(1, Math.floor((root.client-height - 81px) / 14px));
+    private property <int> max-scroll-row:
+        root.has-recent
+            ? Math.max(0, root.shown-files.length - root.visible-rows)
+            : 0;
+    private property <int> eff-scroll-row:
+        Math.min(Math.max(root.scroll-row, 0), root.max-scroll-row);
+    private property <bool> scroll-visible: root.max-scroll-row > 0;
+    private property <length> wheel-delta: 0px;
+    private property <length> drag-start-y: 0px;
+    private property <int> drag-start-row: 0;
+
+    function scroll-by(rows: int) {
+        root.scroll-row = Math.min(
+            Math.max(root.eff-scroll-row + rows, 0), root.max-scroll-row);
+    }
+    function wheel-scroll(delta-y: length) -> bool {
+        if (!root.scroll-visible || delta-y == 0px) {
+            return false;
+        }
+        root.wheel-delta += delta-y;
+        let bands = root.wheel-delta / 20px;
+        let scroll-bands = bands >= 0 ? Math.floor(bands) : Math.ceil(bands);
+        if (scroll-bands != 0) {
+            // Wheel up (positive delta) reveals earlier rows.
+            root.scroll-by(-scroll-bands);
+            root.wheel-delta -= scroll-bands * 20px;
+        }
+        return true;
+    }
+
     callback record();
     // Emitted with the picked path; Rust closes the dialog (C# closes on
     // SelectedIndexChanged).
@@ -202,14 +241,19 @@ export component WelcomeForm inherits DialogWindow {
                         list-kb.focus();
                     }
                 }
+                scroll-event(event) => {
+                    root.wheel-scroll(event.delta-y) ? accept : reject
+                }
             }
 
         // the desktop UI ListBox item height at 8.25pt ≈ 14px (56px box shows
         // ~4 recent entries, not 3).
         for item[i] in root.shown-files : Rectangle {
             x: 0px;
-            y: i * 14px;
-            width: 100%;
+            y: (i - root.eff-scroll-row) * 14px;
+            // The scrollbar strip takes the rightmost 17px of the
+            // client area, like the desktop UI ListBox.
+            width: parent.width - (root.scroll-visible ? 17px : 0px);
             height: 14px;
             // Selected row gets the the desktop UI highlight colour; keyboard
             // navigation needs a visible selection. the desktop UI ListBox has
@@ -241,7 +285,175 @@ export component WelcomeForm inherits DialogWindow {
                         list-kb.focus();
                     }
                 }
+                scroll-event(event) => {
+                    root.wheel-scroll(event.delta-y) ? accept : reject
+                }
                 clicked => { root.recent-picked(item); }
+            }
+        }
+
+        // Vertical scrollbar — only while rows overflow the box
+        // (the desktop UI ListBox default). 17px strip, 17px arrow
+        // buttons, proportional thumb; colours match the command
+        // list's themed scrollbar.
+        if root.scroll-visible : scrollbar := Rectangle {
+            x: parent.width - 17px;
+            y: 0px;
+            width: 17px;
+            height: parent.height;
+            background: #fefefe;
+            Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: #a4a4a4; }
+
+            private property <length> track-h: self.height - 34px;
+            private property <length> thumb-h: Math.max(
+                track-h * root.visible-rows / root.shown-files.length,
+                12px);
+            private property <length> thumb-range:
+                Math.max(track-h - thumb-h, 0px);
+            private property <length> thumb-y: 17px + (root.max-scroll-row == 0
+                ? 0px
+                : thumb-range * root.eff-scroll-row / root.max-scroll-row);
+
+            // Track page zones (thumb painted over them).
+            TouchArea {
+                x: 0px;
+                y: 17px;
+                width: parent.width;
+                height: Math.max(parent.thumb-y - 17px, 0px);
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) {
+                        list-kb.focus();
+                        root.scroll-by(-root.visible-rows);
+                    }
+                }
+                scroll-event(event) => {
+                    root.wheel-scroll(event.delta-y) ? accept : reject
+                }
+            }
+            TouchArea {
+                x: 0px;
+                y: parent.thumb-y + parent.thumb-h;
+                width: parent.width;
+                height: Math.max(
+                    parent.height - 17px - parent.thumb-y - parent.thumb-h,
+                    0px);
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) {
+                        list-kb.focus();
+                        root.scroll-by(root.visible-rows);
+                    }
+                }
+                scroll-event(event) => {
+                    root.wheel-scroll(event.delta-y) ? accept : reject
+                }
+            }
+
+            thumb := Rectangle {
+                x: 1px;
+                y: parent.thumb-y;
+                width: parent.width - 1px;
+                height: parent.thumb-h;
+                background: thumb-ta.pressed ? #dcdcdc
+                    : thumb-ta.has-hover ? #e8e8e8 : #f3f3f3;
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 1px;
+                    background: #a4a4a4;
+                }
+                thumb-ta := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) {
+                            list-kb.focus();
+                            root.drag-start-y = thumb-ta.mouse-y + parent.y;
+                            root.drag-start-row = root.eff-scroll-row;
+                        } else if (ev.kind == PointerEventKind.move
+                                   && thumb-ta.pressed
+                                   && scrollbar.thumb-range > 0px) {
+                            let dy = thumb-ta.mouse-y + parent.y
+                                - root.drag-start-y;
+                            root.scroll-row = Math.min(Math.max(
+                                root.drag-start-row + Math.round(
+                                    dy / scrollbar.thumb-range
+                                        * root.max-scroll-row),
+                                0), root.max-scroll-row);
+                        }
+                    }
+                    scroll-event(event) => {
+                        root.wheel-scroll(event.delta-y) ? accept : reject
+                    }
+                }
+            }
+
+            // Arrow buttons — line scroll, one row per click.
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 17px;
+                background: up-ta.has-hover ? #e4e4e4 : #fefefe;
+                border-width: 1px;
+                border-color: #a4a4a4;
+                Path {
+                    x: 5px;
+                    y: 6px;
+                    width: 7px;
+                    height: 5px;
+                    fill: #404040;
+                    MoveTo { x: 0; y: 5; }
+                    LineTo { x: 3.5; y: 0; }
+                    LineTo { x: 7; y: 5; }
+                    Close {}
+                }
+                up-ta := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) {
+                            list-kb.focus();
+                            root.scroll-by(-1);
+                        }
+                    }
+                    scroll-event(event) => {
+                        root.wheel-scroll(event.delta-y) ? accept : reject
+                    }
+                }
+            }
+            Rectangle {
+                x: 0px;
+                y: parent.height - 17px;
+                width: parent.width;
+                height: 17px;
+                background: down-ta.has-hover ? #e4e4e4 : #fefefe;
+                border-width: 1px;
+                border-color: #a4a4a4;
+                Path {
+                    x: 5px;
+                    y: 6px;
+                    width: 7px;
+                    height: 5px;
+                    fill: #404040;
+                    MoveTo { x: 0; y: 0; }
+                    LineTo { x: 7; y: 0; }
+                    LineTo { x: 3.5; y: 5; }
+                    Close {}
+                }
+                down-ta := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) {
+                            list-kb.focus();
+                            root.scroll-by(1);
+                        }
+                    }
+                    scroll-event(event) => {
+                        root.wheel-scroll(event.delta-y) ? accept : reject
+                    }
+                }
             }
         }
 
