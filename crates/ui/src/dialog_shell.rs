@@ -4909,7 +4909,27 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             sync_transport_live(ctx);
         }
         MenuOutcome::Record(mode) => {
-            start_record(ctx, mode);
+            // `begin_record_confirmed` already cleared the document
+            // for Replace and the caller synced that empty document
+            // into the recorder — if the start is refused (tap
+            // failure / veto / declined prompt) give the macro back
+            // and re-sync, like the hotkey path which never clears
+            // before the tap succeeds.
+            match start_record(ctx, mode) {
+                crate::record_play::RecordStartOutcome::Started => {
+                    ctx.state.borrow_mut().commit_record_start();
+                }
+                crate::record_play::RecordStartOutcome::AlreadyRecording => {
+                    // A hotkey session owns the recorder collection —
+                    // restore the document but don't sync over the
+                    // live session's merge base.
+                    ctx.state.borrow_mut().rollback_failed_record_start();
+                }
+                _ => {
+                    ctx.state.borrow_mut().rollback_failed_record_start();
+                    sync_recorder_collection(&ctx.state, &ctx.recorder);
+                }
+            }
             sync_transport_live(ctx);
         }
         MenuOutcome::ConfirmRecordOverwrite(mode) => {
@@ -5258,8 +5278,13 @@ fn dispatch_play(ctx: &ShellCtx, request: &PlayRequest) {
 }
 
 /// `MenuOutcome::Record` — start the input recorder; a pending
-/// overwrite confirm gets the specified Yes/No dialog.
-fn start_record(ctx: &ShellCtx, mode: eng::RecordMergeMode) {
+/// overwrite confirm gets the specified Yes/No dialog. Returns the
+/// start outcome so the caller can commit or roll back the
+/// document's up-front Replace clear.
+fn start_record(
+    ctx: &ShellCtx,
+    mode: eng::RecordMergeMode,
+) -> crate::record_play::RecordStartOutcome {
     // `recordAtCursorinsert` anchors `RecordAt` at
     // `SelectedItems[0].Index` at click time; the merge adds +1 itself.
     let at_index = if mode == eng::RecordMergeMode::InsertAtCursor {
@@ -5267,11 +5292,10 @@ fn start_record(ctx: &ShellCtx, mode: eng::RecordMergeMode) {
     } else {
         None
     };
-    if ctx.recorder.record_start(mode, at_index)
-        == crate::record_play::RecordStartOutcome::AwaitingConfirmation
-    {
+    let mut outcome = ctx.recorder.record_start(mode, at_index);
+    if outcome == crate::record_play::RecordStartOutcome::AwaitingConfirmation {
         if confirm_yes_no_titled(RECORD_OVERWRITE_MESSAGE, "Confirmation") {
-            let outcome = ctx.recorder.confirm_record_start();
+            outcome = ctx.recorder.confirm_record_start();
             if outcome == crate::record_play::RecordStartOutcome::AwaitingConfirmation {
                 // Defensive: a second pending confirm can't happen, but
                 // don't leave the recorder armed on an anomaly.
@@ -5279,9 +5303,13 @@ fn start_record(ctx: &ShellCtx, mode: eng::RecordMergeMode) {
             }
         } else {
             ctx.recorder.cancel_record_start();
+            // Declined after the document's up-front Replace clear —
+            // report as not-started so the caller rolls it back.
+            outcome = crate::record_play::RecordStartOutcome::Failed;
         }
     }
     ctx.refresh.set(true);
+    outcome
 }
 
 /// `VistaSecurity.IsAdmin()` — Windows checks the elevated token. Other

@@ -396,6 +396,12 @@ pub(crate) struct Inner {
     /// [`RecorderApp::with_host`] so tests with a `MockHost` never spawn a
     /// real OS hook.
     use_platform_tap: bool,
+    /// Test seam: the next tap install fails as if the platform
+    /// refused it (portal consent denied / hook install error), so
+    /// the tap-failure rollback paths are deterministic without a
+    /// real OS hook. Production never sets it — the setter is
+    /// `#[cfg(test)]`.
+    fail_next_tap_start: AtomicBool,
     playback_state: Mutex<PlaybackStripState>,
     record_state: Mutex<RecordStripState>,
     /// `StatusBarText` (initial "Ready").
@@ -1485,11 +1491,19 @@ impl Inner {
         // Install the platform input tap (CGEventTap on macOS, LL hooks on
         // Windows) that feeds the recorder. A refusal rolls the session
         // back, like the specified `WinInputHook.Start` returning false.
-        if self.use_platform_tap {
+        if self.use_platform_tap || self.fail_next_tap_start.load(Ordering::SeqCst) {
             #[cfg(any(windows, target_os = "linux"))]
-            let tap_result = record_tap::start_input_tap(self.weak(), accepting);
+            let tap_result = if self.fail_next_tap_start.swap(false, Ordering::SeqCst) {
+                Err("injected tap failure (test seam)".to_string())
+            } else {
+                record_tap::start_input_tap(self.weak(), accepting)
+            };
             #[cfg(not(any(windows, target_os = "linux")))]
-            let tap_result = record_tap::start_input_tap(self.weak());
+            let tap_result = if self.fail_next_tap_start.swap(false, Ordering::SeqCst) {
+                Err("injected tap failure (test seam)".to_string())
+            } else {
+                record_tap::start_input_tap(self.weak())
+            };
             match tap_result {
                 Ok(tap) => *lock(&self.input_tap) = Some(tap),
                 Err(e) => {
@@ -2192,7 +2206,24 @@ impl Inner {
             engine.unregister_playback_hotkeys();
             self.clear_armed_hotkeys();
             self.close_playback_strip.store(true, Ordering::SeqCst);
-            self.begin_recording_after_playback();
+            if self.begin_recording_after_playback() == RecordStartOutcome::Failed {
+                // Tap refused (or the recorder itself wouldn't
+                // start): no session owns the hidden main window
+                // now — playback hid it and the successful chain
+                // keeps it hidden until record stop, so a failed
+                // chain must re-show it or the app strands invisible
+                // with nothing running. Re-arm the mains too: the
+                // tap-failure rollback inside `begin_recording_core`
+                // already does, but the early `recorder.start`
+                // failure returns before that, and this tail just
+                // cleared every chord. `register_main_hotkeys`
+                // skips already-armed actions, so this is safe on
+                // both paths. AlreadyRecording keeps the window
+                // hidden — the live session's stop restores it.
+                self.register_main_hotkeys();
+                self.main_window_visible.store(true, Ordering::SeqCst);
+                self.notify();
+            }
             return;
         }
 
@@ -2321,6 +2352,7 @@ impl RecorderApp {
             recorder: Mutex::new(None),
             input_tap: Mutex::new(None),
             use_platform_tap,
+            fail_next_tap_start: AtomicBool::new(false),
             // PlaybackForm only exists once playback starts — the
             // designer-default `visible: true` would pin the strip on
             // screen from launch (observed: strip visible at startup).
@@ -2635,6 +2667,12 @@ impl RecorderApp {
     }
 
     // ================= recording =================
+
+    /// Test seam — see `Inner::fail_next_tap_start`.
+    #[cfg(test)]
+    pub(crate) fn fail_next_record_tap_start(&self) {
+        self.inner.fail_next_tap_start.store(true, Ordering::SeqCst);
+    }
 
     /// `BeginRecording(RecordMode.Replace)` — the RECORD button / hotkey.
     pub fn record_start_replace(&self) -> RecordStartOutcome {
@@ -3561,6 +3599,29 @@ mod tests {
         // Specified two commands + one recorded -> appended.
         assert_eq!(app.command_count(), 3);
         assert!(app.main_window_visible());
+    }
+
+    #[test]
+    fn play_then_record_tap_failure_restores_main_window() {
+        // PlayThenRecord + tap refusal: playback hid the main window,
+        // the chained record start fails, and nothing else re-shows
+        // it — the finish tail must restore visibility (and the main
+        // hotkeys) instead of stranding a hidden window with no
+        // session running.
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(50));
+            c.add(key_cmd(0x41));
+        });
+        app.fail_next_record_tap_start();
+        app.play_all_then_record();
+        assert!(
+            wait_for(|| app.main_window_visible() && !app.is_recording()),
+            "main window stranded hidden after failed play-then-record chain"
+        );
+        assert!(app.status_text().contains("Could not start"));
+        // The document survives — Append chain never cleared it.
+        assert_eq!(app.command_count(), 2);
     }
 
     #[test]

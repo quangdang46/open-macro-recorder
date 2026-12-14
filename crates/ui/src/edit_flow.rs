@@ -674,6 +674,16 @@ enum PendingDialog {
     },
 }
 
+/// Pre-clear document state for a Replace record start — see
+/// `AppState::record_replace_rollback`.
+struct RecordReplaceRollback {
+    commands: Vec<SharedCommand>,
+    selection: Vec<usize>,
+    selection_anchor: Option<usize>,
+    current: Option<usize>,
+    dirty: bool,
+}
+
 /// Orchestration state for the recorder main window — the Rust counterpart
 /// of `MainForm`'s `_commands`/`_dirty`/`_currentFile`/`_undoEngine`/
 /// selection/clipboard fields.
@@ -748,6 +758,15 @@ pub struct AppState {
     /// [`AppState::finish_recording`] merge so a selection change while
     /// recording can't move the InsertAtCursor merge point.
     pending_record_at: Option<usize>,
+    /// Document snapshot taken when a menu/toolbar Replace clears the
+    /// list up front in `begin_record_confirmed` — before the tap
+    /// install outcome is known. The shell drops it via
+    /// `commit_record_start` once the session actually starts, or
+    /// restores it via `rollback_failed_record_start` when the start
+    /// is refused (the hotkey path never clears before the tap
+    /// succeeds; without this a refused tap lost the macro with
+    /// dirty=false and no undo entry).
+    record_replace_rollback: Option<RecordReplaceRollback>,
     /// the desktop UI `EnsureVisible` target — bulk ops (paste / import /
     /// open / record-adopt) clear the selection, so the row to scroll
     /// into view travels explicitly. Selection-driven reveals (nav /
@@ -832,6 +851,7 @@ impl AppState {
             next_dialog_id: 1,
             pending_record_mode: None,
             pending_record_at: None,
+            record_replace_rollback: None,
             pending_ensure_visible: None,
             x_times_restore: None,
             type_buf: String::new(),
@@ -2523,6 +2543,7 @@ impl AppState {
         self.pending_dialog_presented = false;
         self.pending_record_mode = None;
         self.pending_record_at = None;
+        self.record_replace_rollback = None;
         self.x_times_restore = None;
     }
 
@@ -2650,6 +2671,7 @@ impl AppState {
             self.pending_dialog_presented = false;
             self.pending_record_mode = None;
             self.pending_record_at = None;
+            self.record_replace_rollback = None;
             self.x_times_restore = None;
         } else {
             // `BulkAddCommands(parsed, ensure_at)` — fresh
@@ -3115,7 +3137,21 @@ impl AppState {
         } else {
             mode
         };
+        // A fresh begin supersedes any earlier snapshot (the shell
+        // resolves commit/rollback synchronously after each start,
+        // so a leftover here can only be stale).
+        self.record_replace_rollback = None;
         if mode == RecordMergeMode::Replace && !self.collection.is_empty() {
+            // Snapshot BEFORE the clear: the tap install hasn't run
+            // yet, and a refused start must give the macro back
+            // (`rollback_failed_record_start`).
+            self.record_replace_rollback = Some(RecordReplaceRollback {
+                commands: self.collection.commands().to_vec(),
+                selection: self.selection.clone(),
+                selection_anchor: self.selection_anchor,
+                current: self.current,
+                dirty: self.dirty,
+            });
             self.collection.clear();
             // `Items.Clear()` drops every `ListViewItem`'s
             // `IndentCount` with it.
@@ -3123,10 +3159,9 @@ impl AppState {
             // `Items.Clear()` does NOT set `WasChanged` — the dirty
             // flag flips only inside `BulkAddCommands` at record STOP
             //, so a quit mid-record exits silently
-            // exactly like the specified behaviour. A failed record start also
-            // leaves a clean (empty) document, matching the specified's
-            // clear-then-crash-or-close ambiguity (audit w9-low-triage
-            // `dirty` item).
+            // exactly like the specified behaviour. A failed record start
+            // restores the pre-clear snapshot instead of leaving a
+            // clean empty document (see `record_replace_rollback`).
             // `Items.Clear()` wipes ListView selection/focus too —
             // without this a failed record start leaves stale indices
             // that a later `delete_selected` would phantom-delete.
@@ -3156,6 +3191,38 @@ impl AppState {
         MenuOutcome::Record(mode)
     }
 
+    /// The record session actually started — the Replace clear is
+    /// final, drop the rollback snapshot.
+    pub fn commit_record_start(&mut self) {
+        self.record_replace_rollback = None;
+    }
+
+    /// The record start was refused (tap install failure, playback
+    /// veto, overwrite prompt declined after the up-front clear) —
+    /// restore the document `begin_record_confirmed` cleared, like
+    /// the hotkey path which never clears before the tap succeeds.
+    /// Modes that never cleared (Append/InsertAtCursor) only get
+    /// their pending/transport latches released; the shell
+    /// re-derives `transport_live` from the recorder right after.
+    pub fn rollback_failed_record_start(&mut self) {
+        if let Some(snapshot) = self.record_replace_rollback.take() {
+            self.collection.clear();
+            for cmd in snapshot.commands {
+                self.collection.add(cmd);
+            }
+            // Stored indents were dropped with the clear; the book
+            // rebuilds structurally on next access, like a fresh load.
+            indent_note_clear(&self.collection);
+            self.selection = snapshot.selection;
+            self.selection_anchor = snapshot.selection_anchor;
+            self.current = snapshot.current;
+            self.dirty = snapshot.dirty;
+        }
+        self.pending_record_mode = None;
+        self.pending_record_at = None;
+        self.transport_live = false;
+    }
+
     /// `OnStopRecord` — merges the recorded commands per the pending mode
     /// via `recording::merge_recorded`, logs `AddCommands` UNCONDITIONALLY
     /// (even an empty recording truncates the redo tail, like the specified)
@@ -3175,6 +3242,7 @@ impl AppState {
         // been cleared while the recorder ran (the live path gets this
         // right via `record_play`'s `pending_record_at`).
         let sel: Vec<usize> = self.pending_record_at.take().into_iter().collect();
+        self.record_replace_rollback = None;
         let recorded_len = recorded.len();
         // `RecordForm.StopRecording` -> `BulkAddCommands(_cmdCollection,
         // RecordAt)`: the finish merge is ALWAYS an
@@ -3292,6 +3360,7 @@ impl AppState {
         // `begin_record_confirmed`.
         self.pending_record_mode = None;
         self.pending_record_at = None;
+        self.record_replace_rollback = None;
         // `BulkAddCommands` keeps existing `ListViewItem`s — only
         // Replace wipes selection; InsertAtCursor shifts indices at or
         // past the insert point; Append leaves them untouched.
@@ -5271,6 +5340,50 @@ mod tests {
         let _ = state.finish_recording(Vec::new());
         assert!(state.dirty());
         assert!(state.collection().is_empty());
+    }
+
+    #[test]
+    fn menu_replace_tap_failure_restores_document() {
+        // Menu/toolbar Record Replace clears the document up front
+        // (`begin_record_confirmed`) and the shell syncs the empty
+        // document into the recorder BEFORE the tap install outcome
+        // is known. A tap refusal must give the macro back — the
+        // hotkey path never clears before the tap succeeds, and a
+        // failed start otherwise loses the document with dirty=false
+        // and no undo entry.
+        use openrecorder_engine::backends::MockHost;
+        use openrecorder_engine::PlatformHost;
+        let mut state = AppState::new();
+        for cmd in mcr::parse_multiline("DELAY : 1\nCOMMENT : keep").unwrap() {
+            state.collection_mut().add(cmd);
+        }
+        state.set_selection(&[1]);
+        assert!(!state.dirty());
+
+        let mut host = MockHost::new();
+        host.hotkey_registration_ok = true;
+        let host: Arc<MockHost> = Arc::new(host);
+        let dyn_host: Arc<dyn PlatformHost> = host;
+        let recorder = crate::record_play::RecorderApp::with_host(
+            dyn_host,
+            openrecorder_engine::Settings::default(),
+        );
+        // Shell sequence: document cleared, synced into the recorder,
+        // then the record start is attempted and the tap refuses.
+        let _ = state.begin_record_confirmed(RecordMergeMode::Replace);
+        assert!(state.collection().is_empty());
+        recorder.with_collection_mut(|c| c.clear());
+        recorder.fail_next_record_tap_start();
+        assert_eq!(
+            recorder.record_start(RecordMergeMode::Replace, None),
+            crate::record_play::RecordStartOutcome::Failed
+        );
+        // The shell reports the failed start back to the document.
+        state.rollback_failed_record_start();
+        assert_eq!(names(&state), vec!["DELAY", "COMMENT"]);
+        assert_eq!(state.selection(), &[1]);
+        assert!(!state.dirty());
+        assert!(!state.transport_live);
     }
 
     #[test]
