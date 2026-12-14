@@ -421,6 +421,10 @@ pub(crate) struct Inner {
     /// real OS hook. Production never sets it — the setter is
     /// `#[cfg(test)]`.
     fail_next_tap_start: AtomicBool,
+    /// Test seam: the next `Recorder::start` fails (early start
+    /// failure, before any hotkey/tap/window state changes).
+    /// Production never sets it — the setter is `#[cfg(test)]`.
+    fail_next_recorder_start: AtomicBool,
     playback_state: Mutex<PlaybackStripState>,
     record_state: Mutex<RecordStripState>,
     /// `StatusBarText` (initial "Ready").
@@ -1443,12 +1447,22 @@ impl Inner {
                 inner.notify();
             }
         })));
-        if !recorder.start(&*self.host) {
-            self.set_status(
-                "Could not start input recording.\n\
+        if self.fail_next_recorder_start.swap(false, Ordering::SeqCst)
+            || !recorder.start(&*self.host)
+        {
+            // Same status + titled-dialog pairing as the tap-failure
+            // path below: `status` has no production consumer, so a
+            // bare `set_status` would leave RECORD looking dead.
+            let text = "Could not start input recording.\n\
                  On macOS grant Accessibility permission in System Settings → \
-                 Privacy & Security → Accessibility.",
-            );
+                 Privacy & Security → Accessibility."
+                .to_string();
+            self.set_status(text.clone());
+            lock(&self.ui_requests).push(UiRequest::ShowMessageTitled {
+                text,
+                title: "Error".to_string(),
+            });
+            self.notify();
             return RecordStartOutcome::Failed;
         }
 
@@ -2384,6 +2398,7 @@ impl RecorderApp {
             input_tap: Mutex::new(None),
             use_platform_tap,
             fail_next_tap_start: AtomicBool::new(false),
+            fail_next_recorder_start: AtomicBool::new(false),
             // PlaybackForm only exists once playback starts — the
             // designer-default `visible: true` would pin the strip on
             // screen from launch (observed: strip visible at startup).
@@ -2626,9 +2641,29 @@ impl RecorderApp {
             .store(hidden, Ordering::SeqCst);
     }
 
-    /// Whether the record strip should be shown: recording && !SpyMode.
+    /// Whether the record strip should be shown: recording && !SpyMode
+    /// — except a SpyMode session whose abort-rec chord never armed
+    /// (unbound in Settings, or registration refused because another
+    /// app holds it; that failure is silent for this chord). SpyMode
+    /// also hides the main window and the RECORD key only
+    /// pause-toggles, so without the strip such a session would have
+    /// no stop path at all. The strip returns as the fallback stop
+    /// control; a normally-armed SpyMode session stays hidden.
     pub fn record_strip_visible(&self) -> bool {
-        self.inner.is_recording() && !self.inner.settings().spy_mode
+        if !self.inner.is_recording() {
+            return false;
+        }
+        if !self.inner.settings().spy_mode {
+            return true;
+        }
+        // Mid-start the abort chord hasn't registered yet — don't
+        // flash the strip for a session that is about to arm it.
+        if self.inner.record_start_in_progress() {
+            return false;
+        }
+        !lock(&self.inner.armed_hotkeys)
+            .iter()
+            .any(|(a, _, _)| *a == HotkeyAction::AbortRecording)
     }
 
     pub fn is_recording(&self) -> bool {
@@ -2718,6 +2753,14 @@ impl RecorderApp {
     #[cfg(test)]
     pub(crate) fn fail_next_record_tap_start(&self) {
         self.inner.fail_next_tap_start.store(true, Ordering::SeqCst);
+    }
+
+    /// Test seam — see `Inner::fail_next_recorder_start`.
+    #[cfg(test)]
+    pub(crate) fn fail_next_recorder_start(&self) {
+        self.inner
+            .fail_next_recorder_start
+            .store(true, Ordering::SeqCst);
     }
 
     /// `BeginRecording(RecordMode.Replace)` — the RECORD button / hotkey.
@@ -3875,6 +3918,65 @@ mod tests {
         assert!(app.is_recording());
         assert!(!app.record_strip_visible());
         app.record_stop_from_strip();
+    }
+
+    #[test]
+    fn spy_mode_without_armed_abort_shows_strip_as_stop_path() {
+        // SpyMode hides the strip AND the main window, and the RECORD
+        // key only pause-toggles — the abort-rec chord is the only
+        // stop path. With it unbound (vk 0, allowed by Settings) or
+        // unregistrable (taken by another app; registration failure
+        // is silent for this chord), the session would be unstoppable
+        // short of killing the app. The strip must come back as the
+        // fallback stop path in exactly those cases.
+        for (abort_rec_key, registration_ok) in [(0, true), (0x51, false)] {
+            let mut host = MockHost::new();
+            host.hotkey_registration_ok = registration_ok;
+            let host: Arc<MockHost> = Arc::new(host);
+            let dyn_host: Arc<dyn PlatformHost> = host.clone();
+            let settings = Settings {
+                spy_mode: true,
+                abort_rec_key,
+                ..Default::default()
+            };
+            let app = RecorderApp::with_host(dyn_host, settings);
+            let _ = app.take_ui_requests();
+            assert_eq!(app.record_start_replace(), RecordStartOutcome::Started);
+            assert!(app.is_recording());
+            assert!(!app.main_window_visible());
+            assert!(
+                app.record_strip_visible(),
+                "abort_rec_key={abort_rec_key} registration_ok={registration_ok}: \
+                 spy session has no stop path"
+            );
+            app.record_stop_from_strip();
+            assert!(!app.is_recording());
+            assert!(app.main_window_visible());
+        }
+    }
+
+    #[test]
+    fn recorder_start_failure_shows_dialog_not_just_status() {
+        // Early `Recorder::start` failure: `status` has no production
+        // consumer, so a bare `set_status` leaves RECORD looking
+        // dead. The tap-failure path already queues a titled dialog;
+        // the early path must do the same.
+        let (app, _host) = test_app();
+        let _ = app.take_ui_requests();
+        app.fail_next_recorder_start();
+        assert_eq!(app.record_start_replace(), RecordStartOutcome::Failed);
+        assert!(!app.is_recording());
+        assert!(app.main_window_visible());
+        let requests = app.take_ui_requests();
+        assert!(
+            requests.iter().any(|r| matches!(
+                r,
+                UiRequest::ShowMessageTitled { text, title }
+                    if text.contains("Could not start input recording") && title == "Error"
+            )),
+            "no error dialog queued ({} requests)",
+            requests.len()
+        );
     }
 
     /// The platform-tap drain path (Bug 2): `Inner::feed_recorded_event`
