@@ -47,3 +47,42 @@ pub mod record_play;
 pub(crate) mod record_tap;
 pub mod strips;
 pub mod tray;
+
+#[cfg(test)]
+mod stdio_panic_guard {
+    /// `println!`/`eprintln!` panic when stderr/stdout is a broken
+    /// pipe or a full disk. The GUI is routinely launched from a
+    /// terminal (or a log pipe) that can go away mid-session; the
+    /// first diagnostic after that — "cannot persist settings",
+    /// "cannot load …", tray unavailable — must not panic inside a
+    /// Slint callback and take the unsaved macro with it. Every
+    /// informational line in this crate goes through the engine's
+    /// lossy `out_line!`/`err_line!` instead.
+    #[test]
+    fn no_panicking_stdio_macros_in_ui_sources() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src.clone(), src.join("bin")];
+        let mut offenders = Vec::new();
+        while let Some(dir) = files.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for (i, line) in text.lines().enumerate() {
+                        let line = line.trim_start();
+                        if ["println!(", "eprintln!(", "print!(", "eprint!("]
+                            .iter()
+                            .any(|m| line.starts_with(m))
+                        {
+                            offenders.push(format!("{}:{}", path.display(), i + 1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "panicking stdio macros remain (use openrecorder_engine::err_line!/out_line!): {offenders:?}"
+        );
+    }
+}

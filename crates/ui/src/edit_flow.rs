@@ -3006,7 +3006,7 @@ impl AppState {
     pub(crate) fn persist_settings_now(&self) {
         if self.persist_settings {
             if let Err(e) = settings_store::save_settings(&self.settings) {
-                eprintln!("openrecorder: cannot persist settings: {e}");
+                openrecorder_engine::err_line!("openrecorder: cannot persist settings: {e}");
             }
         }
     }
@@ -3019,7 +3019,7 @@ impl AppState {
         settings_store::add_recent_file(&mut self.recent_files, path);
         if self.persist_recent {
             if let Err(e) = settings_store::save_recent_files(&self.recent_files) {
-                eprintln!("openrecorder: cannot persist recent files: {e}");
+                openrecorder_engine::err_line!("openrecorder: cannot persist recent files: {e}");
             }
         }
     }
@@ -3029,7 +3029,7 @@ impl AppState {
         self.recent_files.clear();
         if self.persist_recent {
             if let Err(e) = settings_store::save_recent_files(&self.recent_files) {
-                eprintln!("openrecorder: cannot persist recent files: {e}");
+                openrecorder_engine::err_line!("openrecorder: cannot persist recent files: {e}");
             }
         }
     }

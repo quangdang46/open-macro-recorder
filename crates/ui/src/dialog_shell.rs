@@ -983,7 +983,7 @@ fn open_file_reported(host: &dyn eng::PlatformHost, path: &str) {
 /// paths use. The caller keeps its own state cleanup (modal count,
 /// open flags) — this only reports.
 pub(crate) fn report_dialog_failure(what: &str, e: &dyn std::fmt::Display) {
-    eprintln!("openrecorder: cannot {what}: {e}");
+    openrecorder_engine::err_line!("openrecorder: cannot {what}: {e}");
     message_dialog()
         .set_title("Error")
         .set_description(format!("Could not {what}: {e}"))
@@ -1673,7 +1673,7 @@ fn pick_utf8_path(
 /// The non-UTF-8 pick rejection shown by every picker site (also the
 /// launcher's browse button, which keeps its field unchanged).
 pub fn report_non_utf8_picked_path(path: &Path) {
-    eprintln!("openrecorder: picked path {path:?} is not valid UTF-8; cannot use it");
+    openrecorder_engine::err_line!("openrecorder: picked path {path:?} is not valid UTF-8; cannot use it");
     message_dialog()
         .set_level(rfd::MessageLevel::Error)
         .set_description(
@@ -2778,7 +2778,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
                         }
                     }
                     Err(e) => {
-                        eprintln!("openrecorder: cannot schedule macro: {e:?}");
+                        openrecorder_engine::err_line!("openrecorder: cannot schedule macro: {e:?}");
                         // C#'s DateTimePicker can't emit an invalid date; our
                         // text field can — surface the failure instead of
                         // silently swallowing it (dialog stays open).
@@ -3895,7 +3895,7 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
                     FileOutcome::Loaded { .. } => post_dialog(&ctx2),
                     FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                         // Same error surface as the recent-menu open.
-                        eprintln!("openrecorder: cannot load {path}: {e}");
+                        openrecorder_engine::err_line!("openrecorder: cannot load {path}: {e}");
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
                             .set_description(format!("Cannot load {path}:\n{e}"))
@@ -4419,7 +4419,7 @@ fn build_exception_dialog(text: &str) -> Option<ExceptionForm> {
             // Last-resort surface: the ExceptionForm itself could not
             // be created (backend dead), so show the original text in
             // a native box instead of exiting silently.
-            eprintln!("openrecorder: cannot create exception dialog: {e}");
+            openrecorder_engine::err_line!("openrecorder: cannot create exception dialog: {e}");
             message_dialog()
                 .set_title("Error")
                 .set_description(format!("{text}\n\n(Could not show the exception dialog: {e})"))
@@ -4466,7 +4466,7 @@ fn build_exception_dialog(text: &str) -> Option<ExceptionForm> {
         });
     }
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
-        eprintln!("openrecorder: cannot show exception dialog: {e}");
+        openrecorder_engine::err_line!("openrecorder: cannot show exception dialog: {e}");
         message_dialog()
             .set_title("Error")
             .set_description(format!("{text}\n\n(Could not show the exception dialog: {e})"))
@@ -4894,7 +4894,7 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
                         // throws out of `LoadFile` -> unhandled-exception
                         // dialog. This implementation can't reproduce the .NET crash
                         // box; an error dialog is the closest surface.
-                        eprintln!("openrecorder: cannot load {name}: {e}");
+                        openrecorder_engine::err_line!("openrecorder: cannot load {name}: {e}");
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
                             .set_description(format!("Cannot load {name}:\n{e}"))
@@ -4907,7 +4907,7 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
         MenuOutcome::FileOpenFailed { path, error } => {
             // Same surface as the PickOpenFile read/parse failure —
             // `LoadFile` would crash with an unhandled exception.
-            eprintln!("openrecorder: cannot load {path}: {error}");
+            openrecorder_engine::err_line!("openrecorder: cannot load {path}: {error}");
             message_dialog()
                 .set_level(rfd::MessageLevel::Error)
                 .set_description(format!("Cannot load {path}:\n{error}"))
@@ -4927,7 +4927,7 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
                     // "Error")`; the specified behaviour crashes (no try/catch). Surface
                     // the io error instead of only logging it.
                     Err(e) => {
-                        eprintln!("openrecorder: cannot save {name}: {e}");
+                        openrecorder_engine::err_line!("openrecorder: cannot save {name}: {e}");
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
                             .set_title("Error")
@@ -4944,7 +4944,7 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
                     FileOutcome::Loaded { .. } => post_dialog(ctx),
                     FileOutcome::NotFound => ctx.refresh.set(true),
                     FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
-                        eprintln!("openrecorder: cannot import {name}: {e}");
+                        openrecorder_engine::err_line!("openrecorder: cannot import {name}: {e}");
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
                             .set_description(format!("Cannot import {name}:\n{e}"))
@@ -5109,7 +5109,7 @@ fn save_for_close(ctx: &ShellCtx) -> SaveForClose {
         // same "Error" dialog the manual save path uses instead of
         // silently losing the write.
         if let Err(e) = ctx.state.borrow_mut().save_file(&path) {
-            eprintln!("openrecorder: cannot save {path}: {e}");
+            openrecorder_engine::err_line!("openrecorder: cannot save {path}: {e}");
             message_dialog()
                 .set_level(rfd::MessageLevel::Error)
                 .set_title("Error")
@@ -5128,7 +5128,7 @@ fn save_for_close(ctx: &ShellCtx) -> SaveForClose {
             None => SaveForClose::PickerCancelled,
             Some(name) => {
                 if let Err(e) = ctx.state.borrow_mut().save_as_file(&name) {
-                    eprintln!("openrecorder: cannot save {name}: {e}");
+                    openrecorder_engine::err_line!("openrecorder: cannot save {name}: {e}");
                     message_dialog()
                         .set_level(rfd::MessageLevel::Error)
                         .set_title("Error")
@@ -5199,7 +5199,7 @@ pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window, component_ma
     *state.settings_mut() = settings.clone();
     drop(state);
     if let Err(e) = eng::save_settings(&settings) {
-        eprintln!("openrecorder: cannot persist window geometry: {e}");
+        openrecorder_engine::err_line!("openrecorder: cannot persist window geometry: {e}");
     }
 }
 
@@ -5408,7 +5408,7 @@ fn try_spawn(cmd: &mut std::process::Command, what: &str) -> bool {
     match cmd.spawn() {
         Ok(_) => true,
         Err(e) => {
-            eprintln!("openrecorder: cannot start {what}: {e}");
+            openrecorder_engine::err_line!("openrecorder: cannot start {what}: {e}");
             false
         }
     }
@@ -5424,7 +5424,7 @@ fn restart_elevated(file: Option<&str>, sched: bool) {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("openrecorder: cannot relaunch as admin: {e}");
+            openrecorder_engine::err_line!("openrecorder: cannot relaunch as admin: {e}");
             return;
         }
     };
@@ -5551,7 +5551,7 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
     use app::scheduler::{ApplyOutcome, ScheduledMacro, ScheduledMacros, SchedulerEnv};
 
     if let Err(e) = spec.validate(macro_file_path) {
-        eprintln!("openrecorder: cannot schedule macro: {e:?}");
+        openrecorder_engine::err_line!("openrecorder: cannot schedule macro: {e:?}");
         return;
     }
     let fr = spec.first_run;
@@ -5569,7 +5569,7 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
     let Some(mut store) = ScheduledMacros::platform_default() else {
         // Nothing was created or saved — closing silently here looked
         // exactly like success.
-        eprintln!("openrecorder: no config directory for scheduled macros");
+        openrecorder_engine::err_line!("openrecorder: no config directory for scheduled macros");
         message_dialog()
             .set_level(rfd::MessageLevel::Error)
             .set_title("Cannot schedule macro")
@@ -5618,7 +5618,7 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
             // (deleted/moved after the dialog opened). Surface it like
             // the Unsupported/Failed branches instead of closing as if
             // the schedule had succeeded.
-            eprintln!(
+            openrecorder_engine::err_line!(
                 "openrecorder: cannot schedule {}: file not found",
                 entry.file
             );
@@ -5642,7 +5642,7 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
             // scheduled.json on this outcome (only `Failed` early-returns),
             // so the schedule dialog "succeeds" but the task can never
             // fire — tell the user instead of only logging to stderr.
-            eprintln!("openrecorder: scheduled tasks unsupported on this platform");
+            openrecorder_engine::err_line!("openrecorder: scheduled tasks unsupported on this platform");
             message_dialog()
                 .set_level(rfd::MessageLevel::Warning)
                 .set_title("Cannot schedule macro")
@@ -5662,7 +5662,7 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
         // WITHOUT upserting/saving scheduled.json — matching the reference's
         // throw-before-save, so nothing was persisted.
         ApplyOutcome::Failed(e) => {
-            eprintln!("openrecorder: cannot schedule {}: {e}", entry.file);
+            openrecorder_engine::err_line!("openrecorder: cannot schedule {}: {e}", entry.file);
             message_dialog()
                 .set_level(rfd::MessageLevel::Error)
                 .set_title("Cannot schedule macro")

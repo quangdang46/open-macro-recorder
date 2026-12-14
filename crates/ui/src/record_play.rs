@@ -2530,7 +2530,7 @@ impl RecorderApp {
     pub fn save_settings(&self) -> std::io::Result<()> {
         let result = openrecorder_engine::save_settings(&self.inner.settings());
         if let Err(e) = &result {
-            eprintln!("openrecorder: cannot persist settings: {e}");
+            openrecorder_engine::err_line!("openrecorder: cannot persist settings: {e}");
         }
         result
     }

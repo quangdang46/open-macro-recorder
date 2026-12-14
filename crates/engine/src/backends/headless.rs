@@ -119,8 +119,22 @@ fn terminal_stdin() -> bool {
 /// (like `openrecorder-compile`'s `confirm_overwrite`) so tests can
 /// drive the prompts without a terminal.
 fn read_prompt_line(prompt: &str, stdin: &mut dyn BufRead) -> Option<String> {
-    eprint!("{prompt}");
-    let _ = std::io::stderr().flush();
+    read_prompt_line_to(prompt, stdin, &mut std::io::stderr().lock())
+}
+
+/// Split out with the prompt writer injected so tests can drive a
+/// failing stderr. The prompt write is lossy: `eprint!` panics on a
+/// broken/full stderr (`--play` in a terminal whose stderr was
+/// redirected to a closed pipe or `/dev/full`), which surfaced as
+/// "Error executing command …: unknown panic" and aborted the
+/// prompt command instead of just asking unseen.
+fn read_prompt_line_to(
+    prompt: &str,
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Option<String> {
+    let _ = write!(out, "{prompt}");
+    let _ = out.flush();
     let mut line = String::new();
     match stdin.read_line(&mut line) {
         Ok(0) | Err(_) => None,
@@ -755,6 +769,31 @@ mod tests {
         // EOF (Ctrl+D) dismisses like a closed dialog, never wedges.
         let mut empty: &[u8] = b"";
         assert!(pause_until_enter(&mut empty));
+    }
+
+    #[test]
+    fn read_prompt_line_survives_broken_stderr() {
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed",
+                ))
+            }
+        }
+        let mut input: &[u8] = b"y\n";
+        assert_eq!(
+            read_prompt_line_to("q? ", &mut input, &mut FailingWriter).as_deref(),
+            Some("y"),
+            "unwritable prompt must not panic or eat the answer"
+        );
     }
 
     #[test]

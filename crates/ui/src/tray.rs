@@ -182,7 +182,7 @@ mod imp {
                 }) {
                     Ok(icon) => Some(icon),
                     Err(e) => {
-                        eprintln!("openrecorder-launcher: tray icon unavailable: {e}");
+                        openrecorder_engine::err_line!("openrecorder-launcher: tray icon unavailable: {e}");
                         None
                     }
                 },

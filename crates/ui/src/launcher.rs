@@ -198,7 +198,7 @@ impl LauncherStore {
                         openrecorder_engine::settings_store::import_windows_launcher_hotkeys()
                     {
                         if rows.len() > MAX_LAUNCHER_ENTRIES {
-                            eprintln!(
+                            openrecorder_engine::err_line!(
                                 "warning: launcher hotkeys truncated to \
                                  {MAX_LAUNCHER_ENTRIES} entries ({} imported)",
                                 rows.len()
@@ -344,7 +344,7 @@ fn parse_store_lenient(text: &str) -> LauncherStore {
                         .collect();
                     if entries.len() > MAX_LAUNCHER_ENTRIES {
                         entries.truncate(MAX_LAUNCHER_ENTRIES);
-                        eprintln!(
+                        openrecorder_engine::err_line!(
                             "warning: launcher.json hotkeys truncated to \
                              {MAX_LAUNCHER_ENTRIES} entries"
                         );

@@ -135,7 +135,7 @@ fn notify_cb(
             // re-arms, and say so once instead of silently never
             // prompting again.
             if !dead.swap(true, Ordering::SeqCst) {
-                eprintln!(
+                openrecorder_engine::err_line!(
                     "openrecorder: file watcher error ({e}); \
                      external-change prompts paused until the next open/save"
                 );
@@ -274,7 +274,7 @@ impl FileWatch {
             }));
         })
         .map_err(|e| {
-            eprintln!(
+            openrecorder_engine::err_line!(
                 "openrecorder: cannot create file watcher for {}: {e}; \
                  external-change prompts paused until the next open/save",
                 path.display()
@@ -284,7 +284,7 @@ impl FileWatch {
         watcher
             .watch(parent, RecursiveMode::NonRecursive)
             .map_err(|e| {
-                eprintln!(
+                openrecorder_engine::err_line!(
                     "openrecorder: cannot watch {}: {e}; \
                      external-change prompts paused until the next open/save",
                     parent.display()

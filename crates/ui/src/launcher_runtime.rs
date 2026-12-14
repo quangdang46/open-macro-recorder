@@ -2226,7 +2226,7 @@ mod tests {
         }) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!(
+                openrecorder_engine::err_line!(
                     "forward_show_me_targets_only_launcher_instance: skipping, \
                      launcher instance port busy: {e}"
                 );
@@ -2243,7 +2243,7 @@ mod tests {
         }) {
             Ok(s) => Some(s),
             Err(e) => {
-                eprintln!(
+                openrecorder_engine::err_line!(
                     "forward_show_me_targets_only_launcher_instance: recorder \
                      instance port busy, skipping silence check: {e}"
                 );
