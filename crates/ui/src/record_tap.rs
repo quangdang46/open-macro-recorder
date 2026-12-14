@@ -103,6 +103,35 @@ impl InputTapHandle {
         }
     }
 
+    /// Mid-session InputCapture failure (consent revoked, capture
+    /// disabled/failed): user-facing text, `None` while healthy or
+    /// on the X11 path. Start-time denial already fails
+    /// `start_input_tap`; without this poll a revoke mid-recording
+    /// left a silently dead session recording nothing.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn portal_recording_error(&self) -> Option<String> {
+        use openrecorder_engine::PortalCaptureState;
+        let status = self.recorder.as_ref()?.portal_status()?;
+        match status.state {
+            PortalCaptureState::Disabled
+            | PortalCaptureState::Revoked
+            | PortalCaptureState::Failed => Some(format!(
+                "Wayland input recording stopped ({}) — the desktop \
+                 revoked or disabled input capture; stop and start \
+                 recording again to re-grant consent",
+                status
+                    .last_error
+                    .unwrap_or_else(|| "capture session ended".to_string())
+            )),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn portal_recording_error(&self) -> Option<String> {
+        None
+    }
+
     /// Linux drain barrier, discard mode: queued input drops
     /// through the closed gate before resume reopens it, so the
     /// resume click cannot record as a stray button-up.

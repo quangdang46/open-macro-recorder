@@ -414,6 +414,14 @@ pub trait PlatformHost: Send + Sync {
     }
     /// Connect a dial-up/VPN entry by name (RASConnect command).
     fn connect_vpn(&self, _name: &str) {}
+    /// Drain one-time backend degradation warnings (e.g. a Wayland
+    /// portal consent denial that turned input/capture/hotkeys
+    /// into no-ops). The GUI polls this on its tick and surfaces
+    /// each warning once (dialog + status); headless callers may
+    /// ignore it — backends also log to stderr. Default: none.
+    fn take_backend_warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Port of `IPlaybackHost`: callbacks the playback engine

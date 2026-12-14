@@ -147,6 +147,9 @@ pub struct MockHost {
     hotkeys_cancelled: Mutex<std::collections::HashSet<(i32, HotkeyModifiers)>>,
     input_watches: Mutex<Vec<(Box<dyn FnMut() + Send>, Arc<AtomicBool>)>>,
     mouse_move_watches: Mutex<Vec<(Box<dyn FnMut(i64) + Send>, Arc<AtomicBool>)>>,
+    /// Queued `take_backend_warnings` payloads (see
+    /// `push_backend_warning`).
+    backend_warnings: Mutex<Vec<String>>,
 }
 
 impl Default for MockHost {
@@ -196,6 +199,7 @@ impl MockHost {
             hotkeys_cancelled: Mutex::new(std::collections::HashSet::new()),
             input_watches: Mutex::new(Vec::new()),
             mouse_move_watches: Mutex::new(Vec::new()),
+            backend_warnings: Mutex::new(Vec::new()),
         }
     }
 
@@ -241,6 +245,15 @@ impl MockHost {
     /// (WAIT FOR / WAIT FOR PROCESS loops read `tick_count()`) through a
     /// shared `Arc<MockHost>`. `tick_ms` itself is unchanged; the offset
     /// accumulates on top of it.
+    /// Queue a backend degradation warning for the next
+    /// `take_backend_warnings` drain (portal-denial simulation).
+    pub fn push_backend_warning(&self, text: impl Into<String>) {
+        self.backend_warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(text.into());
+    }
+
     pub fn advance_tick_ms(&self, delta: i64) {
         self.tick_offset.fetch_add(delta, Ordering::Relaxed);
     }
@@ -758,6 +771,14 @@ impl PlatformHost for MockHost {
         self.last_injected_ms.load(Ordering::Relaxed)
     }
 
+    fn take_backend_warnings(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .backend_warnings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
     fn connect_vpn(&self, name: &str) {
         self.record("connect_vpn", format!("({name:?})"));
     }

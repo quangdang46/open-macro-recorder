@@ -138,6 +138,9 @@ struct Inner {
     /// by [`LauncherPlaybackHost`] for the launcher binary to drain and
     /// service with real dialogs — the launcher's `PlaybackForm`.
     ui_requests: Mutex<Vec<UiRequest>>,
+    /// Backend warnings already surfaced (see
+    /// `RecorderApp::take_ui_requests`).
+    seen_backend_warnings: Mutex<std::collections::HashSet<String>>,
     /// One-shot latch for the no-hotkey-backend warning queued by
     /// [`Inner::register_entry_at`] on platforms where EVERY
     /// `try_register_hotkey` fails (the headless fallback host) — without
@@ -434,6 +437,7 @@ impl LauncherRuntime {
             on_exit: Mutex::new(None),
             playback_events: Mutex::new(Vec::new()),
             ui_requests: Mutex::new(Vec::new()),
+            seen_backend_warnings: Mutex::new(std::collections::HashSet::new()),
             #[cfg(all(not(target_os = "macos"), not(windows)))]
             hotkey_registration_warned: AtomicBool::new(false),
             ghosts: Mutex::new(Vec::new()),
@@ -784,6 +788,31 @@ impl LauncherRuntime {
     /// queued by [`LauncherPlaybackHost`] — the launcher binary services
     /// them with real dialogs each tick, like `RecorderApp::take_ui_requests`.
     pub fn drain_ui_requests(&self) -> Vec<UiRequest> {
+        // Same backend-warning surfacing as
+        // `RecorderApp::take_ui_requests`: portal denial during
+        // launcher playback/hotkey registration must reach the
+        // user, not just stderr.
+        let warnings = self.inner.host.take_backend_warnings();
+        if !warnings.is_empty() {
+            let mut seen = self
+                .inner
+                .seen_backend_warnings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut requests = self
+                .inner
+                .ui_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for text in warnings {
+                if seen.insert(text.clone()) {
+                    requests.push(UiRequest::ShowMessageTitled {
+                        text,
+                        title: "Warning".to_string(),
+                    });
+                }
+            }
+        }
         std::mem::take(
             &mut *self
                 .inner

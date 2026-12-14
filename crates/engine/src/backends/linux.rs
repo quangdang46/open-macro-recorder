@@ -53,7 +53,9 @@ use x11rb::rust_connection::RustConnection;
 
 use super::headless::HeadlessHost;
 use super::linux_wayland::{PortalInjector, PortalStream, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
-use super::linux_wayland_capture::{PortalScreenCapture, PortalScreenCaptureStatus};
+use super::linux_wayland_capture::{
+    PortalScreenCapture, PortalScreenCaptureState, PortalScreenCaptureStatus,
+};
 use super::linux_wayland_clipboard::PortalClipboardStatus;
 use super::linux_wayland_hotkeys::PortalHotkeyClient;
 use super::linux_wayland_input_capture::{PortalCaptureStatus, PortalInputCapture};
@@ -216,6 +218,14 @@ pub struct LinuxHost {
     /// re-establishes a *new* session (different path), which may
     /// capture again. Outer `None` = not tried yet.
     portal_capture: Mutex<Option<PortalCaptureSlot>>,
+    /// One-time backend degradation warnings queued for the GUI
+    /// (`take_backend_warnings`): portal consent denial / session
+    /// loss used to be stderr-only, so a GUI user saw input,
+    /// capture, clipboard and hotkeys silently no-op. `warned_keys`
+    /// dedupes per failure kind — surface once, never spam a
+    /// FIND PIXEL poll or an injection loop.
+    backend_warnings: Mutex<Vec<String>>,
+    warned_keys: Mutex<std::collections::HashSet<&'static str>>,
     last_injected_ms: AtomicI64,
     /// Keysym the current VK_RMENU press went out as (X11 path), so
     /// the matching release targets the same physical key even if
@@ -239,9 +249,27 @@ impl LinuxHost {
             portal: Mutex::new(None),
             portal_hotkeys: Mutex::new(None),
             portal_capture: Mutex::new(None),
+            backend_warnings: Mutex::new(Vec::new()),
+            warned_keys: Mutex::new(std::collections::HashSet::new()),
             last_injected_ms: AtomicI64::new(0),
             rmenu_down_keysym: Mutex::new(None),
         }
+    }
+
+    /// Log `msg` to stderr AND queue it for the GUI, once per
+    /// `key` for this host's lifetime.
+    fn warn_backend(&self, key: &'static str, msg: String) {
+        {
+            let mut keys = self.warned_keys.lock().unwrap_or_else(|e| e.into_inner());
+            if !keys.insert(key) {
+                return;
+            }
+        }
+        eprintln!("openrecorder: warning: {msg}");
+        self.backend_warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(msg);
     }
 
     fn stamp_injected(&self) {
@@ -401,11 +429,14 @@ impl LinuxHost {
             *slot = Some(match PortalInjector::connect(token_path) {
                 Ok(injector) => Some(injector),
                 Err(e) => {
-                    warn_once(&format!(
-                        "openrecorder: warning: Wayland portal input injection \
-                         unavailable ({e}) — input commands will be no-ops; \
-                         enable XWayland or use an X11 session for full function"
-                    ));
+                    self.warn_backend(
+                        "portal-injection",
+                        format!(
+                            "Wayland portal input injection unavailable ({e}) — \
+                             input commands will be no-ops; enable XWayland or \
+                             use an X11 session for full function"
+                        ),
+                    );
                     None
                 }
             });
@@ -414,9 +445,12 @@ impl LinuxHost {
         match f(injector) {
             Ok(value) => Some(value),
             Err(e) => {
-                eprintln!(
-                    "openrecorder: warning: Wayland portal session lost ({e}) — \
-                     will re-establish on the next input command"
+                self.warn_backend(
+                    "portal-session-lost",
+                    format!(
+                        "Wayland portal session lost ({e}) — will re-establish \
+                         on the next input command"
+                    ),
                 );
                 *slot = None;
                 None
@@ -477,11 +511,13 @@ impl LinuxHost {
         if slot.as_ref().is_none_or(|s| s.session != session) {
             let capture = stream.and_then(|stream| self.start_portal_capture(stream));
             if capture.is_none() {
-                warn_once(
-                    "openrecorder: warning: Wayland portal screen capture unavailable \
-                     (no granted stream, PipeWire missing, or stream refused) — \
-                     FIND/IF PIXEL/IMAGE will not match; enable XWayland or use \
-                     an X11 session for full function",
+                self.warn_backend(
+                    "portal-capture",
+                    "Wayland portal screen capture unavailable (no granted \
+                     stream, PipeWire missing, or stream refused) — FIND/IF \
+                     PIXEL/IMAGE will not match; enable XWayland or use an \
+                     X11 session for full function"
+                        .to_string(),
                 );
             }
             *slot = Some(PortalCaptureSlot { session, capture });
@@ -498,14 +534,28 @@ impl LinuxHost {
         let fd = match self.portal_if_established(|p| p.open_pipewire_remote())? {
             Ok(fd) => fd,
             Err(e) => {
-                eprintln!("openrecorder: warning: portal OpenPipeWireRemote failed ({e})");
+                self.warn_backend(
+                    "portal-capture",
+                    format!(
+                        "Wayland portal screen capture unavailable \
+                         (OpenPipeWireRemote failed: {e}) — FIND/IF \
+                         PIXEL/IMAGE will not match"
+                    ),
+                );
                 return None;
             }
         };
         match PortalScreenCapture::start(fd, stream) {
             Ok(capture) => Some(capture),
             Err(e) => {
-                eprintln!("openrecorder: warning: PipeWire capture start failed ({e})");
+                self.warn_backend(
+                    "portal-capture",
+                    format!(
+                        "Wayland portal screen capture unavailable \
+                         (PipeWire capture start failed: {e}) — FIND/IF \
+                         PIXEL/IMAGE will not match"
+                    ),
+                );
                 None
             }
         }
@@ -546,7 +596,14 @@ impl LinuxHost {
             // the empty state instead of leaking typed text.
             Some(Ok(text)) => Some(text.unwrap_or_default()),
             Some(Err(e)) => {
-                warn_clipboard_once(&e);
+                self.warn_backend(
+                    "portal-clipboard",
+                    format!(
+                        "Wayland portal clipboard unavailable ({e}) — clipboard \
+                         commands will be no-ops; enable XWayland or use an \
+                         X11 session for full function"
+                    ),
+                );
                 None
             }
             None => None,
@@ -557,7 +614,14 @@ impl LinuxHost {
         match self.with_portal(|p| Ok::<_, String>(p.clipboard_set_text(text))) {
             Some(Ok(())) => true,
             Some(Err(e)) => {
-                warn_clipboard_once(&e);
+                self.warn_backend(
+                    "portal-clipboard",
+                    format!(
+                        "Wayland portal clipboard unavailable ({e}) — clipboard \
+                         commands will be no-ops; enable XWayland or use an \
+                         X11 session for full function"
+                    ),
+                );
                 false
             }
             None => false,
@@ -567,24 +631,17 @@ impl LinuxHost {
     fn portal_clipboard_clear(&self) {
         match self.with_portal(|p| Ok::<_, String>(p.clipboard_clear())) {
             Some(Ok(())) => {}
-            Some(Err(e)) => warn_clipboard_once(&e),
+            Some(Err(e)) => self.warn_backend(
+                "portal-clipboard",
+                format!(
+                    "Wayland portal clipboard unavailable ({e}) — clipboard \
+                     commands will be no-ops; enable XWayland or use an \
+                     X11 session for full function"
+                ),
+            ),
             None => {}
         }
     }
-}
-
-/// One-time clipboard-degradation warning. A separate `Once` from
-/// [`warn_once`]: an earlier unrelated warning must not suppress
-/// the reason clipboard commands are no-ops, nor vice versa.
-fn warn_clipboard_once(reason: &str) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        eprintln!(
-            "openrecorder: warning: Wayland portal clipboard unavailable \
-             ({reason}) — clipboard commands will be no-ops; enable \
-             XWayland or use an X11 session for full function"
-        );
-    });
 }
 
 /// See `LinuxHost::portal_capture`.
@@ -3572,6 +3629,50 @@ impl Drop for LinuxInputWatch {
 }
 
 impl PlatformHost for LinuxHost {
+    fn take_backend_warnings(&self) -> Vec<String> {
+        // Async portal verdicts land in client status, not in a
+        // call result: GlobalShortcuts bind denial (registration
+        // queued optimistically) and a PipeWire stream dying
+        // mid-session (revoke/unplug). Poll them here — the GUI
+        // tick drains this — and fold into the same once-per-kind
+        // queue instead of leaving them stderr-only.
+        let hotkey_error = self
+            .portal_hotkeys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|c| c.status().last_error);
+        if let Some(e) = hotkey_error {
+            self.warn_backend(
+                "portal-hotkeys",
+                format!(
+                    "Wayland global hotkeys unavailable ({e}) — hotkeys \
+                     will not fire; enable XWayland or use an X11 \
+                     session for full function"
+                ),
+            );
+        }
+        if let Some(status) = self.portal_screen_capture_status() {
+            if status.state == PortalScreenCaptureState::Dead {
+                let detail = status
+                    .last_error
+                    .unwrap_or_else(|| "stream disconnected".to_string());
+                self.warn_backend(
+                    "portal-capture-dead",
+                    format!(
+                        "Wayland portal screen capture stopped ({detail}) — \
+                         FIND/IF PIXEL/IMAGE will not match"
+                    ),
+                );
+            }
+        }
+        std::mem::take(
+            &mut *self
+                .backend_warnings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
     // ---- cursor / mouse ----
     fn set_cursor_pos(&self, x: i32, y: i32) {
         self.stamp_injected();
@@ -4217,6 +4318,22 @@ impl PlatformHost for LinuxHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_warnings_queue_once_per_kind() {
+        // Portal failures must reach the GUI once per failure
+        // kind — a FIND PIXEL poll or injection loop re-hitting
+        // the same denial must not queue a dialog per call, and
+        // draining must not resurrect already-shown warnings.
+        let host = LinuxHost::new();
+        host.warn_backend("portal-injection", "denied".to_string());
+        host.warn_backend("portal-injection", "denied again".to_string());
+        host.warn_backend("portal-capture", "no stream".to_string());
+        assert_eq!(host.take_backend_warnings(), vec!["denied", "no stream"]);
+        assert!(host.take_backend_warnings().is_empty());
+        host.warn_backend("portal-injection", "still denied".to_string());
+        assert!(host.take_backend_warnings().is_empty());
+    }
 
     #[test]
     fn merge_modal_state_appends_once_and_keeps_existing() {

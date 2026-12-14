@@ -430,6 +430,12 @@ pub(crate) struct Inner {
     /// `StatusBarText` (initial "Ready").
     status: Mutex<String>,
     ui_requests: Mutex<Vec<UiRequest>>,
+    /// Backend warnings already surfaced as dialogs (exact-text
+    /// dedup on top of the host's per-kind dedup) + latch for the
+    /// mid-recording portal-revoke dialog, reset when recording
+    /// ends so a later session can warn again.
+    seen_backend_warnings: Mutex<std::collections::HashSet<String>>,
+    portal_recording_warned: AtomicBool,
     /// Serializes the record-start critical section — C# is
     /// single-UI-thread so `is_recording()`-check-then-store could
     /// never race; two concurrent hotkey-thread calls here could both
@@ -2413,6 +2419,8 @@ impl RecorderApp {
             record_state: Mutex::new(RecordStripState::default()),
             status: Mutex::new("Ready".to_string()),
             ui_requests: Mutex::new(Vec::new()),
+            seen_backend_warnings: Mutex::new(std::collections::HashSet::new()),
+            portal_recording_warned: AtomicBool::new(false),
             record_lifecycle: Mutex::new(()),
             record_starting: AtomicU64::new(0),
             pending_record_confirm: Mutex::new(None),
@@ -2735,6 +2743,43 @@ impl RecorderApp {
     /// Slint timer). `RunOnUiThread` actions should be executed; the
     /// dialog requests answered via their `reply` sender.
     pub fn take_ui_requests(&self) -> Vec<UiRequest> {
+        // Surface one-time backend degradation warnings (Wayland
+        // portal consent denial / session loss / hotkey bind
+        // failure): stderr-only left GUI users with silently
+        // no-op input/capture/hotkeys. Dialog + status, once per
+        // distinct warning.
+        let mut warnings = self.inner.host.take_backend_warnings();
+        if self.inner.is_recording() {
+            let tap_error = lock(&self.inner.input_tap)
+                .as_ref()
+                .and_then(|tap| tap.portal_recording_error());
+            if let Some(text) = tap_error {
+                if !self
+                    .inner
+                    .portal_recording_warned
+                    .swap(true, Ordering::SeqCst)
+                {
+                    warnings.push(text);
+                }
+            }
+        } else {
+            self.inner
+                .portal_recording_warned
+                .store(false, Ordering::SeqCst);
+        }
+        if !warnings.is_empty() {
+            let mut seen = lock(&self.inner.seen_backend_warnings);
+            let mut requests = lock(&self.inner.ui_requests);
+            for text in warnings {
+                if seen.insert(text.clone()) {
+                    self.inner.set_status(text.clone());
+                    requests.push(UiRequest::ShowMessageTitled {
+                        text,
+                        title: "Warning".to_string(),
+                    });
+                }
+            }
+        }
         std::mem::take(&mut *lock(&self.inner.ui_requests))
     }
 
@@ -3980,6 +4025,41 @@ mod tests {
             )),
             "no error dialog queued ({} requests)",
             requests.len()
+        );
+    }
+
+    #[test]
+    fn backend_warning_surfaces_as_dialog_once() {
+        // Wayland portal consent denial / session loss used to be
+        // stderr-only: a GUI user saw input/capture/hotkeys silently
+        // no-op. The host queues a one-time warning; the shell tick
+        // (`take_ui_requests`) must turn it into a titled dialog +
+        // status exactly once — not per tick, not never.
+        let (app, host) = test_app();
+        let _ = app.take_ui_requests();
+        host.push_backend_warning(
+            "Wayland portal input injection unavailable (consent denied) — \
+             input commands will be no-ops",
+        );
+        let requests = app.take_ui_requests();
+        assert!(
+            requests.iter().any(|r| matches!(
+                r,
+                UiRequest::ShowMessageTitled { text, title }
+                    if text.contains("portal input injection unavailable")
+                        && title == "Warning"
+            )),
+            "no warning dialog queued ({} requests)",
+            requests.len()
+        );
+        assert!(app.status_text().contains("portal input injection"));
+        // Drained: the next tick must not re-show it.
+        let requests = app.take_ui_requests();
+        assert!(
+            !requests
+                .iter()
+                .any(|r| matches!(r, UiRequest::ShowMessageTitled { .. })),
+            "warning dialog repeated on next tick"
         );
     }
 
