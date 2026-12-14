@@ -324,6 +324,18 @@ pub struct Recorder {
     /// event's DELAY absorbs the whole pre-ready gap. `i64::MIN`
     /// until the first ready stamp.
     ready_floor_ms: i64,
+    /// Epoch floor for hook-channel feeds: tick at the current
+    /// segment's `start`/`resume`. A hook event stamped before it
+    /// was enqueued in an earlier segment and delivered late
+    /// (flush-barrier timeout, dispatcher backlog) — recording it
+    /// would resurrect the trimmed pause/stop chord or pollute the
+    /// next session. Delivery while paused/stopped-but-not-final
+    /// still passes (stamp >= segment start), preserving the
+    /// drain-before-trim ordering.
+    hook_epoch_floor_ms: i64,
+    /// `stop()` has finalized the command list: late hook
+    /// deliveries must not append to it. Cleared by `start`.
+    hook_finalized: bool,
     commands_changed: Option<Box<dyn FnMut() + Send>>,
     /// Hook-time mirror of [`Recorder::accepts_events`] — `true` iff
     /// `recording && !paused`, re-synced by every flag mutation below.
@@ -353,6 +365,8 @@ impl Recorder {
             just_resumed: false,
             last_event_ms: 0,
             ready_floor_ms: i64::MIN,
+            hook_epoch_floor_ms: i64::MIN,
+            hook_finalized: false,
             commands_changed: None,
             accepting: Arc::new(AtomicBool::new(false)),
         }
@@ -514,7 +528,14 @@ impl Recorder {
     /// mark; re-checking here would race the mark and drop the very tail
     /// event `RemoveLastKeyEvent`/`RemoveLastMouseClicks` must trim.
     fn accepts_direct_feed(&self, hook_ms: Option<i64>) -> bool {
-        hook_ms.is_some() || self.accepts_events()
+        match hook_ms {
+            // Epoch guard: see `hook_epoch_floor_ms`. Stamps are
+            // taken after the proc-side gate opens (start/resume
+            // publish the gate last), so a live-segment event never
+            // stamps before its segment floor.
+            Some(ms) => !self.hook_finalized && ms >= self.hook_epoch_floor_ms,
+            None => self.accepts_events(),
+        }
     }
 
     /// macOS unmapped-keycode path — `MacInputRecorder.OnEvent` clears
@@ -820,6 +841,8 @@ impl InputRecorder for Recorder {
     /// accumulate stale commands.
     fn start(&mut self, host: &dyn PlatformHost) -> bool {
         self.last_event_ms = host.tick_count();
+        self.hook_epoch_floor_ms = self.last_event_ms;
+        self.hook_finalized = false;
         self.ready_floor_ms = i64::MIN;
         self.mouse.clear();
         self.paused = false;
@@ -841,6 +864,7 @@ impl InputRecorder for Recorder {
         self.paused = false;
         self.just_resumed = true;
         self.last_event_ms = host.tick_count();
+        self.hook_epoch_floor_ms = self.last_event_ms;
         self.sync_accepting();
     }
 
@@ -872,6 +896,7 @@ impl InputRecorder for Recorder {
     /// removed — a recording can legitimately end as a lone `DELAY`.
     fn stop(&mut self) -> Vec<SharedCommand> {
         self.recording = false;
+        self.hook_finalized = true;
         self.sync_accepting();
         while self.commands.len() > 1
             && self
@@ -1726,6 +1751,48 @@ mod tests {
         // A DIRECT feed while paused is still gated off.
         rec.on_key_event(0x43, KeyboardEventType::KeyDown, &host, &settings);
         assert_eq!(rec.command_count(), 3);
+    }
+
+    #[test]
+    fn hook_feed_stale_event_after_resume_and_restart_is_dropped() {
+        // Flush-barrier timeout (dispatcher wedged >2s): an event
+        // enqueued before the pause mark can be delivered only AFTER
+        // resume — or after stop+start of the next session. The
+        // hook feed bypasses `accepts_events`, so without an epoch
+        // floor the stale event resurrects into the resumed/new
+        // session (the pause/stop chord the trim already removed,
+        // or a key from the previous macro). Its pre-segment
+        // timestamp identifies it: drop anything stamped before the
+        // current segment's start/resume tick.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        rec.on_key_event_at(0x41, KeyboardEventType::KeyDown, 100, &host, &settings);
+        rec.pause();
+        host.tick_ms = 10_000;
+        rec.resume(&host);
+        // Stale pre-pause delivery (flush timed out).
+        rec.on_key_event_at(0x52, KeyboardEventType::KeyDown, 110, &host, &settings);
+        assert_eq!(rec.command_count(), 2, "stale pre-pause event recorded");
+        // First real event after resume: DELAY measures from the
+        // resume tick (pause duration excluded), not from the
+        // pre-pause baseline.
+        rec.on_key_event_at(0x42, KeyboardEventType::KeyDown, 10_200, &host, &settings);
+        assert_eq!(rec.command_count(), 4);
+        assert_eq!(rec.commands()[2].lock().unwrap().describe()[1], "200");
+        // Stop, then a late delivery before the next start must not
+        // append to the finished list either.
+        let out = rec.stop();
+        assert_eq!(out.len(), 4);
+        rec.on_key_event_at(0x43, KeyboardEventType::KeyDown, 10_300, &host, &settings);
+        assert_eq!(rec.command_count(), 4, "post-stop event appended");
+        // Next session: the previous session's queued event (stamped
+        // before this start) must not pollute the new macro.
+        host.tick_ms = 20_000;
+        assert!(rec.start(&host));
+        rec.on_key_event_at(0x44, KeyboardEventType::KeyDown, 10_400, &host, &settings);
+        assert_eq!(rec.command_count(), 0, "previous-session event recorded");
+        rec.on_key_event_at(0x45, KeyboardEventType::KeyDown, 20_100, &host, &settings);
+        assert_eq!(rec.command_count(), 2); // delay 100 + key
+        assert_eq!(rec.commands()[0].lock().unwrap().describe()[1], "100");
     }
 
     #[test]
