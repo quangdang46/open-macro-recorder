@@ -183,8 +183,7 @@ impl LauncherStore {
                 // per-registry-value reads where one bad value never
                 // wipes its siblings.
                 let shadowed = match openrecorder_engine::read_store_text(&path) {
-                    Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
-                        .ok()
+                    Ok(text) => openrecorder_engine::parse_store_value(&text)
                         .map_or(true, |v| !v.is_object()),
                     Err(_) => true,
                 };
@@ -318,8 +317,7 @@ impl LauncherStore {
 ///     vice versa;
 ///   * unknown keys are ignored, exactly as serde did.
 fn parse_store_lenient(text: &str) -> LauncherStore {
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text)
-    else {
+    let Some(serde_json::Value::Object(map)) = openrecorder_engine::parse_store_value(text) else {
         return LauncherStore::default();
     };
     let mut store = LauncherStore::default();
@@ -620,6 +618,29 @@ mod tests {
         // Saving over the corrupt store preserves its bytes as .bak.
         LauncherStore::default().save_to(&corrupt).unwrap();
         assert_eq!(fs::read(dir.join("bad.json.bak")).unwrap(), b"{not json");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn salvage_truncated_launcher_store_keeps_entries() {
+        // Torn write missing the final `]}`: bindings and the
+        // minimized flag survive instead of resetting the store.
+        let dir =
+            std::env::temp_dir().join(format!("launcher-test-salvage-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        fs::write(
+            &path,
+            r#"{"Hotkeys":[{"Key":120,"Modifier":2,"Path":"a.mcr","Enabled":true}],"StartLauncherMinimized":false"#,
+        )
+        .unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert_eq!(store.entries.len(), 1);
+        assert_eq!(store.entries[0].path, "a.mcr");
+        assert!(!store.start_minimized);
+        // Still corrupt on disk: save preserves the original as .bak.
+        store.save_to(&path).unwrap();
+        assert!(dir.join("launcher.json.bak").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

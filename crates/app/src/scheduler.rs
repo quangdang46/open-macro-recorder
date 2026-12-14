@@ -526,8 +526,8 @@ impl ScheduledMacros {
         let Ok(text) = eng::read_store_text(&self.store_path) else {
             return;
         };
-        let entries = match serde_json::from_str::<serde_json::Value>(&text) {
-            Ok(serde_json::Value::Array(entries)) => entries,
+        let entries = match eng::parse_store_value(&text) {
+            Some(serde_json::Value::Array(entries)) => entries,
             _ => {
                 eprintln!(
                     "openrecorder: {} is not a JSON array of scheduled macros; \
@@ -997,7 +997,8 @@ impl ScheduledMacros {
     fn load_applied_markers(&self) -> std::collections::HashMap<String, String> {
         eng::read_store_text(&self.applied_markers_path())
             .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
+            .and_then(|t| eng::parse_store_value(&t))
+            .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default()
     }
 
@@ -2207,6 +2208,27 @@ mod tests {
         store.load();
         assert_eq!(store.all.len(), 1);
         assert_eq!(store.all[0].frequency, Frequency::Daily);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn salvage_truncated_schedule_keeps_entries() {
+        // Torn write missing the final `]`: intact entries load
+        // instead of the whole schedule being dropped.
+        let dir = tmpdir("salvage");
+        let path = dir.join("scheduled.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"[{"File":"x.mcr","Frequency":"Daily"}"#).unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 1);
+        assert_eq!(store.all[0].file, "x.mcr");
+        // Still corrupt on disk: save preserves the original as .bak.
+        store.save().unwrap();
+        assert_eq!(
+            fs::read(dir.join("scheduled.json.bak")).unwrap(),
+            br#"[{"File":"x.mcr","Frequency":"Daily"}"#
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

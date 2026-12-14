@@ -81,7 +81,8 @@ pub enum StoreShape {
 ///
 /// Loads are infallible: a truncated/hand-mangled store (missing
 /// closing brace, `NaN`, a sync-conflict splice) loads as
-/// defaults/empty, and the first save after that used to replace the
+/// defaults/empty — or, since [`parse_store_value`], salvages the
+/// intact fields — and the first save after that used to replace the
 /// file wholesale — destroying settings/schedules/credentials that
 /// were still mostly recoverable by hand, with no log line. When the
 /// existing file is non-empty but does not parse as the store's
@@ -140,6 +141,494 @@ pub fn preserve_corrupt_store(path: &Path, shape: StoreShape) {
     }
 }
 
+/// Parse a store document, salvaging minor syntax damage.
+///
+/// Strict parse first: a valid document returns exactly what
+/// `serde_json` produces (duplicate keys last-wins, unknown keys
+/// verbatim) and never goes through repair. Only when strict parsing
+/// fails — a torn write missing the final `}`/`]`, a trailing comma,
+/// a hand-edited `NaN`/`Infinity`/`1e999` in one field, an
+/// unterminated last string — is the text run through the bounded
+/// repair in [`repair_store_json`] and parsed again, so the intact
+/// fields survive and only the damaged field falls back to its
+/// default via the callers' per-field lenient probes. Repair never
+/// invents values (a damaged token becomes `null`, an incomplete
+/// member is dropped) and refuses ambiguous input (two concatenated
+/// documents, oversized or absurdly nested text), which keeps the old
+/// whole-document-defaults fallback. Note the file on disk is still
+/// corrupt after a salvaged load, so [`preserve_corrupt_store`]
+/// deliberately keeps using the STRICT parse: the first save still
+/// preserves the original bytes as `.bak`.
+pub fn parse_store_value(text: &str) -> Option<serde_json::Value> {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        return Some(value);
+    }
+    let repaired = repair_store_json(text)?;
+    serde_json::from_str::<serde_json::Value>(&repaired).ok()
+}
+
+/// Salvage bounds: stores are small config documents; anything bigger
+/// or deeper than this is not a hand-edit/torn-write accident worth
+/// guessing at, and the caps keep repair linear and stack-safe.
+const MAX_SALVAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SALVAGE_DEPTH: usize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    Object,
+    Array,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Object: expecting a member key (or the closing brace).
+    Key,
+    /// Object: key read, expecting `:`.
+    Colon,
+    /// Expecting a value (object member value or array element).
+    Value,
+    /// A member/element just completed; expecting `,` or the closer.
+    AfterValue,
+}
+
+struct Frame {
+    kind: FrameKind,
+    phase: Phase,
+    /// Output length to truncate back to in order to drop the current
+    /// incomplete member — just before its preceding comma, or just
+    /// after the opener for the first member.
+    member_start: usize,
+    member_started: bool,
+    has_member: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenPos {
+    Key,
+    Value,
+}
+
+/// Prepare to emit a string/scalar token (or, with `container`, an
+/// opening bracket): insert a missing `:`/`,` where the grammar
+/// position makes the intent unambiguous. `None` = ambiguous input
+/// (a second top-level document, a container where a key belongs) —
+/// salvage refuses rather than guess.
+fn prepare_token(
+    out: &mut Vec<u8>,
+    stack: &mut [Frame],
+    top_done: bool,
+    container: bool,
+) -> Option<TokenPos> {
+    let Some(top) = stack.last_mut() else {
+        // Top level: one document only. Anything after a completed
+        // top-level value is a sync splice of two documents — which
+        // one wins is not ours to guess.
+        return if top_done {
+            None
+        } else {
+            Some(TokenPos::Value)
+        };
+    };
+    match (top.kind, top.phase) {
+        (FrameKind::Object, Phase::Key) => {
+            if container {
+                None
+            } else {
+                top.member_started = true;
+                Some(TokenPos::Key)
+            }
+        }
+        (FrameKind::Object, Phase::Colon) => {
+            // Missing colon: `"key" value`.
+            out.push(b':');
+            top.phase = Phase::Value;
+            Some(TokenPos::Value)
+        }
+        (FrameKind::Object, Phase::Value) => Some(TokenPos::Value),
+        (FrameKind::Object, Phase::AfterValue) => {
+            // Missing comma: the next token starts a new member, so
+            // it must be a key.
+            if container {
+                None
+            } else {
+                top.member_start = out.len();
+                out.push(b',');
+                top.phase = Phase::Key;
+                top.member_started = true;
+                Some(TokenPos::Key)
+            }
+        }
+        (FrameKind::Array, Phase::Value) => {
+            top.member_started = true;
+            Some(TokenPos::Value)
+        }
+        (FrameKind::Array, Phase::AfterValue) => {
+            // Missing comma between elements.
+            top.member_start = out.len();
+            out.push(b',');
+            top.phase = Phase::Value;
+            top.member_started = true;
+            Some(TokenPos::Value)
+        }
+        (FrameKind::Array, Phase::Key | Phase::Colon) => None,
+    }
+}
+
+fn complete_value(stack: &mut [Frame], top_done: &mut bool) {
+    match stack.last_mut() {
+        Some(top) => {
+            top.phase = Phase::AfterValue;
+            top.has_member = true;
+        }
+        None => *top_done = true,
+    }
+}
+
+/// Close the innermost frame: drop an incomplete member (dangling
+/// key, missing value becomes `null`, kept trailing comma removed),
+/// emit the closer, and mark the parent member complete.
+fn close_frame(out: &mut Vec<u8>, stack: &mut Vec<Frame>, top_done: &mut bool) {
+    let Some(frame) = stack.pop() else {
+        return;
+    };
+    match (frame.kind, frame.phase) {
+        (FrameKind::Object, Phase::Value) => out.extend_from_slice(b"null"),
+        (FrameKind::Object, Phase::Key | Phase::Colon) => {
+            out.truncate(frame.member_start.min(out.len()))
+        }
+        (FrameKind::Array, Phase::Value) if !frame.member_started => {
+            out.truncate(frame.member_start.min(out.len()))
+        }
+        _ => {}
+    }
+    out.push(match frame.kind {
+        FrameKind::Object => b'}',
+        FrameKind::Array => b']',
+    });
+    complete_value(stack, top_done);
+}
+
+/// Strict JSON number grammar with a finite value. `1e999` matches
+/// the grammar but overflows `f64`, which is exactly why serde_json
+/// rejected the whole document; such a token salvages to `null`.
+fn is_finite_json_number(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    let mut i = 0;
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match bytes.get(i) {
+        Some(b'0') => i += 1,
+        Some(b'1'..=b'9') => {
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        _ => return false,
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    i == bytes.len() && token.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+/// Bounded syntax repair for [`parse_store_value`]. One linear scan
+/// tracking string/escape state and the bracket stack; see
+/// `parse_store_value` for the contract. Returns `None` for
+/// ambiguous/oversized input instead of guessing.
+fn repair_store_json(text: &str) -> Option<String> {
+    if text.len() > MAX_SALVAGE_BYTES {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() + 16);
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut top_done = false;
+    let mut in_string = false;
+    let mut string_pos = TokenPos::Value;
+    // Output length before a trailing incomplete escape (`\` or
+    // `\u12` at EOF): truncated away before the closing quote.
+    let mut incomplete_escape: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            match b {
+                b'"' => {
+                    out.push(b);
+                    in_string = false;
+                    match string_pos {
+                        TokenPos::Key => {
+                            if let Some(top) = stack.last_mut() {
+                                top.phase = Phase::Colon;
+                            }
+                        }
+                        TokenPos::Value => complete_value(&mut stack, &mut top_done),
+                    }
+                    i += 1;
+                }
+                b'\\' => {
+                    let Some(&next) = bytes.get(i + 1) else {
+                        incomplete_escape = Some(out.len());
+                        break;
+                    };
+                    match next {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                            out.push(b'\\');
+                            out.push(next);
+                            i += 2;
+                        }
+                        b'u' => {
+                            let hex = bytes.get(i + 2..i + 6);
+                            if hex.is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)) {
+                                out.extend_from_slice(&bytes[i..i + 6]);
+                                i += 6;
+                            } else if bytes[i + 2..].iter().all(u8::is_ascii_hexdigit) {
+                                // `\u12` torn at EOF.
+                                incomplete_escape = Some(out.len());
+                                break;
+                            } else {
+                                // Not an escape: keep the literal
+                                // backslash (`C:\users` hand-edit).
+                                out.extend_from_slice(b"\\\\u");
+                                i += 2;
+                            }
+                        }
+                        _ => {
+                            // Invalid escape (`\m` in a Windows path):
+                            // double the backslash so the literal
+                            // character survives.
+                            out.extend_from_slice(b"\\\\");
+                            if next < 0x20 {
+                                out.extend_from_slice(format!("\\u{next:04x}").as_bytes());
+                            } else {
+                                out.push(next);
+                            }
+                            i += 2;
+                        }
+                    }
+                }
+                0x00..=0x1f => {
+                    // Raw control character (hand-edited newline in a
+                    // string): escape it.
+                    match b {
+                        b'\n' => out.extend_from_slice(b"\\n"),
+                        b'\r' => out.extend_from_slice(b"\\r"),
+                        b'\t' => out.extend_from_slice(b"\\t"),
+                        _ => out.extend_from_slice(format!("\\u{b:04x}").as_bytes()),
+                    }
+                    i += 1;
+                }
+                _ => {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        match b {
+            // UTF-8 BOM outside a string (an editor re-save).
+            0xef if bytes.get(i + 1..i + 3) == Some(&[0xbb, 0xbf][..]) => {
+                i += 3;
+            }
+            b' ' | b'\t' | b'\n' | b'\r' => {
+                out.push(b);
+                i += 1;
+            }
+            b'{' | b'[' => {
+                prepare_token(&mut out, &mut stack, top_done, true)?;
+                if stack.len() >= MAX_SALVAGE_DEPTH {
+                    return None;
+                }
+                out.push(b);
+                stack.push(Frame {
+                    kind: if b == b'{' {
+                        FrameKind::Object
+                    } else {
+                        FrameKind::Array
+                    },
+                    phase: if b == b'{' { Phase::Key } else { Phase::Value },
+                    member_start: out.len(),
+                    member_started: false,
+                    has_member: false,
+                });
+                i += 1;
+            }
+            b'}' | b']' => {
+                let want = if b == b'}' {
+                    FrameKind::Object
+                } else {
+                    FrameKind::Array
+                };
+                // Mismatched closer (`{"a":[1,2}`): auto-close the
+                // intervening frames, then the matching one. A
+                // closer with no matching opener is stray — drop it.
+                if let Some(idx) = stack.iter().rposition(|f| f.kind == want) {
+                    while stack.len() > idx {
+                        close_frame(&mut out, &mut stack, &mut top_done);
+                    }
+                }
+                i += 1;
+            }
+            b',' => {
+                // Trailing comma (before a closer or EOF): drop it,
+                // the member it followed is already complete.
+                let next = bytes[i + 1..]
+                    .iter()
+                    .find(|c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r'));
+                if matches!(next, None | Some(b'}' | b']')) {
+                    i += 1;
+                    continue;
+                }
+                match stack.last_mut() {
+                    None => {} // stray top-level comma
+                    Some(top) if top.phase == Phase::AfterValue => {
+                        top.member_start = out.len();
+                        out.push(b',');
+                        top.phase = match top.kind {
+                            FrameKind::Object => Phase::Key,
+                            FrameKind::Array => Phase::Value,
+                        };
+                        top.member_started = false;
+                    }
+                    Some(top)
+                        if top.phase == Phase::Value
+                            && (top.kind == FrameKind::Object || !top.member_started) =>
+                    {
+                        // Empty slot: `{"a":,}` / `[1,,2]` — the
+                        // missing value defaults via `null`.
+                        out.extend_from_slice(b"null");
+                        top.has_member = true;
+                        top.member_start = out.len();
+                        out.push(b',');
+                        top.phase = match top.kind {
+                            FrameKind::Object => Phase::Key,
+                            FrameKind::Array => Phase::Value,
+                        };
+                        top.member_started = false;
+                    }
+                    Some(top)
+                        if top.kind == FrameKind::Object
+                            && matches!(top.phase, Phase::Key | Phase::Colon)
+                            && top.member_started =>
+                    {
+                        // Incomplete member before the comma
+                        // (`{"a","b":2}`): drop it, keep the rest.
+                        out.truncate(top.member_start.min(out.len()));
+                        if top.has_member {
+                            top.member_start = out.len();
+                            out.push(b',');
+                        }
+                        top.phase = Phase::Key;
+                        top.member_started = false;
+                    }
+                    Some(_) => {} // extra comma: drop
+                }
+                i += 1;
+            }
+            b':' => {
+                if let Some(top) = stack.last_mut() {
+                    if top.kind == FrameKind::Object && top.phase == Phase::Colon {
+                        out.push(b':');
+                        top.phase = Phase::Value;
+                    }
+                    // Stray colon elsewhere: drop.
+                }
+                i += 1;
+            }
+            b'"' => {
+                string_pos = prepare_token(&mut out, &mut stack, top_done, false)?;
+                out.push(b'"');
+                in_string = true;
+                i += 1;
+            }
+            _ => {
+                // Bare token: number, literal, or garbage word.
+                let start = i;
+                while i < bytes.len()
+                    && !matches!(
+                        bytes[i],
+                        b' ' | b'\t'
+                            | b'\n'
+                            | b'\r'
+                            | b','
+                            | b'{'
+                            | b'}'
+                            | b'['
+                            | b']'
+                            | b':'
+                            | b'"'
+                    )
+                {
+                    i += 1;
+                }
+                let token = &text[start..i];
+                match prepare_token(&mut out, &mut stack, top_done, false)? {
+                    TokenPos::Key => {
+                        // Unquoted key (`{PlaybackSpeed: 9}`).
+                        out.extend_from_slice(serde_json::to_string(token).ok()?.as_bytes());
+                        if let Some(top) = stack.last_mut() {
+                            top.phase = Phase::Colon;
+                        }
+                    }
+                    TokenPos::Value => {
+                        if matches!(token, "true" | "false" | "null")
+                            || is_finite_json_number(token)
+                        {
+                            out.extend_from_slice(token.as_bytes());
+                        } else {
+                            // `NaN`/`Infinity`/`1e999`, a torn literal
+                            // (`tru`), or a garbage word: this field
+                            // defaults, siblings survive.
+                            out.extend_from_slice(b"null");
+                        }
+                        complete_value(&mut stack, &mut top_done);
+                    }
+                }
+            }
+        }
+    }
+    if in_string {
+        if let Some(cut) = incomplete_escape {
+            out.truncate(cut.min(out.len()));
+        }
+        out.push(b'"');
+        match string_pos {
+            TokenPos::Key => {
+                if let Some(top) = stack.last_mut() {
+                    top.phase = Phase::Colon;
+                }
+            }
+            TokenPos::Value => complete_value(&mut stack, &mut top_done),
+        }
+    }
+    while !stack.is_empty() {
+        close_frame(&mut out, &mut stack, &mut top_done);
+    }
+    if out.iter().all(u8::is_ascii_whitespace) {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
 /// `<config>/OpenMacroRecorder` — `BaseDirs::config_dir()` maps to
 /// `%AppData%` (Roaming) on Windows, `~/Library/Application Support` on
 /// macOS and `$XDG_CONFIG_HOME`/`~/.config` on Linux, matching
@@ -177,10 +666,7 @@ pub fn load_settings() -> Settings {
             // discards the whole document, so it must not trigger import.
             #[cfg(windows)]
             let registry_shadowed = match read_store_text(&path) {
-                Ok(text) => !matches!(
-                    serde_json::from_str::<serde_json::Value>(&text),
-                    Ok(serde_json::Value::Object(_))
-                ),
+                Ok(text) => !matches!(parse_store_value(&text), Some(serde_json::Value::Object(_))),
                 Err(_) => true,
             };
             #[cfg(windows)]
@@ -240,7 +726,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
 /// top level still yields pure defaults, matching the old corrupt-file
 /// fallback.
 fn parse_settings_lenient(text: &str) -> Settings {
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text) else {
+    let Some(serde_json::Value::Object(map)) = parse_store_value(text) else {
         return Settings::default();
     };
     let mut clean = serde_json::Map::with_capacity(map.len());
@@ -283,7 +769,7 @@ fn stored_window_origin(value: Option<i32>) -> i32 {
 /// branch as any other stored value. Other negatives pass through raw
 /// and clamp downstream identically.
 fn normalize_stored_window_origin(text: &str, settings: &mut Settings) {
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text) else {
+    let Some(serde_json::Value::Object(map)) = parse_store_value(text) else {
         return;
     };
     for (key, slot) in [
@@ -667,8 +1153,8 @@ fn read_settings_document(path: &Path) -> SettingsDocument {
     let Ok(text) = read_store_text(path) else {
         return SettingsDocument::new();
     };
-    match serde_json::from_str::<serde_json::Value>(&text) {
-        Ok(serde_json::Value::Object(map)) => map,
+    match parse_store_value(&text) {
+        Some(serde_json::Value::Object(map)) => map,
         _ => SettingsDocument::new(),
     }
 }
@@ -916,9 +1402,7 @@ pub fn load_recent_files() -> Vec<String> {
             // `load_recent_files_from` can actually recover.
             #[cfg(windows)]
             let registry_shadowed = match read_store_text(&path) {
-                Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .map_or(true, |v| !v.is_array()),
+                Ok(text) => parse_store_value(&text).map_or(true, |v| !v.is_array()),
                 Err(_) => true,
             };
             #[cfg(windows)]
@@ -944,8 +1428,7 @@ pub fn load_recent_files_from(path: &Path) -> Vec<String> {
     // entire list (`unwrap_or_default` -> empty). Keep the string
     // elements instead — the same blast-radius fix as
     // `parse_settings_lenient` (w10-settings-lenient-siblings-ftx).
-    let mut files: Vec<String> = serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
+    let mut files: Vec<String> = parse_store_value(&text)
         .and_then(|v| v.as_array().cloned())
         .map(|arr| {
             arr.into_iter()
@@ -1080,9 +1563,7 @@ pub fn load_license() -> LicenseRecord {
             // `load_license_from`/`parse_record_lenient` can't recover.
             #[cfg(windows)]
             let registry_shadowed = match read_store_text(&path) {
-                Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .map_or(true, |v| !v.is_object()),
+                Ok(text) => parse_store_value(&text).map_or(true, |v| !v.is_object()),
                 Err(_) => true,
             };
             #[cfg(windows)]
@@ -1117,7 +1598,7 @@ pub fn parse_record_lenient<T>(text: &str) -> T
 where
     T: serde::de::DeserializeOwned + Default,
 {
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text) else {
+    let Some(serde_json::Value::Object(map)) = parse_store_value(text) else {
         return T::default();
     };
     let mut clean = serde_json::Map::with_capacity(map.len());
@@ -1587,6 +2068,118 @@ mod tests {
             fs::read(path.with_file_name("data.json.bak")).unwrap(),
             b"{\"Email\": \"a@b.c\", \"Code\": \"XYZ"
         );
+    }
+
+    #[test]
+    fn salvage_truncated_settings_keeps_good_fields() {
+        // Missing final `}` (torn write / sync splice): the fields
+        // that are intact must survive instead of the whole document
+        // resetting to defaults.
+        let path = temp_file("salvage-truncated");
+        fs::write(&path, b"{\"PlaybackSpeed\": 9, \"NumberOfPlaybacks\": 7").unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 9);
+        assert_eq!(loaded.number_of_playbacks, 7);
+
+        // Truncated mid-member: dangling key, and key+colon with no
+        // value — the incomplete member drops, siblings survive.
+        fs::write(&path, b"{\"PlaybackSpeed\": 8, \"NumberOfPlay").unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 8);
+        assert_eq!(loaded.number_of_playbacks, 1);
+
+        fs::write(&path, b"{\"PlaybackSpeed\": 8, \"NumberOfPlaybacks\":").unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 8);
+        assert_eq!(loaded.number_of_playbacks, 1);
+
+        // Unterminated string in the last field (license): earlier
+        // fields survive and the partial string is kept as-is.
+        let path = temp_file("salvage-unterminated-string");
+        fs::write(&path, b"{\"Email\": \"a@b.c\", \"Code\": \"XYZ").unwrap();
+        let record = load_license_from(&path);
+        assert_eq!(record.email, "a@b.c");
+        assert_eq!(record.code, "XYZ");
+    }
+
+    #[test]
+    fn salvage_bad_number_token_only_kills_that_field() {
+        // `NaN`/`Infinity`/`1e999` are not JSON numbers: serde_json
+        // rejects the WHOLE document, so one bad field used to reset
+        // every setting. Only the bad field may fall back.
+        let path = temp_file("salvage-nan");
+        for bad in ["NaN", "Infinity", "-Infinity", "1e999", "-1e999"] {
+            fs::write(
+                &path,
+                format!("{{\"PlaybackSpeed\": {bad}, \"NumberOfPlaybacks\": 7}}"),
+            )
+            .unwrap();
+            let loaded = load_settings_from(&path);
+            assert_eq!(loaded.playback_speed, 5, "bad token {bad}");
+            assert_eq!(loaded.number_of_playbacks, 7, "bad token {bad}");
+        }
+
+        // The same words INSIDE a string are data, not tokens: a
+        // trailing comma forces the salvage path and the strings
+        // must come through verbatim.
+        let path = temp_file("salvage-nan-in-string");
+        fs::write(&path, b"{\"Email\": \"NaN\", \"Code\": \"Infinity\",}").unwrap();
+        let record = load_license_from(&path);
+        assert_eq!(record.email, "NaN");
+        assert_eq!(record.code, "Infinity");
+    }
+
+    #[test]
+    fn salvage_trailing_comma_and_truncated_array() {
+        let path = temp_file("salvage-trailing-comma");
+        fs::write(&path, b"{\"PlaybackSpeed\": 9,}").unwrap();
+        assert_eq!(load_settings_from(&path).playback_speed, 9);
+
+        let path = temp_file("salvage-recent");
+        fs::write(&path, b"[\"/a.mcr\", \"/b.mcr\",]").unwrap();
+        assert_eq!(load_recent_files_from(&path), ["/a.mcr", "/b.mcr"]);
+        // Truncated array (missing `]`).
+        fs::write(&path, b"[\"/a.mcr\", \"/b.mcr\"").unwrap();
+        assert_eq!(load_recent_files_from(&path), ["/a.mcr", "/b.mcr"]);
+    }
+
+    #[test]
+    fn salvage_leaves_valid_and_garbage_unchanged() {
+        // Valid document: exact values, duplicate keys keep serde's
+        // last-wins semantics (no salvage involved).
+        let path = temp_file("salvage-valid");
+        fs::write(&path, b"{\"PlaybackSpeed\": 9, \"PlaybackSpeed\": 3}").unwrap();
+        assert_eq!(load_settings_from(&path).playback_speed, 3);
+
+        // Pure garbage still defaults.
+        fs::write(&path, b"{ not json !!!").unwrap();
+        assert_eq!(load_settings_from(&path).playback_speed, 5);
+
+        // Two concatenated documents are ambiguous (sync splice):
+        // do not guess which one wins.
+        fs::write(&path, b"{\"PlaybackSpeed\": 9}{\"PlaybackSpeed\": 1}").unwrap();
+        assert_eq!(load_settings_from(&path).playback_speed, 5);
+    }
+
+    #[test]
+    fn salvageable_store_still_preserved_as_bak_on_save() {
+        // Salvageable is not valid: the on-disk bytes are still
+        // corrupt, so the first save must preserve them as `.bak`
+        // exactly like an unsalvageable store.
+        let path = temp_file("salvage-bak");
+        let original = b"{\"ForeignKey\": \"keep\", \"PlaybackSpeed\": 9";
+        fs::write(&path, original).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 9);
+        save_settings_to(&path, &loaded).unwrap();
+        // The per-key merge also reads through salvage: a foreign
+        // key in the truncated document is not dropped on save.
+        assert!(fs::read_to_string(&path).unwrap().contains("ForeignKey"));
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            original
+        );
+        assert_eq!(load_settings_from(&path).playback_speed, 9);
     }
 
     #[test]
