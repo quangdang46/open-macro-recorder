@@ -161,7 +161,7 @@ pub enum RecordStartOutcome {
 
 /// What [`RecorderApp::last_record_merge`] reports — the undo payload the
 /// `UndoEngine.LogAction` would have stored.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RecordMergeInfo {
     pub undo_index: usize,
     pub undo_description: String,
@@ -174,6 +174,25 @@ pub struct RecordMergeInfo {
     /// (`item.ToString() + "\n"` per command), adopted by the document
     /// state for undo/redo.
     pub undo_payload: String,
+    /// Post-merge collection snapshot — the document adopt must use
+    /// THIS, not the live collection: a second session can finish
+    /// before the shell tick drains the first merge, and adopting
+    /// the live (already re-merged) collection for the first entry
+    /// would apply the second session's commands twice.
+    pub merged: Vec<SharedCommand>,
+}
+
+impl std::fmt::Debug for RecordMergeInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordMergeInfo")
+            .field("undo_index", &self.undo_index)
+            .field("undo_description", &self.undo_description)
+            .field("recorded_count", &self.recorded_count)
+            .field("mode", &self.mode)
+            .field("undo_payload", &self.undo_payload)
+            .field("merged_len", &self.merged.len())
+            .finish()
+    }
 }
 
 /// Snapshot of a finished playback for the UI's "select last played"
@@ -469,7 +488,13 @@ pub(crate) struct Inner {
     /// runs `finish_playback` first, so a strip close racing the worker's
     /// `Finished` event can't run the tail twice. Reset by `start_playback`.
     playback_tail_done: AtomicBool,
-    last_record_merge: Mutex<Option<RecordMergeInfo>>,
+    /// Finished-session merges in finish order. A queue (not a
+    /// single slot) for the same reason as `last_playback_result`:
+    /// a second session can finish before the shell tick drains the
+    /// first merge, and overwriting it would lose that session's
+    /// undo entry. `begin_recording_core` must NOT clear unhandled
+    /// merges or their undo entries would be lost.
+    last_record_merge: Mutex<Vec<RecordMergeInfo>>,
     /// Finished-run results in latch order. A queue (not a single slot)
     /// because a fast restart can begin before the shell tick drains the
     /// previous finish — C# can't interleave (UI-thread `FormClosing`),
@@ -1677,14 +1702,6 @@ impl Inner {
             .map(|cmd| cmd.lock().unwrap_or_else(|e| e.into_inner()).to_line())
             .map(|line| format!("{line}\n"))
             .collect::<String>();
-        *lock(&self.last_record_merge) = Some(RecordMergeInfo {
-            undo_index: outcome.undo_index,
-            undo_description: outcome.undo_description,
-            recorded_count: recorded_len,
-            mode,
-            undo_payload,
-        });
-
         // Merge into the live collection — mirrors the specified
         // `BulkAddCommands(_cmdCollection, RecordAt)` call, which is an
         // INSERT at `RecordAt` for every mode: -1/Items.Count append at
@@ -1721,6 +1738,20 @@ impl Inner {
                 });
             }
         }
+
+        // Latch the merge AFTER the collection mutation, with a
+        // snapshot of the result — the shell tick can interleave on
+        // the UI thread while this finish runs on a hotkey thread,
+        // and it must never adopt a pre-merge collection.
+        let merged = self.with_collection(|c| c.commands().to_vec());
+        lock(&self.last_record_merge).push(RecordMergeInfo {
+            undo_index: outcome.undo_index,
+            undo_description: outcome.undo_description,
+            recorded_count: recorded_len,
+            mode,
+            undo_payload,
+            merged,
+        });
 
         lock(&self.record_state).paused = false;
         // Specified RecordForm_FormClosing order: `BulkAddCommands`
@@ -2379,7 +2410,7 @@ impl RecorderApp {
             playback_strip_dismissed: AtomicBool::new(false),
             pending_playback_finish: AtomicBool::new(false),
             playback_tail_done: AtomicBool::new(false),
-            last_record_merge: Mutex::new(None),
+            last_record_merge: Mutex::new(Vec::new()),
             last_playback_result: Mutex::new(Vec::new()),
             playback_generation: AtomicU64::new(0),
             playback_result_generation: AtomicU64::new(0),
@@ -2613,14 +2644,29 @@ impl RecorderApp {
             .unwrap_or(false)
     }
 
-    pub fn last_record_merge(&self) -> Option<RecordMergeInfo> {
-        lock(&self.inner.last_record_merge).clone()
+    /// Merge mode of the live recording session, `None` when idle —
+    /// the shell needs it to tell a Replace session (recorder
+    /// collection intentionally cleared at start, document stale)
+    /// from Append/InsertAtCursor (collection mirrors the document).
+    pub fn recording_mode(&self) -> Option<RecordMergeMode> {
+        if self.inner.is_recording() {
+            Some(*lock(&self.inner.record_mode))
+        } else {
+            None
+        }
     }
 
-    /// Take-and-clear — the UI polls this once per finished recording to
-    /// adopt the merge into the document state exactly once.
-    pub fn take_last_record_merge(&self) -> Option<RecordMergeInfo> {
-        lock(&self.inner.last_record_merge).take()
+    /// Latest latched merge — tests/back-compat view; the shell tick
+    /// drains the whole queue via [`RecorderApp::take_record_merges`].
+    pub fn last_record_merge(&self) -> Option<RecordMergeInfo> {
+        lock(&self.inner.last_record_merge).last().cloned()
+    }
+
+    /// Drain every latched record merge in finish order — the shell
+    /// tick adopts each into the document (dirty + one undo entry
+    /// per session), mirroring [`RecorderApp::take_playback_results`].
+    pub fn take_record_merges(&self) -> Vec<RecordMergeInfo> {
+        std::mem::take(&mut *lock(&self.inner.last_record_merge))
     }
 
     /// Latest latched finish — tests/back-compat view; the shell tick
@@ -2631,7 +2677,7 @@ impl RecorderApp {
 
     /// Drain every latched finish in order — each is handled exactly
     /// once by the shell tick (take-and-clear like
-    /// `take_last_record_merge`).
+    /// `take_record_merges`).
     pub fn take_playback_results(&self) -> Vec<PlaybackResult> {
         std::mem::take(&mut *lock(&self.inner.last_playback_result))
     }
@@ -3062,6 +3108,41 @@ mod tests {
         // append point, not 0.
         assert_eq!(merge.undo_index, 2);
         assert_eq!(merge.recorded_count, 2);
+    }
+
+    #[test]
+    fn two_record_finishes_before_one_tick_queue_both_merges() {
+        // Residual #6: `last_record_merge` was a single slot — a
+        // second session finishing before the shell tick drained the
+        // first merge overwrote it, losing the first session's undo
+        // entry (playback results already queue for the same reason:
+        // hotkey callbacks can restart inside a finish, C# couldn't
+        // interleave on its UI thread).
+        let (app, _host) = test_app();
+        assert_eq!(app.record_start_replace(), RecordStartOutcome::Started);
+        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app.record_key_event(0x41, KeyboardEventType::KeyUp);
+        app.record_stop_from_strip();
+        // No tick drains the first merge before session two finishes.
+        assert_eq!(app.record_append(), RecordStartOutcome::Started);
+        app.record_key_event(0x42, KeyboardEventType::KeyDown);
+        app.record_key_event(0x42, KeyboardEventType::KeyUp);
+        app.record_stop_from_strip();
+
+        let merges = app.take_record_merges();
+        assert_eq!(merges.len(), 2, "both sessions' undo entries survive");
+        assert_eq!(merges[0].mode, RecordMergeMode::Replace);
+        assert_eq!(merges[0].undo_index, 0);
+        assert_eq!(merges[0].recorded_count, 2);
+        // First snapshot is the collection as session one left it —
+        // adopting the live collection here would double-apply
+        // session two.
+        assert_eq!(merges[0].merged.len(), 2);
+        assert_eq!(merges[1].mode, RecordMergeMode::Append);
+        assert_eq!(merges[1].undo_index, 2);
+        assert_eq!(merges[1].recorded_count, 2);
+        assert_eq!(merges[1].merged.len(), 4);
+        assert!(app.take_record_merges().is_empty());
     }
 
     #[test]

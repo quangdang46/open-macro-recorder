@@ -262,13 +262,53 @@ fn sync_settings(ctx: &ShellCtx) {
     }
 }
 
+/// Edit-dialog close sync: mirror the document into the recorder
+/// collection (see [`post_edit_dialog`]) — EXCEPT during a Replace
+/// recording. Insert dialogs never suspend the main hotkeys
+/// (parity), so RECORD can start a Replace session while one is
+/// open: the recorder collection is cleared at start (`Items.Clear()`)
+/// but the document still holds the pre-record macro, and copying
+/// it back on dialog OK/Cancel would resurrect the old macro under
+/// the new recording (Replace silently becomes append, undo index
+/// wrong). The document adopt at finish overwrites the stale
+/// document with the merged collection, pending insert row
+/// included — the same fate the row meets in C#, where `Record`
+/// clears the one shared `Items` list. Append/InsertAtCursor
+/// sessions mirror the document, so their sync still lands (the
+/// inserted row joins the merge base). Mid-record `LoadFile`
+/// (W9-N1) does not come through here — it syncs directly and
+/// still repopulates the merge base.
+fn sync_recorder_collection_after_edit_dialog(
+    state: &Rc<RefCell<AppState>>,
+    recorder: &RecorderApp,
+) {
+    if recorder.recording_mode() == Some(eng::RecordMergeMode::Replace) {
+        return;
+    }
+    sync_recorder_collection(state, recorder);
+}
+
 /// Post-dialog bookkeeping shared by every edit outcome: mirror the
 /// collection into the recorder and request a window refresh.
 fn post_dialog(ctx: &ShellCtx) {
+    post_dialog_inner(ctx, false);
+}
+
+/// [`post_dialog`] for edit/insert dialog closes (`finish_edit` /
+/// `finish_edit3`) and the menu-outcome panic recovery.
+fn post_edit_dialog(ctx: &ShellCtx) {
+    post_dialog_inner(ctx, true);
+}
+
+fn post_dialog_inner(ctx: &ShellCtx, edit_dialog: bool) {
     // `WinApi.ShowMacroRecorder` on `FormClosing` — any edit-dialog
     // close restores a main window hidden by F3 or a capture picker.
     ctx.recorder.set_dialog_main_hidden(false);
-    sync_recorder_collection(&ctx.state, &ctx.recorder);
+    if edit_dialog {
+        sync_recorder_collection_after_edit_dialog(&ctx.state, &ctx.recorder);
+    } else {
+        sync_recorder_collection(&ctx.state, &ctx.recorder);
+    }
     sync_settings(ctx);
     // A dialog close may have applied an in-place command mutation
     // (edit OK, bulk delay/coord apply) — the `Arc` fingerprint can't
@@ -1900,7 +1940,7 @@ fn finish_edit(ctx: &ShellCtx, dialog_id: u64, outcome: DialogOutcome) {
             }
         }
     }
-    post_dialog(ctx);
+    post_edit_dialog(ctx);
 }
 
 /// `on_closed` for the batch-3 openers — `Confirmed` first swaps in the
@@ -1938,7 +1978,7 @@ fn finish_edit3(
             }
         }
     }
-    post_dialog(ctx);
+    post_edit_dialog(ctx);
 }
 
 /// `Rc<dyn Fn(DialogOutcome)>` shared by the batch-2 chrome wiring.
@@ -4764,7 +4804,7 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) 
             owner_disable_reset(ctx);
             ctx.recorder.cancel_record_start();
             resume_main_hotkeys(ctx);
-            post_dialog(ctx);
+            post_edit_dialog(ctx);
         }));
         std::panic::resume_unwind(payload);
     }
@@ -5731,6 +5771,90 @@ pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Residual #4: insert dialogs never suspend the main hotkeys
+    /// (parity), so the RECORD hotkey can start a Replace session
+    /// while one is open. The recorder collection is cleared at
+    /// start, but the document still holds the pre-record macro —
+    /// the dialog's OK/Cancel close sync used to copy that stale
+    /// document back over the cleared collection, turning Replace
+    /// into append (old macro resurrected under the new recording).
+    #[test]
+    fn edit_dialog_sync_during_replace_recording_keeps_cleared_collection() {
+        use openrecorder_engine::backends::MockHost;
+        use openrecorder_engine::commands::input::DelayCommand;
+        use openrecorder_engine::host::PlatformHost;
+        use openrecorder_engine::KeyboardEventType;
+        use std::sync::Mutex;
+
+        fn delay(ms: i32) -> SharedCommand {
+            Arc::new(Mutex::new(DelayCommand {
+                pause_in_milliseconds: ms,
+                randomize: false,
+                randomize_milliseconds: 0,
+            }))
+        }
+        fn recorder() -> RecorderApp {
+            let mut host = MockHost::new();
+            host.hotkey_registration_ok = true;
+            host.watch_supported = true;
+            let host: Arc<dyn PlatformHost> = Arc::new(host);
+            RecorderApp::with_host(host, eng::Settings::default())
+        }
+
+        // Document + recorder both hold the old macro; an insert
+        // dialog is open over it.
+        let state = Rc::new(RefCell::new(AppState::new()));
+        state.borrow_mut().collection_mut().add(delay(1));
+        state.borrow_mut().collection_mut().add(delay(2));
+        let app = recorder();
+        sync_recorder_collection(&state, &app);
+        assert_eq!(app.command_count(), 2);
+
+        // RECORD hotkey (Replace) + overwrite confirm: collection
+        // cleared, document untouched (still showing the old macro
+        // behind the insert dialog).
+        assert_eq!(
+            app.record_start_replace(),
+            crate::record_play::RecordStartOutcome::AwaitingConfirmation
+        );
+        assert_eq!(
+            app.confirm_record_start(),
+            crate::record_play::RecordStartOutcome::Started
+        );
+        assert_eq!(app.command_count(), 0);
+
+        // Dialog OK/Cancel close: must NOT resurrect the old macro
+        // into the live Replace session.
+        sync_recorder_collection_after_edit_dialog(&state, &app);
+        assert_eq!(app.command_count(), 0, "stale document overwrote Replace");
+
+        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app.record_key_event(0x41, KeyboardEventType::KeyUp);
+        app.record_stop_from_strip();
+        // Only the recorded commands — Replace stayed Replace.
+        assert_eq!(app.command_count(), 2);
+
+        // Control: Append session — the collection mirrors the
+        // document, so the dialog sync still lands (the inserted
+        // row joins the merge base, like C# `Items`).
+        let app = recorder();
+        sync_recorder_collection(&state, &app);
+        assert_eq!(
+            app.record_append(),
+            crate::record_play::RecordStartOutcome::Started
+        );
+        state.borrow_mut().collection_mut().add(delay(3));
+        sync_recorder_collection_after_edit_dialog(&state, &app);
+        assert_eq!(app.command_count(), 3);
+        app.record_stop_from_strip();
+        assert_eq!(app.command_count(), 3);
+
+        // Control: idle — plain sync, unchanged dialog flow.
+        let app = recorder();
+        sync_recorder_collection_after_edit_dialog(&state, &app);
+        assert_eq!(app.command_count(), 3);
+    }
 
     /// Help/About/license audit: external links (Help contents,
     /// Online support, purchase, upgrade, pricing) used unchecked

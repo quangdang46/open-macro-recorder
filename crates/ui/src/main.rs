@@ -1906,18 +1906,23 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
 
                 // Recording-finished edge: `RecorderApp` merged into its own
                 // collection (`BulkAddCommands` inside `RecordForm`);
-                // adopt the result into the document state — dirty flag and
-                // the `AddCommands` undo entry, verbatim. Take-and-clear so
-                // each finished recording applies exactly once.
-                if let Some(info) = recorder.take_last_record_merge() {
-                    let merged = recorder.with_collection(|c| c.commands().to_vec());
-                    state.borrow_mut().adopt_recording(
-                        merged,
-                        info.undo_index,
-                        info.undo_payload,
-                        info.mode,
-                        info.recorded_count,
-                    );
+                // adopt each result into the document state — dirty flag and
+                // the `AddCommands` undo entry, verbatim. Merges queue in
+                // finish order (a fast restart can finish a second session
+                // before this tick) and each carries its own post-merge
+                // snapshot, so adopting in order applies every session's
+                // undo entry exactly once.
+                let merges = recorder.take_record_merges();
+                if !merges.is_empty() {
+                    for info in merges {
+                        state.borrow_mut().adopt_recording(
+                            info.merged,
+                            info.undo_index,
+                            info.undo_payload,
+                            info.mode,
+                            info.recorded_count,
+                        );
+                    }
                     rows_stale.set(true);
                     refresh.set(true);
                 }
