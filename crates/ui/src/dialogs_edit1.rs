@@ -241,11 +241,18 @@ pub(crate) fn parse_updown_decimal(text: &str) -> Option<f64> {
     if t.find('.').is_some_and(|d| t[d..].contains(',')) {
         return None;
     }
+    // `decimal.Parse` throws OverflowException past decimal.MaxValue
+    // (79228162514264337593543950335 ≈ 7.9e28) and WinForms keeps the
+    // old Value; reject like other invalid text instead of letting
+    // f64 infinity (or a finite-but-huge value) silently clamp to the
+    // field Maximum on commit.
+    const DECIMAL_MAX: f64 = 7.922_816_251_426_434e28;
     t.chars()
         .filter(|&c| c != ',')
         .collect::<String>()
         .parse::<f64>()
         .ok()
+        .filter(|v| v.is_finite() && v.abs() <= DECIMAL_MAX)
 }
 
 /// the desktop UI NumericUpDown can never hold invalid text; the free-text
@@ -1997,6 +2004,27 @@ mod tests {
         assert_eq!(cmd.mouse_x, 10_000);
 
         draft.x_text = "abc".to_string();
+        assert_eq!(draft.apply(&mut cmd), Err(DialogReject::InvalidNumber("X")));
+    }
+
+    #[test]
+    fn updown_decimal_overflow_rejects_instead_of_clamping_to_max() {
+        // `decimal.Parse` throws OverflowException past
+        // decimal.MaxValue (~7.9e28); WinForms keeps the old Value.
+        // The free-text port must reject like other invalid text —
+        // NOT parse to f64 infinity and silently clamp to the field
+        // Maximum (typing 400 digits set X=10000 before this fix).
+        assert_eq!(parse_updown_decimal(&"9".repeat(400)), None);
+        assert_eq!(parse_updown_decimal(&format!("-{}", "9".repeat(400))), None);
+        // Finite in f64 but past decimal.MaxValue: same overflow.
+        assert_eq!(parse_updown_decimal("100000000000000000000000000000"), None);
+        // At/under decimal.MaxValue still parses (then clamps).
+        assert!(parse_updown_decimal("79228162514264337593543950335").is_some());
+        assert_eq!(parse_updown_decimal("1,234.5"), Some(1234.5));
+
+        let mut cmd = MouseCommand::default();
+        let mut draft = MouseDraft::load(&cmd).unwrap();
+        draft.x_text = "9".repeat(400);
         assert_eq!(draft.apply(&mut cmd), Err(DialogReject::InvalidNumber("X")));
     }
 
