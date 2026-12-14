@@ -1544,6 +1544,11 @@ impl Inner {
         // SpyMode (visibility computed by `record_strip_visible`).
         self.main_window_visible.store(false, Ordering::SeqCst);
         self.set_status("Recording…");
+        // A queued overwrite confirmation from an earlier Replace
+        // request is stale now that a session started another way —
+        // letting its dialog pop mid-recording would record the
+        // dialog's own clicks (the confirm path already took it).
+        lock(&self.pending_record_confirm).take();
         RecordStartOutcome::Started
     }
 
@@ -1555,6 +1560,14 @@ impl Inner {
     }
 
     fn finish_recording_trimmed(&self, trim: StopTrim) {
+        // Strip Stop while the tap is still installing: the hotkey
+        // dispatch guard (AL17) doesn't cover the strip buttons, and
+        // entering here would block on `record_lifecycle` until the
+        // start completes, then finish the newborn session. No-op
+        // like the guarded hotkey path.
+        if self.record_start_in_progress() {
+            return;
+        }
         // Panic recovery: a fault in the fallible tail must not strand
         // `main_window_visible` false — see `with_main_window_recovery`.
         self.with_main_window_recovery(|| self.finish_recording_trimmed_inner(trim));
@@ -1572,6 +1585,14 @@ impl Inner {
         // while already-queued events still drain through the trusted
         // feed and reach the trim below (they were "recorded" before
         // `UninstallHooks` in C# too).
+        // Paused stop: the accepting gate was closed, so the abort
+        // chord / strip Stop click never entered the command list —
+        // trimming would eat the last genuine command instead of the
+        // (absent) trigger event. Capture before `mark_stopped`.
+        let was_paused = lock(&self.recorder)
+            .as_ref()
+            .map(|r| r.is_paused())
+            .unwrap_or(false);
         if let Some(rec) = lock(&self.recorder).as_mut() {
             rec.mark_stopped();
         }
@@ -1586,9 +1607,13 @@ impl Inner {
             tap.stop();
         }
         // The C# trims AFTER uninstalling the hooks — mirror that order.
-        match trim {
-            StopTrim::KeyEvent => self.trim_last_key_event(),
-            StopTrim::MouseClicks => self.trim_last_mouse_clicks(),
+        // Skipped when paused (see `was_paused` above): no trigger
+        // event was recorded, so there is nothing to trim.
+        if !was_paused {
+            match trim {
+                StopTrim::KeyEvent => self.trim_last_key_event(),
+                StopTrim::MouseClicks => self.trim_last_mouse_clicks(),
+            }
         }
         let recorded = {
             let mut slot = lock(&self.recorder);
@@ -1702,6 +1727,13 @@ impl Inner {
     }
 
     fn record_pause_toggle(&self, hotkey_path: bool) {
+        // Strip Pause during tap install — same AL17 guard as
+        // `finish_recording_trimmed` (the strip bypasses hotkey
+        // dispatch); no-op instead of blocking on the lifecycle mutex
+        // and pausing the newborn session.
+        if self.record_start_in_progress() {
+            return;
+        }
         // Same lifecycle mutex as start/finish — two toggles (hotkey +
         // strip button) racing could double-pause or pause mid-teardown.
         let _lifecycle = lock(&self.record_lifecycle);
@@ -3168,6 +3200,75 @@ mod tests {
         assert!(app2.record_state().paused);
         app2.record_stop_from_hotkey();
         assert!(!app2.is_recording());
+    }
+
+    #[test]
+    fn stop_while_paused_keeps_last_recorded_commands() {
+        // Abort hotkey while paused: the gate is closed, so the abort
+        // chord never entered the list — the finish trim must not eat
+        // the last genuine key event instead.
+        let (app, _host) = test_app();
+        app.record_start_replace();
+        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app.record_key_event(0x42, KeyboardEventType::KeyDown);
+        app.record_key_event(0x42, KeyboardEventType::KeyUp);
+        app.record_strip_pause_toggle();
+        assert!(app.record_state().paused);
+        app.record_stop_from_hotkey();
+        assert!(!app.is_recording());
+        assert_eq!(app.command_count(), 3);
+
+        // Strip Stop while paused: same for the mouse-click trim —
+        // the stop click was gated off, the recorded click pair stays.
+        let (app, _host) = test_app();
+        app.record_start_replace();
+        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app.record_mouse_button(5, 5, MouseEventCodes::LeftButtonDown);
+        app.record_mouse_button(5, 5, MouseEventCodes::LeftButtonUp);
+        app.record_pause_toggle_hotkey();
+        assert!(app.record_state().paused);
+        app.record_stop_from_strip();
+        assert!(!app.is_recording());
+        assert_eq!(app.command_count(), 3);
+    }
+
+    #[test]
+    fn pending_overwrite_confirm_cleared_when_recording_starts() {
+        // A queued overwrite prompt must not survive into a session
+        // started another way — the dialog would pop mid-recording /
+        // mid-playback and its own clicks would be recorded.
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| c.add(delay_cmd(10)));
+        assert_eq!(
+            app.record_start_replace(),
+            RecordStartOutcome::AwaitingConfirmation
+        );
+        assert!(app.has_pending_record_confirm());
+        assert_eq!(app.record_append(), RecordStartOutcome::Started);
+        assert!(!app.has_pending_record_confirm());
+        app.record_stop_from_strip();
+        // Playback deliberately does NOT clear it: confirming during
+        // playback must reach the veto (D1, pinned by
+        // `confirm_record_start_blocked_by_live_playback`).
+    }
+
+    #[test]
+    fn strip_stop_pause_ignored_while_record_start_in_progress() {
+        // Strip buttons bypass the hotkey dispatch guard: while the
+        // tap is still installing (portal consent / CGEventTap), a
+        // Stop/Pause click must no-op instead of blocking on the
+        // lifecycle mutex and then finishing the newborn session.
+        let (app, _host) = test_app();
+        app.record_start_replace();
+        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app.inner.record_starting.store(1, Ordering::SeqCst);
+        app.record_strip_pause_toggle();
+        assert!(!app.record_state().paused);
+        app.record_stop_from_strip();
+        assert!(app.is_recording());
+        app.inner.record_starting.store(0, Ordering::SeqCst);
+        app.record_stop_from_strip();
+        assert!(!app.is_recording());
     }
 
     #[test]

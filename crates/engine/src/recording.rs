@@ -404,18 +404,24 @@ impl Recorder {
     /// Storing the delta's own timestamp instead would measure the next
     /// delta from an earlier baseline and inflate every subsequent DELAY
     /// by the inter-sample gap (~1 tick). On the hook-channel feed the
-    /// first sample is the proc's event-time stamp (`event_ms`); the
-    /// second is read here at dispatch — slightly later than the
-    /// specified's in-proc second read, same role. `.max(now)` keeps the
-    /// baseline monotonic and above `ready_floor_ms` even if a backend's
-    /// clock reads backwards.
+    /// first sample is the proc's event-time stamp (`event_ms`) and the
+    /// baseline anchors to it too: reading the second sample at
+    /// dispatch instead would fold dispatcher lag (channel backlog,
+    /// lock contention) into the baseline, making the next event's
+    /// delta negative and dropping its DELAY — the in-proc second read
+    /// it mirrors lagged the event by ~1 tick, not by the queue depth.
+    /// `.max(now)` / `.max(last_event_ms)` keep the baseline monotonic
+    /// and above `ready_floor_ms` even if a backend's clock reads
+    /// backwards.
     fn add_delay(&mut self, host: &dyn PlatformHost, event_ms: Option<i64>) {
         let now = event_ms
             .unwrap_or_else(|| host.tick_count())
             .max(self.ready_floor_ms);
-        let now2 = host.tick_count().max(now);
         let delta = now - self.last_event_ms;
-        self.last_event_ms = now2;
+        self.last_event_ms = match event_ms {
+            Some(_) => now.max(self.last_event_ms),
+            None => host.tick_count().max(now),
+        };
         if delta > 1 {
             self.commands.push(shared(DelayCommand {
                 pause_in_milliseconds: delta.min(i32::MAX as i64) as i32,
@@ -1635,6 +1641,22 @@ mod tests {
         assert_eq!(rec.command_count(), 4); // delay+key, delay+key
         assert_eq!(rec.commands()[0].lock().unwrap().command_name(), "DELAY");
         assert_eq!(rec.commands()[2].lock().unwrap().command_name(), "DELAY");
+    }
+
+    #[test]
+    fn hook_feed_delay_baseline_ignores_dispatch_lag() {
+        // Dispatcher lag: events stamped 1000/1010 are only dispatched
+        // when the host clock already reads 1100. The DELAY between
+        // them is event-to-event (10 ms) — anchoring the baseline at
+        // dispatch time would make the second delta negative and drop
+        // the DELAY entirely.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 1100;
+        rec.on_key_event_at(0x41, KeyboardEventType::KeyDown, 1000, &host, &settings);
+        rec.on_key_event_at(0x42, KeyboardEventType::KeyDown, 1010, &host, &settings);
+        assert_eq!(rec.command_count(), 4); // delay+key, delay+key
+        assert_eq!(rec.commands()[2].lock().unwrap().command_name(), "DELAY");
+        assert_eq!(rec.commands()[2].lock().unwrap().describe()[1], "10");
     }
 
     #[test]
