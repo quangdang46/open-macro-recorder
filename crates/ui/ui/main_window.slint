@@ -1214,6 +1214,12 @@ export component MainWindow inherits Window {
                     Tooltip {
                         text: @markdown("RECORD");
                     }
+                    accessible-role: button;
+                    accessible-label: "RECORD";
+                    accessible-action-default => {
+                        root.dismiss-popup-chrome();
+                        root.toolbar-action("record");
+                    }
                     rec-touch := TouchArea {
                         width: 100%;
                         height: 100%;
@@ -1248,6 +1254,25 @@ export component MainWindow inherits Window {
                     // explicit (the caret has no Text of its own).
                     Tooltip {
                         text: @markdown("Record special...");
+                    }
+                    accessible-role: button;
+                    accessible-label: "Record special...";
+                    accessible-enabled: root.has-commands;
+                    accessible-expandable: true;
+                    accessible-expanded: root.open-menu == 0;
+                    accessible-action-default => {
+                        if (root.has-commands) {
+                            root.open-menu = root.open-menu == 0 ? -1 : 0;
+                            root.caret-hl = -1;
+                            root.reset-menu-mode();
+                        }
+                    }
+                    accessible-action-expand => {
+                        if (root.has-commands && root.open-menu != 0) {
+                            root.open-menu = 0;
+                            root.caret-hl = -1;
+                            root.reset-menu-mode();
+                        }
                     }
                     caret-rec-touch := TouchArea {
                         width: 100%;
@@ -1309,6 +1334,15 @@ export component MainWindow inherits Window {
                     Tooltip {
                         text: @markdown("PLAY");
                     }
+                    accessible-role: button;
+                    accessible-label: "PLAY";
+                    accessible-enabled: root.has-commands;
+                    accessible-action-default => {
+                        if (root.has-commands) {
+                            root.dismiss-popup-chrome();
+                            root.toolbar-action("play");
+                        }
+                    }
                     play-touch := TouchArea {
                         width: 100%;
                         height: 100%;
@@ -1343,6 +1377,25 @@ export component MainWindow inherits Window {
                     // explicit (the caret has no Text of its own).
                     Tooltip {
                         text: @markdown("Play special...");
+                    }
+                    accessible-role: button;
+                    accessible-label: "Play special...";
+                    accessible-enabled: root.has-commands;
+                    accessible-expandable: true;
+                    accessible-expanded: root.open-menu == 1;
+                    accessible-action-default => {
+                        if (root.has-commands) {
+                            root.open-menu = root.open-menu == 1 ? -1 : 1;
+                            root.caret-hl = -1;
+                            root.reset-menu-mode();
+                        }
+                    }
+                    accessible-action-expand => {
+                        if (root.has-commands && root.open-menu != 1) {
+                            root.open-menu = 1;
+                            root.caret-hl = -1;
+                            root.reset-menu-mode();
+                        }
                     }
                     caret-play-touch := TouchArea {
                         width: 100%;
@@ -1398,6 +1451,12 @@ export component MainWindow inherits Window {
                     // AutoToolTip — the button text is the tooltip.
                     Tooltip {
                         text: @markdown("Settings");
+                    }
+                    accessible-role: button;
+                    accessible-label: "Settings";
+                    accessible-action-default => {
+                        root.dismiss-popup-chrome();
+                        root.toolbar-action("settings");
                     }
                     settings-touch := TouchArea {
                         width: 100%;

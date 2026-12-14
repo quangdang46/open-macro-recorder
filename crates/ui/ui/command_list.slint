@@ -72,6 +72,9 @@ component ListView inherits Flickable {
 
 export component CommandList inherits Rectangle {
     background: white;
+    accessible-role: list;
+    accessible-label: "Commands";
+    accessible-item-count: root.rows.length;
 
     in property <[CommandRow]> rows;
 
@@ -300,6 +303,24 @@ export component CommandList inherits Rectangle {
             background: row.selected
                 ? (fs.has-focus ? #3e89f3 : #f0f0f0)
                 : transparent;
+            accessible-role: list-item;
+            accessible-label: row.name;
+            accessible-description: row.col2 + " " + row.col3 + " " + row.col4;
+            accessible-item-index: i;
+            accessible-item-count: root.rows.length;
+            accessible-item-selectable: true;
+            accessible-item-selected: row.selected;
+            accessible-enabled: !root.menu-modal;
+            // Plain-click select (no modifiers); a menu owning the
+            // keyboard is modal-ish, so the action stands down like
+            // Enter/double-click do.
+            accessible-action-default => {
+                if (!root.menu-modal) {
+                    root.current-index = i;
+                    fs.focus();
+                    root.selection-changed(i, false, false);
+                }
+            }
 
             // Column separators + horizontal grid line.
             for k in [1, 2, 3] : Rectangle {

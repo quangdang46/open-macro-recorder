@@ -9,6 +9,11 @@ export component CaptionButton inherits Rectangle {
     in property <bool> dark: false;
     callback clicked();
 
+    // Screen-reader name/action (glyph-only button otherwise).
+    accessible-role: button;
+    accessible-label: kind == 0 ? "Minimize" : kind == 1 ? "Maximize" : kind == 2 ? "Restore" : "Close";
+    accessible-action-default => { root.clicked(); }
+
     width: 46px;
     height: 32px;
     background: btn.has-hover

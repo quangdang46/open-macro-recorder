@@ -105,6 +105,11 @@ export component PlaybackStrip inherits Window {
         height: 28px;
         background: pause-touch.has-hover ? #316ac5 : transparent;
         opacity: root.pause-enabled ? 1.0 : 0.4;
+        accessible-role: button;
+        accessible-label: root.paused || root.finished ? "Play" : "Pause";
+        accessible-description: root.pause-tip;
+        accessible-enabled: root.pause-enabled;
+        accessible-action-default => { if (root.pause-enabled) { root.pause-resume(); } }
 
         Image {
             source: @image-url("../../../assets/recorder/Icons/play_tbtnPlayPause.png");
@@ -167,6 +172,11 @@ export component PlaybackStrip inherits Window {
         height: 28px;
         background: stop-touch.has-hover ? #316ac5 : transparent;
         opacity: root.abort-enabled ? 1.0 : 0.4;
+        accessible-role: button;
+        accessible-label: "Stop";
+        accessible-description: root.stop-tip;
+        accessible-enabled: root.abort-enabled;
+        accessible-action-default => { if (root.abort-enabled) { root.stop(); } }
 
         Image {
             source: @image-url("../../../assets/recorder/Icons/play_tbtnAbort.png");
@@ -218,6 +228,11 @@ export component PlaybackStrip inherits Window {
         height: 28px;
         background: exit-touch.has-hover ? #316ac5 : transparent;
         opacity: root.exit-enabled ? 1.0 : 0.4;
+        accessible-role: button;
+        accessible-label: "Close";
+        accessible-description: root.close-tip;
+        accessible-enabled: root.exit-enabled;
+        accessible-action-default => { if (root.exit-enabled) { root.close-strip(); } }
 
         Image {
             source: @image-url("../../../assets/recorder/Icons/play_tbtnExit.png");
@@ -270,6 +285,11 @@ export component PlaybackStrip inherits Window {
         background: white;
         border-width: 1px;
         border-color: #7a7a7a;
+        accessible-role: progress-indicator;
+        accessible-label: "Playback progress";
+        accessible-value: root.progress-clamped.to-string-unlocalized();
+        accessible-value-minimum: 0;
+        accessible-value-maximum: 50;
 
         Rectangle {
             x: 1px;

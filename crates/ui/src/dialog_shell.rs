@@ -6549,6 +6549,144 @@ mod tests {
         );
     }
 
+    /// Main-surface accessible audit (residual of the combo batch):
+    /// caption/toolbar/menu/palette/strip/launcher/command-list
+    /// interactive elements had no accessible role/label/action at
+    /// all, so a screen reader could neither name nor operate them.
+    /// Actions must mirror click semantics with the same enabled /
+    /// modal guards (disabled menu rows, PLAY/carets on an empty
+    /// list, strip pause/abort/exit, command rows while a menu owns
+    /// the keyboard); submenu owners expose expandable/expanded.
+    /// Slint 1.18 has no menu/menu-item role, so menu rows use
+    /// button (+ checkable/expandable state) and list rows list-item.
+    #[test]
+    fn main_surfaces_carry_accessible_roles_and_guarded_actions() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap();
+
+        let caption = read("ui/caption_button.slint");
+        assert!(
+            caption.contains("accessible-role: button;")
+                && caption.contains(
+                    "accessible-label: kind == 0 ? \"Minimize\" : kind == 1 ? \"Maximize\" : kind == 2 ? \"Restore\" : \"Close\";"
+                )
+                && caption.contains("accessible-action-default => { root.clicked(); }"),
+            "caption buttons need a named accessible action"
+        );
+
+        let play = read("ui/playback_strip.slint");
+        for (guard, cb) in [
+            ("root.pause-enabled", "root.pause-resume()"),
+            ("root.abort-enabled", "root.stop()"),
+            ("root.exit-enabled", "root.close-strip()"),
+        ] {
+            assert!(
+                play.contains(&format!(
+                    "accessible-action-default => {{ if ({guard}) {{ {cb}; }} }}"
+                )),
+                "playback strip accessible action must respect {guard}"
+            );
+        }
+        assert!(
+            play.contains("accessible-role: progress-indicator;"),
+            "playback progress needs a progress-indicator role"
+        );
+
+        let rec = read("ui/record_strip.slint");
+        assert!(
+            rec.contains("accessible-label: root.pause-text;")
+                && rec.contains("accessible-action-default => { root.toggle-pause(); }")
+                && rec.contains("accessible-label: \"Stop recording\";")
+                && rec.contains("accessible-action-default => { root.stop(); }"),
+            "record strip buttons need named accessible actions"
+        );
+
+        let menus = read("ui/menus.slint");
+        assert!(
+            menus.contains("accessible-label: row.label;")
+                && menus.contains("accessible-enabled: row.enabled;")
+                && menus.contains("accessible-action-default => {")
+                && menus.contains("if (row.enabled) {"),
+            "caret dropdown rows need enabled-guarded accessible actions"
+        );
+
+        let strip = read("ui/menu_strip.slint");
+        assert!(
+            strip.matches("accessible-action-default => {").count() >= 6,
+            "menu leaf/mid/recent/drop/title rows need accessible actions"
+        );
+        assert!(
+            strip.matches("accessible-action-expand => {").count() >= 3,
+            "menu submenu owners and titles need accessible expand"
+        );
+        assert!(
+            strip.matches("accessible-label: item.label;").count() >= 3
+                && strip.contains("accessible-enabled: item.enabled;")
+                && strip.contains("accessible-checkable: item.checked;")
+                && strip.contains("accessible-expanded: root.open-sub == i;")
+                && strip.contains("accessible-label: t;"),
+            "menu rows need label/enabled/checked/expanded state"
+        );
+
+        let ctx = read("ui/context_menu.slint");
+        assert!(
+            ctx.matches("accessible-action-default => {").count() >= 3
+                && ctx.matches("accessible-action-expand => {").count() >= 2
+                && ctx.contains("accessible-enabled: item.enabled;"),
+            "context menu rows need guarded actions and expand"
+        );
+
+        let palette = read("ui/palette_rail.slint");
+        assert!(
+            palette.matches("accessible-action-default => {").count() >= 4
+                && palette.matches("accessible-action-expand => {").count() >= 3
+                && palette.contains("accessible-label: entry.tip != \"\" ? entry.tip : entry.label;")
+                && palette.contains("accessible-label: child.label;")
+                && palette.contains("accessible-label: e.label;"),
+            "palette rail/popup/overflow entries need named actions"
+        );
+
+        let main = read("ui/main_window.slint");
+        for label in [
+            "RECORD",
+            "Record special...",
+            "PLAY",
+            "Play special...",
+            "Settings",
+        ] {
+            assert!(
+                main.contains(&format!("accessible-label: \"{label}\";")),
+                "toolbar accessible label missing: {label}"
+            );
+        }
+        assert!(
+            main.matches("accessible-enabled: root.has-commands;").count() >= 3,
+            "PLAY and both carets must report disabled on an empty list"
+        );
+
+        let list = read("ui/command_list.slint");
+        assert!(
+            list.contains("accessible-role: list;")
+                && list.contains("accessible-role: list-item;")
+                && list.contains("accessible-item-selected: row.selected;")
+                && list.contains("if (!root.menu-modal) {"),
+            "command rows need list-item semantics guarded by menu-modal"
+        );
+
+        let launcher = read("ui/launcher_window.slint");
+        assert!(
+            launcher.contains(
+                "accessible-action-default => { if (root.enabled) { root.clicked(); } }"
+            ) && launcher.contains("accessible-label: \"Sort by Hotkey\";")
+                && launcher.contains("accessible-label: \"Sort by Macro\";")
+                && launcher.contains("accessible-role: checkbox;")
+                && launcher.contains("accessible-checked: row.enabled;")
+                && launcher.contains("root.row-toggled(i, !row.enabled);")
+                && launcher.contains("accessible-role: list-item;"),
+            "launcher toolbar/header/checkbox/rows need accessible actions"
+        );
+    }
+
     #[test]
     #[should_panic(expected = "startup trial dialog")]
     fn startup_gate_form_failure_is_fatal() {

@@ -45,6 +45,11 @@ component LauncherToolButton inherits Rectangle {
     in property <bool> enabled: true;
     callback clicked();
 
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+
     background: !root.enabled ? transparent
         : (ta.pressed ? #c8c8c8 : (ta.has-hover ? #e5e5e5 : transparent));
 
@@ -301,6 +306,9 @@ export component LauncherWindow inherits DialogWindow {
             width: root.width;
             height: root.client-height - 64px;
             background: white;
+            accessible-role: list;
+            accessible-label: "Hotkeys";
+            accessible-item-count: root.rows.length;
 
             // ---- metrics (mirror command_list.slint) ----
             // the desktop UI ListView item/header metrics are font-driven, not
@@ -388,12 +396,18 @@ export component LauncherWindow inherits DialogWindow {
                     width: listview.col0-w;
                     height: parent.height;
                     clicked => { root.sort-requested(0); }
+                    accessible-role: button;
+                    accessible-label: "Sort by Hotkey";
+                    accessible-action-default => { root.sort-requested(0); }
                 }
                 TouchArea {
                     x: listview.col0-w;
                     width: listview.col1-w;
                     height: parent.height;
                     clicked => { root.sort-requested(1); }
+                    accessible-role: button;
+                    accessible-label: "Sort by Macro";
+                    accessible-action-default => { root.sort-requested(1); }
                 }
             }
 
@@ -472,6 +486,17 @@ export component LauncherWindow inherits DialogWindow {
                     background: row.selected && list-fs.has-focus
                         ? #3e89f3
                         : transparent;
+                    accessible-role: list-item;
+                    accessible-label: row.hotkey;
+                    accessible-description: row.macro-path;
+                    accessible-item-index: i;
+                    accessible-item-count: root.rows.length;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: row.selected;
+                    accessible-action-default => {
+                        list-fs.focus();
+                        root.selection-changed(i, false, false);
+                    }
 
                     // State-image checkbox (CheckBoxes = true). 13x13 box,
                     // checked = filled + check glyph.
@@ -491,6 +516,14 @@ export component LauncherWindow inherits DialogWindow {
                             : (row.selected && list-fs.has-focus
                                 ? #3e89f3 : white);
 
+                        accessible-role: checkbox;
+                        accessible-label: "Enable " + row.hotkey;
+                        accessible-checkable: true;
+                        accessible-checked: row.enabled;
+                        accessible-action-default => {
+                            list-fs.focus();
+                            root.row-toggled(i, !row.enabled);
+                        }
                         if row.enabled : Path {
                             width: 9px;
                             height: 7px;

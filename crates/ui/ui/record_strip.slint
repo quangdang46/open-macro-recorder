@@ -109,6 +109,10 @@ export component RecordStrip inherits Window {
         width: root.is-paused ? 122px : 114px;
         height: 28px;
         background: pause-touch.has-hover ? #316ac5 : transparent;
+        accessible-role: button;
+        accessible-label: root.pause-text;
+        accessible-description: root.pause-tip;
+        accessible-action-default => { root.toggle-pause(); }
 
         Image {
             source: @image-url("../../../assets/recorder/Icons/rec_tbtnPause.png");
@@ -171,6 +175,10 @@ export component RecordStrip inherits Window {
         width: 115px;
         height: 28px;
         background: stop-touch.has-hover ? #316ac5 : transparent;
+        accessible-role: button;
+        accessible-label: "Stop recording";
+        accessible-description: root.stop-tip;
+        accessible-action-default => { root.stop(); }
 
         Image {
             source: @image-url("../../../assets/recorder/Icons/rec_tbtnStop.png");

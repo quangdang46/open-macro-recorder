@@ -62,6 +62,17 @@ export component DropDownMenu inherits Rectangle {
         // the desktop UI ToolStripDropDown has one Selected).
         property <bool> lit: row.enabled && i == root.highlight;
         background: lit ? #316ac5 : transparent;
+        // No menu-item role in Slint 1.18 — button + enabled state.
+        accessible-role: button;
+        accessible-label: row.label;
+        accessible-description: row.shortcut;
+        accessible-enabled: row.enabled;
+        accessible-action-default => {
+            if (row.enabled) {
+                root.item-activated(row.action);
+                root.dismissed();
+            }
+        }
 
         Text {
             // ~43px image/check margin like the cloned menu dropdowns.

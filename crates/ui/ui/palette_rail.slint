@@ -205,6 +205,29 @@ export component PaletteRail inherits Rectangle {
                         text: @markdown("\{entry.tip}");
                     }
 
+                                        accessible-role: button;
+                    accessible-label: entry.tip != "" ? entry.tip : entry.label;
+                    accessible-expandable: entry.kind == 2;
+                    accessible-expanded: root.open-index == i;
+                    accessible-action-default => {
+                        if (entry.kind == 2) {
+                            root.open-index = root.open-index == i ? -1 : i;
+                            root.overflow-open = false;
+                            root.open-y = palette-row.y + 5px;
+                        } else {
+                            root.popup-dismiss-request();
+                            root.insert-command(entry.action);
+                        }
+                        root.popup-state-changed();
+                    }
+                    accessible-action-expand => {
+                        if (entry.kind == 2 && root.open-index != i) {
+                            root.open-index = i;
+                            root.overflow-open = false;
+                            root.open-y = palette-row.y + 5px;
+                            root.popup-state-changed();
+                        }
+                    }
                     touch := TouchArea {
                         // Leftmost 8px of the rail belongs to the window
                         // resize border (main_window.slint rz-w).
@@ -260,6 +283,22 @@ export component PaletteRail inherits Rectangle {
                 font-size: 10px;
             }
 
+                        accessible-role: button;
+            accessible-label: "More insert commands";
+            accessible-expandable: true;
+            accessible-expanded: root.overflow-open;
+            accessible-action-default => {
+                root.open-index = -1;
+                root.overflow-open = !root.overflow-open;
+                root.popup-state-changed();
+            }
+            accessible-action-expand => {
+                if (!root.overflow-open) {
+                    root.open-index = -1;
+                    root.overflow-open = true;
+                    root.popup-state-changed();
+                }
+            }
             ov-touch := TouchArea {
                 // Same left-edge resize-border exclusion as the rows.
                 x: 8px;
@@ -399,6 +438,13 @@ export component PalettePopup inherits Rectangle {
                     text: @markdown("\{child.tip != "" ? child.tip : child.label}");
                 }
 
+                                accessible-role: button;
+                accessible-label: child.label;
+                accessible-description: child.tip;
+                accessible-action-default => {
+                    root.insert-command(child.action);
+                    root.dismiss();
+                }
                 menu-touch := TouchArea {
                     width: 100%;
                     height: 100%;
@@ -515,6 +561,23 @@ export component PaletteOverflowPopup inherits Rectangle {
                     text: @markdown("\{e.tip != "" ? e.tip : e.label}");
                 }
 
+                                accessible-role: button;
+                accessible-label: e.label;
+                accessible-description: e.tip;
+                accessible-expandable: e.kind == 2;
+                accessible-action-default => {
+                    if (e.kind == 2) {
+                        root.open-submenu(e.spec-index);
+                    } else {
+                        root.insert-command(e.action);
+                        root.dismiss();
+                    }
+                }
+                accessible-action-expand => {
+                    if (e.kind == 2) {
+                        root.open-submenu(e.spec-index);
+                    }
+                }
                 ov-touch := TouchArea {
                     width: 100%;
                     height: 100%;
