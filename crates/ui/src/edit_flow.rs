@@ -2634,7 +2634,10 @@ impl AppState {
         self.pending_record_mode = None;
         self.pending_record_at = None;
         self.record_replace_rollback = None;
-        self.x_times_restore = None;
+        // `x_times_restore` is NOT cleared: it is a settings-level
+        // obligation (`_tmpXTimesPlayback`) released only by
+        // `playback_finished`; dropping it here would make the
+        // persisted X-times count permanent.
     }
 
     /// `LoadFile(path, insert: false)` — missing file is a silent no-op
@@ -2776,7 +2779,10 @@ impl AppState {
             self.pending_record_mode = None;
             self.pending_record_at = None;
             self.record_replace_rollback = None;
-            self.x_times_restore = None;
+            // `x_times_restore` is NOT cleared: it is a settings-level
+            // obligation (`_tmpXTimesPlayback`) released only by
+            // `playback_finished`; dropping it here would make the
+            // persisted X-times count permanent.
         } else {
             // `BulkAddCommands(parsed, ensure_at)` — fresh
             // `ListViewItem`s then `RedrawListViewIndent(ensure_at)`.
@@ -5521,6 +5527,24 @@ mod tests {
         // The latched restore is released by the NEXT playback finish —
         // even one belonging to a later, unrelated play (C#
         // `_tmpXTimesPlayback` survives until `PlaybackFinished`).
+        let done = state.playback_finished(0, 0, false);
+        assert_eq!(state.settings.number_of_playbacks, 4);
+        assert_eq!(done.selected, None);
+    }
+
+    /// The latched X-times restore is a settings-level obligation, not
+    /// document state: `NewMacro`/`LoadFile` must not drop it, or the
+    /// persisted X-times count becomes the permanent
+    /// `NumberOfPlaybacks` and every later PLAY repeats that many
+    /// times. `_tmpXTimesPlayback` survives until `PlaybackFinished`
+    /// regardless of document switches in between.
+    #[test]
+    fn x_times_restore_survives_new_macro() {
+        let mut state = AppState::new();
+        state.settings.number_of_playbacks = 4;
+        assert!(matches!(state.play_x_times(9), MenuOutcome::Handled));
+        assert_eq!(state.settings.number_of_playbacks, 9);
+        state.new_macro();
         let done = state.playback_finished(0, 0, false);
         assert_eq!(state.settings.number_of_playbacks, 4);
         assert_eq!(done.selected, None);
