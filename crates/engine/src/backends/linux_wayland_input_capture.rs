@@ -1103,15 +1103,33 @@ impl EiMapper {
         self.cursor.map(|(x, y)| (f64::from(x), f64::from(y)))
     }
 
+    /// Clamp to the union of the zones — the nearest point that is
+    /// actually on a screen. Clamping to the zones' bounding box
+    /// instead lets the synthetic cursor drift into the dead
+    /// rectangle of an offset/L-shaped multi-monitor layout (the
+    /// area beside one screen and above/below its neighbour),
+    /// where no compositor cursor can be; moves and clicks
+    /// recorded there play back onto no screen. Projecting to the
+    /// nearest zone point makes the cursor stick to the nearer
+    /// screen's edge, like a real cursor sliding along it, and
+    /// cross over once the neighbouring screen is nearer.
     fn clamp(&self, x: f32, y: f32) -> (f32, f32) {
-        if self.zones.is_empty() {
-            return (x, y);
+        let mut best: Option<(f32, f32, f32)> = None; // (dist², x, y)
+        for z in &self.zones {
+            if z.width <= 0 || z.height <= 0 {
+                continue;
+            }
+            let cx = x.clamp(z.x as f32, (z.x + z.width - 1) as f32);
+            let cy = y.clamp(z.y as f32, (z.y + z.height - 1) as f32);
+            let dist_sq = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+            if best.is_none_or(|(d, _, _)| dist_sq < d) {
+                best = Some((dist_sq, cx, cy));
+            }
         }
-        let min_x = self.zones.iter().map(|z| z.x).min().unwrap() as f32;
-        let min_y = self.zones.iter().map(|z| z.y).min().unwrap() as f32;
-        let max_x = self.zones.iter().map(|z| z.x + z.width - 1).max().unwrap() as f32;
-        let max_y = self.zones.iter().map(|z| z.y + z.height - 1).max().unwrap() as f32;
-        (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+        match best {
+            Some((_, cx, cy)) => (cx, cy),
+            None => (x, y),
+        }
     }
 
     fn cursor_i32(&mut self) -> (i32, i32) {
@@ -1459,6 +1477,71 @@ mod tests {
         // Absolute motion clamps to the zone union too.
         let out = mapper.map(EiInput::AbsMotion { x: -5.0, y: 9999.0 });
         assert_eq!(out, vec![LinuxRecordedEvent::MouseMove { x: 0, y: 1079 }]);
+    }
+
+    #[test]
+    fn mapper_clamps_cursor_to_zone_union_not_bounding_box() {
+        // Offset dual-monitor layout: the second screen starts
+        // halfway down the first, so the rectangle above it
+        // (x >= 1920, y < 540) is dead space no compositor cursor
+        // can occupy. Clamping to the zones' bounding box lets the
+        // synthetic cursor drift into that dead rectangle; moves
+        // and clicks recorded there play back onto no screen (the
+        // compositor clamps the warp to a screen edge, so the
+        // click lands somewhere the user never pointed). The clamp
+        // must be to the union of the zones: the nearest point
+        // that is actually on a screen.
+        let mut mapper = EiMapper::default();
+        mapper.set_zones(vec![
+            Zone {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            Zone {
+                x: 1920,
+                y: 540,
+                width: 1920,
+                height: 1080,
+            },
+        ]);
+        mapper.seed_cursor(1900.0, 200.0);
+        // Push right, into the dead rectangle above screen two:
+        // the cursor sticks to screen one's right edge instead.
+        let out = mapper.map(EiInput::RelMotion { dx: 100.0, dy: 0.0 });
+        assert_eq!(out, vec![LinuxRecordedEvent::MouseMove { x: 1919, y: 200 }]);
+        // A click there is recorded on screen one, not in dead space.
+        let out = mapper.map(EiInput::Button {
+            button: 0x110,
+            down: true,
+        });
+        assert_eq!(
+            out,
+            vec![LinuxRecordedEvent::MouseButton {
+                code: MouseEventCodes::LeftButtonDown,
+                x: 1919,
+                y: 200
+            }]
+        );
+        // Moving down along the edge crosses onto screen two once
+        // it is the nearer zone, then moves freely inside it.
+        let out = mapper.map(EiInput::RelMotion {
+            dx: 100.0,
+            dy: 400.0,
+        });
+        assert_eq!(out, vec![LinuxRecordedEvent::MouseMove { x: 2019, y: 600 }]);
+        // Absolute motion into dead space projects to the nearest
+        // screen edge (here screen two's top edge is nearer than
+        // screen one's right edge), and a seed in dead space lands
+        // on the nearest screen the same way.
+        let out = mapper.map(EiInput::AbsMotion {
+            x: 3000.0,
+            y: 100.0,
+        });
+        assert_eq!(out, vec![LinuxRecordedEvent::MouseMove { x: 3000, y: 540 }]);
+        mapper.seed_cursor(3000.0, 500.0);
+        assert_eq!(mapper.cursor(), Some((3000.0, 540.0)));
     }
 
     #[test]

@@ -504,8 +504,8 @@ impl PortalInjector {
     }
 
     /// Move the pointer to global compositor coordinates. Picks the
-    /// stream containing the point (else the first stream, clamped
-    /// into it) and converts to stream-local coordinates, which is
+    /// stream containing the point (else the nearest stream,
+    /// clamped into it) and converts to stream-local coordinates, which is
     /// what `NotifyPointerMotionAbsolute` takes. Without any stream
     /// absolute motion is impossible through the portal — reported,
     /// not faked with relative guesses.
@@ -549,21 +549,25 @@ impl PortalInjector {
     }
 }
 
-/// The stream containing `(x, y)`, else the first stream (the caller
-/// clamps into it — a macro aiming off-monitor lands on the nearest
-/// edge of the granted monitor rather than nowhere).
+/// Stream for an absolute point: the containing stream, or —
+/// for a point in the dead rectangle of an offset multi-monitor
+/// layout / off every monitor — the NEAREST stream, so the
+/// caller's clamp lands on the edge the point neighbours.
+/// Picking the first stream instead teleported such points to
+/// the first monitor's far edge (a click recorded just below a
+/// shorter second monitor played back on the first).
 fn pick_stream(streams: &[PortalStream], x: i32, y: i32) -> Option<PortalStream> {
-    let placed: Vec<&PortalStream> = streams.iter().filter(|s| s.has_geometry).collect();
-    placed
+    streams
         .iter()
-        .find(|s| {
-            x >= s.x
-                && x < s.x.saturating_add(s.width)
-                && y >= s.y
-                && y < s.y.saturating_add(s.height)
+        .filter(|s| s.has_geometry)
+        .min_by_key(|s| {
+            let cx = x.clamp(s.x, s.x.saturating_add(s.width).saturating_sub(1).max(s.x));
+            let cy = y.clamp(s.y, s.y.saturating_add(s.height).saturating_sub(1).max(s.y));
+            let dx = i64::from(x) - i64::from(cx);
+            let dy = i64::from(y) - i64::from(cy);
+            dx * dx + dy * dy
         })
-        .or_else(|| placed.first())
-        .map(|s| **s)
+        .copied()
 }
 
 /// `AvailableCursorModes` bitmask from the ScreenCast interface, or
@@ -722,7 +726,13 @@ mod tests {
         ];
         assert_eq!(pick_stream(&streams, 2000, 10).unwrap().node_id, 2);
         assert_eq!(pick_stream(&streams, 10, 10).unwrap().node_id, 1);
-        // Off every monitor: first stream (caller clamps).
+        // Dead rectangle below the shorter second monitor (right
+        // of the first, below the second): the nearest stream
+        // wins, so the caller's clamp lands on the edge the point
+        // actually neighbours instead of teleporting to the first
+        // monitor's far edge.
+        assert_eq!(pick_stream(&streams, 2000, 1050).unwrap().node_id, 2);
+        // Off every monitor: nearest stream (caller clamps).
         assert_eq!(pick_stream(&streams, -50, 5000).unwrap().node_id, 1);
         assert_eq!(pick_stream(&[], 0, 0), None);
         // A stream without geometry cannot take absolute motion.
