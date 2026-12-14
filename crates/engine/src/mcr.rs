@@ -516,16 +516,29 @@ pub fn parse_command_string_auto(text: &str) -> Result<Option<SharedCommand>, Pa
 
 /// Read a `.mcr` text file the way `File.OpenText` does: BOM sniffing
 /// (UTF-32 LE/BE, UTF-16 LE/BE, UTF-8 — UTF-32 first because `FF FE 00 00`
-/// prefixes the UTF-16LE BOM), then UTF-8 with U+FFFD replacement. Invalid
-/// bytes never fail the read; `Err` only on IO failure.
+/// prefixes the UTF-16LE BOM), then UTF-8. Invalid bytes never fail the
+/// read; `Err` only on IO failure.
+///
+/// Two deliberate data-loss rescues diverge from `StreamReader` (which
+/// would mangle or empty the file, and a later Save would bake the loss
+/// over the user's only copy):
+/// * UTF-16LE/BE **without** a BOM (some editors' "Unicode" save) is
+///   sniffed from its NUL-byte pattern — `StreamReader` decodes it as
+///   UTF-8 and every line is unknown, so the macro opens EMPTY.
+/// * A byte that is not valid UTF-8 (a macro hand-edited and saved as
+///   Windows-1252/ANSI, e.g. `é` = `0xE9` in `TYPE TEXT`) decodes as
+///   Windows-1252 instead of U+FFFD. Valid UTF-8 spans are kept verbatim,
+///   so a mostly-UTF-8 file with one legacy byte loses nothing either
+///   way. Files this app or the reference writes are UTF-8 and never
+///   reach the fallback.
 pub fn read_text_csharp(path: &str) -> std::io::Result<String> {
     let bytes = std::fs::read(path)?;
     Ok(decode_stream_reader(&bytes))
 }
 
-/// `StreamReader` decode for in-memory bytes — same BOM sniff + lossy
-/// fallback as [`read_text_csharp`]. Used by the compiled-runner payload
-/// path, where the specified behaviour `new StreamReader(stream)` never fails on
+/// `StreamReader` decode for in-memory bytes — same BOM sniff + rescues
+/// as [`read_text_csharp`]. Used by the compiled-runner payload path,
+/// where the specified behaviour `new StreamReader(stream)` never fails on
 /// byte content either.
 pub fn decode_csharp_bytes(bytes: &[u8]) -> String {
     decode_stream_reader(bytes)
@@ -545,9 +558,118 @@ fn decode_stream_reader(bytes: &[u8]) -> String {
         return decode_utf16(&bytes[2..], false);
     }
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+        return decode_utf8_legacy(&bytes[3..]);
     }
-    String::from_utf8_lossy(bytes).into_owned()
+    if let Some(little_endian) = sniff_utf16_no_bom(bytes) {
+        return decode_utf16(bytes, little_endian);
+    }
+    decode_utf8_legacy(bytes)
+}
+
+/// UTF-8 decode where each byte that cannot start/continue a valid
+/// sequence is read as Windows-1252 (the ANSI codepage a Windows editor
+/// writes) instead of U+FFFD. Resync is one byte at a time so a legacy
+/// byte never swallows following valid UTF-8.
+fn decode_utf8_legacy(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(s) => {
+                out.push_str(s);
+                return out;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                // `valid` is a char boundary by `Utf8Error`'s contract.
+                out.push_str(std::str::from_utf8(&rest[..valid]).unwrap_or(""));
+                out.push(cp1252_char(rest[valid]));
+                rest = &rest[valid + 1..];
+            }
+        }
+    }
+}
+
+/// Windows-1252 byte -> char (WHATWG table; the five undefined slots map
+/// to their C1 controls so no byte is silently dropped).
+fn cp1252_char(b: u8) -> char {
+    match b {
+        0x80 => '\u{20AC}',
+        0x82 => '\u{201A}',
+        0x83 => '\u{0192}',
+        0x84 => '\u{201E}',
+        0x85 => '\u{2026}',
+        0x86 => '\u{2020}',
+        0x87 => '\u{2021}',
+        0x88 => '\u{02C6}',
+        0x89 => '\u{2030}',
+        0x8A => '\u{0160}',
+        0x8C => '\u{0152}',
+        0x8E => '\u{017D}',
+        0x91 => '\u{2018}',
+        0x92 => '\u{2019}',
+        0x93 => '\u{201C}',
+        0x94 => '\u{201D}',
+        0x95 => '\u{2022}',
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        0x98 => '\u{02DC}',
+        0x99 => '\u{2122}',
+        0x9A => '\u{0161}',
+        0x9C => '\u{0153}',
+        0x9E => '\u{017E}',
+        0x9F => '\u{0178}',
+        _ => b as char,
+    }
+}
+
+/// Sniff UTF-16 without a BOM from the NUL pattern of its byte pairs:
+/// macro keywords/punctuation are ASCII/Latin-1, so in LE text the high
+/// byte of most pairs is `0x00` (BE: the low byte). Requires an even
+/// length, no U+0000 unit, at least 3/4 of pairs matching one direction
+/// (the rest may be e.g. Vietnamese units above U+00FF, whose bytes are
+/// both non-zero), a first char a macro could start with, and either a
+/// line break or all-printable text. A UTF-8 file would need 3/4 of its
+/// byte pairs to end in NUL to false-positive — such a file parses to
+/// ~nothing as UTF-8 anyway. Returns `Some(little_endian)`.
+fn sniff_utf16_no_bom(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() < 8 || bytes.len() % 2 == 1 {
+        return None;
+    }
+    let pairs = bytes.len() / 2;
+    let (mut le, mut be, mut nul) = (0usize, 0usize, 0usize);
+    for p in bytes.as_chunks::<2>().0 {
+        match p {
+            [0, 0] => nul += 1,
+            [_, 0] => le += 1,
+            [0, _] => be += 1,
+            _ => {}
+        }
+    }
+    if nul > 0 {
+        return None;
+    }
+    let little_endian = if le * 4 >= pairs * 3 && le > be * 4 {
+        true
+    } else if be * 4 >= pairs * 3 && be > le * 4 {
+        false
+    } else {
+        return None;
+    };
+    let text = decode_utf16(bytes, little_endian);
+    let first = text.chars().next()?;
+    if !(first.is_ascii_alphanumeric() || matches!(first, ' ' | '\t' | '\r' | '\n')) {
+        return None;
+    }
+    let has_break = text.contains(['\r', '\n']);
+    let all_printable = text
+        .chars()
+        .all(|c| !c.is_control() || matches!(c, '\t' | '\r' | '\n'));
+    if has_break || all_printable {
+        Some(little_endian)
+    } else {
+        None
+    }
 }
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {

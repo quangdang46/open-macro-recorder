@@ -35,7 +35,6 @@ fn all_valid_fixtures_parse() {
                 "16-malformed-edge.mcr"
                     | "21-edge-errors.mcr"
                     | "59-parse-error-edges.mcr"
-                    | "52-utf16le-no-bom.mcr"
                     // W4 fuzz fixtures: abort-at-first-bad-line (covered by
                     // `fuzz_fixtures.rs`) and decode-to-zero-command encodings.
                     | "70-fuzz-culture-ignorable.mcr"
@@ -50,8 +49,6 @@ fn all_valid_fixtures_parse() {
                     | "82-fuzz-huge.mcr"
                     | "83-fuzz-roundtrip.mcr"
                     | "74-fuzz-encoding-boms-utf16-nul-first.mcr"
-                    | "74-fuzz-encoding-boms-utf16be-nobom.mcr"
-                    | "74-fuzz-encoding-boms-utf16le-nobom.mcr"
                     | "74-fuzz-encoding-boms-utf32le-nobom.mcr"
             ) {
                 continue;
@@ -76,7 +73,6 @@ fn corpus_covers_all_command_types() {
                 "16-malformed-edge.mcr"
                     | "21-edge-errors.mcr"
                     | "59-parse-error-edges.mcr"
-                    | "52-utf16le-no-bom.mcr"
                     | "70-fuzz-culture-ignorable.mcr"
                     | "71-fuzz-enumparse-events.mcr"
                     | "72-fuzz-image-payloads.mcr"
@@ -89,8 +85,6 @@ fn corpus_covers_all_command_types() {
                     | "82-fuzz-huge.mcr"
                     | "83-fuzz-roundtrip.mcr"
                     | "74-fuzz-encoding-boms-utf16-nul-first.mcr"
-                    | "74-fuzz-encoding-boms-utf16be-nobom.mcr"
-                    | "74-fuzz-encoding-boms-utf16le-nobom.mcr"
                     | "74-fuzz-encoding-boms-utf32le-nobom.mcr"
             )
         {
@@ -207,21 +201,21 @@ fn parse_error_edge_lines_all_error() {
     }
 }
 
-/// `52-utf16le-no-bom.mcr` has no BOM, so `File.OpenText` decodes it as
-/// UTF-8: the UTF-16LE NUL bytes survive as valid UTF-8, the embedded
-/// `0x0D`/`0x0A` still split lines, and every resulting line is unknown
-/// — `Ok([])`, not an error.
+/// `52-utf16le-no-bom.mcr` has no BOM: `File.OpenText` would decode it
+/// as UTF-8 and open an EMPTY macro (every line unknown) — the
+/// data-loss rescue in `decode_stream_reader` sniffs the UTF-16LE NUL
+/// pattern instead, so the commands survive.
 #[test]
-fn utf16le_no_bom_parses_to_empty() {
+fn utf16le_no_bom_parses_via_sniff() {
     let cmds = parse(&format!("{FIXTURE_DIR}/52-utf16le-no-bom.mcr")).unwrap();
-    assert!(cmds.is_empty());
+    assert_eq!(names(&cmds), vec!["LABEL", "DELAY", "TYPE TEXT"]);
 }
 
 /// Encoding-matrix fixtures 49-51 + 53: UTF-16BE / UTF-32LE / UTF-32BE
 /// BOMs decode through `read_text_csharp`'s `decode_stream_reader`
 /// (UTF-32 sniffed before UTF-16 because `FF FE 00 00` prefixes the
-/// UTF-16LE BOM); invalid UTF-8 bytes inside string payloads decode
-/// lossily to U+FFFD and still parse.
+/// UTF-16LE BOM); invalid UTF-8 bytes inside string payloads decode as
+/// Windows-1252 (data-loss rescue) and still parse.
 #[test]
 fn encoding_matrix_fixtures_decode_and_parse() {
     for (name, expected) in [
@@ -498,10 +492,11 @@ fn utf16le_bom_file_decodes() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Invalid UTF-8 bytes become U+FFFD (C# replacement fallback) instead of
-/// failing the whole read like `fs::read_to_string`.
+/// A legacy Windows-1252 byte (`é` = 0xE9, an ANSI-saved macro) decodes
+/// to `é` instead of U+FFFD or failing the whole read like
+/// `fs::read_to_string` — and survives a save/reload round-trip as UTF-8.
 #[test]
-fn invalid_utf8_is_lossy_not_fatal() {
+fn invalid_utf8_is_cp1252_not_fatal() {
     let dir = std::env::temp_dir().join(format!("mcr-bad-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("bad.mcr");
@@ -510,6 +505,7 @@ fn invalid_utf8_is_lossy_not_fatal() {
     bytes.extend_from_slice(b"\nDELAY : 8\n");
     std::fs::write(&path, &bytes).unwrap();
     let text = mcr::read_text_csharp(path.to_str().unwrap()).unwrap();
+    assert!(text.contains("a\u{e9}"), "{text:?}");
     let cmds = mcr::parse_commands(&text).unwrap();
     assert_eq!(names(&cmds).len(), 3);
     std::fs::remove_dir_all(&dir).ok();
@@ -548,16 +544,95 @@ fn decode_csharp_bytes_bom_variants() {
     assert_eq!(mcr::decode_csharp_bytes(b"DELAY : 1"), "DELAY : 1");
 }
 
-/// Invalid bytes decode lossily (U+FFFD) instead of erroring — the
-/// compiled runner's `new StreamReader(stream)` never fails either.
+/// Invalid UTF-8 bytes decode as Windows-1252 instead of erroring or
+/// U+FFFD — the compiled runner's `new StreamReader(stream)` never
+/// fails either, and an ANSI-saved macro keeps its text.
 #[test]
-fn decode_csharp_bytes_invalid_utf8_is_lossy() {
+fn decode_csharp_bytes_invalid_utf8_is_cp1252() {
     let out = mcr::decode_csharp_bytes(&[b'D', b'E', 0xE9, b'L']);
-    assert_eq!(out, "DE\u{FFFD}L");
+    assert_eq!(out, "DE\u{e9}L");
     // Odd-length UTF-16 tail gets one replacement char.
     let mut odd = vec![0xFF, 0xFE];
     odd.extend_from_slice(&[0x41, 0x00, 0x42]);
     assert_eq!(mcr::decode_csharp_bytes(&odd), "A\u{FFFD}");
+}
+
+/// Encoding-audit regressions: an ANSI/Windows-1252-saved macro keeps
+/// its text (é, curly quotes, €) in every text command, a mostly-UTF-8
+/// file with one legacy byte keeps BOTH, and UTF-16LE/BE without BOM
+/// (incl. Vietnamese above U+00FF) opens with its commands instead of
+/// empty. A plain UTF-8 file containing a NUL in a text field must NOT
+/// be mis-sniffed as UTF-16.
+#[test]
+fn legacy_encodings_rescue_text_and_commands() {
+    // cp1252: é=0xE9, “=0x93, ”=0x94, €=0x80.
+    let mut ansi = b"TYPE TEXT : caf".to_vec();
+    ansi.push(0xE9);
+    ansi.extend_from_slice(b"\nMESSAGE BOX : ");
+    ansi.push(0x93);
+    ansi.extend_from_slice(b"hi");
+    ansi.push(0x94);
+    ansi.extend_from_slice(b"\nCOMMENT : 5");
+    ansi.push(0x80);
+    ansi.push(b'\n');
+    let text = mcr::decode_csharp_bytes(&ansi);
+    let cmds = mcr::parse_commands(&text).unwrap();
+    let lines: Vec<String> = cmds.iter().map(|c| c.lock().unwrap().to_line()).collect();
+    assert_eq!(
+        lines,
+        vec![
+            "TYPE TEXT : caf\u{e9}",
+            "MESSAGE BOX : \u{201c}hi\u{201d}",
+            "COMMENT : 5\u{20ac}",
+        ]
+    );
+    // Save (UTF-8, no BOM) -> reload is identity.
+    let saved = openrecorder_engine::mcr_write::serialize_commands(&cmds);
+    assert!(!saved.as_bytes().starts_with(&[0xEF, 0xBB, 0xBF]));
+    let reloaded = mcr::parse_commands(&mcr::decode_csharp_bytes(saved.as_bytes())).unwrap();
+    let lines2: Vec<String> = reloaded
+        .iter()
+        .map(|c| c.lock().unwrap().to_line())
+        .collect();
+    assert_eq!(lines, lines2);
+
+    // Mixed: valid UTF-8 Vietnamese + one legacy byte.
+    let mut mixed = "TYPE TEXT : ti\u{1ebf}ng caf".as_bytes().to_vec();
+    mixed.push(0xE9);
+    mixed.push(b'\n');
+    assert_eq!(
+        mcr::decode_csharp_bytes(&mixed),
+        "TYPE TEXT : ti\u{1ebf}ng caf\u{e9}\n"
+    );
+
+    // UTF-16LE/BE without BOM, Vietnamese + emoji, CRLF.
+    let src = "DELAY : 7\r\nTYPE TEXT : ti\u{1ebf}ng Vi\u{1ec7}t \u{1f600}\r\nENDIF\r\n";
+    for be in [false, true] {
+        let mut bytes = Vec::new();
+        for u in src.encode_utf16() {
+            bytes.extend_from_slice(&if be { u.to_be_bytes() } else { u.to_le_bytes() });
+        }
+        assert_eq!(mcr::decode_csharp_bytes(&bytes), src, "be={be}");
+        let cmds = mcr::parse_commands(&mcr::decode_csharp_bytes(&bytes)).unwrap();
+        assert_eq!(
+            names(&cmds),
+            vec!["DELAY", "TYPE TEXT", "END IF"],
+            "be={be}"
+        );
+    }
+    // Single-line UTF-16LE without BOM or trailing newline.
+    let mut bytes = Vec::new();
+    for u in "ENDIF".encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    assert_eq!(mcr::decode_csharp_bytes(&bytes), "ENDIF");
+
+    // UTF-8 with a NUL inside a text field is not UTF-16.
+    let cmds = mcr::parse_commands(&mcr::decode_csharp_bytes(
+        b"TYPE TEXT : a\0b\nDELAY : 1\n",
+    ))
+    .unwrap();
+    assert_eq!(names(&cmds), vec!["TYPE TEXT", "DELAY"]);
 }
 
 /// `GetCodeByKey`: `IndexOf("KeyCode") > -1` → `int.Parse(Substring(7))`

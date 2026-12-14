@@ -151,14 +151,13 @@ const ABORT_FIXTURES: &[&str] = &[
 /// than an error. They cannot join the whole-corpus sweeps (which assert
 /// a non-empty command list) and are covered by dedicated tests instead.
 const EMPTY_OK_FIXTURES: &[&str] = &[
-    "52-utf16le-no-bom.mcr",
     // 74-* encoding probes that decode to text with NO recognizable
-    // command lines (NUL-riddled UTF-16/UTF-32 without BOM, or the
-    // `FF FE 00 00` UTF-32-misdetected trap) — `parse_commands` returns
-    // `Ok([])`. Covered by `fuzz_fixtures.rs` decode tests.
+    // command lines (UTF-32 without BOM, or the `FF FE 00 00`
+    // UTF-32-misdetected trap) — `parse_commands` returns `Ok([])`.
+    // UTF-16 without BOM is sniffed and parses (data-loss rescue), so
+    // `52-*`/`74-*-utf16*-nobom` are ordinary corpus members now.
+    // Covered by `fuzz_fixtures.rs` decode tests.
     "74-fuzz-encoding-boms-utf16-nul-first.mcr",
-    "74-fuzz-encoding-boms-utf16be-nobom.mcr",
-    "74-fuzz-encoding-boms-utf16le-nobom.mcr",
     "74-fuzz-encoding-boms-utf32le-nobom.mcr",
 ];
 
@@ -443,15 +442,13 @@ fn parse_error_edges_fixture_aborts_at_line_1() {
 }
 
 /// `52-utf16le-no-bom.mcr` is UTF-16LE WITHOUT a BOM: `File.OpenText`
-/// does not sniff it, so the bytes decode as UTF-8 — NUL bytes are valid
-/// UTF-8 and the embedded `0x0D`/`0x0A` still split lines, but every
-/// resulting line is unknown to the parser. `parse_commands` therefore
-/// returns `Ok([])`, not an error and not commands.
+/// does not sniff it and would open an empty macro; the data-loss
+/// rescue sniffs the NUL pattern, so all three commands parse.
 #[test]
-fn utf16le_no_bom_fixture_parses_to_zero_commands() {
+fn utf16le_no_bom_fixture_parses_via_sniff() {
     openrecorder_engine::register_command_parsers();
     let cmds = parse_fixture("52-utf16le-no-bom.mcr");
-    assert!(cmds.is_empty(), "expected 0 commands, got {}", cmds.len());
+    assert_eq!(cmds.len(), 3, "expected 3 commands, got {}", cmds.len());
 }
 
 /// Documented intentional normalizations — cases where the serialized
@@ -684,6 +681,7 @@ fn every_fixture_command_count_is_pinned() {
         ("49-utf16be-bom.mcr", 3),
         ("50-utf32le-bom.mcr", 3),
         ("51-utf32be-bom.mcr", 3),
+        ("52-utf16le-no-bom.mcr", 3), // sniffed UTF-16 rescue
         ("53-invalid-utf8.mcr", 3),
         ("55-label-goto-colon-space.mcr", 7),
         ("56-trailing-colon-quirks.mcr", 5),
@@ -699,6 +697,8 @@ fn every_fixture_command_count_is_pinned() {
         ("74-fuzz-encoding-boms-utf16-odd-tail.mcr", 2),
         ("74-fuzz-encoding-boms-utf16be.mcr", 2),
         ("74-fuzz-encoding-boms-utf16le.mcr", 2),
+        ("74-fuzz-encoding-boms-utf16be-nobom.mcr", 2), // sniffed rescue
+        ("74-fuzz-encoding-boms-utf16le-nobom.mcr", 2), // sniffed rescue
         ("74-fuzz-encoding-boms-utf32be.mcr", 2),
         ("74-fuzz-encoding-boms-utf32le.mcr", 2),
         ("79-fuzz-escapes.mcr", 33),

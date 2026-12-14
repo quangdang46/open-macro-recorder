@@ -463,17 +463,26 @@ fn fuzz74_encoding_boms_decode_matrix() {
     }
 }
 
-/// The four no-BOM / misdetected encodings decode to NUL-riddled text
-/// where every line is unknown -> `Ok([])` (EMPTY_OK_FIXTURES members).
+/// UTF-16LE/BE without BOM is sniffed from its NUL pattern (data-loss
+/// rescue — `StreamReader` would open these EMPTY) and parses; the
+/// misdetected encodings still decode to NUL-riddled text where every
+/// line is unknown -> `Ok([])` (EMPTY_OK_FIXTURES members).
 /// VERIFY: `FF FE 00 00` — whether .NET `StreamReader` detects UTF-32 at
 /// all is itself unverified; this implementation sniffs UTF-32LE first.
 #[test]
-fn fuzz74_no_bom_encodings_parse_to_zero_commands() {
+fn fuzz74_no_bom_encodings_sniff_or_parse_to_zero() {
     openrecorder_engine::register_command_parsers();
     for name in [
-        "74-fuzz-encoding-boms-utf16-nul-first.mcr",
         "74-fuzz-encoding-boms-utf16be-nobom.mcr",
         "74-fuzz-encoding-boms-utf16le-nobom.mcr",
+    ] {
+        let text = fixture_text(name);
+        assert_eq!(text, "DELAY : 5\r\nMouse : 1 : 2 : Click\r\n", "{name}");
+        let cmds = mcr::parse_commands(&text).unwrap();
+        assert_eq!(cmds.len(), 2, "{name}: expected DELAY + MOUSE");
+    }
+    for name in [
+        "74-fuzz-encoding-boms-utf16-nul-first.mcr",
         "74-fuzz-encoding-boms-utf32le-nobom.mcr",
     ] {
         let text = fixture_text(name);
@@ -488,16 +497,16 @@ fn fuzz74_no_bom_encodings_parse_to_zero_commands() {
 /// `74-fuzz-encoding-boms-invalid-utf8.bin` — invalid UTF-8 byte battery
 /// (overlong, surrogate-in-UTF-8, truncated, 5-byte, `F8`, `FF`,
 /// >U+10FFFF). Not a `.mcr` so the corpus scanners skip it; wired here.
-/// VERIFY: the U+FFFD count (15) and per-line placement depend on the
-/// exact .NET `StreamReader` fallback decoder — pin this implementation's output.
+/// Each invalid byte now decodes as Windows-1252 (data-loss rescue), so
+/// no U+FFFD is produced at all.
 #[test]
-fn fuzz74_invalid_utf8_bin_decodes_lossy_and_aborts() {
+fn fuzz74_invalid_utf8_bin_decodes_cp1252_and_aborts() {
     openrecorder_engine::register_command_parsers();
     let text = fixture_text("74-fuzz-encoding-boms-invalid-utf8.bin");
     let fffd = text.chars().filter(|&c| c == '\u{FFFD}').count();
-    assert_eq!(fffd, 15, "invalid-utf8.bin U+FFFD count drifted");
-    // Lines 1-2 start with U+FFFD -> unknown -> skip; line 3
-    // `DELAY : 7<FFFD>` fails int.Parse -> whole-file abort.
+    assert_eq!(fffd, 0, "invalid-utf8.bin U+FFFD count drifted");
+    // Lines 1-2 start with cp1252 garbage -> unknown -> skip; line 3
+    // `DELAY : 7<cp1252>` fails int.Parse -> whole-file abort.
     assert_file_aborts_at("74-fuzz-encoding-boms-invalid-utf8.bin", 3);
 }
 
