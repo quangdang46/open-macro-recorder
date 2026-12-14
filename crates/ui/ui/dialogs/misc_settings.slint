@@ -90,6 +90,11 @@ export component SettingsForm inherits DialogWindow {
     // checkbox (only grpMouse.Enabled does). Frozen at the load-time
     // value; set once by `apply_settings_draft_to_form`.
     in property <bool> mouse-radios-enabled: true;
+    // WinForms grpMouse.Enabled=false disables children effectively
+    // even though the radios' own flag is frozen; GroupBoxPanel only
+    // grays its caption, so fold the live checkbox in here.
+    out property <bool> mouse-radios-effective-enabled:
+        root.mouse-radios-enabled && root.enable-mouse-rec;
     in-out property <bool> enable-keyboard-rec: false;
     in-out property <bool> spy-mode: false;
     // rbRecMouse.Checked == Settings.RecordMouseMoves.
@@ -367,7 +372,7 @@ export component SettingsForm inherits DialogWindow {
                 checked: !root.record-mouse-moves;
                 tab-stop: !root.record-mouse-moves;
                 // Frozen at Load — see `mouse-radios-enabled`.
-                enabled: root.mouse-radios-enabled;
+                enabled: root.mouse-radios-effective-enabled;
                 clicked => { root.record-mouse-moves = false; }
                 arrow-prev => { root.record-mouse-moves = true; rb-moves-also.focus-control(); }
                 arrow-next => { root.record-mouse-moves = true; rb-moves-also.focus-control(); }
@@ -381,7 +386,7 @@ export component SettingsForm inherits DialogWindow {
                 checked: root.record-mouse-moves;
                 tab-stop: root.record-mouse-moves;
                 // Frozen at Load — see `mouse-radios-enabled`.
-                enabled: root.mouse-radios-enabled;
+                enabled: root.mouse-radios-effective-enabled;
                 clicked => { root.record-mouse-moves = true; }
                 arrow-prev => { root.record-mouse-moves = false; rb-clicks-only.focus-control(); }
                 arrow-next => { root.record-mouse-moves = false; rb-clicks-only.focus-control(); }
