@@ -83,6 +83,47 @@ use crate::settings::Settings;
 /// own `set_cursor_pos` calls too, so a grace window is required.
 const INJECTED_MOVE_GRACE_MS: i64 = 100;
 
+/// Empty-loop spin guard: a `LABEL`/`GOTO` (or empty `REPEAT`) cycle with
+/// no `DELAY` and no OS-touching command otherwise runs ~700k commands/s
+/// and pins a core at 100% for as long as the macro plays — starving the
+/// UI/stop path on few-core machines and flooding `ProgressChanged`
+/// handlers. The specified loop marshals every progress update to the UI
+/// thread, which throttles it implicitly; this guard is the explicit
+/// equivalent. It only engages when [`SPIN_GUARD_COMMANDS`] commands
+/// complete inside [`SPIN_GUARD_WINDOW`] — any macro whose commands touch
+/// the OS (injection, capture, clipboard) is orders of magnitude slower
+/// per command and never waits.
+const SPIN_GUARD_COMMANDS: u32 = 1024;
+const SPIN_GUARD_WINDOW: Duration = Duration::from_millis(16);
+
+struct SpinGuard {
+    window_start: std::time::Instant,
+    count: u32,
+}
+
+impl SpinGuard {
+    fn new() -> Self {
+        Self {
+            window_start: std::time::Instant::now(),
+            count: 0,
+        }
+    }
+
+    /// Call once per executed command (or empty-list playback pass).
+    fn tick(&mut self) {
+        self.count += 1;
+        if self.count < SPIN_GUARD_COMMANDS {
+            return;
+        }
+        self.count = 0;
+        let elapsed = self.window_start.elapsed();
+        if elapsed < SPIN_GUARD_WINDOW {
+            std::thread::sleep(SPIN_GUARD_WINDOW - elapsed);
+        }
+        self.window_start = std::time::Instant::now();
+    }
+}
+
 /// Events the playback engine emits — the Rust equivalent of the specified
 /// `ProgressChanged` / `PlaybackIterationChanged` / `StatusChanged` /
 /// `PlaybackFinished` events. The `PlaybackForm` UI bead consumes these.
@@ -1745,6 +1786,9 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
         }
     };
     let cmd_len = loaded.commands.len();
+    // Persists across outer passes so `NumberOfPlaybacks == 0` over a
+    // one-command macro is throttled the same as an in-macro GOTO loop.
+    let mut spin_guard = SpinGuard::new();
     if cmd_len == 0 {
         // `ProcessCommandChain`'s OUTER playback-count loop is NOT
         // skipped for an empty command list: it emits one
@@ -1772,6 +1816,9 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
                 });
                 count += 1;
                 this.count_playbacks.store(count, Ordering::SeqCst);
+                // A huge finite X-times over an empty list would
+                // otherwise spin emitting IterationChanged.
+                spin_guard.tick();
             }
         }
         this.finish();
@@ -2002,6 +2049,7 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
                 this.finish();
                 return;
             }
+            spin_guard.tick();
         }
 
         count += 1;
@@ -2727,6 +2775,58 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         cond()
+    }
+
+    /// An empty `LABEL`/`GOTO` cycle must not pin a core: before the
+    /// spin guard it ran ~355k commands in 500 ms (100% CPU, flooding
+    /// progress handlers). The guard caps sustained throughput at
+    /// 1024 commands / 16 ms (~64k/s), so 500 ms stays well under
+    /// 100k, and `stop()` still lands promptly.
+    #[test]
+    fn empty_goto_loop_is_throttled_and_stoppable() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let host = TestHost::new();
+        let engine = PlaybackEngine::new(Box::new(host.clone()), Box::new(host.clone()), s);
+        engine.load_commands(vec![
+            sc(LabelCommand {
+                label_name: "x".to_string(),
+            }),
+            sc(GotoCommand {
+                label_name: "x".to_string(),
+            }),
+        ]);
+        let progress = Arc::new(AtomicUsize::new(0));
+        let progress2 = progress.clone();
+        engine.add_event_handler(move |e| {
+            if matches!(e, PlaybackEvent::ProgressChanged { .. }) {
+                progress2.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        engine.start();
+        std::thread::sleep(Duration::from_millis(500));
+        let n = progress.load(Ordering::SeqCst);
+        engine.stop();
+        assert!(wait_for(|| !engine.worker_alive(), 3000));
+        assert!(n < 100_000, "empty loop spun {n} commands in 500ms");
+        assert!(n > 1_000, "empty loop barely ran ({n} in 500ms)");
+    }
+
+    /// The spin guard must not pathologically slow a finite fast macro:
+    /// 20k empty REPEAT iterations complete in well under 3 s (the
+    /// guard's sustained cap alone allows ~64k commands/s).
+    #[test]
+    fn finite_empty_repeat_still_completes_quickly() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let mut repeat = RepeatCommand::new();
+        repeat.repeat_count = 20_000;
+        let f = fixture(s, vec![sc(repeat), sc(EndRepeatCommand)]);
+        f.engine.start();
+        assert!(
+            wait_for(|| !finished_events(&f.events).is_empty(), 3000),
+            "20k empty REPEAT did not finish within 3s"
+        );
     }
 
     fn send_keys(host: &TestHost) -> Vec<String> {
