@@ -7064,6 +7064,46 @@ mod tests {
         }
     }
 
+    /// Slint `clicked`/`pressed` are left-button only, but
+    /// `pointer-event` fires for every button (right/middle/back/
+    /// forward). WinForms scrollbars, TrackBar and the image-overlay
+    /// region drag react to the left button only, so every custom
+    /// scrollbar/slider/overlay handler that acts on `down` must
+    /// gate on `PointerEventButton.left` — otherwise a right- or
+    /// middle-click pages the list, jumps the slider value, or
+    /// starts/ends a region capture. Focus-only and menu-dismiss
+    /// handlers stay ungated on purpose (any button focuses /
+    /// dismisses in WinForms) and are not listed here.
+    #[test]
+    fn pointer_down_actions_gate_on_left_button() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        // (file, minimum left-gated down/up conditions)
+        for (rel, min_gated) in [
+            // row press/drag/marquee (3) + page-up, page-down, thumb grab
+            ("command_list.slint", 6),
+            // empty-area/row/check gates (4) + page-up, page-down, thumb
+            ("launcher_window.slint", 7),
+            // page zones x2, thumb grab, arrows x2
+            ("dialogs/misc_welcome.slint", 5),
+            // TrackBar down + up
+            ("dialogs/misc_widgets.slint", 2),
+            // region-capture overlay down + up
+            ("dialogs/misc_image_overlay.slint", 2),
+            // combo dropdown scrollbar down + up
+            ("edit_dialog_base.slint", 2),
+        ] {
+            let src = std::fs::read_to_string(ui.join(rel)).unwrap();
+            let gated = src.matches("PointerEventKind.down\n").count()
+                + src.matches("PointerEventKind.up\n").count();
+            let left_gated = src.matches("PointerEventButton.left").count();
+            assert!(
+                left_gated >= min_gated,
+                "{rel}: only {left_gated} left-button gates, want >= {min_gated} \
+                 (down/up conditions present: {gated})"
+            );
+        }
+    }
+
     #[test]
     #[should_panic(expected = "startup trial dialog")]
     fn startup_gate_form_failure_is_fatal() {

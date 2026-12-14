@@ -77,7 +77,8 @@ export component ImageOverlayForm inherits Window {
         mouse-cursor: crosshair;
 
         pointer-event(event) => {
-            if (event.kind == PointerEventKind.down) {
+            if (event.kind == PointerEventKind.down
+                && event.button == PointerEventButton.left) {
                 root.dragging = true;
                 root.moved = false;
                 root.drag-start-x = self.mouse-x;
@@ -89,7 +90,8 @@ export component ImageOverlayForm inherits Window {
                 // above are only the fallback for hosts without
                 // `get_cursor_pos` (headless/mock).
                 root.drag-begin();
-            } else if (event.kind == PointerEventKind.up) {
+            } else if (event.kind == PointerEventKind.up
+                       && event.button == PointerEventButton.left) {
                 if (root.dragging) {
                     root.dragging = false;
                     root.region-selected(

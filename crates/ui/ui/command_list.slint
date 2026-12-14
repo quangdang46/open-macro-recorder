@@ -885,7 +885,9 @@ export component CommandList inherits Rectangle {
             width: parent.width - 8px;
             height: max(root.thumb-y, 0px);
             pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down && root.scroll-enabled) {
+                if (ev.kind == PointerEventKind.down
+                        && ev.button == PointerEventButton.left
+                        && root.scroll-enabled) {
                     flick.content-y = min(
                         flick.content-y + (root.view-h - root.row-h), 0px);
                 }
@@ -898,7 +900,9 @@ export component CommandList inherits Rectangle {
             height: max(root.view-h - root.arrow-h * 2
                         - root.thumb-y - root.thumb-h, 0px);
             pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down && root.scroll-enabled) {
+                if (ev.kind == PointerEventKind.down
+                        && ev.button == PointerEventButton.left
+                        && root.scroll-enabled) {
                     flick.content-y = max(
                         flick.content-y - (root.view-h - root.row-h),
                         -root.max-scroll);
@@ -935,7 +939,8 @@ export component CommandList inherits Rectangle {
                 height: 100%;
                 pointer-event(ev) => {
                     if (!root.scroll-enabled) { return; }
-                    if (ev.kind == PointerEventKind.down) {
+                    if (ev.kind == PointerEventKind.down
+                        && ev.button == PointerEventButton.left) {
                         root.drag-start-y = thumb-ta.mouse-y;
                         root.drag-start-scroll = -flick.content-y;
                     } else if (ev.kind == PointerEventKind.move

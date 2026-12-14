@@ -621,14 +621,18 @@ export component WinTrackBar inherits Rectangle {
             enabled: root.enabled;
             // No `mouse-cursor`: C# has zero `Cursors.Hand`.
             pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down) {
+                // WinForms TrackBar reacts to the left button only;
+                // pointer-event fires for right/middle/extra too.
+                if (ev.kind == PointerEventKind.down
+                    && ev.button == PointerEventButton.left) {
                     // the desktop UI gives a control focus on mouse-down.
                     kb-scope.focus();
                     root.dragging = true;
                     root.value = value-from-x(self.mouse-x, parent.width - 10px - root.thumb-w);
                 } else if (ev.kind == PointerEventKind.move && root.dragging) {
                     root.value = value-from-x(self.mouse-x, parent.width - 10px - root.thumb-w);
-                } else if (ev.kind == PointerEventKind.up) {
+                } else if (ev.kind == PointerEventKind.up
+                           && ev.button == PointerEventButton.left) {
                     root.dragging = false;
                 }
             }

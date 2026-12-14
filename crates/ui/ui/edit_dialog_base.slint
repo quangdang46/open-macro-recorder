@@ -422,7 +422,8 @@ export component DlgEdit inherits Rectangle {
             height: 100%;
             enabled: root.enabled && parent.max-scroll > 0px;
             pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down) {
+                if (ev.kind == PointerEventKind.down
+                    && ev.button == PointerEventButton.left) {
                     root.sb-drag = true;
                     root.sb-grab = self.mouse-y - thumb.y;
                     root.scroll-pos = (self.mouse-y - root.sb-grab)
@@ -430,7 +431,8 @@ export component DlgEdit inherits Rectangle {
                 } else if (ev.kind == PointerEventKind.move && root.sb-drag) {
                     root.scroll-pos = (self.mouse-y - root.sb-grab)
                         / parent.travel * parent.max-scroll;
-                } else if (ev.kind == PointerEventKind.up) {
+                } else if (ev.kind == PointerEventKind.up
+                           && ev.button == PointerEventButton.left) {
                     root.sb-drag = false;
                 }
             }

@@ -866,7 +866,9 @@ export component LauncherWindow inherits DialogWindow {
                     width: parent.width - 8px;
                     height: max(listview.thumb-y, 0px);
                     pointer-event(ev) => {
-                        if (ev.kind == PointerEventKind.down && listview.scroll-enabled) {
+                        if (ev.kind == PointerEventKind.down
+                                && ev.button == PointerEventButton.left
+                                && listview.scroll-enabled) {
                             flick.content-y = min(
                                 flick.content-y + (listview.view-h - listview.row-h), 0px);
                         }
@@ -879,7 +881,9 @@ export component LauncherWindow inherits DialogWindow {
                     height: max(listview.view-h - listview.arrow-h * 2
                                 - listview.thumb-y - listview.thumb-h, 0px);
                     pointer-event(ev) => {
-                        if (ev.kind == PointerEventKind.down && listview.scroll-enabled) {
+                        if (ev.kind == PointerEventKind.down
+                                && ev.button == PointerEventButton.left
+                                && listview.scroll-enabled) {
                             flick.content-y = max(
                                 flick.content-y - (listview.view-h - listview.row-h),
                                 -listview.max-scroll);
@@ -919,7 +923,8 @@ export component LauncherWindow inherits DialogWindow {
                         height: 100%;
                         pointer-event(ev) => {
                             if (!listview.scroll-enabled) { return; }
-                            if (ev.kind == PointerEventKind.down) {
+                            if (ev.kind == PointerEventKind.down
+                                && ev.button == PointerEventButton.left) {
                                 listview.drag-start-y = thumb-ta.mouse-y;
                                 listview.drag-start-scroll = -flick.content-y;
                             } else if (ev.kind == PointerEventKind.move
