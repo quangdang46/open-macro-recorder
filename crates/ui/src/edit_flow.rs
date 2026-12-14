@@ -1706,6 +1706,12 @@ impl AppState {
             self.selection = vec![index];
             self.selection_anchor = Some(index);
             self.current = Some(index);
+            // The new row becomes the selection/focus — scroll it into
+            // view like `BulkAddCommands`' `EnsureVisible`. Without it
+            // an append-insert into a long list (no focused row) or an
+            // insert below the last visible row selects a row the user
+            // cannot see, so the insert looks like it did nothing.
+            self.pending_ensure_visible = Some(index);
         }
         self.dirty = true;
         // C# logs `macroCommand.ToString()` — the (possibly dialog-edited)
@@ -4263,6 +4269,35 @@ mod tests {
         state.confirm_dialog();
         assert_eq!(names(&state).len(), 5);
         assert_eq!(names(&state)[4], "COMMENT");
+    }
+
+    #[test]
+    fn insert_queues_ensure_visible_for_new_row() {
+        // Non-editable insert appended to a long list (no focus): the new
+        // row is selected/focused, so it must be scrolled into view —
+        // otherwise the insert looks like it did nothing.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_current_index(None);
+        assert!(matches!(
+            state.insert_command("ENDIF"),
+            MenuOutcome::Handled
+        ));
+        assert_eq!(state.selection(), &[3]);
+        assert_eq!(state.take_ensure_visible(), Some(3));
+
+        // Editable insert: queued on dialog OK (finish_insert), not while
+        // the dialog is pending and not on Cancel (row removed again).
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
+        state.set_current_index(Some(0));
+        let _ = state.insert_command("CommentCommand");
+        assert_eq!(state.take_ensure_visible(), None);
+        state.confirm_dialog();
+        assert_eq!(state.take_ensure_visible(), Some(1));
+
+        let mut state = state_with_commands(&["DELAY : 1"]);
+        let _ = state.insert_command("CommentCommand");
+        state.cancel_dialog();
+        assert_eq!(state.take_ensure_visible(), None);
     }
 
     #[test]
