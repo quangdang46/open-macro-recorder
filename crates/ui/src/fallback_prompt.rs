@@ -626,7 +626,7 @@ fn run_helper_prompt(req: &HelperRequest) -> i32 {
             return 1;
         }
     };
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     form.set_window_title(req.title.clone().into());
     form.set_mode(req.mode);
     form.set_body_text(req.text.clone().into());

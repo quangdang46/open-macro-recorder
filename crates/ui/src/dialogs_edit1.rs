@@ -1400,7 +1400,7 @@ pub fn open_edit_mouse(
         }
     };
     let form = EditMouseForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     let session = Rc::new(RefCell::new(DialogSession {
         finished: false,
@@ -1526,7 +1526,7 @@ pub fn open_edit_keyboard(
         }
     };
     let form = EditKeyboardForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     let session = Rc::new(RefCell::new(DialogSession {
         finished: false,
@@ -1602,7 +1602,7 @@ pub fn open_edit_delay(
         }
     };
     let form = EditDelayForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     let session = Rc::new(RefCell::new(DialogSession {
         finished: false,
@@ -1699,7 +1699,7 @@ pub fn open_edit_wait_for_window(
         }
     };
     let form = EditWaitForWindowForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     let titles = window_titles_for_dialog(&*host);
     // `cmbWindows.Text = caption` selects the matching item — mirror
@@ -1800,7 +1800,7 @@ pub fn open_edit_wait_for_user(
         }
     };
     let form = EditWaitForUserForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     let session = Rc::new(RefCell::new(DialogSession {
         finished: false,
@@ -1876,7 +1876,7 @@ pub fn open_edit_wait_process(
         }
     };
     let form = EditWaitProcessForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     let names = process_names_for_dialog(&*host);
     // Same `ComboBox.Text` -> `SelectedIndex` mirror as wait-for-window.

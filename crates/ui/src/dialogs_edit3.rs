@@ -1609,7 +1609,7 @@ fn open_color_picker(
             return Err(e);
         }
     };
-    picker.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(picker);
     // `SelectorUtils.ShowColorPickerForm` / `EditIfPixelForm.
     // btnCaptureColor_Click` return `RgbColor` (plus X/Y on the IF form)
     // UNCONDITIONALLY — the auto-properties stay 0 when F2 never
@@ -2120,7 +2120,7 @@ pub fn open_edit_find_pixel(
     };
     let stored_rect = draft.stored_rect;
     let form = EditFindPixelForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_find_pixel_form(&form);
     let session = new_session(on_closed);
     {
@@ -2276,7 +2276,7 @@ pub fn open_edit_if_pixel_found(
     };
     let stored_rect = draft.stored_rect;
     let form = EditIfPixelFoundForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_if_pixel_found_form(&form);
     let session = new_session(on_closed);
     let hooks = hooks_with_prevent_close(hooks, &session);
@@ -2477,7 +2477,7 @@ pub fn open_edit_if_pixel(
         }
     };
     let form = EditIfPixelForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
     let hooks = hooks_with_prevent_close(hooks, &session);
@@ -2647,7 +2647,7 @@ pub fn open_edit_find_image(
     };
     let image_bytes = Rc::new(RefCell::new(draft.image_bytes.clone()));
     let form = EditFindImageForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
     {
@@ -2796,7 +2796,7 @@ pub fn open_edit_if_image(
     };
     let image_bytes = Rc::new(RefCell::new(draft.image_bytes.clone()));
     let form = EditIfImageForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
     let hooks = hooks_with_prevent_close(hooks, &session);

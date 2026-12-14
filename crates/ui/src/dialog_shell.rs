@@ -2609,7 +2609,7 @@ fn open_settings_dialog(ctx: &ShellCtx) {
             return;
         }
     };
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     dialogs_misc::load_settings_form(&form, ctx.state.borrow().settings());
 
     {
@@ -2748,7 +2748,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
             return;
         }
     };
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     // `DateTimePicker.Value` defaults to now and the radio defaults
     // to One time — without this the picker's 2024-01-01 defaults make
     // every OK click schedule a stale date.
@@ -3063,7 +3063,7 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
             return;
         }
     };
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     dialogs_misc::apply_hotkey_bind_rows(&form, &entries);
     {
         let weak = form.as_weak();
@@ -3179,7 +3179,7 @@ fn open_about_dialog(ctx: &ShellCtx) {
             return;
         }
     };
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     let license = crate::licensing::LicenseState::load();
     dialogs_misc::load_about_form(&form, license.registered_user());
     {
@@ -3223,7 +3223,7 @@ fn open_register_dialog(ctx: &ShellCtx) {
             return;
         }
     };
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     let view = crate::licensing::LicenseState::load().register_view();
     dialogs_misc::load_trial_form(&form, &view);
 
@@ -3358,7 +3358,7 @@ fn open_startup_trial_gate(ctx: &ShellCtx) {
         // all. Fatal like the C# ctor throw (ExceptionForm + exit).
         Err(e) => startup_gate_form_failed("create", &e),
     };
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     let view = crate::licensing::LicenseState::load().trial_view();
     dialogs_misc::load_trial_form(&form, &view);
 
@@ -3540,7 +3540,7 @@ pub fn run_update_check(ctx: &ShellCtx, show_latest_ver_msg: bool) {
                         return;
                     }
                 };
-                form.set_chrome_dark(crate::strips::chrome_dark());
+                crate::bind_chrome_dark!(form);
                 dialogs_misc::apply_update_progress_status(
                     &form,
                     dialogs_misc::UPDATE_PROGRESS_DEFAULT_STATUS,
@@ -3604,7 +3604,7 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
             return;
         }
     };
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     dialogs_misc::apply_update_fail_to_form(&form, UpdateFailChoice::CheckPricing, "", "");
     // The CheckPricing arm closes through a 4s deferred timer while the
     // window stays clickable — a dismiss during the sleep plus the
@@ -3851,7 +3851,7 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
             return;
         }
     };
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     let recent = ctx.state.borrow().recent_files().to_vec();
     let draft = dialogs_misc::WelcomeDraft::from_recent_files(&recent);
     dialogs_misc::apply_welcome_draft_to_form(&draft, &form);
@@ -4166,7 +4166,7 @@ fn show_prompt_form(
             return;
         }
     };
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     dialogs_misc::apply_prompt_spec_to_form(spec, &form);
     let on_result = std::sync::Arc::new(on_result);
     // Once-guard: the three close paths (native X / drawn X / OK) all
@@ -4302,7 +4302,7 @@ fn open_bulk_timeouts_dialog(ctx: &ShellCtx) {
             return;
         }
     };
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     dialogs_misc::apply_bulk_draft_to_form(
         &dialogs_misc::BulkTimeoutsDraft {
             mode: 0,
@@ -4442,7 +4442,7 @@ fn build_exception_dialog(text: &str) -> Option<ExceptionForm> {
             return None;
         }
     };
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     dialogs_misc::apply_exception_to_form(&form, text);
     {
         let weak = form.as_weak();

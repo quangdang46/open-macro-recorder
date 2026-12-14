@@ -1485,7 +1485,7 @@ pub fn open_edit_file_open(
         None => return Ok(None),
     };
     let form = EditFileOpenForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     {
         let weak = form.as_weak();
@@ -1528,7 +1528,7 @@ pub fn open_edit_copy_file(
         None => return Ok(None),
     };
     let form = EditCopyFileForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     {
         let weak = form.as_weak();
@@ -1568,7 +1568,7 @@ pub fn open_edit_del_file(
         None => return Ok(None),
     };
     let form = EditDelFileForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     {
         let weak = form.as_weak();
@@ -1597,7 +1597,7 @@ pub fn open_edit_if_file_exists(
         None => return Ok(None),
     };
     let form = EditIfFileExistsForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     {
         let weak = form.as_weak();
@@ -1633,7 +1633,7 @@ pub fn open_edit_close_window(
         None => return Ok(None),
     };
     let form = EditCloseWindowForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_close_window_form(&form);
     let titles = window_titles_for_dialog(&**host);
     // `cmbWindows.Text = caption` selects the matching item — mirror
@@ -1678,7 +1678,7 @@ pub fn open_edit_switch_to_window(
         None => return Ok(None),
     };
     let form = EditSwitchToWindowForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_switch_to_window_form(&form);
     let titles = window_titles_for_dialog(&**host);
     // Same `ComboBox.Text` -> `SelectedIndex` mirror as wait-for-window.
@@ -1721,7 +1721,7 @@ pub fn open_edit_if_window_exists(
         None => return Ok(None),
     };
     let form = EditIfWindowExistsForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_if_window_exists_form(&form);
     let titles = window_titles_for_dialog(&**host);
     // Same `ComboBox.Text` -> `SelectedIndex` mirror as wait-for-window.
@@ -1764,7 +1764,7 @@ pub fn open_edit_if_wnd_in_focus(
         None => return Ok(None),
     };
     let form = EditIfWndInFocusForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_if_wnd_in_focus_form(&form);
     let titles = window_titles_for_dialog(&**host);
     // Same `ComboBox.Text` -> `SelectedIndex` mirror as wait-for-window.
@@ -1808,7 +1808,7 @@ pub fn open_edit_move_wnd(
         None => return Ok(None),
     };
     let form = EditMoveWndForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     let titles = window_titles_for_dialog(&**host);
     // `EditMoveWndForm_Load`: `cmbWindows.Text = WindowCaption` sets
@@ -1898,7 +1898,7 @@ pub fn open_edit_if_process(
         None => return Ok(None),
     };
     let form = EditIfProcessForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     let names = process_names_for_dialog(&**host);
     // Same `ComboBox.Text` -> `SelectedIndex` mirror as wait-process.
@@ -1940,7 +1940,7 @@ pub fn open_edit_set_clip(
         None => return Ok(None),
     };
     let form = EditSetClipForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     let _ = hooks;
     crate::dialog_shell::show_centered(&form)?;
@@ -1959,7 +1959,7 @@ pub fn open_edit_incr_clip(
         None => return Ok(None),
     };
     let form = EditIncrClipForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     let _ = hooks;
     crate::dialog_shell::show_centered(&form)?;
@@ -1978,7 +1978,7 @@ pub fn open_edit_type_text(
         None => return Ok(None),
     };
     let form = EditTypeTextForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     let _ = hooks;
     crate::dialog_shell::show_centered(&form)?;
@@ -1997,7 +1997,7 @@ pub fn open_edit_type_date(
         None => return Ok(None),
     };
     let form = EditTypeDateForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     let _ = hooks;
     crate::dialog_shell::show_centered(&form)?;
@@ -2018,7 +2018,7 @@ pub fn open_edit_type_envir(
         None => return Ok(None),
     };
     let form = EditTypeEnvirForm::new()?;
-    form.set_chrome_dark(crate::strips::chrome_dark());
+    crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
     form.set_env_names(string_model(env_var_names()));
     let _ = hooks;

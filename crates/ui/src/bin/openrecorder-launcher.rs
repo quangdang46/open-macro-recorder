@@ -2006,7 +2006,7 @@ fn open_edit_dialog(
             return;
         }
     };
-    form.set_chrome_dark(openrecorder_ui::strips::chrome_dark());
+    openrecorder_ui::bind_chrome_dark!(form);
     // Ghost rows edit their snapshot — `EditedMacroHotkey` is the
     // orphaned `MacroHotkey` (absent from `HotkeyCollection`, so the
     // edit never reaches the store or a re-registration).
@@ -2313,7 +2313,7 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
             return;
         }
     };
-    form.set_chrome_dark(openrecorder_ui::strips::chrome_dark());
+    openrecorder_ui::bind_chrome_dark!(form);
     let draft = launcher_dialogs::settings_draft_for_runtime(&state.borrow().runtime);
     launcher_dialogs::apply_settings_draft_to_form(&draft, &form);
 

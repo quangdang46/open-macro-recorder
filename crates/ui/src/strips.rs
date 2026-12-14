@@ -32,16 +32,23 @@ struct ChromeDarkState {
 impl ChromeDarkState {
     /// Re-detect at most once per `CHROME_DARK_REFRESH_INTERVAL`
     /// (the Linux detector spawns `gsettings`); returns the current
-    /// value either way.
-    fn refresh(&mut self, now: std::time::Instant, detect: impl FnOnce() -> bool) -> bool {
+    /// value and whether it flipped.
+    fn refresh_changed(
+        &mut self,
+        now: std::time::Instant,
+        detect: impl FnOnce() -> bool,
+    ) -> (bool, bool) {
         let due = self
             .last_check
             .is_none_or(|last| now.duration_since(last) >= CHROME_DARK_REFRESH_INTERVAL);
+        let mut changed = false;
         if due {
-            self.value = detect();
+            let detected = detect();
+            changed = detected != self.value;
+            self.value = detected;
             self.last_check = Some(now);
         }
-        self.value
+        (self.value, changed)
     }
 }
 
@@ -71,14 +78,118 @@ pub fn chrome_dark() -> bool {
 
 /// Re-check the system theme (throttled) and return the current
 /// value. The main-window and launcher ticks call this and push the
-/// result into their caption property when it changes; dialogs and
-/// strips opened afterwards read the refreshed value via
-/// `chrome_dark`.
+/// result into their caption property when it changes; a flip also
+/// pushes live into every open dialog registered via
+/// `bind_chrome_dark!`, so a dialog opened before the flip recolours
+/// instead of keeping its creation-time caption until reopened.
 pub fn refresh_chrome_dark() -> bool {
-    CHROME_DARK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .refresh(std::time::Instant::now(), detect_dark_mode_live)
+    let mut state = CHROME_DARK.lock().unwrap_or_else(|e| e.into_inner());
+    CHROME_DARK_TARGETS.with(|targets| {
+        push_chrome_dark_if_changed(
+            &mut state,
+            &mut targets.borrow_mut(),
+            std::time::Instant::now(),
+            detect_dark_mode_live,
+        )
+    })
+}
+
+/// Weak setters of the currently open dialogs' `chrome-dark`
+/// properties. Each returns `false` once its dialog is gone, so a
+/// push prunes dead entries. UI-thread only (Slint weak handles are
+/// not `Send`), hence thread-local storage.
+#[derive(Default)]
+struct ChromeDarkTargets {
+    targets: Vec<Box<dyn FnMut(bool) -> bool>>,
+}
+
+impl ChromeDarkTargets {
+    fn register(&mut self, target: impl FnMut(bool) -> bool + 'static) {
+        self.targets.push(Box::new(target));
+    }
+
+    /// Push `dark` to every live target, dropping dead ones.
+    fn apply(&mut self, dark: bool) {
+        self.targets.retain_mut(|target| target(dark));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.targets.len()
+    }
+}
+
+/// Refresh `state` (throttled) and, only on a flip, push the new
+/// value to the open-dialog targets. Returns the current value.
+fn push_chrome_dark_if_changed(
+    state: &mut ChromeDarkState,
+    targets: &mut ChromeDarkTargets,
+    now: std::time::Instant,
+    detect: impl FnOnce() -> bool,
+) -> bool {
+    let (value, changed) = state.refresh_changed(now, detect);
+    if changed {
+        targets.apply(value);
+    }
+    value
+}
+
+thread_local! {
+    static CHROME_DARK_TARGETS: std::cell::RefCell<ChromeDarkTargets> =
+        std::cell::RefCell::new(ChromeDarkTargets::default());
+    static CHROME_DARK_TIMER: std::cell::RefCell<Option<slint::Timer>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Register an open dialog's `chrome-dark` setter for live theme
+/// flips (see `bind_chrome_dark!`). Registering also prunes setters
+/// of dialogs closed since the last flip, so the registry cannot
+/// grow unboundedly in a session where the theme never changes, and
+/// starts the refresh timer: dialogs can be the only window alive
+/// (startup Trial gate, the fallback-prompt helper process), where
+/// no main-window/launcher tick exists to drive `refresh_chrome_dark`.
+pub fn register_chrome_dark_target(target: impl FnMut(bool) -> bool + 'static) {
+    let current = chrome_dark();
+    CHROME_DARK_TARGETS.with(|targets| {
+        let mut targets = targets.borrow_mut();
+        targets.register(target);
+        targets.apply(current);
+    });
+    CHROME_DARK_TIMER.with(|timer| {
+        let mut timer = timer.borrow_mut();
+        if timer.is_none() {
+            let refresh = slint::Timer::default();
+            refresh.start(
+                slint::TimerMode::Repeated,
+                std::time::Duration::from_secs(1),
+                || {
+                    refresh_chrome_dark();
+                },
+            );
+            *timer = Some(refresh);
+        }
+    });
+}
+
+/// Set a dialog form's `chrome-dark` caption property now and keep
+/// it following live system theme flips while the dialog stays open.
+/// Use instead of a one-shot `set_chrome_dark(chrome_dark())`, which
+/// froze the caption at its creation-time theme.
+#[macro_export]
+macro_rules! bind_chrome_dark {
+    ($form:ident) => {{
+        $form.set_chrome_dark($crate::strips::chrome_dark());
+        let weak = slint::ComponentHandle::as_weak(&$form);
+        $crate::strips::register_chrome_dark_target(move |dark| match weak.upgrade() {
+            Some(form) => {
+                if form.get_chrome_dark() != dark {
+                    form.set_chrome_dark(dark);
+                }
+                true
+            }
+            None => false,
+        });
+    }};
 }
 
 fn detect_dark_mode() -> bool {
@@ -2772,17 +2883,81 @@ mod tests {
             true
         };
         // Inside the throttle window: stale value, no detection.
-        assert!(!state.refresh(t0 + std::time::Duration::from_millis(100), detect));
+        assert!(
+            !state
+                .refresh_changed(t0 + std::time::Duration::from_millis(100), detect)
+                .0
+        );
         assert_eq!(detects.get(), 0);
         // Past the window: live change picked up.
-        assert!(state.refresh(
-            t0 + CHROME_DARK_REFRESH_INTERVAL + std::time::Duration::from_millis(1),
-            detect
-        ));
+        assert!(
+            state
+                .refresh_changed(
+                    t0 + CHROME_DARK_REFRESH_INTERVAL + std::time::Duration::from_millis(1),
+                    detect
+                )
+                .0
+        );
         assert_eq!(detects.get(), 1);
         // Flipping back to light is picked up the same way.
         let t1 = t0 + CHROME_DARK_REFRESH_INTERVAL * 2 + std::time::Duration::from_millis(10);
-        assert!(!state.refresh(t1, || false));
+        assert!(!state.refresh_changed(t1, || false).0);
+    }
+
+    #[test]
+    fn chrome_dark_flip_pushes_to_open_dialog_targets() {
+        // A dialog opened before an OS theme flip kept its creation-
+        // time caption theme until closed/reopened: only the main
+        // window and launcher captions tracked the live value. Open
+        // dialogs now register a weak setter; a flip must push to
+        // every live target, prune dead ones, and stay silent when
+        // the value did not change.
+        let t0 = std::time::Instant::now();
+        let mut state = ChromeDarkState {
+            value: false,
+            last_check: Some(t0),
+        };
+        let mut targets = ChromeDarkTargets::default();
+        let open_dialog = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = std::rc::Rc::clone(&open_dialog);
+        targets.register(move |dark| {
+            seen.set(dark);
+            true
+        });
+        // A dialog closed before the flip: its weak handle is dead.
+        targets.register(|_| false);
+        assert_eq!(targets.len(), 2);
+
+        // No flip: no push, dead target not yet pruned by a push.
+        let t1 = t0 + CHROME_DARK_REFRESH_INTERVAL + std::time::Duration::from_millis(1);
+        assert!(!push_chrome_dark_if_changed(
+            &mut state,
+            &mut targets,
+            t1,
+            || false
+        ));
+        assert!(!open_dialog.get());
+
+        // Flip to dark: the open dialog recolours live, dead pruned.
+        let t2 = t1 + CHROME_DARK_REFRESH_INTERVAL + std::time::Duration::from_millis(1);
+        assert!(push_chrome_dark_if_changed(
+            &mut state,
+            &mut targets,
+            t2,
+            || true
+        ));
+        assert!(open_dialog.get(), "open dialog caption stayed light");
+        assert_eq!(targets.len(), 1);
+
+        // Flip back to light reaches it too.
+        let t3 = t2 + CHROME_DARK_REFRESH_INTERVAL + std::time::Duration::from_millis(1);
+        assert!(!push_chrome_dark_if_changed(
+            &mut state,
+            &mut targets,
+            t3,
+            || false
+        ));
+        assert!(!open_dialog.get());
     }
 
     #[test]
