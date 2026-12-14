@@ -16,7 +16,9 @@
 //! from `dialogs_edit1`.
 //!
 //! spec-faithful quirks preserved:
-//! - Every `SaveCommand` stores the control text VERBATIM (no trim);
+//! - Every `SaveCommand` stores the control text VERBATIM (no trim;
+//!   single-line fields strip a pasted CR — `single_line_text` in
+//!   `dialogs_edit1` — so save/reload can't split the `.mcr` line);
 //!   only the emptiness check trims. Exceptions: SET CLIPBOARD stores
 //!   `Text.Trim()`/`PromptText.Trim()` and TYPE DATE stores
 //!   `FormatString.Trim()`.
@@ -81,8 +83,8 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
-    notify_reject_focus, process_names_for_dialog, window_titles_for_dialog, DialogReject,
-    EditDialogHooks, FocusField, NotifyRequest,
+    notify_reject_focus, process_names_for_dialog, single_line_text, window_titles_for_dialog,
+    DialogReject, EditDialogHooks, FocusField, NotifyRequest,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
 /// (same C# base form).
@@ -362,11 +364,11 @@ impl FileOpenDraft {
         let arguments = if self.parameters_text.trim().is_empty() {
             String::new()
         } else {
-            self.parameters_text.clone()
+            single_line_text(&self.parameters_text)
         };
         cmd.apply_edit_dialog_fields(&EditDialogFields::FileOpen(
             openrecorder_engine::command::FileOpenDialogFields {
-                filename: self.path_text.clone(),
+                filename: single_line_text(&self.path_text),
                 arguments,
                 run_as_administrator: self.run_as_admin,
             },
@@ -476,8 +478,8 @@ impl CopyFileDraft {
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::CopyFile(
             openrecorder_engine::command::CopyFileDialogFields {
-                from_filename: self.from_text.clone(),
-                to_filename: self.to_text.clone(),
+                from_filename: single_line_text(&self.from_text),
+                to_filename: single_line_text(&self.to_text),
             },
         ));
         Ok(())
@@ -535,7 +537,7 @@ impl DelFileDraft {
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::FilePath(
             openrecorder_engine::command::FilePathDialogFields {
-                filename: self.path_text.clone(),
+                filename: single_line_text(&self.path_text),
             },
         ));
         Ok(())
@@ -591,7 +593,7 @@ impl IfFileExistsDraft {
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::FilePath(
             openrecorder_engine::command::FilePathDialogFields {
-                filename: self.path_text.clone(),
+                filename: single_line_text(&self.path_text),
             },
         ));
         Ok(())
@@ -689,7 +691,7 @@ impl WindowTitleDraft {
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::WindowCaption(
             openrecorder_engine::command::WindowCaptionDialogFields {
-                window_caption: self.window_title_text.clone(),
+                window_caption: single_line_text(&self.window_title_text),
                 treat_as_regex: self.treat_as_regex,
             },
         ));
@@ -903,7 +905,7 @@ impl MoveWndDraft {
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::MoveWindow(
             openrecorder_engine::command::MoveWindowDialogFields {
-                window_caption: self.window_title_text.clone(),
+                window_caption: single_line_text(&self.window_title_text),
                 treat_as_regex: self.treat_as_regex,
                 state: dialog_state_to_stored(self.window_state),
                 rect: Rect::new(x, y, x + w, y + h),
@@ -1007,7 +1009,7 @@ impl IfProcessDraft {
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::ProcessName(
             openrecorder_engine::command::ProcessNameDialogFields {
-                process_name: self.process_name_text.clone(),
+                process_name: single_line_text(&self.process_name_text),
                 treat_as_regex: self.treat_as_regex,
             },
         ));
@@ -1103,7 +1105,7 @@ impl SetClipDraft {
             openrecorder_engine::command::SetClipboardDialogFields {
                 text: self.clip_text.trim().to_string(),
                 prompt_for_value: self.prompt_for_value,
-                prompt_text: self.prompt_text.trim().to_string(),
+                prompt_text: single_line_text(&self.prompt_text).trim().to_string(),
             },
         ));
         Ok(())
@@ -1286,7 +1288,7 @@ impl TypeDateDraft {
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
             openrecorder_engine::command::PlainTextDialogFields {
-                text: self.format_text.trim().to_string(),
+                text: single_line_text(&self.format_text).trim().to_string(),
             },
         ));
         Ok(())
@@ -1348,7 +1350,7 @@ impl TypeEnvirDraft {
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
             openrecorder_engine::command::PlainTextDialogFields {
-                text: self.var_name_text.clone(),
+                text: single_line_text(&self.var_name_text),
             },
         ));
         Ok(())
@@ -2731,6 +2733,146 @@ mod tests {
                 focus: "var",
             })
         );
+    }
+
+    #[test]
+    fn single_line_pasted_crlf_survives_save_reload() {
+        // Pasting CRLF text into a single-line editor: Slint turns `\n`
+        // into a space but keeps the `\r`. Every verbatim/trimmed
+        // single-line field below used to store that raw `\r`, which
+        // splits the saved `.mcr` line on reload (the loader splits on
+        // a lone `\r` too) — paths/captions truncated, trailing fields
+        // shifted onto a garbage line. Multiline editors (SET CLIPBOARD
+        // text, TYPE TEXT) are NOT covered: their `to_line` escapes.
+        fn line(cmd: &SharedCommand) -> String {
+            let line = lock_command(cmd).unwrap().to_line();
+            assert!(!line.contains('\r'), "raw CR in saved line: {line:?}");
+            let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+            assert_eq!(back.len(), 1, "reload split the line: {line:?}");
+            let reloaded = lock_command(&back[0]).unwrap().to_line();
+            reloaded
+        }
+
+        let cmd = shared(FileOpenCommand {
+            filename: "old".into(),
+            arguments: String::new(),
+            run_as_administrator: false,
+        });
+        FileOpenDraft {
+            path_text: "C:\\my\r app.exe".into(),
+            parameters_text: "--a\r b".into(),
+            run_as_admin: false,
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(line(&cmd), "OPEN FILE : C:\\my app.exe : --a b : 0");
+
+        let cmd = shared(CopyFileCommand {
+            from_filename: "a".into(),
+            to_filename: "b".into(),
+        });
+        CopyFileDraft {
+            from_text: "a\r 1.txt".into(),
+            to_text: "b\r 2.txt".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(line(&cmd), "COPY FILE : a 1.txt : b 2.txt");
+
+        let cmd = shared(DeleteFileCommand {
+            filename: "x".into(),
+        });
+        DelFileDraft {
+            path_text: "x\r y.txt".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(line(&cmd), "DELETE FILE : x y.txt");
+
+        let cmd = shared(IfFileExistsCommand {
+            filename: "x".into(),
+        });
+        IfFileExistsDraft {
+            path_text: "x\r y.txt".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(line(&cmd), "IF FILE EXISTS : x y.txt");
+
+        let cmd = shared(SwitchToWindowCommand {
+            window_caption: "old".into(),
+            treat_as_regex: false,
+        });
+        WindowTitleDraft {
+            window_title_text: "My\r App".into(),
+            treat_as_regex: false,
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(line(&cmd), "SWITCH TO WINDOW : My App : 0");
+
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "old".into(),
+            treat_as_regex: false,
+            state: 2,
+            rect: Rect::new(0, 0, 10, 10),
+        });
+        MoveWndDraft {
+            window_title_text: "My\r App".into(),
+            x_text: "0".into(),
+            y_text: "0".into(),
+            width_text: "10".into(),
+            height_text: "10".into(),
+            ..Default::default()
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(
+            line(&cmd).starts_with("MOVE WINDOW : My App :"),
+            "{}",
+            line(&cmd)
+        );
+
+        let cmd = shared(IfProcessExistsCommand {
+            process_name: "old".into(),
+            treat_as_regex: false,
+        });
+        IfProcessDraft {
+            process_name_text: "note\r pad".into(),
+            treat_as_regex: false,
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(line(&cmd), "IF PROCESS EXISTS : note pad");
+
+        // SET CLIPBOARD prompt is single-line (the clip text is not).
+        let cmd = shared(SetClipboardCommand::new("old"));
+        SetClipDraft {
+            clip_text: String::new(),
+            prompt_for_value: true,
+            prompt_text: "Enter\r value:".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(line(&cmd), "SET CLIPBOARD :  : 1 : Enter value:");
+
+        let cmd = shared(TypeDateCommand::default());
+        TypeDateDraft {
+            format_text: "yyyy\r MM".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(line(&cmd), "TYPE DATE : yyyy MM");
+
+        let cmd = shared(TypeEnvironmentCommand {
+            var_name: String::new(),
+        });
+        TypeEnvirDraft {
+            var_name_text: "MY\r VAR".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(line(&cmd), "TYPE ENVIRONMENT : MY VAR");
     }
 
     // -- wrong-command guards ----------------------------------------------------

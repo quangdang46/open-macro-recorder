@@ -24,7 +24,8 @@
 //!   to 0.
 //! - `EditWaitForUserForm.SaveCommand` writes `Key`/`Modifiers` only in
 //!   hotkey mode (enforced again in the engine accessor).
-//! - Wait dialogs save the caption/process text verbatim (no trim);
+//! - Wait dialogs save the caption/process text verbatim (no trim,
+//!   pasted CR stripped — [`single_line_text`]);
 //!   only the emptiness check trims, and a blank value shows a
 //!   `MessageBox` and keeps the dialog open (`PreventFormClose`).
 //! - NumericUpDown fields can't hold invalid text in C#; the free-text
@@ -221,6 +222,33 @@ pub(crate) fn arm_prevent_form_close(hooks: &EditDialogHooks) {
     if let Some(cell) = &hooks.prevent_form_close {
         cell.set(true);
     }
+}
+
+/// Text from a single-line editor, made safe to store in a command.
+///
+/// Pasting CRLF text into a single-line Slint `TextInput` turns `\n`
+/// into a space but keeps the `\r`. A stored raw `\r` corrupts the
+/// macro on save/reload: the `.mcr` loader splits lines on a lone `\r`
+/// too, so everything after it silently becomes a separate garbage
+/// line (a COMMENT truncates, a LABEL/GOTO pair stops matching, a
+/// path/caption loses its tail). Dropping `\r` and mapping `\n` to a
+/// space makes a pasted CRLF pair collapse to the one space Slint
+/// already substituted. Multiline editors (MESSAGE BOX, IF
+/// MESSAGE/CLIPBOARD, RUN CSHARP, SET CLIPBOARD text, TYPE TEXT) must
+/// NOT use this — their `to_line` escapes real newlines. Numeric/hex
+/// fields don't need it either: their parsers trim, and an interior
+/// `\r` simply rejects like other garbage.
+pub(crate) fn single_line_text(text: &str) -> String {
+    if !text.contains(['\r', '\n']) {
+        return text.to_string();
+    }
+    text.chars()
+        .filter_map(|c| match c {
+            '\r' => None,
+            '\n' => Some(' '),
+            _ => Some(c),
+        })
+        .collect()
 }
 
 /// the desktop UI `NumericUpDown` text parse (en-US assumption, like the rest
@@ -1161,7 +1189,7 @@ impl WaitForWindowDraft {
         }
         let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
         let fields = WaitForWindowDialogFields {
-            window_caption: self.window_title_text.clone(),
+            window_caption: single_line_text(&self.window_title_text),
             exists: self.wait_index == 0,
             pause_in_milliseconds: timeout,
             treat_as_regex: self.treat_as_regex,
@@ -1230,7 +1258,7 @@ impl WaitForProcessDraft {
         }
         let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
         let fields = WaitForProcessDialogFields {
-            process_name: self.process_name_text.clone(),
+            process_name: single_line_text(&self.process_name_text),
             exists: self.wait_index == 0,
             pause_in_milliseconds: timeout,
             treat_as_regex: self.treat_as_regex,
@@ -2357,6 +2385,29 @@ mod tests {
 
         draft.apply(&mut cmd).unwrap();
         assert_eq!(cmd.process_name, "notepad");
+    }
+
+    #[test]
+    fn wait_pasted_crlf_survives_save_reload() {
+        // Pasting CRLF text into the single-line caption/process combo:
+        // Slint turns `\n` into a space but keeps the `\r`. A stored raw
+        // `\r` splits the saved `.mcr` line on reload (the loader splits
+        // on a lone `\r` too), truncating the caption/process name.
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "old".to_string();
+        let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+        draft.window_title_text = "My\r App".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.window_caption, "My App");
+        assert!(!cmd.to_line().contains('\r'), "{}", cmd.to_line());
+
+        let mut cmd = WaitForProcessCommand::new();
+        cmd.process_name = "old".to_string();
+        let mut draft = WaitForProcessDraft::load(&cmd).unwrap();
+        draft.process_name_text = "note\r pad".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.process_name, "note pad");
+        assert!(!cmd.to_line().contains('\r'), "{}", cmd.to_line());
     }
 
     // ----- WaitForUser -----

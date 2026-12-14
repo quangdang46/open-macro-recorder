@@ -54,6 +54,7 @@ use openrecorder_engine::primitives::HotkeyModifiers;
 use openrecorder_engine::settings::Settings;
 use openrecorder_engine::settings_store::{self, config_dir};
 
+use crate::dialogs_edit1::single_line_text;
 use crate::launcher::{HotkeyEntry, LauncherStore};
 use crate::launcher_runtime::LauncherRuntime;
 use crate::{LauncherEditHotkeyForm, LauncherSettingsForm};
@@ -125,10 +126,13 @@ impl HotkeyDraft {
     /// On success writes `Macropath`/`KeyCode`/`Modifiers` onto `entry`
     /// (`IsEnabled` untouched, exactly like C#).
     pub fn commit(&self, entry: &mut HotkeyEntry) -> Result<(), &'static str> {
-        if !macro_path_valid(&self.path) {
+        // Single-line tbPath: strip a pasted CR before the File.Exists
+        // check and the store (see `single_line_text`).
+        let path = single_line_text(&self.path);
+        if !macro_path_valid(&path) {
             return Err(INVALID_PATH_MESSAGE);
         }
-        entry.path = self.path.clone();
+        entry.path = path;
         entry.vk = self.vk;
         entry.modifier = self.modifier & LAUNCHER_MOD_MASK;
         Ok(())
@@ -139,7 +143,7 @@ impl HotkeyDraft {
     /// `preventClosing` flag only cancels the *close*, the mutation
     /// already happened. No validation.
     pub fn apply_unchecked(&self, entry: &mut HotkeyEntry) {
-        entry.path = self.path.clone();
+        entry.path = single_line_text(&self.path);
         entry.vk = self.vk;
         entry.modifier = self.modifier & LAUNCHER_MOD_MASK;
     }
@@ -776,6 +780,35 @@ mod tests {
             enabled: true,
             registered: false,
         }
+    }
+
+    #[test]
+    fn pasted_crlf_path_is_sanitized() {
+        // Pasting a CRLF path into the single-line tbPath: Slint turns
+        // `\n` into a space but keeps the `\r`, so the pasted path to
+        // an existing "my macro.mcr" failed File.Exists and the raw CR
+        // stuck on the entry via the failed-OK mutation.
+        let dir = temp_dir("crlf");
+        let mcr = dir.join("my macro.mcr");
+        fs::write(&mcr, "Keyboard : A : KeyDown\n").unwrap();
+        let pasted = format!("{}\r macro.mcr", dir.join("my").to_string_lossy());
+        let d = HotkeyDraft {
+            path: pasted,
+            vk: 1,
+            modifier: 0,
+        };
+        let mut e = entry();
+        assert_eq!(d.commit(&mut e), Ok(()));
+        assert_eq!(e.path, mcr.to_string_lossy());
+        // Failed-OK mutation must not persist a raw CR either.
+        let d = HotkeyDraft {
+            path: "no\r such.mcr".into(),
+            vk: 1,
+            modifier: 0,
+        };
+        d.apply_unchecked(&mut e);
+        assert_eq!(e.path, "no such.mcr");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

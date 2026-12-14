@@ -89,8 +89,8 @@ use slint::ComponentHandle;
 
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
-    arm_prevent_form_close, notify_reject_focus, DialogOutcome, DialogReject, EditDialogHooks,
-    FocusField, NotifyRequest,
+    arm_prevent_form_close, notify_reject_focus, single_line_text, DialogOutcome, DialogReject,
+    EditDialogHooks, FocusField, NotifyRequest,
 };
 use crate::dialogs_edit2::{
     lock_command, notify_reject, string_model, INVALID_PATH_MESSAGE, INVALID_TEXT_MESSAGE,
@@ -123,30 +123,6 @@ impl_focus_field!(
 // ===========================================================================
 // Shared constants (verbatim C# MessageBox texts) + dialog session
 // ===========================================================================
-
-/// Text from a single-line editor, made safe to store in a command.
-///
-/// Pasting CRLF text into a single-line Slint `TextInput` turns `\n`
-/// into a space but keeps the `\r`. A stored raw `\r` corrupts the
-/// macro on save/reload: the `.mcr` loader splits lines on a lone `\r`
-/// too, so everything after it silently becomes a separate garbage
-/// line (a COMMENT truncates, a LABEL/GOTO pair stops matching).
-/// Dropping `\r` and mapping `\n` to a space makes a pasted CRLF pair
-/// collapse to the one space Slint already substituted. Multiline
-/// editors (MESSAGE BOX, IF MESSAGE/CLIPBOARD, RUN CSHARP) must NOT
-/// use this — their `to_line` escapes real newlines.
-fn single_line_text(text: &str) -> String {
-    if !text.contains(['\r', '\n']) {
-        return text.to_string();
-    }
-    text.chars()
-        .filter_map(|c| match c {
-            '\r' => None,
-            '\n' => Some(' '),
-            _ => Some(c),
-        })
-        .collect()
-}
 
 /// `EditCommentForm.SaveCommand` rejection.
 pub const INVALID_COMMENT_MESSAGE: &str = "Enter a comment please";
