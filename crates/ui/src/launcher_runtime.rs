@@ -105,7 +105,10 @@ struct Inner {
     /// each as its own concurrent `PlaybackForm`; this implementation's single
     /// `PlaybackEngine` can't, so they replay sequentially after the
     /// current run finishes (drained in `playback_finished`).
-    pending_ghost_replays: Mutex<std::collections::VecDeque<crate::launcher::HotkeyEntry>>,
+    /// Queued presses carry the ghost ROW id so deleting that ghost
+    /// row can purge its not-yet-run presses (`remove_ghost`).
+    pending_ghost_replays:
+        Mutex<std::collections::VecDeque<(Option<usize>, crate::launcher::HotkeyEntry)>>,
     /// Row id currently playing (-1 = none) — UI status tint. Holds a
     /// store index for live rows or a [`GHOST_ROW_ID_BASE`] id for a
     /// ghost row (see that const); `i64` because ghost ids exceed `i32`.
@@ -697,6 +700,12 @@ impl LauncherRuntime {
     /// is the row id; `entry` is the committed snapshot.
     pub fn ghost_update(&self, ghost_row: usize, entry: &crate::launcher::HotkeyEntry) {
         self.inner.ghost_update(ghost_row, entry);
+    }
+
+    /// `btnDelete_Click` on a ghost ROW — [`Inner::remove_ghost`].
+    /// `ghost_row` is the row id (`GHOST_ROW_ID_BASE` + snapshot slot).
+    pub fn remove_ghost(&self, ghost_row: usize) {
+        self.inner.remove_ghost(ghost_row);
     }
 
     /// `MainForm_FormClosing` -> `SaveHotkeysToRegistry`.
@@ -1488,6 +1497,68 @@ impl Inner {
         }
     }
 
+    /// `btnDelete_Click` on a ghost row: `Items.Remove(val)` drops the
+    /// orphan's last surviving reference, so — like the hidden-orphan
+    /// case in [`LauncherRuntime::remove_entry_remap`] (W2-L9) — the
+    /// deterministic stand-in for C#'s `~Hotkey` finalizer frees the
+    /// OS chord NOW instead of leaving the twice-deleted macro firing
+    /// (and squatting its chord against `chord_held`) until restart.
+    /// Queued-but-not-run presses of this ghost are purged too; a
+    /// macro already playing keeps playing (C#'s `PlaybackForm` is
+    /// unaffected by the row delete). Unknown row ids are a no-op.
+    fn remove_ghost(&self, ghost_row: usize) {
+        let removed = {
+            let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
+            ghosts
+                .iter()
+                .position(|g| g.ghost_row == Some(ghost_row))
+                .map(|pos| ghosts.remove(pos))
+        };
+        let Some(ghost) = removed else {
+            return;
+        };
+        self.pending_ghost_replays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(row, _)| *row != Some(ghost_row));
+        let Some((avk, amods)) = ghost.armed else {
+            return;
+        };
+        // Never tear down an OS registration another holder claims:
+        // a live registered entry, or a remaining ghost armed on the
+        // same chord (any enabled state — its `armed` record asserts
+        // the OS registration exists; cf. `chord_held`, whose enabled
+        // term is a registration-time gate, not a teardown guard).
+        let held_by_other = {
+            let store = self.store_lock();
+            store
+                .entries
+                .iter()
+                .any(|e| e.registered && e.vk == avk && e.modifier == amods)
+        } || self
+            .ghosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|g| g.armed == Some((avk, amods)));
+        if held_by_other {
+            return;
+        }
+        // A panic here would drop the record while the OS registration
+        // is likely still live — restore the ghost and surface the
+        // fatal, like `set_ghost_enabled`'s disable path.
+        let unreg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.host.unregister_hotkey(avk, HotkeyModifiers(amods));
+        }));
+        if let Err(e) = unreg {
+            self.emit_fatal(crate::dialog_shell::panic_text(&*e));
+            self.ghosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(ghost);
+        }
+    }
+
     /// `Hotkey.Pressed` -> `MacroHotkey._hotkey_Pressed` -> `Replay`.
     /// C# dispatches by unique hotkey id to the `MacroHotkey` that
     /// actually registered; with chord-keyed dispatch the owner is the
@@ -1522,8 +1593,8 @@ impl Inner {
                 // from the display chord after a quirky edit.
                 g.entry.enabled && g.armed == Some((vk, mods))
             })
-            .map(|g| g.entry.clone());
-        if let Some(entry) = ghost {
+            .map(|g| (g.ghost_row, g.entry.clone()));
+        if let Some((ghost_row, entry)) = ghost {
             // `MacroHotkey.Replay` has NO re-entrancy guard: ghost
             // chords stay registered during playback
             // (`UnregisterAllHotkeys` only covers collection entries)
@@ -1542,7 +1613,7 @@ impl Inner {
                 self.pending_ghost_replays
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push_back(entry);
+                    .push_back((ghost_row, entry));
             } else {
                 // No list index — `playing_index` stays -1 like an
                 // unknown row.
@@ -1714,7 +1785,7 @@ impl Inner {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .pop_front();
-            let Some(entry) = next else {
+            let Some((_ghost_row, entry)) = next else {
                 break;
             };
             if self.replay(usize::MAX, &entry) {
@@ -2631,6 +2702,54 @@ mod tests {
             1
         );
         assert!(!host.press_registered_hotkey(0x58));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Deleting a ghost ROW (`btnDelete_Click` on the orphan item)
+    /// removes its last surviving reference: like the hidden-orphan
+    /// case (W2-L9) the deterministic stand-in for C#'s `~Hotkey`
+    /// finalizer must free the OS chord at delete. Before this the
+    /// runtime ghost stayed armed forever — the twice-deleted macro
+    /// kept firing on its chord and `chord_held` blocked any live
+    /// entry from ever reusing that chord until restart.
+    #[test]
+    fn ghost_row_delete_frees_chord_and_blocks_replay() {
+        let dir = std::env::temp_dir().join(format!("launcher-gdel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("ok.mcr");
+        std::fs::write(&mcr, "DELAY : 300\nKeyboard : A : KeyDown\n").unwrap();
+        let path = mcr.to_string_lossy().to_string();
+
+        let (rt, host) = runtime_with(vec![entry(0x58, 0, &path, true)]);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(0, Some(GHOST_ROW_ID_BASE)).is_some());
+        assert!(host.calls_named("unregister_hotkey").is_empty());
+
+        // The ghost row itself is deleted — chord freed immediately.
+        rt.remove_ghost(GHOST_ROW_ID_BASE);
+        assert_eq!(
+            host.calls_named("unregister_hotkey")
+                .iter()
+                .filter(|c| c.args.contains("vk=88"))
+                .count(),
+            1
+        );
+        assert!(!host.press_registered_hotkey(0x58));
+        assert!(!rt.is_playing());
+
+        // The freed chord can be taken by a live entry again.
+        rt.add_entry(entry(0x58, 0, &path, true));
+        assert!(host.press_registered_hotkey(0x58));
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
+
+        // Removing an unknown/already-removed ghost is a no-op and
+        // must not tear down the live entry's registration.
+        rt.remove_ghost(GHOST_ROW_ID_BASE);
+        rt.remove_ghost(GHOST_ROW_ID_BASE + 99);
+        assert!(host.press_registered_hotkey(0x58));
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

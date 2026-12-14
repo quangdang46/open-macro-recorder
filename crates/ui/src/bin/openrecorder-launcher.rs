@@ -1733,6 +1733,11 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
             remove_out_of_range = true;
             break;
         };
+        // The row actually removed (`Items.Remove(val)`) — when it is
+        // a ghost row, its orphan loses its last reference and the
+        // runtime must free its chord (see `remove_ghost`); captured
+        // before the remap rewrites `view_order`.
+        let victim = view_order.get(pos).copied();
         let after = store_len.saturating_sub(1);
         // View-side remap runs FIRST: it decides whether a ghost row is
         // created and returns its id, which the runtime needs for the
@@ -1748,6 +1753,15 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
             Some(&deleted),
         );
         runtime.remove_entry_remap(pos, ghost_row);
+        // Deleting a ghost row frees its orphan's chord (and purges
+        // its queued presses) — after `remove_entry_remap`, so a
+        // same-chord ghost/entry created by THIS delete is seen as
+        // the chord's new holder and not torn down. The bin-side
+        // snapshot slot stays (other ghost ids index into it); only
+        // the view row is gone.
+        if let Some(victim) = victim.filter(|&v| is_ghost_row(v)) {
+            runtime.remove_ghost(victim);
+        }
         store_len = after;
     }
     st.refresh_rows(window);
