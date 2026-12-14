@@ -289,24 +289,7 @@ pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
     }
     match fs::rename(&tmp, path) {
         Ok(()) => {
-            // Fsync the parent directory so the rename itself is
-            // durable: the tmp file's data was synced above, but
-            // without a directory sync a power loss can still roll
-            // the directory entry back — losing a first-ever store
-            // outright or reverting to the previous document, which
-            // is exactly the torn-store failure this helper exists
-            // to prevent. Best-effort: the rename already landed, so
-            // a sync failure must not report the save as failed.
-            #[cfg(unix)]
-            {
-                let dir = match path.parent() {
-                    Some(d) if !d.as_os_str().is_empty() => d,
-                    _ => Path::new("."),
-                };
-                if let Ok(dir_file) = fs::File::open(dir) {
-                    let _ = dir_file.sync_all();
-                }
-            }
+            sync_parent_dir(path);
             Ok(())
         }
         Err(e) => {
@@ -314,6 +297,28 @@ pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
             Err(e)
         }
     }
+}
+
+/// Fsync the parent directory so a rename into it is durable: the
+/// tmp file's data was synced before the rename, but without a
+/// directory sync a power loss can still roll the directory entry
+/// back — losing a first-ever file outright or reverting to the
+/// previous document, which is exactly the torn-write failure the
+/// atomic writers exist to prevent. Best-effort: the rename already
+/// landed, so a sync failure must not report the save as failed.
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        let dir = match path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        if let Ok(dir_file) = fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Atomic write for USER files (the `.mcr` save path), unlike
@@ -422,19 +427,32 @@ fn write_file_atomic_with(
         }
         Err(e) => return Err(e),
     };
+    if let Some(md) = &existing {
+        // Copy the existing file's permissions onto the tmp BEFORE
+        // any content lands in it: the tmp is created `0666 & umask`,
+        // so copying after the write (as this used to) left a private
+        // (0600) macro's new content group/world-readable for the
+        // whole write+sync window — and forever if the process died
+        // mid-save and orphaned the tmp sibling. Best-effort: content
+        // correctness must not fail on an attribute copy the
+        // filesystem refuses.
+        let _ = fs::set_permissions(&tmp, md.permissions());
+    }
     let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     if write_result.is_err() {
         let _ = fs::remove_file(&tmp);
         write_result?;
     }
-    if let Some(md) = &existing {
-        // Best-effort: content correctness must not fail on an
-        // attribute copy the filesystem refuses.
-        let _ = fs::set_permissions(&tmp, md.permissions());
-    }
     match fs::rename(&tmp, &effective) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            // Same rename-durability guarantee as the JSON stores:
+            // without it a power loss right after a reported-
+            // successful Save could revert the macro to its previous
+            // content (or lose a first save outright).
+            sync_parent_dir(&effective);
+            Ok(())
+        }
         Err(e) => {
             let _ = fs::remove_file(&tmp);
             Err(e)
@@ -2223,6 +2241,68 @@ mod tests {
         let err = write_file_atomic_with(&path, b"clobber", full).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    /// A private (0600) existing file must never have its new content
+    /// sitting in a group/world-readable tmp sibling during the save:
+    /// the tmp is created `0666 & umask` and the permission copy used
+    /// to run only AFTER write+sync, so for the whole write window —
+    /// and forever, if the process died mid-save and orphaned the
+    /// tmp — a macro the user deliberately kept private (typed
+    /// passwords are macro content) was readable by other local
+    /// users. Poll the tmp sibling while a large write is in flight:
+    /// every sample that already holds content must be owner-only.
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_tmp_never_exposes_private_content() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_file("atomic-private-tmp")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let path = dir.join("secret.mcr");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        // Large enough that write+sync spans many poll iterations.
+        let payload = vec![b'x'; 128 * 1024 * 1024];
+        let mut saw_content = false;
+        for _ in 0..5 {
+            let writer_path = path.clone();
+            let writer_payload = payload.clone();
+            let writer =
+                std::thread::spawn(move || write_file_atomic(&writer_path, &writer_payload));
+            while !writer.is_finished() {
+                if let Ok(entries) = fs::read_dir(&dir) {
+                    for entry in entries.filter_map(|e| e.ok()) {
+                        if !entry.file_name().to_string_lossy().contains(".tmp.") {
+                            continue;
+                        }
+                        if let Ok(md) = entry.metadata() {
+                            if md.len() > 0 {
+                                saw_content = true;
+                                assert_eq!(
+                                    md.permissions().mode() & 0o077,
+                                    0,
+                                    "tmp sibling holding private content is \
+                                     group/world-accessible: mode {:o}",
+                                    md.permissions().mode() & 0o777
+                                );
+                            }
+                        }
+                    }
+                }
+                std::thread::yield_now();
+            }
+            writer.join().unwrap().unwrap();
+            if saw_content {
+                break;
+            }
+        }
+        assert!(saw_content, "never observed the tmp sibling mid-write");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     /// The in-place fallback keeps the read-only-FILE contract: a
