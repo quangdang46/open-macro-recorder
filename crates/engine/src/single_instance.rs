@@ -673,24 +673,61 @@ pub fn send_request(addr: SocketAddr, request: &ShowMeRequest) -> io::Result<()>
 /// first instance of THIS user exists — a second user never reaches
 /// this path at all (their fd-lock is per-config-dir, so their guard
 /// succeeds and they become their own first instance).
+///
+/// Startup race: the first instance takes the instance lock BEFORE
+/// binding its [`InstanceServer`] (file-association registration and
+/// other startup work sit between the two), so a second launch in
+/// that window already sees `AlreadyRunning` while nothing listens
+/// yet. `ConnectionRefused` therefore retries for up to
+/// [`FORWARD_RETRY_DEADLINE`] instead of failing at once — the caller
+/// exits 0 either way, so a refused forward would silently lose the
+/// `.mcr` the user just opened. Only refusal retries: a greeting
+/// mismatch (foreign service on the port) or an oversized request
+/// cannot heal by waiting. On Windows the broadcast fallback runs
+/// only after the retry window, so a still-starting first instance
+/// gets the request over TCP rather than a broadcast posted before
+/// its listener window exists (which it would then clear from
+/// `LastOpenFile` at startup, losing the file); the cost is that a
+/// second launch against a co-installed copy with no TCP server
+/// waits out the deadline before broadcasting.
 pub fn forward_to_instance(kind: InstanceKind, request: &ShowMeRequest) -> io::Result<()> {
-    let scoped = send_request(instance_addr(kind), request);
-    if scoped.is_ok() {
-        return scoped;
-    }
-    let legacy = send_request(legacy_instance_addr(kind), request);
-    if legacy.is_ok() {
-        return legacy;
-    }
-    #[cfg(windows)]
-    {
-        win32::broadcast_showme(kind, request)
-    }
-    #[cfg(not(windows))]
-    {
-        scoped
+    let deadline = Instant::now() + FORWARD_RETRY_DEADLINE;
+    loop {
+        let scoped = send_request(instance_addr(kind), request);
+        if scoped.is_ok() {
+            return scoped;
+        }
+        let legacy = send_request(legacy_instance_addr(kind), request);
+        if legacy.is_ok() {
+            return legacy;
+        }
+        let refused = [&scoped, &legacy]
+            .iter()
+            .any(|r| matches!(r, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused));
+        if !refused || Instant::now() >= deadline {
+            #[cfg(windows)]
+            {
+                return win32::broadcast_showme(kind, request);
+            }
+            #[cfg(not(windows))]
+            {
+                return scoped;
+            }
+        }
+        std::thread::sleep(FORWARD_RETRY_INTERVAL);
     }
 }
+
+/// How long a second instance waits for a still-starting first
+/// instance's server to appear before giving up (see
+/// [`forward_to_instance`]). The lock-to-bind gap is normally
+/// milliseconds; this only bounds the pathological case (first
+/// instance alive but its server never binds) so the second launch
+/// still exits promptly instead of hanging.
+const FORWARD_RETRY_DEADLINE: Duration = Duration::from_secs(3);
+/// Poll interval between forward retries — loopback refusal is
+/// immediate, so this is the effective retry cadence.
+const FORWARD_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 /// First-instance side: accepts [`ShowMeRequest`]s from second
 /// instances on a background thread.
@@ -2026,5 +2063,45 @@ mod tests {
         let got = rx.recv_timeout(StdDuration::from_secs(2)).unwrap();
         assert_eq!(got, ShowMeRequest::default());
         server.shutdown();
+    }
+
+    /// Startup race: the first instance takes the instance lock BEFORE
+    /// it binds its `InstanceServer` (file-association registration and
+    /// other startup work sit between the two), so a second launch in
+    /// that window already sees `AlreadyRunning` while nothing listens
+    /// yet. Forwarding must wait briefly for the server to appear
+    /// instead of failing on the first `ConnectionRefused` — the
+    /// caller exits 0 either way, so a refused forward silently loses
+    /// the `.mcr` the user just double-clicked. Skipped when either
+    /// launcher port is already bound (a real instance is running).
+    #[test]
+    fn forward_waits_for_starting_instance_server() {
+        let scoped = instance_addr(InstanceKind::Launcher);
+        let legacy = legacy_instance_addr(InstanceKind::Launcher);
+        for addr in [scoped, legacy] {
+            match TcpListener::bind(addr) {
+                Ok(probe) => drop(probe),
+                Err(_) => return, // port busy — a real instance owns it
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let binder = std::thread::spawn(move || {
+            // The first instance is still starting: its server only
+            // appears well after the second instance tries to forward.
+            std::thread::sleep(StdDuration::from_millis(400));
+            InstanceServer::bind_at(scoped, move |req| {
+                let _ = tx.send(req);
+            })
+            .unwrap()
+        });
+        let req = ShowMeRequest {
+            path: Some("/tmp/startup-race.mcr".to_string()),
+            ..ShowMeRequest::default()
+        };
+        forward_to_instance(InstanceKind::Launcher, &req)
+            .expect("forward must survive the first instance still starting");
+        let got = rx.recv_timeout(StdDuration::from_secs(2)).unwrap();
+        assert_eq!(got.path.as_deref(), Some("/tmp/startup-race.mcr"));
+        binder.join().unwrap().shutdown();
     }
 }
