@@ -11,6 +11,7 @@ pub mod csharp_runner;
 pub mod dotnet_regex;
 pub mod host;
 pub mod license;
+pub(crate) mod macro_path;
 pub mod mcr;
 pub mod mcr_write;
 pub mod playback;

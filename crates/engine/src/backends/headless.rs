@@ -241,7 +241,11 @@ impl PlatformHost for HeadlessHost {
     ) -> Result<(), String> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let path_var = std::env::var_os("PATH");
-        let plan = open_file_plan(path, &cwd, path_var.as_deref());
+        // Windows-authored `sub\prog` spelling: resolve to the real
+        // file before planning, or the `\` reads as a bare name and
+        // the launch misses (see `macro_path`).
+        let resolved = crate::macro_path::resolve_existing(path);
+        let plan = open_file_plan(&resolved, &cwd, path_var.as_deref());
         match open_file_launch(&plan, arguments, run_as_admin) {
             OpenFileLaunch::Direct(argv) => {
                 let mut cmd = std::process::Command::new(&argv[0]);

@@ -840,10 +840,14 @@ impl PlatformHost for MacosHost {
         _run_as_admin: bool,
     ) -> Result<(), String> {
         let mut cmd = Command::new("/usr/bin/open");
+        // Windows-authored `sub\file` spelling resolves to the real
+        // file first (see `macro_path`); `open` would otherwise look
+        // for a literal backslash-named file.
+        let resolved = crate::macro_path::resolve_existing(path);
         // Arguments go after `--args` so they reach the opened
         // application's argv; appended bare, `open` would treat
         // each as another file to open (see `macos_open_file_argv`).
-        cmd.args(crate::backends::macos_open_file_argv(path, arguments));
+        cmd.args(crate::backends::macos_open_file_argv(&resolved, arguments));
         // cross-platform design `Run` does `WaitForExit(5000)` — a bare `spawn()` drop
         // leaves `open` unreaped (zombie) and skips the bounded wait.
         match output_with_timeout(cmd, Duration::from_secs(5)) {

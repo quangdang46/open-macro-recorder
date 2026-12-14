@@ -245,6 +245,11 @@ impl MacroCommandsCollection {
             && self.commands.len() < Self::PLAY_MACRO_MAX_COMMANDS
         {
             if let Some(path) = play_macro_path {
+                // A Windows-authored `sub\child.mcr` spelling resolves
+                // to the real file on Unix (see `macro_path`); the
+                // resolved spelling also keys the cycle guard, so the
+                // same file reached via both spellings is one entry.
+                let path = crate::macro_path::resolve_existing(&path).into_owned();
                 // Cycle guard: the specified recurses unboundedly and overflows
                 // its own stack on a cyclic include; this implementation keeps the
                 // PLAY MACRO command but skips inlining when the target
@@ -921,6 +926,31 @@ mod tests {
         assert!(p
             .parse_file("tests/fixtures/mcr/does_not_exist.mcr")
             .is_empty());
+    }
+
+    /// `PLAY MACRO : sub\child.mcr` authored on Windows must inline on
+    /// Unix too; verbatim, the backslash spelling names a nonexistent
+    /// literal file and the child macro silently never plays.
+    #[cfg(unix)]
+    #[test]
+    fn play_macro_resolves_windows_separator_path_on_unix() {
+        let dir = std::env::temp_dir().join(format!("or-coll-winsep-{}", std::process::id()));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("child.mcr"), "COMMENT : a\nCOMMENT : b\n").unwrap();
+
+        let mut c = MacroCommandsCollection::new();
+        c.set_parser(FileMacroParser::new(|text: &str| {
+            text.lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|_| stub())
+                .collect::<Vec<SharedCommand>>()
+        }));
+        c.add(play(&format!("{}\\sub\\child.mcr", dir.display())));
+        assert_eq!(c.len(), 3, "PLAY MACRO row + 2 inlined children");
+        assert_eq!(c.imported_commands_counter(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

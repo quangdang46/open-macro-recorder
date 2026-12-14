@@ -169,13 +169,18 @@ impl IfFileExistsCommand {
                 trimmed
             };
             // `Directory.GetFiles` throws for a missing/unreadable dir —
-            // same error path as the empty-dir case above.
-            let entries = std::fs::read_dir(dir_fs).map_err(|e| e.to_string())?;
+            // same error path as the empty-dir case above. The
+            // directory part may still contain inner `\` separators
+            // (`sub\deep\*.txt`); resolve the Windows spelling like
+            // the plain branch below.
+            let dir_resolved = crate::macro_path::resolve_existing(dir_fs);
+            let entries = std::fs::read_dir(dir_resolved.as_ref()).map_err(|e| e.to_string())?;
             return Ok(entries.flatten().any(|e| {
                 e.path().is_file() && wildcard_match(name, &e.file_name().to_string_lossy())
             }));
         }
-        Ok(Path::new(&self.filename).is_file())
+        let resolved = crate::macro_path::resolve_existing(&self.filename);
+        Ok(Path::new(resolved.as_ref()).is_file())
     }
 
     fn evaluate(&self) -> bool {
@@ -2360,6 +2365,52 @@ mod tests {
             &settings,
         );
         assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows-separator spelling with an inner directory segment:
+    /// the plain branch used `Path::is_file` verbatim and the wildcard
+    /// branch handed `read_dir` a directory still containing `\`, so
+    /// `sub\alpha.txt` / `sub\*.txt` took the ELSE branch (or the
+    /// error path) on Unix even when the file existed.
+    #[cfg(unix)]
+    #[test]
+    fn file_exists_resolves_windows_separator_paths_on_unix() {
+        let dir = std::env::temp_dir().join(format!("or-if-winsep-{}", std::process::id()));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("alpha.txt"), b"x").unwrap();
+
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let host = MockHost::default();
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            confirm: false,
+        };
+        let settings = Settings::default();
+
+        for filename in [
+            format!("{}\\sub\\alpha.txt", dir.display()),
+            format!("{}\\sub\\*.txt", dir.display()),
+        ] {
+            let mut c = IfFileExistsCommand { filename };
+            let parts = base_parts(
+                &commands,
+                &labels,
+                &mut repeaters,
+                &host,
+                &mut playback,
+                &settings,
+            );
+            assert_eq!(
+                run(0, parts, |cx| c.process(cx)),
+                None,
+                "existing file via Windows separators must take the THEN branch"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

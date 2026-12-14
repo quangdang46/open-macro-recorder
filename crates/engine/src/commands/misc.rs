@@ -193,7 +193,8 @@ pub struct DeleteFileCommand {
 
 impl MacroCommand for DeleteFileCommand {
     fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
-        let path = Path::new(&self.filename);
+        let resolved = crate::macro_path::resolve_existing(&self.filename);
+        let path = Path::new(resolved.as_ref());
         if path.is_file() {
             std::fs::remove_file(path).unwrap_or_else(|e| panic!("{e}"));
         }
@@ -260,8 +261,10 @@ pub struct CopyFileCommand {
 
 impl MacroCommand for CopyFileCommand {
     fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
-        let from = Path::new(&self.from_filename);
-        let to = Path::new(&self.to_filename);
+        let from_resolved = crate::macro_path::resolve_existing(&self.from_filename);
+        let to_resolved = crate::macro_path::resolve_for_write(&self.to_filename);
+        let from = Path::new(from_resolved.as_ref());
+        let to = Path::new(to_resolved.as_ref());
         if self.from_filename != self.to_filename && from.is_file() && !same_existing_file(from, to)
         {
             std::fs::copy(from, to).unwrap_or_else(|e| panic!("{e}"));
@@ -1635,6 +1638,57 @@ mod tests {
         };
         run(&mut del, &host, &mut pb);
         assert!(!src.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A macro authored on Windows spells relative paths with `\`
+    /// (`data\file.txt`). On Unix that spelling is one literal file
+    /// name, so COPY/DELETE silently no-opped even when the intended
+    /// file sat right there — while `IF FILE EXISTS` wildcards already
+    /// split on both separators "so Windows-style paths behave like
+    /// the specified on any host OS". The literal spelling must still
+    /// win when a file really is named with a backslash.
+    #[cfg(unix)]
+    #[test]
+    fn copy_and_delete_resolve_windows_separator_paths_on_unix() {
+        let dir = std::env::temp_dir().join(format!("misc-winsep-{}", std::process::id()));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("src.txt"), b"data").unwrap();
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+
+        let mut cp = CopyFileCommand {
+            from_filename: format!("{}\\sub\\src.txt", dir.display()),
+            to_filename: format!("{}\\sub\\dst.txt", dir.display()),
+        };
+        run(&mut cp, &host, &mut pb);
+        assert_eq!(
+            std::fs::read(sub.join("dst.txt")).unwrap(),
+            b"data",
+            "COPY FILE with Windows separators must copy on Unix"
+        );
+
+        let mut del = DeleteFileCommand {
+            filename: format!("{}\\sub\\dst.txt", dir.display()),
+        };
+        run(&mut del, &host, &mut pb);
+        assert!(
+            !sub.join("dst.txt").exists(),
+            "DELETE FILE with Windows separators must delete on Unix"
+        );
+
+        // Literal backslash-named file wins over the translated path.
+        std::fs::write(dir.join("lit\\name.txt"), b"literal").unwrap();
+        std::fs::create_dir_all(dir.join("lit")).unwrap();
+        std::fs::write(dir.join("lit").join("name.txt"), b"translated").unwrap();
+        let mut del_lit = DeleteFileCommand {
+            filename: format!("{}/lit\\name.txt", dir.display()),
+        };
+        run(&mut del_lit, &host, &mut pb);
+        assert!(!dir.join("lit\\name.txt").exists());
+        assert!(dir.join("lit").join("name.txt").exists());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
