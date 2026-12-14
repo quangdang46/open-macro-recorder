@@ -548,6 +548,68 @@ Keyboard : C : KeyDown
     assert!(f.rig.messages().is_empty());
 }
 
+/// EXIT LOOP inside the INNER of two nested REPEATs breaks only the
+/// inner loop: the outer loop still runs its full count, re-entering
+/// the inner REPEAT (fresh counter) on the second pass.
+#[test]
+fn exit_loop_in_inner_repeat_breaks_only_inner() {
+    let f = fixture(
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+REPEAT : 5 : 0 : 0 :  : 0 : 0
+Keyboard : B : KeyDown
+EXIT LOOP
+Keyboard : X : KeyDown
+ENDREPEAT
+Keyboard : C : KeyDown
+ENDREPEAT
+Keyboard : Z : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![
+            key(65),
+            key(66),
+            key(67),
+            key(65),
+            key(66),
+            key(67),
+            key(90),
+        ])
+    );
+    assert!(f.rig.messages().is_empty());
+}
+
+/// EXIT LOOP in the OUTER body after the inner loop finished breaks
+/// the outer loop: the depth-counted scan skips the (already-run)
+/// inner pair's ENDREPEAT only when it is ahead — here the matching
+/// ENDREPEAT is the outer one, and the outer repeater is popped.
+#[test]
+fn exit_loop_in_outer_body_after_inner_breaks_outer() {
+    let f = fixture(
+        "\
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+Keyboard : B : KeyDown
+ENDREPEAT
+Keyboard : A : KeyDown
+EXIT LOOP
+Keyboard : C : KeyDown
+ENDREPEAT
+Keyboard : Z : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![key(66), key(66), key(65), key(90)])
+    );
+    assert!(f.rig.messages().is_empty());
+}
+
 // ---------- IF / ELSE / ENDIF ----------
 
 /// IF false -> ELSE branch: `IF PROCESS EXISTS` reports false (host

@@ -442,6 +442,20 @@ impl GotoDraft {
         self.apply(&mut *guard)
     }
 
+    /// ComboBox preselection on dialog load: index of the item matching
+    /// the stored label name, or -1 when no LABEL carries it. The match
+    /// must be EXACT: playback label lookup is case-sensitive ("Top"
+    /// and "top" are distinct targets), and the combo syncs its text
+    /// from the preselected index, so a case-insensitive preselect
+    /// would silently rewrite the stored GOTO target on a no-op OK.
+    pub fn preselect(&mut self, label_values: &[String]) {
+        self.label_index = label_values
+            .iter()
+            .position(|v| v == &self.label_name)
+            .map(|i| i as i32)
+            .unwrap_or(-1);
+    }
+
     pub fn from_form(form: &EditGotoForm) -> Self {
         Self {
             label_name: form.get_label_name().to_string(),
@@ -1929,11 +1943,7 @@ pub fn open_edit_goto(
     form.set_label_values(string_model(label_values.clone()));
     // ComboBox semantics: preselect the item matching the stored text.
     let mut draft = draft;
-    draft.label_index = label_values
-        .iter()
-        .position(|v| v.eq_ignore_ascii_case(&draft.label_name))
-        .map(|i| i as i32)
-        .unwrap_or(-1);
+    draft.preselect(&label_values);
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
     {
@@ -3113,6 +3123,38 @@ mod tests {
         // `FindAllLabels` adds one combo item PER LabelCommand row —
         // duplicates survive (ComboBox.Sorted orders, never dedupes).
         assert_eq!(values, vec!["Apple", "Apple", "mango", "zebra"]);
+    }
+
+    #[test]
+    fn goto_preselect_matches_label_case_exactly() {
+        // LABEL lookup at playback is case-sensitive, so "Top" and
+        // "top" are distinct targets. The combo syncs its text from
+        // the preselected index (`changed current-index`), so a
+        // case-insensitive preselect would silently rewrite the
+        // stored GOTO target on a no-op OK.
+        let values = vec!["Top".to_string(), "top".to_string()];
+        let mut d = GotoDraft {
+            label_name: "top".into(),
+            label_index: -1,
+        };
+        d.preselect(&values);
+        assert_eq!(d.label_index, 1);
+
+        let mut d = GotoDraft {
+            label_name: "Top".into(),
+            label_index: -1,
+        };
+        d.preselect(&values);
+        assert_eq!(d.label_index, 0);
+
+        // No exact LABEL: nothing preselected, stored text preserved.
+        let mut d = GotoDraft {
+            label_name: "TOP".into(),
+            label_index: -1,
+        };
+        d.preselect(&values);
+        assert_eq!(d.label_index, -1);
+        assert_eq!(d.label_name, "TOP");
     }
 
     // -- IF CLIPBOARD ------------------------------------------------------
