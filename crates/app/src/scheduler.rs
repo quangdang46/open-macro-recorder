@@ -308,6 +308,31 @@ pub enum ApplyOutcome {
     Failed(String),
 }
 
+/// What [`ScheduledMacros::register`] did: the OS-apply outcome PLUS
+/// whether the entry actually landed in `scheduled.json`.
+///
+/// The two halves can disagree: `register` applies the OS task first
+/// (C# `Apply` throws before `Save` on failure), so a store write
+/// failure after a successful apply leaves a live OS task the app has
+/// no record of — it cannot list, heal (`apply_all` iterates the
+/// store), or remove it. Reporting that as plain `Applied` success
+/// (the old `eprintln!`-only path) orphaned the task silently, so the
+/// save error is part of the outcome and the caller must surface it.
+/// The OS task is deliberately NOT rolled back on save failure:
+/// `remove` is fire-and-forget/unverified, and when re-registering it
+/// would also delete the previously working schedule under the same
+/// task name; a transient store error (full disk, permissions) is
+/// healed by fixing the store and scheduling again, which overwrites
+/// the same task and retries the save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisterOutcome {
+    pub apply: ApplyOutcome,
+    /// `Some(error)` when persisting `scheduled.json` failed. Always
+    /// `None` when `apply` is `Failed` (save is not attempted, matching
+    /// the reference throw-before-save).
+    pub save_error: Option<String>,
+}
+
 /// Spawns OS commands. The `Run(file, args)` is
 /// `ProcessStartInfo(file, args)` + `WaitForExit(10000)` with every error
 /// swallowed; [`ProcessRunner`] implements that through the platform shell
@@ -554,15 +579,19 @@ impl ScheduledMacros {
     /// `SchedulerDialog` OK click: apply the OS task, then upsert the
     /// entry (same task name — the file's basename — replaces the
     /// previous one; the OS task name is identical so the specified behaviour
-    /// overwrites too) and save. Returns what [`apply`] reported.
-    pub fn register(&mut self, entry: &ScheduledMacro, env: &SchedulerEnv) -> ApplyOutcome {
+    /// overwrites too) and save. Returns the apply outcome and whether
+    /// the store save landed ([`RegisterOutcome`]).
+    pub fn register(&mut self, entry: &ScheduledMacro, env: &SchedulerEnv) -> RegisterOutcome {
         let outcome = self.apply(entry, env);
         // `btnOK_Click` -> `Apply(m)` THROWS on a plist write failure,
         // so the upsert+`Save` below never runs and the entry is NOT
         // persisted. `SkippedMissingFile` is not an exception — the
         // entry still saves in C#.
         if matches!(outcome, ApplyOutcome::Failed(_)) {
-            return outcome;
+            return RegisterOutcome {
+                apply: outcome,
+                save_error: None,
+            };
         }
         // Upsert key is the OS task name (file basename), NOT the full
         // path: two `.mcr` files sharing a basename map to ONE schtasks
@@ -596,10 +625,23 @@ impl ScheduledMacros {
             }
             None => self.all.push(entry.clone()),
         }
-        if let Err(e) = self.save() {
-            eprintln!("openrecorder: cannot save scheduled macros: {e}");
+        // A save failure here must NOT collapse into plain success:
+        // for `Applied` the OS task already exists and will fire, but
+        // without the store entry the app cannot list/heal/remove it
+        // (orphan); for `SkippedMissingFile`/`UnsupportedPlatform` the
+        // entry the UI claims was saved was not. Surface it in the
+        // outcome (see [`RegisterOutcome`] for why no rollback).
+        let save_error = match self.save() {
+            Ok(()) => None,
+            Err(e) => {
+                eprintln!("openrecorder: cannot save scheduled macros: {e}");
+                Some(e.to_string())
+            }
+        };
+        RegisterOutcome {
+            apply: outcome,
+            save_error,
         }
-        outcome
     }
 
     /// Startup path — `MainWindow` ctor: `Load()` then `ApplyAll()`.
@@ -769,7 +811,15 @@ impl ScheduledMacros {
 
     /// `Remove(m)` — used by nothing in the specified behaviour UI (there is no
     /// unschedule dialog) but kept for compatibility/tests.
-    pub fn remove(&self, m: &ScheduledMacro, env: &SchedulerEnv) {
+    ///
+    /// Also drops the entry from the store and saves: leaving it in
+    /// `scheduled.json` while deleting the OS task + applied-spec
+    /// marker made the next `apply_all` resurrect the schedule the
+    /// user just removed (Windows/Linux gate is the marker). The OS
+    /// removal itself stays fire-and-forget like the reference; a
+    /// store-save failure is returned so the caller knows the entry
+    /// may reappear (retrying `remove` is idempotent).
+    pub fn remove(&mut self, m: &ScheduledMacro, env: &SchedulerEnv) -> io::Result<()> {
         if cfg!(target_os = "macos") {
             self.remove_launchd(m, env);
         } else if cfg!(windows) {
@@ -792,6 +842,9 @@ impl ScheduledMacros {
                 .try_run_argv("sh", &["-c".to_string(), cron_remove_script(m)]);
             self.remove_cron_marker(m);
         }
+        let name = task_name(m);
+        self.all.retain(|e| task_name(e) != name);
+        self.save()
     }
 
     // ---------------- macOS: launchd ----------------
@@ -2210,7 +2263,8 @@ mod tests {
         // Missing .mcr -> SkippedMissingFile but still stored (C# Apply
         // returns early yet SchedulerDialog still adds the entry).
         let outcome = store.register(&entry(Frequency::Hourly), &env);
-        assert_eq!(outcome, ApplyOutcome::SkippedMissingFile);
+        assert_eq!(outcome.apply, ApplyOutcome::SkippedMissingFile);
+        assert_eq!(outcome.save_error, None);
         assert_eq!(store.all.len(), 2);
 
         // Re-register same file replaces, doesn't duplicate.
@@ -3463,11 +3517,20 @@ mod tests {
         let mut m = entry(Frequency::Daily);
         m.file = mcr.to_string_lossy().into_owned();
 
-        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
-        assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        assert_eq!(store.register(&m, &env).apply, ApplyOutcome::Applied);
         assert!(dir.join("scheduled.applied.json").exists());
+        assert!(fs::read_to_string(dir.join("scheduled.json"))
+            .unwrap()
+            .contains("test.mcr"));
 
-        store.remove(&m, &env);
+        store.remove(&m, &env).unwrap();
+        // Entry must leave the store too, or the next apply_all would
+        // resurrect the removed schedule (marker is gone).
+        assert!(store.all.is_empty());
+        assert!(!fs::read_to_string(dir.join("scheduled.json"))
+            .unwrap()
+            .contains("test.mcr"));
         let calls = rec.calls();
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert_eq!(calls[1].0, "sh");
@@ -3502,7 +3565,8 @@ mod tests {
         let mut store = ScheduledMacros::at_path(store_path.clone());
 
         let outcome = store.register(&file_entry(&pm, Frequency::Daily), &env);
-        assert_eq!(outcome, ApplyOutcome::Applied);
+        assert_eq!(outcome.apply, ApplyOutcome::Applied);
+        assert_eq!(outcome.save_error, None);
         assert_eq!(rec.calls().len(), 1, "a crontab install must run");
         assert_eq!(store.all.len(), 1);
         assert!(store_path.exists());
@@ -3527,7 +3591,11 @@ mod tests {
         m.interval_hours = 1;
         m.interval_minutes = 10; // every 70 minutes — cron cannot express
         let outcome = store.register(&m, &env);
-        assert!(matches!(outcome, ApplyOutcome::Failed(_)), "{outcome:?}");
+        assert!(
+            matches!(outcome.apply, ApplyOutcome::Failed(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.save_error, None, "save not attempted on Failed");
         assert!(
             rec.calls().is_empty(),
             "nothing installed for a bad interval"
@@ -3995,7 +4063,7 @@ mod tests {
 
         let outcome = store.register(&file_entry(&pm, Frequency::Hourly), &env);
         assert!(
-            matches!(outcome, ApplyOutcome::Failed(_)),
+            matches!(outcome.apply, ApplyOutcome::Failed(_)),
             "schtasks failure must surface Failed, got {outcome:?}"
         );
         assert_eq!(rec.calls().len(), 1);
@@ -4020,7 +4088,7 @@ mod tests {
         let mut store2 = ScheduledMacros::at_path(store_path.clone());
         let outcome = store2.register(&file_entry(&pm, Frequency::Hourly), &env2);
         assert!(
-            matches!(outcome, ApplyOutcome::Failed(_)),
+            matches!(outcome.apply, ApplyOutcome::Failed(_)),
             "unknown schtasks status must surface Failed, got {outcome:?}"
         );
         assert!(store2.all.is_empty());
@@ -4267,7 +4335,8 @@ mod tests {
         let mut store = ScheduledMacros::at_path(store_path.clone());
 
         let outcome = store.register(&file_entry(&pm, Frequency::Daily), &env);
-        assert_eq!(outcome, ApplyOutcome::UnsupportedPlatform);
+        assert_eq!(outcome.apply, ApplyOutcome::UnsupportedPlatform);
+        assert_eq!(outcome.save_error, None);
         assert!(
             rec.calls().is_empty(),
             "no OS command on unsupported platform"
@@ -4277,6 +4346,64 @@ mod tests {
         assert!(store_path.exists());
         let disk = fs::read_to_string(&store_path).unwrap();
         assert!(disk.contains("test.mcr"), "{disk}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Register save-failure must surface in the outcome, not just
+    /// `eprintln!`: the OS task is already created (or, here, the entry
+    /// was accepted for later heal) while `scheduled.json` could not be
+    /// written, so reporting plain success leaves an orphan task the
+    /// app can no longer list/heal/remove. Injection: the store's
+    /// parent path is a regular file, so `save`'s `create_dir_all`
+    /// fails even as root (chmod would not reproduce).
+    #[test]
+    fn register_save_failure_surfaces_in_outcome() {
+        let dir = tmpdir("register_save_fail");
+        fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, "not a directory").unwrap();
+        let store_path = blocker.join("scheduled.json");
+        let mut store = ScheduledMacros::at_path(store_path.clone());
+        let env = test_env(Rec::default(), dir.join("LaunchAgents"));
+
+        // Missing .mcr: SkippedMissingFile, entry upserted in memory,
+        // but the save cannot land — that must be visible.
+        let outcome = store.register(&entry(Frequency::Daily), &env);
+        assert_eq!(outcome.apply, ApplyOutcome::SkippedMissingFile);
+        assert!(
+            outcome.save_error.is_some(),
+            "save failure must surface, got {outcome:?}"
+        );
+        assert!(!store_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Linux arm of the same bug: crontab install succeeds, store save
+    /// fails — outcome must say Applied AND not-saved (orphan task),
+    /// never plain success.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn register_linux_applied_but_not_saved_surfaces_both() {
+        let dir = tmpdir("register_linux_save_fail");
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let pm = mcr.to_string_lossy().into_owned();
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, "not a directory").unwrap();
+        let store_path = blocker.join("scheduled.json");
+        let mut store = ScheduledMacros::at_path(store_path.clone());
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+
+        let outcome = store.register(&file_entry(&pm, Frequency::Daily), &env);
+        assert_eq!(outcome.apply, ApplyOutcome::Applied);
+        assert_eq!(rec.calls().len(), 1, "OS task was created");
+        assert!(
+            outcome.save_error.is_some(),
+            "orphan task must not report plain success, got {outcome:?}"
+        );
+        assert!(!store_path.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

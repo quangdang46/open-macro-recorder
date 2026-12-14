@@ -5424,12 +5424,51 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
         spec.minutes,
     );
     let Some(mut store) = ScheduledMacros::platform_default() else {
+        // Nothing was created or saved — closing silently here looked
+        // exactly like success.
         eprintln!("openrecorder: no config directory for scheduled macros");
+        message_dialog()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Cannot schedule macro")
+            .set_description(
+                "No config directory is available for scheduled macros.\n\n\
+                 No scheduled task was created and nothing was saved.",
+            )
+            .show();
         return;
     };
     store.load();
-    match store.register(&entry, &SchedulerEnv::platform_default()) {
-        ApplyOutcome::Applied => {}
+    let store_path = store.store_path().display().to_string();
+    let outcome = store.register(&entry, &SchedulerEnv::platform_default());
+    // `save_error` is orthogonal to the apply outcome: the OS task may
+    // exist while scheduled.json could not be written. Never claim
+    // "the entry was saved" (or plain success) in that case.
+    let save_note = outcome
+        .save_error
+        .as_ref()
+        .map(|e| format!("\n\nThe entry could NOT be saved to {store_path}:\n{e}"));
+    match outcome.apply {
+        ApplyOutcome::Applied => {
+            if let Some(note) = save_note {
+                // Orphan task: it will run, but without the store entry
+                // the app cannot list, heal, or remove it. Not rolled
+                // back (see RegisterOutcome): scheduling again after
+                // fixing the store overwrites the same task and records
+                // the entry.
+                message_dialog()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title("Scheduled task created but not saved")
+                    .set_description(format!(
+                        "The scheduled task was created and will run, but \
+                         OpenMacroRecorder has no record of it:{note}\n\n\
+                         Until it is saved, the app cannot list, update, \
+                         or remove this task. Fix the problem above \
+                         (disk space / permissions), then schedule the \
+                         macro again to record it."
+                    ))
+                    .show();
+            }
+        }
         ApplyOutcome::SkippedMissingFile => {
             // Audit U5: `register` still upserts + saves the entry, but
             // no OS task was created because the .mcr file is missing
@@ -5444,10 +5483,14 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
                 .set_level(rfd::MessageLevel::Warning)
                 .set_title("Cannot schedule macro")
                 .set_description(format!(
-                    "The macro file was not found:\n{}\n\n\
-                     The entry was saved to scheduled.json, but no \
-                     scheduled task was created.",
-                    entry.file
+                    "The macro file was not found:\n{}\n\n{}",
+                    entry.file,
+                    match &save_note {
+                        Some(note) => format!("No scheduled task was created.{note}"),
+                        None => "The entry was saved to scheduled.json, but no \
+                                 scheduled task was created."
+                            .to_string(),
+                    }
                 ))
                 .show();
         }
@@ -5460,10 +5503,14 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
             message_dialog()
                 .set_level(rfd::MessageLevel::Warning)
                 .set_title("Cannot schedule macro")
-                .set_description(
-                    "Scheduled tasks are not supported on this platform.\n\n\
-                     The entry was saved to scheduled.json, but it will never run.",
-                )
+                .set_description(match &save_note {
+                    Some(note) => {
+                        format!("Scheduled tasks are not supported on this platform.{note}")
+                    }
+                    None => "Scheduled tasks are not supported on this platform.\n\n\
+                             The entry was saved to scheduled.json, but it will never run."
+                        .to_string(),
+                })
                 .show();
         }
         // Audit M1: the specified crashes btnOK_Click here (no try/catch around
