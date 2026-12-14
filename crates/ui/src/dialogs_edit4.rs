@@ -89,7 +89,8 @@ use slint::ComponentHandle;
 
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
-    arm_prevent_form_close, notify_reject_focus, single_line_text, DialogOutcome, DialogReject,
+    arm_prevent_form_close, multiline_text, notify_reject_focus, single_line_text, DialogOutcome,
+    DialogReject,
     EditDialogHooks, FocusField, NotifyRequest,
 };
 use crate::dialogs_edit2::{
@@ -375,7 +376,7 @@ impl CSharpDraft {
             });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::RunCSharp(RunCSharpDialogFields {
-            csharp_code: self.code.trim().to_string(),
+            csharp_code: multiline_text(self.code.trim()),
         }));
         Ok(())
     }
@@ -524,7 +525,7 @@ impl IfClipDraft {
             });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfClip(IfClipDialogFields {
-            compared_text: self.clipboard_text.clone(),
+            compared_text: multiline_text(&self.clipboard_text),
             not_equals: self.not_equal,
             contains: self.compare_mode == 1,
             compare_type: clip_compare_type(self.compare_mode),
@@ -732,7 +733,7 @@ impl IfMessageDraft {
             });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfMessage(IfMessageDialogFields {
-            message_text: text.to_string(),
+            message_text: multiline_text(text),
         }));
         Ok(())
     }
@@ -877,7 +878,7 @@ impl MessageBoxDraft {
             });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::MessageBox(MessageBoxDialogFields {
-            message_text: text.to_string(),
+            message_text: multiline_text(text),
         }));
         Ok(())
     }

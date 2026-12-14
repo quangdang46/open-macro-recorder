@@ -83,7 +83,8 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
-    notify_reject_focus, process_names_for_dialog, single_line_text, window_titles_for_dialog,
+    multiline_text, notify_reject_focus, process_names_for_dialog, single_line_text,
+    window_titles_for_dialog,
     DialogReject, EditDialogHooks, FocusField, NotifyRequest,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
@@ -1103,7 +1104,7 @@ impl SetClipDraft {
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::SetClipboard(
             openrecorder_engine::command::SetClipboardDialogFields {
-                text: self.clip_text.trim().to_string(),
+                text: multiline_text(self.clip_text.trim()),
                 prompt_for_value: self.prompt_for_value,
                 prompt_text: single_line_text(&self.prompt_text).trim().to_string(),
             },
@@ -1230,7 +1231,7 @@ impl TypeTextDraft {
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
             openrecorder_engine::command::PlainTextDialogFields {
-                text: self.text_value.clone(),
+                text: multiline_text(&self.text_value),
             },
         ));
         Ok(())
@@ -2678,6 +2679,29 @@ mod tests {
                 text: INVALID_TEXT_MESSAGE,
                 focus: "text",
             })
+        );
+    }
+
+    #[test]
+    fn multiline_drafts_store_crlf_like_loaded_macros() {
+        // Typed/pasted multiline text arrives with LF (or a lone CR);
+        // stored text must carry CRLF so it matches the same macro
+        // after save/reload instead of changing under the user.
+        let cmd = shared(TypeTextCommand {
+            text: String::new(),
+        });
+        (TypeTextDraft {
+            text_value: "a\nb\rc\r\nd".into(),
+        })
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::PlainText(ref f) if f.text == "a\r\nb\r\nc\r\nd"
+        ));
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "TYPE TEXT : a{#crlf#}b{#crlf#}c{#crlf#}d"
         );
     }
 

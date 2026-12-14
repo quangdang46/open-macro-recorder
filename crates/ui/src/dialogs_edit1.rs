@@ -251,6 +251,24 @@ pub(crate) fn single_line_text(text: &str) -> String {
         .collect()
 }
 
+/// Normalize a multiline editor's text to CRLF line endings — the
+/// specified multiline `TextBox.Text` always returns CRLF, whatever
+/// was typed or pasted. Slint returns LF for typed/pasted lines (and
+/// may keep a lone `\r` from a CR-only paste), while a macro loaded
+/// from disk carries CRLF (the `.mcr` `{#crlf#}` unescape) — without
+/// this, freshly typed text differed in memory from the same text
+/// after save/reload (TYPE TEXT/SET CLIPBOARD payloads, IF CLIPBOARD
+/// comparison), and a lone `\r` was silently dropped by `to_line`,
+/// joining two lines.
+pub(crate) fn multiline_text(text: &str) -> String {
+    if !text.contains(['\r', '\n']) {
+        return text.to_string();
+    }
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\r\n")
+}
+
 /// the desktop UI `NumericUpDown` text parse (en-US assumption, like the rest
 /// of this implementation): optional sign, digits, `,` group separators before the
 /// `.` decimal point. Rejects exponent/`NaN`/`inf` — `decimal.Parse`

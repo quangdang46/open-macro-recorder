@@ -206,12 +206,31 @@ pub fn clipboard_value_matches(
     let Some(t) = text.filter(|s| !s.is_empty()) else {
         return false;
     };
+    // Line endings are normalized on both sides before Equals/Contains:
+    // stored compared text always carries CRLF (the `.mcr` `{#crlf#}`
+    // unescape, and the multiline editor), while a Linux/macOS
+    // clipboard holds LF text — without this a multiline Equals could
+    // never match off Windows, and matched only until the macro was
+    // saved and reloaded. On Windows both sides are CRLF already, so
+    // the specified ordinal compare is unchanged there.
+    fn normalize_line_endings(s: &str) -> std::borrow::Cow<'_, str> {
+        if s.contains('\r') {
+            std::borrow::Cow::Owned(s.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            std::borrow::Cow::Borrowed(s)
+        }
+    }
     match compare_type {
-        ClipboardCompareType::Equals => t == compared_text,
+        ClipboardCompareType::Equals => {
+            normalize_line_endings(t) == normalize_line_endings(compared_text)
+        }
         // `text.IndexOf(ComparedText) > -1` — culture-sensitive
         // (CurrentCulture): collation-ignorable chars are skipped on both
         // sides, so `"a\u{AD}b"` contains `"ab"` and vice versa.
-        ClipboardCompareType::Contains => culture_contains(t, compared_text),
+        ClipboardCompareType::Contains => culture_contains(
+            &normalize_line_endings(t),
+            &normalize_line_endings(compared_text),
+        ),
         ClipboardCompareType::GreaterThan => {
             // `text.IsNumeric() && ComparedText.IsNumeric()` then `double.Parse` compare.
             match (parse_numeric(t), parse_numeric(compared_text)) {
@@ -661,6 +680,21 @@ mod tests {
         assert!(!clipboard_value_matches(Some("2"), "2.5", GreaterThan));
         assert!(!clipboard_value_matches(Some("abc"), "1", GreaterThan));
         assert!(!clipboard_value_matches(Some("10"), "abc", GreaterThan));
+    }
+
+    #[test]
+    fn clipboard_value_matches_line_endings() {
+        use ClipboardCompareType::*;
+        // Stored compared text always carries CRLF (the `.mcr`
+        // `{#crlf#}` unescape), while a Linux/macOS clipboard holds
+        // LF text — Equals/Contains must not depend on which side
+        // uses which line ending.
+        assert!(clipboard_value_matches(Some("a\nb"), "a\r\nb", Equals));
+        assert!(clipboard_value_matches(Some("a\r\nb"), "a\nb", Equals));
+        assert!(clipboard_value_matches(Some("a\rb"), "a\nb", Equals));
+        assert!(clipboard_value_matches(Some("xa\nby"), "a\r\nb", Contains));
+        assert!(!clipboard_value_matches(Some("a\nb"), "a\r\nc", Equals));
+        assert!(!clipboard_value_matches(Some("a\n\nb"), "a\r\nb", Equals));
     }
 
     #[test]
