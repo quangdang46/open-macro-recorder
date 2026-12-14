@@ -115,16 +115,14 @@ pub fn preserve_corrupt_store(path: &Path, shape: StoreShape) {
     if fs::read(&bak).is_ok_and(|existing| existing == bytes) {
         return;
     }
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let written = opts
-        .open(&bak)
-        .and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_all()));
+    // Replace the `.bak` itself via tmp + rename, never truncate in
+    // place: a symlinked `.bak` would otherwise clobber its target
+    // with corrupt-store bytes, a hard-linked one would rewrite the
+    // other link, and a pre-existing group/world-readable `.bak`
+    // would keep its loose mode around credential bytes (the 0600
+    // creation mode only applies to a fresh file). The fresh tmp is
+    // owner-only from creation, so the replacement always is too.
+    let written = atomic_replace(&bak, &bytes, 0o600);
     match written {
         Ok(()) => eprintln!(
             "openrecorder: {} is corrupt and could not be loaded; \
@@ -799,14 +797,47 @@ pub fn save_settings(settings: &Settings) -> io::Result<()> {
     }
 }
 
-/// Write `json` to `path` via a UNIQUE sibling tmp file + rename — a
-/// crash mid-write leaves the previous store intact instead of a torn
-/// JSON file (the specified per-value registry writes were crash-safe
-/// per value; the JSON stores need the same guarantee). The tmp name is
-/// unique per writer (pid + counter + nanos): a fixed `<name>.tmp`
-/// sibling lets two concurrent writers interleave tmp content -> torn
-/// JSON -> full defaults on next load.
-pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
+/// Resolve a symlink chain to the path a plain truncating write
+/// would land on: relative targets resolve against the link's
+/// directory, and a dangling final link resolves to its (not yet
+/// existing) target so the write creates it instead of replacing
+/// the link. `canonicalize` cannot do this — it fails on dangling
+/// links. A chain still linking after 40 hops is a loop and errors
+/// like the `ELOOP` a plain write would raise, instead of silently
+/// replacing one of the loop's links.
+pub fn resolve_symlink_target(path: &Path) -> io::Result<PathBuf> {
+    let mut effective = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&effective) {
+            Ok(md) if md.file_type().is_symlink() => {
+                let target = fs::read_link(&effective)?;
+                effective = if target.is_absolute() {
+                    target
+                } else {
+                    effective
+                        .parent()
+                        .map(|p| p.join(&target))
+                        .unwrap_or(target)
+                };
+            }
+            _ => return Ok(effective),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("too many levels of symbolic links: {}", path.display()),
+    ))
+}
+
+/// Replace `path` itself (never following a symlink AT `path`) with
+/// `bytes` via a UNIQUE sibling tmp file + rename — a crash
+/// mid-write leaves the previous file intact instead of a torn one.
+/// The tmp name is unique per writer (pid + counter + nanos): a
+/// fixed `<name>.tmp` sibling lets two concurrent writers
+/// interleave tmp content. `create_new` so a (theoretical) tmp-name
+/// collision errors rather than silently truncating another
+/// writer's tmp file; `mode` (unix) applies at that creation.
+fn atomic_replace(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(format!(
@@ -819,23 +850,17 @@ pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
             .unwrap_or(0)
     ));
     let tmp = PathBuf::from(tmp);
-    // Owner-only on unix: license.json holds Email+Code — the analogue
-    // of the specified HKCU per-user ACL. Applied uniformly to every JSON store
-    // (harmless for settings/recent); `mode` only applies at creation,
-    // which the unique tmp name guarantees.
     let mut opts = fs::OpenOptions::new();
-    // `create_new` not `create`: a (theoretical) tmp-name collision must
-    // error rather than silently truncate another writer's tmp file.
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(mode);
     }
+    #[cfg(not(unix))]
+    let _ = mode;
     let mut file = opts.open(&tmp)?;
-    let write_result = file
-        .write_all(json.as_bytes())
-        .and_then(|()| file.sync_all());
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     // Any failure leaves an orphaned tmp file — remove it so repeated
     // failures can't accumulate litter in the config dir.
@@ -853,6 +878,23 @@ pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
             Err(e)
         }
     }
+}
+
+/// Write `json` to `path` atomically (see [`atomic_replace`]): a
+/// crash mid-write leaves the previous store intact instead of a
+/// torn JSON file (the specified per-value registry writes were
+/// crash-safe per value; the JSON stores need the same guarantee).
+/// A symlinked store stays a symlink — the write lands on the
+/// resolved target (a dangling link creates its target), like
+/// [`write_file_atomic`]: renaming over the link path would
+/// silently replace a dotfiles-managed `settings.json` link with a
+/// regular file and leave the synced target stale forever.
+/// Owner-only on unix: license.json holds Email+Code — the analogue
+/// of the specified HKCU per-user ACL, applied uniformly to every
+/// JSON store (harmless for settings/recent).
+pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
+    let effective = resolve_symlink_target(path)?;
+    atomic_replace(&effective, json.as_bytes(), 0o600)
 }
 
 /// Fsync the parent directory so a rename into it is durable: the
@@ -923,25 +965,7 @@ fn write_file_atomic_with(
     bytes: &[u8],
     create_tmp: &mut dyn FnMut(&Path) -> io::Result<fs::File>,
 ) -> io::Result<()> {
-    // Resolve symlinks manually: `canonicalize` fails on a dangling
-    // link, whose target a plain write would create.
-    let mut effective = path.to_path_buf();
-    for _ in 0..40 {
-        match fs::symlink_metadata(&effective) {
-            Ok(md) if md.file_type().is_symlink() => {
-                let target = fs::read_link(&effective)?;
-                effective = if target.is_absolute() {
-                    target
-                } else {
-                    effective
-                        .parent()
-                        .map(|p| p.join(&target))
-                        .unwrap_or(target)
-                };
-            }
-            _ => break,
-        }
-    }
+    let effective = resolve_symlink_target(path)?;
     let existing = fs::metadata(&effective).ok();
     if let Some(md) = &existing {
         if md.permissions().readonly() {
@@ -2885,6 +2909,90 @@ mod tests {
         // incrementing across calls.
         write_json_atomic(&path, "{\"a\":3}").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":3}");
+    }
+
+    /// A symlinked store (the dotfiles setup: `settings.json` ->
+    /// `~/dotfiles/settings.json`) must stay a symlink with the new
+    /// content landing on the target, like `write_file_atomic` and
+    /// like a plain truncating write. Renaming over the link path
+    /// silently replaces the link with a regular file: the target
+    /// (the copy the user syncs/backs up) keeps stale settings and
+    /// every later save diverges from it.
+    #[cfg(unix)]
+    #[test]
+    fn write_json_atomic_preserves_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_file("atomic-json-symlink")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let target = dir.join("real-settings.json");
+        fs::write(&target, "{\"a\":1}").unwrap();
+        let link = dir.join("settings.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_json_atomic(&link, "{\"a\":2}").unwrap();
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"a\":2}");
+        // Store privacy still applies to the replacement target.
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // A dangling link creates its target instead of being replaced.
+        let dangling = dir.join("dangling.json");
+        std::os::unix::fs::symlink(dir.join("created.json"), &dangling).unwrap();
+        write_json_atomic(&dangling, "{\"b\":1}").unwrap();
+        assert!(fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read_to_string(dir.join("created.json")).unwrap(),
+            "{\"b\":1}"
+        );
+    }
+
+    /// The `.bak` preserve must not follow a symlinked `.bak` (that
+    /// truncates whatever the link points at with corrupt-store
+    /// bytes) and must not leave credential bytes in a pre-existing
+    /// group/world-readable `.bak`: the `0600` creation mode only
+    /// applied when the file did not already exist.
+    #[cfg(unix)]
+    #[test]
+    fn preserve_corrupt_store_bak_replaces_symlink_and_tightens_perms() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_file("corrupt-bak-symlink")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let store = dir.join("license.json");
+        fs::write(&store, "{corrupt credentials").unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "keep me").unwrap();
+        let bak = dir.join("license.json.bak");
+        std::os::unix::fs::symlink(&victim, &bak).unwrap();
+        preserve_corrupt_store(&store, StoreShape::Object);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+        assert!(!fs::symlink_metadata(&bak).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "{corrupt credentials");
+        assert_eq!(
+            fs::metadata(&bak).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Pre-existing loose-permission .bak with stale content is
+        // replaced owner-only, not truncated in place at 0644.
+        fs::set_permissions(&bak, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&store, "{newer corrupt").unwrap();
+        preserve_corrupt_store(&store, StoreShape::Object);
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "{newer corrupt");
+        assert_eq!(
+            fs::metadata(&bak).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]

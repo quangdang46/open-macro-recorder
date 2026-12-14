@@ -486,6 +486,14 @@ pub fn compile_commands(
     }
 
     let exe = append_payload(&template, payload.as_bytes());
+    // A symlinked `-o` stays a symlink: the exe lands on the
+    // resolved target (a dangling link creates it), like the
+    // specified `asm.Write` truncating through the link. Renaming
+    // over the link path would silently replace it with a regular
+    // file and leave the target stale. Errors still name the
+    // user-facing output path below.
+    let effective_output = eng::resolve_symlink_target(output)
+        .with_context(|| format!("cannot write {}", output.display()))?;
     // Write-then-rename so a crash mid-write can't leave a truncated
     // exe that fails payload extraction (settings_store precedent).
     // The tmp is created `create_new` + owner-only (see
@@ -497,7 +505,7 @@ pub fn compile_commands(
     // failure, not the internal tmp name — "cannot write
     // /no/dir/out.exe.tmp.1234.abcd" sends users hunting for a file
     // they never asked for.
-    let (tmp, mut tmp_file) = create_compile_tmp(output)
+    let (tmp, mut tmp_file) = create_compile_tmp(&effective_output)
         .with_context(|| format!("cannot write {}", output.display()))?;
     let write_result = (|| -> std::io::Result<()> {
         use std::io::Write;
@@ -527,11 +535,11 @@ pub fn compile_commands(
     // WRITE_THROUGH) on Windows — it DOES replace an existing file
     // atomically on the same volume, so no remove-first fallback (which
     // would leave a data-loss window if the second rename failed).
-    if let Err(e) = std::fs::rename(&tmp, output) {
+    if let Err(e) = std::fs::rename(&tmp, &effective_output) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("cannot write {}", output.display()));
     }
-    sync_parent_dir(output);
+    sync_parent_dir(&effective_output);
 
     Ok(CompileReport {
         total_commands,
@@ -2078,6 +2086,41 @@ mod tests {
             let mode = file_a.metadata().unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// `-o` naming a symlink (e.g. `~/bin/macro.exe` -> build dir)
+    /// must keep the link and land the exe on its target, like the
+    /// specified `asm.Write` truncating through the link. Renaming
+    /// over the link path silently replaces it with a regular file
+    /// and leaves the target stale.
+    #[cfg(unix)]
+    #[test]
+    fn compile_output_preserves_symlink() {
+        let tmp = std::env::temp_dir().join(format!("or_compile_link_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = tmp.join("runner-fake");
+        let mut template = b"\x7fELF\x02\x01\x01\x00FAKE-ELF".to_vec();
+        template.extend_from_slice(RUNNER_TEMPLATE_MARKER);
+        std::fs::write(&runner, &template).unwrap();
+        let target = tmp.join("real-out.exe");
+        std::fs::write(&target, "stale").unwrap();
+        let out = tmp.join("out.exe");
+        std::os::unix::fs::symlink(&target, &out).unwrap();
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        compile_commands(
+            &commands,
+            &out,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap();
+        assert!(std::fs::symlink_metadata(&out)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(std::fs::read(&target).unwrap().starts_with(&template));
         std::fs::remove_dir_all(&tmp).ok();
     }
 
