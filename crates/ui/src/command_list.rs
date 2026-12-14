@@ -34,7 +34,6 @@ use openrecorder_engine::collection::MacroCommandsCollection;
 use openrecorder_engine::command::{CommandKind, ItemColor, SharedCommand};
 use slint::{Color, SharedString};
 
-use crate::palette::icon_path;
 use crate::CommandRow;
 
 /// `SystemColors.GrayText` — the desktop UI default is RGB(109,109,109) (#6d6d6d).
@@ -118,9 +117,9 @@ fn icon_index_for(command_name: &str) -> i32 {
 /// image list. The Rust port's `CommandRow.icon` is an `slint::Image`, so the
 /// equivalent is a decoded-image cache keyed by the SAME index the specified
 /// `ImageIndex` uses. Without it every `rows_from_collection` pass called
-/// `Image::load_from_path` per row — Slint's own `IMAGE_CACHE` still stats
-/// the file (`CachedPath::new` -> `fs::metadata`) on every call, i.e. ~N
-/// syscalls per refresh at N rows.
+/// a decode per row (and, before the embedded-asset fix, an
+/// `Image::load_from_path` against the build machine's source tree,
+/// which does not exist on a user's machine at all).
 fn icon_for(command_name: &str) -> slint::Image {
     let index = icon_index_for(command_name);
     if index < 0 {
@@ -133,8 +132,7 @@ fn icon_for(command_name: &str) -> slint::Image {
             .or_insert_with(|| {
                 #[cfg(test)]
                 ICON_LOADS.with(|n| n.set(n.get() + 1));
-                slint::Image::load_from_path(&icon_path(&format!("icon{index:02}")))
-                    .unwrap_or_default()
+                crate::icons::icon_image(&format!("icon{index:02}"))
             })
             .clone()
     })
@@ -146,7 +144,7 @@ thread_local! {
     /// `slint::Image` clones share the same decoded buffer.
     static ICON_CACHE: RefCell<HashMap<i32, slint::Image>> = RefCell::new(HashMap::new());
 
-    /// Test-only decode counter: `load_from_path` calls actually served by
+    /// Test-only decode counter: icon decodes actually served by
     /// [`icon_for`] (cache misses only). The scale regression guard
     /// (w3-perf-scale F1 / T6) asserts a refresh over N rows decodes each
     /// `ImageIndex` at most once — the pre-cache code decoded per row.
@@ -1022,19 +1020,21 @@ mod tests {
         add(&mut coll, CommentCommand { text: "x".into() }); // icon33
         add(&mut coll, Stub); // no icon
         let rows = rows_from_collection(&coll);
-        // Loaded icons carry their source path; the unmapped STUB gets the
-        // default (empty) image like `ImgIndex == -1`.
-        assert!(rows[0].icon.path().is_some());
-        assert!(rows[1].icon.path().is_some());
-        assert!(rows[2].icon.path().is_none());
-        // Every mapped index must have a real 16x16 asset on disk.
+        // Loaded icons are embedded (real 16x16 size, no file path);
+        // the unmapped STUB gets the default (empty) image like
+        // `ImgIndex == -1`.
+        assert_eq!(rows[0].icon.size().width, 16);
+        assert_eq!(rows[1].icon.size().width, 16);
+        assert!(rows[0].icon.path().is_none());
+        assert_eq!(rows[2].icon.size().width, 0);
+        // Every mapped index must have a real embedded 16x16 asset.
         for idx in [
             1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 18, 19, 21, 24, 25, 27, 28, 29, 30, 31, 32,
             33, 34, 35,
         ] {
             assert!(
-                icon_path(&format!("icon{idx:02}")).is_file(),
-                "missing icon{idx:02}.png"
+                crate::icons::embedded_icon_bytes(&format!("icon{idx:02}")).is_some(),
+                "missing embedded icon{idx:02}"
             );
         }
     }
@@ -1045,7 +1045,7 @@ mod tests {
         // shared by every row that maps to it. Commands sharing an index
         // (DELAY + WAIT FOR CURSOR -> 28, the IF* family -> 25, ...) must
         // hand out the SAME cached `slint::Image`, and repeat lookups must
-        // not re-decode (no per-row `load_from_path`).
+        // not re-decode (no per-row decode).
         assert_eq!(icon_for("DELAY"), icon_for("WAIT FOR CURSOR"));
         assert_eq!(icon_for("IF MESSAGE"), icon_for("IF WINDOW EXISTS"));
         assert_eq!(icon_for("COPY FILE"), icon_for("PASTE"));
@@ -1130,7 +1130,7 @@ mod tests {
 
     // ---- T6 / w3-perf-scale F1: command-list scale regression guard ----
 
-    /// `load_from_path` decodes served by `icon_for` on this thread.
+    /// Icon decodes served by `icon_for` on this thread.
     /// `thread_local!` state is per-test-thread, so each test starts at 0.
     fn icon_decode_count() -> usize {
         ICON_LOADS.with(|n| n.get())
@@ -1150,11 +1150,11 @@ mod tests {
 
     #[test]
     fn large_refresh_decodes_each_icon_index_once() {
-        // Regression guard for the per-row `Image::load_from_path` bug:
+        // Regression guard for the per-row icon-decode bug:
         // `RefreshGrid`-equivalent `rows_from_collection` must behave like
         // the specified `imgListCmd` ImageList — one decode per ImageIndex, shared
         // by every row — not one file decode per row per refresh. The
-        // pre-cache code issued ~N `load_from_path` calls for N rows.
+        // pre-cache code issued ~N decodes for N rows.
         let commands = openrecorder_engine::mcr::parse_commands(&large_macro_text(1000)).unwrap();
         assert_eq!(commands.len(), 2000);
         let coll = openrecorder_engine::collection::playback_collection(commands);
@@ -1169,11 +1169,13 @@ mod tests {
             first_refresh_loads <= 2,
             "first refresh decoded {first_refresh_loads} icons for 2 distinct indices"
         );
-        assert!(rows[0].icon.path().is_some());
-        assert!(rows[1].icon.path().is_some());
+        // Embedded icons: real size, no filesystem path.
+        assert_eq!(rows[0].icon.size().width, 16);
+        assert_eq!(rows[1].icon.size().width, 16);
+        assert!(rows[0].icon.path().is_none());
 
         // The key guard: repeat refreshes are pure cache hits — zero new
-        // `load_from_path` calls regardless of row count.
+        // decodes regardless of row count.
         for refresh in 0..2 {
             let before = icon_decode_count();
             let rows = rows_from_collection(&coll);

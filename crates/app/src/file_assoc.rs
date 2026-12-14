@@ -149,12 +149,27 @@ pub fn desktop_exec_value(exe: &Path) -> String {
     format!("{} %f", desktop_exec_quote(&exe.display().to_string()))
 }
 
-/// Full text of the `.desktop` entry. `Icon` points at a sibling
-/// `app_icon.png` next to the exe when one is shipped there (the repo
-/// ships `assets/recorder/Icons/app_icon.png`); otherwise the key is
-/// omitted and the desktop falls back to a generic icon.
+/// The recorder app icon (256x256 PNG), embedded in the binary.
+/// Registration installs it under the XDG data home (see
+/// [`register_linux_association`]) — a shipped binary must not depend
+/// on a sibling `app_icon.png` next to the exe, because nothing
+/// installs one there and the `.desktop` entry silently fell back to
+/// a generic icon.
 #[cfg(target_os = "linux")]
-pub fn desktop_entry_text(exe: &Path) -> String {
+pub const EMBEDDED_APP_ICON_PNG: &[u8] =
+    include_bytes!("../../../assets/recorder/Icons/app_icon.png");
+
+/// Installed-icon path relative to the XDG data home (hicolor theme
+/// layout, matching the embedded PNG's 256x256 size).
+#[cfg(target_os = "linux")]
+pub const MCR_ICON_REL_PATH: &str = "icons/hicolor/256x256/apps/open-macro-recorder.png";
+
+/// Full text of the `.desktop` entry. `Icon` points at the installed
+/// embedded icon when registration wrote one; `None` (the icon write
+/// failed) omits the key and the desktop falls back to a generic
+/// icon rather than a dangling path.
+#[cfg(target_os = "linux")]
+pub fn desktop_entry_text(exe: &Path, icon: Option<&Path>) -> String {
     let mut text = String::from(
         "[Desktop Entry]\n\
          Type=Application\n\
@@ -162,11 +177,8 @@ pub fn desktop_entry_text(exe: &Path) -> String {
          Comment=Play OpenMacroRecorder macros (.mcr)\n",
     );
     text.push_str(&format!("Exec={}\n", desktop_exec_value(exe)));
-    if let Some(dir) = exe.parent() {
-        let icon = dir.join("app_icon.png");
-        if icon.is_file() {
-            text.push_str(&format!("Icon={}\n", icon.display()));
-        }
+    if let Some(icon) = icon {
+        text.push_str(&format!("Icon={}\n", icon.display()));
     }
     text.push_str(&format!("MimeType={MCR_MIME_TYPE};\n"));
     text.push_str("Categories=Utility;\nTerminal=false\nStartupNotify=false\n");
@@ -267,6 +279,9 @@ fn xdg_home(env_var: &str, default_suffix: &str) -> io::Result<std::path::PathBu
 /// [`register_mcr_association`] resolves the real XDG dirs).
 /// Writes, creating parent dirs as needed:
 /// - `<data_home>/mime/packages/open-macro-recorder.xml`
+/// - `<data_home>/icons/hicolor/256x256/apps/open-macro-recorder.png`
+///   (the embedded app icon; best-effort — a failed icon write omits
+///   the `Icon` key instead of failing the whole association)
 /// - `<data_home>/applications/OpenMacroRecorder.desktop`
 /// - `<config_home>/mimeapps.list` (merged, other entries preserved)
 ///
@@ -289,11 +304,20 @@ pub fn register_linux_association(
         mime_package_text().as_bytes(),
     )?;
 
+    let icon_path = data_home.join(MCR_ICON_REL_PATH);
+    let icon = icon_path
+        .parent()
+        .map(std::fs::create_dir_all)
+        .transpose()
+        .and_then(|_| openrecorder_engine::write_file_atomic(&icon_path, EMBEDDED_APP_ICON_PNG))
+        .ok()
+        .map(|_| icon_path.as_path());
+
     let apps_dir = data_home.join("applications");
     std::fs::create_dir_all(&apps_dir)?;
     openrecorder_engine::write_file_atomic(
         &apps_dir.join(MCR_DESKTOP_FILE),
-        desktop_entry_text(exe).as_bytes(),
+        desktop_entry_text(exe, icon).as_bytes(),
     )?;
 
     let mimeapps = config_home.join("mimeapps.list");
@@ -439,22 +463,52 @@ mod tests {
 
         #[test]
         fn desktop_entry_has_mime_and_exec() {
-            let text = desktop_entry_text(Path::new("/usr/bin/openrecorder"));
+            let text = desktop_entry_text(Path::new("/usr/bin/openrecorder"), None);
             assert!(text.contains("Type=Application\n"));
             assert!(text.contains("Name=OpenMacroRecorder\n"));
             assert!(text.contains("Exec=/usr/bin/openrecorder %f\n"));
             assert!(text.contains(&format!("MimeType={MCR_MIME_TYPE};\n")));
-            // No sibling app_icon.png next to /usr/bin/openrecorder, so
-            // no Icon key (generic icon) rather than a dangling path.
+            // No installed icon passed, so no Icon key (generic
+            // icon) rather than a dangling path.
             assert!(!text.contains("Icon="));
         }
 
         #[test]
-        fn desktop_entry_uses_sibling_icon_when_shipped() {
-            let (dir, _guard) = tmp_dir("icon");
-            std::fs::write(dir.join("app_icon.png"), b"fake png").unwrap();
-            let text = desktop_entry_text(&dir.join("openrecorder"));
-            assert!(text.contains(&format!("Icon={}\n", dir.join("app_icon.png").display())));
+        fn desktop_entry_uses_installed_icon_path() {
+            let icon = Path::new(
+                "/home/u/.local/share/icons/hicolor/256x256/apps/open-macro-recorder.png",
+            );
+            let text = desktop_entry_text(Path::new("/usr/bin/openrecorder"), Some(icon));
+            assert!(text.contains(&format!("Icon={}\n", icon.display())));
+        }
+
+        #[test]
+        fn linux_register_installs_embedded_icon() {
+            // The shipped binary must not depend on a sibling
+            // `app_icon.png` nobody installs: registration writes the
+            // embedded icon under the data home and points `Icon=` at
+            // that real file.
+            let (dir, _guard) = tmp_dir("register-icon");
+            let data_home = dir.join("data");
+            let config_home = dir.join("config");
+            let exe = dir.join("openrecorder");
+            std::fs::write(&exe, b"fake exe").unwrap();
+            register_linux_association(&exe, &data_home, &config_home).unwrap();
+            let desktop =
+                std::fs::read_to_string(data_home.join("applications").join(MCR_DESKTOP_FILE))
+                    .unwrap();
+            let icon_line = desktop
+                .lines()
+                .find(|l| l.starts_with("Icon="))
+                .expect("desktop entry must carry an Icon");
+            let icon_path = std::path::Path::new(&icon_line["Icon=".len()..]);
+            assert!(icon_path.is_file(), "Icon target missing: {icon_path:?}");
+            assert!(
+                icon_path.starts_with(&data_home),
+                "icon must live under the data home: {icon_path:?}"
+            );
+            let bytes = std::fs::read(icon_path).unwrap();
+            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "installed icon is a PNG");
         }
 
         #[test]

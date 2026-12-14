@@ -34,7 +34,6 @@
 //! 24px and lets the toolkit scale (pre-scaling caused pixel diffs).
 
 use crate::insert_spec::{clone_insert_spec, EntryKind, PaletteEntry};
-use crate::palette::icon_path;
 use crate::{
     ContextMenuItem as SlintItem, ContextMenuLeaf as SlintLeaf, ContextMenuSubItem as SlintSubItem,
 };
@@ -262,9 +261,7 @@ fn node_height_px(children: &[ContextMenuItem]) -> i32 {
 }
 
 fn icon_image(icon_name: Option<&'static str>) -> Image {
-    icon_name
-        .map(|name| Image::load_from_path(&icon_path(name)).unwrap_or_default())
-        .unwrap_or_default()
+    icon_name.map(crate::icons::icon_image).unwrap_or_default()
 }
 
 // Slint structs can't self-reference (or forward-reference), so
@@ -569,9 +566,11 @@ mod tests {
         assert!(if_group.submenu_height > 0);
         assert_eq!(if_group.submenu_width, 529);
         assert_eq!(if_group.children.row_count(), 14);
-        // Icons loaded for the five icon-bearing leaves.
+        // Icons loaded (embedded: real size, no file path) for the
+        // five icon-bearing leaves.
         let cut = slint_items.iter().find(|i| i.label == "Cut").unwrap();
-        assert!(cut.icon.path().is_some());
+        assert_eq!(cut.icon.size().width, 16);
+        assert!(cut.icon.path().is_none());
         let select_all = slint_items
             .iter()
             .find(|i| i.label == "Select all")
@@ -610,7 +609,10 @@ mod tests {
     fn icon_assets_exist() {
         for i in build_context_menu() {
             if let Some(name) = i.icon_name {
-                assert!(icon_path(name).is_file(), "missing {name}.png");
+                assert!(
+                    crate::icons::embedded_icon_bytes(name).is_some(),
+                    "missing embedded {name}"
+                );
             }
         }
     }

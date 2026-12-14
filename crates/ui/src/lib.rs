@@ -34,6 +34,7 @@ pub mod fallback_prompt;
 pub mod file_watch;
 pub mod fonts;
 pub mod hotkey;
+pub mod icons;
 pub mod insert_spec;
 pub mod launcher;
 pub mod launcher_dialogs;

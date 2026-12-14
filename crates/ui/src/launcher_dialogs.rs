@@ -527,35 +527,76 @@ fn autostart_exec_value(exe: &Path) -> String {
     out
 }
 
-/// Full text of the XDG autostart `.desktop` entry.
+/// The launcher app icon (128x128 PNG), embedded in the binary.
+/// Autostart registration installs it under the XDG data home and
+/// points the entry's `Icon` at it — a shipped binary has no icon
+/// file on disk for the desktop to find otherwise (the entry used to
+/// carry no `Icon` at all and showed a generic placeholder).
 #[cfg(target_os = "linux")]
-fn autostart_desktop_entry_text(exe: &Path) -> String {
-    format!(
+const EMBEDDED_LAUNCHER_ICON_PNG: &[u8] =
+    include_bytes!("../../../assets/launcher/Icons/app_icon.png");
+
+/// Installed-icon path relative to the XDG data home (hicolor theme
+/// layout, matching the embedded PNG's 128x128 size).
+#[cfg(target_os = "linux")]
+const AUTOSTART_ICON_REL_PATH: &str = "icons/hicolor/128x128/apps/open-macro-recorder-launcher.png";
+
+/// Full text of the XDG autostart `.desktop` entry. `Icon` is
+/// omitted when no installed icon is available (generic fallback,
+/// never a dangling path).
+#[cfg(target_os = "linux")]
+fn autostart_desktop_entry_text(exe: &Path, icon: Option<&Path>) -> String {
+    let mut text = format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=OpenMacroRecorder Hotkey Launcher\n\
          Comment=Start the OpenMacroRecorder hotkey launcher at login\n\
-         Exec={}\n\
-         Terminal=false\n\
-         X-GNOME-Autostart-enabled=true\n",
+         Exec={}\n",
         autostart_exec_value(exe)
-    )
+    );
+    if let Some(icon) = icon {
+        text.push_str(&format!("Icon={}\n", icon.display()));
+    }
+    text.push_str("Terminal=false\nX-GNOME-Autostart-enabled=true\n");
+    text
 }
 
-/// Write/remove the autostart entry inside `dir` (split out for tests).
+/// Write/remove the autostart entry inside `dir` (split out for
+/// tests). `data_dir` is the XDG data home the embedded icon is
+/// installed under; `None` (or a failed icon write) yields an entry
+/// without `Icon` instead of failing autostart over cosmetics.
 #[cfg(target_os = "linux")]
-fn apply_auto_start_linux_in(dir: &Path, exe: &Path, enabled: bool) -> io::Result<()> {
+fn apply_auto_start_linux_in(
+    dir: &Path,
+    data_dir: Option<&Path>,
+    exe: &Path,
+    enabled: bool,
+) -> io::Result<()> {
     let path = dir.join(AUTOSTART_DESKTOP_FILE);
+    let icon_path = data_dir.map(|d| d.join(AUTOSTART_ICON_REL_PATH));
     if !enabled {
+        if let Some(icon) = &icon_path {
+            let _ = std::fs::remove_file(icon);
+        }
         return match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
         };
     }
+    let icon = icon_path.as_deref().filter(|icon| {
+        icon.parent()
+            .map(std::fs::create_dir_all)
+            .transpose()
+            .and_then(|_| openrecorder_engine::write_file_atomic(icon, EMBEDDED_LAUNCHER_ICON_PNG))
+            .is_ok()
+    });
     std::fs::create_dir_all(dir)?;
     // Atomic replace: a torn entry silently disables autostart.
-    openrecorder_engine::write_file_atomic(&path, autostart_desktop_entry_text(exe).as_bytes())
+    openrecorder_engine::write_file_atomic(
+        &path,
+        autostart_desktop_entry_text(exe, icon).as_bytes(),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -569,7 +610,8 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
     let dir =
         autostart_dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no config dir"))?;
     let exe = std::env::current_exe()?;
-    apply_auto_start_linux_in(&dir, &exe, enabled)
+    let data_dir = directories::BaseDirs::new().map(|b| b.data_dir().to_path_buf());
+    apply_auto_start_linux_in(&dir, data_dir.as_deref(), &exe, enabled)
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -953,13 +995,20 @@ mod tests {
     #[test]
     fn linux_autostart_desktop_entry_roundtrip() {
         let dir = temp_dir("autostart");
+        let data_dir = dir.join("data");
         let exe = Path::new("/opt/My Apps/openrecorder-launcher");
-        apply_auto_start_linux_in(&dir, exe, true).unwrap();
+        apply_auto_start_linux_in(&dir, Some(&data_dir), exe, true).unwrap();
         let text = fs::read_to_string(dir.join(AUTOSTART_DESKTOP_FILE)).unwrap();
         assert!(text.contains("[Desktop Entry]\n"));
         assert!(text.contains("Type=Application\n"));
         assert!(text.contains("Exec=\"/opt/My Apps/openrecorder-launcher\"\n"));
         assert!(text.contains("X-GNOME-Autostart-enabled=true\n"));
+        // Icon points at the embedded PNG installed under the data
+        // home — a real file, not a build-machine/sibling path.
+        let icon_path = data_dir.join(AUTOSTART_ICON_REL_PATH);
+        assert!(text.contains(&format!("Icon={}\n", icon_path.display())));
+        let icon_bytes = fs::read(&icon_path).unwrap();
+        assert_eq!(&icon_bytes[..8], b"\x89PNG\r\n\x1a\n");
         // plain path stays unquoted; % is escaped per spec
         assert_eq!(
             autostart_exec_value(Path::new("/usr/bin/openrecorder-launcher")),
@@ -975,10 +1024,11 @@ mod tests {
             autostart_exec_value(Path::new("/opt/a\"b$c/launcher")),
             "\"/opt/a\\\\\"b\\\\$c/launcher\""
         );
-        apply_auto_start_linux_in(&dir, exe, false).unwrap();
+        apply_auto_start_linux_in(&dir, Some(&data_dir), exe, false).unwrap();
         assert!(!dir.join(AUTOSTART_DESKTOP_FILE).exists());
+        assert!(!icon_path.exists(), "installed icon removed with entry");
         // disable when absent is not an error
-        apply_auto_start_linux_in(&dir, exe, false).unwrap();
+        apply_auto_start_linux_in(&dir, Some(&data_dir), exe, false).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

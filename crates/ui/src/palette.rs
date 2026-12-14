@@ -3,7 +3,7 @@
 //! The Slint component consumes `PaletteEntry`/`PaletteChild` structs whose
 //! field names mirror [`PaletteEntryRow`]/[`PaletteChildRow`] below — the
 //! ui-shell bead maps these rows onto the generated Slint types (loading
-//! `icon` via [`icon_path`] + `slint::Image::load_from_path`).
+//! `icon` via the embedded assets in [`crate::icons`]).
 //!
 //! Row heights must stay in sync with `palette_rail.slint`:
 //! rail rows are 31px (buttons/submenus) / 6px (separators), popup items
@@ -11,7 +11,6 @@
 //! `ToolStripSeparator.Size.Height = 6` — the specification designer).
 
 use crate::insert_spec::{view_insert_spec, EntryKind, PaletteEntry};
-use std::path::PathBuf;
 
 /// Must match the `kind` ints in `ui/palette_rail.slint`.
 pub const KIND_BUTTON: i32 = 0;
@@ -189,29 +188,6 @@ pub fn rail_content_height(rows: &[PaletteEntryRow]) -> i32 {
         .sum()
 }
 
-/// Absolute path to a `main_*` icon asset (`assets/recorder/Icons/<name>.png`).
-/// The `icon00` fallback has no `main_` asset; callers should substitute
-/// a real asset or leave the image empty like the specified behaviour does.
-pub fn icon_path(icon_name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../assets/recorder/Icons")
-        .join(format!("{icon_name}.png"))
-}
-
-/// Rail icon path: prefers a pre-scaled `<name>_rail24.png` (24x24,
-/// GDI+-matched resample of the 16x16 source) when present. The reference
-/// pipeline is source16 -> GDI+ upscale to ImageScalingSize=24 -> display
-/// at ~18-20px, so the 24px asset downscaled by Slint tracks it closest.
-/// Menus/toolbar/command list keep using [`icon_path`] directly.
-fn rail_icon_path(icon_name: &str) -> PathBuf {
-    let rail = icon_path(icon_name).with_file_name(format!("{icon_name}_rail24.png"));
-    if rail.is_file() {
-        rail
-    } else {
-        icon_path(icon_name)
-    }
-}
-
 fn row_to_slint(r: &PaletteEntryRow) -> crate::PaletteEntry {
     crate::PaletteEntry {
         kind: r.kind,
@@ -219,7 +195,7 @@ fn row_to_slint(r: &PaletteEntryRow) -> crate::PaletteEntry {
         icon: if r.icon_name.is_empty() {
             slint::Image::default()
         } else {
-            slint::Image::load_from_path(&rail_icon_path(&r.icon_name)).unwrap_or_default()
+            crate::icons::rail_icon_image(&r.icon_name)
         },
         tip: r.tip.as_str().into(),
         action: r.action.as_str().into(),
@@ -242,7 +218,7 @@ fn row_to_slint(r: &PaletteEntryRow) -> crate::PaletteEntry {
 }
 
 /// `MainWindow.palette-entries` model — the generated Slint `PaletteEntry`
-/// structs with `main_*` icons decoded from `assets/recorder/Icons`. The
+/// structs with `main_*` icons decoded from the embedded assets. The
 /// 24x24 `ImageScalingSize` equivalent happens in `palette_rail.slint`.
 /// Icons are loaded once per call; callers should build this model once
 /// and reuse the `ModelRc` rather than rebuilding per refresh.
@@ -344,10 +320,11 @@ mod tests {
         assert_eq!(rows.len(), 27);
         assert_eq!(rows.iter().filter(|r| r.kind != KIND_SEPARATOR).count(), 22);
         // Every dropdown carries a positive popup height.
-        assert!(rows
-            .iter()
-            .filter(|r| r.kind == KIND_SUBMENU)
-            .all(|r| r.menu_height > 0));
+        assert!(
+            rows.iter()
+                .filter(|r| r.kind == KIND_SUBMENU)
+                .all(|r| r.menu_height > 0)
+        );
         // rail_content_height: 22*31 + 5*6 = 712px (separators are 6px —
         // ToolStripSeparator.Size = (57, 6) in toolStrip2).
         assert_eq!(rail_content_height(&rows), 712);
@@ -363,7 +340,10 @@ mod tests {
             .flat_map(|e| std::iter::once(e).chain(e.children.iter()))
         {
             if let Some(icon) = e.icon {
-                assert!(icon_path(icon).is_file(), "missing icon asset for {icon}");
+                assert!(
+                    crate::icons::embedded_icon_bytes(icon).is_some(),
+                    "missing embedded icon asset for {icon}"
+                );
             }
         }
     }
