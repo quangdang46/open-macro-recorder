@@ -1664,7 +1664,16 @@ fn csharp_form_size_file() -> Option<std::path::PathBuf> {
 
 fn parse_csharp_form_size(text: &str) -> Option<(i32, i32)> {
     let (w, h) = text.trim().split_once(',')?;
-    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+    let (w, h): (i32, i32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    // A corrupt/hand-edited store must not collapse the editor to
+    // 0px or ask for a gigantic surface: unusable dimensions parse
+    // as absent (preferred size / registry fallback), the same
+    // sanitize the main window geometry gets on load.
+    if (1..=32_767).contains(&w) && (1..=32_767).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
 }
 
 fn load_csharp_form_size() -> Option<(i32, i32)> {
@@ -2909,6 +2918,21 @@ mod tests {
         Arc::new(Mutex::new(cmd))
     }
 
+    #[test]
+    fn csharp_form_size_rejects_unusable_dimensions() {
+        // A hand-edited/corrupt csFormPosition went straight into
+        // set_size: "0,0"/negatives collapse the editor, huge values
+        // ask for a gigantic surface. Unusable sizes must parse as
+        // absent so the dialog opens at its preferred size.
+        assert_eq!(parse_csharp_form_size("900,700"), Some((900, 700)));
+        assert_eq!(parse_csharp_form_size("0,0"), None);
+        assert_eq!(parse_csharp_form_size("-5,700"), None);
+        assert_eq!(parse_csharp_form_size("900,-1"), None);
+        assert_eq!(parse_csharp_form_size("2147483647,700"), None);
+        assert_eq!(parse_csharp_form_size("900,100000"), None);
+        assert_eq!(parse_csharp_form_size("garbage"), None);
+    }
+
     fn fields(cmd: &SharedCommand) -> EditDialogFields {
         lock_command(cmd).unwrap().edit_dialog_fields().unwrap()
     }
@@ -3002,8 +3026,11 @@ mod tests {
         assert_eq!(parse_csharp_form_size("a,b"), None);
         assert_eq!(parse_csharp_form_size("800,600,1"), None);
         assert_eq!(parse_csharp_form_size(""), None);
-        // Negative dims parse like `int.Parse` would (garbage-in edge).
-        assert_eq!(parse_csharp_form_size("-1,-1"), Some((-1, -1)));
+        // Negative dims parse like `int.Parse` would, but are
+        // rejected as unusable (settings/geometry audit 2026-12-14):
+        // restoring them collapsed the editor to 0px instead of
+        // opening at the preferred size.
+        assert_eq!(parse_csharp_form_size("-1,-1"), None);
     }
 
     #[test]

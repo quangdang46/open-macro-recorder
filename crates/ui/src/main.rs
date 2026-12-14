@@ -2537,9 +2537,10 @@ fn apply_startup_geometry(
     let top = csharp_window_origin(settings.window_top, screen_h, wa.1, 700);
     let left = csharp_window_origin(settings.window_left, screen_w, wa.0, 900);
     // `-1` is this implementation's unset sentinel (`GetValue` defaults are
-    // 900/700); any other stored value — including hand-edited
-    // 0/negative — passes through raw like the specified `Width`/`Height`
-    // setters, which the desktop UI clamps to its own minimum.
+    // 900/700); any other stored value passes through raw like the
+    // specified `Width`/`Height` setters. Unusable sizes (0/other
+    // negatives, absurd huge) never reach here — the settings load
+    // sanitizes them back to the unset sentinel.
     let w = if settings.window_width == -1 {
         900
     } else {

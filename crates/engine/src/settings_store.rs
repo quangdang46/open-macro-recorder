@@ -288,7 +288,27 @@ pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
         write_result?;
     }
     match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            // Fsync the parent directory so the rename itself is
+            // durable: the tmp file's data was synced above, but
+            // without a directory sync a power loss can still roll
+            // the directory entry back — losing a first-ever store
+            // outright or reverting to the previous document, which
+            // is exactly the torn-store failure this helper exists
+            // to prevent. Best-effort: the rename already landed, so
+            // a sync failure must not report the save as failed.
+            #[cfg(unix)]
+            {
+                let dir = match path.parent() {
+                    Some(d) if !d.as_os_str().is_empty() => d,
+                    _ => Path::new("."),
+                };
+                if let Ok(dir_file) = fs::File::open(dir) {
+                    let _ = dir_file.sync_all();
+                }
+            }
+            Ok(())
+        }
         Err(e) => {
             let _ = fs::remove_file(&tmp);
             Err(e)
@@ -623,16 +643,110 @@ fn merge_settings_document(path: &Path, ours: &SettingsDocument) -> SettingsDocu
     merged
 }
 
+/// Cross-process save lock for the settings store (`<path>.lock`,
+/// `create_new` arbitration). The per-key merge is a
+/// read-modify-rename: recorder and launcher both write
+/// `settings.json`, and two saves landing together would let the
+/// last rename win the WHOLE file, losing the other process's
+/// changed keys — the per-value registry `SetValue` writes this
+/// merge emulates had no such race. The lock is held only across
+/// merge+write+snapshot (milliseconds), so contention is a brief
+/// spin, never a hang: a lock older than the stale threshold is
+/// broken (its holder crashed mid-save), a lock that cannot be
+/// created at all (read-only config dir) degrades to the unlocked
+/// save so the real write error still surfaces, and a hard deadline
+/// caps the wait. The file carries a unique token so a holder whose
+/// lock was stale-broken never deletes the next holder's lock.
+struct SettingsSaveLock {
+    path: PathBuf,
+    token: String,
+    held: bool,
+}
+
+fn acquire_settings_save_lock(path: &Path) -> SettingsSaveLock {
+    static LOCK_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let token = format!(
+        "{}.{:x}.{}",
+        std::process::id(),
+        LOCK_COUNTER.fetch_add(1, Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                let _ = file.write_all(token.as_bytes());
+                return SettingsSaveLock {
+                    path: lock_path,
+                    token,
+                    held: true,
+                };
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // Break a stale lock (holder crashed mid-save; a
+                // live holder finishes in milliseconds, far under
+                // the threshold even on a slow disk).
+                let stale = fs::metadata(&lock_path)
+                    .and_then(|md| md.modified())
+                    .map(|mtime| {
+                        mtime.elapsed().unwrap_or_default() > std::time::Duration::from_secs(5)
+                    })
+                    .unwrap_or(false);
+                if stale {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // Cannot create the lock (permissions, missing dir):
+            // proceed unlocked — the write below surfaces the real
+            // error, and locking must never become a new failure
+            // mode for saving settings.
+            Err(_) => break,
+        }
+    }
+    SettingsSaveLock {
+        path: lock_path,
+        token,
+        held: false,
+    }
+}
+
+impl Drop for SettingsSaveLock {
+    fn drop(&mut self) {
+        if self.held && fs::read_to_string(&self.path).is_ok_and(|content| content == self.token) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Write `settings` to `path` as compact JSON (same shape as C#
 /// `JsonSerializer.Serialize(new SettingsData { .. })`), merged
 /// per-key against the current file contents — see
 /// [`merge_settings_document`] for the W4-H1 semantics. Still atomic
 /// via [`write_json_atomic`]; the merge only changes WHICH keys land in
-/// the document, not how it is written.
+/// the document, not how it is written. The whole
+/// merge+write+snapshot runs under [`acquire_settings_save_lock`] so
+/// a concurrent recorder/launcher save cannot clobber this one's
+/// changed keys (or vice versa).
 pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
+    let _save_lock = acquire_settings_save_lock(path);
     let ours = settings_to_json_map(settings)?;
     let merged = merge_settings_document(path, &ours);
     let json = serde_json::to_string(&serde_json::Value::Object(merged))
@@ -670,6 +784,20 @@ fn sanitize_loaded_settings(settings: &mut Settings) {
         &mut settings.abort_rec_key_mod,
     ] {
         mods.0 &= 0xF;
+    }
+    // Window size: `-1` is the unset sentinel and plausible stored
+    // sizes pass through, but 0/other negatives would collapse the
+    // client to 1px at apply time and absurd values (i32::MAX from a
+    // corrupt/hand-edited store) ask the WM/renderer for a gigantic
+    // surface — no desktop clamps that to something usable. Reset
+    // unusable sizes to unset so the 900x700 default applies. The
+    // cap is the X11 16-bit coordinate limit; every real window
+    // (incl. multi-monitor spans) fits under it. Origin needs no
+    // equivalent: the apply-time getter already clamps it.
+    for size in [&mut settings.window_width, &mut settings.window_height] {
+        if *size != -1 && !(1..=32_767).contains(size) {
+            *size = -1;
+        }
     }
 }
 
@@ -1773,6 +1901,84 @@ mod tests {
         // Non-array top level -> empty (same as before).
         fs::write(&path, br#"{"not":"an array"}"#).unwrap();
         assert!(load_recent_files_from(&path).is_empty());
+    }
+
+    #[test]
+    fn window_size_extremes_reset_to_unset_on_load() {
+        // Hand-edited/corrupt WindowWidth/Height pass raw into
+        // `apply_startup_geometry`'s set_size today: 0/negative (other
+        // than the -1 unset sentinel) collapses the client to 1px,
+        // and i32::MAX asks the WM/renderer for a gigantic surface.
+        // Same sanitize class as PlaybackSpeed 1000: unusable sizes
+        // reset to the -1 unset sentinel (900x700 default at apply),
+        // plausible sizes pass through untouched.
+        let path = temp_file("win-size-extremes");
+        fs::write(&path, br#"{"WindowWidth":0,"WindowHeight":-5}"#).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.window_width, -1);
+        assert_eq!(loaded.window_height, -1);
+
+        let path = temp_file("win-size-huge");
+        fs::write(
+            &path,
+            br#"{"WindowWidth":2147483647,"WindowHeight":100000}"#,
+        )
+        .unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.window_width, -1);
+        assert_eq!(loaded.window_height, -1);
+
+        // Plausible stored sizes (incl. a wide multi-monitor span and
+        // the -1 unset sentinel itself) are untouched.
+        let path = temp_file("win-size-ok");
+        fs::write(&path, br#"{"WindowWidth":7680,"WindowHeight":700}"#).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.window_width, 7680);
+        assert_eq!(loaded.window_height, 700);
+    }
+
+    #[test]
+    fn settings_save_waits_for_concurrent_writer_lock() {
+        // Recorder and launcher both write settings.json. The
+        // read-merge-rename in save_settings_to is not atomic across
+        // processes: two saves landing together let the last rename
+        // win the WHOLE file, losing the other process's changed
+        // keys (registry SetValue per key had no such race). A save
+        // must wait while another writer holds the store lock.
+        let path = temp_file("save-lock");
+        save_settings_to(&path, &Settings::default()).unwrap();
+        let lock = path.with_extension("json.lock");
+        fs::write(&lock, "other-process").unwrap();
+
+        let path2 = path.clone();
+        let saver = std::thread::spawn(move || {
+            let s = Settings {
+                playback_speed: 9,
+                ..Settings::default()
+            };
+            save_settings_to(&path2, &s)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(
+            !saver.is_finished(),
+            "save completed while another writer held the lock"
+        );
+        // The other writer finishes: its changed key lands, then it
+        // releases the lock. Our save must merge against THAT
+        // document, not the one from before the wait.
+        let mut doc = read_settings_document(&path);
+        doc.insert("PauseOnMouse".into(), serde_json::json!(true));
+        write_json_atomic(
+            &path,
+            &serde_json::to_string(&serde_json::Value::Object(doc)).unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(&lock).unwrap();
+        saver.join().unwrap().unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 9);
+        assert!(loaded.pause_on_mouse, "concurrent writer's key was lost");
+        assert!(!lock.exists(), "lock file must be cleaned up after save");
     }
 
     #[test]
