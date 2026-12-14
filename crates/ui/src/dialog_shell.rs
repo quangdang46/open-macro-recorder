@@ -937,6 +937,31 @@ fn open_file_reported(host: &dyn eng::PlatformHost, path: &str) {
     });
 }
 
+/// A dialog that fails to create/show must not be a dead click or a
+/// silent skip: `eprintln` is invisible in the GUI (WinExe has no
+/// console), so surface the same "Error" box the launcher dialog
+/// paths use. The caller keeps its own state cleanup (modal count,
+/// open flags) — this only reports.
+fn report_dialog_failure(what: &str, e: &dyn std::fmt::Display) {
+    eprintln!("openrecorder: cannot {what}: {e}");
+    message_dialog()
+        .set_title("Error")
+        .set_description(format!("Could not {what}: {e}"))
+        .set_level(rfd::MessageLevel::Warning)
+        .show();
+}
+
+/// Startup TrialForm gate failure is fatal, never fail-open: an
+/// unlicensed launch whose gate form cannot be created/shown must
+/// not silently proceed into the full app (that bypasses the
+/// trial/licence gate entirely). C# `new TrialForm()`/`ShowDialog`
+/// throwing routes to `Program.Main`'s catch -> ExceptionForm +
+/// exit; the panic boundary in `main` is that path here (same as a
+/// trial-marker IO failure in `GetTrialDaysLeft`).
+fn startup_gate_form_failed(what: &str, e: &dyn std::fmt::Display) -> ! {
+    panic!("cannot {what} startup trial dialog: {e}")
+}
+
 fn rfd_message_dialog() -> rfd::MessageDialog {
     let dialog = rfd::MessageDialog::new();
     let parent = PARENT_WINDOW.with(|p| {
@@ -3112,7 +3137,7 @@ fn open_register_dialog(ctx: &ShellCtx) {
     let form = match TrialForm::new() {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("openrecorder: cannot create register dialog: {e}");
+            report_dialog_failure("create register dialog", &e);
             return;
         }
     };
@@ -3224,7 +3249,7 @@ fn open_register_dialog(ctx: &ShellCtx) {
         });
     }
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
-        eprintln!("openrecorder: cannot show register dialog: {e}");
+        report_dialog_failure("show register dialog", &e);
     } else {
         // `ActiveControl` = btnEvaluate. `modal_dialog_open` runs LAST.
         form.invoke_focus_primary();
@@ -3246,14 +3271,10 @@ fn open_register_dialog(ctx: &ShellCtx) {
 fn open_startup_trial_gate(ctx: &ShellCtx) {
     let form = match TrialForm::new() {
         Ok(f) => f,
-        Err(e) => {
-            // Fail open like the other dialog constructors: a form that
-            // cannot be created must not brick the launch (the old
-            // no-gate behaviour).
-            eprintln!("openrecorder: cannot create startup trial dialog: {e}");
-            resolve_startup_gate(ctx);
-            return;
-        }
+        // Never fail open: resolving the gate here would hand an
+        // unlicensed launch the full app with no trial check at
+        // all. Fatal like the C# ctor throw (ExceptionForm + exit).
+        Err(e) => startup_gate_form_failed("create", &e),
     };
     form.set_chrome_dark(crate::strips::chrome_dark());
     let view = crate::licensing::LicenseState::load().trial_view();
@@ -3369,8 +3390,8 @@ fn open_startup_trial_gate(ctx: &ShellCtx) {
         });
     }
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
-        eprintln!("openrecorder: cannot show startup trial dialog: {e}");
-        resolve_startup_gate(ctx);
+        // Same no-fail-open rule as the create path above.
+        startup_gate_form_failed("show", &e);
     } else {
         // `ActiveControl` = btnEvaluate. `modal_dialog_open` runs LAST.
         form.invoke_focus_primary();
@@ -3741,7 +3762,7 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
     let form = match WelcomeForm::new() {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("openrecorder: cannot create welcome dialog: {e}");
+            report_dialog_failure("create welcome dialog", &e);
             return;
         }
     };
@@ -3850,7 +3871,7 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
     });
     if let Err(e) = shown {
         set_welcome_open(false);
-        eprintln!("openrecorder: cannot show welcome dialog: {e}");
+        report_dialog_failure("show welcome dialog", &e);
     } else {
         // `ShowDialog(this)` owner-disable — see [`install_welcome_modality`].
         install_welcome_modality(ctx, &form);
@@ -6273,5 +6294,71 @@ mod tests {
         }
         assert!(total >= 15, "scan found only {total} ComboPopup usages");
         assert_eq!(wired, total, "every ComboPopup must forward field-label");
+    }
+
+    /// Startup/Trial/Register/Welcome audit: a TrialForm that fails
+    /// to create/show at the startup gate must NOT fail open into the
+    /// full app (that silently bypasses the trial/licence gate for
+    /// an unlicensed launch); C# `TrialForm` ctor/`ShowDialog`
+    /// throwing routes to `Program.Main`'s catch -> ExceptionForm +
+    /// exit, which here is the panic boundary in `main`. Register /
+    /// Welcome dialog create/show failures must surface an error box
+    /// instead of a dead click / silent skip (eprintln is invisible
+    /// in the GUI). A disabled DlgButton (trial-expired Evaluate)
+    /// must not fire through its accessible default action either.
+    #[test]
+    fn startup_dialog_failures_surface_instead_of_failing_open() {
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dialog_shell.rs"),
+        )
+        .unwrap();
+        // Gate failure paths panic (ExceptionForm + exit), never
+        // resolve the gate into the main window.
+        let gate = src
+            .split("fn open_startup_trial_gate")
+            .nth(1)
+            .unwrap()
+            .split("fn exit_from_startup_gate")
+            .next()
+            .unwrap();
+        assert!(
+            gate.contains("startup_gate_form_failed"),
+            "gate create/show failure must route to the fatal path"
+        );
+        assert_eq!(
+            gate.matches("resolve_startup_gate").count(),
+            1,
+            "only the Evaluate path may resolve the startup gate"
+        );
+        // Register + Welcome failures report to the user.
+        for (what, needle) in [
+            (
+                "register",
+                "report_dialog_failure(\"create register dialog\"",
+            ),
+            ("register", "report_dialog_failure(\"show register dialog\""),
+            ("welcome", "report_dialog_failure(\"create welcome dialog\""),
+            ("welcome", "report_dialog_failure(\"show welcome dialog\""),
+        ] {
+            assert!(
+                src.contains(needle),
+                "{what} failure must surface: {needle}"
+            );
+        }
+        // Disabled buttons stay disabled for accessibility actions.
+        let base = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/edit_dialog_base.slint"),
+        )
+        .unwrap();
+        assert!(
+            base.contains("accessible-action-default => { if (root.enabled) { root.clicked(); } }"),
+            "DlgButton accessible action must respect enabled"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "startup trial dialog")]
+    fn startup_gate_form_failure_is_fatal() {
+        startup_gate_form_failed("create", &"no backend".to_string());
     }
 }

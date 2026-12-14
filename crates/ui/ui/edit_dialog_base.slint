@@ -245,7 +245,7 @@ export component DlgButton inherits Rectangle {
         accessible-role: button;
         accessible-label: root.text;
         accessible-enabled: root.enabled;
-        accessible-action-default => { root.clicked(); }
+        accessible-action-default => { if (root.enabled) { root.clicked(); } }
         // the desktop UI: Enter activates the FOCUSED Button (its Click), so a
         // focused Cancel button cancels instead of firing AcceptButton.
         enter-activates: true;
@@ -1271,7 +1271,7 @@ export component QuestionLink inherits Rectangle {
         accessible-role: button;
         accessible-label: "Help";
         accessible-enabled: root.enabled;
-        accessible-action-default => { root.clicked(); }
+        accessible-action-default => { if (root.enabled) { root.clicked(); } }
         // LinkLabel activates on Enter as well as Space.
         enter-activates: true;
         space-pressed => { root.clicked(); }
