@@ -20,6 +20,9 @@
 //!   IF MESSAGE store `Text.Trim()`; GOTO/PLAY MACRO/RAS/OPEN URL store
 //!   the control text VERBATIM (only the emptiness check trims); RUN
 //!   CSHARP stores `Text.Trim()`; IF CLIPBOARD stores the raw text.
+//! - Single-line editors sanitize pasted CRLF on save
+//!   ([`single_line_text`]): Slint keeps the `\r`, and a stored raw
+//!   `\r` would split the `.mcr` line on reload.
 //! - OPEN URL rejects `Trim()==""` OR a missing `"http"` substring
 //!   (`IndexOf`, case-sensitive) but stores the untrimmed text.
 //! - PLAY MACRO rejects blank paths and `Trim().Length > 256` with two
@@ -120,6 +123,30 @@ impl_focus_field!(
 // ===========================================================================
 // Shared constants (verbatim C# MessageBox texts) + dialog session
 // ===========================================================================
+
+/// Text from a single-line editor, made safe to store in a command.
+///
+/// Pasting CRLF text into a single-line Slint `TextInput` turns `\n`
+/// into a space but keeps the `\r`. A stored raw `\r` corrupts the
+/// macro on save/reload: the `.mcr` loader splits lines on a lone `\r`
+/// too, so everything after it silently becomes a separate garbage
+/// line (a COMMENT truncates, a LABEL/GOTO pair stops matching).
+/// Dropping `\r` and mapping `\n` to a space makes a pasted CRLF pair
+/// collapse to the one space Slint already substituted. Multiline
+/// editors (MESSAGE BOX, IF MESSAGE/CLIPBOARD, RUN CSHARP) must NOT
+/// use this — their `to_line` escapes real newlines.
+fn single_line_text(text: &str) -> String {
+    if !text.contains(['\r', '\n']) {
+        return text.to_string();
+    }
+    text.chars()
+        .filter_map(|c| match c {
+            '\r' => None,
+            '\n' => Some(' '),
+            _ => Some(c),
+        })
+        .collect()
+}
 
 /// `EditCommentForm.SaveCommand` rejection.
 pub const INVALID_COMMENT_MESSAGE: &str = "Enter a comment please";
@@ -300,7 +327,8 @@ impl CommentDraft {
         if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Comment(_))) {
             return Err(DialogReject::WrongCommand);
         }
-        let text = self.text.trim();
+        let sanitized = single_line_text(&self.text);
+        let text = sanitized.trim();
         if text.is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_COMMENT_MESSAGE,
@@ -431,7 +459,7 @@ impl GotoDraft {
             });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Goto(GotoDialogFields {
-            label_name: self.label_name.clone(),
+            label_name: single_line_text(&self.label_name),
         }));
         Ok(())
     }
@@ -805,7 +833,8 @@ impl LabelDraft {
         if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Label(_))) {
             return Err(DialogReject::WrongCommand);
         }
-        let name = self.label_name.trim();
+        let sanitized = single_line_text(&self.label_name);
+        let name = sanitized.trim();
         if name.is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_LABEL_MESSAGE,
@@ -938,7 +967,7 @@ impl PlayMacroDraft {
             });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlayMacro(PlayMacroDialogFields {
-            filename: self.path.clone(),
+            filename: single_line_text(&self.path),
         }));
         Ok(())
     }
@@ -1283,7 +1312,7 @@ impl RasDraft {
             return Err(DialogReject::Message("Enter a connection name please"));
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Ras(RasDialogFields {
-            connection_name: self.connection_name.clone(),
+            connection_name: single_line_text(&self.connection_name),
         }));
         Ok(())
     }
@@ -1408,7 +1437,7 @@ impl RepeatDraft {
             repeat_count,
             prompt_number_repeats: self.repeat_mode == 1,
             clipboard_number_repeats: self.repeat_mode == 2,
-            prompt_text: self.prompt_text.clone(),
+            prompt_text: single_line_text(&self.prompt_text),
             random_number_repeats: self.repeat_mode == 3,
             random_repeats_upper_limit: random_upper_limit,
         }));
@@ -1533,7 +1562,7 @@ impl UrlDraft {
             });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Url(UrlDialogFields {
-            url: self.url.clone(),
+            url: single_line_text(&self.url),
         }));
         Ok(())
     }
@@ -2973,6 +3002,28 @@ mod tests {
                 text: INVALID_COMMENT_MESSAGE,
                 focus: "comment",
             })
+        );
+    }
+
+    #[test]
+    fn comment_pasted_crlf_survives_save_reload() {
+        // Pasting CRLF text into the single-line comment editor: Slint
+        // turns `\n` into a space but keeps the `\r`. The stored text
+        // must not carry a raw `\r` — the `.mcr` loader splits lines on
+        // a lone `\r` too (`csharp_lines`), so the comment would be
+        // silently truncated at the `\r` on the next load.
+        let cmd = shared(CommentCommand { text: "old".into() });
+        let d = CommentDraft {
+            text: "first\r second".into(),
+        };
+        d.commit(&cmd).unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        assert!(!line.contains('\r'), "raw CR in saved line: {line:?}");
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(
+            lock_command(&back[0]).unwrap().to_line(),
+            "COMMENT : first second"
         );
     }
 
