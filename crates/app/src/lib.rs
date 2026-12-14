@@ -514,6 +514,10 @@ pub fn compile_commands(
         // without it a power loss right after a reported-successful
         // compile could leave a zero-length or stale exe.
         tmp_file.sync_all()?;
+        // Carry xattrs/ACL/ownership of a previous output onto the
+        // tmp before the rename replaces its inode (best-effort;
+        // before the 0755 widening below so the mode stays final).
+        eng::copy_file_attributes_best_effort(&effective_output, &tmp);
         // The output must be directly executable (the specified
         // `asm.Write` produces a runnable .exe). Widen from the
         // owner-only creation mode only once the content is durable,

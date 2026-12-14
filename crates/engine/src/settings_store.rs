@@ -122,7 +122,9 @@ pub fn preserve_corrupt_store(path: &Path, shape: StoreShape) {
     // would keep its loose mode around credential bytes (the 0600
     // creation mode only applies to a fresh file). The fresh tmp is
     // owner-only from creation, so the replacement always is too.
-    let written = atomic_replace(&bak, &bytes, 0o600);
+    // No attribute preservation: an ACL/xattr on a previous `.bak`
+    // must not re-loosen the owner-only replacement.
+    let written = atomic_replace(&bak, &bytes, 0o600, false);
     match written {
         Ok(()) => eprintln!(
             "openrecorder: {} is corrupt and could not be loaded; \
@@ -837,7 +839,7 @@ pub fn resolve_symlink_target(path: &Path) -> io::Result<PathBuf> {
 /// interleave tmp content. `create_new` so a (theoretical) tmp-name
 /// collision errors rather than silently truncating another
 /// writer's tmp file; `mode` (unix) applies at that creation.
-fn atomic_replace(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+fn atomic_replace(path: &Path, bytes: &[u8], mode: u32, preserve_attrs: bool) -> io::Result<()> {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(format!(
@@ -860,6 +862,12 @@ fn atomic_replace(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = mode;
     let mut file = opts.open(&tmp)?;
+    if preserve_attrs {
+        // Carry xattrs/ACL/ownership of the file being replaced
+        // onto the tmp before content lands and before the rename,
+        // so there is no window where the store exists without them.
+        copy_file_attributes_best_effort(path, &tmp);
+    }
     let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     // Any failure leaves an orphaned tmp file — remove it so repeated
@@ -894,7 +902,252 @@ fn atomic_replace(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
 /// JSON store (harmless for settings/recent).
 pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
     let effective = resolve_symlink_target(path)?;
-    atomic_replace(&effective, json.as_bytes(), 0o600)
+    atomic_replace(&effective, json.as_bytes(), 0o600, true)
+}
+
+/// Copy the extended attributes, POSIX ACL and ownership of the
+/// existing file at `old` onto the replacement tmp file at `tmp`,
+/// before the rename lands it. The tmp + rename atomic writers
+/// replace the inode, so without this every save silently drops
+/// what users and their tools attached to the file: Finder tags and
+/// quarantine flags on macOS, `user.*` attributes (tagging/backup
+/// tools) and ACLs granting another user access on Linux, and the
+/// owner of a group-shared file. A plain truncating write — what
+/// these writers replace — preserved all of it by keeping the
+/// inode.
+///
+/// Best-effort throughout: a missing `old` (first save) is a no-op,
+/// and an attribute the filesystem or our privileges refuse (Linux
+/// `security.*`/`trusted.*` and non-ACL `system.*` names are not
+/// even attempted; `chown` to another user needs root) is logged
+/// and skipped rather than failing a save whose content is fine.
+/// Windows has no equivalent here: NTFS alternate data streams and
+/// ACLs are not carried across the replace (known residual).
+pub fn copy_file_attributes_best_effort(old: &Path, tmp: &Path) {
+    #[cfg(unix)]
+    copy_file_attributes_unix(old, tmp);
+    #[cfg(not(unix))]
+    let _ = (old, tmp);
+}
+
+#[cfg(unix)]
+fn copy_file_attributes_unix(old: &Path, tmp: &Path) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (Ok(old_md), Ok(tmp_md)) = (fs::metadata(old), fs::metadata(tmp)) else {
+        return;
+    };
+    // Ownership first: chown clears setuid/setgid bits and some
+    // security attributes, so restore the tmp mode after it and copy
+    // xattrs only once ownership has settled.
+    if old_md.uid() != tmp_md.uid() || old_md.gid() != tmp_md.gid() {
+        let tmp_mode = tmp_md.permissions().mode();
+        match chown_path(tmp, old_md.uid(), old_md.gid()) {
+            Ok(()) => {
+                let _ = fs::set_permissions(tmp, fs::Permissions::from_mode(tmp_mode));
+            }
+            Err(e) => eprintln!(
+                "warning: could not preserve owner {}:{} of {} on save: {e}",
+                old_md.uid(),
+                old_md.gid(),
+                old.display()
+            ),
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    copy_xattrs(old, tmp);
+}
+
+#[cfg(unix)]
+fn chown_path(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    if unsafe { libc::chown(cpath.as_ptr(), uid, gid) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Copy every xattr from `old` to `tmp`, skipping names an
+/// unprivileged process cannot set and logging the rest that fail.
+/// On Linux the POSIX ACL rides in `system.posix_acl_access`, so it
+/// is copied like any other attribute; on macOS this carries Finder
+/// tags, quarantine and resource-fork attributes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn copy_xattrs(old: &Path, tmp: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let (Ok(cold), Ok(ctmp)) = (
+        CString::new(old.as_os_str().as_bytes()),
+        CString::new(tmp.as_os_str().as_bytes()),
+    ) else {
+        return;
+    };
+    let names = match list_xattr_names(&cold) {
+        Ok(names) => names,
+        Err(e) => {
+            eprintln!(
+                "warning: could not read extended attributes of {} on save: {e}",
+                old.display()
+            );
+            return;
+        }
+    };
+    let mut failures: Vec<String> = Vec::new();
+    for name in names {
+        #[cfg(target_os = "linux")]
+        if (name.starts_with(b"security.")
+            || name.starts_with(b"trusted.")
+            || name.starts_with(b"system."))
+            && name != b"system.posix_acl_access"
+            && name != b"system.posix_acl_default"
+        {
+            continue;
+        }
+        let Ok(cname) = CString::new(name.clone()) else {
+            continue;
+        };
+        let copied =
+            get_xattr_value(&cold, &cname).and_then(|value| set_xattr_value(&ctmp, &cname, &value));
+        if let Err(e) = copied {
+            failures.push(format!("{} ({e})", String::from_utf8_lossy(&name)));
+        }
+    }
+    if !failures.is_empty() {
+        eprintln!(
+            "warning: could not preserve extended attribute(s) {} of {} on save",
+            failures.join(", "),
+            old.display()
+        );
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn list_xattr_names(path: &std::ffi::CStr) -> io::Result<Vec<Vec<u8>>> {
+    // Size-then-fill, retrying if the list grows between the calls.
+    for _ in 0..4 {
+        #[cfg(target_os = "linux")]
+        let size = unsafe { libc::listxattr(path.as_ptr(), std::ptr::null_mut(), 0) };
+        #[cfg(target_os = "macos")]
+        let size = unsafe { libc::listxattr(path.as_ptr(), std::ptr::null_mut(), 0, 0) };
+        if size < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![0u8; size as usize];
+        #[cfg(target_os = "linux")]
+        let n = unsafe {
+            libc::listxattr(
+                path.as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let n = unsafe {
+            libc::listxattr(
+                path.as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                0,
+            )
+        };
+        if n >= 0 {
+            buf.truncate(n as usize);
+            return Ok(buf
+                .split(|b| *b == 0)
+                .filter(|name| !name.is_empty())
+                .map(|name| name.to_vec())
+                .collect());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ERANGE) {
+            return Err(err);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "extended attribute list keeps growing",
+    ))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn get_xattr_value(path: &std::ffi::CStr, name: &std::ffi::CStr) -> io::Result<Vec<u8>> {
+    // Cap the copy so a huge resource fork cannot balloon memory on
+    // every save; anything larger is skipped with a warning by the
+    // caller.
+    const MAX_XATTR_BYTES: usize = 16 * 1024 * 1024;
+    for _ in 0..4 {
+        #[cfg(target_os = "linux")]
+        let size = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+        #[cfg(target_os = "macos")]
+        let size =
+            unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+        if size < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if size as usize > MAX_XATTR_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "extended attribute too large to copy",
+            ));
+        }
+        let mut buf = vec![0u8; size as usize];
+        #[cfg(target_os = "linux")]
+        let n = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let n = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                0,
+                0,
+            )
+        };
+        if n >= 0 {
+            buf.truncate(n as usize);
+            return Ok(buf);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ERANGE) {
+            return Err(err);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "extended attribute keeps growing",
+    ))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn set_xattr_value(path: &std::ffi::CStr, name: &std::ffi::CStr, value: &[u8]) -> io::Result<()> {
+    let ptr = if value.is_empty() {
+        std::ptr::null()
+    } else {
+        value.as_ptr() as *const libc::c_void
+    };
+    #[cfg(target_os = "linux")]
+    let rc = unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), ptr, value.len(), 0) };
+    #[cfg(target_os = "macos")]
+    let rc = unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), ptr, value.len(), 0, 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Fsync the parent directory so a rename into it is durable: the
@@ -1017,6 +1270,10 @@ fn write_file_atomic_with(
         // correctness must not fail on an attribute copy the
         // filesystem refuses.
         let _ = fs::set_permissions(&tmp, md.permissions());
+        // Same carry-over for xattrs/ACL/ownership (Finder tags,
+        // `user.*` attributes, ACLs): the rename replaces the
+        // inode, so copy them onto the tmp before content lands.
+        copy_file_attributes_best_effort(&effective, &tmp);
     }
     let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
@@ -3040,6 +3297,143 @@ mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(fs::read_to_string(dir.join("created.mcr")).unwrap(), "made");
+    }
+
+    /// Extended attributes a user (or their backup/tagging tool) put
+    /// on a macro or store must survive an atomic save: the tmp +
+    /// rename replaces the inode, so without an explicit copy every
+    /// save silently drops Finder tags / `user.*` attributes and any
+    /// POSIX ACL granting another user access.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn atomic_writes_preserve_xattrs_and_acl() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        #[cfg(target_os = "linux")]
+        const NAME: &str = "user.openrecorder_test_tag";
+        #[cfg(target_os = "macos")]
+        const NAME: &str = "com.openrecorder.test_tag";
+        let cstr = |p: &Path| CString::new(p.as_os_str().as_bytes()).unwrap();
+        let set_attr = |p: &Path, name: &str, value: &[u8]| {
+            let (cp, cn) = (cstr(p), CString::new(name).unwrap());
+            #[cfg(target_os = "linux")]
+            let rc = unsafe {
+                libc::setxattr(
+                    cp.as_ptr(),
+                    cn.as_ptr(),
+                    value.as_ptr() as *const libc::c_void,
+                    value.len(),
+                    0,
+                )
+            };
+            #[cfg(target_os = "macos")]
+            let rc = unsafe {
+                libc::setxattr(
+                    cp.as_ptr(),
+                    cn.as_ptr(),
+                    value.as_ptr() as *const libc::c_void,
+                    value.len(),
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(rc, 0, "setxattr {name}: {}", io::Error::last_os_error());
+        };
+        let get_attr = |p: &Path, name: &str| -> Option<Vec<u8>> {
+            let (cp, cn) = (cstr(p), CString::new(name).unwrap());
+            let mut buf = vec![0u8; 4096];
+            #[cfg(target_os = "linux")]
+            let n = unsafe {
+                libc::getxattr(
+                    cp.as_ptr(),
+                    cn.as_ptr(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            #[cfg(target_os = "macos")]
+            let n = unsafe {
+                libc::getxattr(
+                    cp.as_ptr(),
+                    cn.as_ptr(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                    0,
+                    0,
+                )
+            };
+            if n < 0 {
+                None
+            } else {
+                buf.truncate(n as usize);
+                Some(buf)
+            }
+        };
+
+        // User file (.mcr save path).
+        let dir = temp_file("atomic-xattr").parent().unwrap().to_path_buf();
+        let mcr = dir.join("tagged.mcr");
+        fs::write(&mcr, "old").unwrap();
+        set_attr(&mcr, NAME, b"keep-me");
+        #[cfg(target_os = "linux")]
+        {
+            // POSIX ACL granting uid 1000 read, in the kernel's
+            // system.posix_acl_access xattr encoding.
+            let mut acl = 2u32.to_le_bytes().to_vec();
+            for (tag, perm, id) in [
+                (1u16, 6u16, u32::MAX),
+                (2, 4, 1000),
+                (4, 4, u32::MAX),
+                (16, 4, u32::MAX),
+                (32, 0, u32::MAX),
+            ] {
+                acl.extend(tag.to_le_bytes());
+                acl.extend(perm.to_le_bytes());
+                acl.extend(id.to_le_bytes());
+            }
+            set_attr(&mcr, "system.posix_acl_access", &acl);
+        }
+        // Ownership carry-over needs privilege to set up (and to
+        // chown back), so only assert it when running as root; the
+        // unprivileged path logs and keeps the saver's ownership.
+        let cmcr = cstr(&mcr);
+        let chowned = unsafe { libc::chown(cmcr.as_ptr(), 1000, 1000) } == 0;
+        write_file_atomic(&mcr, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&mcr).unwrap(), "new");
+        if chowned {
+            use std::os::unix::fs::MetadataExt;
+            let md = fs::metadata(&mcr).unwrap();
+            assert_eq!((md.uid(), md.gid()), (1000, 1000), "owner lost on save");
+        }
+        assert_eq!(
+            get_attr(&mcr, NAME).as_deref(),
+            Some(b"keep-me".as_slice()),
+            "xattr lost across .mcr save"
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            get_attr(&mcr, "system.posix_acl_access").is_some(),
+            "POSIX ACL lost across .mcr save"
+        );
+
+        // App-private JSON store.
+        let store = dir.join("settings.json");
+        fs::write(&store, "{}").unwrap();
+        set_attr(&store, NAME, b"store-tag");
+        write_json_atomic(&store, "{\"a\":1}").unwrap();
+        assert_eq!(
+            get_attr(&store, NAME).as_deref(),
+            Some(b"store-tag".as_slice()),
+            "xattr lost across store save"
+        );
+
+        // No previous file: save still works, nothing to copy.
+        let fresh = dir.join("fresh.mcr");
+        write_file_atomic(&fresh, b"hi").unwrap();
+        assert_eq!(fs::read_to_string(&fresh).unwrap(), "hi");
+        // Attribute copy against a missing source is a no-op, never
+        // a save failure.
+        copy_file_attributes_best_effort(&dir.join("missing"), &fresh);
     }
 
     #[cfg(unix)]
