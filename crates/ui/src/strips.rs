@@ -697,6 +697,11 @@ impl PlaybackStripState {
                 // already "Play".
                 self.pause_text = self.pause_text.stopped();
                 self.exit_enabled = true;
+                // Stop during WAIT FOR USER never runs the resume
+                // hook that re-enables the pause button — without
+                // this the stopped strip's Play (restart) button
+                // stays dead until the strip is closed/reopened.
+                self.pause_enabled = true;
                 self.visible = true;
             }
         }
@@ -2498,6 +2503,27 @@ mod tests {
         st.resume_play_wait_for_user("Playing...");
         assert_eq!(st.status_text, "Playing...");
         assert!(st.pause_enabled);
+    }
+
+    #[test]
+    fn finished_during_wait_for_user_reenables_pause_button() {
+        // Stop pressed during WAIT FOR USER: the wait's resume hook
+        // never runs, so Finished itself must restore pause_enabled
+        // or the stopped strip's Play (restart) button stays dead
+        // until the strip is closed and reopened.
+        let mut st = PlaybackStripState::default();
+        st.notify_started("Playing...", false);
+        st.pause_play_wait_for_user();
+        assert!(!st.pause_enabled);
+        st.apply_event(
+            &PlaybackEvent::Finished { last_cmd_played: 0 },
+            &StripEnv::new(),
+        );
+        assert!(st.finished);
+        assert!(
+            st.pause_enabled,
+            "Play restart button dead after stop-in-wait"
+        );
     }
 
     // ---- RecordStripState ----

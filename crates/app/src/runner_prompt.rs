@@ -621,6 +621,29 @@ impl PromptService {
 // Prompt-only event loop — `hideplaybox=1` still prompts in C#
 // ===========================================================================
 
+/// Show the 1x1 keepalive anchor and return it boxed for the caller
+/// to hold until its event loop exits. Used by the strip path when
+/// `hideplaybox=1` starts the strip hidden: without a shown window
+/// Slint quits the loop when the pause-revealed strip re-hides on
+/// resume (keepalive -> 0), after which prompts auto-answer unseen
+/// and a second pause never reveals the strip. `None` when the
+/// anchor cannot be created/shown (headless) — caller proceeds
+/// degraded, exactly as before.
+pub(crate) fn show_loop_anchor() -> Option<Box<dyn std::any::Any>> {
+    let anchor = match PromptLoopAnchor::new() {
+        Ok(anchor) => anchor,
+        Err(e) => {
+            eprintln!("openrecorder-run: loop anchor unavailable: {e}");
+            return None;
+        }
+    };
+    if let Err(e) = anchor.show() {
+        eprintln!("openrecorder-run: loop anchor show failed: {e}");
+        return None;
+    }
+    Some(Box::new(anchor))
+}
+
 /// Drive the Slint event loop with NO strip window — only the prompt
 /// dialogs + an invisible anchor that keeps the loop alive. Used when
 /// `ui` is allowed but the strip was suppressed (`hideplaybox=1`, or

@@ -423,6 +423,18 @@ struct Shared {
     /// `StatusChanged` event emitted alongside.
     waiting_for_user: AtomicBool,
     finished: AtomicBool,
+    /// Thread currently delivering `Finished` inside `finish_tail`,
+    /// if any. A `start()` issued from a Finished handler (the
+    /// launcher drains queued ghost replays there) cannot run
+    /// inline: the worker is still alive-not-done, so the liveness
+    /// guard would veto it and the replay would be silently
+    /// dropped; and running it inline would deliver the new run's
+    /// `StatusChanged` to later handlers BEFORE this `Finished`.
+    /// Such starts are queued in `pending_restart` and executed by
+    /// `finish_tail` right after the emit completes.
+    finished_emit_thread: Mutex<Option<std::thread::ThreadId>>,
+    /// Restart queued by a Finished handler — see above.
+    pending_restart: AtomicBool,
     /// `true` once `start()` has spawned a worker — gates `stop()` so a
     /// stop on a never-played engine can't emit a spurious `Finished`
     /// (cross-platform design guards on `Commands != null`; C# has no worker at all).
@@ -695,19 +707,38 @@ impl Shared {
     /// (uses the `load_*` snapshot), saves the cursor, raises the timer,
     /// spawns the worker, blocks input and registers the hotkeys.
     fn start(this: &Arc<Self>) {
+        let _ = Self::start_inner(this, false, None);
+    }
+
+    /// `bypass_liveness`: only for the queued Finished-handler
+    /// restart executing in `finish_tail` — the old worker (this
+    /// very thread, when finish ran on it) is alive-not-done by
+    /// construction, but its loop has exited and its epilogue is
+    /// generation-guarded, so spawning the successor is safe.
+    ///
+    /// Returns `true` once the start reached the reset section (a
+    /// new run is beginning); `false` when vetoed/queued. The
+    /// queued-restart executor needs this: a fast macro can finish
+    /// before the original `start()` releases the `starting` claim,
+    /// and that veto must not lose the restart.
+    fn start_inner(this: &Arc<Self>, bypass_liveness: bool, expected_gen: Option<u64>) -> bool {
         // `StartPlayback` has no empty-collection guard: the worker
         // thread starts, skips the inner loop and `StopPlayback` fires
         // `PlaybackFinished(0)` — reachable via Current mode with an
         // empty selection. Only a never-loaded engine is a no-op.
         if this.loaded_lock().is_none() {
-            return;
+            return false;
+        }
+        if this.in_finished_emit() {
+            this.pending_restart.store(true, Ordering::SeqCst);
+            return false;
         }
         // Guard against a second worker while one is alive (see module
         // docs). `worker_done` covers the pause-teardown window where
         // `is_finished()` hasn't flipped yet — a restart landing there
         // must not be vetoed by the dying worker.
-        if !this.worker_done() && this.worker_alive() {
-            return;
+        if !bypass_liveness && !this.worker_done() && this.worker_alive() {
+            return false;
         }
         // Claim the start slot BEFORE any mutation: two concurrent
         // `start()`s could otherwise both pass the liveness guard,
@@ -717,16 +748,26 @@ impl Shared {
         // registration nothing will unregister. C# serializes all of
         // this on the UI thread (`PlaybackForm_Shown` → `StartPlayback`).
         if this.starting.swap(true, Ordering::SeqCst) {
-            return;
+            return false;
         }
         let _starting_guard = StartingGuard {
             flag: &this.starting,
         };
+        // Queued-restart executor: a manual start that completed
+        // while the retry waited bumped the generation (and cleared
+        // `pending_restart`) — this restart is superseded and must
+        // not reset that run. Checked under the claim so the manual
+        // start cannot interleave between check and reset.
+        if let Some(expected) = expected_gen {
+            if this.worker_gen.load(Ordering::SeqCst) != expected {
+                return false;
+            }
+        }
         // Re-check liveness under the claim: a `resume()` can win the
         // claim, spawn, and release `starting` inside the guard→claim
         // gap above, leaving a live worker this `start()` never saw.
-        if !this.worker_done() && this.worker_alive() {
-            return;
+        if !bypass_liveness && !this.worker_done() && this.worker_alive() {
+            return false;
         }
 
         // `PrepareCollectionForPlayback` builds a FRESH
@@ -752,6 +793,10 @@ impl Shared {
             this.is_paused.store(false, Ordering::SeqCst);
             this.is_stopped.store(false, Ordering::SeqCst);
             this.finished.store(false, Ordering::SeqCst);
+            // A start that reached the reset supersedes any restart
+            // queued by a Finished handler still emitting on another
+            // thread — executing it too would reset this new run.
+            this.pending_restart.store(false, Ordering::SeqCst);
             this.last_cmd_played.store(0, Ordering::SeqCst);
             gen
         };
@@ -796,10 +841,22 @@ impl Shared {
             }
             std::panic::resume_unwind(payload);
         }
+        true
+    }
+
+    fn in_finished_emit(&self) -> bool {
+        *self
+            .finished_emit_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            == Some(std::thread::current().id())
     }
 
     /// Port of `PlaybackEngine.Stop`.
     fn stop(&self) {
+        // A stop issued after a Finished handler queued a restart
+        // cancels that restart.
+        self.pending_restart.store(false, Ordering::SeqCst);
         if !self.has_started.load(Ordering::SeqCst) {
             // Never played — the specified engine has no worker/commands and
             // cross-platform design guards on `Commands != null`. Without this, stop()
@@ -1311,7 +1368,78 @@ impl Shared {
         // `clear_armed_hotkeys`) performs the unregister, matching
         // FormClosing. Headless consumers exit with the process, which
         // releases host hotkey registrations the same way.
+        let gen_at_finish = self.worker_gen.load(Ordering::SeqCst);
+        *self
+            .finished_emit_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
         self.emit(PlaybackEvent::Finished { last_cmd_played });
+        *self
+            .finished_emit_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        // Execute a restart queued by a Finished handler now that
+        // every handler has seen this Finished (event order stays
+        // Finished -> StatusChanged for strip state machines).
+        // Bypassing liveness is safe here: every `finish()` caller
+        // runs either on the worker itself (loop already exited) or
+        // only once the worker is done/dead (`stop()`, spawn-error),
+        // so no live loop can overlap the successor.
+        if self.pending_restart.load(Ordering::SeqCst) {
+            // Bind first so the `me` guard drops before `start_inner`
+            // — an `if let` scrutinee guard would live through the
+            // block and deadlock against `register_playback_hotkeys`
+            // re-locking `me` on this same thread.
+            let shared = self
+                .me
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .upgrade();
+            if let Some(shared) = shared {
+                // `pending_restart` is cleared by the reset section
+                // of whichever start actually begins, so a veto here
+                // (the original `start()` still holds `starting`
+                // when a fast macro finishes) leaves it set for the
+                // retry below instead of losing the restart.
+                if !Shared::start_inner(&shared, true, Some(gen_at_finish))
+                    && self.pending_restart.load(Ordering::SeqCst)
+                {
+                    let spawned = std::thread::Builder::new()
+                        .name("openrecorder-restart".into())
+                        .spawn(move || {
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(5);
+                            loop {
+                                if !shared.pending_restart.load(Ordering::SeqCst)
+                                    || shared.worker_gen.load(Ordering::SeqCst) != gen_at_finish
+                                    || shared.loaded_lock().is_none()
+                                {
+                                    // Cancelled by stop(), superseded
+                                    // by a manual start, or unloaded.
+                                    return;
+                                }
+                                if Shared::start_inner(&shared, true, Some(gen_at_finish)) {
+                                    return;
+                                }
+                                if std::time::Instant::now() >= deadline {
+                                    shared.pending_restart.store(false, Ordering::SeqCst);
+                                    eprintln!(
+                                        "playback: queued restart abandoned (start stayed vetoed)"
+                                    );
+                                    return;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                        });
+                    if spawned.is_err() {
+                        self.pending_restart.store(false, Ordering::SeqCst);
+                        eprintln!("playback: queued restart abandoned (retry thread spawn failed)");
+                    }
+                }
+            } else {
+                self.pending_restart.store(false, Ordering::SeqCst);
+            }
+        }
         // `PlaybackForm` ends the 2 ms timer resolution only in
         // `FormClosing`, NOT in `StopPlayback` — the stopped form stays
         // open (status "Stopped.", pause hotkey armed for restart) and
@@ -1319,7 +1447,11 @@ impl Shared {
         // close ends it via `unregister_playback_hotkeys`; only the
         // compiled runner ends it here, since it has no strip close
         // and its process exits right after `finish()`.
-        if self.compiled_runner.load(Ordering::Relaxed) {
+        // Skip when a queued restart already began a new run — its
+        // timer resolution must stay held.
+        if self.compiled_runner.load(Ordering::Relaxed)
+            && self.worker_gen.load(Ordering::SeqCst) == gen_at_finish
+        {
             self.end_timer_resolution();
         }
     }
@@ -1652,6 +1784,33 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
                 // only flips at thread teardown, and `resume()` must not
                 // mistake that window for a live worker.
                 mark_worker_done(&this, gen);
+                // Resume race: this worker loaded `is_paused == true`
+                // and was preempted before marking done, while
+                // `resume()` ran its whole sequence, saw a live
+                // not-done worker, and spawned nothing. The run
+                // would stall forever (not paused, not stopped, no
+                // worker, no Finished). If resume already cleared
+                // the flag, spawn the successor here — unless resume
+                // is still mid-sequence (it holds `starting`, and its
+                // own check will see this worker done and spawn) or
+                // it already spawned one (generation moved on).
+                if this.worker_gen.load(Ordering::SeqCst) == gen
+                    && !this.is_paused.load(Ordering::SeqCst)
+                    && !this.is_stopped.load(Ordering::SeqCst)
+                    && !this.finished.load(Ordering::SeqCst)
+                    && !this.starting.swap(true, Ordering::SeqCst)
+                {
+                    let _starting_guard = StartingGuard {
+                        flag: &this.starting,
+                    };
+                    if this.worker_gen.load(Ordering::SeqCst) == gen
+                        && !this.is_paused.load(Ordering::SeqCst)
+                        && !this.is_stopped.load(Ordering::SeqCst)
+                    {
+                        let successor = this.worker_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                        spawn_worker_claimed(&this, successor);
+                    }
+                }
                 return;
             }
 
@@ -1910,6 +2069,8 @@ impl PlaybackEngine {
             is_paused: AtomicBool::new(false),
             waiting_for_user: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            finished_emit_thread: Mutex::new(None),
+            pending_restart: AtomicBool::new(false),
             has_started: AtomicBool::new(false),
             curr_cmd_number: AtomicUsize::new(0),
             count_playbacks: AtomicI64::new(0),
@@ -2062,6 +2223,14 @@ impl PlaybackEngine {
     pub fn worker_alive(&self) -> bool {
         self.shared.worker_alive()
     }
+    /// A restart was queued from inside a `Finished` handler and
+    /// will execute as soon as the emit completes (see
+    /// `pending_restart`). Callers checking whether `start()` was
+    /// vetoed must treat this as a successful start.
+    pub fn restart_pending(&self) -> bool {
+        self.shared.pending_restart.load(Ordering::SeqCst)
+    }
+
     /// Whether `finish()` has run for the current generation — set at the
     /// top of `finish()` and reset by `start()`. Unlike `worker_alive()`
     /// (JoinHandle teardown lag) this flips the moment the run's tail
@@ -2491,6 +2660,46 @@ mod tests {
     }
 
     // ---------- tests ----------
+
+    #[test]
+    fn finished_handler_can_restart_playback() {
+        // The launcher drains queued ghost replays from inside its
+        // Finished handler (playback_finished -> replay -> start).
+        // Finished is emitted by the worker before it marks itself
+        // done, so start()'s liveness guard must not veto a restart
+        // issued from that handler — otherwise every queued replay
+        // is silently dropped.
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let host = TestHost::new();
+        let engine = Arc::new(PlaybackEngine::new(
+            Box::new(host.clone()),
+            Box::new(host.clone()),
+            s,
+        ));
+        engine.load_commands(vec![kb(65)]);
+        let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarted = Arc::new(AtomicBool::new(false));
+        let weak = Arc::downgrade(&engine);
+        let finished2 = finished.clone();
+        engine.add_event_handler(move |e| {
+            if matches!(e, PlaybackEvent::Finished { .. }) {
+                finished2.fetch_add(1, Ordering::SeqCst);
+                if !restarted.swap(true, Ordering::SeqCst) {
+                    if let Some(engine) = weak.upgrade() {
+                        engine.start();
+                    }
+                }
+            }
+        });
+        engine.start();
+        assert!(
+            wait_for(|| finished.load(Ordering::SeqCst) >= 2, 3000),
+            "restart from Finished handler was vetoed (finished={})",
+            finished.load(Ordering::SeqCst)
+        );
+        assert!(wait_for(|| !engine.worker_alive(), 3000));
+    }
 
     #[test]
     fn runs_commands_in_order_and_finishes() {

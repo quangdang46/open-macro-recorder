@@ -246,6 +246,10 @@ impl StripState {
                 self.finished = true;
                 self.pause_verb = self.pause_verb.stopped();
                 self.exit_enabled = true;
+                // Stop during WAIT FOR USER never runs the resume
+                // status that re-enables the pause button (runner
+                // twin of the recorder strip fix).
+                self.pause_enabled = true;
                 // C# StopPlayback forces Visible=true
                 // — mirrors the recorder strip;
                 // the tick quits the loop on Finished right after, so
@@ -787,6 +791,19 @@ impl PlaybackStripUi {
         // re-apply the real origin once before entering the loop.
         apply_origin(&self.strip, self.origin);
 
+        // hideplaybox=1: the strip starts hidden, so no shown window
+        // holds the Slint keepalive — the loop would quit when the
+        // pause-revealed strip re-hides on resume (and on some
+        // backends immediately at entry), silently auto-answering
+        // later prompts and never revealing on a second pause.
+        // Hold the prompt path's 1x1 anchor for the loop's lifetime,
+        // exactly like `run_prompt_only_loop`.
+        let _loop_anchor = if state.borrow().visible {
+            None
+        } else {
+            crate::runner_prompt::show_loop_anchor()
+        };
+
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = slint::run_event_loop();
         }));
@@ -830,7 +847,11 @@ pub(crate) fn wait_playback_finished(
         if engine.finished() {
             break;
         }
-        if !engine.worker_alive() {
+        // Pause deliberately ends the worker thread (resume spawns
+        // a successor), so a dead worker while paused is a parked
+        // run, not a dead one — keep waiting or an abnormal event
+        // -loop exit while paused exits the runner mid-macro.
+        if !engine.worker_alive() && !engine.is_paused() {
             eprintln!("openrecorder-run: playback worker exited without Finished");
             break;
         }
@@ -1152,6 +1173,62 @@ mod tests {
         }
         assert!(st.finished);
         assert!(st.visible, "finish re-shows the strip (StopPlayback)");
+    }
+
+    #[test]
+    fn finished_during_wait_for_user_reenables_pause_button() {
+        // Runner twin of the recorder-strip state: Finished must
+        // restore pause_enabled even when the WAIT FOR USER resume
+        // status never arrives (stop pressed during the wait).
+        let engine = engine();
+        let mut st = StripState::started(engine.as_ref());
+        st.pause_enabled = false; // WAIT FOR USER disabled it
+        st.apply_event(
+            &PlaybackEvent::Finished { last_cmd_played: 0 },
+            engine.as_ref(),
+        );
+        assert!(st.finished);
+        assert!(st.pause_enabled);
+    }
+
+    #[test]
+    fn wait_playback_finished_blocks_while_paused() {
+        // Pause deliberately ends the worker thread (resume spawns
+        // a successor), so !worker_alive() alone does not mean the
+        // run died. If the event loop exited abnormally while
+        // paused, the post-loop wait must keep blocking — treating
+        // paused as dead exits the runner mid-macro.
+        let engine = engine();
+        let cmds = eng::mcr::parse_commands("PAUSE PLAYBACK\nDELAY : 60000\n").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<PlaybackEvent>();
+        engine.add_event_handler(move |e| {
+            let _ = tx.send(e);
+        });
+        engine.load_commands(cmds);
+        engine.start();
+        assert!(
+            wait_for(|| engine.is_paused() && !engine.worker_alive(), 3000),
+            "pause never parked the worker"
+        );
+        let events = Arc::new(Mutex::new(rx));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter = {
+            let events = Arc::clone(&events);
+            let engine = Arc::clone(&engine);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                wait_playback_finished(events, &engine, &std::sync::atomic::AtomicBool::new(false));
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !done.load(std::sync::atomic::Ordering::SeqCst),
+            "wait returned while playback was merely paused"
+        );
+        engine.stop();
+        waiter.join().unwrap();
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

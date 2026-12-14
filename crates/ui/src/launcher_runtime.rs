@@ -1595,7 +1595,10 @@ impl Inner {
             self.rearm_hotkeys();
             return false;
         }
-        if self.playing.load(Ordering::SeqCst) && self.engine.is_stopped() && self.engine.finished()
+        if self.playing.load(Ordering::SeqCst)
+            && self.engine.is_stopped()
+            && self.engine.finished()
+            && !self.engine.restart_pending()
         {
             // `engine.start()` was vetoed by its liveness guard: the
             // previous run's worker was still tearing down. That window
