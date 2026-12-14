@@ -965,8 +965,10 @@ export component CommandList inherits Rectangle {
         KeyBinding { keys: @keys(Control+Shift+Space); enabled: nav-on; activated => { root.space-request(3); } }
 
         // Type-ahead (the desktop UI ListView incremental search): Rust
-        // accepts only ASCII-graphic text, so named keys fall through
-        // to the KeyBindings above/below.
+        // accepts only ASCII-graphic text (plus mid-search Space,
+        // routed via space-request above since the Space KeyBinding
+        // wins over key-pressed), so named keys fall through to the
+        // KeyBindings above/below.
         key-pressed(event) => {
             if (!root.menu-modal && !event.modifiers.control && !event.modifiers.alt
                 && !event.modifiers.meta && root.type-ahead(event.text)) {

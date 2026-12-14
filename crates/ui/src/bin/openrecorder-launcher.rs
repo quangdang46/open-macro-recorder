@@ -1476,9 +1476,23 @@ fn key_navigate(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, key
     selection_changed(state, window, new_row, false, shift);
 }
 
+/// Whether a type-ahead buffer is live (non-empty, within the 1s
+/// incremental-search window) — mid-search Space is a search
+/// character (hotkey text contains spaces, "Ctrl + F9"), not the
+/// checkbox toggle. Slint's Space KeyBinding wins over the list's
+/// key-pressed handler, so the space never reaches `type_ahead`
+/// on its own.
+fn type_ahead_active(buf: &str, at: std::time::Instant) -> bool {
+    !buf.is_empty() && at.elapsed() <= std::time::Duration::from_millis(1000)
+}
+
 /// `ListView` with `CheckBoxes=true`: Space toggles the focused item's
 /// state image (`ItemChecked` -> `IsEnabled` setter).
 fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
+    if type_ahead_active(&state.borrow().type_buf, state.borrow().type_at) {
+        type_ahead(state, window, " ");
+        return;
+    }
     let idx = {
         let st = state.borrow();
         let pos = st
@@ -2316,13 +2330,26 @@ fn set_dock_icon() {
 mod tests {
     use super::{
         apply_delete_remap, click_selection, recover_edit_dialog_open_failure, row_entry,
-        should_exit_after_save, sorted_row_order, HotkeyEntry, LauncherState,
+        should_exit_after_save, sorted_row_order, type_ahead_active, HotkeyEntry, LauncherState,
     };
     use openrecorder_ui::launcher_runtime::GHOST_ROW_ID_BASE;
     use std::cell::RefCell;
     use std::collections::BTreeSet;
     use std::rc::Rc;
     use std::sync::Arc;
+
+    #[test]
+    fn space_extends_live_type_ahead_only() {
+        // Mid-search Space searches ("ctrl + f9"); standalone or
+        // expired-buffer Space keeps toggling the checkbox.
+        let now = std::time::Instant::now();
+        assert!(type_ahead_active("ctrl", now));
+        assert!(!type_ahead_active("", now));
+        assert!(!type_ahead_active(
+            "ctrl",
+            now - std::time::Duration::from_secs(2)
+        ));
+    }
 
     fn entry(vk: i32, path: &str) -> HotkeyEntry {
         HotkeyEntry {

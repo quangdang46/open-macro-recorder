@@ -1100,6 +1100,16 @@ impl AppState {
         if self.pending_dialog_blocks() || self.transport_live {
             return;
         }
+        // Mid-search, plain Space is a search character, not a
+        // selection collapse: command names contain spaces ("IF
+        // WINDOW EXISTS"), and Slint's Space KeyBinding wins over
+        // the list's key-pressed handler, so the space never reaches
+        // `type_ahead` on its own. A standalone Space (no live
+        // buffer) keeps the comctl32 collapse below.
+        if mods == 0 && self.type_ahead_active() {
+            self.type_ahead(" ");
+            return;
+        }
         let len = self.collection.len();
         let Some(cur) = self.current else {
             return;
@@ -1131,6 +1141,13 @@ impl AppState {
         self.selection_anchor = Some(cur);
     }
 
+    /// Whether a type-ahead buffer is live (non-empty, within the
+    /// 1s incremental-search window).
+    fn type_ahead_active(&self) -> bool {
+        !self.type_buf.is_empty()
+            && self.type_at.elapsed() <= std::time::Duration::from_millis(1000)
+    }
+
     /// `listCommands` ListView incremental search (type-ahead): printable
     /// chars build a prefix buffer (1s reset; a repeated final char
     /// restarts so "mmm" cycles M-commands). Each keystroke moves
@@ -1145,8 +1162,14 @@ impl AppState {
         if self.pending_dialog_blocks() || self.transport_live {
             return false;
         }
-        let chars: Vec<char> = text.chars().filter(|c| c.is_ascii_graphic()).collect();
-        if chars.is_empty() {
+        // Space joins the buffer only mid-search (multi-word command
+        // names); a leading/standalone space is the selection key
+        // and must fall through unconsumed.
+        let chars: Vec<char> = text
+            .chars()
+            .filter(|c| c.is_ascii_graphic() || *c == ' ')
+            .collect();
+        if chars.is_empty() || (chars.iter().all(|c| *c == ' ') && !self.type_ahead_active()) {
             return false;
         }
         let len = self.collection.len();
@@ -1158,6 +1181,9 @@ impl AppState {
         }
         self.type_at = std::time::Instant::now();
         for c in chars {
+            if c == ' ' && self.type_buf.is_empty() {
+                continue;
+            }
             let lc = c.to_ascii_lowercase();
             // A run of the same char restarts the search so repeats
             // cycle through matches ("ddd" -> next D* row each time).
@@ -4981,6 +5007,30 @@ mod tests {
         assert!(s.type_ahead("l"));
         assert_eq!(s.current_index(), landed);
         assert_eq!(s.selection(), &[landed.unwrap()]);
+    }
+
+    #[test]
+    fn type_ahead_space_extends_multiword_name() {
+        // Command names contain spaces ("IF FILE EXISTS" vs
+        // "IF CLIPBOARD EQUALS"): typing "if c" must narrow to the
+        // clipboard row. The plain-Space KeyBinding wins over the
+        // list's key-pressed handler in Slint, so `space_key(0)`
+        // itself must feed the space into a live type-ahead buffer
+        // instead of collapsing the selection mid-search.
+        let mut s = state_with_commands(&[
+            "IF FILE EXISTS : plain.txt",
+            "IF CLIPBOARD EQUALS : x",
+            "DELAY : 1",
+        ]);
+        s.set_current_index(Some(2));
+        s.set_selection(&[2]);
+        assert!(s.type_ahead("i"));
+        assert!(s.type_ahead("f"));
+        assert_eq!(s.current_index(), Some(0));
+        s.space_key(0);
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.current_index(), Some(1));
+        assert_eq!(s.selection(), &[1]);
     }
 
     #[test]
