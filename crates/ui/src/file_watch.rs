@@ -78,6 +78,12 @@ pub struct FileWatch {
     self_writes: Arc<Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>>>,
     /// `EnableRaisingEvents = false` window — true while our write runs.
     writing: Arc<AtomicBool>,
+    /// Set when the notify backend reports an error (inotify watch
+    /// limit/queue overflow, watched directory removed, …): the OS
+    /// watch is gone or unreliable, so the next `sync_file_watch`
+    /// (Open/Save) must re-arm instead of keeping this watcher just
+    /// because it points at the same path.
+    dead: Arc<AtomicBool>,
     /// The file currently being watched (for tests/diagnostics).
     watched: PathBuf,
 }
@@ -109,8 +115,24 @@ fn notify_cb(
     pending: &Mutex<Vec<PathBuf>>,
     self_writes: &Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>>,
     writing: &AtomicBool,
+    dead: &AtomicBool,
 ) {
-    let Ok(event) = res else { return };
+    let event = match res {
+        Ok(event) => event,
+        Err(e) => {
+            // Backend failure (inotify limit/queue overflow, watched
+            // directory removed): mark dead so the next Open/Save
+            // re-arms, and say so once instead of silently never
+            // prompting again.
+            if !dead.swap(true, Ordering::SeqCst) {
+                eprintln!(
+                    "openrecorder: file watcher error ({e}); \
+                     external-change prompts paused until the next open/save"
+                );
+            }
+            return;
+        }
+    };
     if !matches!(
         event.kind,
         EventKind::Modify(
@@ -157,6 +179,17 @@ fn notify_cb(
     }
 }
 
+/// Whether `sync_file_watch` must (re)arm for `target`: no watcher
+/// yet (including a previous arm that failed — the next Open/Save
+/// retries), a watcher on a different file, or a watcher whose
+/// backend died. A live watcher on the same file is kept.
+pub(crate) fn needs_rearm(current: Option<(&Path, bool)>, target: &Path) -> bool {
+    match current {
+        None => true,
+        Some((path, dead)) => dead || path != target,
+    }
+}
+
 impl FileWatch {
     /// `InitFileSystemWatcher` — watch `path`'s parent directory and
     /// filter events down to `path` itself (FSW's `Filter` semantics).
@@ -173,24 +206,50 @@ impl FileWatch {
         let self_writes: Arc<Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let writing = Arc::new(AtomicBool::new(false));
+        let dead = Arc::new(AtomicBool::new(false));
 
         let pending_cb = Arc::clone(&pending);
         let self_writes_cb = Arc::clone(&self_writes);
         let writing_cb = Arc::clone(&writing);
+        let dead_cb = Arc::clone(&dead);
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             // The callback can run on notify's FSEvents backend thread —
             // a panic must not unwind across that boundary.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                notify_cb(res, &file_name, &pending_cb, &self_writes_cb, &writing_cb)
+                notify_cb(
+                    res,
+                    &file_name,
+                    &pending_cb,
+                    &self_writes_cb,
+                    &writing_cb,
+                    &dead_cb,
+                )
             }));
         })
+        .map_err(|e| {
+            eprintln!(
+                "openrecorder: cannot create file watcher for {}: {e}; \
+                 external-change prompts paused until the next open/save",
+                path.display()
+            )
+        })
         .ok()?;
-        watcher.watch(parent, RecursiveMode::NonRecursive).ok()?;
+        watcher
+            .watch(parent, RecursiveMode::NonRecursive)
+            .map_err(|e| {
+                eprintln!(
+                    "openrecorder: cannot watch {}: {e}; \
+                     external-change prompts paused until the next open/save",
+                    parent.display()
+                )
+            })
+            .ok()?;
         Some(Self {
             _watcher: watcher,
             pending,
             self_writes,
             writing,
+            dead,
             watched: path.to_path_buf(),
         })
     }
@@ -219,6 +278,12 @@ impl FileWatch {
     /// Drain queued change events (called from the shell tick).
     pub fn take_pending(&self) -> Vec<PathBuf> {
         std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Whether the backend reported an error after arming — the
+    /// watch can no longer be trusted to deliver.
+    pub fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::SeqCst)
     }
 
     pub fn watched_path(&self) -> &Path {
@@ -460,7 +525,14 @@ mod tests {
             for p in paths {
                 ev = ev.add_path(p);
             }
-            notify_cb(Ok(ev), file_name, &pending, &self_writes, &writing);
+            notify_cb(
+                Ok(ev),
+                file_name,
+                &pending,
+                &self_writes,
+                &writing,
+                &AtomicBool::new(false),
+            );
         };
 
         fire(RenameMode::To, vec![canon(&file)]);
@@ -509,7 +581,14 @@ mod tests {
             .lock()
             .unwrap()
             .insert(canon(&file), (bytes.clone(), std::time::Instant::now()));
-        notify_cb(Ok(event()), file_name, &pending, &self_writes, &writing);
+        notify_cb(
+            Ok(event()),
+            file_name,
+            &pending,
+            &self_writes,
+            &writing,
+            &AtomicBool::new(false),
+        );
         assert!(
             pending.lock().unwrap().is_empty(),
             "fresh self-write not suppressed"
@@ -524,7 +603,14 @@ mod tests {
             .lock()
             .unwrap()
             .insert(canon(&file), (bytes.clone(), stale));
-        notify_cb(Ok(event()), file_name, &pending, &self_writes, &writing);
+        notify_cb(
+            Ok(event()),
+            file_name,
+            &pending,
+            &self_writes,
+            &writing,
+            &AtomicBool::new(false),
+        );
         assert_eq!(
             pending.lock().unwrap().len(),
             1,
@@ -538,7 +624,14 @@ mod tests {
             .lock()
             .unwrap()
             .insert(canon(&file), (bytes, std::time::Instant::now()));
-        notify_cb(Ok(event()), file_name, &pending, &self_writes, &writing);
+        notify_cb(
+            Ok(event()),
+            file_name,
+            &pending,
+            &self_writes,
+            &writing,
+            &AtomicBool::new(false),
+        );
         assert_eq!(
             pending.lock().unwrap().len(),
             2,
@@ -546,5 +639,43 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// A backend error delivered to the callback (inotify limit,
+    /// queue overflow, watched dir removed) must mark the watcher
+    /// dead so the next Open/Save re-arms — otherwise external
+    /// changes stop prompting silently for the rest of the session.
+    #[test]
+    fn notify_cb_backend_error_marks_watcher_dead() {
+        let pending: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let self_writes: Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>> =
+            Mutex::new(HashMap::new());
+        let writing = AtomicBool::new(false);
+        let dead = AtomicBool::new(false);
+        notify_cb(
+            Err(notify::Error::generic("watch limit reached")),
+            std::ffi::OsStr::new("macro.mcr"),
+            &pending,
+            &self_writes,
+            &writing,
+            &dead,
+        );
+        assert!(dead.load(Ordering::SeqCst), "backend error not recorded");
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn needs_rearm_matrix() {
+        let target = Path::new("/tmp/macro.mcr");
+        // No watcher (never armed, or the last arm failed): retry.
+        assert!(needs_rearm(None, target));
+        // Live watcher on the same file: keep.
+        assert!(!needs_rearm(Some((target, false)), target));
+        // Dead watcher on the same file: re-arm.
+        assert!(needs_rearm(Some((target, true)), target));
+        // Different file: re-arm regardless of health.
+        assert!(needs_rearm(
+            Some((Path::new("/tmp/other.mcr"), false)),
+            target
+        ));
     }
 }

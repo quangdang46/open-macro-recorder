@@ -312,8 +312,36 @@ pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
 ///   failure `StreamWriter` would have raised;
 /// - a hard-linked file (unix `nlink > 1`) is written in place so the
 ///   other links keep seeing the same content, accepting the
-///   truncate risk only where rename would break link semantics.
+///   truncate risk only where rename would break link semantics;
+/// - when the tmp sibling cannot be created for lack of directory
+///   permission (read-only directory) but the existing file itself
+///   is writable, the write falls back in place — the original
+///   `StreamWriter` behaviour — instead of failing the save
+///   outright. Other tmp failures (full disk, quota) still error:
+///   degrading those to a truncating write would risk the only copy
+///   exactly when the disk cannot take the new content.
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_file_atomic_with(path, bytes, &mut |tmp| {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o666);
+        }
+        opts.open(tmp)
+    })
+}
+
+/// [`write_file_atomic`] core with the tmp-file opener injected, so
+/// tests can simulate a directory that refuses tmp creation (a
+/// read-only directory) — chmod cannot reproduce that when the test
+/// process runs as root.
+fn write_file_atomic_with(
+    path: &Path,
+    bytes: &[u8],
+    create_tmp: &mut dyn FnMut(&Path) -> io::Result<fs::File>,
+) -> io::Result<()> {
     // Resolve symlinks manually: `canonicalize` fails on a dangling
     // link, whose target a plain write would create.
     let mut effective = path.to_path_buf();
@@ -361,14 +389,19 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             .unwrap_or(0)
     ));
     let tmp = PathBuf::from(tmp);
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o666);
-    }
-    let mut file = opts.open(&tmp)?;
+    let mut file = match create_tmp(&tmp) {
+        Ok(file) => file,
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied
+                && existing.as_ref().is_some_and(|md| md.is_file()) =>
+        {
+            // Read-only directory, writable existing file (the
+            // read-only-file case returned above): write in place.
+            // Permissions/inode/xattrs are preserved by construction.
+            return fs::write(&effective, bytes);
+        }
+        Err(e) => return Err(e),
+    };
     let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     if write_result.is_err() {
@@ -1895,5 +1928,68 @@ mod tests {
         fs::hard_link(&a, &b).unwrap();
         write_file_atomic(&a, b"two").unwrap();
         assert_eq!(fs::read_to_string(&b).unwrap(), "two");
+    }
+
+    /// Read-only DIRECTORY, writable existing file: the tmp sibling
+    /// cannot be created, but an in-place write (what the original
+    /// `StreamWriter` always did, and what the hardlink branch above
+    /// already accepts) succeeds. Save must not fail outright.
+    /// Simulated via the injected opener — chmod cannot reproduce a
+    /// read-only directory for a root test process.
+    #[test]
+    fn write_file_atomic_falls_back_in_place_when_tmp_create_denied() {
+        let dir = temp_file("atomic-ro-dir").parent().unwrap().to_path_buf();
+        let path = dir.join("macro.mcr");
+        fs::write(&path, "old").unwrap();
+        let denied = &mut |_: &Path| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read-only directory",
+            ))
+        };
+        write_file_atomic_with(&path, b"new", denied).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+
+        // No existing file to write in place: the denial stands and
+        // nothing is created.
+        let missing = dir.join("missing.mcr");
+        let err = write_file_atomic_with(&missing, b"new", denied).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!missing.exists());
+
+        // A non-permission tmp failure (full disk, quota) must NOT
+        // silently degrade to a truncating in-place write.
+        let full = &mut |_: &Path| {
+            Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "no space left on device",
+            ))
+        };
+        let err = write_file_atomic_with(&path, b"clobber", full).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    /// The in-place fallback keeps the read-only-FILE contract: a
+    /// read-only existing file still errors `PermissionDenied` and
+    /// keeps its bytes, even when tmp creation is also denied.
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_in_place_fallback_keeps_readonly_file_denied() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_file("atomic-ro-both").parent().unwrap().to_path_buf();
+        let ro = dir.join("ro.mcr");
+        fs::write(&ro, "keep").unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o444)).unwrap();
+        let denied = &mut |_: &Path| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read-only directory",
+            ))
+        };
+        let err = write_file_atomic_with(&ro, b"clobber", denied).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&ro).unwrap(), "keep");
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o644)).unwrap();
     }
 }

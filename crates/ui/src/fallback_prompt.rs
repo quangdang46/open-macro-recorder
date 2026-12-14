@@ -48,6 +48,7 @@
 //! caller gets `None` and keeps the previous degraded answer
 //! (Cancel / no file) with a stderr note — never worse than before.
 
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -418,6 +419,28 @@ pub fn show_fallback_message(
 
 /// Show the fallback file-path entry. Outer `None` = helper could
 /// not run; inner `None` = user cancelled (or left the path empty).
+
+/// Expand a leading `~` / `~/` in a typed fallback path against
+/// `home` (shell convention — the fallback is a path-entry box, and
+/// `~/macro.mcr` is what a Linux user naturally types; without this
+/// it resolves relative to the process cwd and open silently misses
+/// / save fails). `~user` is NOT expanded (no passwd lookup — a
+/// literal relative dir keeps working via `./~user/...`), nor is a
+/// `~` anywhere but the very start. No/empty `home` leaves the path
+/// untouched.
+fn expand_tilde(path: &str, home: Option<&OsStr>) -> PathBuf {
+    let Some(home) = home.filter(|h| !h.is_empty()) else {
+        return PathBuf::from(path);
+    };
+    if path == "~" {
+        return PathBuf::from(home);
+    }
+    match path.strip_prefix("~/") {
+        Some(rest) => PathBuf::from(home).join(rest),
+        None => PathBuf::from(path),
+    }
+}
+
 pub fn show_fallback_file(title: &str, hint: &str, initial_path: &str) -> Option<Option<PathBuf>> {
     let out = run_helper(&HelperRequest {
         mode: 3,
@@ -434,7 +457,10 @@ pub fn show_fallback_file(title: &str, hint: &str, initial_path: &str) -> Option
             if path.is_empty() {
                 Some(None)
             } else {
-                Some(Some(PathBuf::from(path)))
+                Some(Some(expand_tilde(
+                    path,
+                    std::env::var_os("HOME").as_deref(),
+                )))
             }
         }
         _ => None,
@@ -628,6 +654,36 @@ mod tests {
         assert!(portal_file_chooser_answers_at(Some(&address)));
 
         let _ = daemon.kill();
+    }
+
+    #[test]
+    fn expand_tilde_expands_home_prefix_only() {
+        let home = OsStr::new("/home/tester");
+        assert_eq!(expand_tilde("~", Some(home)), PathBuf::from("/home/tester"));
+        assert_eq!(
+            expand_tilde("~/macro.mcr", Some(home)),
+            PathBuf::from("/home/tester/macro.mcr")
+        );
+        assert_eq!(
+            expand_tilde("~/a b/c.mcr", Some(home)),
+            PathBuf::from("/home/tester/a b/c.mcr")
+        );
+        // Not expanded: ~user, mid-path ~, plain relative/absolute.
+        for p in [
+            "~other/macro.mcr",
+            "x/~/macro.mcr",
+            "macro.mcr",
+            "./~/m.mcr",
+            "/abs/m.mcr",
+        ] {
+            assert_eq!(expand_tilde(p, Some(home)), PathBuf::from(p), "{p}");
+        }
+        // No HOME (or empty) leaves the typed path untouched.
+        assert_eq!(expand_tilde("~/m.mcr", None), PathBuf::from("~/m.mcr"));
+        assert_eq!(
+            expand_tilde("~/m.mcr", Some(OsStr::new(""))),
+            PathBuf::from("~/m.mcr")
+        );
     }
 
     #[test]

@@ -2794,8 +2794,11 @@ impl AppState {
         let current = self
             .file_watch
             .as_ref()
-            .map(|w| w.watched_path().to_path_buf());
-        if current.as_deref() == Some(abs.as_path()) {
+            .map(|w| (w.watched_path().to_path_buf(), w.is_dead()));
+        if !crate::file_watch::needs_rearm(
+            current.as_ref().map(|(p, dead)| (p.as_path(), *dead)),
+            &abs,
+        ) {
             return;
         }
         self.file_watch = crate::file_watch::FileWatch::watch(&abs);
@@ -5478,6 +5481,41 @@ mod tests {
         );
         assert!(stored.ends_with(&name), "stored {stored:?}");
         assert!(!dirty);
+    }
+
+    /// Watcher arm failure (e.g. inotify limit, or here a parent
+    /// directory that does not exist yet) must not stick: the next
+    /// Save retries arming for the same path instead of keeping the
+    /// failed `None` for the rest of the session.
+    #[test]
+    fn file_watch_arm_failure_retries_on_next_save() {
+        let dir = std::env::temp_dir().join(format!("orw-arm-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("macro.mcr");
+        let path_str = path.to_string_lossy().into_owned();
+        let mut state = state_with_commands(&["DELAY : 1"]);
+
+        // Parent missing: the write fails and no watcher could arm.
+        assert!(state.save_file(&path_str).is_err());
+        assert!(state.file_watch.is_none(), "watcher armed without parent");
+
+        // Parent appears; the next Save arms the watcher and an
+        // external modify queues a reload prompt.
+        std::fs::create_dir_all(&dir).unwrap();
+        state.save_file(&path_str).unwrap();
+        assert!(state.file_watch.is_some(), "arm not retried on next save");
+        let _ = state.take_file_watch_events();
+        std::fs::write(&path, "DELAY : 9\n").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut events = Vec::new();
+        while events.is_empty() && std::time::Instant::now() < deadline {
+            events = state.take_file_watch_events();
+            if events.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+        assert!(!events.is_empty(), "retried watcher never delivered");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
