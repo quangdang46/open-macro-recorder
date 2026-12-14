@@ -678,10 +678,22 @@ impl Inner {
                 *lock(&self.hotkey_warning) = Some(warning.clone());
                 // `MessageBox.Show(text)` single-arg -> empty caption,
                 // no icon (rfd has no icon-less level; Info is closest).
-                lock(&self.ui_requests).push(UiRequest::ShowMessageTitled {
-                    text: warning,
-                    title: String::new(),
-                });
+                // Dedupe against the still-undrained queue: one dialog
+                // close re-arms twice in a single synchronous burst
+                // (resume + post-dialog sync_settings cycle), which
+                // queued two identical modal boxes back to back where
+                // the specified RegisterHotKeys warns once. A later
+                // burst (queue drained by the shell tick) warns again.
+                let mut requests = lock(&self.ui_requests);
+                if !requests.iter().any(|r| {
+                    matches!(r, UiRequest::ShowMessageTitled { text, title }
+                        if *text == warning && title.is_empty())
+                }) {
+                    requests.push(UiRequest::ShowMessageTitled {
+                        text: warning,
+                        title: String::new(),
+                    });
+                }
             }
             self.notify();
         } else {
@@ -3479,6 +3491,38 @@ mod tests {
         let app = RecorderApp::with_host(dyn_host, Settings::default());
         assert!(app.take_hotkey_warning().is_some());
         assert!(app.take_hotkey_warning().is_none());
+    }
+
+    #[test]
+    fn hotkey_failure_warning_not_duplicated_within_one_burst() {
+        // A chord taken by another app: closing an edit dialog runs
+        // resume (RegisterHotKeys -> warn) and then post_dialog's
+        // sync_settings cycle (clear + register -> warn again) in the
+        // SAME synchronous burst, before the shell tick drains the
+        // UiRequest queue. The specified RegisterHotKeys runs once per
+        // dialog close, so the user must see ONE warning per action —
+        // not two identical modal boxes back to back. A later burst
+        // (queue drained) warns again, like the specified behaviour.
+        let mut host = MockHost::new();
+        host.hotkey_registration_ok = false;
+        let host: Arc<MockHost> = Arc::new(host);
+        let dyn_host: Arc<dyn PlatformHost> = host.clone();
+        let app = RecorderApp::with_host(dyn_host, Settings::default());
+        let warnings = |app: &RecorderApp| {
+            app.take_ui_requests()
+                .iter()
+                .filter(|r| matches!(r, UiRequest::ShowMessageTitled { .. }))
+                .count()
+        };
+        // Startup arming: PLAY + RECORD + STEP all fail -> 3 warnings.
+        assert_eq!(warnings(&app), 3);
+        // Edit-dialog close burst: resume + sync_settings cycle.
+        app.register_main_hotkeys_pub();
+        app.set_settings(Settings::default());
+        assert_eq!(warnings(&app), 3, "duplicate warnings in one burst");
+        // Next burst warns again (no permanent latch).
+        app.set_settings(Settings::default());
+        assert_eq!(warnings(&app), 3);
     }
 
     #[test]

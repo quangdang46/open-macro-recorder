@@ -1912,17 +1912,36 @@ fn open_edit_dialog(
     // while the edit dialog is open.
     launcher_dialog_opened(&state);
     // `dialog_open` must not latch if the unregister/dialog
-    // wiring/`show()` panics (rfd/Slint fault) — reset it before the
-    // payload reaches `guard_ui_action`'s ExceptionForm so the owner
-    // window stays usable.
+    // wiring/`show()` panics (rfd/Slint fault) — recover (unlatch +
+    // re-arm hotkeys + drop btnNew placeholder) before the payload
+    // reaches `guard_ui_action`'s ExceptionForm so the owner window
+    // stays usable.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         state.borrow().runtime.unregister_all();
         edit_dialog_modal(state, &form, index, is_new, ghost_slot, &window_weak)
     }));
     if let Err(payload) = result {
-        launcher_dialog_closed(&state);
+        recover_edit_dialog_open_failure(state, index, is_new, &window_weak);
         std::panic::resume_unwind(payload);
     }
+}
+
+/// Recovery for a panic while opening the edit dialog (unregister /
+/// wiring / `show()`): restore the same state the Cancel/show-failure
+/// paths restore before the payload reaches `guard_ui_action`'s
+/// ExceptionForm — unlatch `dialog_open`, re-arm the hotkeys
+/// `unregister_all` dropped (otherwise every launcher hotkey stays
+/// dead until some later `register_all`), and drop the btnNew
+/// placeholder so it doesn't persist on exit.
+fn recover_edit_dialog_open_failure(
+    state: &Rc<RefCell<LauncherState>>,
+    index: usize,
+    is_new: bool,
+    window_weak: &slint::Weak<LauncherWindow>,
+) {
+    launcher_dialog_closed(state);
+    state.borrow().runtime.register_all();
+    cancel_new_entry(state, index, is_new, window_weak);
 }
 
 /// The `ShowDialog` body of [`open_edit_dialog`] — callback wiring +
@@ -2296,11 +2315,14 @@ fn set_dock_icon() {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_delete_remap, click_selection, row_entry, should_exit_after_save, sorted_row_order,
-        HotkeyEntry,
+        apply_delete_remap, click_selection, recover_edit_dialog_open_failure, row_entry,
+        should_exit_after_save, sorted_row_order, HotkeyEntry, LauncherState,
     };
     use openrecorder_ui::launcher_runtime::GHOST_ROW_ID_BASE;
+    use std::cell::RefCell;
     use std::collections::BTreeSet;
+    use std::rc::Rc;
+    use std::sync::Arc;
 
     fn entry(vk: i32, path: &str) -> HotkeyEntry {
         HotkeyEntry {
@@ -2589,5 +2611,51 @@ mod tests {
         };
         assert!(!should_exit_after_save(err(), |_| false));
         assert!(should_exit_after_save(err(), |_| true));
+    }
+
+    /// A panic while opening the edit dialog (after
+    /// `unregister_all` dropped every launcher hotkey) must restore
+    /// the same state the Cancel/show-failure paths restore:
+    /// `dialog_open` unlatched, hotkeys re-armed, and the btnNew
+    /// placeholder row removed instead of persisting on exit.
+    /// Otherwise every launcher hotkey stays dead until some later
+    /// register_all (playback finish / next dialog close).
+    #[test]
+    fn edit_dialog_open_failure_rearms_hotkeys_and_drops_placeholder() {
+        use openrecorder_engine::backends::MockHost;
+        use openrecorder_engine::settings::Settings;
+        use openrecorder_ui::launcher::LauncherStore;
+        use openrecorder_ui::launcher_runtime::LauncherRuntime;
+
+        let mut platform = MockHost::new();
+        platform.hotkey_registration_ok = true;
+        let runtime = LauncherRuntime::with_hosts(
+            LauncherStore {
+                entries: vec![entry(0x58, "a.mcr")],
+                start_minimized: true,
+            },
+            Arc::new(platform),
+            Box::new(MockHost::new()),
+            Settings::default(),
+        );
+        runtime.register_all();
+        assert!(runtime.entries()[0].registered);
+        // btnNew placeholder appended, dialog opens (hotkeys dropped),
+        // then wiring/show panics.
+        let placeholder = runtime.add_entry(HotkeyEntry::default());
+        let state = Rc::new(RefCell::new(LauncherState::new(runtime)));
+        state.borrow_mut().dialog_open = true;
+        state.borrow().runtime.unregister_all();
+        assert!(!state.borrow().runtime.entries()[0].registered);
+
+        recover_edit_dialog_open_failure(&state, placeholder, true, &slint::Weak::default());
+
+        let st = state.borrow();
+        assert!(!st.dialog_open);
+        assert_eq!(st.runtime.entries_len(), 1, "placeholder row removed");
+        assert!(
+            st.runtime.entries()[0].registered,
+            "hotkeys re-armed after open failure"
+        );
     }
 }
