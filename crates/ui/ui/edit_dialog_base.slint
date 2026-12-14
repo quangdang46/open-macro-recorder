@@ -249,7 +249,7 @@ export component DlgButton inherits Rectangle {
         // the desktop UI: Enter activates the FOCUSED Button (its Click), so a
         // focused Cancel button cancels instead of firing AcceptButton.
         enter-activates: true;
-        space-pressed => { root.clicked(); }
+        space-pressed => { if (root.enabled) { root.clicked(); } }
 
         Text {
             width: 100%;
@@ -492,6 +492,7 @@ export component DlgCheckBox inherits Rectangle {
         accessible-checkable: true;
         accessible-checked: root.checked;
         accessible-enabled: root.enabled;
+        accessible-action-default => { if (root.enabled) { root.checked = !root.checked; root.toggled(); } }
         space-pressed => {
             if (root.enabled) {
                 root.checked = !root.checked;
@@ -594,7 +595,8 @@ export component DlgRadioButton inherits Rectangle {
         accessible-enabled: root.enabled;
         focus-on-tab-navigation: root.tab-stop;
         arrow-nav: true;
-        space-pressed => { root.clicked(); }
+        accessible-action-default => { if (root.enabled) { root.clicked(); } }
+        space-pressed => { if (root.enabled) { root.clicked(); } }
         arrow-prev => { root.arrow-prev(); }
         arrow-next => { root.arrow-next(); }
 
@@ -1274,7 +1276,7 @@ export component QuestionLink inherits Rectangle {
         accessible-action-default => { if (root.enabled) { root.clicked(); } }
         // LinkLabel activates on Enter as well as Space.
         enter-activates: true;
-        space-pressed => { root.clicked(); }
+        space-pressed => { if (root.enabled) { root.clicked(); } }
 
         link-text := Text {
             width: 100%;

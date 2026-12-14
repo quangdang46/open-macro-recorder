@@ -405,6 +405,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         Ok(w) => w,
         Err(e) => {
             eprintln!("openrecorder-launcher: cannot create launcher window: {e}");
+            openrecorder_ui::dialog_shell::show_exception_dialog(&format!(
+                "openrecorder-launcher: cannot create launcher window: {e}"
+            ));
             return ExitCode::FAILURE;
         }
     };

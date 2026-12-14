@@ -664,6 +664,12 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         Ok(w) => w,
         Err(e) => {
             eprintln!("openrecorder: cannot create main window: {e}");
+            // WinExe has no console: a silent exit reads as "the app
+            // does nothing". ExceptionForm (native-box fallback if
+            // even that cannot be created) surfaces the failure.
+            ui::dialog_shell::show_exception_dialog(&format!(
+                "openrecorder: cannot create main window: {e}"
+            ));
             return ExitCode::FAILURE;
         }
     };

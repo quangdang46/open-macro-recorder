@@ -2183,7 +2183,7 @@ pub fn open_edit_find_pixel(
                         }
                     },
                 ) {
-                    eprintln!("openrecorder: cannot open color picker: {e}");
+                    crate::dialog_shell::report_dialog_failure("open color picker", &e);
                 }
             })
         });
@@ -2233,7 +2233,7 @@ pub fn open_edit_find_pixel(
                         }
                     },
                 ) {
-                    eprintln!("openrecorder: cannot open region capture: {e}");
+                    crate::dialog_shell::report_dialog_failure("open region capture", &e);
                 }
             })
         });
@@ -2380,7 +2380,7 @@ pub fn open_edit_if_pixel_found(
                         }
                     },
                 ) {
-                    eprintln!("openrecorder: cannot open color picker: {e}");
+                    crate::dialog_shell::report_dialog_failure("open color picker", &e);
                 }
             })
         });
@@ -2429,7 +2429,7 @@ pub fn open_edit_if_pixel_found(
                         }
                     },
                 ) {
-                    eprintln!("openrecorder: cannot open region capture: {e}");
+                    crate::dialog_shell::report_dialog_failure("open region capture", &e);
                 }
             })
         });
@@ -2580,7 +2580,7 @@ pub fn open_edit_if_pixel(
                         }
                     },
                 ) {
-                    eprintln!("openrecorder: cannot open color picker: {e}");
+                    crate::dialog_shell::report_dialog_failure("open color picker", &e);
                 }
             })
         });
@@ -2721,7 +2721,7 @@ pub fn open_edit_find_image(
                         }
                     },
                 ) {
-                    eprintln!("openrecorder: cannot open region capture: {e}");
+                    crate::dialog_shell::report_dialog_failure("open region capture", &e);
                 }
             })
         });
@@ -2752,7 +2752,7 @@ pub fn open_edit_find_image(
                         }
                     },
                 ) {
-                    eprintln!("openrecorder: cannot open region capture: {e}");
+                    crate::dialog_shell::report_dialog_failure("open region capture", &e);
                 }
             })
         });
@@ -2910,7 +2910,7 @@ pub fn open_edit_if_image(
                         }
                     },
                 ) {
-                    eprintln!("openrecorder: cannot open region capture: {e}");
+                    crate::dialog_shell::report_dialog_failure("open region capture", &e);
                 }
             })
         });
@@ -2941,7 +2941,7 @@ pub fn open_edit_if_image(
                         }
                     },
                 ) {
-                    eprintln!("openrecorder: cannot open region capture: {e}");
+                    crate::dialog_shell::report_dialog_failure("open region capture", &e);
                 }
             })
         });

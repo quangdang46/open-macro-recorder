@@ -942,7 +942,7 @@ fn open_file_reported(host: &dyn eng::PlatformHost, path: &str) {
 /// console), so surface the same "Error" box the launcher dialog
 /// paths use. The caller keeps its own state cleanup (modal count,
 /// open flags) — this only reports.
-fn report_dialog_failure(what: &str, e: &dyn std::fmt::Display) {
+pub(crate) fn report_dialog_failure(what: &str, e: &dyn std::fmt::Display) {
     eprintln!("openrecorder: cannot {what}: {e}");
     message_dialog()
         .set_title("Error")
@@ -2199,8 +2199,8 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                 finish_edit3(&ctx2, dialog_id, index, outcome, replacement);
             });
             if let Err(e) = result {
-                eprintln!("openrecorder: cannot open edit dialog: {e}");
                 finish_edit(ctx, dialog_id, DialogOutcome::Cancelled);
+                report_dialog_failure("open edit dialog", &e);
             }
         }};
     }
@@ -2211,8 +2211,8 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
             let ctx2 = ctx.clone();
             let result = $open(move |outcome| finish_edit(&ctx2, dialog_id, outcome));
             if let Err(e) = result {
-                eprintln!("openrecorder: cannot open edit dialog: {e}");
                 finish_edit(ctx, dialog_id, DialogOutcome::Cancelled);
+                report_dialog_failure("open edit dialog", &e);
             }
         }};
     }
@@ -2235,8 +2235,8 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                 }
                 Ok(None) => finish_edit(ctx, dialog_id, DialogOutcome::Cancelled),
                 Err(e) => {
-                    eprintln!("openrecorder: cannot open edit dialog: {e}");
                     finish_edit(ctx, dialog_id, DialogOutcome::Cancelled);
+                    report_dialog_failure("open edit dialog", &e);
                 }
             }
         }};
@@ -2304,8 +2304,8 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                 }
                 Ok(None) => finish_edit(ctx, dialog_id, DialogOutcome::Cancelled),
                 Err(e) => {
-                    eprintln!("openrecorder: cannot open edit dialog: {e}");
                     finish_edit(ctx, dialog_id, DialogOutcome::Cancelled);
+                    report_dialog_failure("open edit dialog", &e);
                 }
             }
         }
@@ -2350,8 +2350,8 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                 }
                 Ok(None) => finish_edit(ctx, dialog_id, DialogOutcome::Cancelled),
                 Err(e) => {
-                    eprintln!("openrecorder: cannot open edit dialog: {e}");
                     finish_edit(ctx, dialog_id, DialogOutcome::Cancelled);
+                    report_dialog_failure("open edit dialog", &e);
                 }
             }
         }
@@ -2378,8 +2378,8 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                 }
                 Ok(None) => finish_edit(ctx, dialog_id, DialogOutcome::Cancelled),
                 Err(e) => {
-                    eprintln!("openrecorder: cannot open edit dialog: {e}");
                     finish_edit(ctx, dialog_id, DialogOutcome::Cancelled);
+                    report_dialog_failure("open edit dialog", &e);
                 }
             }
         }
@@ -2405,8 +2405,8 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                 }
                 Ok(None) => finish_edit(ctx, dialog_id, DialogOutcome::Cancelled),
                 Err(e) => {
-                    eprintln!("openrecorder: cannot open edit dialog: {e}");
                     finish_edit(ctx, dialog_id, DialogOutcome::Cancelled);
+                    report_dialog_failure("open edit dialog", &e);
                 }
             }
         }
@@ -2550,8 +2550,8 @@ fn open_settings_dialog(ctx: &ShellCtx) {
     let form = match SettingsForm::new() {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("openrecorder: cannot create settings dialog: {e}");
             resume_main_hotkeys(ctx);
+            report_dialog_failure("create settings dialog", &e);
             return;
         }
     };
@@ -2662,8 +2662,8 @@ fn open_settings_dialog(ctx: &ShellCtx) {
         });
     }
     if let Err(e) = show_placed(&form, false, DialogChromePick::Taskbar) {
-        eprintln!("openrecorder: cannot show settings dialog: {e}");
         resume_main_hotkeys(ctx);
+        report_dialog_failure("show settings dialog", &e);
     } else {
         // `ActiveControl` = btnOK. `modal_dialog_open` runs LAST —
         // nothing after it in this opener can panic and leak the count.
@@ -2690,7 +2690,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
     let form = match crate::ScheduleForm::new() {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("openrecorder: cannot create schedule dialog: {e}");
+            report_dialog_failure("create schedule dialog", &e);
             return;
         }
     };
@@ -2859,7 +2859,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
     }
 
     if let Err(e) = show_placed(&form, false, DialogChromePick::Taskbar) {
-        eprintln!("openrecorder: cannot show schedule dialog: {e}");
+        report_dialog_failure("show schedule dialog", &e);
     } else {
         // `ActiveControl` = btnOK. `modal_dialog_open` runs LAST so a
         // panic in the opener can't leak the count.
@@ -2977,7 +2977,7 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
     let form = match HotkeyBindDialog::new() {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("openrecorder: cannot create hotkey-bind dialog: {e}");
+            report_dialog_failure("create hotkey-bind dialog", &e);
             return;
         }
     };
@@ -3029,7 +3029,7 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
         });
     }
     if let Err(e) = form.show() {
-        eprintln!("openrecorder: cannot show hotkey-bind dialog: {e}");
+        report_dialog_failure("show hotkey-bind dialog", &e);
         return;
     }
     center_dialog(&form);
@@ -3093,7 +3093,7 @@ fn open_about_dialog(ctx: &ShellCtx) {
     let form = match AboutForm::new() {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("openrecorder: cannot create about dialog: {e}");
+            report_dialog_failure("create about dialog", &e);
             return;
         }
     };
@@ -3123,7 +3123,7 @@ fn open_about_dialog(ctx: &ShellCtx) {
         });
     }
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
-        eprintln!("openrecorder: cannot show about dialog: {e}");
+        report_dialog_failure("show about dialog", &e);
     } else {
         // `ActiveControl` = btnOK. `modal_dialog_open` runs LAST.
         form.invoke_focus_primary();
@@ -3454,7 +3454,7 @@ pub fn run_update_check(ctx: &ShellCtx, show_latest_ver_msg: bool) {
                 let form = match UpdateProgressForm::new() {
                     Ok(f) => f,
                     Err(e) => {
-                        eprintln!("openrecorder: cannot create update progress: {e}");
+                        report_dialog_failure("create update progress", &e);
                         return;
                     }
                 };
@@ -3466,7 +3466,10 @@ pub fn run_update_check(ctx: &ShellCtx, show_latest_ver_msg: bool) {
                 // UpdateProgressForm: FixedSingle, ShowInTaskbar=true,
                 // TopMost=false, modeless .Show() — CenterScreen +
                 // taskbar-kept chrome with NO topmost raise.
-                let _ = show_placed(&form, true, DialogChromePick::TaskbarPlain);
+                if let Err(e) = show_placed(&form, true, DialogChromePick::TaskbarPlain) {
+                    report_dialog_failure("show update progress", &e);
+                    return;
+                }
                 // The C# progress form stays up ~1.2 s while the
                 // (stubbed) download runs — a blocking sleep here would
                 // freeze the whole shell tick, so defer the hide like
@@ -3515,7 +3518,7 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
     let form = match UpdateFailForm::new() {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("openrecorder: cannot create update dialog: {e}");
+            report_dialog_failure("create update dialog", &e);
             return;
         }
     };
@@ -3663,7 +3666,7 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
         });
     }
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
-        eprintln!("openrecorder: cannot show update dialog: {e}");
+        report_dialog_failure("show update dialog", &e);
     } else {
         // `ActiveControl` = rbCheckPricing. `modal_dialog_open` runs LAST.
         form.invoke_focus_primary();
@@ -4069,7 +4072,11 @@ fn show_prompt_form(
     let form = match PromptForm::new() {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("openrecorder: cannot create prompt dialog: {e}");
+            // Report BEFORE replying: playback workers block on the
+            // reply exactly like on ShowDialog, so the user
+            // acknowledges the failure before the macro proceeds
+            // with the cancel answer below.
+            report_dialog_failure("create prompt dialog", &e);
             // Playback callers block on `reply.recv()` — a form that
             // never appears must still produce an answer or the worker
             // hangs forever. Report the spec untouched as cancelled.
@@ -4166,7 +4173,7 @@ fn show_prompt_form(
     // C# PromptForm defaults to CenterScreen + TopMost + taskbar entry;
     // only `MainForm.Find` overrides StartPosition to CenterParent.
     if let Err(e) = show_placed(&form, center_screen, DialogChromePick::Taskbar) {
-        eprintln!("openrecorder: cannot show prompt dialog: {e}");
+        report_dialog_failure("show prompt dialog", &e);
         // Same hang guard as the `PromptForm::new` failure above: no
         // window means no OK/close event will ever fire `on_result`.
         let spec = dialogs_misc::prompt_spec_from_form(&form);
@@ -4209,7 +4216,7 @@ fn open_bulk_timeouts_dialog(ctx: &ShellCtx) {
     let form = match BulkEditTimeoutsForm::new() {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("openrecorder: cannot create bulk-timeouts dialog: {e}");
+            report_dialog_failure("create bulk-timeouts dialog", &e);
             return;
         }
     };
@@ -4282,7 +4289,7 @@ fn open_bulk_timeouts_dialog(ctx: &ShellCtx) {
         });
     }
     if let Err(e) = show_placed(&form, false, DialogChromePick::Taskbar) {
-        eprintln!("openrecorder: cannot show bulk-timeouts dialog: {e}");
+        report_dialog_failure("show bulk-timeouts dialog", &e);
     } else {
         // `ActiveControl` = ntbMilliseconds. `modal_dialog_open` LAST.
         form.invoke_focus_primary();
@@ -4338,7 +4345,21 @@ fn open_integer_prompt(ctx: &ShellCtx, prompt: IntegerPrompt) {
 /// The returned handle may be dropped — a shown Slint window stays
 /// alive on its own (same as every other dialog here).
 fn build_exception_dialog(text: &str) -> Option<ExceptionForm> {
-    let form = ExceptionForm::new().ok()?;
+    let form = match ExceptionForm::new() {
+        Ok(f) => f,
+        Err(e) => {
+            // Last-resort surface: the ExceptionForm itself could not
+            // be created (backend dead), so show the original text in
+            // a native box instead of exiting silently.
+            eprintln!("openrecorder: cannot create exception dialog: {e}");
+            message_dialog()
+                .set_title("Error")
+                .set_description(format!("{text}\n\n(Could not show the exception dialog: {e})"))
+                .set_level(rfd::MessageLevel::Warning)
+                .show();
+            return None;
+        }
+    };
     form.set_chrome_dark(crate::strips::chrome_dark());
     dialogs_misc::apply_exception_to_form(&form, text);
     {
@@ -4378,6 +4399,11 @@ fn build_exception_dialog(text: &str) -> Option<ExceptionForm> {
     }
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show exception dialog: {e}");
+        message_dialog()
+            .set_title("Error")
+            .set_description(format!("{text}\n\n(Could not show the exception dialog: {e})"))
+            .set_level(rfd::MessageLevel::Warning)
+            .show();
         return None;
     }
     // `ActiveControl` = txException.
@@ -4391,7 +4417,7 @@ fn build_exception_dialog(text: &str) -> Option<ExceptionForm> {
 /// `ExceptionForm.ShowDialog(ex.ToString())` block.
 pub fn show_exception_dialog(text: &str) {
     if build_exception_dialog(text).is_none() {
-        eprintln!("openrecorder: cannot create exception dialog");
+        // Already surfaced by the native-box fallback in the builder.
         return;
     }
     let _ = slint::run_event_loop();
@@ -6353,6 +6379,108 @@ mod tests {
         assert!(
             base.contains("accessible-action-default => { if (root.enabled) { root.clicked(); } }"),
             "DlgButton accessible action must respect enabled"
+        );
+    }
+
+
+    /// Dialog-failure audit (residual of the startup-gate batch):
+    /// EVERY dialog create/show failure in the shell + edit3 pickers
+    /// must surface an error box, not a dead click (eprintln is
+    /// invisible in the GUI). State cleanup (Cancel path, hotkey
+    /// resume, prompt reply) still runs — the report is in addition,
+    /// ordered like the launcher paths. Checkbox/radio (both the
+    /// edit-dialog and misc-widget variants) must expose an
+    /// accessible default action with the same enabled guard as
+    /// DlgButton, or screen-reader activation is a dead click too.
+    #[test]
+    fn dialog_failures_and_checkable_accessible_actions_surface() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let shell = std::fs::read_to_string(dir.join("src/dialog_shell.rs")).unwrap();
+        let edit3 = std::fs::read_to_string(dir.join("src/dialogs_edit3.rs")).unwrap();
+        for needle in [
+            "report_dialog_failure(\"open edit dialog\"",
+            "report_dialog_failure(\"create settings dialog\"",
+            "report_dialog_failure(\"show settings dialog\"",
+            "report_dialog_failure(\"create schedule dialog\"",
+            "report_dialog_failure(\"show schedule dialog\"",
+            "report_dialog_failure(\"create hotkey-bind dialog\"",
+            "report_dialog_failure(\"show hotkey-bind dialog\"",
+            "report_dialog_failure(\"create about dialog\"",
+            "report_dialog_failure(\"show about dialog\"",
+            "report_dialog_failure(\"create update progress\"",
+            "report_dialog_failure(\"show update progress\"",
+            "report_dialog_failure(\"create update dialog\"",
+            "report_dialog_failure(\"show update dialog\"",
+            "report_dialog_failure(\"create prompt dialog\"",
+            "report_dialog_failure(\"show prompt dialog\"",
+            "report_dialog_failure(\"create bulk-timeouts dialog\"",
+            "report_dialog_failure(\"show bulk-timeouts dialog\"",
+        ] {
+            assert!(shell.contains(needle), "missing dialog-failure report: {needle}");
+        }
+        for needle in [
+            "report_dialog_failure(\"open color picker\"",
+            "report_dialog_failure(\"open region capture\"",
+        ] {
+            assert!(edit3.contains(needle), "missing picker-failure report: {needle}");
+        }
+        // No eprintln-only dialog create/show/open failure remains in
+        // either file (the report helper itself keeps its eprintln).
+        for (name, src) in [("dialog_shell", &shell), ("dialogs_edit3", &edit3)] {
+            for line in src.lines() {
+                let line = line.trim();
+                assert!(
+                    !(line.starts_with("eprintln!(\"openrecorder: cannot ")
+                        && !line.contains("exception dialog")
+                        && (line.contains("dialog")
+                            || line.contains("picker")
+                            || line.contains("capture")
+                            || line.contains("progress"))),
+                    "{name}: eprintln-only dialog failure remains: {line}"
+                );
+            }
+        }
+        // Main/launcher window creation failure must not be a silent
+        // no-start: it routes to the ExceptionForm path (whose own
+        // failure falls back to a native error box).
+        let main = std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
+        assert!(
+            main.contains("\"openrecorder: cannot create main window: {e}\""),
+            "main-window create failure must surface"
+        );
+        let launcher =
+            std::fs::read_to_string(dir.join("src/bin/openrecorder-launcher.rs")).unwrap();
+        assert!(
+            launcher.contains("\"openrecorder-launcher: cannot create launcher window: {e}\""),
+            "launcher-window create failure must surface"
+        );
+        // Checkable accessible default actions, enabled-guarded, in
+        // both widget families; link/slider/spin actions likewise.
+        let base = std::fs::read_to_string(dir.join("ui/edit_dialog_base.slint")).unwrap();
+        let misc = std::fs::read_to_string(dir.join("ui/dialogs/misc_widgets.slint")).unwrap();
+        for (name, src) in [("edit_dialog_base", &base), ("misc_widgets", &misc)] {
+            assert!(
+                src.contains(
+                    "accessible-action-default => { if (root.enabled) { root.checked = !root.checked; root.toggled(); } }"
+                ),
+                "{name}: checkbox accessible action must toggle when enabled"
+            );
+            assert!(
+                src.contains(
+                    "accessible-action-default => { if (root.enabled) { root.clicked(); } }"
+                ),
+                "{name}: radio accessible action must select when enabled"
+            );
+        }
+        assert!(
+            misc.contains(
+                "accessible-action-default => { if (root.enabled) { root.clicked-link(); } }"
+            ),
+            "WinLink accessible action must respect enabled"
+        );
+        assert!(
+            misc.contains("accessible-action-increment => { if (root.enabled)"),
+            "slider/spin accessible increment must respect enabled"
         );
     }
 
