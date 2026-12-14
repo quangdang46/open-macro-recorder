@@ -430,9 +430,11 @@ fn main_inner() -> ExitCode {
     // below must not drop the path/flags the user passed.
     // `LastOpenFile` = raw `CmdArgsList[1]` — NOT the quote-stripped
     // `file` (that strip is first-instance `LoadFile`-only); `ShowMe`
-    // opens it verbatim.
+    // opens it verbatim. A relative spelling is absolutized against
+    // this process's cwd first (`forwarded_file_arg`), or the running
+    // instance would resolve it against its own cwd.
     let request = eng::ShowMeRequest {
-        path: cli.forwarded_file_arg().map(str::to_string),
+        path: cli.forwarded_file_arg(),
         autoplay: cli.autoplay_flag,
         autoclose: cli.autoclose_flag,
         scheduler: cli.scheduler_flag,

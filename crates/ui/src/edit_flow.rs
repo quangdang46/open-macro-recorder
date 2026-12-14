@@ -3768,8 +3768,22 @@ fn resolve_path(path: &str) -> String {
         if let Ok(cwd) = std::env::current_dir() {
             return cwd.join(path).to_string_lossy().into_owned();
         }
+        return path.to_string();
     }
-    path.to_string()
+    // The colon branch assumes a drive-qualified spelling and uses it
+    // verbatim. That assumption breaks wherever a colon-bearing path
+    // is still relative — a Unix file name containing `:` (`sub/a:b.mcr`
+    // is legal there), a Windows drive-relative `C:rel.mcr`, or a
+    // root-relative `\rel.mcr`. Storing that spelling as
+    // `_strCurrentFile`/Recent leaves title, scheduler and
+    // edit-in-notepad carrying a cwd-relative path (the Save As
+    // relative-storage bug class), so absolutize anything that is
+    // not already absolute. Absolute spellings keep their exact form.
+    if std::path::Path::new(path).is_absolute() {
+        path.to_string()
+    } else {
+        absolutize_path(path)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5564,6 +5578,27 @@ mod tests {
         assert!(!state.menu_state().title_license_suffix);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_relative_path_with_colon_is_stored_absolute() {
+        // `resolve_path` mirrors the specified colon check: a path
+        // containing `:` is assumed drive-qualified and used verbatim.
+        // On Unix `:` is a legal file-name character, so a relative
+        // `sub/a:b.mcr` was stored relative as `_strCurrentFile` (and
+        // in Recent) — title/scheduler/edit-in-notepad then carried a
+        // cwd-relative spelling that breaks outside this process's
+        // cwd, the same bug class the Save As absolutize fixed.
+        let resolved = resolve_path("sub/a:b.mcr");
+        assert!(
+            std::path::Path::new(&resolved).is_absolute(),
+            "resolved relative path {resolved:?}"
+        );
+        assert!(resolved.ends_with("a:b.mcr"), "resolved {resolved:?}");
+        // An already-absolute colon path keeps its exact spelling.
+        let abs = std::env::temp_dir().join("a:b.mcr");
+        let abs_str = abs.to_str().unwrap();
+        assert_eq!(resolve_path(abs_str), abs_str);
     }
 
     #[test]

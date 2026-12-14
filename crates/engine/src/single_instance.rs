@@ -1102,7 +1102,9 @@ mod win32 {
     pub fn broadcast_showme(kind: InstanceKind, request: &ShowMeRequest) -> io::Result<()> {
         if kind == InstanceKind::Recorder {
             // C# stores `CmdArgsList[1]` verbatim — our `request.path`
-            // is already that raw arg (or absent -> `""`).
+            // is that raw arg (or absent -> `""`), except a relative
+            // spelling arrives absolutized against the forwarding
+            // process's cwd so the receiver opens the same file.
             write_last_open_file(request.path.as_deref().unwrap_or(""));
         }
         let name = match kind {

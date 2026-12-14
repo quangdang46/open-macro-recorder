@@ -74,9 +74,29 @@ impl CliArgs {
     /// site, while `ShowMe` loads the forwarded
     /// value verbatim. `Some` under exactly the same condition as
     /// [`CliArgs::file`] (first arg ends with `.mcr`, culture-aware).
-    pub fn forwarded_file_arg(&self) -> Option<&str> {
+    pub fn forwarded_file_arg(&self) -> Option<String> {
         self.file.as_ref()?;
-        self.raw.first().map(String::as_str)
+        let raw = self.raw.first()?;
+        if Path::new(raw).is_absolute() {
+            return Some(raw.clone());
+        }
+        // Deliberate deviation from the verbatim forward: a RELATIVE
+        // arg is absolutized against THIS process's cwd before
+        // sending. The running instance would otherwise resolve the
+        // spelling against ITS cwd — a second instance launched from
+        // a terminal (`openrecorder sub/rel.mcr`) would silently open
+        // a same-named macro from the wrong directory, or nothing at
+        // all. The shell association always passes an absolute path,
+        // so only the terminal-launch case changes. Falls back to the
+        // raw spelling when absolutizing fails or yields non-UTF-8
+        // (a lossy spelling would point at a different file).
+        match std::path::absolute(raw) {
+            Ok(abs) => match abs.to_str() {
+                Some(s) => Some(s.to_string()),
+                None => Some(raw.clone()),
+            },
+            Err(_) => Some(raw.clone()),
+        }
     }
 
     /// `--play` given as the first argument but with no file after it.
@@ -477,13 +497,44 @@ mod tests {
         // `LoadFile` call site, so forwarding must NOT use `file`.
         let a = parse_cli_args(["my\"macro.mcr"]);
         assert_eq!(a.file.as_deref(), Some("mymacro.mcr"));
-        assert_eq!(a.forwarded_file_arg(), Some("my\"macro.mcr"));
+        // The quote survives (only the relative spelling is
+        // absolutized for the running instance — see
+        // `forwarded_relative_file_arg_is_absolutized_for_running_instance`).
+        let forwarded = a.forwarded_file_arg().expect("file forwarded");
+        assert!(
+            forwarded.ends_with("my\"macro.mcr"),
+            "forwarded {forwarded:?} lost the raw quote"
+        );
         // No `.mcr` first arg -> nothing forwarded (C# writes "").
         let a = parse_cli_args(["/a"]);
         assert_eq!(a.forwarded_file_arg(), None);
         // Spaces survive untouched.
         let a = parse_cli_args(["C:\\my macros\\a b.mcr", "/a"]);
-        assert_eq!(a.forwarded_file_arg(), Some("C:\\my macros\\a b.mcr"));
+        let forwarded = a.forwarded_file_arg().expect("file forwarded");
+        assert!(
+            forwarded.ends_with("a b.mcr"),
+            "forwarded {forwarded:?} lost the spaced name"
+        );
+    }
+
+    #[test]
+    fn forwarded_relative_file_arg_is_absolutized_for_running_instance() {
+        // A second instance launched from a terminal forwards the raw
+        // relative arg; the RUNNING instance would resolve it against
+        // ITS cwd — opening a same-named macro from the wrong directory
+        // (or silently nothing). The forwarding side is the only one
+        // whose cwd gives the relative spelling its meaning, so it
+        // absolutizes before sending.
+        let a = parse_cli_args(["sub/rel.mcr"]);
+        let forwarded = a.forwarded_file_arg().expect("file forwarded");
+        assert!(
+            Path::new(&forwarded).is_absolute(),
+            "forwarded relative path {forwarded:?}"
+        );
+        assert!(
+            forwarded.ends_with("rel.mcr"),
+            "forwarded {forwarded:?} lost the file name"
+        );
     }
 
     #[test]
