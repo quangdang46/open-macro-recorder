@@ -402,7 +402,19 @@ impl FileOpenDraft {
         let EditDialogFields::FileOpen(f) = guard.edit_dialog_fields()? else {
             return None;
         };
-        host.open_file(&f.filename, &f.arguments, f.run_as_administrator);
+        // `Process.Start(file)` throws when no handler exists / the
+        // target is missing; the unchecked `open_file` discarded
+        // that, so a failed Test launch silently did nothing.
+        // Surface it like the other dialog errors (the dialog
+        // itself stays open).
+        if let Err(e) = host.open_file_checked(&f.filename, &f.arguments, f.run_as_administrator) {
+            if let Some(notify) = &hooks.notify {
+                notify(NotifyRequest::error(format!(
+                    "Could not open {}: {e}",
+                    f.filename
+                )));
+            }
+        }
         Some(())
     }
 
@@ -2116,6 +2128,44 @@ mod tests {
             .calls()
             .iter()
             .any(|c| c.name == "open_file" && c.args.contains("stored.exe")));
+    }
+
+    #[test]
+    fn file_open_test_launch_failure_is_reported_not_silent() {
+        // `Process.Start(file)` throws when no handler exists / the
+        // target is missing; the unchecked `open_file` discarded
+        // that, so Test launch silently did nothing. The failure
+        // must surface through the dialog's notify hook (dialog
+        // stays open), naming the path; success must not report.
+        let cmd = shared(FileOpenCommand {
+            filename: "stored.exe".into(),
+            arguments: String::new(),
+            run_as_administrator: false,
+        });
+        let mut host = MockHost::new();
+        host.open_file_checked_result = Some(Err("no handler".into()));
+        let reported = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = reported.clone();
+        let hooks = Edit2DialogHooks {
+            notify: Some(std::rc::Rc::new(move |req| {
+                sink.borrow_mut().push(req.text);
+            })),
+            ..Default::default()
+        };
+        let draft = FileOpenDraft {
+            path_text: "missing.exe".into(),
+            ..Default::default()
+        };
+        assert!(draft.test_launch(&cmd, &host, &hooks, &NoFocus).is_some());
+        {
+            let reported = reported.borrow();
+            assert_eq!(reported.len(), 1, "launch failure must be reported");
+            assert!(reported[0].contains("missing.exe"), "{reported:?}");
+            assert!(reported[0].contains("no handler"), "{reported:?}");
+        }
+        let host = MockHost::new();
+        assert!(draft.test_launch(&cmd, &host, &hooks, &NoFocus).is_some());
+        assert_eq!(reported.borrow().len(), 1, "success must not report");
     }
 
     // -- COPY FILE -----------------------------------------------------------

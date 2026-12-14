@@ -361,6 +361,21 @@ pub trait PlatformHost: Send + Sync {
     }
     /// `run_as_admin` is ignored on platforms without an equivalent.
     fn open_file(&self, _path: &str, _arguments: &str, _run_as_admin: bool) {}
+    /// UI launch error surface (File Open Test launch, edit-in-editor):
+    /// `Process.Start(file)` throws `Win32Exception` when no handler /
+    /// the target is missing, and the dialog stays open. Defaults to
+    /// assuming success for hosts with no launcher; the real backends
+    /// override it. Playback `OPEN FILE` keeps the unchecked
+    /// `open_file` — the specified wraps it in `try { } catch { }`.
+    fn open_file_checked(
+        &self,
+        path: &str,
+        arguments: &str,
+        run_as_admin: bool,
+    ) -> Result<(), String> {
+        self.open_file(path, arguments, run_as_admin);
+        Ok(())
+    }
     /// 1=shutdown 2=reboot 0=logout (specified ShutdownSystem codes).
     fn shutdown_system(&self, _code: i32) {}
     fn lock_workstation(&self) {}

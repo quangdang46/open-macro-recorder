@@ -120,6 +120,9 @@ pub struct MockHost {
     /// matching the trait default (`open_url` + `Ok(())`). `Some(Err(..))`
     /// scripts the `OPEN WEBSITE` launch-failure path.
     pub open_url_checked_result: Option<Result<(), String>>,
+    /// `open_file_checked` result override, same convention as
+    /// [`Self::open_url_checked_result`].
+    pub open_file_checked_result: Option<Result<(), String>>,
 
     // ---- PlaybackHost configuration ----
     is_stopped: AtomicBool,
@@ -183,6 +186,7 @@ impl MockHost {
             watch_supported: false,
             mouse_watch_supported: false,
             open_url_checked_result: None,
+            open_file_checked_result: None,
             is_stopped: AtomicBool::new(false),
             confirm_yes_no_result: false,
             prompt_string_result: String::new(),
@@ -711,6 +715,17 @@ impl PlatformHost for MockHost {
         );
     }
 
+    fn open_file_checked(
+        &self,
+        path: &str,
+        arguments: &str,
+        run_as_admin: bool,
+    ) -> Result<(), String> {
+        // Same call-log convention as `open_url_checked`.
+        self.open_file(path, arguments, run_as_admin);
+        self.open_file_checked_result.clone().unwrap_or(Ok(()))
+    }
+
     fn shutdown_system(&self, code: i32) {
         self.record("shutdown_system", format!("(code={code})"));
     }
@@ -1135,6 +1150,24 @@ mod tests {
             host.call_names()
                 .iter()
                 .filter(|&&n| n == "open_url")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn open_file_checked_scripts_failure() {
+        let mut host = MockHost::new();
+        assert!(host.open_file_checked("notes.txt", "", false).is_ok());
+        host.open_file_checked_result = Some(Err("no handler".into()));
+        assert_eq!(
+            host.open_file_checked("notes.txt", "", false),
+            Err("no handler".to_string())
+        );
+        assert_eq!(
+            host.call_names()
+                .iter()
+                .filter(|&&n| n == "open_file")
                 .count(),
             2
         );

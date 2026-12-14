@@ -483,10 +483,24 @@ impl PlatformHost for WindowsHost {
     /// leaves `ProcessStartInfo.Verb` EMPTY for the non-admin path, so
     /// .NET passes `lpVerb = NULL` (default verb) — NOT `"open"`.
     fn open_file(&self, path: &str, arguments: &str, run_as_admin: bool) {
+        let _ = self.open_file_checked(path, arguments, run_as_admin);
+    }
+    /// UI Test launch / edit-in-editor error surface, like
+    /// `open_url_checked`: `Process.Start(file)` throws
+    /// `Win32Exception` when the shell can't launch (missing file,
+    /// no association, declined UAC); `ShellExecuteW` reports the
+    /// same failure as a return code `<= 32` (`SE_ERR_*`), which the
+    /// unchecked form discarded.
+    fn open_file_checked(
+        &self,
+        path: &str,
+        arguments: &str,
+        run_as_admin: bool,
+    ) -> Result<(), String> {
         let cwd = std::env::current_dir()
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
-        shell_execute(
+        let rc = shell_execute(
             // `Some("runas")` only for admin — else NULL verb (the
             // shell's default verb, NOT the literal "open").
             pure::open_file_verb(run_as_admin),
@@ -494,6 +508,11 @@ impl PlatformHost for WindowsHost {
             Some(arguments),
             cwd.as_deref(),
         );
+        if rc <= 32 {
+            Err(format!("ShellExecute failed ({rc})"))
+        } else {
+            Ok(())
+        }
     }
     /// `ShutdownCommand.DoExitWin` — enable `SeShutdownPrivilege`
     /// (AdjustTokenPrivileges) then `ExitWindowsEx(flg, 0xFFFFFFFF)`.

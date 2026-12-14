@@ -826,7 +826,19 @@ impl PlatformHost for MacosHost {
 
     /// `OpenFile`: `open <file> <args>` (`run_as_admin` ignored). The
     /// C# concatenated args into a shell string; .NET splits it quote-aware.
-    fn open_file(&self, path: &str, arguments: &str, _run_as_admin: bool) {
+    fn open_file(&self, path: &str, arguments: &str, run_as_admin: bool) {
+        let _ = self.open_file_checked(path, arguments, run_as_admin);
+    }
+
+    /// UI Test launch / edit-in-editor error surface, like
+    /// `open_url_checked`: `open` exiting nonzero (missing file, no
+    /// associated app) is a launch failure, not silent success.
+    fn open_file_checked(
+        &self,
+        path: &str,
+        arguments: &str,
+        _run_as_admin: bool,
+    ) -> Result<(), String> {
         let mut cmd = Command::new("/usr/bin/open");
         // Arguments go after `--args` so they reach the opened
         // application's argv; appended bare, `open` would treat
@@ -834,7 +846,11 @@ impl PlatformHost for MacosHost {
         cmd.args(crate::backends::macos_open_file_argv(path, arguments));
         // cross-platform design `Run` does `WaitForExit(5000)` — a bare `spawn()` drop
         // leaves `open` unreaped (zombie) and skips the bounded wait.
-        let _ = output_with_timeout(cmd, Duration::from_secs(5));
+        match output_with_timeout(cmd, Duration::from_secs(5)) {
+            Some(out) if out.status.success() => Ok(()),
+            Some(out) => Err(format!("open exited with {}", out.status)),
+            None => Err("open did not finish".to_string()),
+        }
     }
 
     /// Port of MacOSBackend.Shutdown: 2 -> restart, 0 -> log out, else shut down.

@@ -908,6 +908,35 @@ fn open_url_reported(host: &dyn eng::PlatformHost, url: &str) {
     });
 }
 
+/// Open a file in its associated app (edit-in-editor) and report
+/// failure instead of swallowing it — the `open_url_or_report`
+/// counterpart for `Process.Start(file)`, whose unchecked
+/// `open_file` discarded the shell's failure on every platform, so
+/// a missing file / no association silently did nothing.
+fn open_file_or_report(
+    host: &dyn eng::PlatformHost,
+    path: &str,
+    report: impl FnOnce(String),
+) -> bool {
+    match host.open_file_checked(path, "", false) {
+        Ok(()) => true,
+        Err(e) => {
+            report(format!("Could not open {path}: {e}"));
+            false
+        }
+    }
+}
+
+fn open_file_reported(host: &dyn eng::PlatformHost, path: &str) {
+    open_file_or_report(host, path, |msg| {
+        message_dialog()
+            .set_title("Error")
+            .set_description(msg)
+            .set_level(rfd::MessageLevel::Warning)
+            .show();
+    });
+}
+
 fn rfd_message_dialog() -> rfd::MessageDialog {
     let dialog = rfd::MessageDialog::new();
     let parent = PARENT_WINDOW.with(|p| {
@@ -2771,24 +2800,34 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
             crate::dialog_shell::guard_dialog_action(|| {
                 // `Process.Start("control.exe", "schedtasks")` /
                 // cross-platform design `open -a 'System Settings'` on macOS.
-                #[cfg(windows)]
-                {
-                    let _ = std::process::Command::new("control.exe")
-                        .arg("schedtasks")
-                        .spawn();
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = std::process::Command::new("open")
-                        .arg("x-apple.systempreferences:com.apple.loginitems")
-                        .spawn();
-                }
                 // `linkLabel1_LinkClicked` only runs
                 // `Process.Start("control.exe", "schedtasks")` — it does NOT
-                // set DialogResult, so the form stays open.
+                // set DialogResult, so the form stays open. A failed
+                // spawn (or no equivalent on this platform) used to
+                // be discarded / only `eprintln!`d, so the click
+                // silently did nothing; report it over the still-open
+                // schedule dialog instead.
+                #[cfg(windows)]
+                let launched = std::process::Command::new("control.exe")
+                    .arg("schedtasks")
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|e| format!("Could not open the task scheduler: {e}"));
+                #[cfg(target_os = "macos")]
+                let launched = std::process::Command::new("open")
+                    .arg("x-apple.systempreferences:com.apple.loginitems")
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|e| format!("Could not open the task scheduler: {e}"));
                 #[cfg(not(any(windows, target_os = "macos")))]
-                {
-                    eprintln!("openrecorder: no task scheduler on this platform");
+                let launched: Result<(), String> =
+                    Err("There is no task scheduler to open on this platform.".into());
+                if let Err(msg) = launched {
+                    message_dialog()
+                        .set_title("Error")
+                        .set_description(msg)
+                        .set_level(rfd::MessageLevel::Warning)
+                        .show();
                 }
             })
         });
@@ -4850,9 +4889,9 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
         MenuOutcome::OpenUrl(url) => open_url_reported(&**ctx.recorder.host(), &url),
         MenuOutcome::OpenExternal(path) => {
             // `edit.in-notepad` — `Process.Start(file)` opens the
-            // associated editor; `PlatformHost::open_file` is the same
-            // shell-out on every backend.
-            ctx.recorder.host().open_file(&path, "", false);
+            // associated editor; report a failed launch (missing
+            // file, no association) instead of failing silently.
+            open_file_reported(&**ctx.recorder.host(), &path);
         }
         MenuOutcome::RestartAsAdmin => restart_as_admin(ctx),
         MenuOutcome::LaunchHotkeyLauncher => launch_hotkey_launcher(ctx),
@@ -5597,6 +5636,31 @@ mod tests {
         let host = MockHost::new();
         let mut reported = Vec::new();
         assert!(open_url_or_report(&host, "https://example.com", |msg| {
+            reported.push(msg)
+        }));
+        assert!(reported.is_empty());
+    }
+
+    /// Edit-in-editor audit: `edit.in-notepad` used unchecked
+    /// `open_file`, so a missing file / no association made the
+    /// menu click silently do nothing. Failure must report (naming
+    /// the path); success must not.
+    #[test]
+    fn open_file_failure_is_reported_not_silent() {
+        use openrecorder_engine::backends::MockHost;
+        let mut host = MockHost::new();
+        host.open_file_checked_result = Some(Err("no handler".into()));
+        let mut reported = Vec::new();
+        assert!(!open_file_or_report(&host, "/tmp/macro.mcr", |msg| {
+            reported.push(msg)
+        }));
+        assert_eq!(reported.len(), 1);
+        assert!(reported[0].contains("/tmp/macro.mcr"), "{reported:?}");
+        assert!(reported[0].contains("no handler"), "{reported:?}");
+
+        let host = MockHost::new();
+        let mut reported = Vec::new();
+        assert!(open_file_or_report(&host, "/tmp/macro.mcr", |msg| {
             reported.push(msg)
         }));
         assert!(reported.is_empty());

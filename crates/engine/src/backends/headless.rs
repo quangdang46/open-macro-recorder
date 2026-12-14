@@ -211,6 +211,21 @@ impl PlatformHost for HeadlessHost {
     }
     #[cfg(target_os = "linux")]
     fn open_file(&self, path: &str, arguments: &str, run_as_admin: bool) {
+        // Playback `OPEN FILE` swallows launch failure (specified
+        // `try { } catch { }`); keep it in the log instead of
+        // dropping it entirely. The UI paths use the checked form
+        // and show an error box.
+        if let Err(e) = self.open_file_checked(path, arguments, run_as_admin) {
+            eprintln!("openrecorder: warning: could not open {path}: {e}");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    fn open_file_checked(
+        &self,
+        path: &str,
+        arguments: &str,
+        run_as_admin: bool,
+    ) -> Result<(), String> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let path_var = std::env::var_os("PATH");
         let plan = open_file_plan(path, &cwd, path_var.as_deref());
@@ -218,12 +233,15 @@ impl PlatformHost for HeadlessHost {
             OpenFileLaunch::Direct(argv) => {
                 let mut cmd = std::process::Command::new(&argv[0]);
                 cmd.args(&argv[1..]);
-                if spawn_detached_reaped(cmd).is_err() {
-                    // Exec-format/interpreter failure on a file the
-                    // shell would still hand to an associated app.
-                    let mut cmd = std::process::Command::new("xdg-open");
-                    cmd.arg(&argv[0]);
-                    let _ = run_launcher(cmd, std::time::Duration::from_secs(5));
+                match spawn_detached_reaped(cmd) {
+                    Ok(()) => Ok(()),
+                    Err(_) => {
+                        // Exec-format/interpreter failure on a file the
+                        // shell would still hand to an associated app.
+                        let mut cmd = std::process::Command::new("xdg-open");
+                        cmd.arg(&argv[0]);
+                        run_launcher(cmd, std::time::Duration::from_secs(5))
+                    }
                 }
             }
             OpenFileLaunch::Elevated(argv) => {
@@ -233,9 +251,12 @@ impl PlatformHost for HeadlessHost {
                 // run at all and the failure is reported.
                 let mut cmd = std::process::Command::new(&argv[0]);
                 cmd.args(&argv[1..]);
-                if let Err(e) = spawn_detached_reaped_labelled(cmd, "elevated launch (pkexec)") {
-                    eprintln!("openrecorder: warning: elevated launch failed: {e}");
-                }
+                // Only a spawn failure is knowable here: `pkexec`
+                // stays alive for the program's lifetime, so a
+                // declined auth prompt surfaces only as the reaper
+                // thread's log line, not as this `Err`.
+                spawn_detached_reaped_labelled(cmd, "elevated launch (pkexec)")
+                    .map_err(|e| format!("elevated launch failed: {e}"))
             }
             OpenFileLaunch::XdgOpen(argv) => {
                 // `xdg-open` has no way to forward `arguments` to the
@@ -243,7 +264,7 @@ impl PlatformHost for HeadlessHost {
                 // beats the old direct-exec failure being swallowed.
                 let mut cmd = std::process::Command::new(&argv[0]);
                 cmd.args(&argv[1..]);
-                let _ = run_launcher(cmd, std::time::Duration::from_secs(5));
+                run_launcher(cmd, std::time::Duration::from_secs(5))
             }
         }
     }
@@ -865,6 +886,26 @@ mod tests {
         );
         let _ = std::process::Command::new("kill").arg(&pid).status();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// UI Test launch / edit-in-editor: a missing target (or no
+    /// associated app) must surface as `Err` from
+    /// `open_file_checked`, not silent success — `xdg-open` exits
+    /// nonzero for it. Playback keeps unchecked `open_file`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_open_file_checked_reports_missing_target() {
+        let host = HeadlessHost::new_without_backend_warning();
+        let missing = std::env::temp_dir().join(format!(
+            "openrecorder-no-such-file-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        assert!(
+            host.open_file_checked(missing.to_str().unwrap(), "", false)
+                .is_err(),
+            "missing target must not report a successful launch"
+        );
     }
 
     /// OPEN FILE resolution: programs run directly, documents /

@@ -4096,6 +4096,14 @@ impl PlatformHost for LinuxHost {
     fn open_file(&self, path: &str, arguments: &str, run_as_admin: bool) {
         self.inner.open_file(path, arguments, run_as_admin);
     }
+    fn open_file_checked(
+        &self,
+        path: &str,
+        arguments: &str,
+        run_as_admin: bool,
+    ) -> Result<(), String> {
+        self.inner.open_file_checked(path, arguments, run_as_admin)
+    }
 
     // ---- misc ----
     fn is_wait_cursor(&self) -> bool {
