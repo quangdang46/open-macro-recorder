@@ -2012,6 +2012,15 @@ fn connect_enigo() -> Option<Enigo> {
 /// range (±1000 notches); recorded events are a few notches at most.
 const MAX_WHEEL_CLICKS: i32 = 1_000;
 
+/// Whether an X11 pointer mapping is the left-handed swap: physical
+/// button 1 delivers logical 3 and physical 3 delivers logical 1
+/// (what GNOME/KDE "left-handed" sets via `XSetPointerMapping`).
+/// Anything else — identity, wheel-only remaps, exotic layouts —
+/// is not the swap the command/recording layer compensates for.
+fn pointer_mapping_swapped(map: &[u8]) -> bool {
+    map.len() >= 3 && map[0] == 3 && map[2] == 1
+}
+
 fn wheel_clicks(residual: i32, delta: i32) -> (i32, i32) {
     let total = residual.saturating_add(delta);
     (
@@ -3767,6 +3776,32 @@ impl PlatformHost for LinuxHost {
         )
     }
     // ---- cursor / mouse ----
+    fn mouse_buttons_swapped(&self) -> bool {
+        // X11 left-handed users swap buttons 1<->3 in the server
+        // pointer mapping. Injection goes through that mapping
+        // (XTest button 1 is delivered as logical 3), while XInput2
+        // raw recording reports the physical button — so without
+        // reporting the swap here, a `Click` command right-clicks
+        // and recording stores the primary button as
+        // `RightButtonDown`. Queried live per call, like
+        // `GetSystemMetrics(SM_SWAPBUTTON)` on Windows, so toggling
+        // the setting mid-session is picked up. The portal path
+        // injects evdev codes through the compositor, whose
+        // left-handed handling applies to physical devices; whether
+        // it also remaps virtual ones is compositor-specific, so
+        // report unswapped there rather than double-swap.
+        if portal_enabled() {
+            return false;
+        }
+        self.with_x11(|x| {
+            x.conn
+                .get_pointer_mapping()
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|r| pointer_mapping_swapped(&r.map))
+        })
+        .unwrap_or(false)
+    }
     fn set_cursor_pos(&self, x: i32, y: i32) {
         self.stamp_injected();
         if portal_enabled() {
@@ -4797,6 +4832,20 @@ mod tests {
         assert_eq!(wheel_clicks(119, i32::MAX).0, MAX_WHEEL_CLICKS);
     }
 
+    #[test]
+    fn pointer_mapping_swap_detection() {
+        // Identity and short maps are not swapped.
+        assert!(!pointer_mapping_swapped(&[1, 2, 3, 4, 5]));
+        assert!(!pointer_mapping_swapped(&[]));
+        assert!(!pointer_mapping_swapped(&[3, 2]));
+        // The left-handed 1<->3 swap, wheel buttons untouched.
+        assert!(pointer_mapping_swapped(&[3, 2, 1, 4, 5, 6, 7]));
+        // One-sided or middle-button remaps are not the swap.
+        assert!(!pointer_mapping_swapped(&[3, 2, 3, 4, 5]));
+        assert!(!pointer_mapping_swapped(&[1, 3, 2, 4, 5]));
+        assert!(!pointer_mapping_swapped(&[2, 1, 3, 4, 5]));
+    }
+
     /// Probe/regression: negative absolute coords (macro recorded on a
     /// Windows/macOS left-of-primary monitor, or a relative offset
     /// landing off-screen) must clamp to the edge, not silently leave
@@ -5806,6 +5855,42 @@ mod tests {
         host.send_mouse_button(MouseEventCodes::Click, 0);
         host.send_mouse_button(MouseEventCodes::Wheel, 120);
         assert!(host.last_injected_input_ms() > 0 || host.tick_count() == 0);
+    }
+
+    /// Left-handed X11 pointer mapping (buttons 1<->3 swapped, what
+    /// GNOME/KDE "left-handed" sets): `mouse_buttons_swapped` must
+    /// report it, or a `Click` command injects physical button 1,
+    /// which the server's mapping delivers as a right-click, and
+    /// recording stores the primary button as `RightButtonDown`.
+    /// Run alone (mutates the server-global mapping, restores it):
+    /// `xvfb-run -a cargo test -p openrecorder-engine --lib --
+    /// --ignored --exact
+    /// backends::linux::tests::linux_mouse_buttons_swapped_reads_pointer_mapping`
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run); mutates pointer mapping, run alone"]
+    fn linux_mouse_buttons_swapped_reads_pointer_mapping() {
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        let (conn, _) = x11rb::connect(None).unwrap();
+        let orig = conn.get_pointer_mapping().unwrap().reply().unwrap().map;
+        assert!(orig.len() >= 3, "pointer mapping too short: {orig:?}");
+        let host = LinuxHost::new();
+        assert_eq!(
+            host.mouse_buttons_swapped(),
+            orig[0] == 3 && orig[2] == 1,
+            "default mapping {orig:?}"
+        );
+        let mut swapped = orig.clone();
+        swapped[0] = 3;
+        swapped[2] = 1;
+        conn.set_pointer_mapping(&swapped).unwrap().reply().unwrap();
+        let swapped_seen = host.mouse_buttons_swapped();
+        conn.set_pointer_mapping(&orig).unwrap().reply().unwrap();
+        assert!(swapped_seen, "swapped mapping {swapped:?} not reported");
+        assert_eq!(
+            host.mouse_buttons_swapped(),
+            orig[0] == 3 && orig[2] == 1,
+            "restored mapping {orig:?}"
+        );
     }
 
     /// Real X11 capture round-trip — paint a known colour and read
