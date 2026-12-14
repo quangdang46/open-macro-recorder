@@ -79,6 +79,10 @@ const READABLE_TEXT_MIME_TYPES: [&str; 5] = [
 const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
 /// Deadline for draining a `SelectionRead` fd.
 const READ_DEADLINE: Duration = Duration::from_secs(5);
+/// Deadline for writing a `SelectionTransfer` fd: a requester that
+/// stops reading must not pin the serving thread (and its fd)
+/// forever, mirroring the read side.
+const WRITE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Clipboard availability on a portal session, for diagnostics.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -345,6 +349,42 @@ fn read_fd_with_deadline(fd: OwnedFd, deadline: Duration) -> PortalResult<Vec<u8
     }
 }
 
+/// Write all of `bytes` to `fd` with a deadline, then close it
+/// (the EOF the reader waits for). The fd is a pipe to the
+/// selection requester; a requester that stops reading must not
+/// wedge the serving thread, so writes are non-blocking polls
+/// like the read side.
+fn write_fd_with_deadline(fd: OwnedFd, bytes: &[u8], deadline: Duration) -> PortalResult<()> {
+    // SAFETY: fd is a valid owned descriptor; fcntl only toggles
+    // O_NONBLOCK on it.
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    // SAFETY: ownership of the descriptor moves into the File.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd.into_raw_fd()) };
+    let start = Instant::now();
+    let mut written = 0;
+    while written < bytes.len() {
+        match file.write(&bytes[written..]) {
+            Ok(0) => return Err("portal SelectionWrite fd closed".to_owned()),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if start.elapsed() >= deadline {
+                    return Err("portal SelectionWrite timed out".to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(err("portal SelectionWrite fd write", e)),
+        }
+    }
+    file.flush()
+        .map_err(|e| err("portal SelectionWrite fd flush", e))
+}
+
 /// Serve `SelectionTransfer` / track `SelectionOwnerChanged` for
 /// one session. Signals for other sessions (a re-established
 /// session shares the bus) are ignored.
@@ -468,14 +508,11 @@ fn serve_transfer(
                 .map_err(zbus::Error::from)
         });
     let success = match fd {
+        // Closing the fd is the EOF the reader waits for; the
+        // write helper drops it before Done so the portal can
+        // finish the transfer.
         Ok(fd) => {
-            // SAFETY: ownership of the descriptor moves into the File.
-            let mut file = unsafe { std::fs::File::from_raw_fd(OwnedFd::from(fd).into_raw_fd()) };
-            let written = file.write_all(text.as_bytes()).and_then(|_| file.flush());
-            // Closing the fd is the EOF the reader waits for; drop
-            // before Done so the portal can finish the transfer.
-            drop(file);
-            written.is_ok()
+            write_fd_with_deadline(OwnedFd::from(fd), text.as_bytes(), WRITE_DEADLINE).is_ok()
         }
         Err(_) => false,
     };
@@ -530,6 +567,26 @@ mod tests {
         let (_writer, reader) = UnixStream::pair().unwrap();
         let err =
             read_fd_with_deadline(OwnedFd::from(reader), Duration::from_millis(100)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+    }
+
+    #[test]
+    fn write_fd_with_deadline_writes_and_times_out_on_stalled_reader() {
+        use std::os::unix::net::UnixStream;
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        write_fd_with_deadline(OwnedFd::from(writer), b"clip text", Duration::from_secs(2))
+            .unwrap();
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"clip text");
+
+        // Reader held open but never reads: a payload larger than
+        // the socket buffer must hit the deadline, not hang the
+        // serving thread forever.
+        let (writer, _reader) = UnixStream::pair().unwrap();
+        let big = vec![b'x'; 4 * 1024 * 1024];
+        let err = write_fd_with_deadline(OwnedFd::from(writer), &big, Duration::from_millis(100))
+            .unwrap_err();
         assert!(err.contains("timed out"), "{err}");
     }
 }

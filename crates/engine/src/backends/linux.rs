@@ -72,6 +72,22 @@ const CLIPBOARD_SERVE_ENV: &str = "OPENRECORDER_CLIPBOARD_SERVE";
 /// or an embedding application would re-run that program instead
 /// of serving the clipboard.
 static CLIPBOARD_HELPER_REGISTERED: AtomicBool = AtomicBool::new(false);
+/// How long clipboard writes stay in-process after a helper spawn
+/// failure before the helper is tried again.
+const CLIPBOARD_HELPER_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether a clipboard-helper spawn may be attempted: always when
+/// no failure is recorded, otherwise once the cooldown since the
+/// last failure has elapsed.
+fn clipboard_helper_retry_allowed(
+    failed_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    match failed_at {
+        None => true,
+        Some(at) => now.duration_since(at) >= CLIPBOARD_HELPER_RETRY_COOLDOWN,
+    }
+}
 
 /// Opt this binary into persistent X11 clipboard writes: call once
 /// at startup (after [`run_clipboard_helper_if_requested`]).
@@ -170,17 +186,24 @@ pub struct LinuxHost {
     enigo: Mutex<Option<Option<Enigo>>>,
     /// Lazily-opened clipboard, kept alive for the host's lifetime:
     /// on X11 the selection owner must stay connected or the copied
-    /// text vanishes with it.
+    /// text vanishes with it. Outer `None` = not opened yet (or the
+    /// last open failed — failures are NOT cached, so a clipboard
+    /// first touched before the X server/XWayland socket was ready
+    /// recovers on the next command instead of staying dead for the
+    /// process's lifetime); `Some(Some(_))` = open.
     clipboard: Mutex<Option<Option<arboard::Clipboard>>>,
     /// Pids of live clipboard-serve helpers spawned by this host
     /// (see [`register_clipboard_helper`]). A reaper thread per
     /// helper removes its pid on exit; `clipboard_clear` kills any
     /// still serving so cleared text cannot come back.
     clipboard_helper_pids: Arc<Mutex<Vec<i32>>>,
-    /// A helper spawn already failed (no display, fork limits):
-    /// stop paying a process spawn per clipboard write and stay
-    /// in-process for this host's lifetime.
-    clipboard_helper_failed: AtomicBool,
+    /// When a helper spawn last failed (no display, fork limits,
+    /// ready timeout): stay in-process for a cooldown instead of
+    /// paying a spawn per clipboard write, but retry after it — a
+    /// transient failure must not silently demote every later
+    /// write to in-process ownership (which vanishes on exit) for
+    /// the host's whole lifetime.
+    clipboard_helper_failed_at: Mutex<Option<std::time::Instant>>,
     /// Lazily-connected x11rb connection for screen capture, cached
     /// like `enigo` (outer `None` = not tried, `Some(None)` = tried
     /// and unavailable). Kept separate from enigo's connection:
@@ -241,7 +264,7 @@ impl LinuxHost {
             enigo: Mutex::new(None),
             clipboard: Mutex::new(None),
             clipboard_helper_pids: Arc::new(Mutex::new(Vec::new())),
-            clipboard_helper_failed: AtomicBool::new(false),
+            clipboard_helper_failed_at: Mutex::new(None),
             x11: Mutex::new(None),
             wheel_residual: Mutex::new((0, 0)),
             hotkeys: Mutex::new(None),
@@ -291,16 +314,21 @@ impl LinuxHost {
         let mut slot = self.clipboard.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             warn_session_once();
-            *slot = Some(match arboard::Clipboard::new() {
-                Ok(c) => Some(c),
+            match arboard::Clipboard::new() {
+                Ok(c) => *slot = Some(Some(c)),
                 Err(e) => {
+                    // Not cached: a transient failure (X server or
+                    // XWayland socket not ready at first use) must
+                    // not kill the clipboard for the process's
+                    // lifetime — the next command retries. The
+                    // warning still fires only once.
                     warn_once(&format!(
                         "openrecorder: warning: Linux clipboard unavailable ({e}) — \
                          clipboard commands will be no-ops"
                     ));
-                    None
+                    return None;
                 }
-            });
+            }
         }
         slot.as_mut().and_then(|o| o.as_mut()).map(f)
     }
@@ -308,14 +336,21 @@ impl LinuxHost {
     /// Hand `text` to a detached clipboard-serve helper so it
     /// survives this process exiting (X11 selection ownership).
     /// `false` when no helper is registered, a previous spawn
-    /// failed, or this spawn did not report `ready` in time — the
-    /// caller then falls back to the in-process write, which is
-    /// exactly the old behaviour, never worse.
+    /// failed within the retry cooldown, or this spawn did not
+    /// report `ready` in time — the caller then falls back to the
+    /// in-process write, which is exactly the old behaviour, never
+    /// worse.
     fn spawn_clipboard_helper(&self, text: &str) -> bool {
         use std::io::{BufRead as _, Write as _};
         use std::os::unix::process::CommandExt as _;
         if !CLIPBOARD_HELPER_REGISTERED.load(Ordering::SeqCst)
-            || self.clipboard_helper_failed.load(Ordering::SeqCst)
+            || !clipboard_helper_retry_allowed(
+                *self
+                    .clipboard_helper_failed_at
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+                std::time::Instant::now(),
+            )
         {
             return false;
         }
@@ -338,7 +373,10 @@ impl LinuxHost {
             cmd.spawn().ok()
         })();
         let Some(mut child) = spawned else {
-            self.clipboard_helper_failed.store(true, Ordering::SeqCst);
+            *self
+                .clipboard_helper_failed_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
             return false;
         };
         let pid = child.id() as i32;
@@ -367,9 +405,16 @@ impl LinuxHost {
         if !ready {
             let _ = child.kill();
             let _ = child.wait();
-            self.clipboard_helper_failed.store(true, Ordering::SeqCst);
+            *self
+                .clipboard_helper_failed_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
             return false;
         }
+        *self
+            .clipboard_helper_failed_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.clipboard_helper_pids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5625,6 +5670,21 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_helper_retry_cooldown() {
+        let now = std::time::Instant::now();
+        assert!(clipboard_helper_retry_allowed(None, now));
+        assert!(!clipboard_helper_retry_allowed(Some(now), now));
+        assert!(!clipboard_helper_retry_allowed(
+            Some(now - CLIPBOARD_HELPER_RETRY_COOLDOWN / 2),
+            now
+        ));
+        assert!(clipboard_helper_retry_allowed(
+            Some(now - CLIPBOARD_HELPER_RETRY_COOLDOWN),
+            now
+        ));
+    }
+
+    #[test]
     fn headless_degradation_is_safe_without_display() {
         // In CI / this VM there is no DISPLAY: every X11 op must be a
         // safe no-op / empty result, never a panic or hang. (If a
@@ -5675,6 +5735,31 @@ mod tests {
         assert!(!host.process_exists("zzz_no_such_process_zzz", false));
         assert!(host.tick_count() >= 0);
     }
+    /// A clipboard that cannot be created on first use (X server not
+    /// up yet at GUI autostart, XWayland socket appearing late) must
+    /// not stay dead for the host's whole lifetime: the next
+    /// clipboard command retries creation. Mutates `DISPLAY`, so run
+    /// it alone: `xvfb-run -a cargo test -p openrecorder-engine
+    /// --lib -- --ignored --exact
+    /// backends::linux::tests::linux_clipboard_recovers_after_transient_display_failure`
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run); mutates DISPLAY, run alone"]
+    fn linux_clipboard_recovers_after_transient_display_failure() {
+        let real_display = std::env::var_os("DISPLAY").expect("DISPLAY required");
+        // First use against a display with no server: no clipboard.
+        std::env::set_var("DISPLAY", ":9876");
+        let host = LinuxHost::new();
+        assert_eq!(host.clipboard_get_text(), None);
+        // The server appears; the same host must recover.
+        std::env::set_var("DISPLAY", &real_display);
+        assert!(host.clipboard_try_set_text("recovered-clipboard"));
+        assert_eq!(
+            host.clipboard_get_text().as_deref(),
+            Some("recovered-clipboard")
+        );
+        host.clipboard_clear();
+    }
+
     /// Real X11 round-trip — run under a virtual display:
     /// `xvfb-run -a cargo test -p openrecorder-engine --lib -- --ignored linux_host_x11`
     #[test]
