@@ -342,6 +342,46 @@ export component DlgEdit inherits Rectangle {
     private property <bool> sb-drag: false;
     private property <length> sb-grab: 0px;
 
+    // Multiline TextBox mouse wheel: the native edit control scrolls
+    // `MouseWheelScrollLines`(=3) lines per 120-unit notch even with
+    // ScrollBars.None. winit reports one notch as 60px of `delta-y`,
+    // so 3 lines x ~14px line height = 42px per notch, applied
+    // proportionally (smooth trackpad deltas scroll smoothly).
+    // Returns false when there is nothing to scroll so the event can
+    // fall through to a parent scroller.
+    function textbox-wheel-scroll(delta-y: length) -> bool {
+        let max-scroll = Math.max(0px, probe.height - (root.height - 2px));
+        if (root.single-line || max-scroll <= 0px || delta-y == 0px) {
+            return false;
+        }
+        root.scroll-pos = Math.max(0px,
+            Math.min(max-scroll, root.scroll-pos - delta-y * 0.7));
+        return true;
+    }
+
+    // Bottom-most full-size TouchArea: the TextInput above ignores
+    // wheel events, so they fall through to here; presses land here
+    // only on the inset edges the TextInput does not cover.
+    wheel-ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                ti.focus();
+            }
+        }
+        scroll-event(event) => {
+            // The wheel routes to the focused control; Shift/Alt
+            // suppress like the other wheel handlers in this UI.
+            if (!ti.has-focus || event.modifiers.shift
+                || event.modifiers.alt) {
+                return reject;
+            }
+            root.textbox-wheel-scroll(event.delta-y) ? accept : reject
+        }
+    }
+
     ti := TextInput {
         x: 3px;
         y: root.single-line ? 0px
@@ -421,6 +461,14 @@ export component DlgEdit inherits Rectangle {
             width: 100%;
             height: 100%;
             enabled: root.enabled && parent.max-scroll > 0px;
+            // Wheel over the scrollbar scrolls the text too.
+            scroll-event(event) => {
+                if (!ti.has-focus || event.modifiers.shift
+                    || event.modifiers.alt) {
+                    return reject;
+                }
+                root.textbox-wheel-scroll(event.delta-y) ? accept : reject
+            }
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down
                     && ev.button == PointerEventButton.left) {
@@ -853,6 +901,51 @@ export component EditableCombo inherits Rectangle {
     background: #ffffff;
     border-width: 1px;
     border-color: root.enabled ? #7a7a7a : #a0a0a0;
+
+    // Closed ComboBox mouse wheel: the native control moves the
+    // selection one item per 120-unit notch (clamped, no wrap),
+    // firing the same change notification as a pick. winit reports
+    // one notch as 60px of `delta-y`; partial-notch (trackpad)
+    // deltas accumulate with remainder carry-over. Wheel up moves
+    // to the previous item. While the dropdown is open its list
+    // owns the wheel, so this only acts when closed.
+    private property <length> wheel-delta: 0px;
+    function combo-wheel-scroll(delta-y: length) -> bool {
+        if (root.open || root.values.length == 0 || delta-y == 0px) {
+            return false;
+        }
+        root.wheel-delta += delta-y;
+        let notches = root.wheel-delta / 60px;
+        let items = notches >= 0 ? Math.floor(notches) : Math.ceil(notches);
+        if (items != 0) {
+            root.move-by(-items);
+            root.wheel-delta -= items * 60px;
+        }
+        return true;
+    }
+
+    // Bottom-most full-size TouchArea declared FIRST so the field
+    // and caret button above get first refusal on presses; both
+    // ignore wheel events, so those fall through to here.
+    wheel-ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                ti.focus();
+            }
+        }
+        scroll-event(event) => {
+            // The wheel routes to the focused control; Shift/Alt
+            // suppress like the other wheel handlers in this UI.
+            if (!(ti.has-focus || kb-scope.has-focus)
+                || event.modifiers.shift || event.modifiers.alt) {
+                return reject;
+            }
+            root.combo-wheel-scroll(event.delta-y) ? accept : reject
+        }
+    }
 
     // FocusScope wraps the text field for capture-key-pressed.
     // Capture runs OUTERMOST-first, so the dialog's DialogKeyScope

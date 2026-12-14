@@ -7104,6 +7104,29 @@ mod tests {
         }
     }
 
+    /// Mouse wheel parity for the two edit-dialog controls that
+    /// previously had no `scroll-event` at all: a closed ComboBox
+    /// moves its selection one item per wheel notch, and a multiline
+    /// TextBox scrolls its text (3 lines per notch). NumericUpDown,
+    /// TrackBar and the welcome ListBox already handle the wheel in
+    /// their own components; pin the combo/textbox handlers here so
+    /// they cannot silently regress to dead wheel input.
+    #[test]
+    fn combo_and_multiline_textbox_handle_mouse_wheel() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let src = std::fs::read_to_string(ui.join("edit_dialog_base.slint")).unwrap();
+        assert!(
+            src.contains("combo-wheel-scroll"),
+            "EditableCombo must handle the mouse wheel (closed combo \
+             selection moves one item per notch)"
+        );
+        assert!(
+            src.contains("textbox-wheel-scroll"),
+            "DlgEdit multiline must handle the mouse wheel (text \
+             scrolls 3 lines per notch)"
+        );
+    }
+
     #[test]
     #[should_panic(expected = "startup trial dialog")]
     fn startup_gate_form_failure_is_fatal() {
