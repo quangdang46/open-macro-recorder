@@ -370,6 +370,15 @@ fn main_inner() -> ExitCode {
     // panic net in `main` masked it as exit 0.
     let cli = app::cli::parse_cli_args(app::cli::env_args_lossy().skip(1));
 
+    // Bare `--play` (no file) is a usage error, not a GUI launch: a
+    // scheduled `--play` whose file argument expanded away must fail
+    // loudly (exit 1) instead of opening the GUI / forwarding to the
+    // running instance and exiting 0 with the macro never played.
+    if cli.headless_play_missing_file() {
+        eprintln!("usage: openrecorder --play <file.mcr>");
+        return ExitCode::FAILURE;
+    }
+
     // macOS TCC prompts (platform addition — Windows needs none): the
     // request_* helpers trigger the async system prompts; the app works
     // without them but RECORD/PLAY/screen commands silently fail.

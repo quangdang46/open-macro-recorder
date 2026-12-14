@@ -28,8 +28,10 @@
 //!   with no file loaded the action itself bails on Untitled.
 //! - `--play file.mcr` is NOT in the specified behaviour; it is the accepted
 //!   divergence the specified port added so scheduled tasks can run headless.
-//!   `args[0] == "--play"` (ordinal) and `args[1]` is the file; anything
-//!   else falls through to the interactive path.
+//!   `args[0] == "--play"` (ordinal) and `args[1]` is the file. A bare
+//!   `--play` with no file is a usage error ([`CliArgs::headless_play_missing_file`]),
+//!   not an interactive launch; anything else falls through to the
+//!   interactive path.
 //! - Second-instance forwarding: C# writes `LastOpenFile` (the `.mcr`
 //!   arg or `""`) to HKCU and broadcasts `WM_SHOWME`; the running
 //!   instance's `ShowMe()` only calls `OpenFile` — forwarded opens NEVER
@@ -75,6 +77,17 @@ impl CliArgs {
     pub fn forwarded_file_arg(&self) -> Option<&str> {
         self.file.as_ref()?;
         self.raw.first().map(String::as_str)
+    }
+
+    /// `--play` given as the first argument but with no file after it.
+    /// `--play` is this port's own headless extension, so a missing
+    /// file is a usage error the caller must report (exit 1) instead
+    /// of falling through to the interactive GUI: a scheduled
+    /// `--play` whose file argument expanded away otherwise launches
+    /// the GUI (hanging a cron/systemd job, or exiting 0 via the
+    /// second-instance forward) and the macro silently never plays.
+    pub fn headless_play_missing_file(&self) -> bool {
+        self.raw.first().map(String::as_str) == Some("--play") && self.headless_play.is_none()
     }
 }
 
@@ -486,6 +499,20 @@ mod tests {
         // Case-sensitive.
         let a = parse_cli_args(["--PLAY", "x.mcr"]);
         assert_eq!(a.headless_play, None);
+    }
+
+    #[test]
+    fn bare_play_flag_is_a_usage_error_not_a_gui_launch() {
+        // `--play` with no file must be distinguishable from "no
+        // headless request" so `main` exits 1 with usage instead of
+        // launching the GUI (a scheduled `--play` whose file argument
+        // expanded away hung / exited 0 and never played).
+        assert!(parse_cli_args(["--play"]).headless_play_missing_file());
+        assert!(!parse_cli_args(["--play", "x.mcr"]).headless_play_missing_file());
+        assert!(!parse_cli_args(Vec::<String>::new()).headless_play_missing_file());
+        assert!(!parse_cli_args(["x.mcr"]).headless_play_missing_file());
+        // Only the FIRST arg counts, like headless_play itself.
+        assert!(!parse_cli_args(["x.mcr", "--play"]).headless_play_missing_file());
     }
 
     // ---------- gating matrix ----------

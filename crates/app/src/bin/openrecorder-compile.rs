@@ -291,6 +291,46 @@ fn parse_args_from(argv: &[String], mut args: Args) -> Result<Parsed> {
     Ok(Parsed::Args(args))
 }
 
+/// Resolve the `-o` value to the actual output path.
+///
+/// `saveFileDialog1.DefaultExt = "exe"` — the UI path appends `.exe`
+/// to an extension-less name; the CLI matches it. `Path.HasExtension`
+/// compatibility: a leading-dot name like `.exe` HAS an extension (no
+/// append -> `.exe.exe` would diverge), while a trailing-dot `foo.`
+/// gets `.exe` appended (`foo..exe`, the the desktop UI quirk).
+///
+/// A value with NO file name (`-o ..`, `-o .`, `-o /`, `-o foo/..`)
+/// is rejected: the old code fell back to an empty name and
+/// `with_file_name(".exe")` silently wrote a hidden `.exe` into the
+/// parent/root directory, reporting "Build successful" for a path
+/// the user never named.
+fn resolve_output_path(requested: &Path) -> Result<PathBuf> {
+    // A trailing separator / `.` component names a DIRECTORY, but
+    // `Path::file_name` normalizes it away (`foo/.` -> `foo`), so the
+    // append below would silently write the sibling `foo.exe`.
+    let raw = requested.as_os_str().as_encoded_bytes();
+    let dir_like = raw.ends_with(b"/")
+        || raw.ends_with(b"/.")
+        || raw.ends_with(b"/..")
+        || (cfg!(windows)
+            && (raw.ends_with(b"\\") || raw.ends_with(b"\\.") || raw.ends_with(b"\\..")));
+    let Some(file_name) = requested.file_name().filter(|_| !dir_like) else {
+        bail!("output path has no file name: {}", requested.display());
+    };
+    let bytes = file_name.as_encoded_bytes();
+    let has_extension = bytes
+        .iter()
+        .rposition(|&b| b == b'.')
+        .map_or(false, |i| i + 1 < bytes.len());
+    if has_extension {
+        Ok(requested.to_path_buf())
+    } else {
+        let mut name = file_name.to_os_string();
+        name.push(".exe");
+        Ok(requested.with_file_name(name))
+    }
+}
+
 fn run() -> Result<()> {
     let args = match parse_args()? {
         Parsed::Help => {
@@ -301,31 +341,7 @@ fn run() -> Result<()> {
     };
     let input = args.input;
     let requested = args.output.clone().expect("checked in parse_args");
-    // `saveFileDialog1.DefaultExt = "exe"` — the UI path appends `.exe`
-    // to an extension-less name; the CLI matches it. `Path.HasExtension`
-    // compatibility: a leading-dot name like `.exe` HAS an extension (no
-    // append -> `.exe.exe` would diverge), while a trailing-dot `foo.`
-    // gets `.exe` appended (`foo..exe`, the the desktop UI quirk).
-    let has_extension = {
-        let name = requested
-            .file_name()
-            .unwrap_or_else(|| requested.as_os_str());
-        let bytes = name.as_encoded_bytes();
-        bytes
-            .iter()
-            .rposition(|&b| b == b'.')
-            .map_or(false, |i| i + 1 < bytes.len())
-    };
-    let output = if !has_extension {
-        let mut name = requested
-            .file_name()
-            .unwrap_or_else(|| std::ffi::OsStr::new(""))
-            .to_os_string();
-        name.push(".exe");
-        requested.with_file_name(name)
-    } else {
-        requested
-    };
+    let output = resolve_output_path(&requested)?;
     app::ensure_output_differs(&input, &output)?;
     // `-o` naming an existing directory: fail before the overwrite
     // prompt below asks to "overwrite" a directory it can never
@@ -648,6 +664,36 @@ mod tests {
         );
         assert_eq!(a.settings.abort_play_key_mod.0, 2);
         assert!(a.settings.hide_play_wnd);
+    }
+
+    #[test]
+    fn output_without_file_name_is_rejected_not_redirected() {
+        // `-o ..` used to write a hidden `../.exe` and report success:
+        // the empty-name fallback fed `with_file_name(".exe")`.
+        for bad in ["..", ".", "/", "foo/..", "../", "foo/.", "foo/", "out.exe/"] {
+            let err = resolve_output_path(Path::new(bad)).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("no file name"),
+                "{bad}: {err:#}"
+            );
+        }
+        // Normal names keep the DefaultExt behaviour.
+        assert_eq!(
+            resolve_output_path(Path::new("out")).unwrap(),
+            PathBuf::from("out.exe")
+        );
+        assert_eq!(
+            resolve_output_path(Path::new("dir/out.exe")).unwrap(),
+            PathBuf::from("dir/out.exe")
+        );
+        assert_eq!(
+            resolve_output_path(Path::new(".exe")).unwrap(),
+            PathBuf::from(".exe")
+        );
+        assert_eq!(
+            resolve_output_path(Path::new("foo.")).unwrap(),
+            PathBuf::from("foo..exe")
+        );
     }
 
     #[test]
