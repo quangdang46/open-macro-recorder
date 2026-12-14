@@ -1646,6 +1646,13 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         tick.start(slint::TimerMode::Repeated, SHELL_TICK, move || {
             guard_ui_action(|| {
                 let Some(win) = weak.upgrade() else { return };
+                // Caption chrome tracks the system theme live (throttled
+                // inside) — flipping GNOME/KDE/macOS dark mode mid-session
+                // recolours the caption without a restart.
+                let dark = ui::strips::refresh_chrome_dark();
+                if win.get_dark_chrome() != dark {
+                    win.set_dark_chrome(dark);
+                }
                 // the desktop UI resets each dropdown's incremental-search
                 // buffer when it closes. Esc/activation close through
                 // the nav callbacks, but click-away and popup close

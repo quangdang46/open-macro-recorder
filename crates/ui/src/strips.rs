@@ -16,22 +16,69 @@
 
 use openrecorder_engine::{hotkey_string, PlaybackEvent, Settings};
 
-/// Snapshot of the OS dark-mode flag, taken at startup BEFORE
-/// `force_light_appearance` pins the app to Aqua. The custom caption
-/// chrome follows the SYSTEM appearance — the Wine reference's titlebar
-/// goes dark under macOS dark mode even though its client stays light.
-static CHROME_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// OS dark-mode flag for the custom caption chrome. Snapshotted at
+/// startup BEFORE `force_light_appearance` pins the app to Aqua, then
+/// kept current by `refresh_chrome_dark` so flipping the system
+/// theme mid-session (GNOME/KDE/macOS dark toggle, sunset auto mode)
+/// recolours the caption without a restart — native titlebars track
+/// the system appearance live. The custom caption follows the SYSTEM
+/// appearance — the Wine reference's titlebar goes dark under macOS
+/// dark mode even though its client stays light.
+struct ChromeDarkState {
+    value: bool,
+    last_check: Option<std::time::Instant>,
+}
+
+impl ChromeDarkState {
+    /// Re-detect at most once per `CHROME_DARK_REFRESH_INTERVAL`
+    /// (the Linux detector spawns `gsettings`); returns the current
+    /// value either way.
+    fn refresh(&mut self, now: std::time::Instant, detect: impl FnOnce() -> bool) -> bool {
+        let due = self
+            .last_check
+            .is_none_or(|last| now.duration_since(last) >= CHROME_DARK_REFRESH_INTERVAL);
+        if due {
+            self.value = detect();
+            self.last_check = Some(now);
+        }
+        self.value
+    }
+}
+
+/// How often the long-lived windows re-check the system theme. A few
+/// seconds of latency on a theme flip is invisible next to the cost
+/// of spawning `gsettings` on every 50ms UI tick.
+const CHROME_DARK_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+
+static CHROME_DARK: std::sync::Mutex<ChromeDarkState> = std::sync::Mutex::new(ChromeDarkState {
+    value: false,
+    last_check: None,
+});
 
 /// Call once at startup on the main thread, before
 /// `force_light_appearance`. Always light on Windows (parity — see
 /// `detect_dark_mode_inner`); macOS/Linux follow the system theme.
 pub fn init_chrome_dark() {
-    CHROME_DARK.store(detect_dark_mode(), std::sync::atomic::Ordering::Relaxed);
+    let mut state = CHROME_DARK.lock().unwrap_or_else(|e| e.into_inner());
+    state.value = detect_dark_mode();
+    state.last_check = Some(std::time::Instant::now());
 }
 
 /// Whether custom caption chrome should render dark (system dark mode).
 pub fn chrome_dark() -> bool {
-    CHROME_DARK.load(std::sync::atomic::Ordering::Relaxed)
+    CHROME_DARK.lock().unwrap_or_else(|e| e.into_inner()).value
+}
+
+/// Re-check the system theme (throttled) and return the current
+/// value. The main-window and launcher ticks call this and push the
+/// result into their caption property when it changes; dialogs and
+/// strips opened afterwards read the refreshed value via
+/// `chrome_dark`.
+pub fn refresh_chrome_dark() -> bool {
+    CHROME_DARK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .refresh(std::time::Instant::now(), detect_dark_mode_live)
 }
 
 fn detect_dark_mode() -> bool {
@@ -63,6 +110,26 @@ fn detect_dark_mode_inner() -> bool {
     // stays light under Windows dark mode (no immersive-dark opt-in),
     // so the custom caption stays light too — parity, not a gap.
     false
+}
+
+/// Live re-detection for `refresh_chrome_dark`. Linux re-runs the
+/// same desktop checks as startup; Windows stays light (parity).
+/// macOS cannot re-read `effectiveAppearance` — `force_light_appearance`
+/// pinned it to Aqua — so read the system-wide `AppleInterfaceStyle`
+/// default instead ("Dark" when dark mode is on, absent when light;
+/// it tracks the auto/sunset schedule too).
+#[cfg(target_os = "macos")]
+fn detect_dark_mode_live() -> bool {
+    use objc2_foundation::{NSString, NSUserDefaults};
+    let defaults = NSUserDefaults::standardUserDefaults();
+    defaults
+        .stringForKey(&NSString::from_str("AppleInterfaceStyle"))
+        .is_some_and(|style| style.to_string() == "Dark")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_dark_mode_live() -> bool {
+    detect_dark_mode_inner()
 }
 
 /// Linux has no single dark-mode API: GNOME exposes
@@ -2685,6 +2752,38 @@ mod tests {
     // ---- RecordStripState ----
 
     // ---- Linux dark-mode detection parsers ----
+
+    #[test]
+    fn chrome_dark_refresh_follows_live_theme_change_throttled() {
+        // Startup snapshot: light. The user then flips the OS to
+        // dark mid-session — a refresh past the throttle window must
+        // pick it up (previously the snapshot never changed, so the
+        // caption stayed light until restart), while refreshes
+        // inside the window must not re-run detection (the Linux
+        // detector spawns gsettings).
+        let t0 = std::time::Instant::now();
+        let mut state = ChromeDarkState {
+            value: false,
+            last_check: Some(t0),
+        };
+        let detects = std::cell::Cell::new(0);
+        let detect = || {
+            detects.set(detects.get() + 1);
+            true
+        };
+        // Inside the throttle window: stale value, no detection.
+        assert!(!state.refresh(t0 + std::time::Duration::from_millis(100), detect));
+        assert_eq!(detects.get(), 0);
+        // Past the window: live change picked up.
+        assert!(state.refresh(
+            t0 + CHROME_DARK_REFRESH_INTERVAL + std::time::Duration::from_millis(1),
+            detect
+        ));
+        assert_eq!(detects.get(), 1);
+        // Flipping back to light is picked up the same way.
+        let t1 = t0 + CHROME_DARK_REFRESH_INTERVAL * 2 + std::time::Duration::from_millis(10);
+        assert!(!state.refresh(t1, || false));
+    }
 
     #[test]
     fn gtk_theme_dark_variants() {

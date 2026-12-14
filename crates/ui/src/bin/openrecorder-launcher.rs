@@ -1068,6 +1068,14 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             guard_ui_action(|| {
                 let Some(win) = weak.upgrade() else { return };
 
+                // Caption chrome tracks the system theme live (throttled
+                // inside) — flipping GNOME/KDE/macOS dark mode mid-session
+                // recolours the caption without a restart.
+                let dark = strips::refresh_chrome_dark();
+                if win.get_chrome_dark() != dark {
+                    win.set_chrome_dark(dark);
+                }
+
                 // Tray-icon double-click / "Show" / "Exit" menu.
                 #[cfg(any(windows, target_os = "macos"))]
                 {
