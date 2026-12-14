@@ -10,6 +10,7 @@ pub mod commands_wait;
 pub mod csharp_runner;
 pub mod dotnet_regex;
 pub mod host;
+pub mod interrupt;
 pub mod license;
 pub(crate) mod macro_path;
 pub mod mcr;

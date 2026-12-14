@@ -80,6 +80,115 @@ fn dotnet_exe() -> String {
     std::env::var(DOTNET_ENV_VAR).unwrap_or_else(|_| "dotnet".to_string())
 }
 
+/// The `dotnet` child currently running (probe/build/run) and the
+/// throwaway project dir it owns, if any. Registered so the
+/// interrupt path (`interrupt` module) can kill the child and
+/// remove the temp dir when the process is SIGINT/SIGTERM'd or the
+/// console is closed — without it the user's script kept running
+/// as an orphan and the temp project leaked. One slot is enough:
+/// playback runs one `RUN CSHARP` at a time.
+static ACTIVE_CHILD: std::sync::Mutex<Option<(u32, Option<PathBuf>)>> = std::sync::Mutex::new(None);
+
+fn register_active_child(pid: u32, temp_dir: Option<PathBuf>) {
+    *ACTIVE_CHILD.lock().unwrap_or_else(|e| e.into_inner()) = Some((pid, temp_dir));
+}
+
+fn clear_active_child(pid: u32) {
+    let mut slot = ACTIVE_CHILD.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().map(|(p, _)| *p) == Some(pid) {
+        *slot = None;
+    }
+}
+
+/// Interrupt cleanup: kill the running `dotnet` child (hard kill —
+/// a script ignoring SIGTERM must not outlive the recorder) and
+/// remove its temp project. Called from the `interrupt` module on
+/// the way out; also harmless when nothing is running.
+pub(crate) fn interrupt_cleanup() {
+    let active = ACTIVE_CHILD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let Some((pid, temp_dir)) = active else {
+        return;
+    };
+    kill_pid(pid);
+    if let Some(dir) = temp_dir {
+        // The just-killed child may still hold files open for a
+        // moment (Windows DLL locks); retry briefly, then give up —
+        // the process is exiting either way.
+        for _ in 0..10 {
+            if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_pid(pid: u32) {
+    // SAFETY: kill(2) on a pid we spawned and registered.
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+#[cfg(windows)]
+fn kill_pid(pid: u32) {
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    // SAFETY: OpenProcess/TerminateProcess on a pid we spawned;
+    // failure (already exited) is ignored.
+    unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+            let _ = TerminateProcess(handle, 1);
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn kill_pid(_pid: u32) {}
+
+/// Linux backstop for SIGKILL (which no handler can catch): the
+/// child gets SIGTERM when the thread that spawned it dies, so a
+/// `kill -9` of the recorder cannot orphan a running script
+/// either. The temp dir still leaks in that case — nothing can
+/// run cleanup after SIGKILL.
+#[cfg(target_os = "linux")]
+fn die_with_parent(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+    let parent_pid = std::process::id() as libc::pid_t;
+    // SAFETY: pre_exec runs in the forked child before exec; prctl
+    // + getppid + raise are all async-signal-safe. The getppid
+    // recheck closes the race where the parent died between fork
+    // and prctl (then PDEATHSIG would never fire).
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            if libc::getppid() != parent_pid {
+                libc::raise(libc::SIGTERM);
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn die_with_parent(_cmd: &mut Command) {}
+
+/// Spawn a `dotnet` phase child: install the interrupt handler,
+/// arm the die-with-parent backstop, and register the child (with
+/// its temp dir, when it has one) for interrupt cleanup. The
+/// caller must `clear_active_child` once the child is waited on.
+fn spawn_dotnet(cmd: &mut Command, temp_dir: Option<PathBuf>) -> std::io::Result<Child> {
+    crate::interrupt::install();
+    die_with_parent(cmd);
+    let child = cmd.spawn()?;
+    register_active_child(child.id(), temp_dir);
+    Ok(child)
+}
+
 /// One installed .NET runtime: framework name + (major, minor) version.
 #[derive(Debug, PartialEq, Eq, Clone)]
 struct Runtime {
@@ -250,11 +359,14 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
     // spewing child is killed by the timeout.
     let mut probe = dotnet_base("--list-runtimes");
     probe.stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut probe_child = match probe.spawn() {
+    let mut probe_child = match spawn_dotnet(&mut probe, None) {
         Ok(child) => child,
         Err(_) => return RunCSharpOutcome::DotnetMissing,
     };
-    let probe_stdout = match wait_child(&mut probe_child, is_stopped, Some(PROBE_TIMEOUT)) {
+    let probe_pid = probe_child.id();
+    let probe_outcome = wait_child(&mut probe_child, is_stopped, Some(PROBE_TIMEOUT));
+    clear_active_child(probe_pid);
+    let probe_stdout = match probe_outcome {
         WaitOutcome::Stopped => return RunCSharpOutcome::Stopped,
         WaitOutcome::TimedOut => {
             return RunCSharpOutcome::Error(
@@ -320,11 +432,14 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
         .current_dir(&dir)
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_file));
-    let mut child = match build.spawn() {
+    let mut child = match spawn_dotnet(&mut build, Some(dir.clone())) {
         Ok(c) => c,
         Err(_) => return RunCSharpOutcome::DotnetMissing,
     };
-    match wait_child(&mut child, is_stopped, Some(BUILD_TIMEOUT)) {
+    let build_pid = child.id();
+    let build_outcome = wait_child(&mut child, is_stopped, Some(BUILD_TIMEOUT));
+    clear_active_child(build_pid);
+    match build_outcome {
         WaitOutcome::Stopped => return RunCSharpOutcome::Stopped,
         WaitOutcome::TimedOut => {
             return RunCSharpOutcome::Error(
@@ -350,11 +465,14 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
     let dll = dir.join("bin").join("Release").join(&tfm).join("run.dll");
     let mut run = dotnet_base(&dll.to_string_lossy());
     run.current_dir(&dir);
-    let mut child = match run.spawn() {
+    let mut child = match spawn_dotnet(&mut run, Some(dir.clone())) {
         Ok(c) => c,
         Err(_) => return RunCSharpOutcome::DotnetMissing,
     };
-    match wait_child(&mut child, is_stopped, None) {
+    let run_pid = child.id();
+    let run_outcome = wait_child(&mut child, is_stopped, None);
+    clear_active_child(run_pid);
+    match run_outcome {
         WaitOutcome::Stopped => RunCSharpOutcome::Stopped,
         WaitOutcome::TimedOut => RunCSharpOutcome::Stopped, // unreachable: no timeout set
         WaitOutcome::Finished(status) if status.success() => RunCSharpOutcome::Executed,
@@ -582,6 +700,25 @@ esac
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.dir);
             }
+        }
+
+        /// Interrupt path: a registered running child is killed
+        /// and its temp project removed, instead of orphaning the
+        /// script and leaking the directory (SIGTERM repro).
+        #[cfg(unix)]
+        #[test]
+        fn interrupt_cleanup_kills_child_and_removes_temp() {
+            let dir = fresh_temp_dir().expect("temp dir");
+            std::fs::write(dir.join("Program.cs"), "x").unwrap();
+            let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+            let pid = child.id();
+            register_active_child(pid, Some(dir.clone()));
+            interrupt_cleanup();
+            let status = child.wait().unwrap();
+            assert!(!status.success(), "child was not killed: {status}");
+            assert!(!dir.exists(), "temp dir leaked");
+            // Second call with nothing registered is a no-op.
+            interrupt_cleanup();
         }
 
         #[test]

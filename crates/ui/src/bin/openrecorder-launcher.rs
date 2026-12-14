@@ -1294,6 +1294,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         openrecorder_ui::dialog_shell::install_panic_hook();
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slint::run_event_loop()));
+        // Same quit-path cleanup as the recorder: a RUN CSHARP child
+        // or held input must not outlive a clean launcher exit.
+        openrecorder_engine::interrupt::run_cleanups();
         match result {
             Ok(Ok(())) => ExitCode::SUCCESS,
             Ok(Err(e)) => {

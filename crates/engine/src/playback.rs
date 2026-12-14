@@ -417,6 +417,12 @@ struct Shared {
     playback: Mutex<Box<dyn PlaybackHost>>,
     /// Inputs the macro currently holds down (see [`HeldInput`]).
     held_input: Mutex<HeldInput>,
+    /// Keeps this engine's interrupt cleanup registered (see
+    /// `interrupt`): SIGINT/SIGTERM/SIGHUP or a Windows console
+    /// Ctrl+C/close releases held input + the input block instead
+    /// of leaving them stuck on platforms whose injected-input
+    /// state survives the process. Set once in `build`.
+    interrupt_cleanup: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     settings: Mutex<Settings>,
     loaded: Mutex<Option<LoadedCommands>>,
 
@@ -655,6 +661,24 @@ impl Shared {
                 self.quiet(|| self.host.set_cursor_pos(x, y));
             }
         }
+    }
+
+    /// Interrupt path (SIGINT/SIGTERM/SIGHUP, console Ctrl+C/close):
+    /// the process is about to exit without destructors, so do the
+    /// input half of `StopPlayback` now — stop flag first so the
+    /// worker injects nothing more, then release the input block,
+    /// fixed modifiers and anything else held. No-op when nothing
+    /// is playing: an idle GUI killed from its terminal must not
+    /// inject modifier KeyUps for keys the user is physically
+    /// holding. Pause still cleans up (a mid-drag pause holds the
+    /// button down).
+    fn interrupt_cleanup(&self) {
+        if !self.has_started.load(Ordering::SeqCst) || self.finished.load(Ordering::SeqCst) {
+            return;
+        }
+        self.is_stopped.store(true, Ordering::SeqCst);
+        self.is_paused.store(false, Ordering::SeqCst);
+        self.cleanup_input_and_cursor();
     }
 
     fn number_of_playbacks(&self) -> i32 {
@@ -2097,6 +2121,7 @@ impl PlaybackEngine {
             host,
             playback: Mutex::new(playback),
             held_input: Mutex::new(HeldInput::default()),
+            interrupt_cleanup: Mutex::new(None),
             settings: Mutex::new(settings),
             loaded: Mutex::new(None),
             is_stopped: AtomicBool::new(false),
@@ -2133,6 +2158,21 @@ impl PlaybackEngine {
         });
         // Install the self weak-ref used by hotkey callbacks.
         *shared.me.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&shared);
+        // Register interrupt cleanup (held input / input block must
+        // not survive a SIGINT/SIGTERM/console-close; see
+        // `interrupt`). The closure holds only a Weak so it never
+        // keeps the engine alive.
+        let weak = Arc::downgrade(&shared);
+        let cleanup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(shared) = weak.upgrade() {
+                shared.interrupt_cleanup();
+            }
+        });
+        crate::interrupt::register_cleanup(Arc::clone(&cleanup));
+        *shared
+            .interrupt_cleanup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(cleanup);
         Self { shared }
     }
 

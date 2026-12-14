@@ -2243,6 +2243,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // EVERY quit path (red button, Cmd+Q, Alt+F4, autoclose WM_CLOSE):
     // stop playback, tear down a live input tap, unregister all hotkeys.
     recorder.shutdown();
+    // Kill any RUN CSHARP child / release held input now rather
+    // than racing the worker's stop poll against process exit.
+    eng::interrupt::run_cleanups();
     code
 }
 
