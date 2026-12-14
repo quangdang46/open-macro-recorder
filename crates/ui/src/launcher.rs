@@ -4,9 +4,10 @@
 //! MacroHotkeyCollection,Settings,Program}.cs`).
 //!
 //! behaviour compatibility notes:
-//! - Assignments are UNCAPPED (`Add` has no limit; only the registry
-//!   delete loop is bounded at 256 and the write loop emits every
-//!   entry).
+//! - Assignments are UNCAPPED in-session (`Add` has no limit; only
+//!   the registry delete loop is bounded at 256 and the write loop
+//!   emits every entry). Load alone caps at
+//!   [`MAX_LAUNCHER_ENTRIES`] as a pathological-file guard.
 //! - `RegisterAllHotkeys` registers only non-empty, enabled entries;
 //!   `UnregisterAllHotkeys` unregisters everything (used around edit and
 //!   playback — see `launcher_runtime.rs`).
@@ -48,6 +49,17 @@ use openrecorder_engine::{keys_representation, HotkeyModifiers};
 /// values before writing (the delete loop runs `num < 256`), but
 /// `Add`/load/save have NO entry cap — kept for documentation/tests.
 pub const MAX_HOTKEYS: usize = 255;
+
+/// Load-time safety cap on persisted entries. The specified load is
+/// uncapped, but a hand-edited or sync-duplicated `launcher.json`
+/// with tens of thousands of entries hangs startup: `register_all`'s
+/// per-entry `chord_held` scan is quadratic (50k enabled entries
+/// measured ~17s) and every row refresh clones the whole list. The
+/// cap is far above any usable list — a VK byte × 4 modifier bits
+/// allows at most 4096 distinct chords, and real lists hold dozens —
+/// so a normal file loads unchanged; only a pathological one is
+/// truncated (first entries win, warning on stderr).
+pub const MAX_LAUNCHER_ENTRIES: usize = 4096;
 
 const LAUNCHER_FILE: &str = "launcher.json";
 
@@ -150,8 +162,8 @@ impl Default for LauncherStore {
 impl LauncherStore {
     /// Load from the platform path ([`launcher_path`]). Missing file,
     /// unreadable file or parse error all yield defaults — same
-    /// fallbacks as `settings_store` loads. `LoadHotkeysFromRegistry`
-    /// has no upper bound, so no truncation.
+    /// fallbacks as `settings_store` loads. Entries are capped at
+    /// [`MAX_LAUNCHER_ENTRIES`] (see its doc).
     pub fn load() -> Self {
         match launcher_path() {
             Some(path) => {
@@ -186,9 +198,17 @@ impl LauncherStore {
                     if let Some(rows) =
                         openrecorder_engine::settings_store::import_windows_launcher_hotkeys()
                     {
+                        if rows.len() > MAX_LAUNCHER_ENTRIES {
+                            eprintln!(
+                                "warning: launcher hotkeys truncated to \
+                                 {MAX_LAUNCHER_ENTRIES} entries ({} imported)",
+                                rows.len()
+                            );
+                        }
                         let store = LauncherStore {
                             entries: rows
                                 .into_iter()
+                                .take(MAX_LAUNCHER_ENTRIES)
                                 .map(|(vk, modifier, path, enabled)| HotkeyEntry {
                                     vk,
                                     modifier: modifier & 0xF,
@@ -306,10 +326,15 @@ fn parse_store_lenient(text: &str) -> LauncherStore {
     for (key, value) in map {
         match key.as_str() {
             "Hotkeys" => {
-                if let Some(arr) = value.as_array() {
-                    store.entries = arr
-                        .iter()
-                        .filter_map(|v| serde_json::from_value::<HotkeyEntry>(v.clone()).ok())
+                if let serde_json::Value::Array(arr) = value {
+                    // Stop once the cap is full (one extra probe tells
+                    // truncation from an exactly-at-cap list): parsing
+                    // every element of a pathological file — and then
+                    // registering/cloning all of them — is the startup
+                    // hang MAX_LAUNCHER_ENTRIES exists to prevent.
+                    let mut entries: Vec<HotkeyEntry> = arr
+                        .into_iter()
+                        .filter_map(|v| serde_json::from_value::<HotkeyEntry>(v).ok())
                         // Mask garbage modifier bits (only Alt|Control|
                         // Shift|Win exist) so chord equality/display
                         // match what registration actually arms.
@@ -317,7 +342,16 @@ fn parse_store_lenient(text: &str) -> LauncherStore {
                             e.modifier &= 0xF;
                             e
                         })
+                        .take(MAX_LAUNCHER_ENTRIES + 1)
                         .collect();
+                    if entries.len() > MAX_LAUNCHER_ENTRIES {
+                        entries.truncate(MAX_LAUNCHER_ENTRIES);
+                        eprintln!(
+                            "warning: launcher.json hotkeys truncated to \
+                             {MAX_LAUNCHER_ENTRIES} entries"
+                        );
+                    }
+                    store.entries = entries;
                 }
                 // Non-array `Hotkeys` -> field default (empty list),
                 // same as serde's per-field `#[serde(default)]`.
@@ -473,6 +507,48 @@ mod tests {
         assert_eq!(HotkeyEntry::default().hotkey_display(), "None");
         assert!(HotkeyEntry::default().is_empty());
         assert!(HotkeyEntry::default().enabled);
+    }
+
+    #[test]
+    fn load_caps_huge_entry_list() {
+        // A hand-edited/sync-duplicated launcher.json with tens of
+        // thousands of entries must not hang startup: register_all's
+        // per-entry chord_held scan is quadratic (50k entries took
+        // ~17s) and the row model/refresh clone every entry. Load
+        // keeps the first MAX_LAUNCHER_ENTRIES valid entries in
+        // order; a list at/under the cap loads whole.
+        let dir = std::env::temp_dir().join(format!("launcher-cap-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        let write = |n: usize| {
+            let mut json = String::from("{\"Hotkeys\":[");
+            for i in 0..n {
+                if i > 0 {
+                    json.push(',');
+                }
+                json.push_str(&format!(
+                    "{{\"Key\":{},\"Modifier\":0,\"Path\":\"m{i}.mcr\",\"Enabled\":true}}",
+                    65 + (i % 26)
+                ));
+            }
+            json.push_str("],\"StartLauncherMinimized\":false}");
+            fs::write(&path, json).unwrap();
+        };
+        write(MAX_LAUNCHER_ENTRIES + 500);
+        let loaded = LauncherStore::load_from(&path);
+        assert_eq!(loaded.entries.len(), MAX_LAUNCHER_ENTRIES);
+        assert_eq!(loaded.entries[0].path, "m0.mcr");
+        assert_eq!(
+            loaded.entries[MAX_LAUNCHER_ENTRIES - 1].path,
+            format!("m{}.mcr", MAX_LAUNCHER_ENTRIES - 1)
+        );
+        assert!(!loaded.start_minimized);
+        write(MAX_LAUNCHER_ENTRIES);
+        assert_eq!(
+            LauncherStore::load_from(&path).entries.len(),
+            MAX_LAUNCHER_ENTRIES
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
