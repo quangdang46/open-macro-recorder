@@ -1856,6 +1856,28 @@ export component MainWindow inherits Window {
                 root.context-nav-sub2 = -1;
                 root.context-menu-visible = false;
             }
+            // Right-press on another row while the menu is open:
+            // dismiss, then replay into the list's select-under-cursor
+            // + reopen path (same replay the popup list-catcher uses)
+            // so the menu moves to that row instead of just closing
+            // with the actions still aimed at the old selection.
+            // Body -> list-local is the inverse of open-context-menu;
+            // context-menu-at itself guards header/scrollbar/outside
+            // points, which then simply stay dismissed.
+            right-press-outside(x, y, ctrl, shift) => {
+                root.context-nav-sel-top = -1;
+                root.context-nav-sel-sub = -1;
+                root.context-nav-sel-leaf = -1;
+                root.context-nav-sub1 = -1;
+                root.context-nav-sub2 = -1;
+                root.context-menu-visible = false;
+                command-list.context-menu-at(
+                    x - (root.insert-toolbar-visible ? 41px : 0px),
+                    y - 56px
+                        - (root.standard-toolbar-visible ? 34px : 0px)
+                        - 5px,
+                    ctrl, shift);
+            }
         }
     }
 

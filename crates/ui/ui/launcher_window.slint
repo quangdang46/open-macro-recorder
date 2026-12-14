@@ -464,10 +464,18 @@ export component LauncherWindow inherits DialogWindow {
                     background: #f3f3f3;
                 }
                 // ColumnClick -> lstHotKeys_ColumnClick -> ListView.Sort().
+                // any-button down focuses the list first (the header is
+                // part of the ListView; right/middle presses sort
+                // nothing but still take focus).
                 TouchArea {
                     x: 0px;
                     width: listview.col0-w;
                     height: parent.height;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) {
+                            list-fs.focus();
+                        }
+                    }
                     clicked => { root.sort-requested(0); }
                     accessible-role: button;
                     accessible-label: "Sort by Hotkey";
@@ -477,6 +485,12 @@ export component LauncherWindow inherits DialogWindow {
                     x: listview.col0-w;
                     width: listview.col1-w;
                     height: parent.height;
+                    // any-button down focuses (see column 0 header).
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) {
+                            list-fs.focus();
+                        }
+                    }
                     clicked => { root.sort-requested(1); }
                     accessible-role: button;
                     accessible-label: "Sort by Macro";
@@ -511,6 +525,12 @@ export component LauncherWindow inherits DialogWindow {
                     width: listview.list-w;
                     height: max(listview.content-h, parent.height);
                     pointer-event(ev) => {
+                        // any-button down focuses the list; right/middle
+                        // on empty space keep the selection (no context
+                        // menu in the launcher) but still take focus.
+                        if (ev.kind == PointerEventKind.down) {
+                            list-fs.focus();
+                        }
                         if (ev.kind == PointerEventKind.down
                             && ev.button == PointerEventButton.left) {
                             // Clicking empty client area focuses the
@@ -738,6 +758,11 @@ export component LauncherWindow inherits DialogWindow {
                         width: 16px;
                         height: parent.height;
                         pointer-event(ev) => {
+                            // any-button down focuses; middle/extra
+                            // neither toggle nor select.
+                            if (ev.kind == PointerEventKind.down) {
+                                list-fs.focus();
+                            }
                             if (ev.kind == PointerEventKind.down
                                 && ev.button == PointerEventButton.right) {
                                 // the desktop UI ListView right-button-down
@@ -777,6 +802,11 @@ export component LauncherWindow inherits DialogWindow {
                         width: parent.width - 16px;
                         height: parent.height;
                         pointer-event(ev) => {
+                            // any-button down focuses; middle/extra
+                            // leave the selection untouched.
+                            if (ev.kind == PointerEventKind.down) {
+                                list-fs.focus();
+                            }
                             if (ev.kind == PointerEventKind.down
                                 && ev.button == PointerEventButton.right) {
                                 // the desktop UI ListView default: right-click

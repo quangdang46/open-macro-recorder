@@ -7104,6 +7104,78 @@ mod tests {
         }
     }
 
+    /// Right-click / double-click / context-menu-key parity for the
+    /// command list, launcher list and welcome recent list.
+    ///
+    /// Already-correct behaviour pinned here: right-click selects an
+    /// unselected command row (already-selected keeps the
+    /// multi-selection via `focus-changed`), Shift+F10 / Menu key open
+    /// the strip at the focused row, and double-click activates the
+    /// row / the selection from empty space.
+    ///
+    /// Two gaps this pins shut:
+    /// 1. With the context menu open, a right-press on another row
+    ///    must move the menu there (select-under-cursor + reopen),
+    ///    like WinForms/Explorer — not merely dismiss it, leaving the
+    ///    actions aimed at the stale selection. The overlay catcher
+    ///    therefore reports `right-press-outside` on right-DOWN and
+    ///    MainWindow replays it into `context-menu-at`; the matching
+    ///    right-UP must not then dismiss the reopened menu.
+    /// 2. Any-button mouse-down focuses a WinForms ListView without
+    ///    changing the selection. Middle/extra-button presses (and
+    ///    right-presses on launcher empty space / header) previously
+    ///    left keyboard focus wherever it was, so arrows/Delete went
+    ///    to the wrong control and the launcher's HideSelection paint
+    ///    stayed hidden.
+    #[test]
+    fn right_click_context_menu_and_any_button_focus_parity() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let read = |rel: &str| std::fs::read_to_string(ui.join(rel)).unwrap();
+
+        let cmd = read("command_list.slint");
+        // Right-click select-under-cursor + double-click activate.
+        assert!(cmd.contains("root.focus-changed(i);"));
+        assert!(cmd.contains("root.activate(i);"));
+        assert!(cmd.contains("root.activate-selection();"));
+        // Any-button down focuses the list (middle/extra included).
+        assert!(
+            cmd.contains("any-button down focuses"),
+            "command list must take focus on any-button mouse-down"
+        );
+
+        let main = read("main_window.slint");
+        // Shift+F10 / Menu key open at the focused row.
+        assert!(main.contains("command-list.context-menu-at-current();"));
+        assert!(main.contains("event.text == Key.Menu"));
+        // Right-press outside an open context menu replays into the
+        // list's select-under-cursor + reopen path.
+        assert!(
+            main.contains("right-press-outside(x, y, ctrl, shift)"),
+            "MainWindow must replay right-press-outside into the list"
+        );
+
+        let ctx = read("context_menu.slint");
+        assert!(
+            ctx.contains("callback right-press-outside(length, length, bool, bool);"),
+            "context-menu overlay must report right-press-outside"
+        );
+        assert!(
+            ctx.contains("ev.button != PointerEventButton.right"),
+            "right-UP must not dismiss a menu reopened on right-DOWN"
+        );
+
+        let launcher = read("launcher_window.slint");
+        // Double-click edit (row + empty space) already wired.
+        assert!(launcher.contains("root.edit-requested(i);"));
+        assert!(launcher.contains("root.edit-requested(-1);"));
+        // Any-button down focuses: empty area, row, checkbox, header.
+        assert!(
+            launcher.matches("any-button down focuses").count() >= 4,
+            "launcher list must take focus on any-button mouse-down \
+             (empty/row/checkbox/header)"
+        );
+    }
+
     /// Mouse wheel parity for the two edit-dialog controls that
     /// previously had no `scroll-event` at all: a closed ComboBox
     /// moves its selection one item per wheel notch, and a multiline

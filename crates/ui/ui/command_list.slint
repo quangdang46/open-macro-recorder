@@ -520,6 +520,11 @@ export component CommandList inherits Rectangle {
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
                 root.pointer-down();
+                // any-button down focuses the ListView (WinForms gives
+                // the control focus on WM_*BUTTONDOWN for every button);
+                // middle/extra buttons change neither selection nor
+                // FocusedItem, they only take focus.
+                fs.focus();
                 if (ev.button == PointerEventButton.left) {
                     // Content-space y of the pointer; the row index is
                     // hit-tested like `context-menu-at` — -1 in the
