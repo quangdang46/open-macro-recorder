@@ -68,7 +68,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::collection::MacroCommandsCollection;
-use crate::command::{hotkey_string, pause_execution, CommandContext, RepeatState, SharedCommand};
+use crate::command::{
+    hotkey_string, pause_execution, CommandContext, CommandKind, RepeatState, SharedCommand,
+};
+use crate::commands::flow::{skip_to_else_or_endif, skip_to_endif};
 use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes};
 use crate::settings::Settings;
@@ -1856,7 +1859,9 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
             // thread for the sleep's duration. A per-command snapshot is
             // close enough to the specified's live static Settings.
             let settings = this.settings_lock().clone();
-            let outcome: Result<Option<usize>, String> = {
+            // `Err` carries the message plus, for a panicking IF/ELSE,
+            // the structural skip target (see the catch below).
+            let outcome: Result<Option<usize>, (String, Option<usize>)> = {
                 // The PlatformHost needs no proxy or guard: commands get
                 // `&dyn PlatformHost` straight from the shared `Arc`, and
                 // every method takes `&self` — DELAY/WAIT sleeps inside
@@ -1895,18 +1900,40 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
                         };
                         match catch_unwind(AssertUnwindSafe(|| cmd.process(&mut ctx))) {
                             Ok(jump) => Ok(jump),
-                            Err(payload) => Err(format!(
-                                "Error executing command '{}':\n{}",
-                                cmd_name,
-                                panic_message(&payload)
-                            )),
+                            Err(payload) => {
+                                // A panicking IF condition was never
+                                // evaluated, so falling through to
+                                // `curr + 1` would run the gated body
+                                // as if it were true. Report the error
+                                // and take the ELSE branch instead —
+                                // the rule the individually-hardened IF
+                                // commands apply to their known error
+                                // conditions, extended to host faults
+                                // (e.g. a window-enumeration throw
+                                // behind IF WINDOW EXISTS). A panicking
+                                // ELSE likewise skips to its ENDIF
+                                // rather than entering the else body.
+                                let error_jump = match own_kind {
+                                    CommandKind::If => Some(skip_to_else_or_endif(&ctx)),
+                                    CommandKind::Else => Some(skip_to_endif(&ctx)),
+                                    _ => None,
+                                };
+                                Err((
+                                    format!(
+                                        "Error executing command '{}':\n{}",
+                                        cmd_name,
+                                        panic_message(&payload)
+                                    ),
+                                    error_jump,
+                                ))
+                            }
                         }
                     }
                     // Index out of range can't happen (curr < cmd_len), but
                     // stay total like the specified's catch-all.
-                    None => Err(format!(
-                        "Error executing command '{}':\nindex out of range",
-                        curr
+                    None => Err((
+                        format!("Error executing command '{}':\nindex out of range", curr),
+                        None,
                     )),
                 }
             };
@@ -1922,8 +1949,11 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
                     curr = jump;
                 }
                 Ok(None) => {}
-                Err(message) => {
+                Err((message, error_jump)) => {
                     this.playback_lock().show_message(&message);
+                    if let Some(jump) = error_jump {
+                        curr = jump;
+                    }
                 }
             }
             curr += 1;
@@ -2951,6 +2981,79 @@ mod tests {
                 "send_key:164:KeyUp",
                 "send_key:67:KeyUp",
                 "send_key:65:KeyUp",
+            ]
+        );
+    }
+
+    #[test]
+    fn panicking_if_takes_else_branch_not_body() {
+        // A condition that cannot be evaluated (host fault panicking
+        // out of `process`, e.g. the Windows window-enumeration throw
+        // behind IF WINDOW EXISTS) must never run the gated body:
+        // the error is reported and playback takes the ELSE branch,
+        // depth-counting nested IF/ELSE/ENDIF on the way — the same
+        // rule the individually-hardened IF commands apply to their
+        // known error conditions.
+        struct PanicIf;
+        impl MacroCommand for PanicIf {
+            fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
+                panic!("condition boom");
+            }
+            fn command_name(&self) -> &'static str {
+                "IF PANIC"
+            }
+            fn to_line(&self) -> String {
+                "IF PANIC".into()
+            }
+            fn kind(&self) -> crate::command::CommandKind {
+                crate::command::CommandKind::If
+            }
+        }
+        let inner_if = || {
+            sc(IfClipboardCommand {
+                compared_text: "x".into(),
+                contains: false,
+                not_equals: false,
+                compare_type: ClipboardCompareType::Equals,
+            })
+        };
+        let f = fixture(
+            settings(),
+            vec![
+                sc(PanicIf),
+                inner_if(),
+                kb(65),
+                sc(ElseCommand),
+                kb(66),
+                sc(EndIfCommand),
+                sc(ElseCommand),
+                kb(67),
+                sc(EndIfCommand),
+                kb(68),
+            ],
+        );
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        let messages = f.host.messages.lock().unwrap();
+        assert!(messages
+            .iter()
+            .any(|m| m.contains("Error executing command 'IF PANIC'")));
+        drop(messages);
+        // Outer ELSE branch (67) then after the outer ENDIF (68);
+        // neither the inner body (65) nor the inner ELSE (66) runs.
+        assert_eq!(
+            send_keys(&f.host),
+            vec![
+                "send_key:67:KeyDown",
+                "send_key:68:KeyDown",
+                "send_key:162:KeyUp",
+                "send_key:161:KeyUp",
+                "send_key:164:KeyUp",
+                "send_key:68:KeyUp",
+                "send_key:67:KeyUp",
             ]
         );
     }
