@@ -2,7 +2,7 @@
 // does not provide: NumericUpDown (WinSpinInt) and LinkLabel (WinLink).
 // Owned by the misc dialog batch.
 
-import { WinKeyScope, WinFocusRect } from "../edit_dialog_base.slint";
+import { WinKeyScope, WinFocusRect, TextEditContextMenu } from "../edit_dialog_base.slint";
 
 // ---------------------------------------------------------------------------
 // NumericUpDown approximation: sunken edit field + up/down spinner buttons.
@@ -68,6 +68,13 @@ export component WinSpinInt inherits Rectangle {
             // the control — reached only on the uncovered edges.
             if (ev.kind == PointerEventKind.down) {
                 field.focus();
+                // The NumericUpDown edit part is a native edit
+                // control: right-press opens its context menu (the
+                // text input ignores right presses, so they fall
+                // through to here).
+                if (ev.button == PointerEventButton.right) {
+                    ctx-menu.open-at(self.mouse-x, self.mouse-y);
+                }
             }
         }
         scroll-event(event) => {
@@ -126,6 +133,39 @@ export component WinSpinInt inherits Rectangle {
             accessible-enabled: root.enabled;
             accessible-action-increment => { if (root.enabled) { root.value += 1; } }
             accessible-action-decrement => { if (root.enabled) { root.value -= 1; } }
+            // Native edit keys (see DlgEdit): context menu plus the
+            // classic Alt+Backspace / Ctrl+Insert / Shift+Insert /
+            // Shift+Delete shortcuts.
+            key-pressed(event) => {
+                if (event.text == Key.Menu
+                    || (event.text == Key.F10 && event.modifiers.shift
+                        && !event.modifiers.control
+                        && !event.modifiers.alt)) {
+                    ctx-menu.open-at(3px, root.height);
+                    return accept;
+                }
+                if (event.text == Key.Backspace && event.modifiers.alt
+                    && !event.modifiers.control && !event.modifiers.meta) {
+                    field.undo();
+                    return accept;
+                }
+                if (event.text == Key.Insert && event.modifiers.control
+                    && !event.modifiers.shift && !event.modifiers.alt) {
+                    field.copy();
+                    return accept;
+                }
+                if (event.text == Key.Insert && event.modifiers.shift
+                    && !event.modifiers.control && !event.modifiers.alt) {
+                    field.paste();
+                    return accept;
+                }
+                if (event.text == Key.Delete && event.modifiers.shift
+                    && !event.modifiers.control && !event.modifiers.alt) {
+                    field.cut();
+                    return accept;
+                }
+                reject
+            }
             x: 3px;
             y: 0px;
             width: parent.width - 22px;
@@ -139,6 +179,18 @@ export component WinSpinInt inherits Rectangle {
             selection-background-color: #3e89f3;
             selection-foreground-color: #ffffff;
         }
+    }
+
+    ctx-menu := TextEditContextMenu {
+        has-selection: field.cursor-position-byte-offset
+            != field.anchor-position-byte-offset;
+        read-only: false;
+        has-text: root.text != "";
+        undo => { field.undo(); field.focus(); }
+        cut => { field.cut(); field.focus(); }
+        copy => { field.copy(); field.focus(); }
+        paste => { field.paste(); field.focus(); }
+        select-all => { field.select-all(); field.focus(); }
     }
 
     spin := Rectangle {

@@ -7199,6 +7199,60 @@ mod tests {
         );
     }
 
+    /// Text-field editing affordances of the native edit control that
+    /// the underlying text input does not provide on its own: the
+    /// right-click / Shift+F10 / Menu-key context menu (Undo, Cut,
+    /// Copy, Paste, Select All with native enablement) and the
+    /// classic shortcuts Ctrl+Insert (copy), Shift+Insert (paste),
+    /// Shift+Delete (cut) and Alt+Backspace (undo). Already provided
+    /// by the text input itself and therefore not re-implemented:
+    /// Ctrl+Z/Ctrl+Y, Ctrl+A/C/X/V, Ctrl+Left/Right and
+    /// Ctrl+Backspace/Delete word ops, Shift+Home/End, double-click
+    /// word / triple-click paragraph selection, I-beam cursor.
+    #[test]
+    fn text_field_context_menu_and_classic_shortcuts_parity() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let read = |rel: &str| std::fs::read_to_string(ui.join(rel)).unwrap();
+
+        let base = read("edit_dialog_base.slint");
+        // Shared native-edit context menu component.
+        assert!(
+            base.contains("component TextEditContextMenu inherits Rectangle"),
+            "DlgEdit/EditableCombo need the native edit context menu"
+        );
+        for label in ["\"Undo\"", "\"Cut\"", "\"Copy\"", "\"Paste\"", "\"Select All\""] {
+            assert!(base.contains(label), "context menu row {label} missing");
+        }
+        // Right-press opens it (the text input ignores right presses,
+        // so the press falls through to the field's TouchArea), and
+        // Shift+F10 / Menu key open it from the keyboard.
+        assert!(
+            base.contains("ev.button == PointerEventButton.right"),
+            "right-press must open the text context menu"
+        );
+        assert!(base.contains("event.text == Key.Menu"));
+        assert!(base.contains("event.text == Key.F10"));
+        // Classic edit shortcuts.
+        for key in ["Key.Insert", "Key.Backspace"] {
+            assert!(base.contains(key), "classic shortcut {key} missing");
+        }
+        assert!(
+            base.matches("ti.cut()").count() >= 2
+                && base.matches("ti.copy()").count() >= 2
+                && base.matches("ti.paste()").count() >= 2
+                && base.matches("ti.undo()").count() >= 2,
+            "menu + shortcut paths must both drive the text input"
+        );
+
+        // NumericUpDown's edit field is the same native edit control.
+        let misc = read("dialogs/misc_widgets.slint");
+        assert!(
+            misc.contains("TextEditContextMenu"),
+            "WinSpinInt field needs the text context menu too"
+        );
+        assert!(misc.contains("field.cut()") && misc.contains("field.paste()"));
+    }
+
     #[test]
     #[should_panic(expected = "startup trial dialog")]
     fn startup_gate_form_failure_is_fatal() {

@@ -293,6 +293,197 @@ export component DlgButton inherits Rectangle {
     callback clicked();
 }
 
+/// The native edit control's right-click context menu (Undo / Cut /
+/// Copy / Paste / Select All), shown by every text field in the
+/// dialogs: the underlying text input provides the editing operations
+/// and their Ctrl shortcuts, but no menu of its own. Enablement
+/// mirrors the native menu: Cut/Copy need a selection, Cut/Paste/
+/// Undo need an editable field, Select All needs text. (The native
+/// Delete row and the greyed-out Undo state have no equivalent in
+/// the text input's API — Delete would have to clobber the clipboard
+/// via cut, and the undo stack is not queryable — so Delete is
+/// omitted and Undo is enabled whenever the field is editable;
+/// activating it with an empty undo stack is a no-op.)
+export component TextEditContextMenu inherits Rectangle {
+    in property <bool> has-selection: false;
+    in property <bool> read-only: false;
+    in property <bool> has-text: false;
+    callback undo();
+    callback cut();
+    callback copy();
+    callback paste();
+    callback select-all();
+
+    // Zero-size anchor at the host field's origin; the popup's x/y
+    // are relative to this element.
+    x: 0px;
+    y: 0px;
+    width: 0px;
+    height: 0px;
+
+    private property <int> highlighted: -1;
+    private property <length> menu-x: 0px;
+    private property <length> menu-y: 0px;
+
+    function row-enabled(i: int) -> bool {
+        if (i == 0) { return !root.read-only; }
+        if (i == 1) { return root.has-selection && !root.read-only; }
+        if (i == 2) { return root.has-selection; }
+        if (i == 3) { return !root.read-only; }
+        return root.has-text;
+    }
+
+    function activate(i: int) {
+        if (!root.row-enabled(i)) { return; }
+        popup.close();
+        if (i == 0) { root.undo(); }
+        else if (i == 1) { root.cut(); }
+        else if (i == 2) { root.copy(); }
+        else if (i == 3) { root.paste(); }
+        else { root.select-all(); }
+    }
+
+    // Arrow-key navigation skips disabled rows and wraps, like the
+    // native menu. Unrolled: the language has no loops.
+    function move-highlight(dir: int) {
+        let start = root.highlighted < 0 ? (dir > 0 ? -1 : 5) : root.highlighted;
+        let n1 = Math.mod(start + dir + 5, 5);
+        if (root.row-enabled(n1)) { root.highlighted = n1; return; }
+        let n2 = Math.mod(start + 2 * dir + 10, 5);
+        if (root.row-enabled(n2)) { root.highlighted = n2; return; }
+        let n3 = Math.mod(start + 3 * dir + 15, 5);
+        if (root.row-enabled(n3)) { root.highlighted = n3; return; }
+        let n4 = Math.mod(start + 4 * dir + 20, 5);
+        if (root.row-enabled(n4)) { root.highlighted = n4; return; }
+        let n5 = Math.mod(start + 5 * dir + 25, 5);
+        if (root.row-enabled(n5)) { root.highlighted = n5; }
+    }
+
+    /// Opens the menu with its top-left at (x, y) in the host field's
+    /// coordinates. Mouse-opened menus start with no row highlighted,
+    /// like the native menu.
+    public function open-at(x: length, y: length) {
+        root.menu-x = x;
+        root.menu-y = y;
+        root.highlighted = -1;
+        popup.show();
+    }
+
+    popup := PopupWindow {
+        x: root.menu-x;
+        y: root.menu-y;
+        width: 170px;
+        height: 124px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #ffffff;
+        border-width: 1px;
+        border-color: #a0a0a0;
+        drop-shadow-color: #40000000;
+        drop-shadow-offset-x: 2px;
+        drop-shadow-offset-y: 3px;
+        drop-shadow-blur: 6px;
+
+        kb := FocusScope {
+            width: 100%;
+            height: 100%;
+            init => { self.focus(); }
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    popup.close();
+                    return accept;
+                }
+                if (event.text == Key.DownArrow) {
+                    root.move-highlight(1);
+                    return accept;
+                }
+                if (event.text == Key.UpArrow) {
+                    root.move-highlight(-1);
+                    return accept;
+                }
+                if (event.text == Key.Return || event.text == Key.Space) {
+                    if (root.highlighted >= 0) {
+                        root.activate(root.highlighted);
+                    }
+                    return accept;
+                }
+                // Native menu mnemonics: &Undo, Cu&t, &Copy, &Paste,
+                // Select &All (bare letter while the menu is open).
+                if (!event.modifiers.control && !event.modifiers.alt
+                    && !event.modifiers.meta
+                    && event.text.character-count == 1) {
+                    let ch = event.text.to-lowercase();
+                    if (ch == "u") { root.activate(0); return accept; }
+                    if (ch == "t") { root.activate(1); return accept; }
+                    if (ch == "c") { root.activate(2); return accept; }
+                    if (ch == "p") { root.activate(3); return accept; }
+                    if (ch == "a") { root.activate(4); return accept; }
+                }
+                reject
+            }
+
+            // Rows are a loop, not five explicit subtrees: this
+            // component is inlined into every dialog compilation
+            // unit, and explicit rows pushed rustc over the memory
+            // cap on small machines.
+            for label[i] in ["Undo", "Cut", "Copy", "Paste", "Select All"] : Rectangle {
+                x: 1px;
+                y: 1px + (i == 0 ? 0px
+                    : (i < 4 ? 29px + (i - 1) * 22px : 102px));
+                width: parent.width - 2px;
+                height: 22px;
+                background: root.highlighted == i && root.row-enabled(i)
+                    ? #316ac5 : transparent;
+                accessible-role: button;
+                accessible-label: label;
+                accessible-enabled: root.row-enabled(i);
+                accessible-action-default => { root.activate(i); }
+                Text {
+                    x: 24px;
+                    y: (parent.height - self.height) / 2;
+                    text: label;
+                    font-size: 11px;
+                    color: root.highlighted == i && root.row-enabled(i)
+                        ? #ffffff
+                        : (root.row-enabled(i) ? #000000 : #6d6d6d);
+                }
+                TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    // Disabled rows still consume the click (the
+                    // native menu stays open), they just never
+                    // highlight or activate.
+                    clicked => { root.activate(i); }
+                    changed has-hover => {
+                        if (self.has-hover && root.row-enabled(i)) {
+                            root.highlighted = i;
+                        }
+                    }
+                }
+            }
+            // Separators under Undo and above Select All.
+            Rectangle {
+                x: 25px;
+                y: 26px;
+                width: parent.width - 30px;
+                height: 1px;
+                background: #a0a0a0;
+            }
+            Rectangle {
+                x: 25px;
+                y: 99px;
+                width: parent.width - 30px;
+                height: 1px;
+                background: #a0a0a0;
+            }
+        }
+    }
+    }
+}
+
 /// the desktop UI TextBox / NumericUpDown approximation: white sunken field with a
 /// 1px border. `single-line: false` gives a multiline TextBox (word-wrap,
 /// Enter inserts newlines, vertical scrollbar like ScrollBars.Vertical).
@@ -339,6 +530,11 @@ export component DlgEdit inherits Rectangle {
     private property <length> text-inset:
         (!root.single-line && root.show-scrollbar) ? 21px : 6px;
     private property <length> scroll-pos: 0px;
+    // Last caret position in field coordinates, so the keyboard
+    // context-menu invocation (Shift+F10 / Menu key) can open the
+    // menu at the caret like the native edit control.
+    private property <length> caret-x: 3px;
+    private property <length> caret-y: 0px;
     private property <bool> sb-drag: false;
     private property <length> sb-grab: 0px;
 
@@ -369,6 +565,14 @@ export component DlgEdit inherits Rectangle {
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
                 ti.focus();
+                // The text input ignores right presses, so they fall
+                // through to here: open the native edit context menu
+                // at the pointer. The caret/selection is left as-is
+                // (the text input exposes no offset-for-position API
+                // to move the caret under the pointer first).
+                if (ev.button == PointerEventButton.right) {
+                    ctx-menu.open-at(self.mouse-x, self.mouse-y);
+                }
             }
         }
         scroll-event(event) => {
@@ -407,11 +611,51 @@ export component DlgEdit inherits Rectangle {
         accessible-read-only: root.read-only;
         accessible-enabled: root.enabled;
 
+        // Native edit-control keys the text input does not handle:
+        // Shift+F10 / Menu key open the context menu at the caret,
+        // and the classic shortcuts Alt+Backspace (undo),
+        // Ctrl+Insert (copy), Shift+Insert (paste) and Shift+Delete
+        // (cut). Without the Shift+Delete intercept the text input
+        // would delete a character instead of cutting the selection,
+        // and Alt+Backspace would delete a character instead of
+        // undoing.
+        key-pressed(event) => {
+            if (event.text == Key.Menu
+                || (event.text == Key.F10 && event.modifiers.shift
+                    && !event.modifiers.control && !event.modifiers.alt)) {
+                ctx-menu.open-at(root.caret-x, root.caret-y + 14px);
+                return accept;
+            }
+            if (event.text == Key.Backspace && event.modifiers.alt
+                && !event.modifiers.control && !event.modifiers.meta) {
+                if (!root.read-only) { ti.undo(); }
+                return accept;
+            }
+            if (event.text == Key.Insert && event.modifiers.control
+                && !event.modifiers.shift && !event.modifiers.alt) {
+                ti.copy();
+                return accept;
+            }
+            if (event.text == Key.Insert && event.modifiers.shift
+                && !event.modifiers.control && !event.modifiers.alt) {
+                if (!root.read-only) { ti.paste(); }
+                return accept;
+            }
+            if (event.text == Key.Delete && event.modifiers.shift
+                && !event.modifiers.control && !event.modifiers.alt) {
+                if (!root.read-only) { ti.cut(); }
+                return accept;
+            }
+            reject
+        }
+
         // Multiline caret-follow: the desktop UI TextBox scrolls the caret
         // into view on typing / arrow movement (even with
         // ScrollBars.None). `pos` is in TextInput (full-content)
         // coordinates, so compare it against the scroll window.
         cursor-position-changed(pos) => {
+            root.caret-x = 3px + pos.x;
+            root.caret-y = ti.y + pos.y;
             if (!root.single-line) {
                 let view = root.height - 2px;
                 // ~11px font line height; a little slack keeps the
@@ -424,6 +668,18 @@ export component DlgEdit inherits Rectangle {
                 }
             }
         }
+    }
+
+    ctx-menu := TextEditContextMenu {
+        has-selection: ti.cursor-position-byte-offset
+            != ti.anchor-position-byte-offset;
+        read-only: root.read-only;
+        has-text: root.text != "";
+        undo => { ti.undo(); ti.focus(); }
+        cut => { ti.cut(); ti.focus(); }
+        copy => { ti.copy(); ti.focus(); }
+        paste => { ti.paste(); ti.focus(); }
+        select-all => { ti.select-all(); ti.focus(); }
     }
 
     // Vertical scrollbar — the desktop UI ScrollBars.Vertical: drawn only when
@@ -934,6 +1190,13 @@ export component EditableCombo inherits Rectangle {
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
                 ti.focus();
+                // Editable style only: the edit part is a native edit
+                // control with its context menu. DropDownList has no
+                // edit part, and an open dropdown owns the pointer.
+                if (ev.button == PointerEventButton.right
+                    && !root.read-only && !root.open) {
+                    ctx-menu.open-at(self.mouse-x, self.mouse-y);
+                }
             }
         }
         scroll-event(event) => {
@@ -1103,6 +1366,42 @@ export component EditableCombo inherits Rectangle {
             // accessible-expanded reports the state).
             accessible-action-expand => { if (root.enabled && root.values.length > 0) { root.open = true; ti.focus(); } }
 
+            // Native edit keys for the editable style (see DlgEdit):
+            // context menu at the caret plus the classic shortcuts.
+            // DropDownList keeps none of these; an open dropdown
+            // owns the keyboard.
+            key-pressed(event) => {
+                if (root.read-only || root.open) { return reject; }
+                if (event.text == Key.Menu
+                    || (event.text == Key.F10 && event.modifiers.shift
+                        && !event.modifiers.control
+                        && !event.modifiers.alt)) {
+                    ctx-menu.open-at(3px, root.height);
+                    return accept;
+                }
+                if (event.text == Key.Backspace && event.modifiers.alt
+                    && !event.modifiers.control && !event.modifiers.meta) {
+                    ti.undo();
+                    return accept;
+                }
+                if (event.text == Key.Insert && event.modifiers.control
+                    && !event.modifiers.shift && !event.modifiers.alt) {
+                    ti.copy();
+                    return accept;
+                }
+                if (event.text == Key.Insert && event.modifiers.shift
+                    && !event.modifiers.control && !event.modifiers.alt) {
+                    ti.paste();
+                    return accept;
+                }
+                if (event.text == Key.Delete && event.modifiers.shift
+                    && !event.modifiers.control && !event.modifiers.alt) {
+                    ti.cut();
+                    return accept;
+                }
+                reject
+            }
+
             // the desktop UI closes the dropdown when focus leaves the ComboBox.
             changed has-focus => {
                 if (!self.has-focus && root.open) {
@@ -1121,6 +1420,18 @@ export component EditableCombo inherits Rectangle {
     /// NumericUpDown get `Select(0, len)`).
     public function focus-input() {
         ti.focus();
+    }
+
+    ctx-menu := TextEditContextMenu {
+        has-selection: ti.cursor-position-byte-offset
+            != ti.anchor-position-byte-offset;
+        read-only: false;
+        has-text: root.text != "";
+        undo => { ti.undo(); ti.focus(); }
+        cut => { ti.cut(); ti.focus(); }
+        copy => { ti.copy(); ti.focus(); }
+        paste => { ti.paste(); ti.focus(); }
+        select-all => { ti.select-all(); ti.focus(); }
     }
 
     caret-zone := Rectangle {
