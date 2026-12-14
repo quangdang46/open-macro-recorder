@@ -1979,8 +1979,8 @@ fn wheel_clicks(residual: i32, delta: i32) -> (i32, i32) {
 /// `Key::Unicode` (layout-aware keysym lookup in enigo's X11
 /// transport); named keys use enigo's variants; OEM punctuation VKs
 /// (US-layout positions, as in the specified specified) map to their US
-/// characters. `None` = no Linux equivalent (media/browser/IME VKs
-/// the specified behaviour could send on Windows) — the caller no-ops, matching
+/// characters. `None` = no Linux equivalent (IME VKs and other
+/// Windows-only codes the specified behaviour could send) — the caller no-ops, matching
 /// the macOS backend's unmapped-VK behaviour.
 fn vk_to_key(vk: i32) -> Option<Key> {
     Some(match vk {
@@ -2069,6 +2069,16 @@ fn vk_to_key(vk: i32) -> Option<Key> {
         // VK_LMENU must inject Alt_L (0xFFE9) or Alt chords break.
         0xA4 => Key::Other(0xFFE9),
         0xA5 => Key::Other(0xFFEA), // VK_RMENU -> Alt_R keysym (RMenu is Windows-only in enigo)
+        // Browser/launch keys: enigo's variants are Windows-only, so
+        // inject the XF86 keysyms directly (same values as
+        // `vk_to_keysym` — keep the pair in sync).
+        0xA6 => Key::Other(0x1008FF26), // BrowserBack -> XF86Back
+        0xA7 => Key::Other(0x1008FF27), // BrowserForward -> XF86Forward
+        0xA8 => Key::Other(0x1008FF29), // BrowserRefresh -> XF86Refresh
+        0xA9 => Key::Other(0x1008FF28), // BrowserStop -> XF86Stop
+        0xAA => Key::Other(0x1008FF1B), // BrowserSearch -> XF86Search
+        0xAB => Key::Other(0x1008FF30), // BrowserFavorites -> XF86Favorites
+        0xAC => Key::Other(0x1008FF18), // BrowserHome -> XF86HomePage
         0xAD => Key::VolumeMute,
         0xAE => Key::VolumeDown,
         0xAF => Key::VolumeUp,
@@ -2076,6 +2086,10 @@ fn vk_to_key(vk: i32) -> Option<Key> {
         0xB1 => Key::MediaPrevTrack,
         0xB2 => Key::MediaStop,
         0xB3 => Key::MediaPlayPause,
+        0xB4 => Key::Other(0x1008FF19), // LaunchMail -> XF86Mail
+        0xB5 => Key::Other(0x1008FF32), // SelectMedia -> XF86AudioMedia
+        0xB6 => Key::Other(0x1008FF33), // LaunchApplication1 -> XF86MyComputer
+        0xB7 => Key::Other(0x1008FF1D), // LaunchApplication2 -> XF86Calculator
         // OEM punctuation (US layout positions).
         0xBA => Key::Unicode(';'),
         0xBB => Key::Unicode('='),
@@ -2318,6 +2332,17 @@ fn keysym_to_vk(ks: u32) -> Option<i32> {
         0x1008FF16 => 0xB1, // XF86AudioPrev
         0x1008FF15 => 0xB2, // XF86AudioStop
         0x1008FF14 => 0xB3, // XF86AudioPlay
+        0x1008FF26 => 0xA6, // XF86Back -> BrowserBack
+        0x1008FF27 => 0xA7, // XF86Forward -> BrowserForward
+        0x1008FF29 => 0xA8, // XF86Refresh -> BrowserRefresh
+        0x1008FF28 => 0xA9, // XF86Stop -> BrowserStop
+        0x1008FF1B => 0xAA, // XF86Search -> BrowserSearch
+        0x1008FF30 => 0xAB, // XF86Favorites -> BrowserFavorites
+        0x1008FF18 => 0xAC, // XF86HomePage -> BrowserHome
+        0x1008FF19 => 0xB4, // XF86Mail -> LaunchMail
+        0x1008FF32 => 0xB5, // XF86AudioMedia -> SelectMedia
+        0x1008FF33 => 0xB6, // XF86MyComputer -> LaunchApplication1
+        0x1008FF1D => 0xB7, // XF86Calculator -> LaunchApplication2
         _ => return None,
     })
 }
@@ -2392,6 +2417,19 @@ fn vk_to_keysym(vk: i32) -> Option<u32> {
         0xB1 => 0x1008FF16, // MediaPrevTrack
         0xB2 => 0x1008FF15, // MediaStop
         0xB3 => 0x1008FF14, // MediaPlayPause
+        // Browser/launch keys -> XF86 keysyms (portal injection;
+        // mirrors `vk_to_key`'s Key::Other values).
+        0xA6 => 0x1008FF26, // BrowserBack -> XF86Back
+        0xA7 => 0x1008FF27, // BrowserForward -> XF86Forward
+        0xA8 => 0x1008FF29, // BrowserRefresh -> XF86Refresh
+        0xA9 => 0x1008FF28, // BrowserStop -> XF86Stop
+        0xAA => 0x1008FF1B, // BrowserSearch -> XF86Search
+        0xAB => 0x1008FF30, // BrowserFavorites -> XF86Favorites
+        0xAC => 0x1008FF18, // BrowserHome -> XF86HomePage
+        0xB4 => 0x1008FF19, // LaunchMail -> XF86Mail
+        0xB5 => 0x1008FF32, // SelectMedia -> XF86AudioMedia
+        0xB6 => 0x1008FF33, // LaunchApplication1 -> XF86MyComputer
+        0xB7 => 0x1008FF1D, // LaunchApplication2 -> XF86Calculator
         _ => return None,
     })
 }
@@ -5150,6 +5188,29 @@ mod tests {
         for vk in [0xAD, 0xAE, 0xAF, 0xB0, 0xB1, 0xB2, 0xB3, 0x0C, 0x6C] {
             let ks = vk_to_keysym(vk).unwrap();
             assert_eq!(keysym_to_vk(ks), Some(vk), "vk {vk:#x}");
+        }
+        // Browser/launch VKs (166-172, 180-183) are named keys a
+        // Windows-recorded macro can carry (`Keyboard : BrowserBack`)
+        // and the keyboard dialog accepts them via keycode entry —
+        // they must inject AND record on Linux like the media keys,
+        // not silently no-op / drop. XF86 keysyms per XF86keysym.h;
+        // LaunchApplication1/2 are the MyComputer/Calculator keys.
+        for (vk, ks) in [
+            (0xA6, 0x1008FF26), // BrowserBack -> XF86Back
+            (0xA7, 0x1008FF27), // BrowserForward -> XF86Forward
+            (0xA8, 0x1008FF29), // BrowserRefresh -> XF86Refresh
+            (0xA9, 0x1008FF28), // BrowserStop -> XF86Stop
+            (0xAA, 0x1008FF1B), // BrowserSearch -> XF86Search
+            (0xAB, 0x1008FF30), // BrowserFavorites -> XF86Favorites
+            (0xAC, 0x1008FF18), // BrowserHome -> XF86HomePage
+            (0xB4, 0x1008FF19), // LaunchMail -> XF86Mail
+            (0xB5, 0x1008FF32), // SelectMedia -> XF86AudioMedia
+            (0xB6, 0x1008FF33), // LaunchApplication1 -> XF86MyComputer
+            (0xB7, 0x1008FF1D), // LaunchApplication2 -> XF86Calculator
+        ] {
+            assert_eq!(vk_to_keysym(vk), Some(ks), "vk {vk:#x}");
+            assert_eq!(vk_to_key(vk), Some(Key::Other(ks)), "vk {vk:#x}");
+            assert_eq!(keysym_to_vk(ks), Some(vk), "keysym {ks:#x}");
         }
     }
 

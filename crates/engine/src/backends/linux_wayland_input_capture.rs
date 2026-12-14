@@ -1343,6 +1343,18 @@ fn evdev_to_vk(code: u32) -> Option<i32> {
         165 => 0xB1,                             // KEY_PREVIOUSSONG
         166 => 0xB2,                             // KEY_STOPCD
         183..=194 => 0x7C + (code - 183) as i32, // KEY_F13..KEY_F24
+        // Browser/launch keys, aligned with the X11 XF86 table.
+        128 => 0xA9, // KEY_STOP -> BrowserStop
+        140 => 0xB7, // KEY_CALC -> LaunchApplication2
+        155 => 0xB4, // KEY_MAIL -> LaunchMail
+        156 => 0xAB, // KEY_BOOKMARKS -> BrowserFavorites
+        157 => 0xB6, // KEY_COMPUTER -> LaunchApplication1
+        158 => 0xA6, // KEY_BACK -> BrowserBack
+        159 => 0xA7, // KEY_FORWARD -> BrowserForward
+        172 => 0xAC, // KEY_HOMEPAGE -> BrowserHome
+        173 => 0xA8, // KEY_REFRESH -> BrowserRefresh
+        217 => 0xAA, // KEY_SEARCH -> BrowserSearch
+        226 => 0xB5, // KEY_MEDIA -> SelectMedia
         _ => return None,
     })
 }
@@ -1370,6 +1382,19 @@ mod tests {
         assert_eq!(evdev_to_vk(0), None);
         assert_eq!(evdev_to_vk(0x2C0), None); // BTN_* range is not a key
         assert_eq!(evdev_to_vk(94), Some(0xE2)); // KEY_102ND -> VK_OEM_102
+                                                 // Browser/launch keys record as their Windows VKs, aligned
+                                                 // with the X11 keysym table (input-event-codes.h values).
+        assert_eq!(evdev_to_vk(158), Some(0xA6)); // KEY_BACK -> BrowserBack
+        assert_eq!(evdev_to_vk(159), Some(0xA7)); // KEY_FORWARD -> BrowserForward
+        assert_eq!(evdev_to_vk(173), Some(0xA8)); // KEY_REFRESH -> BrowserRefresh
+        assert_eq!(evdev_to_vk(128), Some(0xA9)); // KEY_STOP -> BrowserStop
+        assert_eq!(evdev_to_vk(217), Some(0xAA)); // KEY_SEARCH -> BrowserSearch
+        assert_eq!(evdev_to_vk(156), Some(0xAB)); // KEY_BOOKMARKS -> BrowserFavorites
+        assert_eq!(evdev_to_vk(172), Some(0xAC)); // KEY_HOMEPAGE -> BrowserHome
+        assert_eq!(evdev_to_vk(155), Some(0xB4)); // KEY_MAIL -> LaunchMail
+        assert_eq!(evdev_to_vk(226), Some(0xB5)); // KEY_MEDIA -> SelectMedia
+        assert_eq!(evdev_to_vk(157), Some(0xB6)); // KEY_COMPUTER -> LaunchApplication1
+        assert_eq!(evdev_to_vk(140), Some(0xB7)); // KEY_CALC -> LaunchApplication2
     }
 
     #[test]
