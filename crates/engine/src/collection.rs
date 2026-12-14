@@ -78,6 +78,10 @@ pub fn playback_collection(commands: Vec<SharedCommand>) -> MacroCommandsCollect
     c.set_parser(FileMacroParser::new(|text: &str| {
         crate::mcr::parse_commands(text).unwrap_or_default()
     }));
+    // Headless/CLI surface: the duplicate-LABEL warning goes to stdout
+    // like `HeadlessHost::show_message` (`Console.WriteLine`) instead
+    // of being dropped for want of a handler.
+    c.set_message_handler(|msg| println!("{msg}"));
     for command in commands {
         c.add(command);
     }
@@ -156,6 +160,24 @@ impl MacroCommandsCollection {
         let mut c = MacroCommandsCollection::new();
         c.parser = self.parser.clone();
         c.message_handler = self.message_handler.clone();
+        for command in commands {
+            c.add(command.clone());
+        }
+        c
+    }
+
+    /// [`Self::playback_collection`] with the warning handler attached
+    /// BEFORE the `add`s — the duplicate-LABEL warning fires inside
+    /// `add`, so a handler set on the returned collection afterwards
+    /// would never see it.
+    pub fn playback_collection_with_message_handler(
+        &self,
+        commands: &[SharedCommand],
+        handler: impl Fn(&str) + Send + Sync + 'static,
+    ) -> MacroCommandsCollection {
+        let mut c = MacroCommandsCollection::new();
+        c.parser = self.parser.clone();
+        c.set_message_handler(handler);
         for command in commands {
             c.add(command.clone());
         }

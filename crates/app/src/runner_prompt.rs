@@ -5,6 +5,7 @@
 //! | Engine call            | C# surface                                          |
 //! |------------------------|-----------------------------------------------------|
 //! | `show_message_blocking`| `TopMostMessageBox(text, owner, "Message", OK, icon 64)` — `MESSAGE BOX` |
+//! | `show_message`         | same modal OK — engine error reports |
 //! | `confirm_yes_no`       | `TopMostMessageBox(text, owner, "Question", YesNo, icon 32)` — `IF MESSAGE` |
 //! | `prompt_int`           | `PromptForm` Integer mode — `REPEAT` prompt-for-count |
 //! | `prompt_string`        | `PromptForm` String/StringMultiLine — `SET CLIPBOARD` |
@@ -179,8 +180,13 @@ impl eng::PlaybackHost for RunnerPlaybackHost {
         self.inner.resume_play_wait_for_user();
     }
 
+    /// Engine error reports (`Error executing command ...`, invalid
+    /// IF/REPEAT conditions) — same modal OK dialog as
+    /// `show_message_blocking` when a prompt UI is attached. Printing
+    /// to stdout (the old behaviour) left a compiled exe's user with
+    /// no visible error: the strip is the only surface they see.
     fn show_message(&self, text: &str) {
-        self.inner.show_message(text);
+        self.show_message_blocking(text);
     }
 
     fn show_message_captioned(&self, text: &str, caption: &str) {
@@ -790,6 +796,30 @@ mod tests {
             _ => panic!("expected PromptInt"),
         }
         assert_eq!(worker.join().unwrap(), 42);
+    }
+
+    /// Engine error reports (`show_message`) must reach the prompt UI
+    /// like the captioned/blocking variants — printing to stdout
+    /// leaves a compiled exe's user with no visible error at all.
+    #[test]
+    fn show_message_reaches_ui_side_and_blocks() {
+        let (tx, rx) = mpsc::channel::<RunnerPromptRequest>();
+        let host = RunnerPlaybackHost::new(tx);
+        let worker = std::thread::spawn(move || {
+            eng::PlaybackHost::show_message(&host, "Error executing command 'X'")
+        });
+        let req = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("show_message never reached the prompt UI");
+        match req {
+            RunnerPromptRequest::MessageOk { text, reply } => {
+                assert!(text.contains("Error executing command"));
+                assert!(!worker.is_finished(), "worker did not block");
+                let _ = reply.send(PromptReply::Ok);
+            }
+            _ => panic!("expected MessageOk"),
+        }
+        worker.join().unwrap();
     }
 
     /// `answer_for` clamps like the specified NumericUpDown (0..=100000) and

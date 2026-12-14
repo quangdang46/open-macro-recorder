@@ -330,8 +330,20 @@ impl PlaybackHost for AppPlaybackHost {
         }
     }
 
+    /// Engine error reports (`Error executing command ...`, invalid
+    /// IF/REPEAT conditions) arrive here. The dialog the shell shows
+    /// for them is modal, so the worker blocks until it is dismissed
+    /// — like `show_message_blocking` — instead of injecting input
+    /// behind the error box, queueing one box per REPEAT iteration,
+    /// or letting a scheduled `/a /c` run autoclose before the error
+    /// is read. A dropped queue (app exiting) releases the worker.
     fn show_message(&self, text: &str) {
-        self.push(UiRequest::ShowMessage(text.to_string()));
+        let (tx, rx) = mpsc::channel();
+        self.push(UiRequest::ShowMessageModal {
+            text: text.to_string(),
+            reply: tx,
+        });
+        let _ = rx.recv();
     }
 
     fn show_message_captioned(&self, text: &str, caption: &str) {
@@ -2017,22 +2029,25 @@ impl Inner {
         // a fresh collection that `Add`s each sliced command, inlining PLAY
         // MACRO children with `#ext` suffixes. The document collection keeps
         // PLAY MACRO as one row — expansion happens here, per play.
-        let mut playback = self.with_collection(|c| c.playback_collection(&commands));
         // `MacroCommandsCollection.ShowMessage` fires ONLY inside the
         // playback collection (`Add` -> duplicate LABEL warning) — the
         // document `_commands` list never warns. Route through the UI
-        // request queue like the other playback dialogs.
-        {
-            let weak_inner = self.weak();
-            playback.set_message_handler(move |msg| {
+        // request queue like the other playback dialogs. The handler
+        // must be attached BEFORE the playback collection's adds:
+        // setting it on the built collection afterwards (the old code)
+        // meant the warning fired into a handler-less collection and
+        // was silently dropped.
+        let weak_inner = self.weak();
+        let playback = self.with_collection(|c| {
+            c.playback_collection_with_message_handler(&commands, move |msg| {
                 if let Some(inner) = weak_inner.upgrade() {
                     lock(&inner.ui_requests).push(UiRequest::ShowMessageTitled {
                         text: msg.to_string(),
                         title: "Warning".to_string(),
                     });
                 }
-            });
-        }
+            })
+        });
         engine.load_collection(&playback);
 
         // Unique id for this run — the shell's finish dedup keys on it
@@ -3897,14 +3912,75 @@ mod tests {
         let host_impl = AppPlaybackHost {
             inner: app.inner.weak(),
         };
-        host_impl.show_message("hello");
+        host_impl.show_message_captioned("hello", "Macro Recorder");
         let reqs = app.take_ui_requests();
         assert_eq!(reqs.len(), 1);
         match &reqs[0] {
-            UiRequest::ShowMessage(t) => assert_eq!(t, "hello"),
+            UiRequest::ShowMessageTitled { text, title } => {
+                assert_eq!(text, "hello");
+                assert_eq!(title, "Macro Recorder");
+            }
             _ => panic!("wrong request"),
         }
         assert!(app.take_ui_requests().is_empty());
+    }
+
+    #[test]
+    fn duplicate_label_warning_reaches_ui_on_play() {
+        // The duplicate-LABEL warning fires inside the playback
+        // collection's `add` — the handler must be attached BEFORE
+        // those adds, or the warning is silently dropped and GOTO
+        // silently targets the first label.
+        use openrecorder_engine::commands::flow::LabelCommand;
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(shared(LabelCommand {
+                label_name: "x".to_string(),
+            }));
+            c.add(shared(LabelCommand {
+                label_name: "x".to_string(),
+            }));
+        });
+        let _ = app.take_ui_requests();
+        app.play_all();
+        assert!(wait_for(|| app.playback_state().finished));
+        let reqs = app.take_ui_requests();
+        assert!(
+            reqs.iter().any(|r| matches!(
+                r,
+                UiRequest::ShowMessageTitled { text, title }
+                    if title == "Warning" && text.contains("Multiple LABELS")
+            )),
+            "duplicate-LABEL warning never reached the UI ({} requests)",
+            reqs.len()
+        );
+    }
+
+    #[test]
+    fn show_message_blocks_worker_until_dismissed() {
+        // Engine error reports go through `show_message`: the dialog
+        // is modal (dialog_shell), so the worker must wait for the
+        // dismissal — otherwise the macro keeps injecting behind the
+        // error box, a REPEAT queues one box per iteration, and a
+        // scheduled /a /c run can autoclose before it is read.
+        let (app, _host) = test_app();
+        let host_impl = AppPlaybackHost {
+            inner: app.inner.weak(),
+        };
+        let handle = std::thread::spawn(move || host_impl.show_message("boom"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reply = loop {
+            let reqs = app.take_ui_requests();
+            if let Some(UiRequest::ShowMessageModal { text, reply }) = reqs.into_iter().next() {
+                assert_eq!(text, "boom");
+                break reply;
+            }
+            assert!(Instant::now() < deadline, "no modal request queued");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(!handle.is_finished(), "worker did not block on the dialog");
+        let _ = reply.send(());
+        handle.join().unwrap();
     }
 
     #[test]

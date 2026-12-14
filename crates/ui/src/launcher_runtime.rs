@@ -333,8 +333,18 @@ impl PlaybackHost for LauncherPlaybackHost {
         }
     }
 
+    /// Engine error reports — modal like the recorder's
+    /// `AppPlaybackHost::show_message`: the worker blocks until the
+    /// error box is dismissed instead of injecting behind it or
+    /// queueing one box per REPEAT iteration. A dropped queue
+    /// (launcher exiting) releases the worker.
     fn show_message(&self, text: &str) {
-        self.push(UiRequest::ShowMessage(text.to_string()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.push(UiRequest::ShowMessageModal {
+            text: text.to_string(),
+            reply: tx,
+        });
+        let _ = rx.recv();
     }
 
     fn show_message_captioned(&self, text: &str, caption: &str) {
