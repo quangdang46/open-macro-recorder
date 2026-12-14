@@ -97,6 +97,11 @@ struct LauncherState {
     selection: BTreeSet<usize>,
     /// Shift-range anchor (entry index), `ListView` anchor item.
     anchor: Option<usize>,
+    /// Selection/anchor snapshot taken on empty-area mouse-down for a
+    /// possible marquee (selection-rectangle) drag: Ctrl-marquee
+    /// unions against it and Escape restores it. Taken BEFORE the
+    /// plain-click sentinel (`selection-changed(-1)`) clears it.
+    marquee_snapshot: Option<(BTreeSet<usize>, Option<usize>)>,
     /// Store indices whose `MacroHotkey` survived `btnDelete_Click` but
     /// whose `ListViewItem` was removed — the sorted-delete orphan.
     /// `HotkeyCollection.RemoveAt(val.Index)` removes the store entry
@@ -141,6 +146,7 @@ impl LauncherState {
             dialog_open: false,
             selection: BTreeSet::new(),
             anchor: None,
+            marquee_snapshot: None,
             hidden: BTreeSet::new(),
             ghosts: Vec::new(),
             last_signature: (len, playing),
@@ -891,6 +897,42 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         });
     }
     {
+        // Marquee (selection rectangle) from the empty client area —
+        // comctl32 ListView default, mirroring the recorder's command
+        // list. `marquee-started` snapshots before the plain-click
+        // sentinel clears; Escape/pointer-cancel restores.
+        let state = Rc::clone(&state);
+        window.on_marquee_started(move || {
+            guard_ui_action(|| marquee_started(&state));
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let state = Rc::clone(&state);
+        window.on_marquee_changed(move |first, last, additive| {
+            guard_ui_action(|| {
+                let Some(win) = weak.upgrade() else { return };
+                marquee_changed(&state, &win, first, last, additive);
+            });
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        window.on_marquee_finished(move || {
+            guard_ui_action(|| marquee_finished(&state));
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let state = Rc::clone(&state);
+        window.on_marquee_cancelled(move || {
+            guard_ui_action(|| {
+                let Some(win) = weak.upgrade() else { return };
+                marquee_cancelled(&state, &win);
+            });
+        });
+    }
+    {
         let weak = window.as_weak();
         let state = Rc::clone(&state);
         window.on_row_toggled(move |row, enabled| {
@@ -1490,6 +1532,92 @@ fn click_selection(
         (selection, anchor)
     } else {
         (BTreeSet::from([idx]), Some(idx))
+    }
+}
+
+/// Pure marquee-selection transition — comctl32 ListView selection
+/// rectangle dragged from the empty client area (same semantics as
+/// the recorder's `command_list::marquee_selection`, but the launcher
+/// selection stores ENTRY ids, so the intersected VIEW rows
+/// `first..=last` (`-1/-1` = none) map through `view_order` — sorted
+/// views and ghost rows included). Plain marquee replaces the
+/// selection; `additive` (Ctrl/Shift at mouse-down) unions with the
+/// pre-drag `base` snapshot. Anchor follows the first intersected
+/// row, or falls back to the snapshot (additive) / none (plain) when
+/// the rectangle intersects nothing.
+fn marquee_selection(
+    view_order: &[usize],
+    base: &BTreeSet<usize>,
+    base_anchor: Option<usize>,
+    first: i32,
+    last: i32,
+    additive: bool,
+) -> (BTreeSet<usize>, Option<usize>) {
+    let range: Vec<usize> = if first >= 0 && last >= first && !view_order.is_empty() {
+        let lo = (first as usize).min(view_order.len() - 1);
+        let hi = (last as usize).min(view_order.len() - 1);
+        view_order[lo..=hi].to_vec()
+    } else {
+        Vec::new()
+    };
+    let anchor = range
+        .first()
+        .copied()
+        .or(if additive { base_anchor } else { None });
+    let mut selection = if additive {
+        base.clone()
+    } else {
+        BTreeSet::new()
+    };
+    selection.extend(range);
+    (selection, anchor)
+}
+
+/// Empty-area mouse-down — snapshot for a possible marquee drag.
+/// Fires BEFORE the plain-click sentinel clears the selection.
+fn marquee_started(state: &Rc<RefCell<LauncherState>>) {
+    let mut st = state.borrow_mut();
+    st.marquee_snapshot = if st.dialog_open {
+        None
+    } else {
+        Some((st.selection.clone(), st.anchor))
+    };
+}
+
+/// Marquee rectangle now intersects view rows `first..=last`.
+fn marquee_changed(
+    state: &Rc<RefCell<LauncherState>>,
+    window: &LauncherWindow,
+    first: i32,
+    last: i32,
+    additive: bool,
+) {
+    let mut st = state.borrow_mut();
+    if st.dialog_open {
+        return;
+    }
+    let Some((base, base_anchor)) = st.marquee_snapshot.clone() else {
+        return;
+    };
+    let (selection, anchor) =
+        marquee_selection(&st.view_order, &base, base_anchor, first, last, additive);
+    st.selection = selection;
+    st.anchor = anchor;
+    st.refresh_rows(window);
+}
+
+/// Marquee released — keep the live selection, drop the snapshot.
+fn marquee_finished(state: &Rc<RefCell<LauncherState>>) {
+    state.borrow_mut().marquee_snapshot = None;
+}
+
+/// Escape / pointer-cancel mid-marquee — restore the snapshot.
+fn marquee_cancelled(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
+    let mut st = state.borrow_mut();
+    if let Some((selection, anchor)) = st.marquee_snapshot.take() {
+        st.selection = selection;
+        st.anchor = anchor;
+        st.refresh_rows(window);
     }
 }
 
@@ -2429,7 +2557,7 @@ fn set_dock_icon() {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_delete_remap, click_selection, minimize_to_tray_action,
+        apply_delete_remap, click_selection, marquee_selection, minimize_to_tray_action,
         recover_edit_dialog_open_failure, row_entry, should_exit_after_save, sorted_row_order,
         type_ahead_active, HotkeyEntry, LauncherState, MinimizeToTrayAction,
     };
@@ -2715,6 +2843,44 @@ mod tests {
         let (sel, anchor) = click_selection(&view_order, &selection, Some(2), 0, true, false);
         assert_eq!(sel, BTreeSet::from([0]));
         assert_eq!(anchor, Some(2));
+    }
+
+    /// Marquee (selection rectangle) drag from the empty client area —
+    /// comctl32 ListView default, same as the recorder's command list.
+    /// The rectangle reports VIEW rows; the selection stores entry ids,
+    /// so a sorted view (and ghost rows) must map through `view_order`.
+    /// Plain replaces, Ctrl/Shift unions with the pre-drag snapshot,
+    /// an empty rectangle clears (plain) / keeps (additive).
+    #[test]
+    fn marquee_selection_maps_view_rows_to_entry_ids() {
+        // Sorted view: rows show entries [2, 0, 1]; pre-drag selection
+        // is entry 2 (row 0), anchor entry 2.
+        let view_order = vec![2, 0, 1];
+        let base = BTreeSet::from([2]);
+        // Plain marquee over rows 1..=2 replaces with entries {0, 1},
+        // anchor = first intersected row's entry.
+        let (sel, anchor) = marquee_selection(&view_order, &base, Some(2), 1, 2, false);
+        assert_eq!(sel, BTreeSet::from([0, 1]));
+        assert_eq!(anchor, Some(0));
+        // Ctrl marquee unions with the snapshot instead.
+        let (sel, anchor) = marquee_selection(&view_order, &base, Some(2), 1, 2, true);
+        assert_eq!(sel, BTreeSet::from([0, 1, 2]));
+        assert_eq!(anchor, Some(0));
+        // Empty rectangle: plain clears + drops anchor, additive keeps
+        // the snapshot untouched (Escape restore relies on the same
+        // snapshot in the handler).
+        let (sel, anchor) = marquee_selection(&view_order, &base, Some(2), -1, -1, false);
+        assert!(sel.is_empty());
+        assert_eq!(anchor, None);
+        let (sel, anchor) = marquee_selection(&view_order, &base, Some(2), -1, -1, true);
+        assert_eq!(sel, base);
+        assert_eq!(anchor, Some(2));
+        // Out-of-range bounds clamp to the view; ghost ids pass through.
+        let ghost = GHOST_ROW_ID_BASE + 0;
+        let view_order = vec![0, ghost];
+        let (sel, anchor) = marquee_selection(&view_order, &BTreeSet::new(), None, 0, 99, false);
+        assert_eq!(sel, BTreeSet::from([0, ghost]));
+        assert_eq!(anchor, Some(0));
     }
 
     /// Save-on-exit failure must not silently quit and drop every
