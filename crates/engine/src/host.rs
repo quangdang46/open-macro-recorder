@@ -430,6 +430,17 @@ pub trait PlatformHost: Send + Sync {
 pub trait PlaybackHost: Send {
     fn is_stopped(&self) -> bool;
     fn pause_playback(&mut self);
+    /// `PAUSE PLAYBACK` dispatch: returns `true` when the host already
+    /// satisfied the pause itself (e.g. a terminal host that blocked
+    /// until the user pressed Enter to resume), so the engine must NOT
+    /// also park in its paused state — nobody would resume it. The
+    /// default delegates to `pause_playback` and reports `false`:
+    /// GUI/runner hosts pause the engine (directly or via the proxy)
+    /// and their strip/hotkey resumes it.
+    fn pause_playback_handled(&mut self) -> bool {
+        self.pause_playback();
+        false
+    }
     fn resume_playback(&mut self);
     fn stop_playback(&mut self);
     fn pause_play_wait_for_user(&mut self);

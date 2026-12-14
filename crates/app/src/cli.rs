@@ -236,10 +236,19 @@ pub fn run_headless_playback(
     engine.load_collection(&collection);
 
     let (tx, rx) = mpsc::channel::<isize>();
-    engine.add_event_handler(move |event| {
-        if let eng::PlaybackEvent::Finished { last_cmd_played } = event {
+    engine.add_event_handler(move |event| match event {
+        eng::PlaybackEvent::Finished { last_cmd_played } => {
             let _ = tx.send(last_cmd_played);
         }
+        // A headless run has no strip to show the status on: without
+        // this, a pause (hotkey / pause-on-mouse / PAUSE PLAYBACK with
+        // no terminal to answer its Enter prompt) or a WAIT FOR USER
+        // looks like a silent hang in the terminal/scheduler log. The
+        // status text itself names the resume/abort hotkeys.
+        eng::PlaybackEvent::StatusChanged(status) if headless_status_is_notice(&status) => {
+            eprintln!("openrecorder: {status}");
+        }
+        _ => {}
     });
     engine.start();
     // The engine always emits Finished (finish or abort); a disconnected
@@ -254,6 +263,14 @@ pub fn run_headless_playback(
             last_cmd_played: 0,
         },
     }
+}
+
+/// Statuses a headless run must surface on stderr (see
+/// `run_headless_playback`): the two states where playback blocks
+/// indefinitely waiting for the user. Playing/finished statuses stay
+/// silent, matching the old headless output.
+fn headless_status_is_notice(status: &str) -> bool {
+    status.starts_with("Paused.") || status.starts_with("Waiting for user")
 }
 
 /// `--play` on already-parsed command text: strict `ReadCommandsFromFile`
@@ -652,6 +669,20 @@ mod tests {
     }
 
     // ---------- headless --play ----------
+
+    #[test]
+    fn headless_status_notice_covers_blocking_states_only() {
+        // Paused / waiting-for-user block indefinitely with no strip
+        // to show it — those surface on stderr. Playing stays silent.
+        assert!(headless_status_is_notice(
+            "Paused. Ctrl+P to resume, Ctrl+Q to abort"
+        ));
+        assert!(headless_status_is_notice("Waiting for user..."));
+        assert!(!headless_status_is_notice(
+            "Playing... Ctrl+Q to abort, Ctrl+P to pause"
+        ));
+        assert!(!headless_status_is_notice("Stopped."));
+    }
 
     #[test]
     fn headless_runs_commands_to_finished() {

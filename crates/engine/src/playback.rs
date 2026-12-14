@@ -145,18 +145,22 @@ impl PlaybackHost for PlaybackProxy<'_> {
             || self.engine_stopped.load(Ordering::SeqCst)
     }
     fn pause_playback(&mut self) {
-        self.inner
+        let handled = self
+            .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .pause_playback();
+            .pause_playback_handled();
         // UI/launcher hosts implement `pause_playback` as
         // `engine.pause()`; headless hosts (compiled runner, `--play`,
         // scheduler) leave it a no-op, so PAUSE PLAYBACK silently ran
         // straight through there — the runner strip never popped back
         // on pause either, since it polls `engine.is_paused()`. Pause
         // engine-side too, like `stop_playback` below, unless the host
-        // already did (avoids a duplicate Paused status emit).
-        if !self.shared.is_paused.load(Ordering::SeqCst) {
+        // already did (avoids a duplicate Paused status emit) or the
+        // host satisfied the pause itself (`handled` — a terminal
+        // `--play` host blocks until Enter, then playback continues;
+        // parking paused after that would hang with no resume surface).
+        if !handled && !self.shared.is_paused.load(Ordering::SeqCst) {
             self.shared.pause();
         }
     }
@@ -2369,6 +2373,9 @@ mod tests {
         /// `start()` post-`time_begin_period` unwind path.
         panic_on_hotkey_register: Arc<AtomicBool>,
         confirm: Arc<AtomicBool>,
+        /// When set, `pause_playback_handled` reports the pause
+        /// satisfied by the host (terminal Enter prompt analogue).
+        pause_handled: Arc<AtomicBool>,
         hotkeys: HotkeyHandlers,
         hotkey_epoch: Arc<AtomicU64>,
         watches: WatchHandlers,
@@ -2393,6 +2400,7 @@ mod tests {
                 hotkey_ok: Arc::new(AtomicBool::new(true)),
                 panic_on_hotkey_register: Arc::new(AtomicBool::new(false)),
                 confirm: Arc::new(AtomicBool::new(false)),
+                pause_handled: Arc::new(AtomicBool::new(false)),
                 hotkeys: Arc::new(Mutex::new(Vec::new())),
                 hotkey_epoch: Arc::new(AtomicU64::new(0)),
                 watches: Arc::new(Mutex::new(Vec::new())),
@@ -2578,6 +2586,10 @@ mod tests {
         }
         fn pause_playback(&mut self) {
             self.rec("pb:pause_playback".into());
+        }
+        fn pause_playback_handled(&mut self) -> bool {
+            self.rec("pb:pause_playback_handled".into());
+            self.pause_handled.load(Ordering::SeqCst)
         }
         fn resume_playback(&mut self) {
             self.rec("pb:resume_playback".into());
@@ -2905,6 +2917,28 @@ mod tests {
             || f.engine.is_stopped() && !f.engine.worker_alive(),
             3000
         ));
+        assert!(f.host.has_call("send_key:66:KeyDown"));
+        assert_eq!(finished_events(&f.events).len(), 1);
+    }
+
+    #[test]
+    fn pause_playback_handled_by_host_does_not_park_engine() {
+        // Terminal `--play`: the host blocks on Enter inside
+        // `pause_playback_handled` and reports the pause satisfied.
+        // The engine must then continue to the next command instead of
+        // also parking paused — there is no strip to resume it, so
+        // parking hung the run silently forever.
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![kb(65), sc(PausePlaybackCommand), kb(66)]);
+        f.host.pause_handled.store(true, Ordering::SeqCst);
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert!(!f.engine.is_paused());
+        assert!(f.host.has_call("pb:pause_playback_handled"));
         assert!(f.host.has_call("send_key:66:KeyDown"));
         assert_eq!(finished_events(&f.events).len(), 1);
     }

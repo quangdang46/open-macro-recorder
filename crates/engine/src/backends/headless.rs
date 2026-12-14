@@ -110,14 +110,17 @@ fn terminal_stdin() -> bool {
     std::io::stdin().is_terminal()
 }
 
-/// Print `prompt` to stdout, flush, and read one line from `stdin`.
-/// Returns `None` on EOF / read error — the caller falls back to the
+/// Print `prompt` to stderr, flush, and read one line from `stdin`.
+/// Stderr, not stdout: the prompt blocks playback, so it must stay
+/// visible when stdout is redirected to a log (the MESSAGE BOX text
+/// itself keeps the `Console.WriteLine` stdout parity). Returns
+/// `None` on EOF / read error — the caller falls back to the
 /// empty answer, exactly like a dismissed dialog. `stdin` is injected
 /// (like `openrecorder-compile`'s `confirm_overwrite`) so tests can
 /// drive the prompts without a terminal.
 fn read_prompt_line(prompt: &str, stdin: &mut dyn BufRead) -> Option<String> {
-    print!("{prompt}");
-    let _ = std::io::stdout().flush();
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
     let mut line = String::new();
     match stdin.read_line(&mut line) {
         Ok(0) | Err(_) => None,
@@ -131,6 +134,16 @@ fn read_prompt_line(prompt: &str, stdin: &mut dyn BufRead) -> Option<String> {
             Some(line)
         }
     }
+}
+
+/// Terminal `PAUSE PLAYBACK`: block until Enter (or EOF, like a
+/// dismissed dialog) and report the pause satisfied, so the engine
+/// does not also park paused — a `--play` run has no strip to resume
+/// from, and without this the command hung silently forever in a
+/// terminal (Enter presses went nowhere). Injected `stdin` for tests.
+fn pause_until_enter(stdin: &mut dyn BufRead) -> bool {
+    let _ = read_prompt_line("[Playback paused — press Enter to resume] ", stdin);
+    true
 }
 
 /// Yes iff the answer is `y` / `yes` (case-insensitive, whitespace
@@ -646,6 +659,20 @@ impl PlaybackHost for HeadlessHost {
     // `pause_playback` / `resume_playback` / `pause_play_wait_for_user`
     // / `resume_play_wait_for_user` stay trait-default no-ops.
     fn pause_playback(&mut self) {}
+
+    /// On a terminal, `PAUSE PLAYBACK` waits for Enter here (the
+    /// modal-dialog analogue, like MESSAGE BOX above) and playback
+    /// then continues. Without a terminal nobody can answer, so
+    /// report unhandled: the engine parks paused and the playback
+    /// hotkey (registered on a desktop) resumes it.
+    fn pause_playback_handled(&mut self) -> bool {
+        if !terminal_stdin() {
+            return false;
+        }
+        let stdin = std::io::stdin();
+        let mut lock = stdin.lock();
+        pause_until_enter(&mut lock)
+    }
     fn resume_playback(&mut self) {}
     fn pause_play_wait_for_user(&mut self) {}
     fn resume_play_wait_for_user(&mut self) {}
@@ -710,6 +737,20 @@ mod tests {
         assert!(!parse_yes_no("no"));
         assert!(!parse_yes_no("maybe"));
         assert!(!parse_yes_no("yep"));
+    }
+
+    /// Regression: `PAUSE PLAYBACK` in a terminal `--play` run hung
+    /// silently forever — no prompt, Enter presses went nowhere, and
+    /// only the desktop pause hotkey could resume. The terminal host
+    /// now blocks on Enter itself and reports the pause satisfied.
+    #[test]
+    fn pause_until_enter_consumes_a_line_and_reports_handled() {
+        let mut input: &[u8] = b"\nrest";
+        assert!(pause_until_enter(&mut input));
+        assert_eq!(input, b"rest", "exactly one line is consumed");
+        // EOF (Ctrl+D) dismisses like a closed dialog, never wedges.
+        let mut empty: &[u8] = b"";
+        assert!(pause_until_enter(&mut empty));
     }
 
     #[test]

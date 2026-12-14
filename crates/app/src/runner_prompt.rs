@@ -164,6 +164,14 @@ impl eng::PlaybackHost for RunnerPlaybackHost {
         self.inner.pause_playback();
     }
 
+    /// The runner strip is the pause/resume surface (`PausePlayback`
+    /// forces it visible even with `hideplaybox=1`), so never delegate
+    /// to the inner headless host's terminal Enter prompt — report
+    /// unhandled and let the engine park paused for the strip/hotkey.
+    fn pause_playback_handled(&mut self) -> bool {
+        false
+    }
+
     fn resume_playback(&mut self) {
         self.inner.resume_playback();
     }
@@ -752,7 +760,10 @@ mod tests {
     /// MESSAGE BOX, false for IF MESSAGE, "" / default for prompts.
     #[test]
     fn headless_fallback_matches_bare_headless_host() {
-        let host = RunnerPlaybackHost::headless();
+        let mut host = RunnerPlaybackHost::headless();
+        // The strip owns PAUSE PLAYBACK in the runner: the inner
+        // headless host's terminal Enter prompt must never fire here.
+        assert!(!eng::PlaybackHost::pause_playback_handled(&mut host));
         assert!(!eng::PlaybackHost::confirm_yes_no(&host, "q?"));
         assert_eq!(eng::PlaybackHost::prompt_string(&host, "t", true), "");
         assert_eq!(eng::PlaybackHost::prompt_int(&host, "t", 7), 7);
