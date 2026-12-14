@@ -233,7 +233,40 @@ impl PlaybackHost for ShellPlaybackHost {
 /// Copy the document collection into the [`RecorderApp`] collection —
 /// moved here from `main.rs` so dialog callbacks can re-sync after
 /// insert/edit/record mutations.
+///
+/// EXCEPT during a Replace recording: insert dialogs and the bulk
+/// prompts never suspend the main hotkeys (parity), so RECORD can
+/// start a Replace session while one is open — the recorder
+/// collection is cleared at start (`Items.Clear()`) but the document
+/// still holds the pre-record macro, and copying it back (dialog
+/// OK/Cancel close, bulk-prompt OK, or a main-window callback syncing
+/// after an action the transport guard refused) would resurrect the
+/// old macro under the new recording (Replace silently becomes
+/// append, undo index wrong). The document adopt at finish
+/// overwrites the stale document with the merged collection — the
+/// same fate the stale rows meet in C#, where `Record` clears the
+/// one shared `Items` list. Append/InsertAtCursor sessions mirror
+/// the document, so their sync still lands (the edited row joins
+/// the merge base). Mid-record `LoadFile` is the one deliberate
+/// exception — it repopulates the merge base through
+/// [`sync_recorder_collection_after_load`].
 pub fn sync_recorder_collection(state: &Rc<RefCell<AppState>>, recorder: &RecorderApp) {
+    if recorder.recording_mode() == Some(eng::RecordMergeMode::Replace) {
+        return;
+    }
+    sync_recorder_collection_after_load(state, recorder);
+}
+
+/// Unguarded document→recorder sync for `LoadFile` paths only
+/// (open/import picker, welcome recent, second-instance forward,
+/// file-watch reload): a load during a Replace recording
+/// repopulates the merge base, and the finish merge appends the
+/// recorded commands after the loaded rows. Every other caller
+/// must use [`sync_recorder_collection`].
+pub fn sync_recorder_collection_after_load(
+    state: &Rc<RefCell<AppState>>,
+    recorder: &RecorderApp,
+) {
     let commands: Vec<SharedCommand> = state.borrow().collection().commands().to_vec();
     recorder.with_collection_mut(|c| {
         c.clear();
@@ -262,32 +295,6 @@ fn sync_settings(ctx: &ShellCtx) {
     }
 }
 
-/// Edit-dialog close sync: mirror the document into the recorder
-/// collection (see [`post_edit_dialog`]) — EXCEPT during a Replace
-/// recording. Insert dialogs never suspend the main hotkeys
-/// (parity), so RECORD can start a Replace session while one is
-/// open: the recorder collection is cleared at start (`Items.Clear()`)
-/// but the document still holds the pre-record macro, and copying
-/// it back on dialog OK/Cancel would resurrect the old macro under
-/// the new recording (Replace silently becomes append, undo index
-/// wrong). The document adopt at finish overwrites the stale
-/// document with the merged collection, pending insert row
-/// included — the same fate the row meets in C#, where `Record`
-/// clears the one shared `Items` list. Append/InsertAtCursor
-/// sessions mirror the document, so their sync still lands (the
-/// inserted row joins the merge base). Mid-record `LoadFile`
-/// (W9-N1) does not come through here — it syncs directly and
-/// still repopulates the merge base.
-fn sync_recorder_collection_after_edit_dialog(
-    state: &Rc<RefCell<AppState>>,
-    recorder: &RecorderApp,
-) {
-    if recorder.recording_mode() == Some(eng::RecordMergeMode::Replace) {
-        return;
-    }
-    sync_recorder_collection(state, recorder);
-}
-
 /// Post-dialog bookkeeping shared by every edit outcome: mirror the
 /// collection into the recorder and request a window refresh.
 fn post_dialog(ctx: &ShellCtx) {
@@ -297,15 +304,22 @@ fn post_dialog(ctx: &ShellCtx) {
 /// [`post_dialog`] for edit/insert dialog closes (`finish_edit` /
 /// `finish_edit3`) and the menu-outcome panic recovery.
 fn post_edit_dialog(ctx: &ShellCtx) {
+    post_dialog_inner(ctx, false);
+}
+
+/// [`post_dialog`] after a `LoadFile` (open/import picker, welcome
+/// recent) — the load repopulates the merge base even mid-Replace
+/// recording, see [`sync_recorder_collection_after_load`].
+fn post_dialog_after_load(ctx: &ShellCtx) {
     post_dialog_inner(ctx, true);
 }
 
-fn post_dialog_inner(ctx: &ShellCtx, edit_dialog: bool) {
+fn post_dialog_inner(ctx: &ShellCtx, after_load: bool) {
     // `WinApi.ShowMacroRecorder` on `FormClosing` — any edit-dialog
     // close restores a main window hidden by F3 or a capture picker.
     ctx.recorder.set_dialog_main_hidden(false);
-    if edit_dialog {
-        sync_recorder_collection_after_edit_dialog(&ctx.state, &ctx.recorder);
+    if after_load {
+        sync_recorder_collection_after_load(&ctx.state, &ctx.recorder);
     } else {
         sync_recorder_collection(&ctx.state, &ctx.recorder);
     }
@@ -3892,7 +3906,7 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
                     return;
                 }
                 match ctx2.state.borrow_mut().open_file(&path) {
-                    FileOutcome::Loaded { .. } => post_dialog(&ctx2),
+                    FileOutcome::Loaded { .. } => post_dialog_after_load(&ctx2),
                     FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                         // Same error surface as the recent-menu open.
                         openrecorder_engine::err_line!("openrecorder: cannot load {path}: {e}");
@@ -4887,7 +4901,7 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             if let Some(name) = pick_utf8_path(pick_open_file, report_non_utf8_picked_path) {
                 let outcome = ctx.state.borrow_mut().open_file(&name);
                 match outcome {
-                    FileOutcome::Loaded { .. } => post_dialog(ctx),
+                    FileOutcome::Loaded { .. } => post_dialog_after_load(ctx),
                     FileOutcome::NotFound => ctx.refresh.set(true),
                     FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                         // `ReadCommandsFromFile`/`File.ReadLines`
@@ -4941,7 +4955,7 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             if let Some(name) = pick_utf8_path(pick_open_file, report_non_utf8_picked_path) {
                 let outcome = ctx.state.borrow_mut().import_file(&name);
                 match outcome {
-                    FileOutcome::Loaded { .. } => post_dialog(ctx),
+                    FileOutcome::Loaded { .. } => post_dialog_after_load(ctx),
                     FileOutcome::NotFound => ctx.refresh.set(true),
                     FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                         openrecorder_engine::err_line!("openrecorder: cannot import {name}: {e}");
@@ -5854,7 +5868,7 @@ mod tests {
 
         // Dialog OK/Cancel close: must NOT resurrect the old macro
         // into the live Replace session.
-        sync_recorder_collection_after_edit_dialog(&state, &app);
+        sync_recorder_collection(&state, &app);
         assert_eq!(app.command_count(), 0, "stale document overwrote Replace");
 
         app.record_key_event(0x41, KeyboardEventType::KeyDown);
@@ -5873,15 +5887,80 @@ mod tests {
             crate::record_play::RecordStartOutcome::Started
         );
         state.borrow_mut().collection_mut().add(delay(3));
-        sync_recorder_collection_after_edit_dialog(&state, &app);
+        sync_recorder_collection(&state, &app);
         assert_eq!(app.command_count(), 3);
         app.record_stop_from_strip();
         assert_eq!(app.command_count(), 3);
 
         // Control: idle — plain sync, unchanged dialog flow.
         let app = recorder();
-        sync_recorder_collection_after_edit_dialog(&state, &app);
+        sync_recorder_collection(&state, &app);
         assert_eq!(app.command_count(), 3);
+    }
+
+    /// Same resurrection class via the bulk-timeouts prompt: it does
+    /// not suspend the main hotkeys either, so RECORD (Replace) can
+    /// start while it is open, and its OK path applied the bulk edit
+    /// then ran the plain `post_dialog` sync — copying the stale
+    /// pre-record document back over the cleared recorder collection
+    /// (Replace silently became append). The main-window callbacks
+    /// sync unconditionally after even a refused action, so the
+    /// guard belongs in the shared sync itself; only `LoadFile`
+    /// paths may repopulate the merge base mid-recording.
+    #[test]
+    fn bulk_ok_sync_during_replace_recording_keeps_cleared_collection() {
+        use crate::edit_flow::DelayResetMode;
+        use openrecorder_engine::backends::MockHost;
+        use openrecorder_engine::commands::input::DelayCommand;
+        use openrecorder_engine::host::PlatformHost;
+        use openrecorder_engine::KeyboardEventType;
+        use std::sync::Mutex;
+
+        fn delay(ms: i32) -> SharedCommand {
+            Arc::new(Mutex::new(DelayCommand {
+                pause_in_milliseconds: ms,
+                randomize: false,
+                randomize_milliseconds: 0,
+            }))
+        }
+        let mut host = MockHost::new();
+        host.hotkey_registration_ok = true;
+        host.watch_supported = true;
+        let host: Arc<dyn PlatformHost> = Arc::new(host);
+        let app = RecorderApp::with_host(host, eng::Settings::default());
+
+        // Document + recorder hold the old macro; bulk prompt open
+        // over a full selection.
+        let state = Rc::new(RefCell::new(AppState::new()));
+        state.borrow_mut().collection_mut().add(delay(1));
+        state.borrow_mut().collection_mut().add(delay(2));
+        state.borrow_mut().set_selection(&[0, 1]);
+        sync_recorder_collection(&state, &app);
+        assert_eq!(app.command_count(), 2);
+
+        // RECORD hotkey (Replace) + overwrite confirm.
+        assert_eq!(
+            app.record_start_replace(),
+            crate::record_play::RecordStartOutcome::AwaitingConfirmation
+        );
+        assert_eq!(
+            app.confirm_record_start(),
+            crate::record_play::RecordStartOutcome::Started
+        );
+        assert_eq!(app.command_count(), 0);
+
+        // Bulk prompt OK: apply + the shared post-dialog sync.
+        state
+            .borrow_mut()
+            .bulk_set_delays(DelayResetMode::All, 50);
+        sync_recorder_collection(&state, &app);
+        assert_eq!(app.command_count(), 0, "stale document overwrote Replace");
+
+        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app.record_key_event(0x41, KeyboardEventType::KeyUp);
+        app.record_stop_from_strip();
+        // Only the recorded commands — Replace stayed Replace.
+        assert_eq!(app.command_count(), 2);
     }
 
     /// Help/About/license audit: external links (Help contents,

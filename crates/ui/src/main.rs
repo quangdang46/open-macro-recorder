@@ -1828,7 +1828,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                             // open path instead of dropping it silently.
                             match ctx.state.borrow_mut().open_file(&path) {
                                 FileOutcome::Loaded { .. } => {
-                                    dialog_shell::sync_recorder_collection(
+                                    dialog_shell::sync_recorder_collection_after_load(
                                         &ctx.state,
                                         &ctx.recorder,
                                     );
@@ -2508,7 +2508,7 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
             let outcome = ctx.state.borrow_mut().open_file(&path);
             match outcome {
                 FileOutcome::Loaded { .. } => {
-                    dialog_shell::sync_recorder_collection(&ctx.state, &ctx.recorder);
+                    dialog_shell::sync_recorder_collection_after_load(&ctx.state, &ctx.recorder);
                     ctx.refresh.set(true);
                 }
                 // `ShowMe`->`OpenFile`->`LoadFile` throws out of
