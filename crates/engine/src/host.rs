@@ -225,6 +225,17 @@ pub trait PlatformHost: Send + Sync {
     fn screen_bounds(&self) -> Rect {
         Rect::new(0, 0, self.screen_width(), self.screen_height())
     }
+    /// True only when EMPTY [`screen_bounds`](Self::screen_bounds)
+    /// may become real after a first capture — the Wayland portal
+    /// backend before its session is established (consent), where a
+    /// geometry query must not pop consent by itself but a screen
+    /// SEARCH command may establish the session. Screen searches
+    /// probe one 1x1 capture to establish exactly when this is
+    /// true; when false, empty bounds mean "no screen" and searches
+    /// take the not-found path without attempting a capture.
+    fn screen_bounds_may_establish_lazily(&self) -> bool {
+        false
+    }
     /// `Screen.PrimaryScreen.Bounds` width/height — the MAIN display
     /// only, 0-origin. Window centering, strip placement and overlay
     /// sizing use these; they must NOT see secondary-monitor extents.

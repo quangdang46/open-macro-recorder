@@ -21030,16 +21030,22 @@ pub fn get_pixel_color(x: i32, y: i32, host: &dyn PlatformHost) -> Option<u32> {
 /// empty bounds before any capture made FIND PIXEL / IF PIXEL FOUND
 /// never match (and never establish) when they were the macro's
 /// first portal user, and made whole-screen FIND/IF IMAGE miss on
-/// first use then work on repeat. So when bounds are empty, attempt
-/// a 1×1 capture purely to let the backend establish, then re-read
-/// the bounds. The probe result is discarded: the granted monitor
-/// need not contain (0,0), and establishment — not the pixel — is
-/// the point. Backends with a real display never take the probe
-/// path; headless/denied backends cache their failure, so the probe
-/// stays cheap and bounds simply stay empty.
+/// first use then work on repeat. So when bounds are empty AND the
+/// backend says a capture may establish it
+/// (`screen_bounds_may_establish_lazily`), attempt a 1×1 capture
+/// purely to let the backend establish, then re-read the bounds.
+/// The probe result is discarded: the granted monitor need not
+/// contain (0,0), and establishment — not the pixel — is the point.
+/// Backends with a real display never take the probe path, and
+/// neither do genuinely screen-less ones (headless/mock/denied):
+/// there empty bounds mean "no screen" and the search takes the
+/// not-found path without attempting a capture.
 pub(crate) fn established_screen_bounds(host: &dyn PlatformHost) -> Rect {
     let bounds = host.screen_bounds();
     if bounds.width() > 0 && bounds.height() > 0 {
+        return bounds;
+    }
+    if !host.screen_bounds_may_establish_lazily() {
         return bounds;
     }
     let _ = host.capture_screen_rgb24_located(Rect::new(0, 0, 1, 1));
@@ -21587,6 +21593,9 @@ mod tests {
     }
 
     impl PlatformHost for LazyBoundsHost {
+        fn screen_bounds_may_establish_lazily(&self) -> bool {
+            !self.established.load(std::sync::atomic::Ordering::SeqCst)
+        }
         fn screen_width(&self) -> i32 {
             if self.established.load(std::sync::atomic::Ordering::SeqCst) {
                 4
@@ -21671,6 +21680,37 @@ mod tests {
             image_search_region_raw(false, None, &host),
             Some(Rect::new(0, 0, 4, 3))
         );
+    }
+
+    #[test]
+    fn empty_bounds_without_lazy_backend_never_probe_capture() {
+        // The lazy-establish probe is only for backends whose empty
+        // bounds can become real after a first capture (Wayland
+        // portal pre-consent). On a genuinely screen-less host
+        // (headless, mock, denied) empty bounds mean "no screen":
+        // FIND PIXEL / IF PIXEL COLOR / whole-screen image region
+        // must take the not-found path WITHOUT attempting a capture
+        // (the ENG-4 off-screen gate the fixture suite pins).
+        struct NoScreenHost {
+            captures: std::sync::atomic::AtomicUsize,
+        }
+        impl PlatformHost for NoScreenHost {
+            fn capture_screen_rgb24_located(&self, _rect: Rect) -> Option<ScreenCapture> {
+                self.captures
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                None
+            }
+        }
+        let host = NoScreenHost {
+            captures: std::sync::atomic::AtomicUsize::new(0),
+        };
+        assert_eq!(find_pixel(0x123456, false, false, Rect::EMPTY, &host), None);
+        assert_eq!(get_pixel_color(100, 200, &host), None);
+        assert_eq!(
+            image_search_region_raw(false, None, &host),
+            Some(Rect::EMPTY)
+        );
+        assert_eq!(host.captures.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

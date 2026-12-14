@@ -4185,6 +4185,20 @@ impl PlatformHost for LinuxHost {
             .unwrap_or((0, 0));
         Rect::new(0, 0, w.max(0), h.max(0))
     }
+    fn screen_bounds_may_establish_lazily(&self) -> bool {
+        // Only the portal path has lazy bounds: empty until the
+        // session is established (consent) or capture is streaming.
+        // A cached deny (`Some(None)`) will not become real, so
+        // searches must not probe-capture on every command; a
+        // revoked session resets the slot to `None` and may
+        // re-establish, so it stays lazy. X11/headless bounds are
+        // final — empty there means no screen.
+        if !portal_enabled() {
+            return false;
+        }
+        let slot = self.portal.lock().unwrap_or_else(|e| e.into_inner());
+        !matches!(&*slot, Some(None))
+    }
     fn primary_screen_width(&self) -> i32 {
         self.primary_screen_size().0
     }
