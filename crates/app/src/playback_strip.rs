@@ -852,7 +852,9 @@ pub(crate) fn wait_playback_finished(
         // run, not a dead one — keep waiting or an abnormal event
         // -loop exit while paused exits the runner mid-macro.
         if !engine.worker_alive() && !engine.is_paused() {
-            eprintln!("openrecorder-run: playback worker exited without Finished");
+            openrecorder_engine::err_line!(
+                "openrecorder-run: playback worker exited without Finished"
+            );
             break;
         }
         match rx.recv_timeout(STRIP_TICK) {

@@ -81,7 +81,7 @@ pub fn playback_collection(commands: Vec<SharedCommand>) -> MacroCommandsCollect
     // Headless/CLI surface: the duplicate-LABEL warning goes to stdout
     // like `HeadlessHost::show_message` (`Console.WriteLine`) instead
     // of being dropped for want of a handler.
-    c.set_message_handler(|msg| println!("{msg}"));
+    c.set_message_handler(|msg| crate::out_line!("{msg}"));
     for command in commands {
         c.add(command);
     }

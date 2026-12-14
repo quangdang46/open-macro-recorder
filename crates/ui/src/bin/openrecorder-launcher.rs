@@ -229,7 +229,7 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(payload) => {
             let text = openrecorder_ui::dialog_shell::panic_text(&payload);
-            eprintln!("{text}");
+            openrecorder_engine::err_line!("{text}");
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 openrecorder_ui::dialog_shell::show_exception_dialog(&text);
             }));
@@ -244,7 +244,7 @@ fn main_inner() -> ExitCode {
     let first_arg = openrecorder_app::cli::env_args_lossy().nth(1);
     match openrecorder_app::cli::info_flag(first_arg.as_deref()) {
         Some(openrecorder_app::cli::InfoFlag::Help) => {
-            println!(
+            openrecorder_engine::out_line!(
                 "usage: openrecorder-launcher [nominimize]\n       \
                  openrecorder-launcher --help | --version\n\n\
                  nominimize  start with the launcher window visible \
@@ -253,7 +253,7 @@ fn main_inner() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some(openrecorder_app::cli::InfoFlag::Version) => {
-            println!(
+            openrecorder_engine::out_line!(
                 "{}",
                 openrecorder_app::cli::version_line("openrecorder-launcher")
             );
@@ -289,7 +289,9 @@ fn main_inner() -> ExitCode {
         }
         Err(AcquireError::AlreadyRunning) => {
             if let Err(e) = LauncherRuntime::forward_show_me() {
-                eprintln!("openrecorder-launcher: cannot reach the running instance: {e}");
+                openrecorder_engine::err_line!(
+                    "openrecorder-launcher: cannot reach the running instance: {e}"
+                );
             }
             ExitCode::SUCCESS
         }
@@ -298,7 +300,9 @@ fn main_inner() -> ExitCode {
             // FS-level lock failure must not silently duplicate a
             // running launcher — try forwarding first, run unguarded
             // only when no instance server answers.
-            eprintln!("openrecorder-launcher: instance lock unavailable ({e}); trying forward");
+            openrecorder_engine::err_line!(
+                "openrecorder-launcher: instance lock unavailable ({e}); trying forward"
+            );
             if LauncherRuntime::forward_show_me().is_ok() {
                 return ExitCode::SUCCESS;
             }
@@ -348,7 +352,7 @@ fn should_exit_after_save(
     match save {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("openrecorder-launcher: cannot save hotkeys: {e}");
+            openrecorder_engine::err_line!("openrecorder-launcher: cannot save hotkeys: {e}");
             confirm(&e)
         }
     }
@@ -399,7 +403,7 @@ fn confirm_exit_despite_save_failure(e: &std::io::Error) -> bool {
 /// previously these clicks only `eprintln!`'d (invisible in the GUI)
 /// and appeared to do nothing.
 fn report_dialog_failure(what: &str, e: &slint::PlatformError) {
-    eprintln!("openrecorder-launcher: cannot {what}: {e}");
+    openrecorder_engine::err_line!("openrecorder-launcher: cannot {what}: {e}");
     openrecorder_ui::dialog_shell::native_message_box(
         "Error",
         &format!("Could not {what}: {e}"),
@@ -434,7 +438,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     let _server = match LauncherRuntime::bind_instance_server(&runtime) {
         Ok(s) => Some(s),
         Err(e) => {
-            eprintln!("openrecorder-launcher: instance server unavailable: {e}");
+            openrecorder_engine::err_line!(
+                "openrecorder-launcher: instance server unavailable: {e}"
+            );
             None
         }
     };
@@ -453,7 +459,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     let window = match LauncherWindow::new() {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("openrecorder-launcher: cannot create launcher window: {e}");
+            openrecorder_engine::err_line!(
+                "openrecorder-launcher: cannot create launcher window: {e}"
+            );
             openrecorder_ui::dialog_shell::show_exception_dialog(&format!(
                 "openrecorder-launcher: cannot create launcher window: {e}"
             ));
@@ -552,7 +560,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             Some(t)
         }
         Err(e) => {
-            eprintln!("openrecorder-launcher: tray icon unavailable: {e}");
+            openrecorder_engine::err_line!("openrecorder-launcher: tray icon unavailable: {e}");
             None
         }
     };
@@ -601,7 +609,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             Some(strip)
         }
         Err(e) => {
-            eprintln!("openrecorder-launcher: cannot create playback strip: {e}");
+            openrecorder_engine::err_line!(
+                "openrecorder-launcher: cannot create playback strip: {e}"
+            );
             None
         }
     };
@@ -1300,7 +1310,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         match result {
             Ok(Ok(())) => ExitCode::SUCCESS,
             Ok(Err(e)) => {
-                eprintln!("openrecorder-launcher: {e}");
+                openrecorder_engine::err_line!("openrecorder-launcher: {e}");
                 ExitCode::FAILURE
             }
             Err(payload) => {
@@ -2315,7 +2325,9 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
                             // commit) and keep the dialog open so
                             // OK can be retried after fixing the
                             // cause (read-only config, full disk...).
-                            eprintln!("openrecorder-launcher: cannot save settings: {e}");
+                            openrecorder_engine::err_line!(
+                                "openrecorder-launcher: cannot save settings: {e}"
+                            );
                             openrecorder_ui::dialog_shell::native_message_box(
                                 "Error",
                                 &format!(

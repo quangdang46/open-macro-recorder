@@ -1454,7 +1454,7 @@ impl Shared {
                                 }
                                 if std::time::Instant::now() >= deadline {
                                     shared.pending_restart.store(false, Ordering::SeqCst);
-                                    eprintln!(
+                                    crate::err_line!(
                                         "playback: queued restart abandoned (start stayed vetoed)"
                                     );
                                     return;
@@ -1464,7 +1464,9 @@ impl Shared {
                         });
                     if spawned.is_err() {
                         self.pending_restart.store(false, Ordering::SeqCst);
-                        eprintln!("playback: queued restart abandoned (retry thread spawn failed)");
+                        crate::err_line!(
+                            "playback: queued restart abandoned (retry thread spawn failed)"
+                        );
                     }
                 }
             } else {
@@ -1686,7 +1688,7 @@ fn worker_main(this: Arc<Shared>, gen: u64) {
             if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 this.finish();
             })) {
-                eprintln!(
+                crate::err_line!(
                     "playback worker: finish() panicked in recovery path: {:?}",
                     e
                 );
@@ -1709,7 +1711,7 @@ fn worker_main(this: Arc<Shared>, gen: u64) {
             if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 this.finish_if_current_gen(gen);
             })) {
-                eprintln!(
+                crate::err_line!(
                     "playback worker: finish() panicked in stop-race path: {:?}",
                     e
                 );

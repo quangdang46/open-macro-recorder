@@ -75,7 +75,7 @@ impl HeadlessHost {
 fn warn_no_os_backend_once() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        eprintln!(
+        crate::err_line!(
             "openrecorder: warning: no OS backend on this platform — \
              input, screen, window and clipboard commands will be no-ops"
         );
@@ -229,7 +229,7 @@ impl PlatformHost for HeadlessHost {
         // dropping it entirely. The UI paths use the checked form
         // and show an error box.
         if let Err(e) = self.open_file_checked(path, arguments, run_as_admin) {
-            eprintln!("openrecorder: warning: could not open {path}: {e}");
+            crate::err_line!("openrecorder: warning: could not open {path}: {e}");
         }
     }
     #[cfg(target_os = "linux")]
@@ -448,7 +448,7 @@ fn spawn_detached_reaped_inner(
         if let Ok(status) = child.wait() {
             if let Some(label) = label {
                 if !status.success() {
-                    eprintln!("openrecorder: warning: {label} exited with {status}");
+                    crate::err_line!("openrecorder: warning: {label} exited with {status}");
                 }
             }
         }
@@ -589,7 +589,7 @@ impl PlaybackHost for HeadlessHost {
     /// `ShowMessage(text) => Console.WriteLine(text)`.
     fn show_message(&self, text: &str) {
         // `Console.WriteLine` -> stdout, not stderr.
-        println!("{text}");
+        crate::out_line!("{text}");
     }
 
     /// `MessageBox.Show(text, caption)` — modal like the specified call, so on

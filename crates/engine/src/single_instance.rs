@@ -161,7 +161,7 @@ impl SingleInstanceGuard {
                 Ok(h) => Some(h),
                 Err(AcquireError::AlreadyRunning) => return Err(AcquireError::AlreadyRunning),
                 Err(AcquireError::Io(e)) => {
-                    eprintln!("openrecorder: named mutex unavailable ({e}); file lock only");
+                    crate::err_line!("openrecorder: named mutex unavailable ({e}); file lock only");
                     None
                 }
             };
@@ -797,7 +797,7 @@ impl InstanceServer {
             match win32::BroadcastListener::start(kind, handler) {
                 Ok(listener) => server.broadcast = Some(listener),
                 Err(e) => {
-                    eprintln!("openrecorder: instance broadcast listener unavailable: {e}");
+                    crate::err_line!("openrecorder: instance broadcast listener unavailable: {e}");
                 }
             }
         }

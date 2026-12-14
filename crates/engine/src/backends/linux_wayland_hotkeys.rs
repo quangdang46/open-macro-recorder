@@ -374,7 +374,7 @@ impl Manager {
                 }
                 if self.bound.as_ref().is_some_and(|b| b.path == session) {
                     for (id, trigger) in &shortcuts {
-                        eprintln!(
+                        crate::err_line!(
                             "openrecorder: global hotkey {id} now bound as \"{trigger}\" \
                              (changed in the desktop's shortcut settings)"
                         );
@@ -397,7 +397,7 @@ impl Manager {
                     self.bound = None;
                     self.attempted = None;
                     self.set_status(Vec::new(), None);
-                    eprintln!(
+                    crate::err_line!(
                         "openrecorder: warning: the desktop closed the global-shortcut \
                          session — hotkeys are inactive until the next hotkey change; \
                          check the desktop's shortcut settings if this was not intended"
@@ -456,7 +456,7 @@ impl Manager {
                 // session paths and are filtered out in `handle`.
                 self.conn = None;
                 self.set_status(Vec::new(), Some(e.clone()));
-                eprintln!(
+                crate::err_line!(
                     "openrecorder: warning: Wayland global hotkeys unavailable ({e}) — \
                      hotkeys will not fire in this session; enable XWayland or use an \
                      X11 session, or check that the desktop provides the \
@@ -580,12 +580,12 @@ impl Manager {
                     .find(|(bid, _)| *bid == id)
                     .map(|(_, t)| t.as_str())
                     .unwrap_or("");
-                eprintln!(
+                crate::err_line!(
                     "openrecorder: global hotkey {} bound via the desktop portal as \"{trigger}\"",
                     entry.description
                 );
             } else {
-                eprintln!(
+                crate::err_line!(
                     "openrecorder: warning: the desktop did not bind global hotkey {} \
                      (preferred trigger {}) — it will not fire; assign it in the \
                      desktop's shortcut settings or choose a different chord",
@@ -709,7 +709,7 @@ fn spawn_signal_listeners(conn: &Connection, tx: mpsc::Sender<Msg>, generation: 
 fn warn_unrepresentable_once(vk: i32, mods: HotkeyModifiers) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        eprintln!(
+        crate::err_line!(
             "openrecorder: warning: hotkey vk={vk} mods={} has no xkb keysym name and \
              cannot be bound through the GlobalShortcuts portal",
             mods.0

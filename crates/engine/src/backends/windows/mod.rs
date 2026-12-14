@@ -526,14 +526,14 @@ impl PlatformHost for WindowsHost {
         enable_shutdown_privilege();
         // SAFETY: plain Win32 call; dwReason uint.MaxValue like the specified.
         if let Err(e) = unsafe { ExitWindowsEx(flags, SHUTDOWN_REASON(u32::MAX)) } {
-            eprintln!("openrecorder: warning: shutdown failed: {e}");
+            crate::err_line!("openrecorder: warning: shutdown failed: {e}");
         }
     }
     /// `LockWorkStation()`.
     fn lock_workstation(&self) {
         // SAFETY: plain Win32 call.
         if let Err(e) = unsafe { LockWorkStation() } {
-            eprintln!("openrecorder: warning: lock workstation failed: {e}");
+            crate::err_line!("openrecorder: warning: lock workstation failed: {e}");
         }
     }
     /// `GetTickCount64` — only deltas are meaningful.

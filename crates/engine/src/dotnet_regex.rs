@@ -1267,7 +1267,7 @@ pub fn fancy_is_match(re: &fancy_regex::Regex, text: &str) -> bool {
     match re.is_match(text) {
         Ok(matched) => matched,
         Err(e) => {
-            eprintln!(
+            crate::err_line!(
                 "openrecorder: fancy-regex match failed ({e}); treating as no match (internal notes AC20)"
             );
             false

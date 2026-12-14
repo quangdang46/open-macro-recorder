@@ -286,7 +286,7 @@ impl MacroCommand for WaitForUserCommand {
                 // once per process; the wait itself is unchanged.
                 static WARNED_NO_INPUT_WATCH: AtomicBool = AtomicBool::new(false);
                 if !WARNED_NO_INPUT_WATCH.swap(true, Ordering::SeqCst) {
-                    eprintln!(
+                    crate::err_line!(
                         "WAIT FOR USER: this host cannot watch for input — \
                          the wait can only end via its timeout or playback stop"
                     );

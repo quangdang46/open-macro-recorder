@@ -339,11 +339,11 @@ fn resolve_output_path(requested: &Path) -> Result<PathBuf> {
 fn run() -> Result<()> {
     let args = match parse_args()? {
         Parsed::Help => {
-            println!("{USAGE}");
+            openrecorder_engine::out_line!("{USAGE}");
             return Ok(());
         }
         Parsed::Version => {
-            println!(
+            openrecorder_engine::out_line!(
                 "{}",
                 openrecorder_app::cli::version_line("openrecorder-compile")
             );
@@ -390,7 +390,7 @@ fn run() -> Result<()> {
     let commands = eng::mcr::parse_commands(&text)
         .with_context(|| format!("cannot parse {}", input.display()))?;
     if !licensed && commands.len() > app::TRIAL_COMMAND_LIMIT {
-        eprintln!("{}", app::TRIAL_LIMIT_MESSAGE);
+        openrecorder_engine::err_line!("{}", app::TRIAL_LIMIT_MESSAGE);
     }
 
     let runner = match &args.runner {
@@ -404,7 +404,7 @@ fn run() -> Result<()> {
             let is_default = app::default_runner_template()
                 .is_some_and(|d| app::paths_same(p, &d));
             if !is_default {
-                eprintln!(
+                openrecorder_engine::err_line!(
                     "warning: --runner {} — the template must be the `openrecorder-run` binary",
                     p.display()
                 );
@@ -440,7 +440,7 @@ fn run() -> Result<()> {
     }
 
     let report = app::compile_commands(&commands, &output, &runner, &args.settings, licensed)?;
-    println!(
+    openrecorder_engine::out_line!(
         "Build successful: {} command(s) compiled to {}",
         report.compiled_commands,
         output.display()
@@ -452,7 +452,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("openrecorder-compile: {e:#}");
+            openrecorder_engine::err_line!("openrecorder-compile: {e:#}");
             ExitCode::FAILURE
         }
     }

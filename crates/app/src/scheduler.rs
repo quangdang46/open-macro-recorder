@@ -529,7 +529,7 @@ impl ScheduledMacros {
         let entries = match eng::parse_store_value(&text) {
             Some(serde_json::Value::Array(entries)) => entries,
             _ => {
-                eprintln!(
+                openrecorder_engine::err_line!(
                     "openrecorder: {} is not a JSON array of scheduled macros; \
                      leaving it untouched",
                     self.store_path.display()
@@ -541,7 +541,7 @@ impl ScheduledMacros {
             match serde_json::from_value::<ScheduledMacro>(entry.clone()) {
                 Ok(m) => self.all.push(m),
                 Err(e) => {
-                    eprintln!(
+                    openrecorder_engine::err_line!(
                         "openrecorder: keeping unparseable scheduled-macro entry \
                          in {} ({e}); it will not run until fixed",
                         self.store_path.display()
@@ -637,7 +637,7 @@ impl ScheduledMacros {
         let save_error = match self.save() {
             Ok(()) => None,
             Err(e) => {
-                eprintln!("openrecorder: cannot save scheduled macros: {e}");
+                openrecorder_engine::err_line!("openrecorder: cannot save scheduled macros: {e}");
                 Some(e.to_string())
             }
         };

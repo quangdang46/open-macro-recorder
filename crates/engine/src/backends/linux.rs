@@ -104,14 +104,23 @@ pub fn register_clipboard_helper() {
     CLIPBOARD_HELPER_REGISTERED.store(true, Ordering::SeqCst);
 }
 
-/// Helper-mode entry: if [`CLIPBOARD_SERVE_ENV`] is set, read the
+/// Whether the clipboard-serve env value requests helper mode. The
+/// spawn site sets exactly `"1"`; any other value (empty, `0`,
+/// garbage leaked from a shell profile or CI environment) must NOT
+/// hijack every invocation — including `--help` — into a helper
+/// that blocks reading stdin.
+fn clipboard_serve_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// Helper-mode entry: if [`CLIPBOARD_SERVE_ENV`] is `1`, read the
 /// text to serve from stdin, own the X11 selection with it, print
 /// `ready` once ownership is taken (the parent waits for that
 /// before reporting the write done, so a following paste/read in
 /// the same macro sees the new text), then serve until another
 /// owner replaces us and exit. Returns `None` in normal runs.
 pub fn run_clipboard_helper_if_requested() -> Option<i32> {
-    if std::env::var_os(CLIPBOARD_SERVE_ENV).is_none() {
+    if !clipboard_serve_requested(std::env::var_os(CLIPBOARD_SERVE_ENV).as_deref()) {
         return None;
     }
     Some(serve_clipboard_helper())
@@ -288,7 +297,7 @@ impl LinuxHost {
                 return;
             }
         }
-        eprintln!("openrecorder: warning: {msg}");
+        crate::err_line!("openrecorder: warning: {msg}");
         self.backend_warnings
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1126,7 +1135,7 @@ impl X11Capture {
             panic!("parsing \"{title}\": Invalid pattern");
         }
         if matcher.unsupported_dotnet {
-            eprintln!(
+            crate::err_line!(
                 "openrecorder: window title pattern uses .NET-only regex syntax; treating as no match (internal notes AC20)"
             );
             return None;
@@ -1666,7 +1675,7 @@ impl Default for LinuxHost {
 
 fn warn_once(msg: &str) {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| eprintln!("{msg}"));
+    ONCE.call_once(|| crate::err_line!("{msg}"));
 }
 
 /// What kind of graphical session this process is in, as far as the
@@ -1794,7 +1803,7 @@ fn warn_session_once() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         if let Some(msg) = linux_session_diagnostic(linux_session()) {
-            eprintln!("{msg}");
+            crate::err_line!("{msg}");
         }
     });
 }
@@ -2907,7 +2916,7 @@ impl LinuxInputRecorder {
                     true
                 }
                 Err(e) => {
-                    eprintln!(
+                    crate::err_line!(
                         "openrecorder: warning: Wayland input recording unavailable \
                          ({e}) — enable XWayland or use an X11 session, or check \
                          that the desktop provides the InputCapture portal and \
@@ -3497,7 +3506,7 @@ fn block_grab_mask() -> u32 {
 
 fn warn_block_once(msg: &str) {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| eprintln!("{msg}"));
+    ONCE.call_once(|| crate::err_line!("{msg}"));
 }
 
 /// Grab every currently-present blockable device not already in
@@ -4497,6 +4506,19 @@ impl PlatformHost for LinuxHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_serve_env_requires_exactly_one() {
+        use std::ffi::OsStr;
+        assert!(clipboard_serve_requested(Some(OsStr::new("1"))));
+        // Empty/`0`/garbage values leaked into the environment must
+        // not turn `--help` (or any run) into a stdin-blocking
+        // clipboard helper.
+        assert!(!clipboard_serve_requested(None));
+        assert!(!clipboard_serve_requested(Some(OsStr::new(""))));
+        assert!(!clipboard_serve_requested(Some(OsStr::new("0"))));
+        assert!(!clipboard_serve_requested(Some(OsStr::new("true"))));
+    }
 
     #[test]
     fn backend_warnings_queue_once_per_kind() {

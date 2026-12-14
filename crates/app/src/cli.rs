@@ -272,7 +272,7 @@ pub fn run_headless_playback(
         // looks like a silent hang in the terminal/scheduler log. The
         // status text itself names the resume/abort hotkeys.
         eng::PlaybackEvent::StatusChanged(status) if headless_status_is_notice(&status) => {
-            eprintln!("openrecorder: {status}");
+            openrecorder_engine::err_line!("openrecorder: {status}");
         }
         _ => {}
     });
@@ -349,12 +349,12 @@ fn play_text_headless_platform(
     let commands = match eng::mcr::parse_commands(text) {
         Ok(cmds) => cmds,
         Err(e) => {
-            eprintln!("openrecorder: {e}");
+            openrecorder_engine::err_line!("openrecorder: {e}");
             return 1;
         }
     };
     if commands.is_empty() {
-        eprintln!("Empty macro.");
+        openrecorder_engine::err_line!("Empty macro.");
         return 1;
     }
 
@@ -367,7 +367,7 @@ fn play_text_headless_platform(
     let _playback_guard = match acquire_playback_lock() {
         Ok(guard) => guard,
         Err(eng::AcquireError::AlreadyRunning) => {
-            eprintln!(
+            openrecorder_engine::err_line!(
                 "openrecorder: another headless playback (--play) is already running; \
                  refusing to play concurrently"
             );
@@ -377,7 +377,9 @@ fn play_text_headless_platform(
             // Same degraded-run policy as the UI path's Io fallback
             // (main.rs): a broken config dir must not wedge scheduled
             // playback — warn and continue unguarded.
-            eprintln!("openrecorder: playback lock unavailable ({e}); continuing unguarded");
+            openrecorder_engine::err_line!(
+                "openrecorder: playback lock unavailable ({e}); continuing unguarded"
+            );
             None
         }
     };
@@ -388,7 +390,7 @@ fn play_text_headless_platform(
     // Linux is excluded since ENG-10: `create_host()` is the real X11
     // `LinuxHost`, which warns itself when no DISPLAY is usable.
     #[cfg(all(not(target_os = "macos"), not(windows), not(target_os = "linux")))]
-    eprintln!(
+    openrecorder_engine::err_line!(
         "openrecorder: warning: no OS backend on this platform — \
          input, screen, window and clipboard commands will be no-ops"
     );
@@ -439,7 +441,7 @@ fn play_file_headless_platform(
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) => {
-            eprintln!("openrecorder: cannot read {}: {e}", path.display());
+            openrecorder_engine::err_line!("openrecorder: cannot read {}: {e}", path.display());
             return 1;
         }
     };
@@ -471,7 +473,7 @@ fn play_file_headless_platform(
         ),
         Ok((text, _)) => play_text_headless_platform(&text, make_platform, acquire_playback_lock),
         Err(e) => {
-            eprintln!("openrecorder: {}: {e:#}", path.display());
+            openrecorder_engine::err_line!("openrecorder: {}: {e:#}", path.display());
             1
         }
     }

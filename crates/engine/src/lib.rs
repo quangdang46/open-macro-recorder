@@ -22,6 +22,7 @@ pub mod screen_match;
 pub mod settings;
 pub mod settings_store;
 pub mod single_instance;
+pub mod stdio;
 mod unicode_blocks;
 
 #[cfg(target_os = "linux")]

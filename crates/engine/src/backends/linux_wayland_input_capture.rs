@@ -301,7 +301,7 @@ impl Manager {
             Ok(()) => {
                 let _ = verdict_tx.send(Ok(()));
                 self.set_state(PortalCaptureState::Enabled);
-                eprintln!(
+                crate::err_line!(
                     "openrecorder: Wayland input capture armed via the InputCapture \
                      portal — push the pointer against any screen edge to start \
                      capturing; while capture is active the desktop stops receiving \
@@ -348,7 +348,7 @@ impl Manager {
                     if self.is_session(&session) {
                         self.activation_id = None;
                         self.set_state(PortalCaptureState::Disabled);
-                        eprintln!(
+                        crate::err_line!(
                             "openrecorder: warning: the desktop disabled Wayland \
                              input capture — recording will capture nothing further; \
                              stop and restart recording to ask again"
@@ -368,7 +368,7 @@ impl Manager {
                         // session) and re-Enable.
                         if let Err(e) = self.install_barriers().and_then(|()| self.enable()) {
                             self.set_failed(e.clone());
-                            eprintln!(
+                            crate::err_line!(
                                 "openrecorder: warning: Wayland input capture could \
                                  not re-establish barriers after a zone change ({e}) \
                                  — recording will capture nothing further"
@@ -381,7 +381,7 @@ impl Manager {
                         self.session = None;
                         self.activation_id = None;
                         self.set_state(PortalCaptureState::Revoked);
-                        eprintln!(
+                        crate::err_line!(
                             "openrecorder: warning: the desktop closed the Wayland \
                              input-capture session (revoked) — recording will capture \
                              nothing further; stop and restart recording to ask again"
@@ -393,7 +393,7 @@ impl Manager {
                     if !self.stop_flag.load(Ordering::SeqCst) {
                         let reason = error.unwrap_or_else(|| "EIS stream closed".to_owned());
                         self.set_failed(reason.clone());
-                        eprintln!(
+                        crate::err_line!(
                             "openrecorder: warning: Wayland input capture event \
                              stream ended ({reason}) — recording will capture \
                              nothing further"
@@ -512,13 +512,13 @@ impl Manager {
             return Err("portal granted neither keyboard nor pointer capture".to_owned());
         }
         if capabilities & CAP_KEYBOARD == 0 {
-            eprintln!(
+            crate::err_line!(
                 "openrecorder: warning: the desktop granted pointer-only Wayland \
                  input capture — keystrokes will not be recorded"
             );
         }
         if capabilities & CAP_POINTER == 0 {
-            eprintln!(
+            crate::err_line!(
                 "openrecorder: warning: the desktop granted keyboard-only Wayland \
                  input capture — mouse events will not be recorded"
             );
@@ -744,7 +744,7 @@ impl Manager {
             return Err("the desktop refused every pointer barrier".to_owned());
         }
         if !failed.is_empty() {
-            eprintln!(
+            crate::err_line!(
                 "openrecorder: warning: the desktop refused {} of {} input-capture \
                  pointer barriers — capture triggers on the remaining screen edges",
                 failed.len(),

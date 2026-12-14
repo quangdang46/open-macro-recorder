@@ -416,7 +416,7 @@ fn format_failure_log(ts: u64, req: &HelperRequest, reason: &str) -> String {
 /// error box itself routes through this same fallback on Linux
 /// without zenity, so it cannot report its own death.
 fn log_helper_failure(req: &HelperRequest, reason: &str) {
-    eprintln!(
+    openrecorder_engine::err_line!(
         "openrecorder: fallback prompt helper failed (mode={}, title={:?}): {reason}",
         req.mode, req.title
     );
@@ -584,11 +584,11 @@ pub fn run_helper_if_requested() -> Option<i32> {
     }
     let mut input = String::new();
     if let Err(e) = std::io::stdin().read_to_string(&mut input) {
-        eprintln!("openrecorder: cannot read fallback prompt request: {e}");
+        openrecorder_engine::err_line!("openrecorder: cannot read fallback prompt request: {e}");
         return Some(2);
     }
     let Some(req) = decode_request(&input) else {
-        eprintln!("openrecorder: malformed fallback prompt request");
+        openrecorder_engine::err_line!("openrecorder: malformed fallback prompt request");
         return Some(2);
     };
     Some(run_helper_prompt(&req))
@@ -598,7 +598,7 @@ fn run_helper_prompt(req: &HelperRequest) -> i32 {
     let form = match FallbackPromptForm::new() {
         Ok(form) => form,
         Err(e) => {
-            eprintln!("openrecorder: cannot create fallback prompt: {e}");
+            openrecorder_engine::err_line!("openrecorder: cannot create fallback prompt: {e}");
             return 1;
         }
     };
@@ -631,26 +631,28 @@ fn run_helper_prompt(req: &HelperRequest) -> i32 {
         });
     }
     if form.show().is_err() {
-        eprintln!("openrecorder: cannot show fallback prompt");
+        openrecorder_engine::err_line!("openrecorder: cannot show fallback prompt");
         return 1;
     }
     form.invoke_focus_primary();
     if let Err(e) = slint::run_event_loop() {
-        eprintln!("openrecorder: fallback prompt event loop failed: {e}");
+        openrecorder_engine::err_line!("openrecorder: fallback prompt event loop failed: {e}");
         return 1;
     }
     match answer.get().and_then(FallbackResult::from_code) {
         Some(FallbackResult::Ok) if req.mode == 3 => {
-            println!("result=path");
-            println!("{}", escape(form.get_path_text().as_str()));
+            openrecorder_engine::out_line!("result=path");
+            openrecorder_engine::out_line!("{}", escape(form.get_path_text().as_str()));
             0
         }
         Some(result) => {
-            println!("result={}", result.as_str());
+            openrecorder_engine::out_line!("result={}", result.as_str());
             0
         }
         None => {
-            eprintln!("openrecorder: fallback prompt closed without an answer");
+            openrecorder_engine::err_line!(
+                "openrecorder: fallback prompt closed without an answer"
+            );
             1
         }
     }

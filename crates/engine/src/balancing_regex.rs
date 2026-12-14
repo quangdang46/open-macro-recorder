@@ -314,7 +314,7 @@ impl BalancingRegex {
                 return true;
             }
             if matcher.aborted.get() {
-                eprintln!(
+                crate::err_line!(
                     "openrecorder: balancing-group regex match aborted (step/depth limit); treating as no match (internal notes AC20)"
                 );
                 return false;

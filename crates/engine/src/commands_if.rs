@@ -312,7 +312,7 @@ impl MacroCommand for IfWindowExistsCommand {
         // adds the log line — the silent `false` stops being silent.
         if self.treat_as_regex {
             if let Some(what) = crate::dotnet_regex::unsupported_dotnet_syntax(&self.window_name) {
-                eprintln!(
+                crate::err_line!(
                     "openrecorder: IF WINDOW EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
                 );
             }
@@ -394,7 +394,7 @@ impl IfWindowInFocusCommand {
                 UserRegex::Fancy(re) => fancy_is_match(&re, &title),
                 UserRegex::Balancing(re) => re.is_match(&title),
                 UserRegex::UnsupportedDotNet(what) => {
-                    eprintln!(
+                    crate::err_line!(
                         "openrecorder: IF WINDOW IN FOCUS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
                     );
                     false
@@ -430,7 +430,7 @@ impl IfWindowInFocusCommand {
                 UserRegex::Fancy(re) => Some(fancy_is_match(&re, &title)),
                 UserRegex::Balancing(re) => Some(re.is_match(&title)),
                 UserRegex::UnsupportedDotNet(what) => {
-                    eprintln!(
+                    crate::err_line!(
                         "openrecorder: IF WINDOW IN FOCUS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
                     );
                     Some(false)
@@ -467,7 +467,7 @@ impl MacroCommand for IfWindowInFocusCommand {
                         }
                         UserRegex::Balancing(re) => return if_process(re.is_match(&title), ctx),
                         UserRegex::UnsupportedDotNet(what) => {
-                            eprintln!(
+                            crate::err_line!(
                                 "openrecorder: IF WINDOW IN FOCUS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
                             );
                             return Some(skip_to_else_or_endif(ctx));
@@ -1174,7 +1174,7 @@ impl IfWindowExistsCommand {
     pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
         if self.treat_as_regex {
             if let Some(what) = crate::dotnet_regex::unsupported_dotnet_syntax(&self.window_name) {
-                eprintln!(
+                crate::err_line!(
                     "openrecorder: IF WINDOW EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
                 );
             }

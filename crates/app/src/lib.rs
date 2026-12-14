@@ -779,7 +779,7 @@ fn play_payload_impl(
     // since ENG-10: `create_host()` is the real X11 `LinuxHost`,
     // which warns itself when no DISPLAY is usable.
     #[cfg(all(not(target_os = "macos"), not(windows), not(target_os = "linux")))]
-    eprintln!(
+    openrecorder_engine::err_line!(
         "openrecorder-run: warning: no OS backend on this platform — \
          input, screen, window and clipboard commands will be no-ops"
     );
@@ -854,9 +854,11 @@ fn play_payload_impl(
             let parsed = parse_commands_tolerant(&macro_text);
             if !parsed.malformed.is_empty() {
                 for m in &parsed.malformed {
-                    eprintln!("openrecorder-run: corrupt compiled payload — {m}");
+                    openrecorder_engine::err_line!(
+                        "openrecorder-run: corrupt compiled payload — {m}"
+                    );
                 }
-                eprintln!(
+                openrecorder_engine::err_line!(
                     "openrecorder-run: refusing to play a corrupt compiled payload \
                      ({} malformed line(s)); nothing was played.",
                     parsed.malformed.len()
@@ -871,7 +873,7 @@ fn play_payload_impl(
             match eng::mcr::parse_commands(&macro_text) {
                 Ok(cmds) => cmds,
                 Err(e) => {
-                    eprintln!("openrecorder-run: {e}");
+                    openrecorder_engine::err_line!("openrecorder-run: {e}");
                     return 1;
                 }
             }
@@ -892,7 +894,7 @@ fn play_payload_impl(
     // malformed lines, APP-4).
     if commands.is_empty() {
         if source == PayloadSource::RawMcr {
-            eprintln!("openrecorder-run: Empty macro.");
+            openrecorder_engine::err_line!("openrecorder-run: Empty macro.");
             return 1;
         }
         return 0;
@@ -914,7 +916,7 @@ fn play_payload_impl(
     let _playback_guard = match acquire_playback_lock() {
         Ok(guard) => guard,
         Err(eng::AcquireError::AlreadyRunning) => {
-            eprintln!(
+            openrecorder_engine::err_line!(
                 "openrecorder-run: another playback (--play or compiled runner) \
                  is already running; refusing to play concurrently"
             );
@@ -924,7 +926,9 @@ fn play_payload_impl(
             // Same degraded-run policy as the `--play` path (and the UI
             // path's Io fallback): a broken config dir must not wedge
             // scheduled playback — warn and continue unguarded.
-            eprintln!("openrecorder-run: playback lock unavailable ({e}); continuing unguarded");
+            openrecorder_engine::err_line!(
+                "openrecorder-run: playback lock unavailable ({e}); continuing unguarded"
+            );
             None
         }
     };

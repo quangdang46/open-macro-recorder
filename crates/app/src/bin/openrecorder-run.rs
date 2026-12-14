@@ -131,7 +131,7 @@ fn run(self_bytes: Result<Vec<u8>>) -> Result<i32> {
             // payload must exit 1 without firing one-shot TCC dialogs.
             // (`play_payload_source` re-parses — .mcr files are small.)
             if let Err(e) = app::payload_parses(&payload, source) {
-                eprintln!("openrecorder-run: {e}");
+                openrecorder_engine::err_line!("openrecorder-run: {e}");
                 return Ok(1);
             }
             request_permissions();
@@ -140,7 +140,7 @@ fn run(self_bytes: Result<Vec<u8>>) -> Result<i32> {
         None => {
             // Mirror MacroRunner's "No embedded macro found." -> exit 1.
             if self_err.to_string() == "No embedded macro found." {
-                eprintln!("{self_err}");
+                openrecorder_engine::err_line!("{self_err}");
                 Ok(1)
             } else {
                 Err(self_err)
@@ -198,11 +198,11 @@ fn main() -> ExitCode {
         Ok(b) if app::extract_embedded_payload(b).is_none()
     );
     if help && !has_positional && no_embedded {
-        println!("{USAGE}");
+        openrecorder_engine::out_line!("{USAGE}");
         return ExitCode::SUCCESS;
     }
     if version && !has_positional && no_embedded {
-        println!("{}", app::cli::version_line("openrecorder-run"));
+        openrecorder_engine::out_line!("{}", app::cli::version_line("openrecorder-run"));
         return ExitCode::SUCCESS;
     }
     // Bare template + unknown flag: usage error instead of silently
@@ -211,8 +211,8 @@ fn main() -> ExitCode {
     if no_embedded {
         let unknown = unknown_flags(&args);
         if let Some(flag) = unknown.first() {
-            eprintln!("openrecorder-run: unknown option {flag}");
-            eprintln!("{USAGE}");
+            openrecorder_engine::err_line!("openrecorder-run: unknown option {flag}");
+            openrecorder_engine::err_line!("{USAGE}");
             return ExitCode::FAILURE;
         }
     }
@@ -221,7 +221,7 @@ fn main() -> ExitCode {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self_bytes))) {
         Ok(Ok(code)) => ExitCode::from(code as u8),
         Ok(Err(e)) => {
-            eprintln!("openrecorder-run: {e:#}");
+            openrecorder_engine::err_line!("openrecorder-run: {e:#}");
             ExitCode::FAILURE
         }
         Err(payload) => {
@@ -230,7 +230,7 @@ fn main() -> ExitCode {
                 .map(|s| s.to_string())
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "unknown panic".to_string());
-            eprintln!("openrecorder-run: panic: {text}");
+            openrecorder_engine::err_line!("openrecorder-run: panic: {text}");
             ExitCode::FAILURE
         }
     }

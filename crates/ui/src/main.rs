@@ -323,7 +323,7 @@ fn main() -> ExitCode {
             // Last-resort surface: if even ExceptionForm can't be built
             // (or its own event loop panics), the text still reaches
             // stderr instead of a silent exit.
-            eprintln!("{text}");
+            openrecorder_engine::err_line!("{text}");
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 ui::dialog_shell::show_exception_dialog(&text);
             }));
@@ -374,7 +374,7 @@ fn main_inner() -> ExitCode {
     // launching the GUI (headless that panicked and exited 0).
     match app::cli::info_flag(cli.raw.first().map(String::as_str)) {
         Some(app::cli::InfoFlag::Help) => {
-            println!(
+            openrecorder_engine::out_line!(
                 "usage: openrecorder [file.mcr] [/a] [/c] [/sched]\n       \
                  openrecorder --play <file.mcr|file.mcrpack|file.exe>\n       \
                  openrecorder --help | --version\n\n\
@@ -386,7 +386,7 @@ fn main_inner() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some(app::cli::InfoFlag::Version) => {
-            println!("{}", app::cli::version_line("openrecorder"));
+            openrecorder_engine::out_line!("{}", app::cli::version_line("openrecorder"));
             return ExitCode::SUCCESS;
         }
         None => {}
@@ -397,7 +397,9 @@ fn main_inner() -> ExitCode {
     // loudly (exit 1) instead of opening the GUI / forwarding to the
     // running instance and exiting 0 with the macro never played.
     if cli.headless_play_missing_file() {
-        eprintln!("usage: openrecorder --play <file.mcr|file.mcrpack|file.exe>");
+        openrecorder_engine::err_line!(
+            "usage: openrecorder --play <file.mcr|file.mcrpack|file.exe>"
+        );
         return ExitCode::FAILURE;
     }
 
@@ -465,7 +467,9 @@ fn main_inner() -> ExitCode {
         Ok(g) => Some(g),
         Err(eng::AcquireError::AlreadyRunning) => {
             if let Err(e) = eng::forward_to_instance(eng::InstanceKind::Recorder, &request) {
-                eprintln!("openrecorder: cannot reach the running instance: {e}");
+                openrecorder_engine::err_line!(
+                    "openrecorder: cannot reach the running instance: {e}"
+                );
             }
             return ExitCode::SUCCESS;
         }
@@ -474,7 +478,9 @@ fn main_inner() -> ExitCode {
             // failure must NOT silently produce a duplicate instance.
             // Try forwarding like a second instance; only when no
             // server answers do we run unguarded (degraded mode).
-            eprintln!("openrecorder: instance lock unavailable ({e}); trying forward");
+            openrecorder_engine::err_line!(
+                "openrecorder: instance lock unavailable ({e}); trying forward"
+            );
             if eng::forward_to_instance(eng::InstanceKind::Recorder, &request).is_ok() {
                 return ExitCode::SUCCESS;
             }
@@ -490,7 +496,7 @@ fn main_inner() -> ExitCode {
     // (internal design notes E2).
     if let Ok(exe) = std::env::current_exe() {
         if let Err(e) = app::file_assoc::register_mcr_association(&exe) {
-            eprintln!("openrecorder: .mcr association failed: {e}");
+            openrecorder_engine::err_line!("openrecorder: .mcr association failed: {e}");
         }
     }
 
@@ -505,7 +511,7 @@ fn main_inner() -> ExitCode {
             .unwrap_or_else(|e| e.into_inner())
             .push(req);
     })
-    .map_err(|e| eprintln!("openrecorder: instance server unavailable: {e}"))
+    .map_err(|e| openrecorder_engine::err_line!("openrecorder: instance server unavailable: {e}"))
     .ok();
 
     // Bare binaries get the generic executable icon in the Dock /
@@ -639,7 +645,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             Some(strip)
         }
         Err(e) => {
-            eprintln!("openrecorder: cannot create record strip: {e}");
+            openrecorder_engine::err_line!("openrecorder: cannot create record strip: {e}");
             None
         }
     };
@@ -673,7 +679,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             Some(strip)
         }
         Err(e) => {
-            eprintln!("openrecorder: cannot create playback strip: {e}");
+            openrecorder_engine::err_line!("openrecorder: cannot create playback strip: {e}");
             None
         }
     };
@@ -687,7 +693,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     let window = match ui::MainWindow::new() {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("openrecorder: cannot create main window: {e}");
+            openrecorder_engine::err_line!("openrecorder: cannot create main window: {e}");
             // WinExe has no console: a silent exit reads as "the app
             // does nothing". ExceptionForm (native-box fallback if
             // even that cannot be created) surfaces the failure.
@@ -1828,7 +1834,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                                     );
                                 }
                                 FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
-                                    eprintln!("openrecorder: cannot reload {path}: {e}");
+                                    openrecorder_engine::err_line!(
+                                        "openrecorder: cannot reload {path}: {e}"
+                                    );
                                     dialog_shell::message_dialog()
                                         .set_level(rfd::MessageLevel::Error)
                                         .set_description(format!("Cannot load {path}:\n{e}"))
@@ -2235,7 +2243,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     let code = match window.run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("openrecorder: {e}");
+            openrecorder_engine::err_line!("openrecorder: {e}");
             ExitCode::FAILURE
         }
     };
@@ -2508,7 +2516,7 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
                 // path; surface it like every other open path instead of
                 // dropping it silently.
                 FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
-                    eprintln!("openrecorder: cannot load {path}: {e}");
+                    openrecorder_engine::err_line!("openrecorder: cannot load {path}: {e}");
                     dialog_shell::message_dialog()
                         .set_level(rfd::MessageLevel::Error)
                         .set_description(format!("Cannot load {path}:\n{e}"))

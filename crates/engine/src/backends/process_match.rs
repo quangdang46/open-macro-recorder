@@ -78,7 +78,7 @@ pub(crate) fn process_name_matches(
             UserRegex::Fancy(re) => names.iter().any(|n| fancy_is_match(&re, n)),
             UserRegex::Balancing(re) => names.iter().any(|n| re.is_match(n)),
             UserRegex::UnsupportedDotNet(what) => {
-                eprintln!(
+                crate::err_line!(
                     "openrecorder: IF PROCESS EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
                 );
                 false
@@ -120,7 +120,7 @@ pub(crate) fn process_name_matches_checked(
             UserRegex::Fancy(re) => Some(names.iter().any(|n| fancy_is_match(&re, n))),
             UserRegex::Balancing(re) => Some(names.iter().any(|n| re.is_match(n))),
             UserRegex::UnsupportedDotNet(what) => {
-                eprintln!(
+                crate::err_line!(
                     "openrecorder: IF PROCESS EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
                 );
                 Some(false)

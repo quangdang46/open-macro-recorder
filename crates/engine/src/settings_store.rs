@@ -126,13 +126,13 @@ pub fn preserve_corrupt_store(path: &Path, shape: StoreShape) {
     // must not re-loosen the owner-only replacement.
     let written = atomic_replace(&bak, &bytes, 0o600, false);
     match written {
-        Ok(()) => eprintln!(
+        Ok(()) => crate::err_line!(
             "openrecorder: {} is corrupt and could not be loaded; \
              original preserved at {}",
             path.display(),
             bak.display()
         ),
-        Err(e) => eprintln!(
+        Err(e) => crate::err_line!(
             "openrecorder: {} is corrupt and could not be loaded; \
              preserving it at {} failed: {e}",
             path.display(),
@@ -945,7 +945,7 @@ fn copy_file_attributes_unix(old: &Path, tmp: &Path) {
             Ok(()) => {
                 let _ = fs::set_permissions(tmp, fs::Permissions::from_mode(tmp_mode));
             }
-            Err(e) => eprintln!(
+            Err(e) => crate::err_line!(
                 "warning: could not preserve owner {}:{} of {} on save: {e}",
                 old_md.uid(),
                 old_md.gid(),
@@ -988,7 +988,7 @@ fn copy_xattrs(old: &Path, tmp: &Path) {
     let names = match list_xattr_names(&cold) {
         Ok(names) => names,
         Err(e) => {
-            eprintln!(
+            crate::err_line!(
                 "warning: could not read extended attributes of {} on save: {e}",
                 old.display()
             );
@@ -1016,7 +1016,7 @@ fn copy_xattrs(old: &Path, tmp: &Path) {
         }
     }
     if !failures.is_empty() {
-        eprintln!(
+        crate::err_line!(
             "warning: could not preserve extended attribute(s) {} of {} on save",
             failures.join(", "),
             old.display()
