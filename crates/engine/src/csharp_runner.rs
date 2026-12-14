@@ -112,7 +112,7 @@ pub(crate) fn interrupt_cleanup() {
     let Some((pid, temp_dir)) = active else {
         return;
     };
-    kill_pid(pid);
+    kill_tree(pid);
     if let Some(dir) = temp_dir {
         // The just-killed child may still hold files open for a
         // moment (Windows DLL locks); retry briefly, then give up —
@@ -149,6 +149,144 @@ fn kill_pid(pid: u32) {
 
 #[cfg(not(any(unix, windows)))]
 fn kill_pid(_pid: u32) {}
+
+/// Kill `pid` and every descendant it spawned. Killing only the
+/// direct `dotnet` child orphaned whatever the script itself had
+/// started (`Process.Start`, a shell helper, MSBuild workers): the
+/// macro was told to stop, but the grandchild kept running with no
+/// owner. Descendants are collected BEFORE any kill — killing an
+/// intermediate first reparents its children to init and the ppid
+/// chain that identifies them is lost — then killed deepest-first,
+/// the root last. A descendant that forks in the scan-to-kill window
+/// can still escape; that race is inherent to ppid enumeration
+/// (the alternative, a dedicated process group, would take the
+/// script out of the terminal foreground group and break
+/// `Console.ReadLine` under `--play` with SIGTTIN).
+fn kill_tree(pid: u32) {
+    let mut descendants = descendant_pids(pid);
+    descendants.reverse();
+    for descendant in descendants {
+        kill_pid(descendant);
+    }
+    kill_pid(pid);
+}
+
+/// All descendants of `root` (excluding `root` itself), breadth-first
+/// so [`kill_tree`] can reverse it into deepest-first order. Pure
+/// over `(pid, ppid)` pairs so the walk is unit-testable everywhere;
+/// the platform scans below only supply the pairs.
+fn descendants_from_pairs(root: u32, pairs: &[(u32, u32)]) -> Vec<u32> {
+    let mut found = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(parent) = frontier.pop() {
+        for &(pid, ppid) in pairs {
+            if ppid == parent && pid != root && !found.contains(&pid) {
+                found.push(pid);
+                frontier.push(pid);
+            }
+        }
+    }
+    found
+}
+
+#[cfg(target_os = "linux")]
+fn descendant_pids(root: u32) -> Vec<u32> {
+    // `/proc/<pid>/stat`: `pid (comm) state ppid ...` — comm may
+    // contain spaces and parens, so ppid is parsed after the LAST
+    // `)`. Entries that vanish mid-scan are skipped.
+    let mut pairs = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
+            if let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) {
+                if let Some(ppid) = parse_stat_ppid(&stat) {
+                    pairs.push((pid, ppid));
+                }
+            }
+        }
+    }
+    descendants_from_pairs(root, &pairs)
+}
+
+/// The ppid field of a `/proc/<pid>/stat` line (see above).
+#[cfg(any(target_os = "linux", test))]
+fn parse_stat_ppid(stat: &str) -> Option<u32> {
+    let after_comm = stat.rsplit_once(')')?.1;
+    // Fields after comm: state, ppid, ...
+    after_comm.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn descendant_pids(root: u32) -> Vec<u32> {
+    // No /proc, and the kinfo_proc ppid offset is not pinned by the
+    // existing layout asserts — `ps` output is the stable interface.
+    // A failed scan degrades to the old direct-child kill.
+    let output = Command::new("/bin/ps")
+        .args(["-axo", "pid=,ppid="])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            descendants_from_pairs(root, &parse_ps_pairs(&String::from_utf8_lossy(&out.stdout)))
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Parse `ps -axo pid=,ppid=` lines into `(pid, ppid)` pairs;
+/// malformed lines are skipped.
+#[cfg(any(target_os = "macos", test))]
+fn parse_ps_pairs(text: &str) -> Vec<(u32, u32)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid: u32 = fields.next()?.parse().ok()?;
+            let ppid: u32 = fields.next()?.parse().ok()?;
+            Some((pid, ppid))
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn descendant_pids(root: u32) -> Vec<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut pairs = Vec::new();
+    // SAFETY: snapshot handle is closed on all paths; a failed
+    // snapshot degrades to the old direct-child kill.
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return Vec::new();
+        };
+        if snap.is_invalid() {
+            return Vec::new();
+        }
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                pairs.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    descendants_from_pairs(root, &pairs)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn descendant_pids(_root: u32) -> Vec<u32> {
+    Vec::new()
+}
 
 /// Linux backstop for SIGKILL (which no handler can catch): the
 /// child gets SIGTERM when the thread that spawned it dies, so a
@@ -317,13 +455,13 @@ fn wait_child(
             Err(_) => return WaitOutcome::TimedOut,
         }
         if is_stopped() {
-            let _ = child.kill();
+            kill_tree(child.id());
             let _ = child.wait();
             return WaitOutcome::Stopped;
         }
         if let Some(t) = timeout {
             if start.elapsed() >= t {
-                let _ = child.kill();
+                kill_tree(child.id());
                 let _ = child.wait();
                 return WaitOutcome::TimedOut;
             }
@@ -354,9 +492,13 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
     // 1. Probe runtimes — also proves `dotnet` exists and is runnable.
     // Spawn + poll (not `output()`): a hung probe must honour playback
     // stop and the probe timeout instead of wedging the worker thread.
-    // `--list-runtimes` output is a few short lines, far under the pipe
-    // buffer, so reading it after exit cannot deadlock in practice; a
-    // spewing child is killed by the timeout.
+    // Stdout is drained on a thread while we poll: reading it only
+    // after exit deadlocked a probe that printed more than the
+    // ~64 KiB pipe buffer (broken/wrapper SDK, spewed warnings) —
+    // the child blocked on write, we blocked on wait, and the script
+    // died 30 s later as a bogus "probe timed out". Stored output is
+    // capped (the runtime list is a few short lines); excess is
+    // drained and discarded so the child never blocks.
     let mut probe = dotnet_base("--list-runtimes");
     probe.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut probe_child = match spawn_dotnet(&mut probe, None) {
@@ -364,6 +506,27 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
         Err(_) => return RunCSharpOutcome::DotnetMissing,
     };
     let probe_pid = probe_child.id();
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    if let Some(mut stdout) = probe_child.stdout.take() {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            const CAP: usize = 1024 * 1024;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf.len() < CAP {
+                            let keep = (CAP - buf.len()).min(n);
+                            buf.extend_from_slice(&chunk[..keep]);
+                        }
+                    }
+                }
+            }
+            let _ = probe_tx.send(buf);
+        });
+    }
     let probe_outcome = wait_child(&mut probe_child, is_stopped, Some(PROBE_TIMEOUT));
     clear_active_child(probe_pid);
     let probe_stdout = match probe_outcome {
@@ -376,14 +539,13 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
         WaitOutcome::Finished(status) if !status.success() => {
             return RunCSharpOutcome::DotnetMissing
         }
-        WaitOutcome::Finished(_) => {
-            use std::io::Read;
-            let mut buf = Vec::new();
-            if let Some(mut stdout) = probe_child.stdout.take() {
-                let _ = stdout.read_to_end(&mut buf);
-            }
-            buf
-        }
+        // The child has exited; the drain thread finishes at pipe
+        // EOF. Bounded anyway: a grandchild that inherited the pipe
+        // and holds it open must not wedge playback here (the tree
+        // kill on stop/timeout already covers the other arms).
+        WaitOutcome::Finished(_) => probe_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_default(),
     };
     let runtimes: Vec<Runtime> = String::from_utf8_lossy(&probe_stdout)
         .lines()
@@ -569,6 +731,32 @@ mod tests {
     }
 
     #[test]
+    fn descendants_from_pairs_walks_the_whole_tree_only() {
+        // root 10 -> 11 -> 12, root 10 -> 13; 99/1 unrelated, and a
+        // stale pair naming the root as its own descendant is ignored.
+        let pairs = [(11, 10), (12, 11), (13, 10), (99, 1), (10, 11), (14, 99)];
+        let mut found = descendants_from_pairs(10, &pairs);
+        found.sort_unstable();
+        assert_eq!(found, vec![11, 12, 13]);
+        assert!(descendants_from_pairs(42, &pairs).is_empty());
+    }
+
+    #[test]
+    fn parse_stat_ppid_survives_parens_and_spaces_in_comm() {
+        assert_eq!(parse_stat_ppid("123 (dotnet) S 45 123 0"), Some(45));
+        assert_eq!(parse_stat_ppid("123 (weird ) name) R 7 123"), Some(7));
+        assert_eq!(parse_stat_ppid("garbage"), None);
+    }
+
+    #[test]
+    fn parse_ps_pairs_reads_pid_ppid_lines() {
+        assert_eq!(
+            parse_ps_pairs("  10     1\n  11    10\njunk line\n 12 11\n"),
+            vec![(10, 1), (11, 10), (12, 11)]
+        );
+    }
+
+    #[test]
     fn parse_compile_errors_extracts_line_and_message() {
         let out = "  Program.cs(3,5): error CS1002: ; expected\n\
                    Program.cs(7,1): error CS1513: } expected\n\
@@ -617,6 +805,10 @@ mod tests {
     /// - `compile-error`: build prints a the specification error, exit 1.
     /// - `windowsdesktop`: lists WindowsDesktop 9.0 (+ .NETCore 9.0).
     /// - `sleep`: like `ok`, but running a DLL sleeps 30s (stop test).
+    /// - `probe-spew`: `--list-runtimes` prints the runtime line plus
+    ///   1 MiB of junk (far over the ~64 KiB pipe buffer).
+    /// - `grandchild`: running a DLL backgrounds `sleep 30`, records
+    ///   its pid in `$STUB_MARKER`, and waits (stop tree-kill test).
     #[cfg(unix)]
     mod stub_tests {
         use super::*;
@@ -640,6 +832,12 @@ case "$1" in
         ;;
       *) echo "Microsoft.NETCore.App 8.0.0 [/fake/shared/Microsoft.NETCore.App]" ;;
     esac
+    case "$STUB_MODE" in
+      probe-spew)
+        head -c 1048576 /dev/zero | tr '\0' 'x'
+        echo
+        ;;
+    esac
     ;;
   build)
     case "$STUB_MODE" in
@@ -656,6 +854,11 @@ case "$1" in
   *.dll)
     case "$STUB_MODE" in
       sleep) sleep 30 ;;
+      grandchild)
+        sleep 30 &
+        echo $! >> "$STUB_MARKER"
+        wait
+        ;;
     esac
     echo "ran $1" >> "$STUB_MARKER"
     ;;
@@ -797,6 +1000,70 @@ esac
                 start.elapsed() < Duration::from_secs(5),
                 "stop did not kill the hung probe promptly"
             );
+        }
+
+        #[test]
+        fn stub_dotnet_probe_spew_over_pipe_buffer_still_executes() {
+            // The probe stdout is a pipe: reading it only after the
+            // child exits deadlocks a spewing probe on the ~64 KiB
+            // pipe buffer until the 30 s probe timeout kills it and
+            // the script never runs. Drain concurrently instead.
+            let stub = StubDotnet::new("probe-spew");
+            let start = Instant::now();
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            assert_eq!(out, RunCSharpOutcome::Executed);
+            assert!(stub.marker_contents().contains("run.dll"));
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "spewing probe stalled playback: {:?}",
+                start.elapsed()
+            );
+        }
+
+        #[test]
+        fn stub_dotnet_stop_kills_grandchild_processes() {
+            // A script that spawns its own child (`Process.Start`,
+            // a shell helper) must not leave that grandchild running
+            // as an orphan when playback stops: killing only the
+            // direct `dotnet` child left it alive (reproduced with
+            // the real binary + SIGINT before this fix).
+            let stub = StubDotnet::new("grandchild");
+            let stopped = std::sync::Arc::new(AtomicBool::new(false));
+            let stopper = {
+                let stopped = std::sync::Arc::clone(&stopped);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(700));
+                    stopped.store(true, Ordering::SeqCst);
+                })
+            };
+            let stopped_flag = std::sync::Arc::clone(&stopped);
+            let out = run_csharp("class Program { static void Main() {} }", &|| {
+                stopped_flag.load(Ordering::SeqCst)
+            });
+            let _ = stopper.join();
+            assert_eq!(out, RunCSharpOutcome::Stopped);
+            let grandchild: i32 = stub
+                .marker_contents()
+                .lines()
+                .next()
+                .and_then(|l| l.trim().parse().ok())
+                .expect("grandchild pid recorded");
+            // Poll briefly: SIGKILL delivery is not instantaneous.
+            let mut alive = true;
+            for _ in 0..40 {
+                // SAFETY: kill(pid, 0) is a pure existence probe.
+                alive = unsafe { libc::kill(grandchild, 0) } == 0;
+                if !alive {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if alive {
+                // Do not leak the orphan into the test machine.
+                // SAFETY: pid recorded by our own stub child.
+                unsafe { libc::kill(grandchild, libc::SIGKILL) };
+            }
+            assert!(!alive, "grandchild {grandchild} survived playback stop");
         }
 
         #[test]
