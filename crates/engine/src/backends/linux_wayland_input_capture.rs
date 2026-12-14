@@ -1329,9 +1329,9 @@ fn evdev_to_vk(code: u32) -> Option<i32> {
         81 => 0x63,                              // KEY_KP3
         82 => 0x60,                              // KEY_KP0
         83 => 0x6E,                              // KEY_KPDOT
+        86 => 0xE2,                              // KEY_102ND -> VK_OEM_102 (94 is KEY_MUHENKAN, unmapped like X11)
         87 => 0x7A,                              // KEY_F11
         88 => 0x7B,                              // KEY_F12
-        94 => 0xE2,                              // KEY_102ND -> VK_OEM_102
         96 => 0x0D,                              // KEY_KPENTER
         97 => 0xA3,                              // KEY_RIGHTCTRL
         98 => 0x6F,                              // KEY_KPSLASH
@@ -1350,6 +1350,7 @@ fn evdev_to_vk(code: u32) -> Option<i32> {
         113 => 0xAD,                             // KEY_MUTE
         114 => 0xAE,                             // KEY_VOLUMEDOWN
         115 => 0xAF,                             // KEY_VOLUMEUP
+        117 => 0xBB,                             // KEY_KPEQUAL -> VK_OEM_PLUS (X11 KP_Equal parity)
         119 => 0x13,                             // KEY_PAUSE
         121 => 0x6C,                             // KEY_KPCOMMA -> VK_SEPARATOR
         125 => 0x5B,                             // KEY_LEFTMETA
@@ -1399,7 +1400,9 @@ mod tests {
         assert_eq!(evdev_to_vk(71), Some(0x67)); // KP7
         assert_eq!(evdev_to_vk(0), None);
         assert_eq!(evdev_to_vk(0x2C0), None); // BTN_* range is not a key
-        assert_eq!(evdev_to_vk(94), Some(0xE2)); // KEY_102ND -> VK_OEM_102
+        assert_eq!(evdev_to_vk(86), Some(0xE2)); // KEY_102ND (86) -> VK_OEM_102
+        assert_eq!(evdev_to_vk(94), None); // KEY_MUHENKAN (94) is not 102ND
+        assert_eq!(evdev_to_vk(117), Some(0xBB)); // KEY_KPEQUAL -> VK_OEM_PLUS (X11 KP_Equal parity)
                                                  // Browser/launch keys record as their Windows VKs, aligned
                                                  // with the X11 keysym table (input-event-codes.h values).
         assert_eq!(evdev_to_vk(158), Some(0xA6)); // KEY_BACK -> BrowserBack

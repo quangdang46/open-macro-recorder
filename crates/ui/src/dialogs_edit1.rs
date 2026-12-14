@@ -757,7 +757,9 @@ impl KeyboardDraft {
                 parse_clamped(&self.keycode_text, 0, 1000, "Key code")?
             )
         } else {
-            self.key_text.clone()
+            // Combo text may carry padding (paste/type-ahead); the
+            // mouse combo trims too (" Wheel " is accepted there).
+            self.key_text.trim().to_string()
         };
         // Both combos are editable: an unknown key name used to store
         // vk 0 and an unknown event silently became KeyUp, so a typo
@@ -782,7 +784,7 @@ impl KeyboardDraft {
         }
         let fields = KeyboardDialogFields {
             key_code,
-            key_event_type: KeyboardEventType::from_event_name(&self.event_text),
+            key_event_type: KeyboardEventType::from_event_name(self.event_text.trim()),
         };
         cmd.apply_edit_dialog_fields(&EditDialogFields::Keyboard(fields));
         Ok(())
@@ -2061,6 +2063,25 @@ mod tests {
         draft.key_text = "not-a-key".to_string();
         assert!(draft.apply(&mut cmd).is_err());
         assert_eq!(cmd.key_code, 65);
+    }
+
+    #[test]
+    fn keyboard_apply_trims_combo_whitespace() {
+        // Validation trims event_text, so " KeyDown " was accepted but
+        // stored as KeyUp (from_event_name saw the untrimmed text);
+        // key_text with padding was rejected outright. Both combos
+        // must behave like the mouse combo (" Wheel " accepted).
+        let mut cmd = KeyboardCommand {
+            key_code: 65,
+            key_event_type: KeyboardEventType::KeyUp,
+        };
+        let mut draft = KeyboardDraft::load(&cmd).unwrap();
+        draft.key_index = -1;
+        draft.key_text = " B ".to_string();
+        draft.event_text = " KeyDown ".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.key_code, 66);
+        assert_eq!(cmd.key_event_type, KeyboardEventType::KeyDown);
     }
 
     #[test]
