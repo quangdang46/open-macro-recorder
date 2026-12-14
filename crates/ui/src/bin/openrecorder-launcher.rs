@@ -1144,6 +1144,35 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 // same 50 ms marshalling point as `main.rs`.
                 {
                     let mut st = state.borrow_mut();
+                    // `NotifyStarted` fires once per `Replay()` — C#
+                    // builds a NEW `PlaybackForm` inside `Replay()`, so
+                    // the designer defaults (lblPlayCount="-",
+                    // tbtnPlayPause="Pause") apply only to fresh runs.
+                    // The strip Play-again (`StartPlayback` on the SAME
+                    // form) must NOT re-fire it: lblPlayCount keeps its
+                    // stale text and the pause tooltip stays stuck at
+                    // "Play(<hk>)"/"Resume(<hk>)". `playback_run_id`
+                    // increments only on fresh replays — key on it, not
+                    // the `playing` edge (which play-again also trips).
+                    // It must run BEFORE this tick's requests/events are
+                    // applied: `notify_started` resets play_count/
+                    // progress, and the run's first `IterationChanged`
+                    // arrives in the same drain; a WAIT FOR USER first
+                    // command queues its `PlaybackWaitUser` request in
+                    // the same window, and applying that first let
+                    // `notify_started` re-enable the pause button for
+                    // the whole wait. Stale previous-run events/wait
+                    // requests are cleared by `replay()` itself, so
+                    // everything drained below belongs to this run.
+                    let run_id = st.runtime.playback_run_id();
+                    if run_id != 0 && run_id != st.playback_notified_run {
+                        st.playback_notified_run = run_id;
+                        // `PlaybackForm.NotifyStarted` on `Replay`.
+                        let env = st.runtime.playback_env();
+                        let play_status = st.runtime.play_status();
+                        st.playback_state
+                            .notify_started(&play_status, env.hide_play_wnd);
+                    }
                     // `IPlaybackHost` UI requests (MESSAGE BOX / IF MESSAGE /
                     // prompts) — service with real dialogs, same as the
                     // recorder's `service_ui_request` but without ShellCtx.
@@ -1174,29 +1203,6 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                                 &openrecorder_ui::dialog_shell::panic_text(&*e),
                             );
                         }
-                    }
-                    // `NotifyStarted` fires once per `Replay()` — C#
-                    // builds a NEW `PlaybackForm` inside `Replay()`, so
-                    // the designer defaults (lblPlayCount="-",
-                    // tbtnPlayPause="Pause") apply only to fresh runs.
-                    // The strip Play-again (`StartPlayback` on the SAME
-                    // form) must NOT re-fire it: lblPlayCount keeps its
-                    // stale text and the pause tooltip stays stuck at
-                    // "Play(<hk>)"/"Resume(<hk>)". `playback_run_id`
-                    // increments only on fresh replays — key on it, not
-                    // the `playing` edge (which play-again also trips).
-                    // It must run BEFORE this tick's events are applied:
-                    // `notify_started` resets play_count/progress, and
-                    // the run's first `IterationChanged` arrives in the
-                    // same drain.
-                    let run_id = st.runtime.playback_run_id();
-                    if run_id != 0 && run_id != st.playback_notified_run {
-                        st.playback_notified_run = run_id;
-                        // `PlaybackForm.NotifyStarted` on `Replay`.
-                        let env = st.runtime.playback_env();
-                        let play_status = st.runtime.play_status();
-                        st.playback_state
-                            .notify_started(&play_status, env.hide_play_wnd);
                     }
                     for event in st.runtime.drain_playback_events() {
                         let env = st.runtime.playback_env();

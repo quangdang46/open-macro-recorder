@@ -458,18 +458,13 @@ impl LauncherRuntime {
         });
         *inner.me.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&inner);
 
-        // C# frmPlay_PlaybackFinished: dispose PlaybackForm +
-        // MacroHotkeyCollection.RegisterAllHotkeys.
-        let weak = Arc::downgrade(&inner);
-        inner.engine.add_event_handler(move |event| {
-            if let PlaybackEvent::Finished { .. } = event {
-                if let Some(inner) = weak.upgrade() {
-                    inner.playback_finished();
-                }
-            }
-        });
-        // Queue every event for the strip UI (Finished is consumed by the
-        // handler above AND forwarded so the strip can flip to "Stopped.").
+        // Queue every event for the strip UI FIRST (Finished is
+        // forwarded too so the strip can flip to "Stopped."). Order
+        // matters: `playback_finished` can start a fresh replay
+        // (queued ghost chord) from inside the `Finished` emit, and
+        // that replay clears the queue (see `replay`) — queueing
+        // after it would append the OLD run's `Finished` behind the
+        // new run's events, flipping the live strip to "Stopped.".
         let weak = Arc::downgrade(&inner);
         inner.engine.add_event_handler(move |event| {
             if let Some(inner) = weak.upgrade() {
@@ -478,6 +473,16 @@ impl LauncherRuntime {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push(event);
+            }
+        });
+        // C# frmPlay_PlaybackFinished: dispose PlaybackForm +
+        // MacroHotkeyCollection.RegisterAllHotkeys.
+        let weak = Arc::downgrade(&inner);
+        inner.engine.add_event_handler(move |event| {
+            if let PlaybackEvent::Finished { .. } = event {
+                if let Some(inner) = weak.upgrade() {
+                    inner.playback_finished();
+                }
             }
         });
         Self { inner }
@@ -1678,6 +1683,25 @@ impl Inner {
         // mirror the parse-error arm's recovery, plus a best-effort
         // re-arm since no `Finished` event may ever fire.
         let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Fresh `PlaybackForm` per Replay: strip events/requests
+            // still queued from the PREVIOUS run (the 50 ms tick may
+            // not have drained them — a ghost replay starts from
+            // inside the previous `Finished` emit) belong to the
+            // disposed form. Applying them after this run's
+            // `NotifyStarted` would resurrect its "Stopped." state /
+            // sticky pause verb, and a leftover
+            // `PlaybackWaitUser { waiting: true }` (stop during WAIT
+            // FOR USER never queues the `false`) would disable this
+            // run's pause button. Modal/title requests stay: a modal
+            // blocks its worker, so none can be stale here.
+            self.playback_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.ui_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|r| !matches!(r, UiRequest::PlaybackWaitUser { .. }));
             self.engine.load_collection(&collection);
             // An empty `.mcr` still goes through `engine.start()`:
             // `StartPlayback` has no empty guard — the worker
@@ -2062,6 +2086,80 @@ mod tests {
         }
         wait_until_stopped(&rt);
         assert!(!rt.is_playing());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_replay_drops_stale_strip_events_and_wait_requests() {
+        // The strip tick drains queued events/requests every 50 ms and
+        // keys `NotifyStarted` (fresh PlaybackForm) off the run id,
+        // applying it BEFORE the drain. A queued ghost replay starts
+        // run B from INSIDE run A's `Finished` emit — before the tick
+        // ever drained A's events — so A's `Finished` must not survive
+        // into B's drain: applied after B's `Playing...` status it
+        // flips the live strip to "Stopped." with abort disabled and
+        // exit enabled while B is still running. A leftover
+        // `PlaybackWaitUser { waiting: true }` (stop during WAIT FOR
+        // USER never queues the `false`) must not survive either, or
+        // it disables B's pause button for the whole run.
+        let dir = std::env::temp_dir().join(format!("launcher-rt-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.mcr");
+        std::fs::write(&a, "DELAY : 200\n").unwrap();
+        let b = dir.join("b.mcr");
+        std::fs::write(&b, "DELAY : 3000\n").unwrap();
+
+        let (rt, _host) = runtime_with(vec![
+            entry(0x58, 0, &a.to_string_lossy(), true),
+            entry(0x59, 0, &b.to_string_lossy(), true),
+        ]);
+        assert!(rt.replay_index(0));
+        // Ghost chord pressed during A + stale wait request from A.
+        rt.inner
+            .pending_ghost_replays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((None, entry(0x59, 0, &b.to_string_lossy(), true)));
+        rt.inner
+            .ui_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(UiRequest::PlaybackWaitUser { waiting: true });
+
+        // Wait for the ghost replay (run B) to start from A's Finished.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rt.playback_run_id() != 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ghost replay never started run B"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(rt.is_playing(), "run B should be playing");
+
+        let events = rt.drain_playback_events();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, PlaybackEvent::Finished { .. })),
+            "stale Finished from run A leaked into run B's strip drain: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, PlaybackEvent::StatusChanged(s) if s.starts_with("Playing"))),
+            "run B's Playing status missing from drain: {events:?}"
+        );
+        let requests = rt.drain_ui_requests();
+        assert!(
+            !requests
+                .iter()
+                .any(|r| matches!(r, UiRequest::PlaybackWaitUser { .. })),
+            "stale PlaybackWaitUser request leaked into run B"
+        );
+
+        rt.play_stop();
+        wait_until_stopped(&rt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
