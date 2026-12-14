@@ -376,7 +376,7 @@ fn main_inner() -> ExitCode {
         Some(app::cli::InfoFlag::Help) => {
             println!(
                 "usage: openrecorder [file.mcr] [/a] [/c] [/sched]\n       \
-                 openrecorder --play <file.mcr>\n       \
+                 openrecorder --play <file.mcr|file.mcrpack|file.exe>\n       \
                  openrecorder --help | --version\n\n\
                  /a      autoplay the .mcr argument on start\n\
                  /c      close after autoplay finishes\n\
@@ -397,7 +397,7 @@ fn main_inner() -> ExitCode {
     // loudly (exit 1) instead of opening the GUI / forwarding to the
     // running instance and exiting 0 with the macro never played.
     if cli.headless_play_missing_file() {
-        eprintln!("usage: openrecorder --play <file.mcr>");
+        eprintln!("usage: openrecorder --play <file.mcr|file.mcrpack|file.exe>");
         return ExitCode::FAILURE;
     }
 

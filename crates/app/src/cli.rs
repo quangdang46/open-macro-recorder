@@ -409,8 +409,11 @@ fn play_text_headless_platform(
 }
 
 /// `--play file.mcr` — read the file then [`play_text_headless`].
-/// Unreadable files exit `1` like an empty macro (`ReadCommandsFromFile`
-/// returns an empty list for a missing file -> `cmds.Count == 0` -> 1).
+/// A `.mcrpack` or compiled exe instead gets the runner's payload
+/// semantics headlessly (trailer settings, exit 0 on empty — see
+/// `play_file_headless_platform`). Unreadable files exit `1` like an
+/// empty macro (`ReadCommandsFromFile` returns an empty list for a
+/// missing file -> `cmds.Count == 0` -> 1).
 pub fn play_file_headless(path: &Path) -> i32 {
     play_file_headless_platform(path, eng::backends::create_host, || {
         eng::SingleInstanceGuard::try_acquire_playback().map(Some)
@@ -433,14 +436,42 @@ fn play_file_headless_platform(
     // `read_text_csharp(&path.to_string_lossy())` so a non-UTF-8 path
     // doesn't get U+FFFD baked in before the open (zmp) — `fs::read`
     // takes the `Path` verbatim and the decode is identical.
-    match std::fs::read(path) {
-        Ok(bytes) => play_text_headless_platform(
-            &eng::mcr::decode_csharp_bytes(&bytes),
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("openrecorder: cannot read {}: {e}", path.display());
+            return 1;
+        }
+    };
+    // A `.mcrpack` or a compiled exe is the SAME macro the runner
+    // plays, so `--play` must use the runner's source semantics
+    // (APP-8): trailer consumed as playback settings, extp settings
+    // isolation, exit 0 on empty. Decoding either as plain macro text
+    // silently skipped the trailer as an unknown line under the full
+    // recorder settings (wrong abort/pause hotkeys, hideplaybox and
+    // blockinput ignored) — and a compiled exe was garbage-parsed as
+    // binary text. A foreign executable (no embedded payload) fails
+    // loudly, like the runner. Plain `.mcr` and any other text file
+    // keep the recorder contract below.
+    let is_pack = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mcrpack"));
+    match crate::payload_from_bytes(&bytes) {
+        Ok((text, crate::PayloadSource::CompiledExe)) => crate::play_payload_source_headless_with(
+            &text,
+            crate::PayloadSource::CompiledExe,
             make_platform,
             acquire_playback_lock,
         ),
+        Ok((text, _)) if is_pack => crate::play_payload_source_headless_with(
+            &text,
+            crate::PayloadSource::RawMcrPack,
+            make_platform,
+            acquire_playback_lock,
+        ),
+        Ok((text, _)) => play_text_headless_platform(&text, make_platform, acquire_playback_lock),
         Err(e) => {
-            eprintln!("openrecorder: cannot read {}: {e}", path.display());
+            eprintln!("openrecorder: {}: {e:#}", path.display());
             1
         }
     }
@@ -764,6 +795,95 @@ mod tests {
         assert_eq!(
             play_file_headless_with(&mcr, Box::new(eng::HeadlessHost::new())),
             0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_play_mcrpack_uses_runner_semantics() {
+        // `--play file.mcrpack` must agree with `openrecorder-run
+        // file.mcrpack` (APP-8 same-macro contract): the trailer is
+        // consumed as playback settings and an empty/trailer-only pack
+        // exits 0 (extp has no empty check), instead of the trailer
+        // being skipped as an unknown line under full recorder
+        // settings and empty exiting 1 like a plain `.mcr`.
+        let dir = std::env::temp_dir().join(format!("or_cli_test_pack_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let trailer = "abortkey=65;abortkeymod=0;pausekey=66;pausekeymod=0;\
+                       hideplaybox=1;blockinput=1";
+        for (name, text) in [
+            ("empty.mcrpack", String::new()),
+            ("trailer.mcrpack", trailer.to_string()),
+            ("keys.MCRPACK", format!("DELAY : 1\n{trailer}")),
+        ] {
+            let pack = dir.join(name);
+            std::fs::write(&pack, &text).unwrap();
+            assert_eq!(
+                play_file_headless_with(&pack, Box::new(eng::HeadlessHost::new())),
+                0,
+                "{name}"
+            );
+        }
+        // A malformed pack still fails the strict parse, like the runner.
+        let bad = dir.join("bad.mcrpack");
+        std::fs::write(&bad, format!("DELAY : notanint\n{trailer}")).unwrap();
+        assert_eq!(
+            play_file_headless_with(&bad, Box::new(eng::HeadlessHost::new())),
+            1
+        );
+        // Plain `.mcr`/other text keeps the recorder contract: empty
+        // exits 1 (no widening to arbitrary extensions).
+        for name in ["empty.mcr", "empty.txt"] {
+            let f = dir.join(name);
+            std::fs::write(&f, "").unwrap();
+            assert_eq!(
+                play_file_headless_with(&f, Box::new(eng::HeadlessHost::new())),
+                1,
+                "{name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_play_compiled_exe_extracts_payload() {
+        // `--play compiled.exe` must play the embedded payload (tolerant
+        // runner parse, trailer settings, exit 0 on empty), not decode
+        // the binary as macro text and play whatever command-looking
+        // strings happen to be inside it. A foreign exe (no payload)
+        // fails instead of garbage-parsing to "Empty macro."
+        let dir = std::env::temp_dir().join(format!("or_cli_test_exe_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let trailer = "abortkey=65;abortkeymod=0;pausekey=66;pausekeymod=0;\
+                       hideplaybox=1;blockinput=0";
+        let compiled = dir.join("macro.exe");
+        std::fs::write(
+            &compiled,
+            crate::append_payload(
+                b"MZfake-template",
+                format!("DELAY : 1\n{trailer}").as_bytes(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            play_file_headless_with(&compiled, Box::new(eng::HeadlessHost::new())),
+            0
+        );
+        let empty_compiled = dir.join("empty.exe");
+        std::fs::write(
+            &empty_compiled,
+            crate::append_payload(b"MZfake-template", trailer.as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(
+            play_file_headless_with(&empty_compiled, Box::new(eng::HeadlessHost::new())),
+            0
+        );
+        let foreign = dir.join("foreign.exe");
+        std::fs::write(&foreign, b"\x7fELF\x02\x01\x01\x00FAKE").unwrap();
+        assert_eq!(
+            play_file_headless_with(&foreign, Box::new(eng::HeadlessHost::new())),
+            1
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

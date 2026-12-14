@@ -675,9 +675,13 @@ fn play_payload_auto(
     source: PayloadSource,
     platform_host: Box<dyn eng::PlatformHost>,
 ) -> i32 {
-    play_payload_impl(payload, source, platform_host, true, || {
-        eng::SingleInstanceGuard::try_acquire_playback().map(Some)
-    })
+    play_payload_impl(
+        payload,
+        source,
+        move || platform_host,
+        true,
+        || eng::SingleInstanceGuard::try_acquire_playback().map(Some),
+    )
 }
 
 /// Parse-only preflight mirroring `play_payload_with`'s source-dependent
@@ -735,13 +739,34 @@ fn play_payload_with_lock(
     platform_host: Box<dyn eng::PlatformHost>,
     acquire_playback_lock: impl FnOnce() -> Result<Option<eng::SingleInstanceGuard>, eng::AcquireError>,
 ) -> i32 {
-    play_payload_impl(payload, source, platform_host, false, acquire_playback_lock)
+    play_payload_impl(
+        payload,
+        source,
+        move || platform_host,
+        false,
+        acquire_playback_lock,
+    )
+}
+
+/// Headless [`play_payload_source`] for `--play <file.mcrpack|file.exe>`
+/// (`cli.rs`): same source-dependent parse/settings/exit codes as the
+/// runner, but NO PlaybackForm strip — `--play` is the cron/systemd
+/// entry point and must never open a window. The platform host is
+/// created lazily, only after the parse/empty checks and the playback
+/// lock, mirroring `play_text_headless_platform`.
+pub(crate) fn play_payload_source_headless_with(
+    payload: &str,
+    source: PayloadSource,
+    make_platform: impl FnOnce() -> Box<dyn eng::PlatformHost>,
+    acquire_playback_lock: impl FnOnce() -> Result<Option<eng::SingleInstanceGuard>, eng::AcquireError>,
+) -> i32 {
+    play_payload_impl(payload, source, make_platform, false, acquire_playback_lock)
 }
 
 fn play_payload_impl(
     payload: &str,
     source: PayloadSource,
-    platform_host: Box<dyn eng::PlatformHost>,
+    make_platform: impl FnOnce() -> Box<dyn eng::PlatformHost>,
     ui: bool,
     acquire_playback_lock: impl FnOnce() -> Result<Option<eng::SingleInstanceGuard>, eng::AcquireError>,
 ) -> i32 {
@@ -904,6 +929,10 @@ fn play_payload_impl(
         }
     };
 
+    // The platform host is created only now — after the parse/empty
+    // checks and the playback lock — so a refused or malformed run
+    // never touches the OS backend (mirrors `--play` in cli.rs).
+    let platform_host = make_platform();
     // `Screen.PrimaryScreen` extent fallback for the strip's ctor
     // placement — read before the host moves into the engine.
     let screen_w = platform_host.primary_screen_width();
@@ -1035,14 +1064,16 @@ pub fn read_payload_file(path: &Path) -> Result<(String, PayloadSource)> {
     let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
     let (text, source) =
         payload_from_bytes(&bytes).with_context(|| format!("{}", path.display()))?;
+    // A leading-dot `.mcr` file name has NO `Path::extension()` in
+    // Rust, but it is still a plain macro file — check the whole file
+    // name as well so it doesn't fall into the `.mcrpack` semantics
+    // (trailer extraction, extp settings isolation, exit-0-on-empty).
+    let is_mcr_name = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mcr"))
+        || path
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(".mcr"));
     let source = match source {
-        PayloadSource::RawMcrPack
-            if path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("mcr")) =>
-        {
-            PayloadSource::RawMcr
-        }
+        PayloadSource::RawMcrPack if is_mcr_name => PayloadSource::RawMcr,
         s => s,
     };
     Ok((text, source))
@@ -1589,6 +1620,19 @@ mod tests {
             PayloadSource::RawMcrPack
         );
         assert_eq!(read_payload_file(&upper).unwrap().1, PayloadSource::RawMcr);
+        // A file literally named `.mcr` is a plain macro too:
+        // `Path::extension()` is `None` for leading-dot names, so an
+        // extension-only check misclassifies it as a `.mcrpack`
+        // (trailer extraction + extp settings + exit-0-on-empty).
+        for name in [".mcr", ".MCR"] {
+            let dot = dir.join(name);
+            std::fs::write(&dot, text).unwrap();
+            assert_eq!(
+                read_payload_file(&dot).unwrap().1,
+                PayloadSource::RawMcr,
+                "{name}"
+            );
+        }
         // Foreign executable: error names the file and the cause.
         let foreign = dir.join("foreign.exe");
         std::fs::write(&foreign, b"\x7fELF\x02\x01\x01\x00FAKE").unwrap();
