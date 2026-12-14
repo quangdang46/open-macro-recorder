@@ -408,6 +408,54 @@ impl UndoEngine {
         }
     }
 
+    /// An undo/redo re-inserted fresh row objects for a payload
+    /// (`restored`). Other entries logged against the ORIGINAL
+    /// rows (an earlier `AddCommands` for a row later deleted and
+    /// restored, a later `DeleteCommands` for a row re-added by
+    /// redo) hold dead identities for them: their inverse removal
+    /// then resolves only the surviving subset — leaving the
+    /// restored row behind, and the next redo duplicates it.
+    /// Re-point each dead identity at the restored row whose
+    /// serialization matches the payload line logged for that
+    /// slot (rows and payload lines are logged in the same
+    /// order; identical lines consume distinct restored rows
+    /// within one entry, but entries re-point independently —
+    /// an Add and a Delete may both own the same live row).
+    pub fn repoint_dead_rows(&mut self, except: usize, restored: &[SharedCommand]) {
+        if restored.is_empty() {
+            return;
+        }
+        let restored_lines: Vec<String> = restored
+            .iter()
+            .map(|cmd| cmd.lock().unwrap_or_else(|e| e.into_inner()).to_line())
+            .collect();
+        for (pos, action) in self.actions.iter_mut().enumerate() {
+            if pos == except || action.rows.is_empty() {
+                continue;
+            }
+            let payload: Vec<&str> = action
+                .commands_str
+                .split('\n')
+                .filter(|l| !l.is_empty())
+                .collect();
+            let mut used = vec![false; restored.len()];
+            for (slot, row) in action.rows.iter_mut().enumerate() {
+                if row.upgrade().is_some() {
+                    continue;
+                }
+                let Some(line) = payload.get(slot) else {
+                    continue;
+                };
+                if let Some(i) =
+                    (0..restored.len()).find(|&i| !used[i] && restored_lines[i] == *line)
+                {
+                    used[i] = true;
+                    *row = Arc::downgrade(&restored[i]);
+                }
+            }
+        }
+    }
+
     /// An edit dialog replaced a row's `Arc` in place
     /// (`replace_command`): keep every logged identity pointing at
     /// the live row.
@@ -1396,6 +1444,12 @@ impl AppState {
                 indent_note_insert(&self.collection, at, &cmds);
                 self.collection.insert_range_at(at, cmds.iter().cloned());
                 self.undo.set_rows(action_pos, &cmds);
+                // The restored rows are fresh Arcs — earlier entries
+                // logged against the originals (e.g. the paste that
+                // added a since-deleted row) must follow them, or
+                // undoing that entry leaves the restored row behind
+                // and its redo duplicates it.
+                self.undo.repoint_dead_rows(action_pos, &cmds);
                 self.dirty = true;
                 // `BulkAddCommands` builds fresh `ListViewItem`s for the
                 // restored rows — they are NOT selected — while surviving
@@ -1429,6 +1483,10 @@ impl AppState {
                 indent_note_insert(&self.collection, at, &cmds);
                 self.collection.insert_range_at(at, cmds.iter().cloned());
                 self.undo.set_rows(action_pos, &cmds);
+                // Same fresh-Arc re-pointing as undo-of-delete: a
+                // later Delete entry for these rows must follow the
+                // re-added objects, not the dead originals.
+                self.undo.repoint_dead_rows(action_pos, &cmds);
                 self.dirty = true;
                 // Re-added items were never selected in C# — only the
                 // surviving rows' selection/focus shift past the insert.
@@ -4820,6 +4878,62 @@ mod tests {
         state.confirm_dialog();
         assert!(state.redo());
         assert_eq!(state.collection().to_lines(), "DELAY : 1\n");
+    }
+
+    #[test]
+    fn undo_of_add_after_delete_undo_restore_removes_restored_row() {
+        // Paste logs AddCommands for both rows; deleting one pasted
+        // row and undoing the delete restores it as a FRESH Arc, so
+        // the earlier Add entry's identity for that row is dead.
+        // Undoing the paste must still remove both rows (the
+        // specified removes by position) — removing only the
+        // surviving identity leaves the restored row behind, and
+        // redoing the paste then duplicates it.
+        let mut state = AppState::new();
+        state.set_clipboard_text("DELAY : 1\r\nCOMMENT : b\r\n");
+        state.paste();
+        assert_eq!(state.collection().to_lines(), "DELAY : 1\nCOMMENT : b\n");
+        state.set_selection(&[0]);
+        state.delete_selected(false);
+        assert_eq!(state.collection().to_lines(), "COMMENT : b\n");
+        // Undo the delete: DELAY returns as a fresh row object.
+        assert!(state.undo());
+        assert_eq!(state.collection().to_lines(), "DELAY : 1\nCOMMENT : b\n");
+        // Undo the paste: BOTH pasted rows go.
+        assert!(state.undo());
+        assert_eq!(state.collection().to_lines(), "");
+        // Redo the paste: exactly the two rows, no duplicate DELAY.
+        assert!(state.redo());
+        assert_eq!(state.collection().to_lines(), "DELAY : 1\nCOMMENT : b\n");
+        // Redo the delete: the DELAY goes again.
+        assert!(state.redo());
+        assert_eq!(state.collection().to_lines(), "COMMENT : b\n");
+    }
+
+    #[test]
+    fn redo_of_delete_after_redo_add_and_edit_removes_row() {
+        // Mirror hazard: paste -> delete -> undo delete -> undo
+        // paste -> redo paste re-inserts a fresh Arc; editing it
+        // replaces the Arc again. Redoing the delete must still
+        // remove that row — its logged identity points at the
+        // long-gone restore and the payload no longer matches the
+        // edited serialization, so it used to no-op.
+        let mut state = AppState::new();
+        state.set_clipboard_text("COMMENT : b\r\n");
+        state.paste();
+        state.set_selection(&[0]);
+        state.delete_selected(false);
+        assert!(state.undo()); // undo delete
+        assert!(state.undo()); // undo paste
+        assert!(state.collection().is_empty());
+        assert!(state.redo()); // redo paste
+        assert_eq!(state.collection().to_lines(), "COMMENT : b\n");
+        let _ = state.edit_command(0);
+        let edited = mcr::parse_multiline("COMMENT : edited").unwrap().remove(0);
+        state.replace_command(0, edited);
+        state.confirm_dialog();
+        assert!(state.redo()); // redo delete
+        assert_eq!(state.collection().to_lines(), "");
     }
 
     #[test]
