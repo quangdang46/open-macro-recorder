@@ -1197,18 +1197,70 @@ fn sync_parent_dir(path: &Path) {
 ///   degrading those to a truncating write would risk the only copy
 ///   exactly when the disk cannot take the new content.
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_file_atomic_with(path, bytes, &mut |tmp, mode| {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(mode);
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-        opts.open(tmp)
-    })
+    write_file_atomic_with(path, bytes, &mut create_tmp_exclusive)
+}
+
+/// Create the atomic-write tmp sibling exclusively with `mode`
+/// (unix) from the start — see the mode-window note in
+/// [`write_file_atomic_core`].
+fn create_tmp_exclusive(tmp: &Path, mode: u32) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    opts.open(tmp)
+}
+
+/// Copy `from` onto `to` with the same guarantees as
+/// [`write_file_atomic`] — the COPY FILE command's writer. A plain
+/// `fs::copy` truncates the destination before writing, so a full
+/// disk (or crash) mid-copy destroys the old destination and leaves
+/// a torn prefix in its place; it also stamps the SOURCE mode onto
+/// an existing destination, silently widening a private 0600 file
+/// to the source's 0644. Here the content streams into a tmp
+/// sibling and renames over the destination only once complete and
+/// synced: a failed copy leaves the old destination byte-for-byte
+/// intact and no tmp litter. An existing destination keeps its own
+/// permissions/xattrs (like overwriting through a truncating
+/// writer); a fresh destination gets the source's permissions,
+/// matching `fs::copy`. Symlinked destinations are followed,
+/// read-only destinations error, and the hard-link / read-only-
+/// directory cases fall back to an in-place `fs::copy` exactly like
+/// [`write_file_atomic`]'s in-place fallback.
+pub fn copy_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
+    let source = fs::File::open(from)?;
+    let source_md = source.metadata().ok();
+    #[cfg(unix)]
+    let new_file_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        source_md
+            .as_ref()
+            .map(|md| md.permissions().mode() & 0o7777)
+            .unwrap_or(0o666)
+    };
+    #[cfg(not(unix))]
+    let new_file_mode = 0o666;
+    let fresh_permissions = source_md.as_ref().map(|md| md.permissions());
+    let mut source = Some(source);
+    write_file_atomic_core(
+        to,
+        new_file_mode,
+        fresh_permissions.as_ref(),
+        &mut create_tmp_exclusive,
+        &mut |file| {
+            let mut src = source
+                .take()
+                .expect("copy content writer runs at most once");
+            io::copy(&mut src, file)?;
+            Ok(())
+        },
+        &mut |effective| fs::copy(from, effective).map(|_| ()),
+    )
 }
 
 /// [`write_file_atomic`] core with the tmp-file opener injected, so
@@ -1221,6 +1273,33 @@ fn write_file_atomic_with(
     path: &Path,
     bytes: &[u8],
     create_tmp: &mut dyn FnMut(&Path, u32) -> io::Result<fs::File>,
+) -> io::Result<()> {
+    write_file_atomic_core(
+        path,
+        0o666,
+        None,
+        create_tmp,
+        &mut |file| file.write_all(bytes),
+        &mut |effective| fs::write(effective, bytes),
+    )
+}
+
+/// [`write_file_atomic`] / [`copy_file_atomic`] shared core:
+/// `write_content` streams the new content into the tmp sibling
+/// (any error — full disk, quota, a source that dies mid-copy —
+/// removes the tmp and leaves the previous file intact);
+/// `write_in_place` is the truncating fallback for the hard-link
+/// and read-only-directory cases. `new_file_mode` /
+/// `fresh_permissions` apply only when no file exists yet at the
+/// destination (a first save gets `0666 & umask`; a fresh copy
+/// gets the source's permissions).
+fn write_file_atomic_core(
+    path: &Path,
+    new_file_mode: u32,
+    fresh_permissions: Option<&fs::Permissions>,
+    create_tmp: &mut dyn FnMut(&Path, u32) -> io::Result<fs::File>,
+    write_content: &mut dyn FnMut(&mut fs::File) -> io::Result<()>,
+    write_in_place: &mut dyn FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let effective = resolve_symlink_target(path)?;
     let existing = fs::metadata(&effective).ok();
@@ -1235,7 +1314,7 @@ fn write_file_atomic_with(
         {
             use std::os::unix::fs::MetadataExt;
             if md.nlink() > 1 {
-                return fs::write(&effective, bytes);
+                return write_in_place(&effective);
             }
         }
     }
@@ -1265,10 +1344,10 @@ fn write_file_atomic_with(
         existing
             .as_ref()
             .map(|md| md.permissions().mode() & 0o7777)
-            .unwrap_or(0o666)
+            .unwrap_or(new_file_mode)
     };
     #[cfg(not(unix))]
-    let tmp_mode = 0o666;
+    let tmp_mode = new_file_mode;
     let mut file = match create_tmp(&tmp, tmp_mode) {
         Ok(file) => file,
         Err(e)
@@ -1278,7 +1357,7 @@ fn write_file_atomic_with(
             // Read-only directory, writable existing file (the
             // read-only-file case returned above): write in place.
             // Permissions/inode/xattrs are preserved by construction.
-            return fs::write(&effective, bytes);
+            return write_in_place(&effective);
         }
         Err(e) => return Err(e),
     };
@@ -1294,8 +1373,14 @@ fn write_file_atomic_with(
         // `user.*` attributes, ACLs): the rename replaces the
         // inode, so copy them onto the tmp before content lands.
         copy_file_attributes_best_effort(&effective, &tmp);
+    } else if let Some(permissions) = fresh_permissions {
+        // Fresh destination (a copy): restore any source-mode bits
+        // umask stripped at creation, before content lands — the
+        // tmp was created with that same mode, so this never widens
+        // past what the source already exposed.
+        let _ = fs::set_permissions(&tmp, permissions.clone());
     }
-    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    let write_result = write_content(&mut file).and_then(|()| file.sync_all());
     drop(file);
     if write_result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -3657,5 +3742,88 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read_to_string(&ro).unwrap(), "keep");
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    /// A content writer that dies mid-stream (full disk, quota, a
+    /// copy source that errors after a partial read) must leave the
+    /// previous destination byte-for-byte intact and no tmp litter
+    /// behind — the guarantee COPY FILE and Save both rely on.
+    /// Fault-injected through the core's writer closure: a real
+    /// ENOSPC needs a size-capped filesystem the test suite cannot
+    /// assume.
+    #[test]
+    fn atomic_core_mid_write_failure_keeps_destination_and_cleans_tmp() {
+        let dir = temp_file("atomic-mid-write")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let path = dir.join("macro.mcr");
+        fs::write(&path, "old content").unwrap();
+        let err = write_file_atomic_core(
+            &path,
+            0o666,
+            None,
+            &mut create_tmp_exclusive,
+            &mut |file| {
+                file.write_all(b"torn prefix")?;
+                Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "no space left on device",
+                ))
+            },
+            &mut |_| panic!("in-place fallback must not run on a write failure"),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old content");
+        let litter: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(litter.is_empty(), "tmp litter left behind: {litter:?}");
+    }
+
+    /// `copy_file_atomic`: fresh destination takes the source's
+    /// permissions (like `fs::copy`), an existing destination keeps
+    /// its own, and a symlinked destination stays a symlink with
+    /// the content landing on its target.
+    #[cfg(unix)]
+    #[test]
+    fn copy_file_atomic_permissions_and_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_file("copy-atomic").parent().unwrap().to_path_buf();
+        let src = dir.join("src.bin");
+        fs::write(&src, b"payload").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let fresh = dir.join("fresh.bin");
+        copy_file_atomic(&src, &fresh).unwrap();
+        assert_eq!(fs::read(&fresh).unwrap(), b"payload");
+        assert_eq!(
+            fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        let existing = dir.join("existing.bin");
+        fs::write(&existing, b"secret").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o600)).unwrap();
+        copy_file_atomic(&src, &existing).unwrap();
+        assert_eq!(fs::read(&existing).unwrap(), b"payload");
+        assert_eq!(
+            fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let target = dir.join("target.bin");
+        fs::write(&target, b"old").unwrap();
+        let link = dir.join("link.bin");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        copy_file_atomic(&src, &link).unwrap();
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"payload");
     }
 }

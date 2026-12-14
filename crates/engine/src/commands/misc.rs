@@ -267,7 +267,11 @@ impl MacroCommand for CopyFileCommand {
         let to = Path::new(to_resolved.as_ref());
         if self.from_filename != self.to_filename && from.is_file() && !same_existing_file(from, to)
         {
-            std::fs::copy(from, to).unwrap_or_else(|e| panic!("{e}"));
+            // Atomic tmp+rename copy, not `fs::copy`: a full disk
+            // mid-copy must not truncate the old destination into a
+            // torn prefix, and the destination keeps its own
+            // permissions instead of inheriting the source's.
+            crate::settings_store::copy_file_atomic(from, to).unwrap_or_else(|e| panic!("{e}"));
         }
         None
     }
@@ -1638,6 +1642,42 @@ mod tests {
         };
         run(&mut del, &host, &mut pb);
         assert!(!src.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// COPY FILE onto an existing destination must keep the
+    /// destination's permissions: `fs::copy` truncates in place and
+    /// then stamps the SOURCE mode on the destination, so copying a
+    /// world-readable file over a private 0600 file silently widened
+    /// it to 0644 (and a full disk mid-copy left a torn prefix where
+    /// the old content had been — the copy now lands via the same
+    /// tmp+rename writer as Save, so a failed copy leaves the old
+    /// destination intact).
+    #[cfg(unix)]
+    #[test]
+    fn copy_file_preserves_destination_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("misc-copy-perms-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.txt");
+        let dst = dir.join("dst.txt");
+        std::fs::write(&src, b"new data").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&dst, b"secret").unwrap();
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        let mut cp = CopyFileCommand {
+            from_filename: src.to_string_lossy().into_owned(),
+            to_filename: dst.to_string_lossy().into_owned(),
+        };
+        run(&mut cp, &host, &mut pb);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new data");
+        assert_eq!(
+            std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "COPY FILE must not widen the destination's permissions"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

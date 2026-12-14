@@ -442,6 +442,15 @@ fn run_helper(req: &HelperRequest) -> Option<String> {
     }
 }
 
+/// Kill and reap a helper whose request never landed, so it cannot
+/// outlive the failed prompt as a zombie (or, if it is somehow
+/// still alive waiting on stdin, as an orphan prompt). Best-effort:
+/// both calls failing just means it already exited and was reaped.
+fn reap_failed_helper(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_helper_inner(req: &HelperRequest) -> Result<String, String> {
     let exe =
         std::env::current_exe().map_err(|e| format!("cannot resolve own executable path: {e}"))?;
@@ -455,12 +464,21 @@ fn run_helper_inner(req: &HelperRequest) -> Result<String, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot spawn fallback prompt helper: {e}"))?;
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| "fallback prompt helper stdin unavailable".to_string())?
-        .write_all(encode_request(req).as_bytes())
-        .map_err(|e| format!("cannot write fallback prompt request: {e}"))?;
+    // A failed request write (helper died before reading, broken
+    // pipe) must still reap the child: dropping a `Child` neither
+    // kills nor waits it, so the dead helper would linger as a
+    // zombie for the rest of the GUI session — one per failed
+    // prompt.
+    let write_result = match child.stdin.take() {
+        Some(mut stdin) => stdin
+            .write_all(encode_request(req).as_bytes())
+            .map_err(|e| format!("cannot write fallback prompt request: {e}")),
+        None => Err("fallback prompt helper stdin unavailable".to_string()),
+    };
+    if let Err(reason) = write_result {
+        reap_failed_helper(&mut child);
+        return Err(reason);
+    }
     let output = child
         .wait_with_output()
         .map_err(|e| format!("cannot wait for fallback prompt helper: {e}"))?;
@@ -764,6 +782,23 @@ mod tests {
         assert!(portal_file_chooser_answers_at(Some(&address)));
 
         let _ = daemon.kill();
+    }
+
+    /// A helper whose request write failed is killed AND reaped —
+    /// dropping the `Child` alone would leave a zombie (dead
+    /// helper) or an orphan prompt (live one) behind.
+    #[cfg(unix)]
+    #[test]
+    fn reap_failed_helper_kills_and_reaps() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        reap_failed_helper(&mut child);
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "reaped helper must report an exit status, not linger"
+        );
     }
 
     #[test]
