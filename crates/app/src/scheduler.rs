@@ -1321,7 +1321,12 @@ fn cron_schedule_exprs_at(
 /// than a year out (the picker allows up to 9998) would run years
 /// early and then self-delete. The guard compares the local
 /// wall-clock `date` stamp (the same clock cron matched on) with
-/// the picked datetime and does nothing in earlier years; the
+/// the picked datetime and does nothing in earlier years. The
+/// comparison is at-or-after, not equality: cron invokes skipped
+/// jobs late (suspend/resume, wall-clock jump, daemon restart),
+/// and an exact-minute guard would reject that late fire, so the
+/// macro would never run and the block would leak, re-checking
+/// yearly against a guard whose minute no longer matches. The
 /// self-deletion then removes the block after the macro plays
 /// (even if the exe fails to spawn: "once" still means once).
 /// The `\%` escapes are crontab-level: cron turns `\%` into the
@@ -1358,8 +1363,8 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
     let base = format!("{} {} /a /c", cron_quote(exe), cron_quote(&m.file));
     if m.frequency == Frequency::OneTime {
         format!(
-            "[ \"$(date +\\%Y-\\%m-\\%d-\\%H-\\%M)\" = \
-             \"{:04}-{:02}-{:02}-{:02}-{:02}\" ] && \
+            "[ \"$(date +\\%Y\\%m\\%d\\%H\\%M)\" -ge \
+             {:04}{:02}{:02}{:02}{:02} ] && \
              {{ {base} ; crontab -l 2>/dev/null | grep -vE ': {}$' | crontab -; }} \
              # openrecorder-onetime: {marker}",
             start.year(),
@@ -1664,11 +1669,11 @@ fn onetime_start(m: &ScheduledMacro, hh: i32, mm: i32) -> NaiveDateTime {
 /// A picked wall time can fall in a DST spring-forward gap (02:30 on
 /// the day clocks jump 02:00 -> 03:00): that local minute never
 /// occurs, so every backend would be handed a boundary that cannot
-/// fire — worst on cron, whose full-date guard compares against a
-/// `date` stamp that never equals the gap minute (cron's own
-/// run-skipped-jobs-immediately behaviour invokes the command at
-/// 03:00, the guard rejects it, and the block leaks, re-checking
-/// yearly against a guard whose year no longer matches). The
+/// fire — worst on cron, whose fields would name the gap minute
+/// itself (cron's run-skipped-jobs-immediately behaviour invokes
+/// the command at 03:00, and the at-or-after guard would accept
+/// it, but launchd/schtasks get no such late invocation for a
+/// boundary that never exists). The
 /// roll-forward above can land in a gap too (registered at 01:59:30,
 /// `now + 1min` truncates to the nonexistent 02:00). Shift such a
 /// boundary forward to the first minute that exists — the gap end,
@@ -3347,7 +3352,7 @@ mod tests {
                 "/usr/local/bin/openrecorder",
                 "test.mcr_u20_-_u20_Macro"
             ),
-            "[ \"$(date +\\%Y-\\%m-\\%d-\\%H-\\%M)\" = \"2099-06-10-14-30\" ] && \
+            "[ \"$(date +\\%Y\\%m\\%d\\%H\\%M)\" -ge 209906101430 ] && \
              { '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c ; \
              crontab -l 2>/dev/null | grep -vE ': test\\.mcr_u20_-_u20_Macro$' | crontab -; } \
              # openrecorder-onetime: test.mcr_u20_-_u20_Macro"
@@ -3356,6 +3361,22 @@ mod tests {
         assert_eq!(
             cron_command(&m, "/usr/local/bin/openrecorder", "x"),
             "'/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c"
+        );
+    }
+
+    #[test]
+    fn cron_onetime_guard_accepts_late_fire() {
+        // Cron invokes skipped jobs late (suspend/resume, wall-clock
+        // jump, daemon restart): the guard must accept any stamp at
+        // or after the picked minute, not only the exact minute, or
+        // a late fire neither runs the macro nor self-deletes and
+        // the block leaks, re-checking yearly forever. Earlier
+        // years (cron has no year field) must still be rejected.
+        let m = entry(Frequency::OneTime);
+        let cmd = cron_command(&m, "/usr/local/bin/openrecorder", "x");
+        assert!(
+            cmd.contains("[ \"$(date +\\%Y\\%m\\%d\\%H\\%M)\" -ge 209906101430 ]"),
+            "{cmd}"
         );
     }
 
