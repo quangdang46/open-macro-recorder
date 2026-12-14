@@ -1197,14 +1197,16 @@ fn sync_parent_dir(path: &Path) {
 ///   degrading those to a truncating write would risk the only copy
 ///   exactly when the disk cannot take the new content.
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_file_atomic_with(path, bytes, &mut |tmp| {
+    write_file_atomic_with(path, bytes, &mut |tmp, mode| {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o666);
+            opts.mode(mode);
         }
+        #[cfg(not(unix))]
+        let _ = mode;
         opts.open(tmp)
     })
 }
@@ -1212,11 +1214,13 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// [`write_file_atomic`] core with the tmp-file opener injected, so
 /// tests can simulate a directory that refuses tmp creation (a
 /// read-only directory) — chmod cannot reproduce that when the test
-/// process runs as root.
+/// process runs as root. The opener also receives the creation mode
+/// for the tmp sibling (unix): the existing file's mode when
+/// replacing one, `0o666` for a first save.
 fn write_file_atomic_with(
     path: &Path,
     bytes: &[u8],
-    create_tmp: &mut dyn FnMut(&Path) -> io::Result<fs::File>,
+    create_tmp: &mut dyn FnMut(&Path, u32) -> io::Result<fs::File>,
 ) -> io::Result<()> {
     let effective = resolve_symlink_target(path)?;
     let existing = fs::metadata(&effective).ok();
@@ -1247,7 +1251,25 @@ fn write_file_atomic_with(
             .unwrap_or(0)
     ));
     let tmp = PathBuf::from(tmp);
-    let mut file = match create_tmp(&tmp) {
+    // Create the tmp with the existing file's mode from the start
+    // (umask can only narrow it further; the set_permissions below
+    // restores any bits umask stripped, before content lands).
+    // Creating `0666 & umask` and chmod-ing afterwards left a
+    // window where another local user could open the still-empty
+    // tmp and keep that fd: permission checks happen at open, so
+    // the later chmod to a private 0600 would not revoke their
+    // read access to the content written afterwards.
+    #[cfg(unix)]
+    let tmp_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        existing
+            .as_ref()
+            .map(|md| md.permissions().mode() & 0o7777)
+            .unwrap_or(0o666)
+    };
+    #[cfg(not(unix))]
+    let tmp_mode = 0o666;
+    let mut file = match create_tmp(&tmp, tmp_mode) {
         Ok(file) => file,
         Err(e)
             if e.kind() == io::ErrorKind::PermissionDenied
@@ -1261,13 +1283,11 @@ fn write_file_atomic_with(
         Err(e) => return Err(e),
     };
     if let Some(md) = &existing {
-        // Copy the existing file's permissions onto the tmp BEFORE
-        // any content lands in it: the tmp is created `0666 & umask`,
-        // so copying after the write (as this used to) left a private
-        // (0600) macro's new content group/world-readable for the
-        // whole write+sync window — and forever if the process died
-        // mid-save and orphaned the tmp sibling. Best-effort: content
-        // correctness must not fail on an attribute copy the
+        // Restore any permission bits umask stripped at creation
+        // BEFORE any content lands in the tmp (creation already used
+        // the existing mode, so this only ever widens back to what
+        // the user had — never exposes a private file). Best-effort:
+        // content correctness must not fail on an attribute copy the
         // filesystem refuses.
         let _ = fs::set_permissions(&tmp, md.permissions());
         // Same carry-over for xattrs/ACL/ownership (Finder tags,
@@ -3470,7 +3490,7 @@ mod tests {
         let dir = temp_file("atomic-ro-dir").parent().unwrap().to_path_buf();
         let path = dir.join("macro.mcr");
         fs::write(&path, "old").unwrap();
-        let denied = &mut |_: &Path| {
+        let denied = &mut |_: &Path, _: u32| {
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "read-only directory",
@@ -3488,7 +3508,7 @@ mod tests {
 
         // A non-permission tmp failure (full disk, quota) must NOT
         // silently degrade to a truncating in-place write.
-        let full = &mut |_: &Path| {
+        let full = &mut |_: &Path, _: u32| {
             Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 "no space left on device",
@@ -3499,15 +3519,61 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
     }
 
+    /// The tmp sibling must be CREATED with the existing file's
+    /// mode, not created `0666 & umask` and chmod-ed afterwards:
+    /// permission checks happen at open, so another local user who
+    /// opened the still-empty tmp in that window would keep read
+    /// access to the private content written after the chmod.
+    /// Deterministic via the injected opener, which records the
+    /// requested mode and the tmp's on-disk mode at creation.
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_tmp_created_with_existing_mode() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let dir = temp_file("atomic-tmp-mode").parent().unwrap().to_path_buf();
+        for (name, existing_mode, want_create) in [
+            ("secret.mcr", Some(0o600), 0o600),
+            ("shared.mcr", Some(0o640), 0o640),
+            ("fresh.mcr", None, 0o666),
+        ] {
+            let path = dir.join(name);
+            if let Some(mode) = existing_mode {
+                fs::write(&path, "old").unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let mut seen: Option<(u32, u32)> = None;
+            let opener = &mut |tmp: &Path, mode: u32| {
+                let file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(mode)
+                    .open(tmp)?;
+                let on_disk = fs::metadata(tmp).unwrap().permissions().mode() & 0o7777;
+                seen = Some((mode, on_disk));
+                Ok(file)
+            };
+            write_file_atomic_with(&path, b"new", opener).unwrap();
+            let (requested, on_disk) = seen.expect("opener ran");
+            assert_eq!(requested, want_create, "{name}: creation mode");
+            // umask may only narrow the requested mode, never widen.
+            assert_eq!(on_disk & !requested, 0, "{name}: tmp widened at create");
+            if let Some(mode) = existing_mode {
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    mode,
+                    "{name}: final mode preserved"
+                );
+            }
+        }
+    }
+
     /// A private (0600) existing file must never have its new content
-    /// sitting in a group/world-readable tmp sibling during the save:
-    /// the tmp is created `0666 & umask` and the permission copy used
-    /// to run only AFTER write+sync, so for the whole write window —
-    /// and forever, if the process died mid-save and orphaned the
-    /// tmp — a macro the user deliberately kept private (typed
-    /// passwords are macro content) was readable by other local
-    /// users. Poll the tmp sibling while a large write is in flight:
-    /// every sample that already holds content must be owner-only.
+    /// sitting in a group/world-readable tmp sibling during the save.
+    /// Poll the tmp sibling while a large write is in flight: every
+    /// sample that already holds content must be owner-only. (The
+    /// creation-mode test above pins the deterministic half; this
+    /// poll is a timing-dependent guard, so never observing the tmp
+    /// mid-write is not a failure.)
     #[cfg(unix)]
     #[test]
     fn write_file_atomic_tmp_never_exposes_private_content() {
@@ -3519,8 +3585,12 @@ mod tests {
         let path = dir.join("secret.mcr");
         fs::write(&path, "old").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        // Large enough that write+sync spans many poll iterations.
-        let payload = vec![b'x'; 128 * 1024 * 1024];
+        // Large enough that write+sync spans many poll iterations,
+        // small enough not to fill a tmpfs /tmp: the 128 MiB payload
+        // this used to write was left behind in the temp dir, so a
+        // few suite runs filled a 512 MiB /tmp and every later run
+        // failed ENOSPC here (and in unrelated tests).
+        let payload = vec![b'x'; 32 * 1024 * 1024];
         let mut saw_content = false;
         for _ in 0..5 {
             let writer_path = path.clone();
@@ -3554,11 +3624,16 @@ mod tests {
                 break;
             }
         }
-        assert!(saw_content, "never observed the tmp sibling mid-write");
+        // No assert on saw_content: under parallel test load the
+        // polling thread can be descheduled for the whole write,
+        // which used to flake this test in full-suite runs. Any
+        // sample that WAS observed already asserted owner-only.
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        // Don't leave the payload behind in the temp dir (see above).
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The in-place fallback keeps the read-only-FILE contract: a
@@ -3572,7 +3647,7 @@ mod tests {
         let ro = dir.join("ro.mcr");
         fs::write(&ro, "keep").unwrap();
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o444)).unwrap();
-        let denied = &mut |_: &Path| {
+        let denied = &mut |_: &Path, _: u32| {
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "read-only directory",
