@@ -103,6 +103,18 @@ export component CommandList inherits Rectangle {
     // Row click: parent recomputes the selection (ctrl toggles, shift
     // selects the range from the anchor) and rewrites `rows` selected flags.
     callback selection-changed(int, bool, bool);
+    // Marquee (selection rectangle) drag from the empty client area —
+    // comctl32 ListView: dragging in empty space selects every row the
+    // rectangle intersects, Ctrl adds to the pre-drag selection,
+    // Escape cancels and restores it. `marquee-started` fires on the
+    // empty-area mouse-down BEFORE the plain-click sentinel clears
+    // the selection (Rust snapshots it); `marquee-changed` reports
+    // the intersected row range (-1/-1 = none) and whether Ctrl/Shift
+    // was held at mouse-down.
+    callback marquee-started();
+    callback marquee-changed(int, int, bool);
+    callback marquee-finished();
+    callback marquee-cancelled();
     // FocusedItem moved WITHOUT a selection change — a plain/right
     // click on an already-selected row. `selection-changed` never
     // fires there, but `FocusedItem` still follows the click, so
@@ -208,6 +220,56 @@ export component CommandList inherits Rectangle {
     // release is swallowed and further moves must NOT re-arm the drag
     // (the desktop UI DoDragDrop: Esc cancels, there is no re-drag mid-gesture).
     private property <bool> drag-cancelled: false;
+    // Marquee state: `empty-press` = the current left press landed in
+    // the empty client area (press-row stays -1); past the 4px drag
+    // threshold `marquee-active` turns on and the rectangle (list-ta
+    // coords, clamped to the client area for painting) tracks the
+    // pointer. `marquee-cancelled-flag` swallows the rest of the
+    // gesture after Escape, like `drag-cancelled`.
+    private property <bool> empty-press: false;
+    private property <bool> marquee-active: false;
+    private property <bool> marquee-additive: false;
+    private property <bool> marquee-cancelled-flag: false;
+    private property <length> marquee-x: 0px;
+    private property <length> marquee-y: 0px;
+    private property <length> marquee-w: 0px;
+    private property <length> marquee-h: 0px;
+    private property <int> marquee-last-first: -2;
+    private property <int> marquee-last-last: -2;
+
+    // Recompute the marquee rectangle + intersected row range from
+    // the press point and the live pointer (list-ta coords). Called
+    // on pointer move and from the edge auto-scroll timer (rows move
+    // under a stationary pointer). Reports only on range change so
+    // Rust doesn't refresh per mouse-move pixel.
+    function update-marquee() {
+        let x0 = min(root.press-x, list-ta.mouse-x);
+        let x1 = max(root.press-x, list-ta.mouse-x);
+        let y0 = min(root.press-y, list-ta.mouse-y);
+        let y1 = max(root.press-y, list-ta.mouse-y);
+        // Paint clamped to the client area (comctl32 clips the
+        // rectangle to the ListView client rect).
+        root.marquee-x = max(x0, 0px);
+        root.marquee-y = max(y0, 0px);
+        root.marquee-w = max(min(x1, root.list-w) - root.marquee-x, 0px);
+        root.marquee-h = max(min(y1, root.view-h) - root.marquee-y, 0px);
+        // Row intersection in content coords: row i intersects when
+        // i*row-h < cy1 && (i+1)*row-h > cy0.
+        let cy0 = y0 - flick.content-y;
+        let cy1 = y1 - flick.content-y;
+        let first = root.rows.length == 0 || cy1 <= 0px
+            || cy0 >= root.content-h ? -1
+            : max(min(floor(cy0 / root.row-h), root.rows.length - 1), 0);
+        let last = first < 0 ? -1
+            : max(min(ceil(cy1 / root.row-h) - 1, root.rows.length - 1), 0);
+        let f = last < first ? -1 : first;
+        let l = last < first ? -1 : last;
+        if (f != root.marquee-last-first || l != root.marquee-last-last) {
+            root.marquee-last-first = f;
+            root.marquee-last-last = l;
+            root.marquee-changed(f, l, root.marquee-additive);
+        }
+    }
 
     // Pointer input for the whole ListView client area is owned by the
     // persistent `list-ta` TouchArea declared AFTER `flick` (see below) —
@@ -501,8 +563,21 @@ export component CommandList inherits Rectangle {
                         // item — collapses the selection UNLESS
                         // Ctrl/Shift is held. `selection-changed(-1)` is
                         // the empty-area sentinel: Rust clears the
-                        // selection and the focused item.
+                        // selection and the focused item. A drag from
+                        // here is the comctl32 marquee: snapshot first
+                        // (Ctrl unions against it, Escape restores it),
+                        // then the sentinel.
                         fs.focus();
+                        root.press-x = list-ta.mouse-x;
+                        root.press-y = list-ta.mouse-y;
+                        root.empty-press = true;
+                        root.marquee-active = false;
+                        root.marquee-cancelled-flag = false;
+                        root.marquee-additive =
+                            ev.modifiers.control || ev.modifiers.shift;
+                        root.marquee-last-first = -2;
+                        root.marquee-last-last = -2;
+                        root.marquee-started();
                         if (!ev.modifiers.control && !ev.modifiers.shift) {
                             root.selection-changed(-1, false, false);
                         }
@@ -537,8 +612,12 @@ export component CommandList inherits Rectangle {
                 }
             } else if (ev.kind == PointerEventKind.move
                        && list-ta.pressed
-                       && ev.button == PointerEventButton.left
                        && root.press-row >= 0) {
+                // NOTE: no `ev.button == left` gate — Slint reports
+                // `other` as the button on move events (verified live
+                // under Xvfb); `pressed` + `press-row` already prove
+                // a left press started this gesture. The old gate
+                // made row drag-reorder dead.
                 if (!root.drag-started && !root.drag-cancelled) {
                     // the desktop UI drag threshold = SM_CXDRAG/SM_CYDRAG
                     // (~4px per axis, leave the drag rect in ANY
@@ -605,6 +684,45 @@ export component CommandList inherits Rectangle {
                         }
                     }
                 }
+            } else if (ev.kind == PointerEventKind.move
+                       && list-ta.pressed
+                       && root.empty-press
+                       && !root.marquee-cancelled-flag) {
+                // Marquee drag from the empty client area. Same 4px
+                // drag threshold as ItemDrag before the rectangle
+                // appears (below it the press is still a plain click).
+                if (!root.marquee-active) {
+                    let dx = list-ta.mouse-x - root.press-x;
+                    let dy = list-ta.mouse-y - root.press-y;
+                    if (dx > 4px || dx < -4px
+                        || dy > 4px || dy < -4px) {
+                        root.marquee-active = true;
+                    }
+                }
+                if (root.marquee-active) {
+                    // Feed the auto-scroll timer + edge scroll, same
+                    // zones as the row drag.
+                    root.drag-mx = list-ta.mouse-x;
+                    root.drag-my = list-ta.mouse-y;
+                    if (list-ta.mouse-y < 24px) {
+                        flick.content-y =
+                            min(flick.content-y + 8px, 0px);
+                    } else if (list-ta.mouse-y > root.view-h - 24px) {
+                        flick.content-y =
+                            max(flick.content-y - 8px,
+                                -root.max-scroll);
+                    }
+                    root.update-marquee();
+                }
+            } else if (ev.kind == PointerEventKind.up
+                       && ev.button == PointerEventButton.left
+                       && root.empty-press) {
+                if (root.marquee-active) {
+                    root.marquee-finished();
+                }
+                root.empty-press = false;
+                root.marquee-active = false;
+                root.marquee-cancelled-flag = false;
             } else if (ev.kind == PointerEventKind.up
                        && ev.button == PointerEventButton.left
                        && root.press-row >= 0) {
@@ -652,6 +770,12 @@ export component CommandList inherits Rectangle {
                 root.drop-row = -1;
                 root.drag-cancelled = true;
                 root.press-row = -1;
+                if (root.marquee-active) {
+                    root.marquee-cancelled();
+                }
+                root.empty-press = false;
+                root.marquee-active = false;
+                root.marquee-cancelled-flag = false;
             }
         }
 
@@ -672,6 +796,20 @@ export component CommandList inherits Rectangle {
         }
     }
 
+    // Marquee selection rectangle — translucent highlight fill +
+    // border, clipped to the client area by `update-marquee`.
+    // Declared after `list-ta` so it paints above the rows; it has
+    // no TouchArea, so it never steals the gesture.
+    if root.marquee-active : Rectangle {
+        x: root.marquee-x;
+        y: root.header-h + root.marquee-y;
+        width: root.marquee-w;
+        height: root.marquee-h;
+        background: #0078d740;
+        border-width: 1px;
+        border-color: #0078d7;
+    }
+
     // Continuous edge auto-scroll while a row drag is held within 24px
     // of a viewport edge — the desktop UI DoDragDrop keeps scrolling on a
     // timer even when the pointer is perfectly still (the move handler
@@ -680,7 +818,9 @@ export component CommandList inherits Rectangle {
     // mouse coordinates. 40ms x 8px ~= the per-move step rate.
     drag-scroll-timer := Timer {
         interval: 40ms;
-        running: root.drag-started && list-ta.pressed && root.press-row >= 0;
+        running: list-ta.pressed
+            && ((root.drag-started && root.press-row >= 0)
+                || root.marquee-active);
         triggered => {
             let vx = root.drag-mx;
             let vy = root.drag-my;
@@ -697,6 +837,12 @@ export component CommandList inherits Rectangle {
                                       -root.max-scroll);
             } else {
                 return;   // not in an edge zone — nothing to do
+            }
+            if (root.marquee-active) {
+                // Rows moved under the stationary pointer — the
+                // intersected range tracks the auto-scroll.
+                root.update-marquee();
+                return;
             }
             // The rows moved under a stationary pointer — re-run the
             // insertion-mark hit test with the same math as the move
@@ -906,6 +1052,13 @@ export component CommandList inherits Rectangle {
                     root.drag-started = false;
                     root.drop-row = -1;
                     root.drag-cancelled = true;
+                } else if (root.marquee-active) {
+                    // Escape cancels the marquee and restores the
+                    // pre-drag selection; the rest of the gesture is
+                    // swallowed (no re-arm mid-press).
+                    root.marquee-active = false;
+                    root.marquee-cancelled-flag = true;
+                    root.marquee-cancelled();
                 } else {
                     root.escape-request();
                 }

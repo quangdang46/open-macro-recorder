@@ -645,6 +645,34 @@ pub fn click_selection(
     (selection, index)
 }
 
+/// comctl32 ListView marquee (selection-rectangle) semantics for a drag
+/// starting in the empty client area: the rows intersecting the
+/// rectangle (`first..=last`, `-1/-1` when it intersects none) become
+/// the selection; with Ctrl held they are ADDED to the pre-drag
+/// `base` selection instead of replacing it. Returns the new sorted
+/// selection. Out-of-range bounds are clamped to `count`.
+pub fn marquee_selection(
+    base: &[usize],
+    first: i32,
+    last: i32,
+    additive: bool,
+    count: usize,
+) -> Vec<usize> {
+    let mut selection: Vec<usize> = if additive {
+        base.iter().copied().filter(|&i| i < count).collect()
+    } else {
+        Vec::new()
+    };
+    if first >= 0 && last >= first && count > 0 {
+        let lo = (first as usize).min(count - 1);
+        let hi = (last as usize).min(count - 1);
+        selection.extend(lo..=hi);
+    }
+    selection.sort_unstable();
+    selection.dedup();
+    selection
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1104,6 +1132,19 @@ mod tests {
         }];
         apply_selection(&mut rows, &[]);
         assert!(selected_indices(&rows).is_empty());
+    }
+
+    #[test]
+    fn marquee_selection_semantics() {
+        // Plain marquee replaces; empty rectangle selects nothing.
+        assert_eq!(marquee_selection(&[0], 2, 4, false, 6), vec![2, 3, 4]);
+        assert!(marquee_selection(&[0], -1, -1, false, 6).is_empty());
+        // Ctrl marquee unions with the pre-drag selection (deduped).
+        assert_eq!(marquee_selection(&[0, 3], 2, 4, true, 6), vec![0, 2, 3, 4]);
+        assert_eq!(marquee_selection(&[0, 3], -1, -1, true, 6), vec![0, 3]);
+        // Bounds clamp to the row count; empty list stays empty.
+        assert_eq!(marquee_selection(&[], 4, 99, false, 6), vec![4, 5]);
+        assert!(marquee_selection(&[0], 0, 2, true, 0).is_empty());
     }
 
     #[test]

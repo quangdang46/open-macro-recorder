@@ -1402,6 +1402,44 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         });
     }
     {
+        // Marquee (selection rectangle) drag from the empty client
+        // area: snapshot on mouse-down, live range updates, release
+        // keeps, Escape restores — all in AppState.
+        let (s1, s2, s3, s4) = (
+            Rc::clone(&state),
+            Rc::clone(&state),
+            Rc::clone(&state),
+            Rc::clone(&state),
+        );
+        let (r1, r2) = (Rc::clone(&refresh), Rc::clone(&refresh));
+        window.on_command_marquee_started(move || {
+            guard_ui_action(|| {
+                s1.borrow_mut().on_marquee_started();
+            });
+        });
+        let weak = window.as_weak();
+        window.on_command_marquee_changed(move |f, l, a| {
+            guard_ui_action(|| {
+                let Some(_win) = weak.upgrade() else { return };
+                s2.borrow_mut().on_marquee_changed(f, l, a);
+                r1.set(true);
+            });
+        });
+        window.on_command_marquee_finished(move || {
+            guard_ui_action(|| {
+                s3.borrow_mut().on_marquee_finished();
+            });
+        });
+        let weak = window.as_weak();
+        window.on_command_marquee_cancelled(move || {
+            guard_ui_action(|| {
+                let Some(_win) = weak.upgrade() else { return };
+                s4.borrow_mut().on_marquee_cancelled();
+                r2.set(true);
+            });
+        });
+    }
+    {
         let state = Rc::clone(&state);
         let recorder = recorder.clone();
         let weak = window.as_weak();

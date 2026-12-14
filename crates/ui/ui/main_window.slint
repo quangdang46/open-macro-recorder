@@ -483,6 +483,12 @@ export component MainWindow inherits Window {
     in-out property <int> command-scroll-request: -1;
     // Row click — parent recomputes selection via command_list::click_selection.
     callback command-selection-changed(int, bool, bool);
+    // Marquee (selection rectangle) drag from the command list's
+    // empty client area — Rust owns the snapshot/union/restore.
+    callback command-marquee-started();
+    callback command-marquee-changed(int, int, bool);
+    callback command-marquee-finished();
+    callback command-marquee-cancelled();
     // FocusedItem moved without a selection change (click on an
     // already-selected row) — Rust tracks current + shift-anchor.
     callback command-focus-changed(int);
@@ -1550,6 +1556,18 @@ export component MainWindow inherits Window {
                         menu-modal: root.menu-owns-keys;
                         selection-changed(i, c, s) => {
                             root.command-selection-changed(i, c, s);
+                        }
+                        marquee-started() => {
+                            root.command-marquee-started();
+                        }
+                        marquee-changed(f, l, a) => {
+                            root.command-marquee-changed(f, l, a);
+                        }
+                        marquee-finished() => {
+                            root.command-marquee-finished();
+                        }
+                        marquee-cancelled() => {
+                            root.command-marquee-cancelled();
                         }
                         focus-changed(i) => {
                             root.command-focus-changed(i);

@@ -67,7 +67,7 @@ use openrecorder_engine::PlatformHost;
 use crate::command_list::{
     click_selection, indent_apply_insert_rule, indent_note_clear, indent_note_insert,
     indent_note_move, indent_note_move_selected, indent_note_remove, indent_note_remove_indices,
-    indent_note_remove_range, indent_note_replace, indent_redraw_from,
+    indent_note_remove_range, indent_note_replace, indent_redraw_from, marquee_selection,
 };
 
 // ---------------------------------------------------------------------------
@@ -744,6 +744,12 @@ pub struct AppState {
     current: Option<usize>,
     /// Anchor for Shift+click range selection (`click_selection`).
     selection_anchor: Option<usize>,
+    /// Pre-drag `(selection, anchor, current)` snapshot for a ListView
+    /// marquee (selection-rectangle) drag from the empty client area:
+    /// Ctrl-marquee unions against it and Escape restores it. Taken on
+    /// the empty-area mouse-down, BEFORE the plain-click sentinel
+    /// clears the selection.
+    marquee_snapshot: Option<(Vec<usize>, Option<usize>, Option<usize>)>,
     undo: UndoEngine,
     file_path: Option<String>,
     /// Whether the window title was explicitly set — C# starts at the
@@ -879,6 +885,7 @@ impl AppState {
             selection: Vec::new(),
             current: None,
             selection_anchor: None,
+            marquee_snapshot: None,
             undo: UndoEngine::default(),
             file_path: None,
             title_set: false,
@@ -2126,6 +2133,59 @@ impl AppState {
         let i = index.min(self.collection.len() - 1);
         self.current = Some(i);
         self.selection_anchor = Some(i);
+    }
+
+    /// Empty-area mouse-down — snapshot the selection state for a
+    /// possible marquee drag. Fires BEFORE the plain-click sentinel
+    /// (`selection-changed(-1)`) clears it, so Ctrl-marquee can union
+    /// against the pre-drag selection and Escape can restore it.
+    pub fn on_marquee_started(&mut self) {
+        if self.pending_dialog_blocks() || self.transport_live {
+            self.marquee_snapshot = None;
+            return;
+        }
+        self.marquee_snapshot = Some((self.selection.clone(), self.selection_anchor, self.current));
+    }
+
+    /// Marquee rectangle now intersects rows `first..=last`
+    /// (`-1/-1` = none). Plain marquee replaces the selection;
+    /// `additive` (Ctrl/Shift held at mouse-down) unions with the
+    /// snapshot. `FocusedItem`/anchor follow the first intersected
+    /// row, or fall back to the snapshot (additive) / none (plain)
+    /// when the rectangle intersects nothing.
+    pub fn on_marquee_changed(&mut self, first: i32, last: i32, additive: bool) {
+        if self.pending_dialog_blocks() || self.transport_live {
+            return;
+        }
+        let Some((base, base_anchor, base_current)) = self.marquee_snapshot.clone() else {
+            return;
+        };
+        self.selection = marquee_selection(&base, first, last, additive, self.collection.len());
+        if first >= 0 && (first as usize) < self.collection.len() {
+            self.current = Some(first as usize);
+            self.selection_anchor = Some(first as usize);
+        } else if additive {
+            self.current = base_current;
+            self.selection_anchor = base_anchor;
+        } else {
+            self.current = None;
+            self.selection_anchor = None;
+        }
+    }
+
+    /// Marquee released — keep the live selection, drop the snapshot.
+    pub fn on_marquee_finished(&mut self) {
+        self.marquee_snapshot = None;
+    }
+
+    /// Escape / pointer-cancel mid-marquee — restore the pre-drag
+    /// selection state (comctl32 cancels the rectangle).
+    pub fn on_marquee_cancelled(&mut self) {
+        if let Some((selection, anchor, current)) = self.marquee_snapshot.take() {
+            self.selection = selection;
+            self.selection_anchor = anchor;
+            self.current = current;
+        }
     }
 
     /// Select-all (`SelectAll`).
@@ -6316,6 +6376,45 @@ mod tests {
         state.on_selection_changed(0, false, true);
         // shift from anchor=2 -> range 0..=2? anchor was last click (2).
         assert_eq!(state.selection(), &[0, 1, 2]);
+    }
+
+    #[test]
+    fn marquee_selection_plain_additive_and_escape_restore() {
+        // comctl32 ListView marquee (drag from empty client area):
+        // plain replaces the selection with the intersected range,
+        // Ctrl adds to the pre-drag selection, Escape restores it.
+        let mut state =
+            state_with_commands(&["ENDIF", "ELSE", "DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.on_selection_changed(0, false, false);
+        // Plain empty-area press: snapshot, then the -1 sentinel clears.
+        state.on_marquee_started();
+        state.on_selection_changed(usize::MAX, false, false);
+        assert!(state.selection().is_empty());
+        state.on_marquee_changed(2, 4, false);
+        assert_eq!(state.selection(), &[2, 3, 4]);
+        assert_eq!(state.current_index(), Some(2));
+        // Dragging back below the last row empties the range again.
+        state.on_marquee_changed(-1, -1, false);
+        assert!(state.selection().is_empty());
+        assert_eq!(state.current_index(), None);
+        state.on_marquee_finished();
+
+        // Ctrl marquee unions with the pre-drag selection.
+        state.on_selection_changed(0, false, false);
+        state.on_marquee_started();
+        state.on_marquee_changed(3, 4, true);
+        assert_eq!(state.selection(), &[0, 3, 4]);
+        state.on_marquee_finished();
+
+        // Escape mid-marquee restores selection/anchor/current.
+        state.on_selection_changed(1, false, false);
+        state.on_marquee_started();
+        state.on_selection_changed(usize::MAX, false, false);
+        state.on_marquee_changed(3, 4, false);
+        assert_eq!(state.selection(), &[3, 4]);
+        state.on_marquee_cancelled();
+        assert_eq!(state.selection(), &[1]);
+        assert_eq!(state.current_index(), Some(1));
     }
 
     #[test]
