@@ -110,7 +110,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, Timelike, Utc};
+use chrono::{
+    offset::LocalResult, DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone,
+    Timelike, Utc,
+};
 use serde::{Deserialize, Serialize};
 
 use openrecorder_engine as eng;
@@ -1212,6 +1215,22 @@ fn cron_block_delete_exprs(m: &ScheduledMacro) -> String {
 /// the picked phase — so the caller must fail loudly instead of
 /// installing a wrong cadence.
 pub fn cron_schedule_exprs(m: &ScheduledMacro, hh: i32, mm: i32) -> Result<Vec<String>, String> {
+    cron_schedule_exprs_at(m, hh, mm, onetime_start(m, hh, mm))
+}
+
+/// [`cron_schedule_exprs`] with the OneTime boundary supplied by the
+/// caller, so [`cron_upsert_script`] can share ONE `onetime_start`
+/// computation between the cron fields and the command's date guard.
+/// Computing it twice could straddle a minute boundary for a past
+/// pick (the roll-forward is `now + 1min`): the fields would fire at
+/// minute N while the guard demanded minute N+1 on that date, and
+/// the entry would never run.
+fn cron_schedule_exprs_at(
+    m: &ScheduledMacro,
+    hh: i32,
+    mm: i32,
+    onetime: NaiveDateTime,
+) -> Result<Vec<String>, String> {
     let (hh, mm) = (hh.clamp(0, 23), mm.clamp(0, 59));
     match m.frequency {
         Frequency::Daily => Ok(vec![format!("{mm} {hh} * * *")]),
@@ -1227,16 +1246,13 @@ pub fn cron_schedule_exprs(m: &ScheduledMacro, hh: i32, mm: i32) -> Result<Vec<S
             "{mm} {hh} {} * *",
             m.day_of_month.clamp(1, 31)
         )]),
-        Frequency::OneTime => {
-            let start = onetime_start(m, hh, mm);
-            Ok(vec![format!(
-                "{} {} {} {} *",
-                start.minute(),
-                start.hour(),
-                start.day(),
-                start.month()
-            )])
-        }
+        Frequency::OneTime => Ok(vec![format!(
+            "{} {} {} {} *",
+            onetime.minute(),
+            onetime.hour(),
+            onetime.day(),
+            onetime.month()
+        )]),
         Frequency::Hourly => {
             // Same clamps as the schtasks `/mo` arm and the launchd
             // `StartInterval`: non-negative operands, total minutes
@@ -1323,7 +1339,16 @@ pub fn cron_schedule_exprs(m: &ScheduledMacro, hh: i32, mm: i32) -> Result<Vec<S
 /// whole block and nothing else. The earlier bare-marker
 /// `grep -v -F` also deleted any other block whose marker merely
 /// CONTAINED this one as a substring.
+#[cfg(test)]
 fn cron_command(m: &ScheduledMacro, exe: &str, marker: &str) -> String {
+    let (hh, mm) = parse_time(&m.time);
+    cron_command_at(m, exe, marker, onetime_start(m, hh, mm))
+}
+
+/// [`cron_command`] with the OneTime boundary supplied by the caller
+/// (see [`cron_schedule_exprs_at`] for why the upsert path shares one
+/// computation between fields and guard).
+fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDateTime) -> String {
     // crontab(5): an unescaped `%` in the command is turned into a
     // newline by cron itself (the rest becomes the command's stdin),
     // regardless of shell quoting — a macro under `100%/` would have
@@ -1332,8 +1357,6 @@ fn cron_command(m: &ScheduledMacro, exe: &str, marker: &str) -> String {
     let cron_quote = |s: &str| sh_single_quote(s).replace('%', "\\%");
     let base = format!("{} {} /a /c", cron_quote(exe), cron_quote(&m.file));
     if m.frequency == Frequency::OneTime {
-        let (hh, mm) = parse_time(&m.time);
-        let start = onetime_start(m, hh, mm);
         format!(
             "[ \"$(date +\\%Y-\\%m-\\%d-\\%H-\\%M)\" = \
              \"{:04}-{:02}-{:02}-{:02}-{:02}\" ] && \
@@ -1378,8 +1401,11 @@ pub fn cron_upsert_script(
         return Err("cron cannot schedule a macro whose path contains a newline".to_string());
     }
     let marker = cron_marker(m);
-    let exprs = cron_schedule_exprs(m, hh, mm)?;
-    let cmd = cron_command(m, exe, &marker);
+    // One boundary computation shared by fields + guard (see
+    // `cron_schedule_exprs_at`).
+    let start = onetime_start(m, hh, mm);
+    let exprs = cron_schedule_exprs_at(m, hh, mm, start)?;
+    let cmd = cron_command_at(m, exe, &marker, start);
     let mut lines = vec![format!("# openrecorder-begin: {marker}")];
     for expr in exprs {
         lines.push(format!("{expr} {cmd}"));
@@ -1624,13 +1650,63 @@ fn onetime_start(m: &ScheduledMacro, hh: i32, mm: i32) -> NaiveDateTime {
     let dt = onetime_candidate(m, hh, mm);
     let now = Local::now().naive_local();
     if dt > now {
-        return dt;
+        return resolve_wall_time(dt);
     }
     let rolled = now + Duration::minutes(1);
-    rolled
-        .date()
-        .and_hms_opt(rolled.hour() as u32, rolled.minute() as u32, 0)
-        .unwrap_or(rolled)
+    resolve_wall_time(
+        rolled
+            .date()
+            .and_hms_opt(rolled.hour() as u32, rolled.minute() as u32, 0)
+            .unwrap_or(rolled),
+    )
+}
+
+/// A picked wall time can fall in a DST spring-forward gap (02:30 on
+/// the day clocks jump 02:00 -> 03:00): that local minute never
+/// occurs, so every backend would be handed a boundary that cannot
+/// fire — worst on cron, whose full-date guard compares against a
+/// `date` stamp that never equals the gap minute (cron's own
+/// run-skipped-jobs-immediately behaviour invokes the command at
+/// 03:00, the guard rejects it, and the block leaks, re-checking
+/// yearly against a guard whose year no longer matches). The
+/// roll-forward above can land in a gap too (registered at 01:59:30,
+/// `now + 1min` truncates to the nonexistent 02:00). Shift such a
+/// boundary forward to the first minute that exists — the gap end,
+/// which is when cron/launchd/Task Scheduler run a job whose start
+/// was skipped by the jump. An ambiguous fall-back minute exists
+/// (twice) and is left alone: the cron block self-deletes after the
+/// first firing, and the other backends apply their own
+/// repeated-hour rule. Recurring frequencies keep their wall-clock
+/// spec untouched for the same reason — only the OneTime boundary,
+/// which this code computes as a concrete datetime, is resolved.
+fn resolve_wall_time(dt: NaiveDateTime) -> NaiveDateTime {
+    if matches!(Local.from_local_datetime(&dt), LocalResult::None) {
+        shift_forward_out_of_gap(dt, |t| {
+            !matches!(Local.from_local_datetime(&t), LocalResult::None)
+        })
+    } else {
+        dt
+    }
+}
+
+/// First minute at or after `dt` for which `is_valid` holds, stepping
+/// one minute at a time. Gaps are usually 30-60 minutes but a zone
+/// can skip a whole day (a dateline move), so the search covers
+/// three days before giving up and returning `dt` unchanged — a
+/// boundary that far out is a broken tz database, not a DST gap,
+/// and looping forever would hang registration.
+fn shift_forward_out_of_gap(
+    dt: NaiveDateTime,
+    mut is_valid: impl FnMut(NaiveDateTime) -> bool,
+) -> NaiveDateTime {
+    let mut t = dt;
+    for _ in 0..(3 * 24 * 60) {
+        if is_valid(t) {
+            return t;
+        }
+        t += Duration::minutes(1);
+    }
+    dt
 }
 
 /// schtasks `/sd`+`/st` pair. OneTime uses [`onetime_start`] (the whole
@@ -2643,6 +2719,45 @@ mod tests {
         let plist = launchd_plist(&entry(Frequency::OneTime), "exe", 9, 5);
         let start = plist_onetime_datetime(&plist);
         assert_eq!(start.to_string(), "2099-06-10 09:05:00");
+    }
+
+    #[test]
+    fn dst_gap_boundary_shifts_to_first_existing_minute() {
+        // Synthetic spring-forward gap 02:00..=02:59 on 2027-03-14
+        // (the America/New_York shape) via the validity predicate, so
+        // the test does not depend on the host timezone. A OneTime
+        // pick inside the gap must move to the gap end 03:00 — left
+        // at 02:30, the cron date guard would compare against a
+        // minute that never occurs and the macro would never run.
+        let gap_day = NaiveDate::from_ymd_opt(2027, 3, 14).unwrap();
+        let valid = |t: NaiveDateTime| !(t.date() == gap_day && t.hour() == 2);
+        let pick = gap_day.and_hms_opt(2, 30, 0).unwrap();
+        assert_eq!(
+            shift_forward_out_of_gap(pick, valid),
+            gap_day.and_hms_opt(3, 0, 0).unwrap()
+        );
+        // The roll-forward landing exactly on the gap start shifts
+        // the same way; minutes outside the gap pass through.
+        assert_eq!(
+            shift_forward_out_of_gap(gap_day.and_hms_opt(2, 0, 0).unwrap(), valid),
+            gap_day.and_hms_opt(3, 0, 0).unwrap()
+        );
+        let before = gap_day.and_hms_opt(1, 59, 0).unwrap();
+        assert_eq!(shift_forward_out_of_gap(before, valid), before);
+        // A whole skipped day (dateline move) resolves to the next
+        // day's first minute.
+        let skipped = NaiveDate::from_ymd_opt(2011, 12, 30).unwrap();
+        assert_eq!(
+            shift_forward_out_of_gap(skipped.and_hms_opt(9, 0, 0).unwrap(), |t| t.date()
+                != skipped),
+            NaiveDate::from_ymd_opt(2011, 12, 31)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+        );
+        // A validity predicate that never holds (broken tz data)
+        // gives up and returns the input instead of looping.
+        assert_eq!(shift_forward_out_of_gap(pick, |_| false), pick);
     }
 
     #[test]
