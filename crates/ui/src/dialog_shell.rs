@@ -2935,6 +2935,23 @@ fn launch_hotkey_launcher(ctx: &ShellCtx) {
     open_hotkey_bind_dialog(ctx);
 }
 
+/// Why the compile dialog must refuse `output`, or `None` to proceed:
+/// the pick names the open macro's own source file. The compile CLI
+/// and `app::compile_macro` already refuse input == output; the UI
+/// compiles the live document via `app::compile_commands`, which
+/// never sees the source path, so without this check typing the
+/// open macro's `foo.mcr` name in the save picker (a typed extension
+/// overrides the `*.exe` filter) overwrote the source `.mcr` on disk
+/// with exe bytes. `ensure_output_differs` also folds `./`/`..`
+/// spellings and symlinked parents. An unsaved document (`None`)
+/// has no source file to protect.
+fn compile_output_rejection(output: &Path, source: Option<&str>) -> Option<String> {
+    let source = source?;
+    app::ensure_output_differs(Path::new(source), output)
+        .err()
+        .map(|e| format!("{e:#}"))
+}
+
 /// `file.compile-exe` — `CompileToEXE`:
 /// SaveFileDialog (DefaultExt `exe`, filter `"EXE files|*.exe"`),
 /// trial-cap reminder when unlicensed (>30 commands), then
@@ -2951,6 +2968,17 @@ fn compile_to_exe(ctx: &ShellCtx) {
     ) else {
         return;
     };
+    // Refuse to compile over the open macro's own source file (see
+    // `compile_output_rejection`) — same Error surface as a failed
+    // build, and nothing has been written yet.
+    if let Some(msg) = compile_output_rejection(&output, ctx.state.borrow().file_path()) {
+        message_dialog()
+            .set_title("Error")
+            .set_description(msg)
+            .set_level(rfd::MessageLevel::Error)
+            .show();
+        return;
+    }
 
     let (commands, compile_settings) = {
         let state = ctx.state.borrow();
@@ -6027,6 +6055,31 @@ mod tests {
             |_| OverwriteAnswer::Abort,
         );
         assert_eq!(picked, None);
+    }
+
+    /// Scheduler/compile-dialog audit: the compile CLI and the
+    /// file-level `compile_macro` API both refuse `-o` naming the
+    /// input `.mcr` (it would overwrite the source with exe bytes),
+    /// but the UI `file.compile-exe` path compiled the live document
+    /// through `compile_commands` with no source check — typing the
+    /// open macro's own `foo.mcr` name in the save picker (typed
+    /// extension overrides the `*.exe` filter) destroyed the source
+    /// file on disk. The dialog must reject that pick, including
+    /// `./`/`..` spellings, while a different output (or an unsaved
+    /// document with no source path) compiles as before.
+    #[test]
+    fn compile_dialog_rejects_output_naming_open_macro() {
+        let source = Some("/tmp/macros/foo.mcr");
+        assert!(compile_output_rejection(Path::new("/tmp/macros/foo.mcr"), source).is_some());
+        assert!(
+            compile_output_rejection(Path::new("/tmp/macros/./foo.mcr"), source).is_some()
+        );
+        assert!(
+            compile_output_rejection(Path::new("/tmp/other/../macros/foo.mcr"), source)
+                .is_some()
+        );
+        assert!(compile_output_rejection(Path::new("/tmp/macros/foo.exe"), source).is_none());
+        assert!(compile_output_rejection(Path::new("/tmp/macros/foo.mcr"), None).is_none());
     }
 
     /// DOC-10 / internal notes W9 residual: a real window position of
