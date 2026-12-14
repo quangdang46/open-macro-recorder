@@ -79,13 +79,14 @@ export component ScheduleForm inherits DialogWindow {
         // focused button owns Enter, not the AcceptButton.
         enter-commits: !btn-ok.has-focus && !btn-cancel.has-focus && !link-open-task-schedulter.has-focus && !root.cal-popup-open;
         esc-cancels: !root.cal-popup-open;
-        // Commit a typed-but-uncommitted date first: Enter in the
-        // picker field is captured here before its `accepted` fires,
-        // so OK would otherwise read the pre-edit value.
-        ok => {
-            date-picker.commit-typed();
-            root.ok();
-        }
+        // Enter in the picker field is captured here before its
+        // `accepted` fires. Do NOT commit the typed buffer first:
+        // the OK handler validates the pending buffer verbatim
+        // (`resolve_first_run_text`), so a typed valid date is
+        // scheduled and typed garbage fails validation with the
+        // dialog kept open. Committing first would revert invalid
+        // text to the old value and silently schedule that instead.
+        ok => { root.ok(); }
         cancel => { root.cancel(); }
     Text {
         x: 12px;

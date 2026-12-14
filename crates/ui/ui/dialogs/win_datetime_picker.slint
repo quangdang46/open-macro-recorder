@@ -293,14 +293,6 @@ export component WinDateTimePicker inherits Rectangle {
     // `edit-text` via `sync-edit-text`) or restores `edit-text` itself.
     callback commit-edit(string);
 
-    /// Commit the typed buffer now (host OK path: the dialog's
-    /// DialogKeyScope captures Enter before `accepted` can fire).
-    public function commit-typed() {
-        if (edit-input.has-focus) {
-            root.commit-edit(root.edit-text);
-        }
-    }
-
     function sync-edit-text() {
         if (!edit-input.has-focus) {
             root.edit-text = root.display-text;

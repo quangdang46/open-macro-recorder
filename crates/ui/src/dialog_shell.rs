@@ -6377,6 +6377,27 @@ mod tests {
         }
     }
 
+    /// Schedule Enter path: `DialogKeyScope` captures Enter before the
+    /// picker's `accepted` can fire, and the OK handler validates the
+    /// PENDING edit buffer verbatim (`resolve_first_run_text`) — a
+    /// typed valid date is scheduled, typed garbage fails validation
+    /// and keeps the dialog open. The scope's `ok` must therefore NOT
+    /// commit the typed buffer first: `commit-edit` on invalid text
+    /// restores the buffer to the old canonical value, so committing
+    /// before `root.ok()` would silently schedule the old date the
+    /// user just replaced with garbage/cleared text.
+    #[test]
+    fn schedule_enter_validates_pending_picker_text_uncommitted() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let schedule =
+            std::fs::read_to_string(root.join("dialogs/misc_schedule.slint")).unwrap();
+        assert!(
+            !schedule.contains("commit-typed"),
+            "misc_schedule ok handler must not commit-typed() before root.ok(): \
+             invalid typed text would be reverted to the old date and scheduled"
+        );
+    }
+
     /// Every dialog input field must carry an accessible name: each
     /// DlgEdit/EditableCombo/WinSpinInt/WinDateTimePicker/WinTrackBar/
     /// HotkeyControl usage in ui/dialogs wires `field-label` from its
