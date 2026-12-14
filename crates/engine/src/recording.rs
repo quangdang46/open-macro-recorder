@@ -767,9 +767,34 @@ impl Recorder {
     /// so this is a deliberate divergence that matches Windows
     /// semantics). No-op when not recording.
     pub fn input_source_ready(&mut self, host: &dyn PlatformHost) {
-        if self.recording {
-            self.last_event_ms = host.tick_count();
-            self.ready_floor_ms = self.last_event_ms;
+        if !self.recording {
+            return;
+        }
+        let now = host.tick_count();
+        self.ready_floor_ms = now;
+        if self.commands.is_empty() {
+            self.last_event_ms = now;
+            return;
+        }
+        // Events beat the ready stamp (the capture handler is live
+        // before tap install returns — on a consent-gated portal
+        // that gap is seconds). Their leading DELAY measured from
+        // `start`, i.e. it is install latency, not user timing:
+        // drop it. The baseline already anchors at the last such
+        // event, so it must NOT move to `now` — that would eat the
+        // gap to the next event. Inter-event DELAYs recorded
+        // pre-ready are real and stay.
+        let leading_delay = self
+            .commands
+            .first()
+            .map(|c| {
+                c.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_delay_command()
+            })
+            .unwrap_or(false);
+        if leading_delay {
+            self.commands.remove(0);
         }
     }
 }
@@ -1657,6 +1682,28 @@ mod tests {
         assert_eq!(rec.command_count(), 4); // delay+key, delay+key
         assert_eq!(rec.commands()[2].lock().unwrap().command_name(), "DELAY");
         assert_eq!(rec.commands()[2].lock().unwrap().describe()[1], "10");
+    }
+
+    #[test]
+    fn late_input_source_ready_drops_install_latency_delay() {
+        // The tap handler is live before `input_source_ready` runs
+        // (capture thread starts inside tap install; the ready stamp
+        // lands after it returns — seconds later when a consent
+        // dialog was involved). An event in that window measured its
+        // DELAY from `Recorder::start`, i.e. it recorded the whole
+        // install/consent latency as a leading DELAY, and the ready
+        // re-stamp then ate the gap to the next event.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        rec.on_key_event_at(0x41, KeyboardEventType::KeyDown, 5000, &host, &settings);
+        host.tick_ms = 5100;
+        rec.input_source_ready(&host);
+        rec.on_key_event_at(0x42, KeyboardEventType::KeyDown, 5200, &host, &settings);
+        // No leading DELAY; the inter-event gap (200 ms) is intact.
+        assert_eq!(rec.command_count(), 3);
+        assert_eq!(key(&rec.commands()[0]), (0x41, KeyboardEventType::KeyDown));
+        assert_eq!(rec.commands()[1].lock().unwrap().command_name(), "DELAY");
+        assert_eq!(rec.commands()[1].lock().unwrap().describe()[1], "200");
+        assert_eq!(key(&rec.commands()[2]), (0x42, KeyboardEventType::KeyDown));
     }
 
     #[test]

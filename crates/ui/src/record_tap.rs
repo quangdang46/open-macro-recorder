@@ -244,9 +244,9 @@ pub(crate) fn start_input_tap(
     let ready_inner = inner.clone();
     let mut recorder = LinuxInputRecorder::new();
     recorder.set_accepting_flag(accepting);
-    recorder.set_event_handler(move |ev| {
+    recorder.set_event_handler(move |ev, event_ms| {
         if let Some(inner) = inner.upgrade() {
-            inner.feed_linux_event(ev);
+            inner.feed_linux_event(ev, event_ms);
         }
     });
     if !recorder.start() {

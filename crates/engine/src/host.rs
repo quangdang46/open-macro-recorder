@@ -2,6 +2,18 @@ use std::any::Any;
 
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
+/// Shared monotonic millisecond tick — the clock domain of the
+/// default [`PlatformHost::tick_count`]. Capture threads stamp
+/// events with this at receipt so recorded DELAYs measure
+/// event-to-event time, not handler-dispatch time.
+pub(crate) fn monotonic_tick_ms() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as i64
+}
+
 /// Result of `PlatformHost::capture_screen_rgb24`: packed 24bpp RGB bytes,
 /// 3 bytes per pixel R,G,B, row-major, top-left origin (mirrors the specified
 /// `(int Width, int Height, byte[] Rgb24)` tuple).
@@ -384,11 +396,7 @@ pub trait PlatformHost: Send + Sync {
     /// NTP correction, which would corrupt recorded DELAYs on hosts that
     /// use this default (HeadlessHost/Linux, tests).
     fn tick_count(&self) -> i64 {
-        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        START
-            .get_or_init(std::time::Instant::now)
-            .elapsed()
-            .as_millis() as i64
+        monotonic_tick_ms()
     }
     /// winmm timeBeginPeriod/timeEndPeriod — raises timer resolution during
     /// playback. No-op on non-Windows.

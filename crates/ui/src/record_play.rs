@@ -1108,7 +1108,7 @@ impl Inner {
     /// records, wheel delta already in WHEEL_DELTA units. Runs on
     /// the capture thread.
     #[cfg(target_os = "linux")]
-    pub(crate) fn feed_linux_event(&self, ev: LinuxRecordedEvent) {
+    pub(crate) fn feed_linux_event(&self, ev: LinuxRecordedEvent, event_ms: i64) {
         // Trusted hook-channel feed, like Windows: the capture
         // thread already applied the `accepting` gate at capture
         // time, and the flush/stop drains deliberately deliver
@@ -1117,7 +1117,11 @@ impl Inner {
         // those tail events at dispatch (`paused`/stopped), and
         // the trim that follows would eat an earlier legitimate
         // command instead of the pause/stop trigger.
-        let now = self.host.tick_count();
+        // `event_ms` is the capture-side stamp (server time mapped
+        // into the tick domain), not dispatch time — a held
+        // auto-repeat release or a drain backlog must not shift
+        // the recorded DELAYs.
+        let now = event_ms;
         match ev {
             LinuxRecordedEvent::Key { vk, down } => self.record_key_event_hook(
                 vk,
@@ -4115,22 +4119,22 @@ mod tests {
         // Legitimate click at x=100, then the strip pause click at
         // x=20 delivered by the drain.
         app.inner
-            .feed_linux_event(click(100, MouseEventCodes::LeftButtonDown));
+            .feed_linux_event(click(100, MouseEventCodes::LeftButtonDown), 1000);
         app.inner
-            .feed_linux_event(click(100, MouseEventCodes::LeftButtonUp));
+            .feed_linux_event(click(100, MouseEventCodes::LeftButtonUp), 1010);
         app.inner
-            .feed_linux_event(click(20, MouseEventCodes::LeftButtonDown));
+            .feed_linux_event(click(20, MouseEventCodes::LeftButtonDown), 1020);
         app.inner
-            .feed_linux_event(click(20, MouseEventCodes::LeftButtonUp));
+            .feed_linux_event(click(20, MouseEventCodes::LeftButtonUp), 1030);
         app.record_strip_pause_toggle();
         assert!(app.record_state().paused);
         app.record_strip_pause_toggle(); // resume
         assert!(!app.record_state().paused);
         // Strip stop click delivered by the stop drain, then stop.
         app.inner
-            .feed_linux_event(click(30, MouseEventCodes::LeftButtonDown));
+            .feed_linux_event(click(30, MouseEventCodes::LeftButtonDown), 1040);
         app.inner
-            .feed_linux_event(click(30, MouseEventCodes::LeftButtonUp));
+            .feed_linux_event(click(30, MouseEventCodes::LeftButtonUp), 1050);
         app.record_stop_from_strip();
         let xs: Vec<i32> = app.with_collection(|c| {
             c.commands()

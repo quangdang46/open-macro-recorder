@@ -58,7 +58,7 @@ use super::linux_wayland_clipboard::PortalClipboardStatus;
 use super::linux_wayland_hotkeys::PortalHotkeyClient;
 use super::linux_wayland_input_capture::{PortalCaptureStatus, PortalInputCapture};
 use super::screen_iface::capture_rect_within_limits;
-use crate::host::{InputWatch, PlatformHost, ScreenCapture, ScreenCaptureRgb24};
+use crate::host::{monotonic_tick_ms, InputWatch, PlatformHost, ScreenCapture, ScreenCaptureRgb24};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
 /// Env flag that turns a fresh copy of one of our own binaries into
@@ -2571,7 +2571,7 @@ fn display_unavailable(_what: &str) -> bool {
 pub struct LinuxInputRecorder {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
-    handler: Option<std::sync::Arc<dyn Fn(LinuxRecordedEvent) + Send + Sync>>,
+    handler: Option<std::sync::Arc<dyn Fn(LinuxRecordedEvent, i64) + Send + Sync>>,
     portal: Option<PortalInputCapture>,
     /// Session gate (`Recorder::accepting_flag`): `true` iff
     /// recording && !paused. Checked at capture time so input
@@ -2603,15 +2603,37 @@ struct CaptureFlush {
 /// closed still deliver, mirroring the Windows hook channel
 /// (accepted at enqueue time, drained before the trim).
 fn deliver_captured(
-    handler: &dyn Fn(LinuxRecordedEvent),
+    handler: &dyn Fn(LinuxRecordedEvent, i64),
     accepting: Option<&std::sync::atomic::AtomicBool>,
     force: bool,
     ev: LinuxRecordedEvent,
+    event_ms: i64,
 ) {
     if force || accepting.is_none_or(|f| f.load(Ordering::Acquire)) {
         // Contain handler panics: the capture thread must survive a
         // bad consumer the way the Windows dispatcher does.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(ev)));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(ev, event_ms)));
+    }
+}
+
+/// Maps X server event timestamps (u32 ms, wrapping, server epoch)
+/// into the `tick_count` domain. Anchored at the first event:
+/// both clocks are monotonic milliseconds, so a fixed offset (with
+/// wrapping subtraction) stays exact for a recording session.
+/// Without this, events were stamped at handler dispatch — the
+/// auto-repeat pending-release hold (up to ~30 ms) and any queue
+/// backlog landed inside the recorded DELAYs.
+#[derive(Default)]
+struct ServerClock {
+    anchor: Option<(u32, i64)>,
+}
+
+impl ServerClock {
+    fn map(&mut self, server_ms: u32) -> i64 {
+        let (anchor_server, anchor_tick) = *self
+            .anchor
+            .get_or_insert_with(|| (server_ms, monotonic_tick_ms()));
+        anchor_tick + i64::from(server_ms.wrapping_sub(anchor_server) as i32)
     }
 }
 
@@ -2681,9 +2703,15 @@ impl LinuxInputRecorder {
         }
     }
 
+    /// The handler receives each event with its event-time stamp
+    /// in the `tick_count` domain (X11: the server timestamp
+    /// mapped at capture; portal: capture-thread receipt), so
+    /// recorded DELAYs measure event-to-event time even when
+    /// delivery is deferred (auto-repeat release folding, queue
+    /// backlog, handler lock contention).
     pub fn set_event_handler(
         &mut self,
-        handler: impl Fn(LinuxRecordedEvent) + Send + Sync + 'static,
+        handler: impl Fn(LinuxRecordedEvent, i64) + Send + Sync + 'static,
     ) {
         self.handler = Some(std::sync::Arc::new(handler));
     }
@@ -2702,15 +2730,15 @@ impl LinuxInputRecorder {
             warn_session_once();
             let inner = match &self.handler {
                 Some(h) => std::sync::Arc::clone(h),
-                None => std::sync::Arc::new(|_| {}),
+                None => std::sync::Arc::new(|_, _| {}),
             };
             // Gate at delivery: paused/stopped input never reaches
             // the session. (No drain barrier on this path — see
             // `flush_deliver`.)
             let accepting = self.accepting.clone();
-            let handler: std::sync::Arc<dyn Fn(LinuxRecordedEvent) + Send + Sync> =
-                std::sync::Arc::new(move |ev| {
-                    deliver_captured(&*inner, accepting.as_deref(), false, ev)
+            let handler: std::sync::Arc<dyn Fn(LinuxRecordedEvent, i64) + Send + Sync> =
+                std::sync::Arc::new(move |ev, event_ms| {
+                    deliver_captured(&*inner, accepting.as_deref(), false, ev, event_ms)
                 });
             let token_path = crate::settings_store::config_dir()
                 .map(|d| d.join("wayland-inputcapture-restore-token"));
@@ -2747,7 +2775,7 @@ impl LinuxInputRecorder {
         }
         let handler = match &self.handler {
             Some(h) => std::sync::Arc::clone(h),
-            None => std::sync::Arc::new(|_| {}),
+            None => std::sync::Arc::new(|_, _| {}),
         };
         self.stop.store(false, Ordering::SeqCst);
         let stop = std::sync::Arc::clone(&self.stop);
@@ -2812,7 +2840,7 @@ impl Drop for LinuxInputRecorder {
 
 fn capture_loop(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handler: std::sync::Arc<dyn Fn(LinuxRecordedEvent) + Send + Sync>,
+    handler: std::sync::Arc<dyn Fn(LinuxRecordedEvent, i64) + Send + Sync>,
     accepting: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     flush_rx: std::sync::mpsc::Receiver<CaptureFlush>,
     ready_tx: std::sync::mpsc::Sender<bool>,
@@ -2856,9 +2884,10 @@ fn capture_loop(
 
     // `force` bypasses the accepting gate for events queued
     // before it closed (flush-deliver / stop drain).
+    let mut server_clock = ServerClock::default();
     macro_rules! emit {
-        ($ev:expr, $force:expr) => {
-            deliver_captured(&*handler, accepting.as_deref(), $force, $ev)
+        ($ev:expr, $force:expr, $event_ms:expr) => {
+            deliver_captured(&*handler, accepting.as_deref(), $force, $ev, $event_ms)
         };
     }
     let pointer = |conn: &RustConnection| -> Option<(i32, i32)> {
@@ -2873,7 +2902,9 @@ fn capture_loop(
     // or XIKeyRepeat flag on the press) by a press is folded into
     // one repeated KeyDown. The pending release is flushed by the
     // next unrelated event or after a short timeout.
-    let mut pending_release: Option<(u32, u32, std::time::Instant)> = None; // keycode, time, since
+    // keycode, server time, since, mapped event_ms (the release's
+    // own stamp — delivery may lag it by the fold window).
+    let mut pending_release: Option<(u32, u32, std::time::Instant, i64)> = None;
     let mut last_pos: Option<(i32, i32)> = None;
 
     // One raw event -> zero/one delivered events. A macro so the
@@ -2886,12 +2917,12 @@ fn capture_loop(
             // A pending release that this event does not fold into a
             // repeat must be delivered first, preserving order.
             let folds = matches!(&event, Event::XinputRawKeyPress(e)
-                if pending_release.is_some_and(|(kc, t, _)| kc == e.detail
+                if pending_release.is_some_and(|(kc, t, _, _)| kc == e.detail
                     && (t == e.time || u32::from(e.flags) & (1 << 16) != 0)));
             if !folds {
-                if let Some((keycode, _, _)) = pending_release.take() {
+                if let Some((keycode, _, _, event_ms)) = pending_release.take() {
                     if let Some(vk) = keymap.vk_for_keycode(keycode) {
-                        emit!(LinuxRecordedEvent::Key { vk, down: false }, force);
+                        emit!(LinuxRecordedEvent::Key { vk, down: false }, force, event_ms);
                     }
                 }
             }
@@ -2901,17 +2932,21 @@ fn capture_loop(
                         pending_release = None;
                     }
                     if let Some(vk) = keymap.vk_for_keycode(e.detail) {
-                        emit!(LinuxRecordedEvent::Key { vk, down: true }, force);
+                        let event_ms = server_clock.map(e.time);
+                        emit!(LinuxRecordedEvent::Key { vk, down: true }, force, event_ms);
                     }
                 }
                 Event::XinputRawKeyRelease(e) => {
-                    pending_release = Some((e.detail, e.time, std::time::Instant::now()));
+                    let event_ms = server_clock.map(e.time);
+                    pending_release =
+                        Some((e.detail, e.time, std::time::Instant::now(), event_ms));
                 }
                 Event::XinputRawButtonPress(e) => {
                     if let Some((x, y)) = pointer(&conn) {
                         last_pos = Some((x, y));
                         if let Some(ev) = linux_button_event(e.detail, true, x, y) {
-                            emit!(ev, force);
+                            let event_ms = server_clock.map(e.time);
+                            emit!(ev, force, event_ms);
                         }
                     }
                 }
@@ -2919,17 +2954,20 @@ fn capture_loop(
                     if let Some((x, y)) = pointer(&conn) {
                         last_pos = Some((x, y));
                         if let Some(ev) = linux_button_event(e.detail, false, x, y) {
-                            emit!(ev, force);
+                            let event_ms = server_clock.map(e.time);
+                            emit!(ev, force, event_ms);
                         }
                     }
                 }
-                Event::XinputRawMotion(_) => {
+                Event::XinputRawMotion(e) => {
                     if let Some(pos) = pointer(&conn) {
                         if last_pos != Some(pos) {
                             last_pos = Some(pos);
+                            let event_ms = server_clock.map(e.time);
                             emit!(
                                 LinuxRecordedEvent::MouseMove { x: pos.0, y: pos.1 },
-                                force
+                                force,
+                                event_ms
                             );
                         }
                     }
@@ -2964,11 +3002,11 @@ fn capture_loop(
             Err(_) => break, // connection died; nothing more to capture
         };
         let Some(event) = event else {
-            if let Some((keycode, _, since)) = pending_release {
+            if let Some((keycode, _, since, event_ms)) = pending_release {
                 if since.elapsed() > std::time::Duration::from_millis(30) {
                     pending_release = None;
                     if let Some(vk) = keymap.vk_for_keycode(keycode) {
-                        emit!(LinuxRecordedEvent::Key { vk, down: false }, false);
+                        emit!(LinuxRecordedEvent::Key { vk, down: false }, false, event_ms);
                     }
                 }
             }
@@ -2991,9 +3029,9 @@ fn capture_loop(
     }
     // Flush a release still pending at stop so a held-then-released
     // key never leaves a dangling KeyDown in the recording.
-    if let Some((keycode, _, _)) = pending_release.take() {
+    if let Some((keycode, _, _, event_ms)) = pending_release.take() {
         if let Some(vk) = keymap.vk_for_keycode(keycode) {
-            emit!(LinuxRecordedEvent::Key { vk, down: false }, true);
+            emit!(LinuxRecordedEvent::Key { vk, down: false }, true, event_ms);
         }
     }
 }
@@ -3784,7 +3822,7 @@ impl PlatformHost for LinuxHost {
         // Windows LL-hook watch fires on all of them) wins, once.
         let cb = Mutex::new(Some(on_input));
         let mut recorder = LinuxInputRecorder::new();
-        recorder.set_event_handler(move |_ev| {
+        recorder.set_event_handler(move |_ev, _event_ms| {
             if let Some(mut f) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 f();
             }
@@ -4942,22 +4980,32 @@ mod tests {
     fn deliver_captured_gate_and_force() {
         use std::sync::atomic::AtomicBool;
         let seen = std::sync::Mutex::new(Vec::new());
-        let handler = |ev: LinuxRecordedEvent| seen.lock().unwrap().push(ev);
+        let handler = |ev: LinuxRecordedEvent, _event_ms: i64| seen.lock().unwrap().push(ev);
         let ev = LinuxRecordedEvent::Key {
             vk: 0x41,
             down: true,
         };
         // No gate (watch_any_input): everything delivers.
-        deliver_captured(&handler, None, false, ev);
+        deliver_captured(&handler, None, false, ev, 0);
         // Closed gate (paused/stopped): normal delivery drops,
         // drain/stop force-delivery still lands — the queued
         // pause/stop trigger must reach the trim.
         let gate = AtomicBool::new(false);
-        deliver_captured(&handler, Some(&gate), false, ev);
-        deliver_captured(&handler, Some(&gate), true, ev);
+        deliver_captured(&handler, Some(&gate), false, ev, 0);
+        deliver_captured(&handler, Some(&gate), true, ev, 0);
         gate.store(true, Ordering::SeqCst);
-        deliver_captured(&handler, Some(&gate), false, ev);
+        deliver_captured(&handler, Some(&gate), false, ev, 0);
         assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn server_clock_maps_wrapping_server_time() {
+        let mut clock = ServerClock::default();
+        let t0 = clock.map(u32::MAX - 10);
+        // Deltas survive the u32 wrap; stamps stay monotonic.
+        assert_eq!(clock.map(u32::MAX - 5) - t0, 5);
+        assert_eq!(clock.map(4) - t0, 15);
+        assert_eq!(clock.map(104) - t0, 115);
     }
 
     #[test]
@@ -5029,7 +5077,7 @@ mod tests {
         for iter in 0..10 {
             let (tx, rx) = mpsc::channel::<LinuxRecordedEvent>();
             let mut recorder = LinuxInputRecorder::new();
-            recorder.set_event_handler(move |ev| {
+            recorder.set_event_handler(move |ev, _event_ms| {
                 let _ = tx.send(ev);
             });
             assert!(recorder.start(), "capture must start under Xvfb");
@@ -5057,6 +5105,58 @@ mod tests {
         }
     }
 
+    /// A key release is held ~30 ms by the auto-repeat fold before
+    /// delivery; its stamp must still be the release's own server
+    /// time, not delivery time — otherwise every recorded keyup
+    /// DELAY absorbs the fold hold and the next event's DELAY
+    /// shrinks by the same amount.
+    /// `xvfb-run -a cargo test -p openrecorder-engine --lib -- --ignored linux_x11_keyup_stamp`
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run)"]
+    fn linux_x11_keyup_stamp_is_release_time_not_delivery() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        let host = LinuxHost::new();
+        let (tx, rx) = mpsc::channel::<(LinuxRecordedEvent, i64, i64)>();
+        let mut recorder = LinuxInputRecorder::new();
+        recorder.set_event_handler(move |ev, event_ms| {
+            let _ = tx.send((ev, event_ms, monotonic_tick_ms()));
+        });
+        assert!(recorder.start(), "capture must start under Xvfb");
+        std::thread::sleep(Duration::from_millis(50));
+        host.send_key(0x41, KeyboardEventType::KeyPress); // A down+up
+        let mut down = None;
+        let mut up = None;
+        while up.is_none() {
+            let (ev, event_ms, delivered_ms) =
+                rx.recv_timeout(Duration::from_secs(5)).expect("key events");
+            match ev {
+                LinuxRecordedEvent::Key {
+                    vk: 0x41,
+                    down: true,
+                } => down = Some((event_ms, delivered_ms)),
+                LinuxRecordedEvent::Key {
+                    vk: 0x41,
+                    down: false,
+                } => up = Some((event_ms, delivered_ms)),
+                _ => {}
+            }
+        }
+        recorder.stop();
+        let (down_ms, _) = down.expect("keydown delivered");
+        let (up_ms, up_delivered_ms) = up.expect("keyup delivered");
+        assert!(
+            up_delivered_ms - up_ms >= 15,
+            "keyup stamp {up_ms} should predate fold-delayed delivery {up_delivered_ms}"
+        );
+        assert!(
+            (0..25).contains(&(up_ms - down_ms)),
+            "down->up event gap {} ms should be the real press duration",
+            up_ms - down_ms
+        );
+    }
+
     /// XInput2 raw capture, the XGrabKey hotkey must fire and
     /// conflict honestly, and `watch_any_input` must fire once:
     /// `xvfb-run -a cargo test -p openrecorder-engine --lib -- --ignored linux_x11_capture_hotkey`
@@ -5072,7 +5172,7 @@ mod tests {
         // --- recording capture ---
         let (tx, rx) = mpsc::channel::<LinuxRecordedEvent>();
         let mut recorder = LinuxInputRecorder::new();
-        recorder.set_event_handler(move |ev| {
+        recorder.set_event_handler(move |ev, _event_ms| {
             let _ = tx.send(ev);
         });
         assert!(

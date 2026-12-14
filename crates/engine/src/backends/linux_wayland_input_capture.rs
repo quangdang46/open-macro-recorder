@@ -126,7 +126,7 @@ pub struct PortalCaptureStatus {
     pub last_error: Option<String>,
 }
 
-type Handler = Arc<dyn Fn(LinuxRecordedEvent) + Send + Sync>;
+type Handler = Arc<dyn Fn(LinuxRecordedEvent, i64) + Send + Sync>;
 
 enum Msg {
     Stop,
@@ -1023,11 +1023,16 @@ fn eis_reader(
             },
             _ => continue,
         };
+        // Stamp at reader receipt, before the mapper lock and the
+        // handler's own locking, so recorded DELAYs do not absorb
+        // dispatch lag.
+        let event_ms = crate::host::monotonic_tick_ms();
         let recorded = mapper.lock().unwrap_or_else(|e| e.into_inner()).map(input);
         for ev in recorded {
             // Contain handler panics: this thread must survive a
             // bad consumer, like the X11 capture loop.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(ev)));
+            let _ =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(ev, event_ms)));
         }
     }
     let _ = tx.send(Msg::EisEnded(end_error));
@@ -2098,7 +2103,7 @@ mod tests {
         let recorded: Arc<Mutex<Vec<LinuxRecordedEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let handler: Handler = {
             let recorded = recorded.clone();
-            Arc::new(move |ev| recorded.lock().unwrap().push(ev))
+            Arc::new(move |ev, _event_ms| recorded.lock().unwrap().push(ev))
         };
 
         // Phase A: grant — full v2 lifecycle in spec order.
