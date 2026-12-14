@@ -3934,6 +3934,21 @@ impl PlatformHost for LinuxHost {
         if recorder.start_x11() {
             Some(Box::new(LinuxInputWatch { recorder }))
         } else {
+            // The only production caller is WAIT FOR USER any-input:
+            // with no watch and timeout 0 the wait hangs until stop
+            // while the strip just says "Waiting for user..." — queue
+            // a GUI warning (once per kind), not only the command's
+            // stderr line, so the user learns why input never resumes
+            // it and that hotkey mode / a timeout still work.
+            self.warn_backend(
+                "wait-for-user-watch",
+                "WAIT FOR USER (wait for any activity) cannot watch for \
+                 input in this session (Wayland-native/headless) — the \
+                 wait can only end via its timeout or playback stop; \
+                 use the hotkey mode or set a timeout, or use an X11 \
+                 session"
+                    .to_string(),
+            );
             None
         }
     }
@@ -4165,7 +4180,29 @@ impl PlatformHost for LinuxHost {
         // Windows `WindowExists` semantics exactly: match against
         // the titles list, invalid regex = false (never a panic
         // on this path, unlike close/switch/move).
-        let titles = self.window_titles();
+        let Some(titles) = self.with_x11(|x| {
+            x.list_windows()
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect::<Vec<_>>()
+        }) else {
+            // No X11 enumeration at all (Wayland-native/headless):
+            // distinguish from "no windows open" — IF WINDOW EXISTS
+            // is always false here and WAIT FOR WINDOW (appear) with
+            // timeout 0 hangs until stop while the strip just says
+            // "Playing...". Queue a GUI warning once per kind; the
+            // wait polls this every 500 ms, dedup keeps it to one.
+            self.warn_backend(
+                "window-lookup-unavailable",
+                "window title lookup is unavailable in this session \
+                 (Wayland-native/headless) — IF WINDOW EXISTS always \
+                 reports false and WAIT FOR WINDOW (appear) can only \
+                 end via its timeout or playback stop; enable \
+                 XWayland or use an X11 session"
+                    .to_string(),
+            );
+            return false;
+        };
         crate::command::window_exists_in_titles(
             titles.iter().map(String::as_str),
             title,
@@ -4332,6 +4369,37 @@ mod tests {
         assert_eq!(host.take_backend_warnings(), vec!["denied", "no stream"]);
         assert!(host.take_backend_warnings().is_empty());
         host.warn_backend("portal-injection", "still denied".to_string());
+        assert!(host.take_backend_warnings().is_empty());
+    }
+
+    #[test]
+    fn wait_hang_degradations_queue_gui_warning_once() {
+        // WAIT FOR USER (any-input) and WAIT FOR WINDOW (appear) with
+        // timeout 0 hang forever when the backend cannot watch input /
+        // enumerate windows (Wayland-native, headless): the strip only
+        // shows "Waiting for user..."/"Playing...", so the degradation
+        // must reach the GUI warning queue, not just stderr — once per
+        // kind, however often the wait polls.
+        if std::env::var_os("DISPLAY").is_some() {
+            return; // real X11 desktop: both paths work, nothing to warn
+        }
+        let host = LinuxHost::new();
+        assert!(host.watch_any_input(Box::new(|| {})).is_none());
+        assert!(host.watch_any_input(Box::new(|| {})).is_none());
+        assert!(!host.window_exists("anything", false));
+        assert!(!host.window_exists("anything", false));
+        let warnings = host.take_backend_warnings();
+        assert_eq!(warnings.len(), 2, "warnings: {warnings:?}");
+        assert!(
+            warnings.iter().any(|w| w.contains("WAIT FOR USER")),
+            "warnings: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("WAIT FOR WINDOW")),
+            "warnings: {warnings:?}"
+        );
+        // Drained + deduped: polling again queues nothing new.
+        assert!(!host.window_exists("anything", false));
         assert!(host.take_backend_warnings().is_empty());
     }
 
