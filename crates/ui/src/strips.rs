@@ -24,12 +24,15 @@ use openrecorder_engine::{hotkey_string, PlaybackEvent, Settings};
 /// the system appearance live. The custom caption follows the SYSTEM
 /// appearance — the Wine reference's titlebar goes dark under macOS
 /// dark mode even though its client stays light.
-/// Caption colours taken from the operating system while a
-/// high-contrast theme is active (Windows `GetSysColor`). The
-/// custom caption is drawn by us, so without these it kept its
-/// light face and ink under a high-contrast theme that recolours
-/// every native caption. RGB triples; converted to Slint colours
-/// at the apply site.
+/// Caption colours used while a high-contrast theme is active:
+/// the operating system's own palette where it exposes one
+/// (Windows `GetSysColor`), otherwise a maximum-contrast neutral
+/// palette (macOS Increase Contrast, Linux high-contrast GTK/KDE
+/// themes expose no caption palette to mirror). The custom
+/// caption is drawn by us, so without these it kept its light
+/// face and ink under a high-contrast theme that recolours every
+/// native caption. RGB triples; converted to Slint colours at
+/// the apply site.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CaptionColors {
     pub bg: [u8; 3],
@@ -69,6 +72,29 @@ impl CaptionColors {
             hover_text: colorref_rgb(highlight_text),
         }
     }
+
+    /// Maximum-contrast neutral caption palette for platforms
+    /// whose high-contrast setting carries no caption colours of
+    /// its own (macOS Increase Contrast, Linux `HighContrast` /
+    /// `HighContrastInverse` GTK themes, KDE high-contrast
+    /// schemes): black on white for the light variant, white on
+    /// black for the dark/inverse one, caption-button hover
+    /// inverting the pair. This is an approximation of the
+    /// native caption, not a sampled system palette.
+    fn high_contrast_default(dark: bool) -> Self {
+        let (bg, text) = if dark {
+            ([0, 0, 0], [255, 255, 255])
+        } else {
+            ([255, 255, 255], [0, 0, 0])
+        };
+        Self {
+            bg,
+            text,
+            edge: text,
+            hover_bg: text,
+            hover_text: bg,
+        }
+    }
 }
 
 /// Client-area colours from the operating system while a
@@ -102,6 +128,26 @@ pub struct ClientColors {
 }
 
 impl ClientColors {
+    /// Max-contrast neutral client palette for platforms that
+    /// expose a high-contrast flag but no system palette
+    /// (macOS Increase Contrast, Linux HC themes).
+    fn high_contrast_default(dark: bool) -> Self {
+        let (bg, text) = if dark {
+            ([0, 0, 0], [255, 255, 255])
+        } else {
+            ([255, 255, 255], [0, 0, 0])
+        };
+        Self {
+            face: bg,
+            face_text: text,
+            window: bg,
+            window_text: text,
+            highlight: text,
+            highlight_text: bg,
+            gray_text: text,
+            border: text,
+        }
+    }
     /// Map Win32 `COLORREF` system colours onto the client
     /// palette, in field order: button face/text, window
     /// background/text, highlight pair, gray text, window frame.
@@ -124,6 +170,15 @@ impl ClientColors {
 pub struct HighContrastColors {
     pub caption: CaptionColors,
     pub client: ClientColors,
+}
+
+impl HighContrastColors {
+    fn high_contrast_default(dark: bool) -> Self {
+        Self {
+            caption: CaptionColors::high_contrast_default(dark),
+            client: ClientColors::high_contrast_default(dark),
+        }
+    }
 }
 
 /// One snapshot of the system appearance the chrome follows:
@@ -417,13 +472,14 @@ fn detect_chrome_theme() -> ChromeTheme {
     }
 }
 
-/// Windows high-contrast caption/client palettes, when a
-/// high-contrast theme is active. `SPI_GETHIGHCONTRAST` reports
-/// the flag; `GetSysColor` supplies the theme's colours so the
-/// custom caption and client surfaces match the native windows
-/// around them. Other platforms have no equivalent system
-/// palette to mirror here (macOS Increase Contrast and Linux
-/// high-contrast GTK themes remain unaudited residuals).
+/// High-contrast caption palette, when a high-contrast theme is
+/// active. Windows: `SPI_GETHIGHCONTRAST` reports the flag and
+/// `GetSysColor` supplies the theme's caption/highlight colours
+/// so the custom caption matches the native captions around it.
+/// macOS Increase Contrast and Linux high-contrast GTK/KDE
+/// themes expose no caption palette, so detection there pairs
+/// the platform flag/theme name with
+/// `HighContrastColors::high_contrast_default` (caption + client).
 #[cfg(windows)]
 fn detect_high_contrast_colors() -> Option<HighContrastColors> {
     use windows_sys::Win32::Graphics::Gdi::{
@@ -477,7 +533,30 @@ fn detect_high_contrast_colors() -> Option<HighContrastColors> {
     })
 }
 
-#[cfg(not(windows))]
+/// macOS Increase Contrast (System Settings > Accessibility >
+/// Display). `NSWorkspace` reports the live setting, so the
+/// throttled refresh picks a mid-session toggle up like the
+/// dark-mode flip; the palette variant follows the system dark
+/// flag. Called only from the UI thread (startup init, window
+/// ticks, dialog refresh timer).
+#[cfg(target_os = "macos")]
+fn detect_high_contrast_colors() -> Option<HighContrastColors> {
+    use objc2_app_kit::NSWorkspace;
+    let workspace = NSWorkspace::sharedWorkspace();
+    if !workspace.accessibilityDisplayShouldIncreaseContrast() {
+        return None;
+    }
+    Some(HighContrastColors::high_contrast_default(
+        detect_dark_mode_live(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn detect_high_contrast_colors() -> Option<HighContrastColors> {
+    linux_high_contrast().map(HighContrastColors::high_contrast_default)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn detect_high_contrast_colors() -> Option<HighContrastColors> {
     None
 }
@@ -512,8 +591,9 @@ fn detect_dark_mode_inner() -> bool {
 /// Live re-detection for `refresh_chrome_dark`. Linux re-runs the
 /// same desktop checks as startup; Windows stays light outside
 /// high-contrast themes (parity), whose palette is re-read so
-/// toggling high contrast mid-session recolours the caption.
-/// macOS cannot re-read `effectiveAppearance` — `force_light_appearance`
+/// toggling high contrast mid-session recolours the caption
+/// (same for macOS Increase Contrast below). macOS cannot
+/// re-read `effectiveAppearance` — `force_light_appearance`
 /// pinned it to Aqua — so read the system-wide `AppleInterfaceStyle`
 /// default instead ("Dark" when dark mode is on, absent when light;
 /// it tracks the auto/sunset schedule too).
@@ -521,7 +601,10 @@ fn detect_dark_mode_inner() -> bool {
 fn detect_chrome_theme_live() -> ChromeTheme {
     ChromeTheme {
         dark: detect_dark_mode_live(),
-        high_contrast: None,
+        // Increase Contrast is not pinned by
+        // `force_light_appearance`, so re-read it live: toggling
+        // it mid-session recolours open captions.
+        high_contrast: detect_high_contrast_colors(),
     }
 }
 
@@ -541,16 +624,19 @@ fn detect_dark_mode_live() -> bool {
 
 /// Whether a portal `SettingChanged(namespace, key, value)` signal
 /// reports an appearance change worth re-detecting for. The
-/// standard namespace is `org.freedesktop.appearance` with key
-/// `color-scheme`; some portal backends also mirror the GNOME
-/// namespace, which is equally authoritative as a wake-up.
+/// standard namespace is `org.freedesktop.appearance` with keys
+/// `color-scheme` and `contrast` (the high-contrast preference);
+/// some portal backends also mirror the GNOME namespaces, which
+/// are equally authoritative as a wake-up.
 #[cfg(any(target_os = "linux", test))]
 fn is_appearance_setting_changed(namespace: &str, key: &str) -> bool {
     matches!(
         (namespace, key),
         ("org.freedesktop.appearance", "color-scheme")
+            | ("org.freedesktop.appearance", "contrast")
             | ("org.gnome.desktop.interface", "color-scheme")
             | ("org.gnome.desktop.interface", "gtk-theme")
+            | ("org.gnome.desktop.a11y.interface", "high-contrast")
     )
 }
 
@@ -666,19 +752,25 @@ fn linux_dark_mode() -> bool {
 /// `'prefer-dark'` / `'prefer-light'` / `'default'`. Only the dark
 /// answer is authoritative here: on a KDE session gsettings happily
 /// reports `'default'` while the desktop is dark, so a non-dark
-/// answer falls through to the file checks. Bounded wait — a wedged
-/// dconf service must not hang startup.
+/// answer falls through to the file checks.
 #[cfg(target_os = "linux")]
 fn gsettings_prefers_dark() -> bool {
+    gsettings_get("org.gnome.desktop.interface", "color-scheme")
+        .is_some_and(|out| gsettings_color_scheme_is_dark(&out))
+}
+
+/// One bounded `gsettings get <schema> <key>` read. Bounded wait —
+/// a wedged dconf service must not hang startup or a theme
+/// refresh tick.
+#[cfg(target_os = "linux")]
+fn gsettings_get(schema: &str, key: &str) -> Option<String> {
     use std::io::Read;
-    let Ok(mut child) = std::process::Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+    let mut child = std::process::Command::new("gsettings")
+        .args(["get", schema, key])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
-    else {
-        return false;
-    };
+        .ok()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
     loop {
         match child.try_wait() {
@@ -689,7 +781,7 @@ fn gsettings_prefers_dark() -> bool {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return false;
+                return None;
             }
         }
     }
@@ -697,7 +789,56 @@ fn gsettings_prefers_dark() -> bool {
     if let Some(mut stdout) = child.stdout.take() {
         let _ = stdout.read_to_string(&mut out);
     }
-    gsettings_color_scheme_is_dark(&out)
+    Some(out)
+}
+
+/// Linux high-contrast theme, mirroring `linux_dark_mode`'s
+/// sources and precedence: an explicit `GTK_THEME` wins outright
+/// (GNOME's accessibility toggle simply sets the `HighContrast`
+/// GTK theme), then the GNOME `gtk-theme` / accessibility
+/// `high-contrast` settings, GTK settings.ini `gtk-theme-name`,
+/// and the KDE colour-scheme name in kdeglobals. Returns the
+/// palette variant (`true` = dark/inverse) when a high-contrast
+/// theme is active.
+#[cfg(target_os = "linux")]
+fn linux_high_contrast() -> Option<bool> {
+    if let Ok(theme) = std::env::var("GTK_THEME") {
+        if !theme.trim().is_empty() {
+            return gtk_theme_name_high_contrast(&theme);
+        }
+    }
+    if let Some(theme) = gsettings_get("org.gnome.desktop.interface", "gtk-theme") {
+        if let Some(dark) = gtk_theme_name_high_contrast(theme.trim().trim_matches('\'')) {
+            return Some(dark);
+        }
+    }
+    if gsettings_get("org.gnome.desktop.a11y.interface", "high-contrast")
+        .is_some_and(|out| gsettings_bool_is_true(&out))
+    {
+        // The accessibility toggle pairs with the light
+        // `HighContrast` theme unless a dark scheme is also on.
+        return Some(linux_dark_mode());
+    }
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
+    let config = config?;
+    for ini in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
+        if let Ok(text) = std::fs::read_to_string(config.join(ini)) {
+            if let Some(dark) = gtk_settings_ini_theme_name(&text)
+                .and_then(|name| gtk_theme_name_high_contrast(&name))
+            {
+                return Some(dark);
+            }
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(config.join("kdeglobals")) {
+        if let Some(dark) = kdeglobals_high_contrast(&text) {
+            return Some(dark);
+        }
+    }
+    None
 }
 
 /// GTK theme names carry the variant as a suffix: `Adwaita:dark`
@@ -711,6 +852,84 @@ fn gtk_theme_name_is_dark(name: &str) -> bool {
 #[cfg(any(target_os = "linux", test))]
 fn gsettings_color_scheme_is_dark(stdout: &str) -> bool {
     stdout.trim().trim_matches('\'') == "prefer-dark"
+}
+
+/// Whether a GTK/KDE theme name is a high-contrast theme, and if
+/// so which palette variant: `HighContrast` (light),
+/// `HighContrastInverse` (dark), KDE's `BreezeHighContrast`,
+/// `Adwaita-high-contrast` spellings. Separators and case vary by
+/// desktop, so compare on the alphanumeric skeleton.
+#[cfg(any(target_os = "linux", test))]
+fn gtk_theme_name_high_contrast(name: &str) -> Option<bool> {
+    let skeleton: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if !skeleton.contains("highcontrast") {
+        return None;
+    }
+    Some(skeleton.contains("inverse") || skeleton.ends_with("dark"))
+}
+
+/// `gsettings get ... high-contrast` prints `true` / `false`.
+#[cfg(any(target_os = "linux", test))]
+fn gsettings_bool_is_true(stdout: &str) -> bool {
+    stdout.trim() == "true"
+}
+
+/// `gtk-theme-name=HighContrast` in GTK settings.ini.
+#[cfg(any(target_os = "linux", test))]
+fn gtk_settings_ini_theme_name(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let line = line.trim();
+        if line.starts_with('#') || line.starts_with(';') {
+            return None;
+        }
+        match line.split_once('=') {
+            Some((key, value)) if key.trim() == "gtk-theme-name" => {
+                Some(value.trim().trim_matches('"').to_string())
+            }
+            _ => None,
+        }
+    })
+}
+
+/// KDE high-contrast scheme: `[General] ColorScheme=` naming a
+/// high-contrast scheme. The variant follows the window
+/// background KDE records under `[Colors:Window]
+/// BackgroundNormal=r,g,b` (the stock high-contrast scheme is
+/// dark); without it, default to the dark variant KDE ships.
+#[cfg(any(target_os = "linux", test))]
+fn kdeglobals_high_contrast(text: &str) -> Option<bool> {
+    let mut section = "";
+    let mut scheme_is_hc = false;
+    let mut background_dark: Option<bool> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name;
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if section == "General" && key == "ColorScheme" {
+            scheme_is_hc = gtk_theme_name_high_contrast(value).is_some();
+        }
+        if section == "Colors:Window" && key == "BackgroundNormal" {
+            let rgb: Vec<f32> = value
+                .split(',')
+                .filter_map(|p| p.trim().parse::<f32>().ok())
+                .collect();
+            if rgb.len() == 3 {
+                let luma = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+                background_dark = Some(luma < 128.0);
+            }
+        }
+    }
+    scheme_is_hc.then(|| background_dark.unwrap_or(true))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -3400,6 +3619,84 @@ mod tests {
     }
 
     #[test]
+    fn high_contrast_default_palette_is_max_contrast() {
+        // macOS/Linux expose no caption palette, so the fallback
+        // must at least be maximum contrast with hover inverting
+        // the pair, in both variants.
+        let light = CaptionColors::high_contrast_default(false);
+        assert_eq!(light.bg, [255, 255, 255]);
+        assert_eq!(light.text, [0, 0, 0]);
+        assert_eq!(light.edge, light.text);
+        assert_eq!(light.hover_bg, light.text);
+        assert_eq!(light.hover_text, light.bg);
+        let dark = CaptionColors::high_contrast_default(true);
+        assert_eq!(dark.bg, [0, 0, 0]);
+        assert_eq!(dark.text, [255, 255, 255]);
+        assert_eq!(dark.hover_bg, dark.text);
+        assert_eq!(dark.hover_text, dark.bg);
+    }
+
+    #[test]
+    fn gtk_theme_name_high_contrast_variants() {
+        assert_eq!(gtk_theme_name_high_contrast("HighContrast"), Some(false));
+        assert_eq!(
+            gtk_theme_name_high_contrast("HighContrastInverse"),
+            Some(true)
+        );
+        assert_eq!(
+            gtk_theme_name_high_contrast("Adwaita-high-contrast"),
+            Some(false)
+        );
+        assert_eq!(
+            gtk_theme_name_high_contrast("BreezeHighContrast"),
+            Some(false)
+        );
+        assert_eq!(gtk_theme_name_high_contrast("Yaru-dark"), None);
+        assert_eq!(gtk_theme_name_high_contrast("Adwaita"), None);
+        assert_eq!(gtk_theme_name_high_contrast(""), None);
+    }
+
+    #[test]
+    fn linux_high_contrast_parsers() {
+        assert!(gsettings_bool_is_true("true\n"));
+        assert!(!gsettings_bool_is_true("false\n"));
+        assert!(!gsettings_bool_is_true(""));
+        assert_eq!(
+            gtk_settings_ini_theme_name(
+                "[Settings]\ngtk-theme-name=HighContrast\ngtk-font-name=Sans 11\n"
+            )
+            .as_deref(),
+            Some("HighContrast")
+        );
+        // Commented-out theme must not count.
+        assert_eq!(
+            gtk_settings_ini_theme_name("#gtk-theme-name=HighContrast\n"),
+            None
+        );
+        assert_eq!(
+            gtk_settings_ini_theme_name("[Settings]\ngtk-font-name=Sans 11\n"),
+            None
+        );
+        // KDE: scheme name decides, window background the variant.
+        assert_eq!(
+            kdeglobals_high_contrast(
+                "[General]\nColorScheme=BreezeHighContrast\n[Colors:Window]\nBackgroundNormal=0,0,0\n"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            kdeglobals_high_contrast(
+                "[General]\nColorScheme=BreezeHighContrast\n[Colors:Window]\nBackgroundNormal=255,255,255\n"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            kdeglobals_high_contrast("[General]\nColorScheme=BreezeDark\n"),
+            None
+        );
+    }
+
+    #[test]
     fn high_contrast_flip_pushes_palette_to_open_dialogs() {
         // Toggling a Windows high-contrast theme mid-session must
         // push the system caption palette into open dialogs (and
@@ -3466,11 +3763,16 @@ mod tests {
             "org.gnome.desktop.interface",
             "gtk-theme"
         ));
-        // Unrelated settings must not wake a re-detection.
-        assert!(!is_appearance_setting_changed(
+        // High-contrast toggles wake a re-detection too.
+        assert!(is_appearance_setting_changed(
             "org.freedesktop.appearance",
             "contrast"
         ));
+        assert!(is_appearance_setting_changed(
+            "org.gnome.desktop.a11y.interface",
+            "high-contrast"
+        ));
+        // Unrelated settings must not wake a re-detection.
         assert!(!is_appearance_setting_changed(
             "org.gnome.desktop.interface",
             "font-name"
