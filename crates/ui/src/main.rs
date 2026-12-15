@@ -317,6 +317,30 @@ fn apply_main_caption_theme(window: &ui::MainWindow, theme: ui::strips::ChromeTh
     }
 }
 
+/// Push the high-contrast client palette into a playback/record
+/// strip window (same `high-contrast`/`hc-*` properties the menu
+/// and dialog components take).
+macro_rules! apply_strip_hc {
+    ($strip:expr, $theme:expr) => {{
+        let strip = $strip;
+        let theme = $theme;
+        strip.set_high_contrast(theme.high_contrast.is_some());
+        if let Some(colors) = theme.high_contrast {
+            let client = colors.client;
+            strip.set_hc_face(ui::strips::caption_slint_color(client.face));
+            strip.set_hc_face_text(ui::strips::caption_slint_color(client.face_text));
+            strip.set_hc_window(ui::strips::caption_slint_color(client.window));
+            strip.set_hc_window_text(ui::strips::caption_slint_color(client.window_text));
+            strip.set_hc_highlight(ui::strips::caption_slint_color(client.highlight));
+            strip.set_hc_highlight_text(
+                ui::strips::caption_slint_color(client.highlight_text),
+            );
+            strip.set_hc_gray_text(ui::strips::caption_slint_color(client.gray_text));
+            strip.set_hc_border(ui::strips::caption_slint_color(client.border));
+        }
+    }};
+}
+
 fn main() -> ExitCode {
     // Linux clipboard-serve helper subprocess: own the X11
     // selection so SET CLIPBOARD survives this process exiting.
@@ -661,6 +685,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             }
             // C# chrome: FormBorderStyle.None + TopMost + no taskbar.
             ui::strips::install_strip_chrome(&strip);
+            apply_strip_hc!(&strip, ui::strips::chrome_theme());
             // `RecordForm.this.Handle` — registers the strip HWND so the
             // engine's foreground-window "special" check exempts exactly
             // this window (Windows only; no-op elsewhere).
@@ -699,6 +724,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             }
             // C# chrome: FormBorderStyle.None + TopMost + no taskbar.
             ui::strips::install_strip_chrome(&strip);
+            apply_strip_hc!(&strip, ui::strips::chrome_theme());
             let _ = strip.hide();
             Some(strip)
         }
@@ -1717,6 +1743,16 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 if last_caption_theme.get() != theme {
                     last_caption_theme.set(theme);
                     apply_main_caption_theme(&win, theme);
+                    if let Some(strip) =
+                        record_strip_weak.as_ref().and_then(|w| w.upgrade())
+                    {
+                        apply_strip_hc!(&strip, theme);
+                    }
+                    if let Some(strip) =
+                        playback_strip_weak.as_ref().and_then(|w| w.upgrade())
+                    {
+                        apply_strip_hc!(&strip, theme);
+                    }
                 }
                 // the desktop UI resets each dropdown's incremental-search
                 // buffer when it closes. Esc/activation close through

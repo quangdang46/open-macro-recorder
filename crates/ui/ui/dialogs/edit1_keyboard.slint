@@ -76,6 +76,15 @@ export component EditKeyboardForm inherits EditDialogBase {
 
     // cmbEventType @194,128 173x21
     event-combo := EditableCombo {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 194px;
         y: 128px;
         width: 173px;
@@ -96,6 +105,15 @@ export component EditKeyboardForm inherits EditDialogBase {
 
     // cmbKeys @194,156 121x21 — 112 items verbatim (index 0 = keycode entry)
     keys-combo := EditableCombo {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 194px;
         y: 156px;
         width: 121px;
@@ -129,6 +147,15 @@ export component EditKeyboardForm inherits EditDialogBase {
 
     // textKeyCode @322,157 45x20 — enabled only for "key by keycode..." (idx 0)
     keycode-edit := WinSpinInt {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Key by keycode";
         x: 322px;
         y: 157px;
@@ -143,6 +170,15 @@ export component EditKeyboardForm inherits EditDialogBase {
     // Dropdown overlays — declared last so they paint above sibling
     // controls (a the desktop UI ComboBox dropdown is a top-level window).
     if event-combo.open && event-combo.values.length > 0 : ComboPopup {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 194px;
         y: 149px;
         width: 173px;
@@ -155,6 +191,15 @@ export component EditKeyboardForm inherits EditDialogBase {
         field-label: event-combo.field-label;
     }
     if keys-combo.open && keys-combo.values.length > 0 : ComboPopup {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 194px;
         y: 177px;
         width: 121px;

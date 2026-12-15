@@ -87,7 +87,7 @@ export component EditIfImageForm inherits EditDialogBase {
         y: 137px;
         height: 26px;
         text: "Be careful, selecting large images affects performance.\nRecommended size is 50x50 or less.";
-        color: #696969;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #696969;
     }
 
     // label2 @252,75 (ControlDarkDark; AutoSize in C# — designer 224x26
@@ -97,7 +97,7 @@ export component EditIfImageForm inherits EditDialogBase {
         y: 75px;
         height: 26px;
         text: "Click \"capture\" then press and hold left\nmouse button to select an area on the screen.";
-        color: #696969;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #696969;
     }
 
     // label1 "Image to search for:" @12,59
@@ -115,10 +115,10 @@ export component EditIfImageForm inherits EditDialogBase {
         width: 150px;
         height: 88px;
         border-width: 1px;
-        border-color: #a0a0a0;
+        border-color: root.chrome-high-contrast ? root.chrome-client-hc-border : #a0a0a0;
         // C# PictureBox BackColor unset -> inherits Form BackColor
         // (SystemColors.Control #F0F0F0), not white.
-        background: #f0f0f0;
+        background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
 
         if root.has-preview : Image {
             width: 100%;
@@ -130,6 +130,15 @@ export component EditIfImageForm inherits EditDialogBase {
 
     // btnCapture "Capture..." @171,75 75x23
     capture-btn := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 171px;
         y: 75px;
         width: 75px;
@@ -146,6 +155,15 @@ export component EditIfImageForm inherits EditDialogBase {
     // btnCaptureRect(46).
     // cbPositionMouseOnImg @15,195 "Position mouse on the image if image is found"
     pos-cb := DlgCheckBox {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 15px;
         y: 195px;
         text: "Position mouse on the image if image is found";
@@ -154,6 +172,15 @@ export component EditIfImageForm inherits EditDialogBase {
 
     // numSimilarity @15,169 39x20 + label4 @60,171
     sim-edit := WinSpinInt {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Similarity coefficient (\"0\" means \"identical\", and is recommended)";
         x: 15px;
         y: 169px;
@@ -171,6 +198,15 @@ export component EditIfImageForm inherits EditDialogBase {
 
     // cbNOTFound @15,218 "Test if image is NOT found on the screen"
     not-cb := DlgCheckBox {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 15px;
         y: 218px;
         text: "Test if image is NOT found on the screen";
@@ -180,6 +216,15 @@ export component EditIfImageForm inherits EditDialogBase {
     // rbAllScreen @15,241 "Search the whole screen"
     // rbSpecific @15,264 "Search specific region:"
     rb-all := DlgRadioButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 15px;
         y: 241px;
         text: "Search the whole screen";
@@ -190,6 +235,15 @@ export component EditIfImageForm inherits EditDialogBase {
         arrow-next => { root.region-index = 1; rb-specific.focus-control(); }
     }
     rb-specific := DlgRadioButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 15px;
         y: 264px;
         text: "Search specific region:";
@@ -212,9 +266,18 @@ export component EditIfImageForm inherits EditDialogBase {
         text: "Top:";
         // C# lblTop.Enabled = rbSpecific.Checked — disabled Label
         // renders GrayText, not black.
-        color: root.specific-region ? #000000 : #6d6d6d;
+        color: root.specific-region ? root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000 : root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #6d6d6d;
     }
     left-edit := WinSpinInt {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Left";
         x: 44px;
         y: 286px;
@@ -229,9 +292,18 @@ export component EditIfImageForm inherits EditDialogBase {
         y: 288px;
         text: "Left:";
         // C# lblLeft.Enabled = rbSpecific.Checked — GrayText when disabled.
-        color: root.specific-region ? #000000 : #6d6d6d;
+        color: root.specific-region ? root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000 : root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #6d6d6d;
     }
     top-edit := WinSpinInt {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Top";
         x: 120px;
         y: 286px;
@@ -246,9 +318,18 @@ export component EditIfImageForm inherits EditDialogBase {
         y: 288px;
         text: "Width:";
         // C# lblWidth.Enabled = rbSpecific.Checked — GrayText when disabled.
-        color: root.specific-region ? #000000 : #6d6d6d;
+        color: root.specific-region ? root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000 : root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #6d6d6d;
     }
     w-edit := WinSpinInt {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Width";
         x: 206px;
         y: 286px;
@@ -263,9 +344,18 @@ export component EditIfImageForm inherits EditDialogBase {
         y: 288px;
         text: "Height:";
         // C# lblHeight.Enabled = rbSpecific.Checked — GrayText when disabled.
-        color: root.specific-region ? #000000 : #6d6d6d;
+        color: root.specific-region ? root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000 : root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #6d6d6d;
     }
     h-edit := WinSpinInt {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Height";
         x: 296px;
         y: 286px;
@@ -276,6 +366,15 @@ export component EditIfImageForm inherits EditDialogBase {
         enabled: root.specific-region;
     }
     btn-capture := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 358px;
         y: 283px;
         width: 75px;

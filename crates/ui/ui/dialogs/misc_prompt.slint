@@ -48,7 +48,7 @@ export component PromptForm inherits DialogWindow {
     max-height: 152px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
-    background: #f0f0f0;
+    background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
     // PromptText sets both the label and the window title in C#; an
     // explicit window-title wins (FindCommand sets Text="Find command").
     in-out property <string> window-title: "";
@@ -90,11 +90,20 @@ export component PromptForm inherits DialogWindow {
         x: 12px;
         y: 14px;
         text: root.prompt-text == "" ? "Enter a value:" : root.prompt-text;
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
 
     // numericUpDown1 at (15,43,75x20) — visible only in Integer mode.
     int-edit := WinSpinInt {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: root.prompt-text == "" ? "Enter a value" : root.prompt-text;
         x: 15px;
         y: 43px;
@@ -111,6 +120,15 @@ export component PromptForm inherits DialogWindow {
     // ignores it and renders at font height; only StringMultiLine is
     // actually 48px tall (PromptForm_Shown sets Multiline per mode).
     text-edit := DlgEdit {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: root.prompt-text == "" ? "Enter a value" : root.prompt-text;
         x: 13px;
         y: 31px;
@@ -123,6 +141,15 @@ export component PromptForm inherits DialogWindow {
 
     // btnOK at (205,85,75x23) — AcceptButton, customizable text.
     btn-ok := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 205px;
         y: 85px;
         width: 75px;

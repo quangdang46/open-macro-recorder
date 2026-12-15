@@ -67,9 +67,18 @@ export component EditShutdownForm inherits EditDialogBase {
         x: 13px;
         y: 131px;
         text: "What do you want the computer to do?";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
     shut-combo := EditableCombo {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "What do you want the computer to do?";
         x: 211px;
         y: 128px;
@@ -85,6 +94,15 @@ export component EditShutdownForm inherits EditDialogBase {
     // Dropdown overlay — declared last so it paints above sibling
     // controls (a the desktop UI ComboBox dropdown is a top-level window).
     if shut-combo.open && shut-combo.values.length > 0 : ComboPopup {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 211px;
         y: 149px;
         width: 281px;

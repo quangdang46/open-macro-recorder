@@ -35,6 +35,18 @@
 //    green fill — close enough at 100x15.
 
 export component PlaybackStrip inherits Window {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     // `FormBorderStyle.None` — the native frame/taskbar entry must not
     // appear even for the ~1s before `install_strip_chrome` strips it
     // (and permanently on Linux, where the Win32/AppKit chrome paths
@@ -53,7 +65,7 @@ export component PlaybackStrip inherits Window {
     default-font-family: "Microsoft Sans Serif";
     // Same ToolStripProfessionalRenderer gradient as the record strip
     // (reference_recordform.png measures 253 -> 249 -> 246 top to bottom).
-    background: @linear-gradient(180deg, #fdfdfd 0%, #f9f9f9 50%, #f6f6f6 100%);
+    background: root.high-contrast ? root.hc-face : @linear-gradient(180deg, #fdfdfd 0%, #f9f9f9 50%, #f6f6f6 100%);
     title: "PlaybackForm";
 
     // ---- dynamic state (fed by strips.rs `PlaybackStripState`) -----------
@@ -103,7 +115,7 @@ export component PlaybackStrip inherits Window {
         y: (parent.height - 28px) / 2;
         width: 28px;
         height: 28px;
-        background: pause-touch.has-hover ? #316ac5 : transparent;
+        background: pause-touch.has-hover ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
         opacity: root.pause-enabled ? 1.0 : 0.4;
         accessible-role: button;
         accessible-label: root.paused || root.finished ? "Play" : "Pause";
@@ -153,14 +165,14 @@ export component PlaybackStrip inherits Window {
             y: 5px;
             width: 1px;
             height: 20px;
-            background: #b9b9b9;
+            background: root.high-contrast ? root.hc-border : #b9b9b9;
         }
         Rectangle {
             x: 3px;
             y: 5px;
             width: 1px;
             height: 20px;
-            background: #ffffff;
+            background: root.high-contrast ? root.hc-face : #ffffff;
         }
     }
 
@@ -170,7 +182,7 @@ export component PlaybackStrip inherits Window {
         y: (parent.height - 28px) / 2;
         width: 28px;
         height: 28px;
-        background: stop-touch.has-hover ? #316ac5 : transparent;
+        background: stop-touch.has-hover ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
         opacity: root.abort-enabled ? 1.0 : 0.4;
         accessible-role: button;
         accessible-label: "Stop";
@@ -209,14 +221,14 @@ export component PlaybackStrip inherits Window {
             y: 5px;
             width: 1px;
             height: 20px;
-            background: #b9b9b9;
+            background: root.high-contrast ? root.hc-border : #b9b9b9;
         }
         Rectangle {
             x: 3px;
             y: 5px;
             width: 1px;
             height: 20px;
-            background: #ffffff;
+            background: root.high-contrast ? root.hc-face : #ffffff;
         }
     }
 
@@ -226,7 +238,7 @@ export component PlaybackStrip inherits Window {
         y: (parent.height - 28px) / 2;
         width: 28px;
         height: 28px;
-        background: exit-touch.has-hover ? #316ac5 : transparent;
+        background: exit-touch.has-hover ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
         opacity: root.exit-enabled ? 1.0 : 0.4;
         accessible-role: button;
         accessible-label: "Close";
@@ -265,14 +277,14 @@ export component PlaybackStrip inherits Window {
             y: 5px;
             width: 1px;
             height: 20px;
-            background: #b9b9b9;
+            background: root.high-contrast ? root.hc-border : #b9b9b9;
         }
         Rectangle {
             x: 3px;
             y: 5px;
             width: 1px;
             height: 20px;
-            background: #ffffff;
+            background: root.high-contrast ? root.hc-face : #ffffff;
         }
     }
 
@@ -282,9 +294,9 @@ export component PlaybackStrip inherits Window {
         y: (parent.height - 15px) / 2;
         width: 100px;
         height: 15px;
-        background: white;
+        background: root.high-contrast ? root.hc-window : white;
         border-width: 1px;
-        border-color: #7a7a7a;
+        border-color: root.high-contrast ? root.hc-border : #7a7a7a;
         accessible-role: progress-indicator;
         accessible-label: "Playback progress";
         accessible-value: root.progress-clamped.to-string-unlocalized();
@@ -296,7 +308,7 @@ export component PlaybackStrip inherits Window {
             y: 1px;
             height: parent.height - 2px;
             width: (parent.width - 2px) * root.progress-clamped / 50;
-            background: #3c873a;
+            background: root.high-contrast ? root.hc-highlight : #3c873a;
         }
     }
 
@@ -311,14 +323,14 @@ export component PlaybackStrip inherits Window {
             y: 5px;
             width: 1px;
             height: 20px;
-            background: #b9b9b9;
+            background: root.high-contrast ? root.hc-border : #b9b9b9;
         }
         Rectangle {
             x: 3px;
             y: 5px;
             width: 1px;
             height: 20px;
-            background: #ffffff;
+            background: root.high-contrast ? root.hc-face : #ffffff;
         }
     }
 
@@ -333,7 +345,7 @@ export component PlaybackStrip inherits Window {
         // like the specified AutoSize ToolStripLabel (the Rust-side px estimate
         // only sizes the window itself).
         text: root.status-text;
-        color: #000000;
+        color: root.high-contrast ? root.hc-face-text : #000000;
         horizontal-alignment: left;
     }
 
@@ -348,14 +360,14 @@ export component PlaybackStrip inherits Window {
             y: 5px;
             width: 1px;
             height: 20px;
-            background: #b9b9b9;
+            background: root.high-contrast ? root.hc-border : #b9b9b9;
         }
         Rectangle {
             x: 3px;
             y: 5px;
             width: 1px;
             height: 20px;
-            background: #ffffff;
+            background: root.high-contrast ? root.hc-face : #ffffff;
         }
     }
 
@@ -364,6 +376,6 @@ export component PlaybackStrip inherits Window {
         x: 267px + status-label.width;
         y: (parent.height - 12px) / 2;
         text: root.play-count;
-        color: #000000;
+        color: root.high-contrast ? root.hc-face-text : #000000;
     }
 }

@@ -108,6 +108,15 @@ export component EditFindPixelForm inherits EditDialogBase {
 
     // tbRGBColor @78,57 116x20
     rgb-edit := DlgEdit {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "RGB Color";
         x: 78px;
         y: 57px;
@@ -126,6 +135,15 @@ export component EditFindPixelForm inherits EditDialogBase {
 
     // btnCaptureColor "Pick a color..." @274,55 116x23
     btn-pick-a-color := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 274px;
         y: 55px;
         width: 116px;
@@ -136,6 +154,15 @@ export component EditFindPixelForm inherits EditDialogBase {
 
     // cbSearchIn @15,118 "Search within foreground window only"
     search-in-cb := DlgCheckBox {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 15px;
         y: 118px;
         text: "Search within foreground window only";
@@ -144,6 +171,15 @@ export component EditFindPixelForm inherits EditDialogBase {
 
     // cbRectangle @15,165 "Search within a specified rectangle"
     rect-cb := DlgCheckBox {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 15px;
         y: 165px;
         text: "Search within a specified rectangle";
@@ -152,6 +188,15 @@ export component EditFindPixelForm inherits EditDialogBase {
 
     // grpRect @15,180 477x75 (GroupBox, no caption text in C#)
     grp := GroupBoxPanel {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 15px;
         y: 180px;
         width: 477px;
@@ -170,9 +215,18 @@ export component EditFindPixelForm inherits EditDialogBase {
             text: "Top:";
             // C# grpRect.Enabled = cbRectangle.Checked disables these
             // Labels too — disabled Label renders GrayText, not black.
-            color: root.search-rect ? #000000 : #6d6d6d;
+            color: root.search-rect ? root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000 : root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #6d6d6d;
         }
         top-edit := WinSpinInt {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Top";
             x: 55px;
             y: 14px;
@@ -188,9 +242,18 @@ export component EditFindPixelForm inherits EditDialogBase {
             text: "Left:";
             // C# grpRect.Enabled = cbRectangle.Checked disables these
             // Labels too — disabled Label renders GrayText, not black.
-            color: root.search-rect ? #000000 : #6d6d6d;
+            color: root.search-rect ? root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000 : root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #6d6d6d;
         }
         left-edit := WinSpinInt {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Left";
             x: 154px;
             y: 14px;
@@ -206,9 +269,18 @@ export component EditFindPixelForm inherits EditDialogBase {
             text: "Bottom:";
             // C# grpRect.Enabled = cbRectangle.Checked disables these
             // Labels too — disabled Label renders GrayText, not black.
-            color: root.search-rect ? #000000 : #6d6d6d;
+            color: root.search-rect ? root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000 : root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #6d6d6d;
         }
         bottom-edit := WinSpinInt {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Bottom";
             x: 55px;
             y: 40px;
@@ -224,9 +296,18 @@ export component EditFindPixelForm inherits EditDialogBase {
             text: "Right:";
             // C# grpRect.Enabled = cbRectangle.Checked disables these
             // Labels too — disabled Label renders GrayText, not black.
-            color: root.search-rect ? #000000 : #6d6d6d;
+            color: root.search-rect ? root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000 : root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #6d6d6d;
         }
         right-edit := WinSpinInt {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Right";
             x: 154px;
             y: 40px;
@@ -237,6 +318,15 @@ export component EditFindPixelForm inherits EditDialogBase {
             enabled: root.search-rect;
         }
         btn-capture := DlgButton {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 218px;
             y: 37px;
             width: 75px;

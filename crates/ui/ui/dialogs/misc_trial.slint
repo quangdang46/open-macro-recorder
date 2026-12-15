@@ -48,7 +48,7 @@ export component TrialForm inherits DialogWindow {
     default-font-size: 11px;
     icon: @image-url("../../../../assets/recorder/Icons/app_icon.png");
     default-font-family: "Microsoft Sans Serif";
-    background: #f0f0f0;
+    background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
     title: "OpenMacroRecorder - evaluation";
 
     caption-close => { root.closed(); }
@@ -93,7 +93,7 @@ export component TrialForm inherits DialogWindow {
         width: 280px;
         visible: !root.show-serial-expired && !root.show-trial-expired;
         text: "Hi! Thanks for trying our product! We LOVE new users.\nPress \"evaluate\" to continue." + root.trial-note;
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         wrap: word-wrap;
     }
     // lblSerialExpired (15,9) red, 2 lines.
@@ -103,7 +103,7 @@ export component TrialForm inherits DialogWindow {
         width: 280px;
         visible: root.show-serial-expired;
         text: "Gosh, sorry, your serial number is not valid for this version.\nPlease use an older version, or upgrade.";
-        color: #ff0000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-highlight : #ff0000;
         wrap: word-wrap;
     }
     // lblTrialExpired (15,9), 3 lines.
@@ -113,12 +113,21 @@ export component TrialForm inherits DialogWindow {
         width: 240px;
         visible: root.show-trial-expired;
         text: "TRIAL EXPIRED.\nWe hope we saved you some time with our tool.\nPlease consider buying it.";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         wrap: word-wrap;
     }
 
     // btnEvaluate (18,62,124x23) bold in the desktop UI.
     btn-evaluate := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 18px;
         y: 62px;
         width: 124px;
@@ -131,6 +140,15 @@ export component TrialForm inherits DialogWindow {
     // btnPurchase (164,62,124x23): C# Text "See pricing && buy" renders
     // as "See pricing & buy" (the desktop UI && escape); bold on trial-expired.
     btn-see-pricing-buy := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 164px;
         y: 62px;
         width: 124px;
@@ -142,6 +160,15 @@ export component TrialForm inherits DialogWindow {
 
     // groupBox1 "Register" (16,103,272x102); children in group coords.
     GroupBoxPanel {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 16px;
         y: 103px;
         width: 272px;
@@ -153,9 +180,18 @@ export component TrialForm inherits DialogWindow {
             x: 35px;
             y: 24px;
             text: "Username:";
-            color: #000000;
+            color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         }
         DlgEdit {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Username";
             x: 99px;
             y: 21px;
@@ -168,9 +204,18 @@ export component TrialForm inherits DialogWindow {
             x: 17px;
             y: 50px;
             text: "Serial Number:";
-            color: #000000;
+            color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         }
         DlgEdit {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Serial Number";
             x: 99px;
             y: 47px;
@@ -180,6 +225,15 @@ export component TrialForm inherits DialogWindow {
         }
         // btnRegister (191,73,75x23).
         btn-register := DlgButton {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 191px;
             y: 73px;
             width: 75px;

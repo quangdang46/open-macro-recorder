@@ -52,7 +52,7 @@ export component UpdateProgressForm inherits DialogWindow {
     default-font-size: 11px;
     icon: @image-url("../../../../assets/recorder/Icons/app_icon.png");
     default-font-family: "Microsoft Sans Serif";
-    background: #f0f0f0;
+    background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
     title: "Updating Macro Recorder...";
 
     caption-show-close: false;
@@ -68,6 +68,6 @@ export component UpdateProgressForm inherits DialogWindow {
         x: 73px;
         y: 41px;
         text: root.status-text;
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
 }

@@ -70,6 +70,15 @@ export component EditWaitForUserForm inherits EditDialogBase {
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
     grp := GroupBoxPanel {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 12px;
         y: 68px;
         width: 480px;
@@ -78,6 +87,15 @@ export component EditWaitForUserForm inherits EditDialogBase {
 
         // rbWaitForAny @6,29 "Wait for ANY activity (keypress or mouse move)"
         rb-any := DlgRadioButton {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 6px;
             y: 29px;
             text: "Wait for ANY activity (keypress or mouse move)";
@@ -89,6 +107,15 @@ export component EditWaitForUserForm inherits EditDialogBase {
         }
         // rbWaitForHotkey @6,60 "Wait for particular keyboard shortcut"
         rb-hotkey := DlgRadioButton {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 6px;
             y: 60px;
             text: "Wait for particular keyboard shortcut";
@@ -106,11 +133,20 @@ export component EditWaitForUserForm inherits EditDialogBase {
             text: "Keyboard shortcut to wait for:";
             // C# lblHotkey.Enabled = !rbWaitForAny.Checked — disabled
             // Label renders GrayText, not black.
-            color: root.wait-index == 1 ? #000000 : #6d6d6d;
+            color: root.wait-index == 1 ? root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000 : root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #6d6d6d;
         }
 
         // hkWait HotkeyControl @173,83 160x20 (Text "None" default)
         hk := HotkeyControl {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Keyboard shortcut to wait for";
             x: 173px;
             y: 83px;
@@ -132,6 +168,15 @@ export component EditWaitForUserForm inherits EditDialogBase {
         text: "Wait timeout:";
     }
     timeout-edit := WinSpinInt {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Wait timeout";
         x: 86px;
         y: 209px;

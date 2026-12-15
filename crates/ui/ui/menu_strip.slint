@@ -123,6 +123,18 @@ export struct MenuNode1 {
 
 /// Leaf rows — no children, no submenus.
 export component MenuLeafPanel inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in property <[MenuLeafItem]> items;
     // `width`/`height` are assigned by the parent (Slint elements can't
     // redeclare `width` as an `in` property).
@@ -134,11 +146,11 @@ export component MenuLeafPanel inherits Rectangle {
     // pointer leaves, like the desktop UI `Selected`).
     in-out property <int> key-sel: -1;
 
-    background: white;
+    background: root.high-contrast ? root.hc-window : white;
     border-width: 1px;
-    border-color: #a0a0a0;
+    border-color: root.high-contrast ? root.hc-border : #a0a0a0;
     // CS_DROPSHADOW — the desktop UI dropdowns cast a soft shadow down-right.
-    drop-shadow-color: #40000000;
+    drop-shadow-color: root.high-contrast ? transparent : #40000000;
     drop-shadow-offset-x: 2px;
     drop-shadow-offset-y: 3px;
     drop-shadow-blur: 6px;
@@ -165,7 +177,7 @@ export component MenuLeafPanel inherits Rectangle {
                 // inner right edge (only the left gutter is inset).
                 width: parent.width - 36px;
                 height: 1px;
-                background: #a0a0a0;
+                background: root.high-contrast ? root.hc-border : #a0a0a0;
             }
             // Swallow clicks on separators — the desktop UI does nothing there.
             if item.sep : TouchArea {
@@ -185,7 +197,7 @@ export component MenuLeafPanel inherits Rectangle {
                 // rows; the desktop UI ToolStripDropDown has one Selected).
                 property <bool> lit: item.enabled
                     && root.key-sel == i;
-                background: lit ? #316ac5 : transparent;
+                background: lit ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
 
                 // 24x24 icon slot (ImageScalingSize); _none.png renders
                 // nothing but keeps the column aligned like the desktop UI.
@@ -206,8 +218,8 @@ export component MenuLeafPanel inherits Rectangle {
                     x: 8px;
                     y: (parent.height - 12px) / 2;
                     text: "✓";
-                    color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #6d6d6d);
+                    color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                        : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                     font-size: 11px;
                 }
                 Text {
@@ -217,8 +229,8 @@ export component MenuLeafPanel inherits Rectangle {
                         - (item.shortcut != "" ? 100px : 0px);
                     text: item.label;
                     // the desktop UI dropdown highlight: white on #316ac5.
-                    color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #6d6d6d);
+                    color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                        : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -228,8 +240,8 @@ export component MenuLeafPanel inherits Rectangle {
                     text: item.shortcut;
                     // ForeColor like the label (reference File-menu pixels:
                     // shortcut glyphs are pure black, not grey).
-                    color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #6d6d6d);
+                    color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                        : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                     font-size: 11px;
                 }
 
@@ -280,6 +292,18 @@ export component MenuLeafPanel inherits Rectangle {
 /// Mid-level rows — leaves plus submenu groups that spawn
 /// `MenuLeafPanel` popups (the "Delay commands"-style groups).
 export component MenuMidPanel inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in property <[MenuNode2]> items;
     // `open-sub` is the index of the open child submenu (-1 = none);
     // two-way bound to the parent's `open-sub2` so keyboard Right/Left
@@ -307,11 +331,11 @@ export component MenuMidPanel inherits Rectangle {
     // hit-test over the popup and close it on traversal (F5).
     in-out property <length> sub-anchor-y: 0px;
 
-    background: white;
+    background: root.high-contrast ? root.hc-window : white;
     border-width: 1px;
-    border-color: #a0a0a0;
+    border-color: root.high-contrast ? root.hc-border : #a0a0a0;
     // CS_DROPSHADOW — the desktop UI dropdowns cast a soft shadow down-right.
-    drop-shadow-color: #40000000;
+    drop-shadow-color: root.high-contrast ? transparent : #40000000;
     drop-shadow-offset-x: 2px;
     drop-shadow-offset-y: 3px;
     drop-shadow-blur: 6px;
@@ -346,7 +370,7 @@ export component MenuMidPanel inherits Rectangle {
                 // inner right edge (only the left gutter is inset).
                 width: parent.width - 36px;
                 height: 1px;
-                background: #a0a0a0;
+                background: root.high-contrast ? root.hc-border : #a0a0a0;
             }
             if item.sep : TouchArea {
                 width: 100%;
@@ -365,7 +389,7 @@ export component MenuMidPanel inherits Rectangle {
                 property <bool> lit: item.enabled
                     && ((has-popup && root.open-sub == i)
                         || root.key-sel == i);
-                background: lit ? #316ac5 : transparent;
+                background: lit ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
 
                 Image {
                     x: 5px;
@@ -383,7 +407,7 @@ export component MenuMidPanel inherits Rectangle {
                     x: 8px;
                     y: (parent.height - 12px) / 2;
                     text: "✓";
-                    color: lit ? #ffffff : (item.enabled ? #000000 : #6d6d6d);
+                    color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff) : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                     font-size: 11px;
                 }
                 Text {
@@ -393,8 +417,8 @@ export component MenuMidPanel inherits Rectangle {
                         - (item.shortcut != "" ? 100px : 0px)
                         - (has-popup ? 16px : 0px);
                     text: item.label;
-                    color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #6d6d6d);
+                    color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                        : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -402,16 +426,16 @@ export component MenuMidPanel inherits Rectangle {
                     x: parent.width - 33px - self.width;
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
-                    color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #6d6d6d);
+                    color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                        : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                     font-size: 11px;
                 }
                 if has-popup : Text {
                     x: parent.width - 14px;
                     y: (parent.height - 9px) / 2;
                     text: "►";
-                    color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #6d6d6d);
+                    color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                        : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                     font-size: 8px;
                 }
 
@@ -507,6 +531,15 @@ export component MenuMidPanel inherits Rectangle {
     // push the labels off-window (F5: Insert > Delay).
     if root.open-sub >= 0 && !root.items[root.open-sub].sep && root.items[root.open-sub].children.length > 0
         : MenuLeafPanel {
+            high-contrast: root.high-contrast;
+            hc-face: root.hc-face;
+            hc-face-text: root.hc-face-text;
+            hc-window: root.hc-window;
+            hc-window-text: root.hc-window-text;
+            hc-highlight: root.hc-highlight;
+            hc-highlight-text: root.hc-highlight-text;
+            hc-gray-text: root.hc-gray-text;
+            hc-border: root.hc-border;
         property <length> pop-w: root.items[root.open-sub].sub-w * 1px;
         property <length> pop-x: root.abs-left + root.width - 1px
                 + pop-w <= root.vp-w ? root.width - 1px
@@ -527,6 +560,18 @@ export component MenuMidPanel inherits Rectangle {
 /// assigned by the parent: n*30px rows + 6px separator + 30px "Clear"
 /// + 2px border.
 export component MenuRecentPanel inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in property <[string]> files;
     // Keyboard highlight (MainWindow `menu-sel-mid` shared with the mid
     // level — only one sub1 popup exists at a time). Rows index as
@@ -535,11 +580,11 @@ export component MenuRecentPanel inherits Rectangle {
     // (the desktop UI `ToolStripItem` mouse-enter select).
     in-out property <int> key-sel: -1;
 
-    background: white;
+    background: root.high-contrast ? root.hc-window : white;
     border-width: 1px;
-    border-color: #a0a0a0;
+    border-color: root.high-contrast ? root.hc-border : #a0a0a0;
     // CS_DROPSHADOW — the desktop UI dropdowns cast a soft shadow down-right.
-    drop-shadow-color: #40000000;
+    drop-shadow-color: root.high-contrast ? transparent : #40000000;
     drop-shadow-offset-x: 2px;
     drop-shadow-offset-y: 3px;
     drop-shadow-blur: 6px;
@@ -561,14 +606,14 @@ export component MenuRecentPanel inherits Rectangle {
                 // Single-selection rule: hover writes `key-sel` on
                 // enter — no `has-hover` OR term (see MenuLeafPanel).
                 property <bool> lit: root.key-sel == i;
-                background: lit ? #316ac5 : transparent;
+                background: lit ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
 
                 Text {
                     x: 43px;
                     y: (parent.height - 12px) / 2;
                     width: parent.width - 43px - 14px;
                     text: f;
-                    color: lit ? #ffffff : #000000;
+                    color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff) : (root.high-contrast ? root.hc-window-text : #000000);
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -611,7 +656,7 @@ export component MenuRecentPanel inherits Rectangle {
                 // inner right edge (only the left gutter is inset).
                 width: parent.width - 36px;
                 height: 1px;
-                background: #a0a0a0;
+                background: root.high-contrast ? root.hc-border : #a0a0a0;
             }
         }
         row-clear := Rectangle {
@@ -624,14 +669,14 @@ export component MenuRecentPanel inherits Rectangle {
                 // Single-selection rule: hover writes `key-sel` on
                 // enter — no `has-hover` OR term (see MenuLeafPanel).
                 property <bool> lit: root.key-sel == root.files.length + 1;
-                background: lit ? #316ac5 : transparent;
+                background: lit ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
 
                 Text {
                     x: 43px;
                     y: (parent.height - 12px) / 2;
                     width: parent.width - 43px - 14px;
                     text: "Clear recent items";
-                    color: lit ? #ffffff : #000000;
+                    color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff) : (root.high-contrast ? root.hc-window-text : #000000);
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -662,6 +707,18 @@ export component MenuRecentPanel inherits Rectangle {
 /// `MenuNode2` rows rendered by `MenuMidPanel`, and the File > Recent
 /// row whose popup is the dynamic `MenuRecentPanel`.
 export component MenuDropPanel inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in property <[MenuNode1]> items;
     // Recent-file paths for the File > Recent popup (empty elsewhere).
     in property <[string]> recent-files;
@@ -706,11 +763,11 @@ export component MenuDropPanel inherits Rectangle {
     // the desktop UI, where only one popup path stays open.
     changed open-sub => { root.open-sub2 = -1; }
 
-    background: white;
+    background: root.high-contrast ? root.hc-window : white;
     border-width: 1px;
-    border-color: #a0a0a0;
+    border-color: root.high-contrast ? root.hc-border : #a0a0a0;
     // CS_DROPSHADOW — the desktop UI dropdowns cast a soft shadow down-right.
-    drop-shadow-color: #40000000;
+    drop-shadow-color: root.high-contrast ? transparent : #40000000;
     drop-shadow-offset-x: 2px;
     drop-shadow-offset-y: 3px;
     drop-shadow-blur: 6px;
@@ -758,7 +815,7 @@ export component MenuDropPanel inherits Rectangle {
                     // inner right edge (only the left gutter is inset).
                     width: parent.width - 36px;
                     height: 1px;
-                    background: #a0a0a0;
+                    background: root.high-contrast ? root.hc-border : #a0a0a0;
                 }
                 if item.sep : TouchArea {
                     width: 100%;
@@ -806,7 +863,7 @@ export component MenuDropPanel inherits Rectangle {
                     property <bool> lit: item.enabled
                         && ((has-popup && root.open-sub == i)
                             || root.key-sel == i);
-                    background: lit ? #316ac5 : transparent;
+                    background: lit ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
 
                     Image {
                         x: 5px;
@@ -824,7 +881,7 @@ export component MenuDropPanel inherits Rectangle {
                         x: 8px;
                         y: (parent.height - 12px) / 2;
                         text: "✓";
-                        color: lit ? #ffffff : (item.enabled ? #000000 : #6d6d6d);
+                        color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff) : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                         font-size: 11px;
                     }
                     Text {
@@ -834,8 +891,8 @@ export component MenuDropPanel inherits Rectangle {
                             - (item.shortcut != "" ? 100px : 0px)
                             - (has-popup ? 16px : 0px);
                         text: item.label;
-                        color: lit ? #ffffff
-                            : (item.enabled ? #000000 : #6d6d6d);
+                        color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                            : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                         font-size: 11px;
                         overflow: elide;
                     }
@@ -843,16 +900,16 @@ export component MenuDropPanel inherits Rectangle {
                         x: parent.width - 33px - self.width;
                         y: (parent.height - 12px) / 2;
                         text: item.shortcut;
-                        color: lit ? #ffffff
-                            : (item.enabled ? #000000 : #6d6d6d);
+                        color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                            : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                         font-size: 11px;
                     }
                     if has-popup : Text {
                         x: parent.width - 14px;
                         y: (parent.height - 9px) / 2;
                         text: "►";
-                        color: lit ? #ffffff
-                            : (item.enabled ? #000000 : #6d6d6d);
+                        color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                            : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                         font-size: 8px;
                     }
 
@@ -956,6 +1013,15 @@ export component MenuDropPanel inherits Rectangle {
     // short-circuits, and Slint returns a default struct for an
     // out-of-range model index.
     if root.open-sub >= 0 && !root.items[root.open-sub].sep && root.items[root.open-sub].children.length > 0 : MenuMidPanel {
+        high-contrast: root.high-contrast;
+        hc-face: root.hc-face;
+        hc-face-text: root.hc-face-text;
+        hc-window: root.hc-window;
+        hc-window-text: root.hc-window-text;
+        hc-highlight: root.hc-highlight;
+        hc-highlight-text: root.hc-highlight-text;
+        hc-gray-text: root.hc-gray-text;
+        hc-border: root.hc-border;
         // Placement as in MenuMidPanel's leaf popup: right if it fits,
         // flipped left if that fits, else clamped inside the body
         // overlapping this panel (F5: Insert at x=128 + 403 panel +
@@ -982,6 +1048,15 @@ export component MenuDropPanel inherits Rectangle {
     // (right / flip-left / clamp) and bottom clamp as the submenu
     // popups above.
     if root.open-sub >= 0 && root.items[root.open-sub].recent : MenuRecentPanel {
+        high-contrast: root.high-contrast;
+        hc-face: root.hc-face;
+        hc-face-text: root.hc-face-text;
+        hc-window: root.hc-window;
+        hc-window-text: root.hc-window-text;
+        hc-highlight: root.hc-highlight;
+        hc-highlight-text: root.hc-highlight-text;
+        hc-gray-text: root.hc-gray-text;
+        hc-border: root.hc-border;
         property <length> pop-x: root.x + root.width - 1px
                 + root.recent-width <= root.vp-w ? root.width - 1px
             : root.x + 1px - root.recent-width >= 0px
@@ -1007,6 +1082,18 @@ export component MenuDropPanel inherits Rectangle {
 /// #bedbfc fill inside a 1px #3e89f3 frame (w8-ui-rendering F9) — NOT the
 /// dropdown item highlight #316ac5; text stays black.
 export component MenuStrip inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     width: 100%;
     // menuStrip1 `Size.Height` says 35, but `AutoSize` re-measures the
     // strip to its items at runtime: real render (reference screenshot +
@@ -1018,7 +1105,7 @@ export component MenuStrip inherits Rectangle {
     // target build): #f3f3f3 at the left edge lightening to #fcfcfc at
     // the right, flat vertically (the 2011 website shot read ~2 units
     // darker — older version/theme).
-    background: @linear-gradient(90deg, #f3f3f3 0%, #f9f9f9 45%, #fcfcfc 100%);
+    background: root.high-contrast ? root.hc-face : @linear-gradient(90deg, #f3f3f3 0%, #f9f9f9 45%, #fcfcfc 100%);
 
     // Index of the open dropdown (-1 = none) and its anchor x in body
     // coords — owned by MainWindow so `MenuDropOverlay` can read them.
@@ -1112,16 +1199,16 @@ export component MenuStrip inherits Rectangle {
             // #bedbfc fill framed by 1px #3e89f3 — measured on the Wine reference
             // (reference-shots/reference_main_with_menu.png, open "File" title) and
             // distinct from the dropdown item highlight #316ac5.
-            background: lit ? #bedbfc : transparent;
+            background: lit ? (root.high-contrast ? root.hc-highlight : #bedbfc) : transparent;
             border-width: lit ? 1px : 0px;
-            border-color: #3e89f3;
+            border-color: root.high-contrast ? root.hc-highlight : #3e89f3;
 
             lbl := Text {
                 x: 6px;
                 y: (parent.height - 14px) / 2;
                 text: t;
                 // Light-blue title fill keeps the black menu text.
-                color: #000000;
+                color: lit ? (root.high-contrast ? root.hc-highlight-text : #000000) : (root.high-contrast ? root.hc-face-text : #000000);
                 font-size: 11px;
             }
 
@@ -1198,6 +1285,18 @@ export component MenuStrip inherits Rectangle {
 /// whole menu on any outside press; each `if` instantiates the open
 /// menu's `MenuDropPanel` anchored under its title.
 export component MenuDropOverlay inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     // Covers body below the strip — the strip itself stays interactive.
     // Body y=0 is the custom caption top, so strip bottom = 32px caption
     // + 24px strip = 56px. `height: 100%` overflows the parent's bottom
@@ -1269,6 +1368,15 @@ export component MenuDropOverlay inherits Rectangle {
 
     // ------------------------------ File (idx 0) -----------------------
     if root.open-index == 0 : MenuDropPanel {
+        high-contrast: root.high-contrast;
+        hc-face: root.hc-face;
+        hc-face-text: root.hc-face-text;
+        hc-window: root.hc-window;
+        hc-window-text: root.hc-window-text;
+        hc-highlight: root.hc-highlight;
+        hc-highlight-text: root.hc-highlight-text;
+        hc-gray-text: root.hc-gray-text;
+        hc-border: root.hc-border;
         x: root.menu-x;
         y: 0px;
         width: 277px;
@@ -1295,6 +1403,15 @@ export component MenuDropOverlay inherits Rectangle {
 
     // ------------------------------ Edit (idx 1) -----------------------
     if root.open-index == 1 : MenuDropPanel {
+        high-contrast: root.high-contrast;
+        hc-face: root.hc-face;
+        hc-face-text: root.hc-face-text;
+        hc-window: root.hc-window;
+        hc-window-text: root.hc-window-text;
+        hc-highlight: root.hc-highlight;
+        hc-highlight-text: root.hc-highlight-text;
+        hc-gray-text: root.hc-gray-text;
+        hc-border: root.hc-border;
         x: root.menu-x;
         y: 0px;
         width: 418px;
@@ -1317,6 +1434,15 @@ export component MenuDropOverlay inherits Rectangle {
 
     // ------------------------------ View (idx 2) -----------------------
     if root.open-index == 2 : MenuDropPanel {
+        high-contrast: root.high-contrast;
+        hc-face: root.hc-face;
+        hc-face-text: root.hc-face-text;
+        hc-window: root.hc-window;
+        hc-window-text: root.hc-window-text;
+        hc-highlight: root.hc-highlight;
+        hc-highlight-text: root.hc-highlight-text;
+        hc-gray-text: root.hc-gray-text;
+        hc-border: root.hc-border;
         x: root.menu-x;
         y: 0px;
         width: 293px;
@@ -1342,6 +1468,15 @@ export component MenuDropOverlay inherits Rectangle {
     // and Pause/Break — unlike the Edit > Insert clone above). The group
     // subtrees mirror the Edit > Insert ones but as MenuNode2 leaves.
     if root.open-index == 3 : MenuDropPanel {
+        high-contrast: root.high-contrast;
+        hc-face: root.hc-face;
+        hc-face-text: root.hc-face-text;
+        hc-window: root.hc-window;
+        hc-window-text: root.hc-window-text;
+        hc-highlight: root.hc-highlight;
+        hc-highlight-text: root.hc-highlight-text;
+        hc-gray-text: root.hc-gray-text;
+        hc-border: root.hc-border;
         x: root.menu-x;
         y: 0px;
         width: 403px;
@@ -1364,6 +1499,15 @@ export component MenuDropOverlay inherits Rectangle {
 
     // ---------------------------- Actions (idx 4) ----------------------
     if root.open-index == 4 : MenuDropPanel {
+        high-contrast: root.high-contrast;
+        hc-face: root.hc-face;
+        hc-face-text: root.hc-face-text;
+        hc-window: root.hc-window;
+        hc-window-text: root.hc-window-text;
+        hc-highlight: root.hc-highlight;
+        hc-highlight-text: root.hc-highlight-text;
+        hc-gray-text: root.hc-gray-text;
+        hc-border: root.hc-border;
         x: root.menu-x;
         y: 0px;
         width: 210px;
@@ -1386,6 +1530,15 @@ export component MenuDropOverlay inherits Rectangle {
 
     // ------------------------------ Tools (idx 5) ----------------------
     if root.open-index == 5 : MenuDropPanel {
+        high-contrast: root.high-contrast;
+        hc-face: root.hc-face;
+        hc-face-text: root.hc-face-text;
+        hc-window: root.hc-window;
+        hc-window-text: root.hc-window-text;
+        hc-highlight: root.hc-highlight;
+        hc-highlight-text: root.hc-highlight-text;
+        hc-gray-text: root.hc-gray-text;
+        hc-border: root.hc-border;
         x: root.menu-x;
         y: 0px;
         width: 296px;
@@ -1410,6 +1563,15 @@ export component MenuDropOverlay inherits Rectangle {
 
     // ------------------------------ Help (idx 6) -----------------------
     if root.open-index == 6 : MenuDropPanel {
+        high-contrast: root.high-contrast;
+        hc-face: root.hc-face;
+        hc-face-text: root.hc-face-text;
+        hc-window: root.hc-window;
+        hc-window-text: root.hc-window-text;
+        hc-highlight: root.hc-highlight;
+        hc-highlight-text: root.hc-highlight-text;
+        hc-gray-text: root.hc-gray-text;
+        hc-border: root.hc-border;
         x: root.menu-x;
         y: 0px;
         width: 253px;

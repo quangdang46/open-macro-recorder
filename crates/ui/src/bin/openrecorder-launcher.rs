@@ -213,6 +213,30 @@ impl LauncherState {
     }
 }
 
+/// Push the high-contrast client palette into a playback/record
+/// strip window (same `high-contrast`/`hc-*` properties the menu
+/// and dialog components take).
+macro_rules! apply_strip_hc {
+    ($strip:expr, $theme:expr) => {{
+        let strip = $strip;
+        let theme = $theme;
+        strip.set_high_contrast(theme.high_contrast.is_some());
+        if let Some(colors) = theme.high_contrast {
+            let client = colors.client;
+            strip.set_hc_face(strips::caption_slint_color(client.face));
+            strip.set_hc_face_text(strips::caption_slint_color(client.face_text));
+            strip.set_hc_window(strips::caption_slint_color(client.window));
+            strip.set_hc_window_text(strips::caption_slint_color(client.window_text));
+            strip.set_hc_highlight(strips::caption_slint_color(client.highlight));
+            strip.set_hc_highlight_text(
+                strips::caption_slint_color(client.highlight_text),
+            );
+            strip.set_hc_gray_text(strips::caption_slint_color(client.gray_text));
+            strip.set_hc_border(strips::caption_slint_color(client.border));
+        }
+    }};
+}
+
 fn main() -> ExitCode {
     // Linux clipboard-serve helper subprocess — see the recorder's
     // `main` and `register_clipboard_helper`.
@@ -612,6 +636,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 strip.on_close_strip(move || guard_ui_action(|| runtime.playback_strip_close()));
             }
             strips::install_strip_chrome(&strip);
+            apply_strip_hc!(&strip, strips::chrome_theme());
             let _ = strip.hide();
             Some(strip)
         }
@@ -1120,6 +1145,11 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 if last_caption_theme.get() != theme {
                     last_caption_theme.set(theme);
                     openrecorder_ui::apply_chrome_theme!(win, theme);
+                    if let Some(strip) =
+                        playback_strip_weak.as_ref().and_then(|w| w.upgrade())
+                    {
+                        apply_strip_hc!(&strip, theme);
+                    }
                 }
 
                 // Tray-icon double-click / "Show" / "Exit" menu.

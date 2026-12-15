@@ -73,6 +73,15 @@ export component EditRepeatForm inherits EditDialogBase {
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
     count-edit := WinSpinInt {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Number of times to repeat";
         x: 167px;
         y: 98px;
@@ -87,6 +96,15 @@ export component EditRepeatForm inherits EditDialogBase {
     // rbNumber (12,98), rbPrompt (12,125), rbClipboard (12,152), rbRandom (12,179).
     // Declared in C# TabIndex order (see above), not visual order.
     rb-clipboard := DlgRadioButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 12px;
         y: 152px;
         text: "Use the number from clipboard (should be numeric)";
@@ -97,6 +115,15 @@ export component EditRepeatForm inherits EditDialogBase {
         arrow-next => { root.repeat-mode = 0; rb-count.focus-control(); }
     }
     rb-count := DlgRadioButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 12px;
         y: 98px;
         text: "Number of times to repeat:";
@@ -107,6 +134,15 @@ export component EditRepeatForm inherits EditDialogBase {
         arrow-next => { root.repeat-mode = 1; rb-prompt.focus-control(); }
     }
     rb-prompt := DlgRadioButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 12px;
         y: 125px;
         text: "Prompt the user for how many times to repeat";
@@ -117,6 +153,15 @@ export component EditRepeatForm inherits EditDialogBase {
         arrow-next => { root.repeat-mode = 3; rb-random.focus-control(); }
     }
     rb-random := DlgRadioButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 12px;
         y: 179px;
         text: "Repeat random number of times between 0 and ";
@@ -128,6 +173,15 @@ export component EditRepeatForm inherits EditDialogBase {
     }
     // tbPromptText (255,124,187x20) — enabled only in prompt mode.
     prompt-edit := DlgEdit {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Prompt the user for how many times to repeat";
         x: 255px;
         y: 124px;
@@ -139,6 +193,15 @@ export component EditRepeatForm inherits EditDialogBase {
     // txtRandomRepeatNumberUpperLimit (270,179,43x20), default 10;
     // designer leaves Maximum at the NumericUpDown default (100).
     upper-edit := WinSpinInt {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Repeat random number of times between 0 and";
         x: 270px;
         y: 179px;

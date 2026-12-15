@@ -83,7 +83,7 @@ export component EditCloseWindowForm inherits EditDialogBase {
         // the text width, so no fixed width (kept 26px = 2 lines).
         height: 26px;
         text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
-        color: #696969;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #696969;
     }
 
     // C# TabIndex order: cmbWindows(7) -> btnRefresh(8) -> cbTreatAsRegex(12)
@@ -92,6 +92,15 @@ export component EditCloseWindowForm inherits EditDialogBase {
     // via the ComboPopup overlay at the end of dlg-keys (see below).
     // cmbWindows @86,115 324x21
     windows-combo := EditableCombo {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Window title";
         x: 86px;
         y: 115px;
@@ -104,6 +113,15 @@ export component EditCloseWindowForm inherits EditDialogBase {
 
     // btnRefresh "refresh" @417,113 75x23
     btn-refresh := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 417px;
         y: 113px;
         width: 75px;
@@ -114,6 +132,15 @@ export component EditCloseWindowForm inherits EditDialogBase {
 
     // cbTreatAsRegex @86,238
     regex-cb := DlgCheckBox {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 86px;
         y: 238px;
         text: "Treat the above as a Regular Expression (for advanced users)";
@@ -123,6 +150,15 @@ export component EditCloseWindowForm inherits EditDialogBase {
     // Dropdown overlay — declared last so it paints above sibling
     // controls (a the desktop UI ComboBox dropdown is a top-level window).
     if windows-combo.open && windows-combo.values.length > 0 : ComboPopup {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 86px;
         y: 136px;
         width: 324px;

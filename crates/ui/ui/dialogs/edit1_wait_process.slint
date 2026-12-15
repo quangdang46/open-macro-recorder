@@ -75,6 +75,15 @@ export component EditWaitProcessForm inherits EditDialogBase {
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
     grp := GroupBoxPanel {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 16px;
         y: 55px;
         width: 476px;
@@ -83,6 +92,15 @@ export component EditWaitProcessForm inherits EditDialogBase {
 
         // rbExists @6,27 "Wait for process to appear"
         rb-exists := DlgRadioButton {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 6px;
             y: 27px;
             text: "Wait for process to appear";
@@ -94,6 +112,15 @@ export component EditWaitProcessForm inherits EditDialogBase {
         }
         // rbNotExists @6,56 "Wait for process to disappear"
         rb-not-exists := DlgRadioButton {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 6px;
             y: 56px;
             text: "Wait for process to disappear";
@@ -122,6 +149,15 @@ export component EditWaitProcessForm inherits EditDialogBase {
     // timeout for Tab order (C# TabIndex 23); its dropdown renders via
     // the ComboPopup overlay at the end of dlg-keys (see below).
     processes-combo := EditableCombo {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Process name";
         x: 95px;
         y: 166px;
@@ -134,6 +170,15 @@ export component EditWaitProcessForm inherits EditDialogBase {
 
     // btnRefresh "refresh" @417,164 75x23 (TabIndex 24)
     btn-refresh := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 417px;
         y: 164px;
         width: 75px;
@@ -150,11 +195,20 @@ export component EditWaitProcessForm inherits EditDialogBase {
         // the text width, so no fixed width (kept 26px = 2 lines).
         height: 26px;
         text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
-        color: #696969;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #696969;
     }
 
     // cbTreatAsRegex @95,235 (TabIndex 25)
     regex-cb := DlgCheckBox {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 95px;
         y: 235px;
         text: "Treat the above as a Regular Expression (for advanced users)";
@@ -169,6 +223,15 @@ export component EditWaitProcessForm inherits EditDialogBase {
         text: "Wait timeout:";
     }
     timeout-edit := WinSpinInt {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Wait timeout";
         x: 95px;
         y: 275px;
@@ -186,6 +249,15 @@ export component EditWaitProcessForm inherits EditDialogBase {
     // Dropdown overlay — declared last so it paints above sibling
     // controls (a the desktop UI ComboBox dropdown is a top-level window).
     if processes-combo.open && processes-combo.values.length > 0 : ComboPopup {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 95px;
         y: 187px;
         width: 316px;

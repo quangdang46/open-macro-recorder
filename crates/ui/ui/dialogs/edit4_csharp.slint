@@ -68,7 +68,7 @@ export component EditCSharpForm inherits DialogWindow {
     caption-show-max: true;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
-    background: #f0f0f0;
+    background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
     title: "Edit selected command";
 
     // CSharpCode (multiline, accepts tabs in the desktop UI — Slint TextInput has
@@ -90,7 +90,7 @@ export component EditCSharpForm inherits DialogWindow {
         x: 12px;
         y: 9px;
         text: "Execute the following C#-code";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
 
     // C# TabIndex order (BaseEditForm OK=0, Cancel=1 first): btnOk, btnCancel,
@@ -102,6 +102,15 @@ export component EditCSharpForm inherits DialogWindow {
     // C# right margins are 93px (OK) and 12px (Cancel) measured from
     // the 756-wide client, so both x AND y follow resizes.
     btn-ok := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: parent.width - 168px;
         y: parent.height - 35px;
         width: 75px;
@@ -110,6 +119,15 @@ export component EditCSharpForm inherits DialogWindow {
         clicked => { root.ok(); }
     }
     btn-cancel := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: parent.width - 87px;
         y: parent.height - 35px;
         width: 75px;
@@ -123,6 +141,15 @@ export component EditCSharpForm inherits DialogWindow {
     // margin 135px measured from the 756x577 client — the editor
     // stretches/shrinks with the window.
     code-edit := DlgEdit {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Execute the following C#-code";
         x: 22px;
         y: 38px;
@@ -143,7 +170,7 @@ export component EditCSharpForm inherits DialogWindow {
         y: parent.height - 128px;
         width: 660px;
         text: "IMPORTANT: This code MUST contan a class named \"Program\" with a static method \"Main\".";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         wrap: word-wrap;
     }
     } // dlg-keys

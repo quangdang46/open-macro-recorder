@@ -71,6 +71,15 @@ export component EditIfFileExistsForm inherits EditDialogBase {
         text: "File path:";
     }
     path-edit := DlgEdit {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "File path";
         x: 16px;
         y: 149px;
@@ -78,6 +87,15 @@ export component EditIfFileExistsForm inherits EditDialogBase {
         text <=> root.path-text;
     }
     btn-browse := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 417px;
         y: 147px;
         width: 75px;
@@ -94,7 +112,7 @@ export component EditIfFileExistsForm inherits EditDialogBase {
         // the text width, so no fixed width (kept 26px = 2 lines).
         height: 26px;
         text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
-        color: #696969;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #696969;
     }
     } // dlg-keys
 

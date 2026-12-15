@@ -82,6 +82,18 @@ export struct ContextMenuItem {
 
 /// Leaf rows — no children, no submenus.
 export component ContextMenuLeafPanel inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in property <[ContextMenuLeaf]> items;
     // `key-sel` is the keyboard-highlighted row (-1 = none) — owned by
     // MainWindow's `context_nav` state machine; renders like hover.
@@ -94,11 +106,11 @@ export component ContextMenuLeafPanel inherits Rectangle {
     private property <length> item-row-h: 30px;
     private property <length> sep-row-h: 6px;
 
-    background: white;
+    background: root.high-contrast ? root.hc-window : white;
     border-width: 1px;
-    border-color: #a0a0a0;
+    border-color: root.high-contrast ? root.hc-border : #a0a0a0;
     // CS_DROPSHADOW — the desktop UI dropdowns cast a soft shadow down-right.
-    drop-shadow-color: #40000000;
+    drop-shadow-color: root.high-contrast ? transparent : #40000000;
     drop-shadow-offset-x: 2px;
     drop-shadow-offset-y: 3px;
     drop-shadow-blur: 6px;
@@ -124,7 +136,7 @@ export component ContextMenuLeafPanel inherits Rectangle {
                 // inner right edge (only the left gutter is inset).
                 width: parent.width - 36px;
                 height: 1px;
-                background: #a0a0a0;
+                background: root.high-contrast ? root.hc-border : #a0a0a0;
             }
             // Swallow clicks on separators — the desktop UI does nothing there.
             if item.separator : TouchArea {
@@ -143,7 +155,7 @@ export component ContextMenuLeafPanel inherits Rectangle {
                 // ToolStripDropDown has one Selected).
                 property <bool> lit: item.enabled
                     && root.key-sel == i;
-                background: lit ? #316ac5 : transparent;
+                background: lit ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
 
                 // 24x24 icon slot (ImageScalingSize); 16px `main_*`
                 // assets are scaled by the toolkit — do NOT pre-scale.
@@ -166,8 +178,8 @@ export component ContextMenuLeafPanel inherits Rectangle {
                         - (item.shortcut != "" ? 100px : 0px);
                     text: item.label;
                     // the desktop UI dropdown highlight: white on #316ac5.
-                    color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #6d6d6d);
+                    color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                        : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -175,8 +187,8 @@ export component ContextMenuLeafPanel inherits Rectangle {
                     x: parent.width - 33px - self.width;
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
-                    color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #6d6d6d);
+                    color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                        : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                     font-size: 11px;
                 }
 
@@ -229,6 +241,18 @@ export component ContextMenuLeafPanel inherits Rectangle {
 /// Mid-level rows — Insert's children: leaves plus submenu groups that
 /// spawn `ContextMenuLeafPanel` popups.
 export component ContextMenuSubPanel inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in property <[ContextMenuSubItem]> items;
     // `open-sub` is the index of the open leaf popup (-1 = none);
     // two-way bound up to the top panel so mouse hover and keyboard
@@ -260,11 +284,11 @@ export component ContextMenuSubPanel inherits Rectangle {
     private property <length> item-row-h: 30px;
     private property <length> sep-row-h: 6px;
 
-    background: white;
+    background: root.high-contrast ? root.hc-window : white;
     border-width: 1px;
-    border-color: #a0a0a0;
+    border-color: root.high-contrast ? root.hc-border : #a0a0a0;
     // CS_DROPSHADOW — the desktop UI dropdowns cast a soft shadow down-right.
-    drop-shadow-color: #40000000;
+    drop-shadow-color: root.high-contrast ? transparent : #40000000;
     drop-shadow-offset-x: 2px;
     drop-shadow-offset-y: 3px;
     drop-shadow-blur: 6px;
@@ -298,7 +322,7 @@ export component ContextMenuSubPanel inherits Rectangle {
                 // inner right edge (only the left gutter is inset).
                 width: parent.width - 36px;
                 height: 1px;
-                background: #a0a0a0;
+                background: root.high-contrast ? root.hc-border : #a0a0a0;
             }
             if item.separator : TouchArea {
                 width: 100%;
@@ -317,7 +341,7 @@ export component ContextMenuSubPanel inherits Rectangle {
                 property <bool> lit: item.enabled
                     && ((has-popup && root.open-sub == i)
                         || root.key-sel == i);
-                background: lit ? #316ac5 : transparent;
+                background: lit ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
 
                 Image {
                     x: 5px;
@@ -338,8 +362,8 @@ export component ContextMenuSubPanel inherits Rectangle {
                         - (item.shortcut != "" ? 100px : 0px)
                         - (has-popup ? 16px : 0px);
                     text: item.label;
-                    color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #6d6d6d);
+                    color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                        : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -347,16 +371,16 @@ export component ContextMenuSubPanel inherits Rectangle {
                     x: parent.width - 33px - self.width;
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
-                    color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #6d6d6d);
+                    color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                        : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                     font-size: 11px;
                 }
                 if has-popup : Text {
                     x: parent.width - 14px;
                     y: (parent.height - 9px) / 2;
                     text: "►";
-                    color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #6d6d6d);
+                    color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                        : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                     font-size: 8px;
                 }
 
@@ -447,6 +471,15 @@ export component ContextMenuSubPanel inherits Rectangle {
     // destroys it when closed, resetting its state.
     if root.open-sub >= 0 && !root.items[root.open-sub].separator && root.items[root.open-sub].children.length > 0
         : ContextMenuLeafPanel {
+            high-contrast: root.high-contrast;
+            hc-face: root.hc-face;
+            hc-face-text: root.hc-face-text;
+            hc-window: root.hc-window;
+            hc-window-text: root.hc-window-text;
+            hc-highlight: root.hc-highlight;
+            hc-highlight-text: root.hc-highlight-text;
+            hc-gray-text: root.hc-gray-text;
+            hc-border: root.hc-border;
         // Placement: right if it fits, flipped left if that
         // fits, else clamped inside the body overlapping the
         // parent (F5 — in-window overlays cannot paint past
@@ -471,6 +504,18 @@ export component ContextMenuSubPanel inherits Rectangle {
 /// Top-level rows — leaves plus the "Insert" submenu whose children are
 /// `ContextMenuSubItem` rows rendered by `ContextMenuSubPanel`.
 export component ContextMenuPanel inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in property <[ContextMenuItem]> items;
     // `width`/`height` are assigned by the parent. `open-sub` is the index
     // of the open child submenu (-1 = none); `open-sub2` forwards the
@@ -509,11 +554,11 @@ export component ContextMenuPanel inherits Rectangle {
     private property <length> item-row-h: 30px;
     private property <length> sep-row-h: 6px;
 
-    background: white;
+    background: root.high-contrast ? root.hc-window : white;
     border-width: 1px;
-    border-color: #a0a0a0;
+    border-color: root.high-contrast ? root.hc-border : #a0a0a0;
     // CS_DROPSHADOW — the desktop UI dropdowns cast a soft shadow down-right.
-    drop-shadow-color: #40000000;
+    drop-shadow-color: root.high-contrast ? transparent : #40000000;
     drop-shadow-offset-x: 2px;
     drop-shadow-offset-y: 3px;
     drop-shadow-blur: 6px;
@@ -547,7 +592,7 @@ export component ContextMenuPanel inherits Rectangle {
                 // inner right edge (only the left gutter is inset).
                 width: parent.width - 36px;
                 height: 1px;
-                background: #a0a0a0;
+                background: root.high-contrast ? root.hc-border : #a0a0a0;
             }
             if item.separator : TouchArea {
                 width: 100%;
@@ -566,7 +611,7 @@ export component ContextMenuPanel inherits Rectangle {
                 property <bool> lit: item.enabled
                     && ((has-popup && root.open-sub == i)
                         || root.key-sel == i);
-                background: lit ? #316ac5 : transparent;
+                background: lit ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
 
                 Image {
                     x: 5px;
@@ -587,8 +632,8 @@ export component ContextMenuPanel inherits Rectangle {
                         - (item.shortcut != "" ? 100px : 0px)
                         - (has-popup ? 16px : 0px);
                     text: item.label;
-                    color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #6d6d6d);
+                    color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                        : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -596,16 +641,16 @@ export component ContextMenuPanel inherits Rectangle {
                     x: parent.width - 33px - self.width;
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
-                    color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #6d6d6d);
+                    color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                        : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                     font-size: 11px;
                 }
                 if has-popup : Text {
                     x: parent.width - 14px;
                     y: (parent.height - 9px) / 2;
                     text: "►";
-                    color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #6d6d6d);
+                    color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                        : (item.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
                     font-size: 8px;
                 }
 
@@ -701,6 +746,15 @@ export component ContextMenuPanel inherits Rectangle {
     // unconditional flip clipped the labels off-window).
     if root.open-sub >= 0 && !root.items[root.open-sub].separator && root.items[root.open-sub].children.length > 0
         : ContextMenuSubPanel {
+            high-contrast: root.high-contrast;
+            hc-face: root.hc-face;
+            hc-face-text: root.hc-face-text;
+            hc-window: root.hc-window;
+            hc-window-text: root.hc-window-text;
+            hc-highlight: root.hc-highlight;
+            hc-highlight-text: root.hc-highlight-text;
+            hc-gray-text: root.hc-gray-text;
+            hc-border: root.hc-border;
         property <length> pop-w: root.items[root.open-sub].submenu-width * 1px;
         property <length> pop-x: root.x + root.width - 1px + pop-w
                 <= root.vp-w ? root.width - 1px
@@ -723,6 +777,18 @@ export component ContextMenuPanel inherits Rectangle {
 // ---- overlay ------------------------------------------------------------
 
 export component ContextMenu inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in property <[ContextMenuItem]> items;
     // Cursor position in overlay coordinates (body coords in
     // main_window.slint — the overlay covers the window body).
@@ -787,6 +853,15 @@ export component ContextMenu inherits Rectangle {
     }
 
     panel := ContextMenuPanel {
+        high-contrast: root.high-contrast;
+        hc-face: root.hc-face;
+        hc-face-text: root.hc-face-text;
+        hc-window: root.hc-window;
+        hc-window-text: root.hc-window-text;
+        hc-highlight: root.hc-highlight;
+        hc-highlight-text: root.hc-highlight-text;
+        hc-gray-text: root.hc-gray-text;
+        hc-border: root.hc-border;
         x: max(0px, min(root.px, max(root.width - root.menu-width, 0px)));
         y: max(0px, min(root.py, max(root.height - root.menu-height, 0px)));
         width: root.menu-width;

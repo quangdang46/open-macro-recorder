@@ -51,7 +51,7 @@ export component FallbackPromptForm inherits DialogWindow {
     max-height: root.mode == 3 ? 212px : 182px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
-    background: #f0f0f0;
+    background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
 
     in-out property <string> window-title: "";
     title: root.window-title;
@@ -91,7 +91,7 @@ export component FallbackPromptForm inherits DialogWindow {
             width: parent.width - 24px;
             height: root.mode == 3 ? 44px : 92px;
             text: root.body-text;
-            color: #000000;
+            color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             wrap: word-wrap;
             vertical-alignment: top;
         }
@@ -99,6 +99,15 @@ export component FallbackPromptForm inherits DialogWindow {
         // File-path entry (mode 3 only): the typed path is read back
         // by the helper process on OK.
         path-edit := DlgEdit {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: root.body-text;
             x: 12px;
             y: 64px;
@@ -113,6 +122,15 @@ export component FallbackPromptForm inherits DialogWindow {
         // metrics). Positions are computed from the mode's button
         // count so the row stays right-aligned.
         btn-yes := DlgButton {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: parent.width - 12px - 75px
                 - (root.mode == 2 ? 162px : root.mode == 0 ? 0px : 81px);
             y: root.client-height - 35px;
@@ -125,6 +143,15 @@ export component FallbackPromptForm inherits DialogWindow {
             }
         }
         btn-no := DlgButton {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: parent.width - 12px - 75px - (root.mode == 2 ? 81px : 0px);
             y: root.client-height - 35px;
             width: 75px;
@@ -134,6 +161,15 @@ export component FallbackPromptForm inherits DialogWindow {
             clicked => { root.answered(root.mode == 3 ? 3 : 2); }
         }
         btn-cancel := DlgButton {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: parent.width - 12px - 75px;
             y: root.client-height - 35px;
             width: 75px;

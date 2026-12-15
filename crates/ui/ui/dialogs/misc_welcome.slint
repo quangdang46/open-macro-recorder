@@ -55,7 +55,7 @@ export component WelcomeForm inherits DialogWindow {
     min-height: 169px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
-    background: #f0f0f0;
+    background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
     title: "Welcome to Macro Recorder!";
     // C# ShowIcon=false -> no caption icon (Max/MinBox=false already
     // keep the caption to the close X only).
@@ -148,12 +148,14 @@ export component WelcomeForm inherits DialogWindow {
         // designer leaves UseVisualStyleBackColor at its default).
         border-radius: 3px;
         border-width: 1px;
-        border-color: #a6a6a6;
-        background: rec-touch.pressed
+        border-color: root.chrome-high-contrast ? root.chrome-client-hc-border : #a6a6a6;
+        background: root.chrome-high-contrast ? (rec-touch.pressed || rec-touch.has-hover
+                ? root.chrome-client-hc-highlight : root.chrome-client-hc-face)
+            : (rec-touch.pressed
             ? @linear-gradient(180deg, #d6d6d6 0%, #c4c4c4 100%)
             : (rec-touch.has-hover
                 ? @linear-gradient(180deg, #f4f9ff 0%, #dce9f7 100%)
-                : #ffffff);
+                : #ffffff));
 
         // C# btnRecord is a Button, TabIndex 0:
         // Tab stops here, Space/Enter activate like a click (the desktop UI
@@ -179,7 +181,7 @@ export component WelcomeForm inherits DialogWindow {
             y: (parent.height - 14px) / 2;
             width: parent.width - 64px;
             text: "Record a new macro";
-            color: #000000;
+            color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             font-size: 11px;
             overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
         }
@@ -195,6 +197,7 @@ export component WelcomeForm inherits DialogWindow {
 
         // Themed buttons inset the focus rectangle a few px inside the face.
         fr := WinFocusRect {
+            line-color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             visible: parent.has-focus;
             inset: 3px;
         }
@@ -208,7 +211,7 @@ export component WelcomeForm inherits DialogWindow {
         text: "Or open a recent macro:";
         // C# lblRecent.Enabled=false when the recent list is empty —
         // the desktop UI disabled Label renders GrayText.
-        color: root.has-recent ? #000000 : #6d6d6d;
+        color: root.has-recent ? root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000 : root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #6d6d6d;
     }
 
     // listRecent ListBox at (200,28,174x56), Anchor=15 (all sides):
@@ -218,9 +221,9 @@ export component WelcomeForm inherits DialogWindow {
         y: 28px;
         width: root.width - 212px;
         height: root.client-height - 81px;
-        background: #ffffff;
+        background: root.chrome-high-contrast ? root.chrome-client-hc-window : #ffffff;
         border-width: 1px;
-        border-color: #a0a0a0;
+        border-color: root.chrome-high-contrast ? root.chrome-client-hc-border : #a0a0a0;
         clip: true;
 
         // C# listRecent is a ListBox, TabIndex 1:
@@ -293,7 +296,7 @@ export component WelcomeForm inherits DialogWindow {
             // while the list owns keyboard focus.
             background: root.has-recent && list-kb.has-focus
                 && i == root.sel-index
-                ? #316ac5
+                ? root.chrome-high-contrast ? root.chrome-client-hc-highlight : #316ac5
                 : transparent;
 
             Text {
@@ -303,8 +306,8 @@ export component WelcomeForm inherits DialogWindow {
                 text: item;
                 color: root.has-recent && list-kb.has-focus
                     && i == root.sel-index
-                    ? #ffffff
-                    : (root.has-recent ? #000000 : #6D6D6D);
+                    ? root.chrome-high-contrast ? root.chrome-client-hc-highlight-text : #ffffff
+                    : (root.has-recent ? root.chrome-high-contrast ? root.chrome-client-hc-window-text : #000000 : root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #6D6D6D);
                 font-size: 11px;
                 overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
             }
@@ -331,8 +334,8 @@ export component WelcomeForm inherits DialogWindow {
             y: 0px;
             width: 17px;
             height: parent.height;
-            background: #fefefe;
-            Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: #a4a4a4; }
+            background: root.chrome-high-contrast ? root.chrome-client-hc-face : #fefefe;
+            Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: root.chrome-high-contrast ? root.chrome-client-hc-border : #a4a4a4; }
 
             private property <length> track-h: self.height - 34px;
             private property <length> thumb-h: Math.max(
@@ -385,14 +388,16 @@ export component WelcomeForm inherits DialogWindow {
                 y: parent.thumb-y;
                 width: parent.width - 1px;
                 height: parent.thumb-h;
-                background: thumb-ta.pressed ? #dcdcdc
-                    : thumb-ta.has-hover ? #e8e8e8 : #f3f3f3;
+                background: root.chrome-high-contrast ? (thumb-ta.pressed || thumb-ta.has-hover
+                        ? root.chrome-client-hc-highlight : root.chrome-client-hc-face)
+                    : (thumb-ta.pressed ? #dcdcdc
+                    : thumb-ta.has-hover ? #e8e8e8 : #f3f3f3);
                 Rectangle {
                     x: 0px;
                     y: 0px;
                     width: parent.width;
                     height: 1px;
-                    background: #a4a4a4;
+                    background: root.chrome-high-contrast ? root.chrome-client-hc-border : #a4a4a4;
                 }
                 thumb-ta := TouchArea {
                     width: 100%;
@@ -427,15 +432,15 @@ export component WelcomeForm inherits DialogWindow {
                 y: 0px;
                 width: parent.width;
                 height: 17px;
-                background: up-ta.has-hover ? #e4e4e4 : #fefefe;
+                background: root.chrome-high-contrast ? (up-ta.has-hover ? root.chrome-client-hc-highlight : root.chrome-client-hc-face) : (up-ta.has-hover ? #e4e4e4 : #fefefe);
                 border-width: 1px;
-                border-color: #a4a4a4;
+                border-color: root.chrome-high-contrast ? root.chrome-client-hc-border : #a4a4a4;
                 Path {
                     x: 5px;
                     y: 6px;
                     width: 7px;
                     height: 5px;
-                    fill: #404040;
+                    fill: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #404040;
                     MoveTo { x: 0; y: 5; }
                     LineTo { x: 3.5; y: 0; }
                     LineTo { x: 7; y: 5; }
@@ -461,15 +466,15 @@ export component WelcomeForm inherits DialogWindow {
                 y: parent.height - 17px;
                 width: parent.width;
                 height: 17px;
-                background: down-ta.has-hover ? #e4e4e4 : #fefefe;
+                background: root.chrome-high-contrast ? (down-ta.has-hover ? root.chrome-client-hc-highlight : root.chrome-client-hc-face) : (down-ta.has-hover ? #e4e4e4 : #fefefe);
                 border-width: 1px;
-                border-color: #a4a4a4;
+                border-color: root.chrome-high-contrast ? root.chrome-client-hc-border : #a4a4a4;
                 Path {
                     x: 5px;
                     y: 6px;
                     width: 7px;
                     height: 5px;
-                    fill: #404040;
+                    fill: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #404040;
                     MoveTo { x: 0; y: 0; }
                     LineTo { x: 7; y: 0; }
                     LineTo { x: 3.5; y: 5; }
@@ -493,6 +498,8 @@ export component WelcomeForm inherits DialogWindow {
         }
 
         list-fr := WinFocusRect {
+
+            line-color: root.chrome-high-contrast ? root.chrome-client-hc-window-text : #000000;
             visible: parent.has-focus;
         }
         } // list-kb
@@ -500,6 +507,15 @@ export component WelcomeForm inherits DialogWindow {
 
     // cbDisable at (12,106), Anchor=6 (Bottom|Left): 31px from bottom.
     DlgCheckBox {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 12px;
         y: root.client-height - 31px;
         text: "Don't show this at startup";
@@ -509,6 +525,15 @@ export component WelcomeForm inherits DialogWindow {
     // btnClose at (299,102,75x23), Anchor=10 (Bottom|Right): 87px from
     // right, 35px from bottom. CancelButton.
     btn-close := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: root.width - 87px;
         y: root.client-height - 35px;
         width: 75px;

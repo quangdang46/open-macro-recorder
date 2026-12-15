@@ -57,6 +57,15 @@ export component EditTypeTextForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
         enter-commits: !text-edit.input-has-focus;
     text-edit := DlgEdit {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 16px;
         y: 68px;
         width: 476px;
