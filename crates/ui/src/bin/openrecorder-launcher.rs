@@ -1548,7 +1548,12 @@ fn click_selection(
 /// selection; `additive` (Ctrl/Shift at mouse-down) unions with the
 /// pre-drag `base` snapshot. Anchor follows the first intersected
 /// row, or falls back to the snapshot (additive) / none (plain) when
-/// the rectangle intersects nothing.
+/// the rectangle intersects nothing. Bounds are intersected with
+/// `0..view_order.len()` exactly like the recorder: a rectangle
+/// wholly past either end selects nothing rather than clamping onto
+/// the nearest row, and a partially negative range selects its
+/// in-range rows. Recomputed from `base` on every change, so
+/// shrinking the rectangle deselects rows it no longer covers.
 fn marquee_selection(
     view_order: &[usize],
     base: &BTreeSet<usize>,
@@ -1557,13 +1562,14 @@ fn marquee_selection(
     last: i32,
     additive: bool,
 ) -> (BTreeSet<usize>, Option<usize>) {
-    let range: Vec<usize> = if first >= 0 && last >= first && !view_order.is_empty() {
-        let lo = (first as usize).min(view_order.len() - 1);
-        let hi = (last as usize).min(view_order.len() - 1);
-        view_order[lo..=hi].to_vec()
-    } else {
-        Vec::new()
-    };
+    // Delegate the bounds intersection to the command list helper so
+    // the two lists cannot drift; it returns VIEW rows, mapped here
+    // to entry ids through `view_order`.
+    let range: Vec<usize> =
+        openrecorder_ui::command_list::marquee_selection(&[], first, last, false, view_order.len())
+            .into_iter()
+            .map(|row| view_order[row])
+            .collect();
     let anchor = range
         .first()
         .copied()
@@ -2879,12 +2885,46 @@ mod tests {
         let (sel, anchor) = marquee_selection(&view_order, &base, Some(2), -1, -1, true);
         assert_eq!(sel, base);
         assert_eq!(anchor, Some(2));
-        // Out-of-range bounds clamp to the view; ghost ids pass through.
+        // Bounds past the end intersect the view; ghost ids pass through.
         let ghost = GHOST_ROW_ID_BASE + 0;
         let view_order = vec![0, ghost];
         let (sel, anchor) = marquee_selection(&view_order, &BTreeSet::new(), None, 0, 99, false);
         assert_eq!(sel, BTreeSet::from([0, ghost]));
         assert_eq!(anchor, Some(0));
+
+        // Bounds intersect the row range exactly like the command
+        // list (sorted view [2, 0, 1] again): a partially negative
+        // range selects its in-range rows, while a rectangle wholly
+        // past either end selects nothing instead of clamping onto
+        // the first/last row.
+        let view_order = vec![2, 0, 1];
+        let (sel, anchor) = marquee_selection(&view_order, &base, Some(2), -3, 1, false);
+        assert_eq!(sel, BTreeSet::from([0, 2]));
+        assert_eq!(anchor, Some(2));
+        let (sel, anchor) = marquee_selection(&view_order, &base, Some(2), 3, 9, false);
+        assert!(sel.is_empty());
+        assert_eq!(anchor, None);
+        let (sel, anchor) = marquee_selection(&view_order, &base, Some(2), -9, -6, false);
+        assert!(sel.is_empty());
+        assert_eq!(anchor, None);
+        // Additive wholly-past-end keeps the snapshot and its anchor;
+        // inverted bounds intersect nothing either.
+        let (sel, anchor) = marquee_selection(&view_order, &base, Some(2), 3, 9, true);
+        assert_eq!(sel, base);
+        assert_eq!(anchor, Some(2));
+        let (sel, anchor) = marquee_selection(&view_order, &base, Some(2), 2, 1, false);
+        assert!(sel.is_empty());
+        assert_eq!(anchor, None);
+        // Shrink recomputes from the same snapshot: a wide rectangle
+        // narrowed mid-drag deselects rows it no longer covers
+        // (plain), while additive keeps the snapshot rows.
+        let (sel, _) = marquee_selection(&view_order, &base, Some(2), 0, 2, false);
+        assert_eq!(sel, BTreeSet::from([0, 1, 2]));
+        let (sel, anchor) = marquee_selection(&view_order, &base, Some(2), 0, 0, false);
+        assert_eq!(sel, BTreeSet::from([2]));
+        assert_eq!(anchor, Some(2));
+        let (sel, _) = marquee_selection(&view_order, &base, Some(2), 1, 1, true);
+        assert_eq!(sel, BTreeSet::from([0, 2]));
     }
 
     /// Save-on-exit failure must not silently quit and drop every
