@@ -109,8 +109,9 @@ evidence from the named platform before it is marked done.
   2026-12-16 (validated against the current cwd, then absolutized
   lexically; pre-existing relative entries that resolve under the
   current cwd are migrated on load since 2026-12-16, unresolvable
-  ones keep their spelling). URL
-  starting with `-` passed to xdg-open. Linux IME mode keys map to
+  ones keep their spelling). Dash-leading open targets are
+  absolutized/rejected since 2026-12-16 so xdg-open/`open` never
+  see them as options (real macOS `open` behaviour unverified). Linux IME mode keys map to
   Hangul/Henkan keysyms since 2026-12-16 (VK_PROCESSKEY stays
   unmapped, synthetic).
 - launchd/cron recurring start date honoured since 2026-12-15
