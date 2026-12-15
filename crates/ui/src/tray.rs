@@ -28,13 +28,17 @@
 //! `request_exit` remain the contract; tray events and second-instance
 //! `ShowMe` requests converge on the same host commands.
 //!
-//! Platform coverage: `tray-icon` is only a dependency on Windows and
-//! macOS (on Linux it requires libappindicator/ksni, which we
-//! deliberately don't pull). [`LauncherTray`] is therefore
-//! `cfg(any(windows, target_os = "macos"))`; the menu model above is
-//! platform-free so it stays unit-testable everywhere. On other
-//! platforms the launcher still runs windowed — documented in
-//! internal design notes E6.
+//! Platform coverage: Windows/macOS use `tray-icon`; Linux uses a
+//! StatusNotifierItem backend via `ksni` (the same crate build
+//! i-slint-core already pulls into the lockfile). [`LauncherTray`]
+//! is therefore `cfg(any(windows, target_os = "macos",
+//! target_os = "linux"))` with the same `new`/`set_visible`/
+//! `poll_events` surface on every platform; the menu model above is
+//! platform-free so it stays unit-testable everywhere. On Linux the
+//! icon only exists while a StatusNotifier host is running —
+//! `LauncherTray::new` fails without one and the launcher keeps its
+//! minimise-instead-of-hide fallback. On other platforms the
+//! launcher still runs windowed.
 
 /// The launcher `app.ico`, embedded in the binary. The tray icon
 /// must not be read from the build machine's source tree at runtime:
@@ -114,6 +118,17 @@ pub fn embedded_icon_rgba() -> Result<(Vec<u8>, u32, u32), String> {
     icon_rgba_from_bytes(TRAY_ICON_ICO)
 }
 
+/// RGBA8 -> ARGB32 (network byte order), the pixmap layout the
+/// StatusNotifierItem specification carries. Trailing partial pixels
+/// are dropped rather than padded with invented alpha.
+pub fn argb32_from_rgba(rgba: &[u8]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(rgba.len() / 4 * 4);
+    for px in rgba.chunks_exact(4) {
+        data.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
+    }
+    data
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 mod imp {
     use super::{icon_rgba_from_bytes, TrayEvent, TrayMenuItem, TRAY_ICON_ICO, TRAY_TOOLTIP};
@@ -182,7 +197,9 @@ mod imp {
                 }) {
                     Ok(icon) => Some(icon),
                     Err(e) => {
-                        openrecorder_engine::err_line!("openrecorder-launcher: tray icon unavailable: {e}");
+                        openrecorder_engine::err_line!(
+                            "openrecorder-launcher: tray icon unavailable: {e}"
+                        );
                         None
                     }
                 },
@@ -337,6 +354,265 @@ mod imp {
 #[cfg(any(windows, target_os = "macos"))]
 pub use imp::LauncherTray;
 
+#[cfg(target_os = "linux")]
+mod linux_imp {
+    use super::{
+        argb32_from_rgba, icon_rgba_from_bytes, tray_menu_items, tray_menu_label, TrayEvent,
+        TrayMenuItem, TRAY_ICON_ICO, TRAY_TOOLTIP,
+    };
+    use ksni::blocking::{Handle, TrayMethods};
+    use ksni::menu::StandardItem;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+
+    /// The StatusNotifierItem itself. Runs on ksni's service thread;
+    /// every user action is forwarded to the UI thread over `events`
+    /// and drained by [`LauncherTray::poll_events`], mirroring the
+    /// Windows/macOS event-queue shape.
+    struct SniTray {
+        events: mpsc::Sender<TrayEvent>,
+        icon: Option<ksni::Icon>,
+        /// Shared with [`LauncherTray::set_visible`]: `true` while the
+        /// launcher window is hidden to the tray (icon shown).
+        visible: Arc<AtomicBool>,
+    }
+
+    impl SniTray {
+        fn send(&self, event: TrayEvent) {
+            let _ = self.events.send(event);
+        }
+    }
+
+    impl ksni::Tray for SniTray {
+        fn id(&self) -> String {
+            "openrecorder-launcher".into()
+        }
+
+        fn title(&self) -> String {
+            TRAY_TOOLTIP.into()
+        }
+
+        /// `NotifyIcon.Visible`: Active while the window is hidden
+        /// to the tray, Passive (hosts hide the item) while shown.
+        fn status(&self) -> ksni::Status {
+            if self.visible.load(Ordering::Relaxed) {
+                ksni::Status::Active
+            } else {
+                ksni::Status::Passive
+            }
+        }
+
+        fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+            self.icon.clone().into_iter().collect()
+        }
+
+        fn tool_tip(&self) -> ksni::ToolTip {
+            ksni::ToolTip {
+                title: TRAY_TOOLTIP.into(),
+                ..Default::default()
+            }
+        }
+
+        /// Left click. StatusNotifierItem has no double-click event;
+        /// a single activate restores the window, which is the same
+        /// end state as the double-click restore on Windows.
+        fn activate(&mut self, _x: i32, _y: i32) {
+            self.send(TrayEvent::ShowWindow);
+        }
+
+        /// Middle click — the Windows double-click restore fires for
+        /// any button, so secondary activation restores too.
+        fn secondary_activate(&mut self, _x: i32, _y: i32) {
+            self.send(TrayEvent::ShowWindow);
+        }
+
+        fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+            tray_menu_items()
+                .into_iter()
+                .map(|item| match item {
+                    TrayMenuItem::Separator => ksni::MenuItem::Separator,
+                    TrayMenuItem::Show | TrayMenuItem::Exit => {
+                        let event = match item {
+                            TrayMenuItem::Show => TrayEvent::ShowWindow,
+                            _ => TrayEvent::Exit,
+                        };
+                        StandardItem {
+                            label: tray_menu_label(item).unwrap_or_default().into(),
+                            activate: Box::new(move |tray: &mut Self| tray.send(event)),
+                            ..Default::default()
+                        }
+                        .into()
+                    }
+                })
+                .collect()
+        }
+
+        /// The host went away (shell restart, tray plugin disabled).
+        /// If the window is currently hidden to this icon, ask the
+        /// host to show it again so it is not stranded with no
+        /// restore path; keep the service alive so the icon returns
+        /// when a watcher does.
+        fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
+            if self.visible.load(Ordering::Relaxed) {
+                self.send(TrayEvent::ShowWindow);
+            }
+            true
+        }
+    }
+
+    /// Live StatusNotifierItem equivalent of the tray icon. The
+    /// service runs on its own thread; this handle is UI-thread only
+    /// by convention, like the Windows/macOS backend.
+    pub struct LauncherTray {
+        handle: Handle<SniTray>,
+        events: mpsc::Receiver<TrayEvent>,
+        visible: Arc<AtomicBool>,
+    }
+
+    impl LauncherTray {
+        /// Register with the StatusNotifierWatcher. Fails (so the
+        /// launcher keeps its minimise fallback) when no watcher or
+        /// host exists, e.g. stock GNOME without an AppIndicator
+        /// extension.
+        pub fn new() -> Result<Self, String> {
+            Self::with_icon_bytes(Some(TRAY_ICON_ICO))
+        }
+
+        pub fn with_icon_bytes(bytes: Option<&[u8]>) -> Result<Self, String> {
+            let icon = match bytes {
+                Some(b) => match icon_rgba_from_bytes(b) {
+                    Ok((rgba, w, h)) => Some(ksni::Icon {
+                        width: w as i32,
+                        height: h as i32,
+                        data: argb32_from_rgba(&rgba),
+                    }),
+                    Err(e) => {
+                        openrecorder_engine::err_line!(
+                            "openrecorder-launcher: tray icon unavailable: {e}"
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
+            let (tx, rx) = mpsc::channel();
+            let visible = Arc::new(AtomicBool::new(false));
+            let tray = SniTray {
+                events: tx,
+                icon,
+                visible: Arc::clone(&visible),
+            };
+            let handle = tray.spawn().map_err(|e| e.to_string())?;
+            Ok(Self {
+                handle,
+                events: rx,
+                visible,
+            })
+        }
+
+        /// Icon shown iff the launcher window is hidden to the tray.
+        pub fn set_visible(&self, visible: bool) {
+            if self.visible.swap(visible, Ordering::Relaxed) != visible {
+                // Nudge ksni to re-read `status()` and emit NewStatus.
+                let _ = self.handle.update(|_| {});
+            }
+        }
+
+        /// Drain pending activate/menu events for the UI tick.
+        pub fn poll_events(&self) -> Vec<TrayEvent> {
+            self.events.try_iter().collect()
+        }
+    }
+
+    impl Drop for LauncherTray {
+        fn drop(&mut self) {
+            self.handle.shutdown().wait();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use ksni::Tray as _;
+
+        fn tray() -> (SniTray, mpsc::Receiver<TrayEvent>) {
+            let (tx, rx) = mpsc::channel();
+            (
+                SniTray {
+                    events: tx,
+                    icon: None,
+                    visible: Arc::new(AtomicBool::new(false)),
+                },
+                rx,
+            )
+        }
+
+        #[test]
+        fn activate_and_secondary_activate_restore() {
+            let (mut t, rx) = tray();
+            t.activate(0, 0);
+            t.secondary_activate(0, 0);
+            assert_eq!(
+                rx.try_iter().collect::<Vec<_>>(),
+                [TrayEvent::ShowWindow, TrayEvent::ShowWindow]
+            );
+        }
+
+        #[test]
+        fn menu_matches_shared_model_and_fires_events() {
+            let (mut t, rx) = tray();
+            let menu = t.menu();
+            assert_eq!(menu.len(), 3);
+            let labels: Vec<Option<String>> = menu
+                .iter()
+                .map(|item| match item {
+                    ksni::MenuItem::Standard(s) => Some(s.label.clone()),
+                    ksni::MenuItem::Separator => None,
+                    _ => panic!("unexpected menu item kind"),
+                })
+                .collect();
+            assert_eq!(
+                labels,
+                [
+                    Some("Show Hotkey Macro Launcher tool".to_string()),
+                    None,
+                    Some("Exit".to_string())
+                ]
+            );
+            for item in menu {
+                if let ksni::MenuItem::Standard(s) = item {
+                    (s.activate)(&mut t);
+                }
+            }
+            assert_eq!(
+                rx.try_iter().collect::<Vec<_>>(),
+                [TrayEvent::ShowWindow, TrayEvent::Exit]
+            );
+        }
+
+        #[test]
+        fn status_tracks_visibility() {
+            let (t, _rx) = tray();
+            assert_eq!(t.status(), ksni::Status::Passive);
+            t.visible.store(true, Ordering::Relaxed);
+            assert_eq!(t.status(), ksni::Status::Active);
+        }
+
+        #[test]
+        fn watcher_offline_restores_only_when_hidden_to_tray() {
+            let (t, rx) = tray();
+            assert!(t.watcher_offline(ksni::OfflineReason::No));
+            assert!(rx.try_recv().is_err());
+            t.visible.store(true, Ordering::Relaxed);
+            assert!(t.watcher_offline(ksni::OfflineReason::No));
+            assert_eq!(rx.try_recv(), Ok(TrayEvent::ShowWindow));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_imp::LauncherTray;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +634,15 @@ mod tests {
         assert_eq!(tray_menu_label(TrayMenuItem::Exit), Some("Exit"));
         assert_eq!(tray_menu_label(TrayMenuItem::Separator), None);
         assert_eq!(TRAY_TOOLTIP, "Hotkey Macro Launcher");
+    }
+
+    #[test]
+    fn argb32_conversion_reorders_and_drops_partial_pixel() {
+        assert_eq!(
+            argb32_from_rgba(&[10, 20, 30, 40, 1, 2, 3, 4, 9, 9]),
+            [40, 10, 20, 30, 4, 1, 2, 3]
+        );
+        assert!(argb32_from_rgba(&[]).is_empty());
     }
 
     #[test]
