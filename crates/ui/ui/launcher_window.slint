@@ -40,6 +40,12 @@ import { DialogWindow } from "dialog_window.slint";
 // button; exact chrome is approximated — no native owner-draw in Slint.
 // Declared before LauncherWindow: Slint resolves elements in order.)
 component LauncherToolButton inherits Rectangle {
+    // Windows high-contrast client palette (bound by LauncherWindow).
+    in property <bool> high-contrast: false;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
     in property <string> text;
     in property <image> icon;
     in property <bool> enabled: true;
@@ -51,7 +57,8 @@ component LauncherToolButton inherits Rectangle {
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
 
     background: !root.enabled ? transparent
-        : (ta.pressed ? #c8c8c8 : (ta.has-hover ? #e5e5e5 : transparent));
+        : (root.high-contrast ? ((ta.pressed || ta.has-hover) ? root.hc-highlight : transparent)
+        : (ta.pressed ? #c8c8c8 : (ta.has-hover ? #e5e5e5 : transparent)));
 
     Image {
         visible: root.enabled;
@@ -67,7 +74,7 @@ component LauncherToolButton inherits Rectangle {
         y: (parent.height - 12px) / 2;
         width: parent.width - 28px;
         text: root.text;
-        color: #000000;
+        color: root.high-contrast ? ((ta.pressed || ta.has-hover) ? root.hc-highlight-text : root.hc-face-text) : #000000;
         font-size: 11px;
         overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
     }
@@ -77,7 +84,7 @@ component LauncherToolButton inherits Rectangle {
         y: (parent.height - 12px) / 2;
         width: parent.width - 8px;
         text: root.text;
-        color: #a0a0a0;
+        color: root.high-contrast ? root.hc-gray-text : #a0a0a0;
         font-size: 11px;
         overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
     }
@@ -118,6 +125,23 @@ export component LauncherWindow inherits DialogWindow {
     caption-hc-edge: chrome-caption-hc-edge;
     caption-hc-hover-bg: chrome-caption-hc-hover-bg;
     caption-hc-hover-text: chrome-caption-hc-hover-text;
+    // Windows high-contrast client palette (system colours via Rust).
+    in property <color> chrome-client-hc-face: #000000;
+    in property <color> chrome-client-hc-face-text: #ffffff;
+    in property <color> chrome-client-hc-window: #000000;
+    in property <color> chrome-client-hc-window-text: #ffffff;
+    in property <color> chrome-client-hc-highlight: #ffffff;
+    in property <color> chrome-client-hc-highlight-text: #000000;
+    in property <color> chrome-client-hc-gray-text: #808080;
+    in property <color> chrome-client-hc-border: #ffffff;
+    client-hc-face: chrome-client-hc-face;
+    client-hc-face-text: chrome-client-hc-face-text;
+    client-hc-window: chrome-client-hc-window;
+    client-hc-window-text: chrome-client-hc-window-text;
+    client-hc-highlight: chrome-client-hc-highlight;
+    client-hc-highlight-text: chrome-client-hc-highlight-text;
+    client-hc-gray-text: chrome-client-hc-gray-text;
+    client-hc-border: chrome-client-hc-border;
     preferred-width: 417px;
     // Custom the desktop UI caption (no-frame): 32px bar + 262px client =
     // 294px outer — identical to the old native-chrome outer size the
@@ -231,18 +255,23 @@ export component LauncherWindow inherits DialogWindow {
     // `hidden` to window show/hide itself (ComponentHandle::hide/show).
 
     body := Rectangle {
-        background: #f0f0f0;
+        background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
 
         // ---------------- top toolbar (toolStrip1, height 25) -------------
         toolbar := Rectangle {
             y: 0px;
             width: 100%;
             height: 25px;
-            background: #f0f0f0;
+            background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
 
             // New... 60x22 — btnNew_Click adds a blank MacroHotkey and opens
             // the edit dialog.
             tb-new := LauncherToolButton {
+                high-contrast: root.chrome-high-contrast;
+                hc-face-text: root.chrome-client-hc-face-text;
+                hc-highlight: root.chrome-client-hc-highlight;
+                hc-highlight-text: root.chrome-client-hc-highlight-text;
+                hc-gray-text: root.chrome-client-hc-gray-text;
                 x: 2px;
                 y: 2px;
                 width: 60px;
@@ -253,6 +282,11 @@ export component LauncherWindow inherits DialogWindow {
             }
             // Delete 60x22 — btnDelete_Click ("Are you sure?" confirm).
             tb-del := LauncherToolButton {
+                high-contrast: root.chrome-high-contrast;
+                hc-face-text: root.chrome-client-hc-face-text;
+                hc-highlight: root.chrome-client-hc-highlight;
+                hc-highlight-text: root.chrome-client-hc-highlight-text;
+                hc-gray-text: root.chrome-client-hc-gray-text;
                 x: tb-new.x + tb-new.width + 2px;
                 y: 2px;
                 width: 60px;
@@ -271,11 +305,16 @@ export component LauncherWindow inherits DialogWindow {
                     x: (parent.width - 1px) / 2;
                     width: 1px;
                     height: parent.height;
-                    background: #a0a0a0;
+                    background: root.chrome-high-contrast ? root.chrome-client-hc-border : #a0a0a0;
                 }
             }
             // Play 49x22 — btnPlay_Click replays the selected hotkey.
             tb-play := LauncherToolButton {
+                high-contrast: root.chrome-high-contrast;
+                hc-face-text: root.chrome-client-hc-face-text;
+                hc-highlight: root.chrome-client-hc-highlight;
+                hc-highlight-text: root.chrome-client-hc-highlight-text;
+                hc-gray-text: root.chrome-client-hc-gray-text;
                 x: sep1.x + sep1.width + 1px;
                 y: 2px;
                 width: 49px;
@@ -294,11 +333,16 @@ export component LauncherWindow inherits DialogWindow {
                     x: (parent.width - 1px) / 2;
                     width: 1px;
                     height: parent.height;
-                    background: #a0a0a0;
+                    background: root.chrome-high-contrast ? root.chrome-client-hc-border : #a0a0a0;
                 }
             }
             // Settings... 78x22 — toolStripButton1_Click opens SettingsForm.
             tb-set := LauncherToolButton {
+                high-contrast: root.chrome-high-contrast;
+                hc-face-text: root.chrome-client-hc-face-text;
+                hc-highlight: root.chrome-client-hc-highlight;
+                hc-highlight-text: root.chrome-client-hc-highlight-text;
+                hc-gray-text: root.chrome-client-hc-gray-text;
                 x: sep2.x + sep2.width + 1px;
                 y: 2px;
                 width: 78px;
@@ -310,6 +354,11 @@ export component LauncherWindow inherits DialogWindow {
             // Minimize to tray 113x22 — btnMin_Click sets WindowState.Minimized
             // -> MainForm_Resize hides the form and shows the NotifyIcon.
             tb-min := LauncherToolButton {
+                high-contrast: root.chrome-high-contrast;
+                hc-face-text: root.chrome-client-hc-face-text;
+                hc-highlight: root.chrome-client-hc-highlight;
+                hc-highlight-text: root.chrome-client-hc-highlight-text;
+                hc-gray-text: root.chrome-client-hc-gray-text;
                 x: tb-set.x + tb-set.width + 1px;
                 y: 2px;
                 width: 113px;
@@ -331,7 +380,7 @@ export component LauncherWindow inherits DialogWindow {
             y: 28px;
             width: root.width;
             height: root.client-height - 64px;
-            background: white;
+            background: root.chrome-high-contrast ? root.chrome-client-hc-window : white;
             accessible-role: list;
             accessible-label: "Hotkeys";
             accessible-item-count: root.rows.length;
@@ -500,25 +549,27 @@ export component LauncherWindow inherits DialogWindow {
                     y: 0px;
                     width: parent.width;
                     height: 1px;
-                    background: #a4a4a4;
+                    background: root.chrome-high-contrast ? root.chrome-client-hc-border : #a4a4a4;
                 }
                 Rectangle {
                     y: 1px;
                     width: parent.width;
                     height: parent.height - 2px;
-                    background: #ffffff;
+                    background: root.chrome-high-contrast ? root.chrome-client-hc-window : #ffffff;
                 }
 
                 Text {
                     x: 4px;
                     y: (parent.height - 12px) / 2;
                     text: "Hotkey";
+                    color: root.chrome-high-contrast ? root.chrome-client-hc-window-text : #000000;
                     font-size: 11px;
                 }
                 Text {
                     x: listview.col0-w + 4px;
                     y: (parent.height - 12px) / 2;
                     text: "Macro";
+                    color: root.chrome-high-contrast ? root.chrome-client-hc-window-text : #000000;
                     font-size: 11px;
                 }
                 // Column separator + header underline (grid lines).
@@ -526,13 +577,13 @@ export component LauncherWindow inherits DialogWindow {
                     x: listview.col0-w;
                     width: 1px;
                     height: parent.height;
-                    background: #d0d0d0;
+                    background: root.chrome-high-contrast ? root.chrome-client-hc-border : #d0d0d0;
                 }
                 Rectangle {
                     y: parent.height - 1px;
                     width: parent.width;
                     height: 1px;
-                    background: #f3f3f3;
+                    background: root.chrome-high-contrast ? root.chrome-client-hc-border : #f3f3f3;
                 }
                 // ColumnClick -> lstHotKeys_ColumnClick -> ListView.Sort().
                 // any-button down focuses the list first (the header is
@@ -722,7 +773,7 @@ export component LauncherWindow inherits DialogWindow {
                     // listCommands, which sets HideSelection=false and
                     // keeps its grey unfocused block).
                     background: row.selected && list-fs.has-focus
-                        ? #3e89f3
+                        ? (root.chrome-high-contrast ? root.chrome-client-hc-highlight : #3e89f3)
                         : transparent;
                     accessible-role: list-item;
                     accessible-label: row.hotkey;
@@ -747,12 +798,15 @@ export component LauncherWindow inherits DialogWindow {
                         // Selection chrome (white border/check) only while
                         // the list holds focus — see the row background.
                         border-color: row.selected && list-fs.has-focus
-                            ? white : #404040;
-                        background: row.enabled
+                            ? (root.chrome-high-contrast ? root.chrome-client-hc-highlight-text : white)
+                            : (root.chrome-high-contrast ? root.chrome-client-hc-border : #404040);
+                        background: root.chrome-high-contrast
+                            ? (row.enabled ? root.chrome-client-hc-highlight : root.chrome-client-hc-window)
+                            : (row.enabled
                             ? (row.selected && list-fs.has-focus
                                 ? white : #3e89f3)
                             : (row.selected && list-fs.has-focus
-                                ? #3e89f3 : white);
+                                ? #3e89f3 : white));
 
                         accessible-role: checkbox;
                         accessible-label: "Enable " + row.hotkey;
@@ -767,8 +821,9 @@ export component LauncherWindow inherits DialogWindow {
                             height: 7px;
                             x: 2px;
                             y: 3px;
-                            stroke: row.selected && list-fs.has-focus
-                                ? #3e89f3 : #ffffff;
+                            stroke: root.chrome-high-contrast ? root.chrome-client-hc-highlight-text
+                                : (row.selected && list-fs.has-focus
+                                ? #3e89f3 : #ffffff);
                             stroke-width: 1.6px;
                             MoveTo { x: 0; y: 3; }
                             LineTo { x: 3; y: 6; }
@@ -783,8 +838,8 @@ export component LauncherWindow inherits DialogWindow {
                         width: max(listview.col0-w - 24px, 0px);
                         text: row.hotkey;
                         // `playing` tint: extension status indicator.
-                        color: row.selected && list-fs.has-focus ? white
-                            : (row.playing ? #008000 : #000000);
+                        color: row.selected && list-fs.has-focus ? (root.chrome-high-contrast ? root.chrome-client-hc-highlight-text : white)
+                            : (root.chrome-high-contrast ? root.chrome-client-hc-window-text : (row.playing ? #008000 : #000000));
                         font-size: 11px;
                         overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
                     }
@@ -795,7 +850,8 @@ export component LauncherWindow inherits DialogWindow {
                         width: max(listview.col1-w - 8px, 0px);
                         text: row.macro-path;
                         color: row.selected && list-fs.has-focus
-                            ? white : #000000;
+                            ? (root.chrome-high-contrast ? root.chrome-client-hc-highlight-text : white)
+                            : (root.chrome-high-contrast ? root.chrome-client-hc-window-text : #000000);
                         font-size: 11px;
                         overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
                     }
@@ -806,13 +862,13 @@ export component LauncherWindow inherits DialogWindow {
                         x: listview.col0-w;
                         width: 1px;
                         height: parent.height;
-                        background: #f3f3f3;
+                        background: root.chrome-high-contrast ? root.chrome-client-hc-border : #f3f3f3;
                     }
                     Rectangle {
                         y: parent.height - 1px;
                         width: parent.width;
                         height: 1px;
-                        background: #f3f3f3;
+                        background: root.chrome-high-contrast ? root.chrome-client-hc-border : #f3f3f3;
                     }
 
                     // Checkbox hit-area: ItemChecked -> IsEnabled setter.
@@ -922,7 +978,7 @@ export component LauncherWindow inherits DialogWindow {
                 height: listview.marquee-h;
                 background: #0078d740;
                 border-width: 1px;
-                border-color: #0078d7;
+                border-color: root.chrome-high-contrast ? root.chrome-client-hc-highlight : #0078d7;
             }
 
             // Continuous edge auto-scroll while a marquee drag is held
@@ -955,9 +1011,9 @@ export component LauncherWindow inherits DialogWindow {
                 height: listview.view-h;
                 // Same themed scrollbar as command_list (reference 0.1.0):
                 // #a4a4a4 side borders around a #fefefe track.
-                background: #fefefe;
-                Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: #a4a4a4; }
-                Rectangle { x: parent.width - 1px; y: 0px; width: 1px; height: parent.height; background: #a4a4a4; }
+                background: root.chrome-high-contrast ? root.chrome-client-hc-face : #fefefe;
+                Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: root.chrome-high-contrast ? root.chrome-client-hc-border : #a4a4a4; }
+                Rectangle { x: parent.width - 1px; y: 0px; width: 1px; height: parent.height; background: root.chrome-high-contrast ? root.chrome-client-hc-border : #a4a4a4; }
 
                 page-up := TouchArea {
                     x: 0px;
@@ -1021,16 +1077,17 @@ export component LauncherWindow inherits DialogWindow {
                     // fill, #a4a4a4 top edge, square corners (the old
                     // rounded #d4d4d4 + #c5c5c5 border was off-reference).
                     border-width: 0px;
-                    background: !listview.scroll-enabled ? #fefefe
+                    background: root.chrome-high-contrast ? ((thumb-ta.has-hover || thumb-ta.pressed) ? root.chrome-client-hc-highlight : root.chrome-client-hc-face)
+                        : (!listview.scroll-enabled ? #fefefe
                         : thumb-ta.pressed ? #dcdcdc
-                        : thumb-ta.has-hover ? #e8e8e8 : #f3f3f3;
+                        : thumb-ta.has-hover ? #e8e8e8 : #f3f3f3);
                     Rectangle {
                         visible: listview.scroll-enabled;
                         x: 0px;
                         y: 0px;
                         width: parent.width;
                         height: 1px;
-                        background: #a4a4a4;
+                        background: root.chrome-high-contrast ? root.chrome-client-hc-border : #a4a4a4;
                     }
 
                     thumb-ta := TouchArea {
@@ -1065,20 +1122,20 @@ export component LauncherWindow inherits DialogWindow {
                     y: 0px;
                     width: parent.width;
                     height: listview.arrow-h;
-                    background: listview.scroll-enabled && up-ta.has-hover ? #e4e4e4 : #fefefe;
+                    background: root.chrome-high-contrast ? root.chrome-client-hc-face : (listview.scroll-enabled && up-ta.has-hover ? #e4e4e4 : #fefefe);
                     // Reference 0.1.0 themed scrollbar arrow: ~#a4a4a4
                     // frame around the #fefefe face + filled triangle
                     // glyph — same chrome as command_list.slint (the
                     // ▲/▼ text glyphs were a font-rendering guess).
                     border-width: 1px;
-                    border-color: #a4a4a4;
+                    border-color: root.chrome-high-contrast ? root.chrome-client-hc-border : #a4a4a4;
 
                     Path {
                         x: 5px;
                         y: 6px;
                         width: 7px;
                         height: 5px;
-                        fill: listview.scroll-enabled ? #404040 : #a0a0a0;
+                        fill: root.chrome-high-contrast ? root.chrome-client-hc-window-text : (listview.scroll-enabled ? #404040 : #a0a0a0);
                         MoveTo { x: 0; y: 5; }
                         LineTo { x: 3.5; y: 0; }
                         LineTo { x: 7; y: 5; }
@@ -1111,16 +1168,16 @@ export component LauncherWindow inherits DialogWindow {
                     y: parent.height - listview.arrow-h;
                     width: parent.width;
                     height: listview.arrow-h;
-                    background: listview.scroll-enabled && down-ta.has-hover ? #e4e4e4 : #fefefe;
+                    background: root.chrome-high-contrast ? root.chrome-client-hc-face : (listview.scroll-enabled && down-ta.has-hover ? #e4e4e4 : #fefefe);
                     border-width: 1px;
-                    border-color: #a4a4a4;
+                    border-color: root.chrome-high-contrast ? root.chrome-client-hc-border : #a4a4a4;
 
                     Path {
                         x: 5px;
                         y: 6px;
                         width: 7px;
                         height: 5px;
-                        fill: listview.scroll-enabled ? #404040 : #a0a0a0;
+                        fill: root.chrome-high-contrast ? root.chrome-client-hc-window-text : (listview.scroll-enabled ? #404040 : #a0a0a0);
                         MoveTo { x: 0; y: 0; }
                         LineTo { x: 3.5; y: 5; }
                         LineTo { x: 7; y: 0; }
@@ -1252,7 +1309,7 @@ export component LauncherWindow inherits DialogWindow {
             x: 5px;
             y: root.client-height - 33px;
             text: "This tool allows binding saved macros to hotkeys.\nClick \"New hotkey\", then select a macro and you're done.";
-            color: #000000;
+            color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             font-size: 11px;
             overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
         }

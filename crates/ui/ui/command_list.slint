@@ -71,7 +71,17 @@ component ListView inherits Flickable {
 }
 
 export component CommandList inherits Rectangle {
-    background: white;
+    // Windows high-contrast client palette (bound by MainWindow);
+    // every colour below keeps its hardcoded value unless
+    // `high-contrast` is set.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-border: #ffffff;
+    background: root.high-contrast ? root.hc-window : white;
     accessible-role: list;
     accessible-label: "Commands";
     accessible-item-count: root.rows.length;
@@ -347,17 +357,17 @@ export component CommandList inherits Rectangle {
             y: 0px;
             width: parent.width;
             height: 1px;
-            background: #a4a4a4;
+            background: root.high-contrast ? root.hc-border : #a4a4a4;
         }
         // Reference 0.1.0 header face is flat white (255) for the full
         // ~19px between the top and bottom rules — no gradient.
-        Rectangle { y: 1px; width: parent.width; height: parent.height - 2px; background: #ffffff; }
+        Rectangle { y: 1px; width: parent.width; height: parent.height - 2px; background: root.high-contrast ? root.hc-window : #ffffff; }
 
         Text {
             x: 4px;
             y: (parent.height - 12px) / 2;
             text: "Command";
-            color: #000000;
+            color: root.high-contrast ? root.hc-window-text : #000000;
             font-size: 11px;
         }
 
@@ -367,7 +377,7 @@ export component CommandList inherits Rectangle {
             x: k * root.col-w;
             width: 1px;
             height: parent.height;
-            background: #d0d0d0;
+            background: root.high-contrast ? root.hc-border : #d0d0d0;
         }
 
         // Header bottom edge — reference 0.1.0 renders (243,243,243)
@@ -376,7 +386,7 @@ export component CommandList inherits Rectangle {
             y: parent.height - 1px;
             width: parent.width;
             height: 1px;
-            background: #f3f3f3;
+            background: root.high-contrast ? root.hc-border : #f3f3f3;
         }
     }
 
@@ -419,7 +429,7 @@ export component CommandList inherits Rectangle {
             // unfocused -> the "3D" selection colour
             // (SystemColors.Control ~= #f0f0f0) with normal text colours.
             background: row.selected
-                ? (fs.has-focus ? #3e89f3 : #f0f0f0)
+                ? (fs.has-focus ? (root.high-contrast ? root.hc-highlight : #3e89f3) : (root.high-contrast ? root.hc-face : #f0f0f0))
                 : transparent;
             accessible-role: list-item;
             accessible-label: row.name;
@@ -446,13 +456,13 @@ export component CommandList inherits Rectangle {
                 x: k * root.col-w;
                 width: 1px;
                 height: parent.height;
-                background: #f3f3f3;
+                background: root.high-contrast ? root.hc-border : #f3f3f3;
             }
             Rectangle {
                 y: parent.height - 1px;
                 width: parent.width;
                 height: 1px;
-                background: #f3f3f3;
+                background: root.high-contrast ? root.hc-border : #f3f3f3;
             }
 
             // Column 0: 16x16 icon + CommandName. C# ListViewItem.IndentCount
@@ -472,7 +482,7 @@ export component CommandList inherits Rectangle {
                 y: (parent.height - 12px) / 2;
                 width: max(root.col-w - row.indent * 16px - 26px, 0px);
                 text: row.name;
-                color: row.selected && fs.has-focus ? white : row.color;
+                color: row.selected && fs.has-focus ? (root.high-contrast ? root.hc-highlight-text : white) : (root.high-contrast ? root.hc-window-text : row.color);
                 font-size: 11px;
                 overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
             }
@@ -484,7 +494,7 @@ export component CommandList inherits Rectangle {
                 y: (parent.height - 12px) / 2;
                 width: max(root.col-w - 8px, 0px);
                 text: row.col2;
-                color: row.selected && fs.has-focus ? white : row.detail-color;
+                color: row.selected && fs.has-focus ? (root.high-contrast ? root.hc-highlight-text : white) : (root.high-contrast ? root.hc-window-text : row.detail-color);
                 font-size: 11px;
                 overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
             }
@@ -493,7 +503,7 @@ export component CommandList inherits Rectangle {
                 y: (parent.height - 12px) / 2;
                 width: max(root.col-w - 8px, 0px);
                 text: row.col3;
-                color: row.selected && fs.has-focus ? white : row.detail-color;
+                color: row.selected && fs.has-focus ? (root.high-contrast ? root.hc-highlight-text : white) : (root.high-contrast ? root.hc-window-text : row.detail-color);
                 font-size: 11px;
                 overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
             }
@@ -502,7 +512,7 @@ export component CommandList inherits Rectangle {
                 y: (parent.height - 12px) / 2;
                 width: max(root.col-w - 8px, 0px);
                 text: row.col4;
-                color: row.selected && fs.has-focus ? white : row.detail-color;
+                color: row.selected && fs.has-focus ? (root.high-contrast ? root.hc-highlight-text : white) : (root.high-contrast ? root.hc-window-text : row.detail-color);
                 font-size: 11px;
                 overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
             }
@@ -550,7 +560,7 @@ export component CommandList inherits Rectangle {
                 root.content-h - 2px) + flick.content-y;
             width: root.list-w;
             height: 2px;
-            background: #0078d7;
+            background: root.high-contrast ? root.hc-highlight : #0078d7;
         }
     }
 
@@ -868,7 +878,7 @@ export component CommandList inherits Rectangle {
         height: root.marquee-h;
         background: #0078d740;
         border-width: 1px;
-        border-color: #0078d7;
+        border-color: root.high-contrast ? root.hc-highlight : #0078d7;
     }
 
     // Continuous edge auto-scroll while a row drag is held within 24px
@@ -932,9 +942,9 @@ export component CommandList inherits Rectangle {
         height: root.view-h;
         // Reference 0.1.0 themed scrollbar: 1px #a4a4a4 side borders around
         // a #fefefe (254) track — no gray #f0f0f0 wash.
-        background: #fefefe;
-        Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: #a4a4a4; }
-        Rectangle { x: parent.width - 1px; y: 0px; width: 1px; height: parent.height; background: #a4a4a4; }
+        background: root.high-contrast ? root.hc-face : #fefefe;
+        Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: root.high-contrast ? root.hc-border : #a4a4a4; }
+        Rectangle { x: parent.width - 1px; y: 0px; width: 1px; height: parent.height; background: root.high-contrast ? root.hc-border : #a4a4a4; }
 
         // Track page zones — declared before the thumb so the thumb
         // stays on top; zero height when the thumb is against that end.
@@ -996,16 +1006,17 @@ export component CommandList inherits Rectangle {
             // below the #fefefe track) with a #a4a4a4 top edge — square
             // corners, no radius, no side borders.
             border-width: 0px;
-            background: !root.scroll-enabled ? #fefefe
+            background: root.high-contrast ? (thumb-ta.has-hover || thumb-ta.pressed ? root.hc-highlight : root.hc-face)
+                : (!root.scroll-enabled ? #fefefe
                 : thumb-ta.pressed ? #dcdcdc
-                : thumb-ta.has-hover ? #e8e8e8 : #f3f3f3;
+                : thumb-ta.has-hover ? #e8e8e8 : #f3f3f3);
             Rectangle {
                 visible: root.scroll-enabled;
                 x: 0px;
                 y: 0px;
                 width: parent.width;
                 height: 1px;
-                background: #a4a4a4;
+                background: root.high-contrast ? root.hc-border : #a4a4a4;
             }
 
             thumb-ta := TouchArea {
@@ -1043,16 +1054,16 @@ export component CommandList inherits Rectangle {
             y: 0px;
             width: parent.width;
             height: root.arrow-h;
-            background: root.scroll-enabled && up-ta.has-hover ? #e4e4e4 : #fefefe;
+            background: root.high-contrast ? root.hc-face : (root.scroll-enabled && up-ta.has-hover ? #e4e4e4 : #fefefe);
             border-width: 1px;
-            border-color: #a4a4a4;
+            border-color: root.high-contrast ? root.hc-border : #a4a4a4;
 
             Path {
                 x: 5px;
                 y: 6px;
                 width: 7px;
                 height: 5px;
-                fill: root.scroll-enabled ? #404040 : #a0a0a0;
+                fill: root.high-contrast ? root.hc-window-text : (root.scroll-enabled ? #404040 : #a0a0a0);
                 MoveTo { x: 0; y: 5; }
                 LineTo { x: 3.5; y: 0; }
                 LineTo { x: 7; y: 5; }
@@ -1084,16 +1095,16 @@ export component CommandList inherits Rectangle {
             y: parent.height - root.arrow-h;
             width: parent.width;
             height: root.arrow-h;
-            background: root.scroll-enabled && down-ta.has-hover ? #e4e4e4 : #fefefe;
+            background: root.high-contrast ? root.hc-face : (root.scroll-enabled && down-ta.has-hover ? #e4e4e4 : #fefefe);
             border-width: 1px;
-            border-color: #a4a4a4;
+            border-color: root.high-contrast ? root.hc-border : #a4a4a4;
 
             Path {
                 x: 5px;
                 y: 6px;
                 width: 7px;
                 height: 5px;
-                fill: root.scroll-enabled ? #404040 : #a0a0a0;
+                fill: root.high-contrast ? root.hc-window-text : (root.scroll-enabled ? #404040 : #a0a0a0);
                 MoveTo { x: 0; y: 0; }
                 LineTo { x: 3.5; y: 5; }
                 LineTo { x: 7; y: 0; }

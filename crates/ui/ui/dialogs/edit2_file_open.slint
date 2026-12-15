@@ -19,6 +19,23 @@ export component EditFileOpenForm inherits EditDialogBase {
     caption-hc-edge: chrome-caption-hc-edge;
     caption-hc-hover-bg: chrome-caption-hc-hover-bg;
     caption-hc-hover-text: chrome-caption-hc-hover-text;
+    // Windows high-contrast client palette (system colours via Rust).
+    in property <color> chrome-client-hc-face: #000000;
+    in property <color> chrome-client-hc-face-text: #ffffff;
+    in property <color> chrome-client-hc-window: #000000;
+    in property <color> chrome-client-hc-window-text: #ffffff;
+    in property <color> chrome-client-hc-highlight: #ffffff;
+    in property <color> chrome-client-hc-highlight-text: #000000;
+    in property <color> chrome-client-hc-gray-text: #808080;
+    in property <color> chrome-client-hc-border: #ffffff;
+    client-hc-face: chrome-client-hc-face;
+    client-hc-face-text: chrome-client-hc-face-text;
+    client-hc-window: chrome-client-hc-window;
+    client-hc-window-text: chrome-client-hc-window-text;
+    client-hc-highlight: chrome-client-hc-highlight;
+    client-hc-highlight-text: chrome-client-hc-highlight-text;
+    client-hc-gray-text: chrome-client-hc-gray-text;
+    client-hc-border: chrome-client-hc-border;
 
     // EditDialogBase's ok/cancel are not re-exported on the child handle —
     // forward them to child-declared callbacks for the Rust glue.

@@ -88,6 +88,18 @@ export component MainWindow inherits Window {
     in property <color> caption-hc-edge: #ffffff;
     in property <color> caption-hc-hover-bg: #ffffff;
     in property <color> caption-hc-hover-text: #000000;
+    // Windows high-contrast client palette (system colours via
+    // Rust); overrides the hardcoded light client colours on the
+    // body/toolbar/command list. Menus and the palette rail keep
+    // the hardcoded palette under high contrast for now.
+    in property <color> client-hc-face: #000000;
+    in property <color> client-hc-face-text: #ffffff;
+    in property <color> client-hc-window: #000000;
+    in property <color> client-hc-window-text: #ffffff;
+    in property <color> client-hc-highlight: #ffffff;
+    in property <color> client-hc-highlight-text: #000000;
+    in property <color> client-hc-gray-text: #808080;
+    in property <color> client-hc-border: #ffffff;
     private property <bool> cap-press-armed: false;
     callback caption-minimize();
     callback caption-maximize-toggle();
@@ -996,7 +1008,7 @@ export component MainWindow inherits Window {
         }
 
     body := Rectangle {
-        background: #f0f0f0;
+        background: root.caption-high-contrast ? root.client-hc-face : #f0f0f0;
 
         // Click-catcher below `col` (declared first so it sits under
         // every interactive element): presses that land on NON-interactive
@@ -1210,7 +1222,7 @@ export component MainWindow inherits Window {
                 // transparent so this strip gradient shows through (reference
                 // buttons measure the same ~249 as the strip, not a lighter
                 // face).
-                background: @linear-gradient(180deg, #fcfcfc 0%, #f9f9f9 17%, #f9f9f9 67%, #f3f3f3 100%);
+                background: root.caption-high-contrast ? root.client-hc-face : @linear-gradient(180deg, #fcfcfc 0%, #f9f9f9 17%, #f9f9f9 67%, #f3f3f3 100%);
 
                 // RECORD button. Designer Size=120x36 but ToolStripItem
                 // AutoSize re-measures to content: 32px image + "RECORD"
@@ -1221,7 +1233,7 @@ export component MainWindow inherits Window {
                     y: (parent.height - 32px) / 2;
                     width: 96px;
                     height: 32px;
-                    background: rec-touch.has-hover ? #d6d6d6 : transparent;
+                    background: rec-touch.has-hover ? (root.caption-high-contrast ? root.client-hc-highlight : #d6d6d6) : transparent;
 
                     Image {
                         source: @image-url("../../../assets/recorder/Icons/main_btnStartRec.png");
@@ -1234,7 +1246,7 @@ export component MainWindow inherits Window {
                         x: 37px;
                         y: (parent.height - 14px) / 2;
                         text: "RECORD";
-                        color: #000000;
+                        color: root.caption-high-contrast ? (rec-touch.has-hover ? root.client-hc-highlight-text : root.client-hc-face-text) : #000000;
                         font-family: "Segoe UI";
                         font-size: 12px;
                         font-weight: 700;
@@ -1268,7 +1280,7 @@ export component MainWindow inherits Window {
                     y: rec-btn.y;
                     width: 18px;
                     height: 32px;
-                    background: caret-rec-touch.has-hover && root.has-commands ? #d6d6d6 : transparent;
+                    background: caret-rec-touch.has-hover && root.has-commands ? (root.caption-high-contrast ? root.client-hc-highlight : #d6d6d6) : transparent;
 
                     Text {
                         // C# ToolStripDropDownButton arrow: 5x3px,
@@ -1276,7 +1288,7 @@ export component MainWindow inherits Window {
                         x: parent.width - 7px;
                         y: (parent.height - 10px) / 2;
                         text: "▼";
-                        color: root.has-commands ? #404040 : #808080;
+                        color: root.caption-high-contrast ? (root.has-commands ? root.client-hc-face-text : root.client-hc-gray-text) : (root.has-commands ? #404040 : #808080);
                         font-size: 8px;
                     }
                     // recordSpecialToolStripDropDownButton.ToolTipText —
@@ -1327,7 +1339,7 @@ export component MainWindow inherits Window {
                         x: (parent.width - 1px) / 2;
                         width: 1px;
                         height: parent.height;
-                        background: #a0a0a0;
+                        background: root.caption-high-contrast ? root.client-hc-border : #a0a0a0;
                     }
                 }
 
@@ -1338,7 +1350,7 @@ export component MainWindow inherits Window {
                     y: (parent.height - 32px) / 2;
                     width: 73px;
                     height: 32px;
-                    background: play-touch.has-hover && root.has-commands ? #d6d6d6 : transparent;
+                    background: play-touch.has-hover && root.has-commands ? (root.caption-high-contrast ? root.client-hc-highlight : #d6d6d6) : transparent;
 
                     Image {
                         source: @image-url("../../../assets/recorder/Icons/main_playAllToolStripButton7.png");
@@ -1354,7 +1366,7 @@ export component MainWindow inherits Window {
                         x: 37px;
                         y: (parent.height - 14px) / 2;
                         text: "PLAY";
-                        color: root.has-commands ? #000000 : #808080;
+                        color: root.caption-high-contrast ? (root.has-commands ? (play-touch.has-hover ? root.client-hc-highlight-text : root.client-hc-face-text) : root.client-hc-gray-text) : (root.has-commands ? #000000 : #808080);
                         font-family: "Segoe UI";
                         font-size: 12px;
                         font-weight: 700;
@@ -1391,7 +1403,7 @@ export component MainWindow inherits Window {
                     y: play-btn.y;
                     width: 18px;
                     height: 32px;
-                    background: caret-play-touch.has-hover && root.has-commands ? #d6d6d6 : transparent;
+                    background: caret-play-touch.has-hover && root.has-commands ? (root.caption-high-contrast ? root.client-hc-highlight : #d6d6d6) : transparent;
 
                     Text {
                         // C# ToolStripDropDownButton arrow: 5x3px,
@@ -1399,7 +1411,7 @@ export component MainWindow inherits Window {
                         x: parent.width - 7px;
                         y: (parent.height - 10px) / 2;
                         text: "▼";
-                        color: root.has-commands ? #404040 : #808080;
+                        color: root.caption-high-contrast ? (root.has-commands ? root.client-hc-face-text : root.client-hc-gray-text) : (root.has-commands ? #404040 : #808080);
                         font-size: 8px;
                     }
                     // playPartialToolStripDropDownButton2.ToolTipText —
@@ -1448,7 +1460,7 @@ export component MainWindow inherits Window {
                         x: (parent.width - 1px) / 2;
                         width: 1px;
                         height: parent.height;
-                        background: #a0a0a0;
+                        background: root.caption-high-contrast ? root.client-hc-border : #a0a0a0;
                     }
                 }
 
@@ -1459,7 +1471,7 @@ export component MainWindow inherits Window {
                     y: (parent.height - 32px) / 2;
                     width: 79px;
                     height: 32px;
-                    background: settings-touch.has-hover ? #d6d6d6 : transparent;
+                    background: settings-touch.has-hover ? (root.caption-high-contrast ? root.client-hc-highlight : #d6d6d6) : transparent;
 
                     Image {
                         source: @image-url("../../../assets/recorder/Icons/main_toolStripButton8.png");
@@ -1474,7 +1486,7 @@ export component MainWindow inherits Window {
                         text: "Settings";
                         // toolStripButton8 has no Font override — the default
                         // ToolStrip font (~MS Sans Serif 8.25pt ≈ 11px).
-                        color: #000000;
+                        color: root.caption-high-contrast ? (settings-touch.has-hover ? root.client-hc-highlight-text : root.client-hc-face-text) : #000000;
                         font-size: 11px;
                     }
                     // AutoToolTip — the button text is the tooltip.
@@ -1553,7 +1565,7 @@ export component MainWindow inherits Window {
                 // measure ~#f5f5f5 in the top margin strip (an earlier
                 // #ffffff guess came from the 2011 website shot).
                 cmd-inset := Rectangle {
-                    background: #f5f5f5;
+                    background: root.caption-high-contrast ? root.client-hc-face : #f5f5f5;
                     command-list := CommandList {
                         // Reference 0.1.0 pixels: list content begins at x41,
                         // flush against the rail separator — the specified
@@ -1567,6 +1579,13 @@ export component MainWindow inherits Window {
                         // the client bottom edge — bottom Margin renders
                         // ~3px, not the nominal 5 (top stays 5px).
                         height: parent.height - 8px;
+                        high-contrast: root.caption-high-contrast;
+                        hc-face: root.client-hc-face;
+                        hc-window: root.client-hc-window;
+                        hc-window-text: root.client-hc-window-text;
+                        hc-highlight: root.client-hc-highlight;
+                        hc-highlight-text: root.client-hc-highlight-text;
+                        hc-border: root.client-hc-border;
                         rows: root.command-rows;
                         current-index <=> root.command-current-index;
                         has-selection: root.command-has-selection;
