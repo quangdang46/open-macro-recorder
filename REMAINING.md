@@ -89,11 +89,14 @@ evidence from the named platform before it is marked done.
 - Mouse-offsets anchor through pause pinned 2026-12-15 (anchor
   retained, paused movement does not move it); `Recorder::clear()`
   resets the anchor and remains without a UI caller by design.
-- `write_file_atomic` rename-failure fallback; orphan temp files have
-  no startup sweep; hardlink compile output == source and hardlink
-  store/compile atomicity break the link; read-only-directory COPY
-  fallback can still truncate in place on ENOSPC (documented
-  tradeoff).
+- Atomic writes since 2026-12-16: orphan temp files in the config
+  directory are swept at startup (stale foreign tmp only),
+  rename-denied saves fall back to in-place writes, and hard-linked
+  compile output is rejected on Unix. Remaining: orphan tmp in
+  arbitrary user directories is not swept, Windows hardlink identity
+  is not checked, hardlink store/compile atomicity breaks the link,
+  and the read-only-directory COPY fallback can still truncate in
+  place on ENOSPC (documented tradeoff).
 - Launcher typed relative-path persistence; URL starting with `-`
   passed to xdg-open; IME virtual key is `None` on Linux.
 - launchd/cron recurring start date honoured since 2026-12-15
