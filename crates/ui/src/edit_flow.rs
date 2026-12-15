@@ -6415,6 +6415,27 @@ mod tests {
         state.on_marquee_cancelled();
         assert_eq!(state.selection(), &[1]);
         assert_eq!(state.current_index(), Some(1));
+
+        // Additive (Ctrl/Shift) rectangle shrinking back to empty
+        // returns to exactly the snapshot, anchor/current included;
+        // growing again re-unions from that same snapshot.
+        state.on_selection_changed(1, false, false);
+        state.on_marquee_started();
+        state.on_marquee_changed(3, 4, true);
+        assert_eq!(state.selection(), &[1, 3, 4]);
+        assert_eq!(state.current_index(), Some(3));
+        state.on_marquee_changed(-1, -1, true);
+        assert_eq!(state.selection(), &[1]);
+        assert_eq!(state.current_index(), Some(1));
+        state.on_marquee_changed(0, 0, true);
+        assert_eq!(state.selection(), &[0, 1]);
+        state.on_marquee_finished();
+        // After release the snapshot is gone: a stray changed/cancel
+        // event must not resurrect or alter the kept selection.
+        state.on_marquee_changed(2, 4, false);
+        assert_eq!(state.selection(), &[0, 1]);
+        state.on_marquee_cancelled();
+        assert_eq!(state.selection(), &[0, 1]);
     }
 
     #[test]

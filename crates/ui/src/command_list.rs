@@ -645,12 +645,21 @@ pub fn click_selection(
     (selection, index)
 }
 
-/// comctl32 ListView marquee (selection-rectangle) semantics for a drag
+/// ListView marquee (selection-rectangle) semantics for a drag
 /// starting in the empty client area: the rows intersecting the
 /// rectangle (`first..=last`, `-1/-1` when it intersects none) become
-/// the selection; with Ctrl held they are ADDED to the pre-drag
-/// `base` selection instead of replacing it. Returns the new sorted
-/// selection. Out-of-range bounds are clamped to `count`.
+/// the selection; with Ctrl or Shift held at mouse-down (`additive`)
+/// they are ADDED to the pre-drag `base` selection instead of
+/// replacing it. Treating Shift exactly like Ctrl (union, never
+/// toggle or anchor-range) is a deliberate approximation: it keeps
+/// both modifier drags predictable and matches the empty-area click
+/// rule that either modifier preserves the selection, but it is not
+/// pinned against a reference control. The transition is recomputed
+/// from `base` on every rectangle change, so shrinking the rectangle
+/// deselects rows it no longer covers (plain) while `base` rows stay
+/// selected (additive). Returns the new sorted selection. Bounds are
+/// intersected with `0..count`: a rectangle wholly past either end
+/// selects nothing rather than clamping onto the nearest row.
 pub fn marquee_selection(
     base: &[usize],
     first: i32,
@@ -663,10 +672,14 @@ pub fn marquee_selection(
     } else {
         Vec::new()
     };
-    if first >= 0 && last >= first && count > 0 {
-        let lo = (first as usize).min(count - 1);
-        let hi = (last as usize).min(count - 1);
-        selection.extend(lo..=hi);
+    if count > 0 && last >= 0 && last >= first {
+        let lo = first.max(0) as usize;
+        if lo < count {
+            let hi = (last as usize).min(count - 1);
+            if hi >= lo {
+                selection.extend(lo..=hi);
+            }
+        }
     }
     selection.sort_unstable();
     selection.dedup();
@@ -1139,12 +1152,30 @@ mod tests {
         // Plain marquee replaces; empty rectangle selects nothing.
         assert_eq!(marquee_selection(&[0], 2, 4, false, 6), vec![2, 3, 4]);
         assert!(marquee_selection(&[0], -1, -1, false, 6).is_empty());
-        // Ctrl marquee unions with the pre-drag selection (deduped).
+        // Ctrl/Shift marquee unions with the pre-drag selection
+        // (deduped, sorted) — Shift is pinned as additive-union, not
+        // toggle and not an anchor range (see fn doc).
         assert_eq!(marquee_selection(&[0, 3], 2, 4, true, 6), vec![0, 2, 3, 4]);
         assert_eq!(marquee_selection(&[0, 3], -1, -1, true, 6), vec![0, 3]);
-        // Bounds clamp to the row count; empty list stays empty.
+        assert_eq!(marquee_selection(&[3, 0, 3], 3, 3, true, 6), vec![0, 3]);
+        // Recomputing from the same snapshot as the rectangle shrinks
+        // deselects rows it no longer covers; additive keeps `base`.
+        assert_eq!(marquee_selection(&[0], 2, 3, false, 6), vec![2, 3]);
+        assert_eq!(marquee_selection(&[0], 2, 3, true, 6), vec![0, 2, 3]);
+        // Bounds intersect the row range; empty list stays empty.
         assert_eq!(marquee_selection(&[], 4, 99, false, 6), vec![4, 5]);
+        assert_eq!(marquee_selection(&[], -3, 1, false, 6), vec![0, 1]);
         assert!(marquee_selection(&[0], 0, 2, true, 0).is_empty());
+        // A rectangle wholly past either end intersects nothing — it
+        // must not clamp onto the first/last row.
+        assert!(marquee_selection(&[], 6, 9, false, 6).is_empty());
+        assert!(marquee_selection(&[], -9, -6, false, 6).is_empty());
+        assert_eq!(marquee_selection(&[0], 6, 9, true, 6), vec![0]);
+        // Inverted bounds select nothing (additive keeps `base`).
+        assert!(marquee_selection(&[0], 4, 2, false, 6).is_empty());
+        assert_eq!(marquee_selection(&[0], 4, 2, true, 6), vec![0]);
+        // Stale base rows past the current count are dropped.
+        assert_eq!(marquee_selection(&[0, 9], 1, 1, true, 6), vec![0, 1]);
     }
 
     #[test]
