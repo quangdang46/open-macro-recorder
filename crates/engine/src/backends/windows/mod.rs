@@ -252,6 +252,15 @@ fn is_wait_cursor() -> bool {
 /// NOT the literal `"open"`). `Some("runas")` is the only explicit verb
 /// the specified behaviour ever sets (`FileOpenCommand` admin path).
 /// Returns the `HINSTANCE`/error code (`<= 32` is `SE_ERR_*`).
+///
+/// The launched program/document is intentionally detached and is
+/// NOT assigned to the kill-on-close Job Object that guards the
+/// `dotnet` child (see `csharp_runner::assign_to_kill_on_close_job`):
+/// `OPEN FILE` / `OPEN WEBSITE` hand the target to the user to keep
+/// using after playback — and after the recorder exits — exactly
+/// like the specified `Process.Start`. A job here would kill the
+/// user's app (unsaved work included) on normal exit; this API also
+/// returns no process handle that could be assigned.
 fn shell_execute(verb: Option<&str>, file: &str, params: Option<&str>, dir: Option<&str>) -> isize {
     let verb = verb.map(HSTRING::from);
     let file = HSTRING::from(file);
