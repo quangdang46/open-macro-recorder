@@ -90,7 +90,10 @@ evidence from the named platform before it is marked done.
   tradeoff).
 - Launcher typed relative-path persistence; URL starting with `-`
   passed to xdg-open; IME virtual key is `None` on Linux.
-- launchd/cron recurring jobs: first run can miss the start date.
+- launchd/cron recurring start date honoured since 2026-12-15
+  (guard at-or-after FirstRun; launchd hourly phase anchored when
+  the interval divides a day). Real launchd/schtasks firing still
+  needs macOS/Windows verification.
 - Windows: Job Object so `kill -9` does not orphan child processes.
 - JSON store salvage limits: files over 4 MiB, nesting deeper than
   512, JSONC, or two concatenated documents fall back to defaults
