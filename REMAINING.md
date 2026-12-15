@@ -78,9 +78,9 @@ evidence from the named platform before it is marked done.
   exposed there); real toggle/theme verification still pending.
   Text-only font scaling is unsafe with the fixed-pixel layouts
   (audited 2026-12-16); whole-window scaling shipped instead via
-  the `UiScalePercent` setting (50-300, applies next launch, no
-  Settings-dialog control yet, Xvfb/real-desktop scale verification
-  pending).
+  the `UiScalePercent` setting (50-300, applies next launch,
+  Settings > General control since 2026-12-16, Xvfb/real-desktop
+  scale verification pending).
 - Text-field context menu: Delete row, Undo/Paste greying by
   undo-stack/clipboard state, and right-click caret placement are
   blocked on the toolkit exposing delete-selection / can-undo /
