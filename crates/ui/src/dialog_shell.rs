@@ -7253,6 +7253,65 @@ mod tests {
         assert!(misc.contains("field.cut()") && misc.contains("field.paste()"));
     }
 
+    /// Pin the text context menu's enablement matrix and the
+    /// documented API limits behind its remaining gaps. The text
+    /// input exposes no delete-selection, can-undo, can-paste or
+    /// byte-offset-for-position function, and no string substring
+    /// operation, so: the native Delete row cannot be added without
+    /// clobbering the clipboard via cut (or assigning text from
+    /// outside, which clears the undo stack); Undo/Paste cannot be
+    /// greyed by undo-stack/clipboard state (mirroring the stack
+    /// from `edited` callbacks miscounts merged typing items and
+    /// external text assignments); and right-click cannot move the
+    /// caret under the pointer. Until the toolkit exposes those,
+    /// Undo/Paste stay enabled on editable fields (activating Undo
+    /// with an empty stack and Paste with an empty clipboard are
+    /// no-ops) and the matrix below must not regress.
+    #[test]
+    fn text_field_context_menu_enablement_matrix() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let read = |rel: &str| std::fs::read_to_string(ui.join(rel)).unwrap();
+        let base = read("edit_dialog_base.slint");
+
+        // Row order is the native menu order minus Delete (see above).
+        assert!(
+            base.contains("[\"Undo\", \"Cut\", \"Copy\", \"Paste\", \"Select All\"]"),
+            "context menu rows must stay in native order"
+        );
+        // Enablement: Undo/Paste need an editable field, Cut needs a
+        // selection on an editable field, Copy needs a selection
+        // (read-only fields still copy), Select All needs text.
+        for needle in [
+            "if (i == 0) { return !root.read-only; }",
+            "if (i == 1) { return root.has-selection && !root.read-only; }",
+            "if (i == 2) { return root.has-selection; }",
+            "if (i == 3) { return !root.read-only; }",
+            "return root.has-text;",
+        ] {
+            assert!(base.contains(needle), "enablement rule missing: {needle}");
+        }
+        // Every host feeds the menu live selection/read-only/text
+        // state: DlgEdit and EditableCombo in the base file,
+        // WinSpinInt in misc widgets.
+        assert_eq!(
+            base.matches("has-selection: ti.cursor-position-byte-offset")
+                .count(),
+            2,
+            "DlgEdit and EditableCombo must feed live selection state"
+        );
+        let misc = read("dialogs/misc_widgets.slint");
+        assert!(
+            misc.contains("has-selection: field.cursor-position-byte-offset"),
+            "WinSpinInt must feed live selection state"
+        );
+        // The API-limit rationale stays documented at the component
+        // so the missing Delete row is not "fixed" via cut later.
+        assert!(
+            base.contains("Delete would have to clobber the clipboard"),
+            "Delete-row omission rationale must stay documented"
+        );
+    }
+
     /// Hold-to-repeat parity for the controls the native toolkit
     /// auto-repeats while the left button is held: the NumericUpDown
     /// spinner (step on mouse-down, first repeat after 500ms, then
