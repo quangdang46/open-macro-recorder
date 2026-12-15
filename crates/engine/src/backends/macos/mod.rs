@@ -807,7 +807,11 @@ impl PlatformHost for MacosHost {
     }
 
     fn open_url(&self, url: &str) {
-        run_tool("/usr/bin/open", &[url]);
+        // The unchecked form keeps the failure in the log (the
+        // checked form below is what playback/UI report from).
+        if let Err(e) = self.open_url_checked(url) {
+            crate::err_line!("openrecorder: warning: could not open {url}: {e}");
+        }
     }
 
     /// OPEN WEBSITE error surface, like the Windows/Linux arms:
@@ -815,8 +819,16 @@ impl PlatformHost for MacosHost {
     /// playback error, not silent success. The trait default
     /// assumed success, so this arm never reported a failure.
     fn open_url_checked(&self, url: &str) -> Result<(), String> {
+        // A dash-leading target would be parsed by `open` as an
+        // option (its `--` support is unverified on a real Mac —
+        // DOC-20): a real dash-leading file opens via its absolute
+        // path, anything else is rejected with a clear error
+        // instead of reaching the launcher (see
+        // `launcher_url_target`, shared with the Linux arm).
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let target = crate::backends::launcher_url_target(url, &cwd)?;
         let mut cmd = Command::new("/usr/bin/open");
-        cmd.arg(url);
+        cmd.arg(&target);
         match output_with_timeout(cmd, Duration::from_secs(5)) {
             Some(out) if out.status.success() => Ok(()),
             Some(out) => Err(format!("open exited with {}", out.status)),
@@ -844,10 +856,15 @@ impl PlatformHost for MacosHost {
         // file first (see `macro_path`); `open` would otherwise look
         // for a literal backslash-named file.
         let resolved = crate::macro_path::resolve_existing(path);
+        // A dash-leading relative path (`-notes.txt`, even
+        // `--args` itself) absolutises against the cwd so `open`
+        // never parses it as an option; see `launcher_file_target`.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let target = crate::backends::launcher_file_target(&resolved, &cwd);
         // Arguments go after `--args` so they reach the opened
         // application's argv; appended bare, `open` would treat
         // each as another file to open (see `macos_open_file_argv`).
-        cmd.args(crate::backends::macos_open_file_argv(&resolved, arguments));
+        cmd.args(crate::backends::macos_open_file_argv(&target, arguments));
         // cross-platform design `Run` does `WaitForExit(5000)` — a bare `spawn()` drop
         // leaves `open` unreaped (zombie) and skips the bounded wait.
         match output_with_timeout(cmd, Duration::from_secs(5)) {

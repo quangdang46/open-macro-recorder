@@ -171,6 +171,68 @@ pub(crate) fn split_arguments(args: &str) -> Vec<String> {
     out
 }
 
+/// Target for a launcher `OPEN WEBSITE` (`xdg-open` on Linux,
+/// `/usr/bin/open` on macOS): a target starting with `-` would be
+/// parsed by the launcher as an option (`xdg-open` has no `--`
+/// end-of-options support and rejects every `-*` argument as a
+/// syntax error; `open`'s `--` support is unverified, so the same
+/// guard applies there). A dash-leading target that is a real file
+/// relative to `cwd` — `OPEN WEBSITE -notes.txt` — is absolutised
+/// so it still opens; a dash-leading target that is not an
+/// existing file (`-foo`, `--help`) is rejected with a clear error
+/// instead of being handed to the launcher as an option. Every
+/// other target (URLs, ordinary relative paths) passes through
+/// verbatim. Compiled everywhere so it is unit-testable off both
+/// platforms.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+pub(crate) fn launcher_url_target(url: &str, cwd: &std::path::Path) -> Result<String, String> {
+    if !url.starts_with('-') {
+        return Ok(url.to_string());
+    }
+    // Windows-authored `sub\file` spelling, like `macro_path`: the
+    // literal spelling wins when it exists, the `\` -> `/`
+    // translation is used only when that file exists.
+    #[cfg(unix)]
+    let candidate = {
+        let literal = cwd.join(url);
+        if literal.exists() {
+            Some(literal)
+        } else {
+            let translated = cwd.join(url.replace('\\', "/"));
+            translated.exists().then_some(translated)
+        }
+    };
+    #[cfg(not(unix))]
+    let candidate = {
+        let literal = cwd.join(url);
+        literal.exists().then_some(literal)
+    };
+    match candidate {
+        Some(path) => Ok(path.to_string_lossy().into_owned()),
+        None => Err(format!(
+            "cannot open {url:?}: it starts with '-' and is not an existing file, \
+             so the launcher would parse it as an option"
+        )),
+    }
+}
+
+/// Target for a launcher `OPEN FILE` (`/usr/bin/open` on macOS;
+/// the Linux arm absolutises inside `open_file_plan`): a relative
+/// path starting with `-` is absolutised against `cwd` so the
+/// launcher never parses it as an option — an existing `-notes.txt`
+/// opens, a missing one reports as a missing file. Every other
+/// path (absolute, `./-notes.txt`, ordinary relative) passes
+/// through verbatim. Compiled everywhere so it is unit-testable
+/// off-macOS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn launcher_file_target(path: &str, cwd: &std::path::Path) -> String {
+    if path.starts_with('-') {
+        cwd.join(path).to_string_lossy().into_owned()
+    } else {
+        path.to_string()
+    }
+}
+
 /// Argv for macOS `OPEN FILE` (`/usr/bin/open`): the macro's
 /// arguments must follow `--args`, which passes them to the opened
 /// application's `argv`. Without it `open` treats each argument as
@@ -178,8 +240,10 @@ pub(crate) fn split_arguments(args: &str) -> Vec<String> {
 /// open a file literally named `--flag` (silently, since the launch
 /// result is swallowed) and Foo never saw the flag, unlike the
 /// Windows `ShellExecuteW` parameters and the Linux direct-exec
-/// forwarding. Pure and compiled everywhere so it is unit-testable
-/// off-macOS.
+/// forwarding. The caller passes `path` through
+/// [`launcher_file_target`] first, so a dash-leading relative path
+/// never reaches `open` as an option. Pure and compiled everywhere
+/// so it is unit-testable off-macOS.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn macos_open_file_argv(path: &str, arguments: &str) -> Vec<String> {
     let args = split_arguments(arguments);
@@ -231,6 +295,74 @@ mod tests {
             macos_open_file_argv("/tmp/notes.txt", "   "),
             vec!["/tmp/notes.txt"]
         );
+    }
+
+    /// Regression: a dash-leading OPEN WEBSITE / OPEN FILE target
+    /// reached `xdg-open` / `open` verbatim and was parsed as a
+    /// launcher option (`xdg-open: unexpected option '-foo'`).
+    /// Existing dash-leading files absolutise and still open;
+    /// dash-leading URLs that are not files are a clear error;
+    /// ordinary targets are untouched.
+    #[test]
+    fn launcher_targets_never_hand_a_dash_option_to_the_launcher() {
+        let dir =
+            std::env::temp_dir().join(format!("openrecorder-launcher-dash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("-docs")).unwrap();
+        std::fs::write(dir.join("-notes.txt"), "x").unwrap();
+        std::fs::write(dir.join("-docs").join("page.html"), "x").unwrap();
+
+        // Ordinary targets pass through verbatim.
+        assert_eq!(
+            launcher_url_target("https://example.com/-foo", &dir).unwrap(),
+            "https://example.com/-foo"
+        );
+        assert_eq!(launcher_url_target("notes.txt", &dir).unwrap(), "notes.txt");
+        assert_eq!(launcher_url_target("", &dir).unwrap(), "");
+        assert_eq!(launcher_file_target("notes.txt", &dir), "notes.txt");
+        assert_eq!(
+            launcher_file_target("/tmp/-notes.txt", &dir),
+            "/tmp/-notes.txt"
+        );
+        assert_eq!(launcher_file_target("./-notes.txt", &dir), "./-notes.txt");
+
+        // A real dash-leading file opens via its absolute path.
+        assert_eq!(
+            launcher_url_target("-notes.txt", &dir).unwrap(),
+            dir.join("-notes.txt").to_string_lossy()
+        );
+        assert_eq!(
+            launcher_url_target("-docs/page.html", &dir).unwrap(),
+            dir.join("-docs").join("page.html").to_string_lossy()
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            launcher_url_target("-docs\\page.html", &dir).unwrap(),
+            dir.join("-docs").join("page.html").to_string_lossy()
+        );
+
+        // A dash-leading URL that is not an existing file is a
+        // clear error, never a launcher option.
+        for url in ["-foo", "--help", "-missing.txt"] {
+            let err = launcher_url_target(url, &dir).unwrap_err();
+            assert!(err.contains("starts with '-'"), "{url}: {err}");
+        }
+
+        // OPEN FILE absolutises dash-leading relative paths whether
+        // or not they exist, so a missing one reports as missing.
+        assert_eq!(
+            launcher_file_target("-notes.txt", &dir),
+            dir.join("-notes.txt").to_string_lossy()
+        );
+        assert_eq!(
+            launcher_file_target("-missing.txt", &dir),
+            dir.join("-missing.txt").to_string_lossy()
+        );
+        assert_eq!(
+            launcher_file_target("--args", &dir),
+            dir.join("--args").to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

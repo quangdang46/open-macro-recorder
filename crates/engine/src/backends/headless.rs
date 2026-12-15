@@ -226,14 +226,23 @@ impl PlatformHost for HeadlessHost {
     // the launched program is never waited on or killed by us.
     #[cfg(target_os = "linux")]
     fn open_url(&self, url: &str) {
-        let mut cmd = std::process::Command::new("xdg-open");
-        cmd.arg(url);
-        let _ = run_launcher(cmd, std::time::Duration::from_secs(5));
+        // Like `open_file` below: the unchecked form keeps the
+        // failure in the log instead of dropping it entirely.
+        if let Err(e) = self.open_url_checked(url) {
+            crate::err_line!("openrecorder: warning: could not open {url}: {e}");
+        }
     }
     #[cfg(target_os = "linux")]
     fn open_url_checked(&self, url: &str) -> Result<(), String> {
+        // `xdg-open` parses every `-*` argument as an option (it
+        // has no `--` support): a dash-leading target that is a
+        // real file opens via its absolute path, one that is not
+        // is rejected here instead of failing as a launcher syntax
+        // error (see `launcher_url_target`).
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let target = crate::backends::launcher_url_target(url, &cwd)?;
         let mut cmd = std::process::Command::new("xdg-open");
-        cmd.arg(url);
+        cmd.arg(&target);
         run_launcher(cmd, std::time::Duration::from_secs(5))
     }
     #[cfg(target_os = "linux")]
@@ -328,7 +337,10 @@ enum OpenFilePlan {
 /// is taken relative to the working directory. Only a regular file
 /// with an execute bit is run directly — everything else goes to
 /// `xdg-open`, so `OPEN FILE notes.txt` / `OPEN FILE /home/u/docs`
-/// open instead of failing exec silently.
+/// open instead of failing exec silently. Every relative file
+/// target is absolutised against `cwd`, so a dash-leading name
+/// (`-notes.txt`) never reaches `xdg-open`/`pkexec` as an option;
+/// a bare scheme target (`mailto:…`) passes through verbatim.
 #[cfg(target_os = "linux")]
 fn open_file_plan(
     path: &str,
@@ -360,10 +372,41 @@ fn open_file_plan(
     }) {
         // Resolve to the full path: `pkexec` (the admin launch) only
         // accepts an absolute program, and spawning the resolved path
-        // cannot be redirected by a later `PATH` change.
-        return OpenFilePlan::Direct(found);
+        // cannot be redirected by a later `PATH` change. A relative
+        // `PATH` entry (`-bin`, or the empty entry meaning the cwd)
+        // would otherwise hand `pkexec` a dash-leading or bare
+        // program name it parses as an option / cannot resolve.
+        return OpenFilePlan::Direct(if found.is_absolute() {
+            found
+        } else {
+            cwd.join(found)
+        });
     } else {
-        return OpenFilePlan::XdgOpen(p.to_path_buf());
+        // Bare name found nowhere: absolutise against the cwd
+        // instead of handing it to `xdg-open` verbatim — `xdg-open`
+        // parses a dash-leading name (`-missing.txt`) as an option
+        // and fails with a syntax error rather than reporting the
+        // missing file (it has no `--` support), and the elevated
+        // `pkexec xdg-open <target>` argv needs the same guard.
+        // A scheme target (`mailto:…`, the one URL form with no
+        // `/` to take the separator branch above) stays verbatim:
+        // `xdg-open` dispatches it to the scheme handler, while
+        // the absolutised spelling is just a missing file.
+        let is_scheme = path.split_once(':').is_some_and(|(scheme, _)| {
+            !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+                && scheme
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic())
+        });
+        return OpenFilePlan::XdgOpen(if is_scheme {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        });
     };
     let is_desktop_entry = candidate
         .extension()
@@ -1051,6 +1094,97 @@ mod tests {
             OpenFilePlan::Direct(dir.join("./tool.sh"))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: `xdg-open` parses every `-*` argument as an option
+    /// (it has no `--` end-of-options support), so a dash-leading
+    /// relative target must reach it as an absolute path — a real
+    /// `-notes.txt` in the working directory opens, and a missing
+    /// one reports as a missing file instead of a launcher syntax
+    /// error. The same absolutising covers the elevated
+    /// `pkexec xdg-open <target>` argv.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_open_file_plan_absolutizes_dash_leading_relative_targets() {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-open-dash-plan-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("-notes.txt"), "x").unwrap();
+        let tool = dir.join("-tool.sh");
+        std::fs::write(&tool, "x").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_var = std::ffi::OsString::from("/usr/bin:/bin");
+
+        // Existing dash-leading document / program in the cwd.
+        assert_eq!(
+            open_file_plan("-notes.txt", &dir, Some(&path_var)),
+            OpenFilePlan::XdgOpen(dir.join("-notes.txt"))
+        );
+        assert_eq!(
+            open_file_plan("-tool.sh", &dir, Some(&path_var)),
+            OpenFilePlan::Direct(dir.join("-tool.sh"))
+        );
+        // Missing bare names (dash-leading or not) are absolutised
+        // against the cwd instead of being handed to `xdg-open`
+        // verbatim, where `-missing.txt` is a syntax error.
+        assert_eq!(
+            open_file_plan("-missing.txt", &dir, Some(&path_var)),
+            OpenFilePlan::XdgOpen(dir.join("-missing.txt"))
+        );
+        assert_eq!(
+            open_file_plan("missing.txt", &dir, Some(&path_var)),
+            OpenFilePlan::XdgOpen(dir.join("missing.txt"))
+        );
+        // A bare scheme target stays verbatim so `xdg-open` still
+        // dispatches it to the scheme handler.
+        assert_eq!(
+            open_file_plan("mailto:someone@example.com", &dir, Some(&path_var)),
+            OpenFilePlan::XdgOpen(std::path::PathBuf::from("mailto:someone@example.com"))
+        );
+        // The elevated argv carries the absolute target too, so
+        // neither `pkexec` nor `xdg-open` sees an option.
+        let missing = open_file_plan("-missing.txt", &dir, Some(&path_var));
+        assert_eq!(
+            open_file_launch(&missing, "", true),
+            OpenFileLaunch::Elevated(vec![
+                OsString::from("pkexec"),
+                OsString::from("xdg-open"),
+                dir.join("-missing.txt").into_os_string(),
+            ])
+        );
+        assert_eq!(
+            open_file_launch(&missing, "", false),
+            OpenFileLaunch::XdgOpen(vec![
+                OsString::from("xdg-open"),
+                dir.join("-missing.txt").into_os_string(),
+            ])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: OPEN WEBSITE with a dash-leading target that is
+    /// not an existing file (`-foo`, `--help`) used to be passed
+    /// verbatim to `xdg-open`, which parses it as an option and
+    /// fails with a syntax error. The checked form must reject it
+    /// with a clear error without invoking the launcher at all.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_open_url_checked_rejects_dash_target_that_is_not_a_file() {
+        let host = HeadlessHost::new_without_backend_warning();
+        for url in ["-foo", "--help"] {
+            let err = host
+                .open_url_checked(url)
+                .expect_err("dash-leading non-file URL must be rejected");
+            assert!(
+                err.contains("starts with '-'"),
+                "{url}: error must explain the dash target, got: {err}"
+            );
+        }
     }
 
     /// `run_as_admin` elevates through `pkexec` for both programs
