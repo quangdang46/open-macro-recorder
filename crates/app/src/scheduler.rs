@@ -12,8 +12,10 @@
 //! [`ScheduledMacros::apply`] registers the OS-level task:
 //!
 //! - **macOS**: a launchd agent plist under `~/Library/LaunchAgents/`
-//!   (`StartCalendarInterval` for Daily/Weekly/Monthly/OneTime,
-//!   `StartInterval` seconds for Hourly), then `launchctl unload; load`
+//!   (`StartCalendarInterval` for Daily/Weekly/Monthly/OneTime and
+//!   for Hourly intervals that divide the day — anchored at the
+//!   picked time like cron/schtasks — `StartInterval` seconds for
+//!   other Hourly intervals), then `launchctl unload; load`
 //!   — but ONLY when the on-disk plist actually changed: an identical
 //!   registration is left untouched so `unload;load` cannot restart the
 //!   `StartInterval` clock on every app start / scheduled firing
@@ -21,7 +23,10 @@
 //!   entries whose plist is absent, so a user-deleted LaunchAgent is
 //!   not resurrected every launch — matching the reference behaviour,
 //!   which never re-registers at startup (Task Scheduler owns
-//!   persistence). OneTime entries whose picked start has passed are
+//!   persistence). Recurring specs have no start-date field, so the
+//!   plist gates through `/bin/sh` on the picked first-run stamp
+//!   ([`recurring_start_boundary`]) instead of firing at the next
+//!   matching slot before the picked start. OneTime entries whose picked start has passed are
 //!   skipped entirely — re-arming a fired "once" task is the
 //!   w10-registry-equiv re-fire bug.
 //! - **Windows**: `schtasks /create /tn "<file> - Macro" /tr ... /f
@@ -55,7 +60,9 @@
 //!   midnight). Intervals cron cannot express exactly (e.g. every
 //!   7 or 70 minutes, every 5 hours) report
 //!   [`ApplyOutcome::Failed`] rather than silently running at
-//!   the wrong cadence. OneTime lines carry a full-date guard
+//!   the wrong cadence. Recurring lines carry a start-date guard
+//!   (cron fields have no start date, so a future-picked first run
+//!   would otherwise fire at the next matching slot). OneTime lines carry a full-date guard
 //!   (cron has no year field, so an unguarded 2099 pick would fire
 //!   next year) and self-delete after firing
 //!   (`; crontab -l | grep -vE ': <marker>$' | crontab -` — an
@@ -1066,7 +1073,7 @@ impl ScheduledMacros {
 
     /// Linux analogue of [`record_schtasks_marker`]: persist the cron
     /// spec fingerprint after a crontab install that did not report
-    /// failure. The fingerprint is prefixed `cron:` so a home
+    /// failure. The fingerprint is prefixed `cron2:` so a home
     /// directory shared across a dual-boot (same `scheduled.json` +
     /// sidecar, different OS) cannot mistake a schtasks fingerprint
     /// for a cron one.
@@ -1102,11 +1109,15 @@ fn schtasks_spec_key(m: &ScheduledMacro, exe: &str) -> String {
 /// Stable fingerprint of everything the cron block derives from the
 /// entry + exe — same shape as [`schtasks_spec_key`] (the raw entry
 /// fields, so the fingerprint stays stable across launches), prefixed
-/// `cron:` so the shared sidecar map cannot confuse it with a
+/// `cron2:` so the shared sidecar map cannot confuse it with a
 /// schtasks fingerprint on a dual-booted home directory.
 fn cron_spec_key(m: &ScheduledMacro, exe: &str) -> String {
+    // `cron2:` — the recurring start-date guard changed the emitted
+    // block without changing any entry field, so the fingerprint
+    // version bumps or `apply_all` would dedup-skip existing
+    // unguarded blocks forever.
     format!(
-        "cron:{}",
+        "cron2:{}",
         serde_json::to_string(&(exe, m)).unwrap_or_default()
     )
 }
@@ -1354,6 +1365,7 @@ fn cron_command(m: &ScheduledMacro, exe: &str, marker: &str) -> String {
 /// (see [`cron_schedule_exprs_at`] for why the upsert path shares one
 /// computation between fields and guard).
 fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDateTime) -> String {
+    let (hh, mm) = parse_time(&m.time);
     // crontab(5): an unescaped `%` in the command is turned into a
     // newline by cron itself (the rest becomes the command's stdin),
     // regardless of shell quoting — a macro under `100%/` would have
@@ -1373,6 +1385,17 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
             start.hour(),
             start.minute(),
             cron_marker_pattern(marker)
+        )
+    } else if let Some(boundary) = recurring_start_boundary(m, hh, mm) {
+        // Recurring cron fields have no start date: a Daily entry
+        // picked to start next month would otherwise fire tomorrow.
+        // Gate on the full picked stamp (at-or-after, so a late
+        // invocation after suspend still runs); once the boundary
+        // passes the guard is permanently true. The `date` output
+        // is unquoted so the upsert script stays double-quote-free.
+        format!(
+            "[ $(date +\\%Y\\%m\\%d\\%H\\%M) -ge {} ] && {base}",
+            start_stamp(boundary)
         )
     } else {
         base
@@ -1616,6 +1639,38 @@ fn parse_offset_datetime(s: &str) -> Option<NaiveDateTime> {
 /// re-applying `Time`'s hh:mm. The old code did the latter: with
 /// `Time` earlier than now the candidate landed in the past and
 /// `onetime_start` rolled it to now+1min instead of now+5min.
+/// Start boundary for a recurring entry: the picked `FirstRun` date
+/// at the wall-clock `hh:mm` from `Time` (the same split
+/// [`onetime_candidate`] uses). Windows expresses this natively via
+/// schtasks `/sd`+`/st`; cron fields and launchd
+/// `StartCalendarInterval`/`StartInterval` have no start-date field,
+/// so those backends gate the command on this stamp instead —
+/// without it a Daily entry picked to start next month fires
+/// tomorrow. `None` when `FirstRun` is unparseable: there is no
+/// picked boundary (the fallback is now+5min as a whole) and the
+/// schtasks arm clamps `/sd` to today, so no guard either.
+fn recurring_start_boundary(m: &ScheduledMacro, hh: i32, mm: i32) -> Option<NaiveDateTime> {
+    if m.frequency == Frequency::OneTime {
+        return None;
+    }
+    let first = first_run_parsed(m)?;
+    NaiveDate::from_ymd_opt(first.year(), first.month(), first.day())
+        .and_then(|d| d.and_hms_opt(hh.clamp(0, 23) as u32, mm.clamp(0, 59) as u32, 0))
+}
+
+/// `YYYYMMDDHHMM` numeric stamp for shell start-date guards —
+/// lexicographically/numerically ordered like the wall clock.
+fn start_stamp(dt: NaiveDateTime) -> String {
+    format!(
+        "{:04}{:02}{:02}{:02}{:02}",
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute()
+    )
+}
+
 fn onetime_candidate(m: &ScheduledMacro, hh: i32, mm: i32) -> NaiveDateTime {
     let Some(first) = first_run_parsed(m) else {
         return first_run_date(m);
@@ -1819,18 +1874,79 @@ fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
                 ("Minute", start.minute().to_string()),
             ])
         }
-        Frequency::Hourly => format!(
-            "          <key>StartInterval</key><integer>{}</integer>",
-            // Hand-edited scheduled.json can carry negative or huge
-            // intervals; clamp each operand at 0 and do the math in
-            // i64 so a crafted value cannot wrap into a small
-            // StartInterval (596524h wrapped to the 60s floor —
-            // firing every minute instead of effectively never).
-            // The upper clamp keeps the plist integer in the i32
-            // range the other backends' domains assume.
-            (i64::from(m.interval_hours.max(0)) * 3600 + i64::from(m.interval_minutes.max(0)) * 60)
-                .clamp(60, i64::from(i32::MAX))
-        ),
+        Frequency::Hourly => {
+            // Total interval minutes, operands clamped at 0, i64
+            // math so a crafted huge value cannot wrap small.
+            let total = i64::from(m.interval_hours.max(0)) * 60
+                + i64::from(m.interval_minutes.max(0));
+            if (1..=1439).contains(&total) && 1440 % total == 0 {
+                // The interval divides the day, so the firing set
+                // anchored at the picked hh:mm repeats daily
+                // exactly — express it as a StartCalendarInterval
+                // array (launchd fires when ANY dict matches), the
+                // same anchored set the cron backend emits. A bare
+                // StartInterval would anchor the phase at plist
+                // load time instead of the picked start.
+                let (hh, mm) = (i64::from(hh.clamp(0, 23)), i64::from(mm.clamp(0, 59)));
+                let dicts: Vec<String> = if total == 1 {
+                    // Empty dict matches every minute.
+                    vec!["<dict></dict>".to_string()]
+                } else if total < 60 && 60 % total == 0 {
+                    let first = mm % total;
+                    (0..60 / total)
+                        .map(|k| {
+                            format!(
+                                "<dict>\n            <key>Minute</key><integer>{}</integer>\n          </dict>",
+                                first + k * total
+                            )
+                        })
+                        .collect()
+                } else if total % 60 == 0 {
+                    let step = total / 60;
+                    let first = hh % step;
+                    (0..24 / step)
+                        .map(|k| {
+                            format!(
+                                "<dict>\n            <key>Hour</key><integer>{}</integer>\n            <key>Minute</key><integer>{mm}</integer>\n          </dict>",
+                                first + k * step
+                            )
+                        })
+                        .collect()
+                } else {
+                    let start = hh * 60 + mm;
+                    (0..1440 / total)
+                        .map(|k| {
+                            let t = (start + k * total) % 1440;
+                            format!(
+                                "<dict>\n            <key>Hour</key><integer>{}</integer>\n            <key>Minute</key><integer>{}</integer>\n          </dict>",
+                                t / 60,
+                                t % 60
+                            )
+                        })
+                        .collect()
+                };
+                format!(
+                    "          <key>StartCalendarInterval</key><array>\n          {}\n          </array>",
+                    dicts.join("\n          ")
+                )
+            } else {
+                format!(
+                    "          <key>StartInterval</key><integer>{}</integer>",
+                    // Interval does not divide the day (or is the
+                    // degenerate 0/huge crafted case): StartInterval
+                    // keeps the cadence exact; phase is load-anchored.
+                    // Clamp each operand at 0 and do the math in i64
+                    // so a crafted value cannot wrap into a small
+                    // StartInterval (596524h wrapped to the 60s floor
+                    // — firing every minute instead of effectively
+                    // never). The upper clamp keeps the plist integer
+                    // in the i32 range the other backends assume.
+                    (i64::from(m.interval_hours.max(0)) * 3600
+                        + i64::from(m.interval_minutes.max(0)) * 60)
+                        .clamp(60, i64::from(i32::MAX))
+                )
+            }
+        }
         Frequency::Daily => cal(&[("Hour", hh.to_string()), ("Minute", mm.to_string())]),
     }
 }
@@ -1854,12 +1970,32 @@ fn xml_escape(s: &str) -> String {
 /// C# omits them; absent means false). `<string>` element text is
 /// [`xml_escape`]d — see the module docs.
 pub fn launchd_plist(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> String {
+    // Recurring launchd specs have no start-date field (see
+    // [`recurring_start_boundary`]): gate through `/bin/sh` so a
+    // future-picked start is honoured instead of firing at the
+    // next matching slot. `$0`/`$@` are the real exe/file/`/a`/`/c`
+    // argv, `exec`ed unchanged once the boundary passes; before it
+    // the shell exits 0 having done nothing. OneTime carries its
+    // full date in the calendar keys and needs no guard.
+    let guard = match recurring_start_boundary(m, hh, mm) {
+        Some(boundary) => format!(
+            "   <string>/bin/sh</string>\n\
+             \x20   <string>-c</string>\n\
+             \x20   <string>{}</string>\n",
+            xml_escape(&format!(
+                "[ \"$(date +%Y%m%d%H%M)\" -ge {} ] && exec \"$0\" \"$@\"",
+                start_stamp(boundary)
+            ))
+        ),
+        None => String::new(),
+    };
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
          <plist version=\"1.0\"><dict>\n\
          \x20 <key>Label</key><string>{label}</string>\n\
          \x20 <key>ProgramArguments</key><array>\n\
+         {guard}\
          \x20   <string>{exe}</string>\n\
          \x20   <string>{file}</string>\n\
          \x20   <string>/a</string>\n\
@@ -3357,10 +3493,14 @@ mod tests {
              crontab -l 2>/dev/null | grep -vE ': test\\.mcr_u20_-_u20_Macro$' | crontab -; } \
              # openrecorder-onetime: test.mcr_u20_-_u20_Macro"
         );
+        // Recurring entries carry the start-date guard (entry()
+        // picks 2099-06-10 14:30) — cron fields alone would fire
+        // tomorrow.
         let m = entry(Frequency::Daily);
         assert_eq!(
             cron_command(&m, "/usr/local/bin/openrecorder", "x"),
-            "'/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c"
+            "[ $(date +\\%Y\\%m\\%d\\%H\\%M) -ge 209906101430 ] && \
+             '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c"
         );
     }
 
@@ -3388,7 +3528,8 @@ mod tests {
         let m = file_entry("/tmp/100% done/test.mcr", Frequency::Daily);
         assert_eq!(
             cron_command(&m, "/opt/50%/openrecorder", "x"),
-            "'/opt/50\\%/openrecorder' '/tmp/100\\% done/test.mcr' /a /c"
+            "[ $(date +\\%Y\\%m\\%d\\%H\\%M) -ge 209906101430 ] && \
+             '/opt/50\\%/openrecorder' '/tmp/100\\% done/test.mcr' /a /c"
         );
         // A newline in the path would split the crontab entry and
         // inject the remainder as extra lines — refuse instead.
@@ -3629,9 +3770,10 @@ mod tests {
         assert_eq!(calls[0].0, "sh");
         assert!(calls[0].1.contains("crontab"), "{}", calls[0].1);
         assert!(calls[0].1.contains("30 14 * * *"), "{}", calls[0].1);
-        // Marker sidecar recorded with the cron: prefix.
+        // Marker sidecar recorded with the cron2: prefix (v2 =
+        // recurring start-date guard in the emitted block).
         let markers = fs::read_to_string(dir.join("scheduled.applied.json")).unwrap();
-        assert!(markers.contains("cron:"), "{markers}");
+        assert!(markers.contains("cron2:"), "{markers}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4789,6 +4931,112 @@ mod tests {
         assert_eq!(
             schtasks_spec_key(&past, "exe"),
             schtasks_spec_key(&past, "exe")
+        );
+    }
+
+    #[test]
+    fn recurring_future_start_date_is_guarded_on_cron_and_launchd() {
+        // entry() picks a first run on 2099-06-10 at Time 14:30.
+        // Windows honours that boundary via schtasks `/sd`; cron and
+        // launchd recurring specs have no start-date field, so
+        // without a guard a Daily/Weekly/Monthly/Hourly entry fires
+        // at the next matching wall-clock slot — decades before the
+        // picked start. Both backends must gate the command on the
+        // full start stamp instead.
+        for freq in [
+            Frequency::Daily,
+            Frequency::Weekly,
+            Frequency::Monthly,
+            Frequency::Hourly,
+        ] {
+            let m = entry(freq);
+            let cmd = cron_command(&m, "/usr/local/bin/openrecorder", "x");
+            assert!(
+                cmd.starts_with("[ $(date +\\%Y\\%m\\%d\\%H\\%M) -ge 209906101430 ] && "),
+                "{freq:?} cron command lacks start guard: {cmd}"
+            );
+            let plist = launchd_plist(&m, "/usr/local/bin/openrecorder", 14, 30);
+            assert!(
+                plist.contains("<string>/bin/sh</string>"),
+                "{freq:?} plist lacks guard shell: {plist}"
+            );
+            assert!(
+                plist.contains("-ge 209906101430"),
+                "{freq:?} plist lacks start stamp: {plist}"
+            );
+            // The real argv still follows the guard script.
+            assert!(
+                plist.contains("<string>/usr/local/bin/openrecorder</string>"),
+                "{freq:?} plist lost exe argv: {plist}"
+            );
+        }
+        // An unparseable FirstRun has no picked boundary (the
+        // fallback is now+5min as a whole): no guard, matching the
+        // schtasks arm whose `/sd` clamps to today.
+        let mut m = entry(Frequency::Daily);
+        m.first_run = "garbage".into();
+        assert_eq!(
+            cron_command(&m, "/usr/local/bin/openrecorder", "x"),
+            "'/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c"
+        );
+        let plist = launchd_plist(&m, "/usr/local/bin/openrecorder", 14, 30);
+        assert!(!plist.contains("/bin/sh"), "{plist}");
+    }
+
+    #[test]
+    fn plist_hourly_anchors_phase_at_picked_time_when_day_divides() {
+        // Every 2h picked from 14:30 must fire 14:30, 16:30, ...
+        // (even hours at :30), like the cron anchored hour list and
+        // the schtasks StartBoundary phase. A bare StartInterval
+        // instead anchors at plist load time, so the phase drifted
+        // with whenever the app last registered the agent.
+        let mut m = entry(Frequency::Hourly);
+        m.interval_hours = 2;
+        m.interval_minutes = 0;
+        let plist = launchd_plist(&m, "exe", 14, 30);
+        assert!(!plist.contains("StartInterval"), "{plist}");
+        assert!(
+            plist.contains("<key>StartCalendarInterval</key><array>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains(
+                "<key>Hour</key><integer>14</integer>\n            \
+                 <key>Minute</key><integer>30</integer>"
+            ),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<key>Hour</key><integer>0</integer>"),
+            "{plist}"
+        );
+        assert!(
+            !plist.contains("<key>Hour</key><integer>15</integer>"),
+            "{plist}"
+        );
+        // Every 30 minutes from :45 -> Minute 15/45 dicts, no Hour.
+        m.interval_hours = 0;
+        m.interval_minutes = 30;
+        let plist = launchd_plist(&m, "exe", 14, 45);
+        assert!(!plist.contains("StartInterval"), "{plist}");
+        assert!(
+            plist.contains("<key>Minute</key><integer>15</integer>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<key>Minute</key><integer>45</integer>"),
+            "{plist}"
+        );
+        assert!(!plist.contains("<key>Hour</key>"), "{plist}");
+        // An interval that does not divide the day (2h30m) keeps
+        // StartInterval: cadence exact, phase load-anchored — a
+        // calendar array would bunch at midnight.
+        m.interval_hours = 2;
+        m.interval_minutes = 30;
+        let plist = launchd_plist(&m, "exe", 14, 30);
+        assert!(
+            plist.contains("<key>StartInterval</key><integer>9000</integer>"),
+            "{plist}"
         );
     }
 }
