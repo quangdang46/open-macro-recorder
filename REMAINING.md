@@ -132,8 +132,10 @@ evidence from the named platform before it is marked done.
   block by design).
 - Import picker during Replace recording fixed 2026-12-15 (only
   imported rows join the merge base).
-- chown success is unverified (sandbox lacks CAP_CHOWN); macOS xattr
-  handling is compile-checked only.
+- Ownership/xattr/ACL preservation verified on Linux tmpfs
+  2026-12-16 (incl. setuid/setgid re-apply after write); macOS ACL
+  copy via acl_get_file/acl_set_file is compile-checked only, real
+  Finder tags/quarantine/ACL entries still need a Mac.
 
 ## Hard platform limits (documented, not bugs)
 
