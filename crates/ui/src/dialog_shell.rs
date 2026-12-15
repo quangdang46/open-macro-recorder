@@ -258,7 +258,7 @@ pub fn sync_recorder_collection(state: &Rc<RefCell<AppState>>, recorder: &Record
 }
 
 /// Unguarded document→recorder sync for `LoadFile` paths only
-/// (open/import picker, welcome recent, second-instance forward,
+/// (open picker, welcome recent, second-instance forward,
 /// file-watch reload): a load during a Replace recording
 /// repopulates the merge base, and the finish merge appends the
 /// recorded commands after the loaded rows. Every other caller
@@ -271,6 +271,55 @@ pub fn sync_recorder_collection_after_load(
     recorder.with_collection_mut(|c| {
         c.clear();
         for cmd in commands {
+            c.add(cmd);
+        }
+    });
+}
+
+/// Identity snapshot of the document rows, taken before an import so
+/// [`sync_recorder_collection_after_import`] can tell the imported
+/// rows apart from the rows that were already there.
+pub fn document_command_ptrs(
+    state: &Rc<RefCell<AppState>>,
+) -> std::collections::HashSet<usize> {
+    state
+        .borrow()
+        .collection()
+        .commands()
+        .iter()
+        .map(|cmd| Arc::as_ptr(cmd) as *const () as usize)
+        .collect()
+}
+
+/// Document→recorder sync after an import (`LoadFile` with insert).
+/// Unlike an open load, an import inserts INTO the document — and
+/// during a Replace recording the document still holds the
+/// pre-record macro (only the recorder collection was cleared at
+/// start), so the plain after-load sync would copy the old macro
+/// plus the imported rows into the merge base and resurrect it under
+/// the new recording. Only the newly imported rows join the merge
+/// base then; the finish merge appends the recorded commands after
+/// them. Outside a Replace session the document mirrors the merge
+/// base, so the plain after-load sync is correct.
+pub fn sync_recorder_collection_after_import(
+    state: &Rc<RefCell<AppState>>,
+    recorder: &RecorderApp,
+    before: &std::collections::HashSet<usize>,
+) {
+    if recorder.recording_mode() != Some(eng::RecordMergeMode::Replace) {
+        sync_recorder_collection_after_load(state, recorder);
+        return;
+    }
+    let imported: Vec<SharedCommand> = state
+        .borrow()
+        .collection()
+        .commands()
+        .iter()
+        .filter(|cmd| !before.contains(&(Arc::as_ptr(cmd) as *const () as usize)))
+        .cloned()
+        .collect();
+    recorder.with_collection_mut(|c| {
+        for cmd in imported {
             c.add(cmd);
         }
     });
@@ -307,11 +356,22 @@ fn post_edit_dialog(ctx: &ShellCtx) {
     post_dialog_inner(ctx, false);
 }
 
-/// [`post_dialog`] after a `LoadFile` (open/import picker, welcome
+/// [`post_dialog`] after a `LoadFile` (open picker, welcome
 /// recent) — the load repopulates the merge base even mid-Replace
 /// recording, see [`sync_recorder_collection_after_load`].
 fn post_dialog_after_load(ctx: &ShellCtx) {
     post_dialog_inner(ctx, true);
+}
+
+/// [`post_dialog`] after an import — see
+/// [`sync_recorder_collection_after_import`] for why this is not the
+/// plain after-load sync during a Replace recording.
+fn post_dialog_after_import(ctx: &ShellCtx, before: &std::collections::HashSet<usize>) {
+    ctx.recorder.set_dialog_main_hidden(false);
+    sync_recorder_collection_after_import(&ctx.state, &ctx.recorder, before);
+    sync_settings(ctx);
+    ctx.rows_stale.set(true);
+    ctx.refresh.set(true);
 }
 
 fn post_dialog_inner(ctx: &ShellCtx, after_load: bool) {
@@ -4953,9 +5013,13 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
         }
         MenuOutcome::PickImportFile => {
             if let Some(name) = pick_utf8_path(pick_open_file, report_non_utf8_picked_path) {
+                // Snapshot row identities first: if a Replace
+                // recording started while the picker was up, only
+                // the imported rows may join its merge base.
+                let before = document_command_ptrs(&ctx.state);
                 let outcome = ctx.state.borrow_mut().import_file(&name);
                 match outcome {
-                    FileOutcome::Loaded { .. } => post_dialog_after_load(ctx),
+                    FileOutcome::Loaded { .. } => post_dialog_after_import(ctx, &before),
                     FileOutcome::NotFound => ctx.refresh.set(true),
                     FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                         openrecorder_engine::err_line!("openrecorder: cannot import {name}: {e}");
@@ -5961,6 +6025,74 @@ mod tests {
         app.record_stop_from_strip();
         // Only the recorded commands — Replace stayed Replace.
         assert_eq!(app.command_count(), 2);
+    }
+
+    /// Import picker during a Replace recording: the picker does not
+    /// suspend the main hotkeys, so RECORD (Replace) can start while
+    /// it is open. An import inserts into the document, which still
+    /// holds the pre-record macro — the plain after-load sync copied
+    /// old macro + imported rows into the merge base, resurrecting
+    /// the old macro under the new recording. Only the imported rows
+    /// may join the merge base.
+    #[test]
+    fn import_sync_during_replace_recording_keeps_only_imported_rows() {
+        use openrecorder_engine::backends::MockHost;
+        use openrecorder_engine::commands::input::DelayCommand;
+        use openrecorder_engine::host::PlatformHost;
+        use openrecorder_engine::KeyboardEventType;
+        use std::sync::Mutex;
+
+        fn delay(ms: i32) -> SharedCommand {
+            Arc::new(Mutex::new(DelayCommand {
+                pause_in_milliseconds: ms,
+                randomize: false,
+                randomize_milliseconds: 0,
+            }))
+        }
+        let mut host = MockHost::new();
+        host.hotkey_registration_ok = true;
+        host.watch_supported = true;
+        let host: Arc<dyn PlatformHost> = Arc::new(host);
+        let app = RecorderApp::with_host(host, eng::Settings::default());
+
+        // Document + recorder hold the old macro; import picker open.
+        let state = Rc::new(RefCell::new(AppState::new()));
+        state.borrow_mut().collection_mut().add(delay(1));
+        state.borrow_mut().collection_mut().add(delay(2));
+        sync_recorder_collection(&state, &app);
+        assert_eq!(app.command_count(), 2);
+
+        // RECORD hotkey (Replace) + overwrite confirm while the
+        // picker is up: recorder collection cleared, document stale.
+        assert_eq!(
+            app.record_start_replace(),
+            crate::record_play::RecordStartOutcome::AwaitingConfirmation
+        );
+        assert_eq!(
+            app.confirm_record_start(),
+            crate::record_play::RecordStartOutcome::Started
+        );
+        assert_eq!(app.command_count(), 0);
+
+        // Picker returns: import inserts one row into the document
+        // (old macro + imported row), then the import sync runs.
+        let before = document_command_ptrs(&state);
+        state.borrow_mut().collection_mut().add(delay(9));
+        sync_recorder_collection_after_import(&state, &app, &before);
+        assert_eq!(app.command_count(), 1, "old macro resurrected by import");
+
+        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app.record_key_event(0x41, KeyboardEventType::KeyUp);
+        app.record_stop_from_strip();
+        // Imported row + recorded commands — no old macro.
+        assert_eq!(app.command_count(), 3);
+
+        // Control: idle import — plain after-load sync, whole
+        // document lands in the recorder collection.
+        let before = document_command_ptrs(&state);
+        state.borrow_mut().collection_mut().add(delay(10));
+        sync_recorder_collection_after_import(&state, &app, &before);
+        assert_eq!(app.command_count(), 4);
     }
 
     /// Help/About/license audit: external links (Help contents,

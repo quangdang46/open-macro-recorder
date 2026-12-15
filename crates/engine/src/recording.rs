@@ -870,6 +870,12 @@ impl InputRecorder for Recorder {
 
     fn clear(&mut self) {
         self.commands.clear();
+        // The offsets anchor points into the emptied list: reset it
+        // so the next mouse event is a fresh first event (absolute /
+        // relative fallthrough) instead of a delta from a point that
+        // is no longer recorded. Pause/resume deliberately keeps the
+        // anchor — the recorded chain is still intact there.
+        self.mouse.clear();
     }
 
     fn trim_last_key_event(&mut self, settings: &Settings) {
@@ -1109,6 +1115,97 @@ mod tests {
             CoordinatesMode::RelativeToCurrentMousePosition
         );
         assert_eq!((cmd.mouse_x, cmd.mouse_y), (10, 5));
+    }
+
+    /// Offsets mode across pause/resume: the delta anchor is the last
+    /// RECORDED point, retained through pause. Mouse movement while
+    /// paused is not recorded, so the first post-resume event is a
+    /// delta from the pre-pause point — the playback cursor sits at
+    /// that point when the delta applies, so the chain lands on the
+    /// recorded position and stays relative (the point of offsets
+    /// mode) instead of snapping absolute.
+    #[test]
+    fn offsets_anchor_retained_through_pause() {
+        let host = MockHost::new();
+        let settings = Settings {
+            record_mouse_offsets: true,
+            ..Default::default()
+        };
+        let mut rec = Recorder::new();
+        assert!(rec.start(&host));
+        rec.on_mouse_button(
+            100,
+            100,
+            MouseEventCodes::LeftButtonDown,
+            &host,
+            &settings,
+        );
+        rec.pause();
+        // Not recorded while paused; must not move the anchor either.
+        rec.on_mouse_button(
+            999,
+            999,
+            MouseEventCodes::LeftButtonDown,
+            &host,
+            &settings,
+        );
+        rec.resume(&host);
+        rec.on_mouse_button(
+            160,
+            130,
+            MouseEventCodes::LeftButtonDown,
+            &host,
+            &settings,
+        );
+        let lines: Vec<String> = rec
+            .commands()
+            .iter()
+            .map(|c| c.lock().unwrap().to_line())
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("Mouse : 100 : 100 :"), "{lines:?}");
+        assert!(lines[1].starts_with("Mouse : C60 : C30 :"), "{lines:?}");
+    }
+
+    /// `clear()` empties the recorded list while recording continues,
+    /// so the offsets anchor must reset with it: the next event is a
+    /// fresh first event (absolute fallthrough), not a delta from a
+    /// point that is no longer in the list — playback would apply
+    /// that delta from wherever the cursor happens to be.
+    #[test]
+    fn clear_resets_offsets_anchor() {
+        let host = MockHost::new();
+        let settings = Settings {
+            record_mouse_offsets: true,
+            ..Default::default()
+        };
+        let mut rec = Recorder::new();
+        assert!(rec.start(&host));
+        rec.on_mouse_button(
+            100,
+            100,
+            MouseEventCodes::LeftButtonDown,
+            &host,
+            &settings,
+        );
+        rec.on_mouse_button(
+            130,
+            90,
+            MouseEventCodes::LeftButtonDown,
+            &host,
+            &settings,
+        );
+        rec.clear();
+        assert_eq!(rec.command_count(), 0);
+        rec.on_mouse_button(
+            500,
+            500,
+            MouseEventCodes::LeftButtonDown,
+            &host,
+            &settings,
+        );
+        let line = rec.commands()[0].lock().unwrap().to_line();
+        assert!(line.starts_with("Mouse : 500 : 500 :"), "{line}");
     }
 
     #[test]
