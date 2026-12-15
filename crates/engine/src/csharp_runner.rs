@@ -331,6 +331,24 @@ fn die_with_parent(_cmd: &mut Command) {}
 /// [`kill_tree`] still covers the graceful-stop cases. Any failure
 /// here degrades to the previous behaviour (no job), never to a
 /// failed spawn.
+///
+/// This is deliberately the ONLY macro-launched child put in a job
+/// (audited 2026-12-16). It is also the only one playback waits on
+/// and owns: a script the macro is running, whose descendants
+/// inherit the job. Every other macro launch is detached by design
+/// and must stay that way — `OPEN FILE` / `OPEN WEBSITE` go through
+/// `ShellExecuteW` (`backends::windows::shell_execute`), matching
+/// the specified `Process.Start`: the opened program/document is
+/// the user's to keep using, so kill-on-close would terminate it
+/// (unsaved work included) on every normal recorder exit, not just
+/// on a crash; `ShellExecuteW` also returns no process handle to
+/// assign. `CONNECT VPN` (`RasDialDlg`) and `SHUTDOWN`
+/// (`ExitWindowsEx`) spawn no child at all. The remaining spawns in
+/// the tree are short-lived system tools that are waited on with a
+/// timeout (scheduler `schtasks`/`crontab`, `systemctl`/`nmcli`,
+/// `scutil`/`osascript`, `xdg-open`/`open` launchers) or intentional
+/// survivors (elevated relaunch, sibling launcher, Linux clipboard
+/// helper) — none is a macro-owned helper a job should reap.
 #[cfg(windows)]
 fn assign_to_kill_on_close_job(child: &Child) {
     use std::os::windows::io::AsRawHandle as _;
