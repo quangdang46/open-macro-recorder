@@ -124,7 +124,13 @@ impl HotkeyDraft {
     /// path is blank or the file does not exist — the caller keeps the
     /// dialog open and calls `form.focus_path()` like `_tbPath.Focus()`.
     /// On success writes `Macropath`/`KeyCode`/`Modifiers` onto `entry`
-    /// (`IsEnabled` untouched, exactly like C#).
+    /// (`IsEnabled` untouched, exactly like C#). A hand-typed relative
+    /// path is stored absolutized against the cwd that just validated
+    /// it: the entry is persisted and replayed by later processes whose
+    /// cwd depends on how they were launched, so a stored relative
+    /// spelling would silently fail the replay `File.Exists` gate (or
+    /// resolve to a same-named file elsewhere). Already-absolute
+    /// spellings keep their exact form.
     pub fn commit(&self, entry: &mut HotkeyEntry) -> Result<(), &'static str> {
         // Single-line tbPath: strip a pasted CR before the File.Exists
         // check and the store (see `single_line_text`).
@@ -132,7 +138,7 @@ impl HotkeyDraft {
         if !macro_path_valid(&path) {
             return Err(INVALID_PATH_MESSAGE);
         }
-        entry.path = path;
+        entry.path = stored_macro_path(&path);
         entry.vk = self.vk;
         entry.modifier = self.modifier & LAUNCHER_MOD_MASK;
         Ok(())
@@ -154,6 +160,26 @@ impl HotkeyDraft {
 /// stray whitespace fails even when the trimmed name exists.
 pub fn macro_path_valid(path: &str) -> bool {
     !path.trim().is_empty() && Path::new(path).is_file()
+}
+
+/// Spelling persisted for a validated macro path: absolutize a
+/// relative path lexically against the current cwd (no symlink
+/// resolution, so the stored spelling stays the one the user typed,
+/// pinned to this cwd — same approach as `edit_flow`'s
+/// `absolutize_path` for `_strCurrentFile`). Absolute paths keep
+/// their exact form; on absolutize failure or a non-UTF-8 cwd the
+/// raw spelling is kept rather than a lossy one pointing elsewhere.
+fn stored_macro_path(path: &str) -> String {
+    if Path::new(path).is_absolute() {
+        return path.to_string();
+    }
+    match std::path::absolute(path) {
+        Ok(abs) => match abs.to_str() {
+            Some(s) => s.to_string(),
+            None => path.to_string(),
+        },
+        Err(_) => path.to_string(),
+    }
 }
 
 /// `btnBrowse_Click`: `OpenFileDialog.InitialDirectory =
@@ -888,6 +914,43 @@ mod tests {
         assert_eq!(e.modifier, MOD_SHIFT); // Win dropped
         assert!(!e.enabled);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_relative_path_is_stored_absolute() {
+        // A hand-typed relative path validates against THIS process's
+        // cwd on OK, but the entry is persisted (launcher.json /
+        // registry) and replayed by later processes whose cwd depends
+        // on how they were launched (terminal vs autostart vs Run
+        // key) — the stored relative spelling then silently fails
+        // the `File.Exists` replay gate, or worse resolves to a
+        // same-named file elsewhere. Same relative-storage bug class
+        // `edit_flow` absolutizes for `_strCurrentFile`; commit must
+        // pin the path to the cwd that just validated it. An
+        // already-absolute spelling keeps its exact form (covered by
+        // `ok_validation_matches_cs`).
+        let name = format!("orw-launcher-rel-{}.mcr", std::process::id());
+        fs::write(&name, "Keyboard : A : KeyDown\n").unwrap();
+        let mut e = entry();
+        let d = HotkeyDraft {
+            path: format!("./{name}"),
+            vk: 0x59,
+            modifier: MOD_CTRL,
+        };
+        let result = d.commit(&mut e);
+        let stored = e.path.clone();
+        // Clean up before asserting so a failure leaves no litter in
+        // the crate directory (the test cwd).
+        let _ = fs::remove_file(&name);
+        assert_eq!(result, Ok(()));
+        assert!(
+            Path::new(&stored).is_absolute(),
+            "commit stored relative path {stored:?}"
+        );
+        assert_eq!(
+            stored,
+            std::path::absolute(&name).unwrap().to_string_lossy()
+        );
     }
 
     #[test]
