@@ -49,7 +49,9 @@ windows-sys = { workspace = true, features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
-objc2-app-kit.workspace = true
+# NSWorkspace + NSAccessibility for the Increase Contrast check
+# (strips.rs detect_high_contrast_caption_colors).
+objc2-app-kit = { workspace = true, features = ["NSWorkspace", "NSAccessibility"] }
 objc2.workspace = true
 objc2-foundation = "0.3"
 
