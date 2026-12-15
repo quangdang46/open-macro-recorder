@@ -525,6 +525,9 @@ pub fn parse_command_string_auto(text: &str) -> Result<Option<SharedCommand>, Pa
 /// * UTF-16LE/BE **without** a BOM (some editors' "Unicode" save) is
 ///   sniffed from its NUL-byte pattern — `StreamReader` decodes it as
 ///   UTF-8 and every line is unknown, so the macro opens EMPTY.
+/// * UTF-32LE/BE without a BOM is sniffed the same way (three NUL
+///   bytes per unit in macro text); without the rescue it also opens
+///   EMPTY, and a later Save would bake that loss over the only copy.
 /// * A byte that is not valid UTF-8 (a macro hand-edited and saved as
 ///   Windows-1252/ANSI, e.g. `é` = `0xE9` in `TYPE TEXT`) decodes as
 ///   Windows-1252 instead of U+FFFD. Valid UTF-8 spans are kept verbatim,
@@ -532,6 +535,25 @@ pub fn parse_command_string_auto(text: &str) -> Result<Option<SharedCommand>, Pa
 ///   way. Files this app or the reference writes are UTF-8 and never
 ///   reach the fallback.
 pub fn read_text_csharp(path: &str) -> std::io::Result<String> {
+    // A FIFO/device/socket path would block the open/read indefinitely
+    // (no writer, a terminal waiting for input) and the GUI open path
+    // has no cancel once the read starts — fail fast instead. Regular
+    // files and symlinks to them are unaffected; a missing path falls
+    // through to the read so its error stays the OS "not found".
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let kind = meta.file_type();
+            if kind.is_fifo() || kind.is_char_device() || kind.is_block_device() || kind.is_socket()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("not a regular file: {path}"),
+                ));
+            }
+        }
+    }
     let bytes = std::fs::read(path)?;
     Ok(decode_stream_reader(&bytes))
 }
@@ -559,6 +581,9 @@ fn decode_stream_reader(bytes: &[u8]) -> String {
     }
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return decode_utf8_legacy(&bytes[3..]);
+    }
+    if let Some(little_endian) = sniff_utf32_no_bom(bytes) {
+        return decode_utf32(bytes, little_endian);
     }
     if let Some(little_endian) = sniff_utf16_no_bom(bytes) {
         return decode_utf16(bytes, little_endian);
@@ -620,6 +645,56 @@ fn cp1252_char(b: u8) -> char {
         0x9E => '\u{017E}',
         0x9F => '\u{0178}',
         _ => b as char,
+    }
+}
+
+/// Sniff UTF-32 without a BOM from the NUL pattern of its byte quads:
+/// macro keywords/punctuation are ASCII/Latin-1, so in LE text the top
+/// three bytes of most units are `0x00` (BE: the bottom three).
+/// Requires a multiple-of-four length, no U+0000 unit, at least 3/4 of
+/// units matching one direction (the rest may be e.g. astral or
+/// high-BMP characters in TYPE TEXT), a first char a macro could start
+/// with, and either a line break or all-printable text — the same
+/// guards as the UTF-16 sniff, so a UTF-8 file would need 3/4 of its
+/// quads to be three-quarters NUL to false-positive, and such a file
+/// parses to ~nothing as UTF-8 anyway. Returns `Some(little_endian)`.
+fn sniff_utf32_no_bom(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() < 16 || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let quads = bytes.len() / 4;
+    let (mut le, mut be, mut nul) = (0usize, 0usize, 0usize);
+    for q in bytes.as_chunks::<4>().0 {
+        match q {
+            [0, 0, 0, 0] => nul += 1,
+            [_, 0, 0, 0] => le += 1,
+            [0, 0, 0, _] => be += 1,
+            _ => {}
+        }
+    }
+    if nul > 0 {
+        return None;
+    }
+    let little_endian = if le * 4 >= quads * 3 && le > be * 4 {
+        true
+    } else if be * 4 >= quads * 3 && be > le * 4 {
+        false
+    } else {
+        return None;
+    };
+    let text = decode_utf32(bytes, little_endian);
+    let first = text.chars().next()?;
+    if !(first.is_ascii_alphanumeric() || matches!(first, ' ' | '\t' | '\r' | '\n')) {
+        return None;
+    }
+    let has_break = text.contains(['\r', '\n']);
+    let all_printable = text
+        .chars()
+        .all(|c| !c.is_control() || matches!(c, '\t' | '\r' | '\n'));
+    if has_break || all_printable {
+        Some(little_endian)
+    } else {
+        None
     }
 }
 

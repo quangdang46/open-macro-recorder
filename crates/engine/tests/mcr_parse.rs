@@ -234,6 +234,59 @@ fn encoding_matrix_fixtures_decode_and_parse() {
     }
 }
 
+/// UTF-32 without a BOM (some editors' "Unicode (UTF-32)" save with the
+/// BOM stripped) used to decode as NUL-riddled UTF-8 and open EMPTY —
+/// the same data-loss trap the UTF-16 no-BOM sniff rescues. The quad
+/// NUL pattern (three zero bytes per unit) is unambiguous for macro
+/// text, so both endiannesses are rescued; ordinary UTF-8 whose length
+/// happens to be a multiple of four must not be mis-sniffed.
+#[test]
+fn utf32_no_bom_decodes_via_sniff() {
+    let text = "LABEL : start\r\n100 : DELAY\r\n";
+    for little_endian in [true, false] {
+        let bytes: Vec<u8> = text
+            .chars()
+            .flat_map(|c| {
+                if little_endian {
+                    (c as u32).to_le_bytes()
+                } else {
+                    (c as u32).to_be_bytes()
+                }
+            })
+            .collect();
+        let decoded = mcr::decode_csharp_bytes(&bytes);
+        assert_eq!(decoded, text, "little_endian={little_endian}");
+        let cmds = mcr::parse_commands(&decoded).unwrap();
+        assert_eq!(names(&cmds), vec!["LABEL", "DELAY"]);
+    }
+    // Plain ASCII, length a multiple of four: untouched.
+    assert_eq!(mcr::decode_csharp_bytes(b"LABEL : x\r\n"), "LABEL : x\r\n");
+    // Binary quads without the text pattern: not rescued as UTF-32.
+    let binary = [0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+    assert!(!mcr::decode_csharp_bytes(&binary).contains("LABEL"));
+}
+
+/// Opening a FIFO/device as a macro must fail fast with an error, not
+/// block forever waiting for a writer (the GUI open path has no cancel
+/// once the read starts).
+#[cfg(unix)]
+#[test]
+fn read_text_csharp_rejects_fifo_without_blocking() {
+    let dir = std::env::temp_dir().join(format!("omr-fifo-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fifo = dir.join("macro.mcr");
+    let _ = std::fs::remove_file(&fifo);
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let result = mcr::read_text_csharp(fifo.to_str().unwrap());
+    let _ = std::fs::remove_file(&fifo);
+    let err = result.expect_err("FIFO must be rejected, not read");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+}
+
 /// Line-level outcomes for the malformed fixture, one line at a time via
 /// `parse_commands` on single-line input.
 #[test]
