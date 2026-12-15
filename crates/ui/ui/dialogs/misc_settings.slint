@@ -122,6 +122,10 @@ export component SettingsForm inherits DialogWindow {
     in-out property <bool> disable-startup-screen: false;
     in-out property <bool> play-rec-forms-on-right: false;
     in-out property <bool> hide-rec-confirmation: false;
+    // Whole-window accessibility scale (Settings.UiScalePercent,
+    // 50..300); applied at startup, so edits take effect next launch.
+    in-out property <int> ui-scale-percent: 100;
+    in-out property <string> ui-scale-percent-text: "100";
 
     // ---- Recording tab (tabPage1) ---------------------------------------
     in-out property <bool> enable-mouse-rec: false;
@@ -445,6 +449,40 @@ export component SettingsForm inherits DialogWindow {
             width: 300px;
             text: "Disable the recording confirmation";
             checked <=> root.hide-rec-confirmation;
+        }
+        // Interface scale row in the free strip below the last
+        // checkbox (page is 298px tall); declared last on the tab so
+        // Tab order follows the checkboxes.
+        Text {
+            x: 93px;
+            y: 270px;
+            text: "Interface scale:";
+            color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
+        }
+        WinSpinInt {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
+            field-label: "Interface scale percent";
+            x: 180px;
+            y: 267px;
+            width: 60px;
+            value <=> root.ui-scale-percent;
+            text <=> root.ui-scale-percent-text;
+            min-value: 50;
+            max-value: 300;
+        }
+        Text {
+            x: 244px;
+            y: 270px;
+            text: "% (applies on next launch)";
+            color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         }
     }
 
