@@ -204,6 +204,16 @@ export component WinKeyScope inherits FocusScope {
 
 /// the desktop UI Button approximation (75x23 default, UseVisualStyleBackColor).
 export component DlgButton inherits Rectangle {
+    // Windows high-contrast client palette (bound by
+    // EditDialogBase for its OK/Cancel/Test buttons; buttons a
+    // form declares itself keep the hardcoded palette for now).
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in property <string> text: "";
     in property <bool> enabled: true;
     // `FontStyle.Bold` buttons (TrialForm Evaluate, expired-state
@@ -226,15 +236,18 @@ export component DlgButton inherits Rectangle {
     // the flat grey plate the desktop UI draws.
     border-radius: 3px;
     border-width: 1px;
-    border-color: !root.enabled ? #c8c8c8
-        : (root.default-button ? #6d6d6d : #a6a6a6);
-    background: !root.enabled
+    border-color: root.high-contrast ? root.hc-border
+        : (!root.enabled ? #c8c8c8
+        : (root.default-button ? #6d6d6d : #a6a6a6));
+    background: root.high-contrast
+        ? ((ta.pressed || ta.has-hover) && root.enabled ? root.hc-highlight : root.hc-face)
+        : (!root.enabled
         ? #e1e1e1
         : (ta.pressed
             ? @linear-gradient(180deg, #d6d6d6 0%, #c4c4c4 100%)
             : (ta.has-hover
                 ? @linear-gradient(180deg, #f4f9ff 0%, #dce9f7 100%)
-                : @linear-gradient(180deg, #fdfdfd 0%, #f5f5f5 50%, #ededed 100%)));
+                : @linear-gradient(180deg, #fdfdfd 0%, #f5f5f5 50%, #ededed 100%))));
 
     // the desktop UI keyboard focus: the scope is the Tab stop, Space clicks,
     // and the dotted focus rectangle shows while it has focus.
@@ -256,7 +269,10 @@ export component DlgButton inherits Rectangle {
             height: 100%;
             text: root.text;
             // Disabled button text is SystemColors.GrayText.
-            color: root.enabled ? #000000 : #6d6d6d;
+            color: root.high-contrast
+                ? (!root.enabled ? root.hc-gray-text
+                    : ((ta.pressed || ta.has-hover) ? root.hc-highlight-text : root.hc-face-text))
+                : (root.enabled ? #000000 : #6d6d6d);
             horizontal-alignment: center;
             vertical-alignment: center;
             font-size: 11px;
@@ -1890,7 +1906,7 @@ export component EditDialogBase inherits DialogWindow {
     max-height: 407px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
-    background: #f0f0f0;
+    background: root.caption-high-contrast ? root.client-hc-face : #f0f0f0;
     title: "Edit selected command";
 
     // lblTitle.Text — every subclass overrides with the verbatim string.
@@ -1916,7 +1932,7 @@ export component EditDialogBase inherits DialogWindow {
         x: 12px;
         y: 9px;
         text: root.title-text;
-        color: #000000;
+        color: root.caption-high-contrast ? root.client-hc-face-text : #000000;
     }
 
     // lblHelp (BaseEditIfForm): underlined HotTrack label in the desktop UI.
@@ -1970,6 +1986,13 @@ export component EditDialogBase inherits DialogWindow {
         cancel => { root.cancel(); }
 
         btnOk := DlgButton {
+            high-contrast: root.caption-high-contrast;
+            hc-face: root.client-hc-face;
+            hc-face-text: root.client-hc-face-text;
+            hc-highlight: root.client-hc-highlight;
+            hc-highlight-text: root.client-hc-highlight-text;
+            hc-gray-text: root.client-hc-gray-text;
+            hc-border: root.client-hc-border;
             x: 336px;
             y: 340px;
             width: 75px;
@@ -1982,6 +2005,13 @@ export component EditDialogBase inherits DialogWindow {
         }
 
         btnCancel := DlgButton {
+            high-contrast: root.caption-high-contrast;
+            hc-face: root.client-hc-face;
+            hc-face-text: root.client-hc-face-text;
+            hc-highlight: root.client-hc-highlight;
+            hc-highlight-text: root.client-hc-highlight-text;
+            hc-gray-text: root.client-hc-gray-text;
+            hc-border: root.client-hc-border;
             x: 417px;
             y: 340px;
             width: 75px;
@@ -1995,6 +2025,13 @@ export component EditDialogBase inherits DialogWindow {
         // keeps it hidden, unfocusable and unclickable for non-IF
         // dialogs — Slint skips invisible items in Tab traversal.
         btnTest := DlgButton {
+            high-contrast: root.caption-high-contrast;
+            hc-face: root.client-hc-face;
+            hc-face-text: root.client-hc-face-text;
+            hc-highlight: root.client-hc-highlight;
+            hc-highlight-text: root.client-hc-highlight-text;
+            hc-gray-text: root.client-hc-gray-text;
+            hc-border: root.client-hc-border;
             visible: root.show-if-chrome;
             x: 12px;
             y: 340px;

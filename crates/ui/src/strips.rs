@@ -39,10 +39,19 @@ pub struct CaptionColors {
     pub hover_text: [u8; 3],
 }
 
+/// Win32 `COLORREF` (0x00BBGGRR) to an RGB triple.
+fn colorref_rgb(colorref: u32) -> [u8; 3] {
+    [
+        (colorref & 0xff) as u8,
+        ((colorref >> 8) & 0xff) as u8,
+        ((colorref >> 16) & 0xff) as u8,
+    ]
+}
+
 impl CaptionColors {
-    /// Map Win32 `COLORREF` system colours (0x00BBGGRR) onto the
-    /// caption palette: active-caption face/text for the bar,
-    /// active border for its bottom edge, highlight pair for
+    /// Map Win32 `COLORREF` system colours onto the caption
+    /// palette: active-caption face/text for the bar, active
+    /// border for its bottom edge, highlight pair for
     /// caption-button hover (including close — high-contrast
     /// themes do not keep the red close hover).
     fn from_sys_colors(
@@ -52,31 +61,79 @@ impl CaptionColors {
         highlight: u32,
         highlight_text: u32,
     ) -> Self {
-        fn rgb(colorref: u32) -> [u8; 3] {
-            [
-                (colorref & 0xff) as u8,
-                ((colorref >> 8) & 0xff) as u8,
-                ((colorref >> 16) & 0xff) as u8,
-            ]
-        }
         Self {
-            bg: rgb(active_caption),
-            text: rgb(caption_text),
-            edge: rgb(active_border),
-            hover_bg: rgb(highlight),
-            hover_text: rgb(highlight_text),
+            bg: colorref_rgb(active_caption),
+            text: colorref_rgb(caption_text),
+            edge: colorref_rgb(active_border),
+            hover_bg: colorref_rgb(highlight),
+            hover_text: colorref_rgb(highlight_text),
         }
     }
 }
 
-/// One snapshot of the system appearance the caption follows:
+/// Client-area colours from the operating system while a
+/// high-contrast theme is active (Windows `GetSysColor`). The
+/// client area is custom-drawn with a hardcoded light palette
+/// (dialog face, white lists, blue selection), which a
+/// high-contrast theme would otherwise leave unreadable against
+/// the recoloured native windows around it. Only the main
+/// surfaces consume these so far (main window + command list,
+/// launcher list, dialog client background/title/buttons);
+/// menus, the palette rail and per-form label/widget colours
+/// still use the hardcoded palette under high contrast.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ClientColors {
+    /// Dialog/toolbar face (`COLOR_BTNFACE`).
+    pub face: [u8; 3],
+    /// Text on the face (`COLOR_BTNTEXT`).
+    pub face_text: [u8; 3],
+    /// List/text-field background (`COLOR_WINDOW`).
+    pub window: [u8; 3],
+    /// Text on the window background (`COLOR_WINDOWTEXT`).
+    pub window_text: [u8; 3],
+    /// Selection background (`COLOR_HIGHLIGHT`).
+    pub highlight: [u8; 3],
+    /// Selected text (`COLOR_HIGHLIGHTTEXT`).
+    pub highlight_text: [u8; 3],
+    /// Disabled text (`COLOR_GRAYTEXT`).
+    pub gray_text: [u8; 3],
+    /// Control/list borders and grid lines (`COLOR_WINDOWFRAME`).
+    pub border: [u8; 3],
+}
+
+impl ClientColors {
+    /// Map Win32 `COLORREF` system colours onto the client
+    /// palette, in field order: button face/text, window
+    /// background/text, highlight pair, gray text, window frame.
+    fn from_sys_colors(sys: [u32; 8]) -> Self {
+        Self {
+            face: colorref_rgb(sys[0]),
+            face_text: colorref_rgb(sys[1]),
+            window: colorref_rgb(sys[2]),
+            window_text: colorref_rgb(sys[3]),
+            highlight: colorref_rgb(sys[4]),
+            highlight_text: colorref_rgb(sys[5]),
+            gray_text: colorref_rgb(sys[6]),
+            border: colorref_rgb(sys[7]),
+        }
+    }
+}
+
+/// Caption + client palettes of an active high-contrast theme.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HighContrastColors {
+    pub caption: CaptionColors,
+    pub client: ClientColors,
+}
+
+/// One snapshot of the system appearance the chrome follows:
 /// dark-mode flag plus, when a high-contrast theme is active, the
-/// system caption palette that overrides the hardcoded light/dark
-/// caption colours.
+/// system caption/client palettes that override the hardcoded
+/// light/dark caption and light client colours.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ChromeTheme {
     pub dark: bool,
-    pub high_contrast: Option<CaptionColors>,
+    pub high_contrast: Option<HighContrastColors>,
 }
 
 impl ChromeTheme {
@@ -315,15 +372,35 @@ macro_rules! apply_chrome_theme {
         $form.set_chrome_dark(theme.dark);
         $form.set_chrome_high_contrast(theme.high_contrast.is_some());
         if let Some(colors) = theme.high_contrast {
-            $form.set_chrome_caption_hc_bg($crate::strips::caption_slint_color(colors.bg));
-            $form.set_chrome_caption_hc_text($crate::strips::caption_slint_color(colors.text));
-            $form.set_chrome_caption_hc_edge($crate::strips::caption_slint_color(colors.edge));
+            let caption = colors.caption;
+            $form.set_chrome_caption_hc_bg($crate::strips::caption_slint_color(caption.bg));
+            $form.set_chrome_caption_hc_text($crate::strips::caption_slint_color(caption.text));
+            $form.set_chrome_caption_hc_edge($crate::strips::caption_slint_color(caption.edge));
             $form.set_chrome_caption_hc_hover_bg($crate::strips::caption_slint_color(
-                colors.hover_bg,
+                caption.hover_bg,
             ));
             $form.set_chrome_caption_hc_hover_text($crate::strips::caption_slint_color(
-                colors.hover_text,
+                caption.hover_text,
             ));
+            let client = colors.client;
+            $form.set_chrome_client_hc_face($crate::strips::caption_slint_color(client.face));
+            $form.set_chrome_client_hc_face_text($crate::strips::caption_slint_color(
+                client.face_text,
+            ));
+            $form.set_chrome_client_hc_window($crate::strips::caption_slint_color(client.window));
+            $form.set_chrome_client_hc_window_text($crate::strips::caption_slint_color(
+                client.window_text,
+            ));
+            $form.set_chrome_client_hc_highlight($crate::strips::caption_slint_color(
+                client.highlight,
+            ));
+            $form.set_chrome_client_hc_highlight_text($crate::strips::caption_slint_color(
+                client.highlight_text,
+            ));
+            $form.set_chrome_client_hc_gray_text($crate::strips::caption_slint_color(
+                client.gray_text,
+            ));
+            $form.set_chrome_client_hc_border($crate::strips::caption_slint_color(client.border));
         }
     }};
 }
@@ -336,22 +413,23 @@ pub fn caption_slint_color(rgb: [u8; 3]) -> slint::Color {
 fn detect_chrome_theme() -> ChromeTheme {
     ChromeTheme {
         dark: detect_dark_mode_inner(),
-        high_contrast: detect_high_contrast_caption_colors(),
+        high_contrast: detect_high_contrast_colors(),
     }
 }
 
-/// Windows high-contrast caption palette, when a high-contrast
-/// theme is active. `SPI_GETHIGHCONTRAST` reports the flag;
-/// `GetSysColor` supplies the theme's caption/highlight colours
-/// so the custom caption matches the native captions around it.
-/// Other platforms have no equivalent system caption palette to
-/// mirror here (macOS Increase Contrast and Linux high-contrast
-/// GTK themes remain unaudited residuals).
+/// Windows high-contrast caption/client palettes, when a
+/// high-contrast theme is active. `SPI_GETHIGHCONTRAST` reports
+/// the flag; `GetSysColor` supplies the theme's colours so the
+/// custom caption and client surfaces match the native windows
+/// around them. Other platforms have no equivalent system
+/// palette to mirror here (macOS Increase Contrast and Linux
+/// high-contrast GTK themes remain unaudited residuals).
 #[cfg(windows)]
-fn detect_high_contrast_caption_colors() -> Option<CaptionColors> {
+fn detect_high_contrast_colors() -> Option<HighContrastColors> {
     use windows_sys::Win32::Graphics::Gdi::{
-        GetSysColor, COLOR_ACTIVEBORDER, COLOR_ACTIVECAPTION, COLOR_CAPTIONTEXT, COLOR_HIGHLIGHT,
-        COLOR_HIGHLIGHTTEXT,
+        GetSysColor, COLOR_ACTIVEBORDER, COLOR_ACTIVECAPTION, COLOR_BTNFACE, COLOR_BTNTEXT,
+        COLOR_CAPTIONTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
+        COLOR_WINDOWFRAME, COLOR_WINDOWTEXT,
     };
     use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST};
@@ -377,17 +455,30 @@ fn detect_high_contrast_caption_colors() -> Option<CaptionColors> {
     }
     // SAFETY: GetSysColor takes a plain index and returns a
     // COLORREF; no preconditions.
-    Some(CaptionColors::from_sys_colors(
-        unsafe { GetSysColor(COLOR_ACTIVECAPTION) },
-        unsafe { GetSysColor(COLOR_CAPTIONTEXT) },
-        unsafe { GetSysColor(COLOR_ACTIVEBORDER) },
-        unsafe { GetSysColor(COLOR_HIGHLIGHT) },
-        unsafe { GetSysColor(COLOR_HIGHLIGHTTEXT) },
-    ))
+    let sys = |index| unsafe { GetSysColor(index) };
+    Some(HighContrastColors {
+        caption: CaptionColors::from_sys_colors(
+            sys(COLOR_ACTIVECAPTION),
+            sys(COLOR_CAPTIONTEXT),
+            sys(COLOR_ACTIVEBORDER),
+            sys(COLOR_HIGHLIGHT),
+            sys(COLOR_HIGHLIGHTTEXT),
+        ),
+        client: ClientColors::from_sys_colors([
+            sys(COLOR_BTNFACE),
+            sys(COLOR_BTNTEXT),
+            sys(COLOR_WINDOW),
+            sys(COLOR_WINDOWTEXT),
+            sys(COLOR_HIGHLIGHT),
+            sys(COLOR_HIGHLIGHTTEXT),
+            sys(COLOR_GRAYTEXT),
+            sys(COLOR_WINDOWFRAME),
+        ]),
+    })
 }
 
 #[cfg(not(windows))]
-fn detect_high_contrast_caption_colors() -> Option<CaptionColors> {
+fn detect_high_contrast_colors() -> Option<HighContrastColors> {
     None
 }
 
@@ -3283,6 +3374,32 @@ mod tests {
     }
 
     #[test]
+    fn client_colors_map_sys_color_order() {
+        // Field order is button face/text, window background/text,
+        // highlight pair, gray text, window frame — a swapped pair
+        // would paint e.g. selected text in the highlight colour.
+        // Distinct COLORREFs (0x00BBGGRR) pin every slot.
+        let colors = ClientColors::from_sys_colors([
+            0x0000_0000, // face: black
+            0x00FF_FFFF, // face text: white
+            0x0000_00FF, // window: red
+            0x0000_FF00, // window text: green
+            0x00FF_0000, // highlight: blue
+            0x0000_FFFF, // highlight text: yellow
+            0x0080_8080, // gray text
+            0x00FF_FF00, // border: cyan
+        ]);
+        assert_eq!(colors.face, [0, 0, 0]);
+        assert_eq!(colors.face_text, [255, 255, 255]);
+        assert_eq!(colors.window, [255, 0, 0]);
+        assert_eq!(colors.window_text, [0, 255, 0]);
+        assert_eq!(colors.highlight, [0, 0, 255]);
+        assert_eq!(colors.highlight_text, [255, 255, 0]);
+        assert_eq!(colors.gray_text, [128, 128, 128]);
+        assert_eq!(colors.border, [0, 255, 255]);
+    }
+
+    #[test]
     fn high_contrast_flip_pushes_palette_to_open_dialogs() {
         // Toggling a Windows high-contrast theme mid-session must
         // push the system caption palette into open dialogs (and
@@ -3290,13 +3407,25 @@ mod tests {
         // the dark flag itself never changes on Windows.
         let hc = ChromeTheme {
             dark: false,
-            high_contrast: Some(CaptionColors::from_sys_colors(
-                0,
-                0x00FF_FFFF,
-                0x00FF_FFFF,
-                0x00FF_FF00,
-                0,
-            )),
+            high_contrast: Some(HighContrastColors {
+                caption: CaptionColors::from_sys_colors(
+                    0,
+                    0x00FF_FFFF,
+                    0x00FF_FFFF,
+                    0x00FF_FF00,
+                    0,
+                ),
+                client: ClientColors::from_sys_colors([
+                    0,
+                    0x00FF_FFFF,
+                    0,
+                    0x00FF_FFFF,
+                    0x00FF_FF00,
+                    0,
+                    0x0080_8080,
+                    0x00FF_FFFF,
+                ]),
+            }),
         };
         let t0 = std::time::Instant::now();
         let mut state = ChromeDarkState {

@@ -299,11 +299,21 @@ fn apply_main_caption_theme(window: &ui::MainWindow, theme: ui::strips::ChromeTh
     window.set_dark_chrome(theme.dark);
     window.set_caption_high_contrast(theme.high_contrast.is_some());
     if let Some(colors) = theme.high_contrast {
-        window.set_caption_hc_bg(ui::strips::caption_slint_color(colors.bg));
-        window.set_caption_hc_text(ui::strips::caption_slint_color(colors.text));
-        window.set_caption_hc_edge(ui::strips::caption_slint_color(colors.edge));
-        window.set_caption_hc_hover_bg(ui::strips::caption_slint_color(colors.hover_bg));
-        window.set_caption_hc_hover_text(ui::strips::caption_slint_color(colors.hover_text));
+        let caption = colors.caption;
+        window.set_caption_hc_bg(ui::strips::caption_slint_color(caption.bg));
+        window.set_caption_hc_text(ui::strips::caption_slint_color(caption.text));
+        window.set_caption_hc_edge(ui::strips::caption_slint_color(caption.edge));
+        window.set_caption_hc_hover_bg(ui::strips::caption_slint_color(caption.hover_bg));
+        window.set_caption_hc_hover_text(ui::strips::caption_slint_color(caption.hover_text));
+        let client = colors.client;
+        window.set_client_hc_face(ui::strips::caption_slint_color(client.face));
+        window.set_client_hc_face_text(ui::strips::caption_slint_color(client.face_text));
+        window.set_client_hc_window(ui::strips::caption_slint_color(client.window));
+        window.set_client_hc_window_text(ui::strips::caption_slint_color(client.window_text));
+        window.set_client_hc_highlight(ui::strips::caption_slint_color(client.highlight));
+        window.set_client_hc_highlight_text(ui::strips::caption_slint_color(client.highlight_text));
+        window.set_client_hc_gray_text(ui::strips::caption_slint_color(client.gray_text));
+        window.set_client_hc_border(ui::strips::caption_slint_color(client.border));
     }
 }
 

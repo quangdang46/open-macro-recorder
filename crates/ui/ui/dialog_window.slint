@@ -52,6 +52,20 @@ export component DialogWindow inherits Window {
     in property <color> caption-hc-edge: #ffffff;
     in property <color> caption-hc-hover-bg: #ffffff;
     in property <color> caption-hc-hover-text: #000000;
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded by each form like the caption palette).
+    // Only the client background consumes it here; title/buttons
+    // in EditDialogBase and the main/launcher lists read their
+    // own copies. Per-form label/widget colours remain hardcoded
+    // under high contrast for now.
+    in property <color> client-hc-face: #000000;
+    in property <color> client-hc-face-text: #ffffff;
+    in property <color> client-hc-window: #000000;
+    in property <color> client-hc-window-text: #ffffff;
+    in property <color> client-hc-highlight: #ffffff;
+    in property <color> client-hc-highlight-text: #000000;
+    in property <color> client-hc-gray-text: #808080;
+    in property <color> client-hc-border: #ffffff;
 
     // NOTE: `y: 0px` is required — without an explicit y Slint's
     // Window child layout vertically centers the caption inside the
@@ -82,6 +96,10 @@ export component DialogWindow inherits Window {
         y: root.caption-height;
         width: 100%;
         height: parent.height - root.caption-height;
+        // High contrast: paint the client face from the system
+        // palette, covering the form's hardcoded light window
+        // background. Transparent otherwise (unchanged).
+        background: root.caption-high-contrast ? root.client-hc-face : transparent;
 
         @children
     }
