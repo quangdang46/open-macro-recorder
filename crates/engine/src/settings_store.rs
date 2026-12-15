@@ -1106,6 +1106,57 @@ fn copy_file_attributes_unix(old: &Path, tmp: &Path) {
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     copy_xattrs(old, tmp);
+    #[cfg(target_os = "macos")]
+    copy_macos_acl(old, tmp);
+}
+
+/// Copy the macOS ACL from `old` to `tmp`. Unlike Linux, where the
+/// POSIX ACL rides in the `system.posix_acl_access` xattr copied
+/// above, a macOS ACL is not returned by `listxattr` at all, so the
+/// xattr pass alone silently dropped every ACL entry (a grant to
+/// another user, a deny entry) on each atomic save. Best-effort like
+/// the rest: no ACL on `old` is the common case and stays silent.
+/// Compile-checked only on this VM — real-macOS verification is
+/// still outstanding.
+#[cfg(target_os = "macos")]
+fn copy_macos_acl(old: &Path, tmp: &Path) {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::os::unix::ffi::OsStrExt;
+    // Darwin <sys/acl.h>: the only ACL type for files. The libc
+    // crate does not bind these, so declare them directly.
+    const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+    extern "C" {
+        fn acl_get_file(path: *const c_char, acl_type: c_int) -> *mut c_void;
+        fn acl_set_file(path: *const c_char, acl_type: c_int, acl: *mut c_void) -> c_int;
+        fn acl_free(obj: *mut c_void) -> c_int;
+    }
+    let (Ok(cold), Ok(ctmp)) = (
+        CString::new(old.as_os_str().as_bytes()),
+        CString::new(tmp.as_os_str().as_bytes()),
+    ) else {
+        return;
+    };
+    let acl = unsafe { acl_get_file(cold.as_ptr(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let err = io::Error::last_os_error();
+        // ENOENT is how a file with no ACL reports; anything else is
+        // a real read failure worth one warning line.
+        if err.raw_os_error() != Some(libc::ENOENT) {
+            crate::err_line!(
+                "warning: could not read ACL of {} on save: {err}",
+                old.display()
+            );
+        }
+        return;
+    }
+    if unsafe { acl_set_file(ctmp.as_ptr(), ACL_TYPE_EXTENDED, acl) } != 0 {
+        crate::err_line!(
+            "warning: could not preserve ACL of {} on save: {}",
+            old.display(),
+            io::Error::last_os_error()
+        );
+    }
+    unsafe { acl_free(acl) };
 }
 
 #[cfg(unix)]
@@ -1154,6 +1205,16 @@ fn copy_xattrs(old: &Path, tmp: &Path) {
             || name.starts_with(b"system."))
             && name != b"system.posix_acl_access"
             && name != b"system.posix_acl_default"
+        {
+            continue;
+        }
+        // Kernel/SIP-owned macOS attributes: present on many files,
+        // never settable by an app, so attempting them would log a
+        // spurious preservation warning on every save.
+        #[cfg(target_os = "macos")]
+        if name == b"com.apple.provenance"
+            || name == b"com.apple.macl"
+            || name == b"com.apple.rootless"
         {
             continue;
         }
@@ -1554,6 +1615,15 @@ fn write_file_atomic_core(
     if write_result.is_err() {
         let _ = fs::remove_file(&tmp);
         write_result?;
+    }
+    if let Some(md) = &existing {
+        // Writing the content clears setuid/setgid bits the
+        // attribute copy restored above (the kernel strips them on
+        // write by a non-owner), so re-apply the existing mode once
+        // the bytes are durable and before the rename lands it.
+        let _ = fs::set_permissions(&tmp, md.permissions());
+    } else if let Some(permissions) = fresh_permissions {
+        let _ = fs::set_permissions(&tmp, permissions.clone());
     }
     match rename_tmp(&tmp, &effective) {
         Ok(()) => {
@@ -3751,6 +3821,14 @@ mod tests {
         let mcr = dir.join("tagged.mcr");
         fs::write(&mcr, "old").unwrap();
         set_attr(&mcr, NAME, b"keep-me");
+        // Binary and empty values must round-trip byte-for-byte too
+        // (the size-then-fill copy must not stop at a NUL or drop a
+        // zero-length attribute).
+        #[cfg(target_os = "linux")]
+        {
+            set_attr(&mcr, "user.openrecorder_test_binary", b"\x00\xff\x01");
+            set_attr(&mcr, "user.openrecorder_test_empty", b"");
+        }
         #[cfg(target_os = "linux")]
         {
             // POSIX ACL granting uid 1000 read, in the kernel's
@@ -3774,6 +3852,27 @@ mod tests {
         // unprivileged path logs and keeps the saver's ownership.
         let cmcr = cstr(&mcr);
         let chowned = unsafe { libc::chown(cmcr.as_ptr(), 1000, 1000) } == 0;
+        #[cfg(target_os = "linux")]
+        {
+            // Setgid must survive too: the chown onto the tmp clears
+            // it, so this pins the mode-restore after chown (and the
+            // ACL copy, whose mask rewrites the group bits, must not
+            // clear it either). chmod last: the setup chown above
+            // would clear setgid on the source itself, and chmod
+            // after setting the ACL keeps the mask equal to the
+            // group bits asserted below.
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&mcr, fs::Permissions::from_mode(0o2755)).unwrap();
+        }
+        // Pin preservation of the exact pre-save mode: writing the
+        // new content into the tmp clears setuid/setgid bits, so
+        // this fails unless the writer re-applies the mode after
+        // the write and before the rename.
+        #[cfg(target_os = "linux")]
+        let pre_save_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(&mcr).unwrap().permissions().mode() & 0o7777
+        };
         write_file_atomic(&mcr, b"new").unwrap();
         assert_eq!(fs::read_to_string(&mcr).unwrap(), "new");
         if chowned {
@@ -3787,10 +3886,28 @@ mod tests {
             "xattr lost across .mcr save"
         );
         #[cfg(target_os = "linux")]
-        assert!(
-            get_attr(&mcr, "system.posix_acl_access").is_some(),
-            "POSIX ACL lost across .mcr save"
-        );
+        {
+            assert!(
+                get_attr(&mcr, "system.posix_acl_access").is_some(),
+                "POSIX ACL lost across .mcr save"
+            );
+            assert_eq!(
+                get_attr(&mcr, "user.openrecorder_test_binary").as_deref(),
+                Some(b"\x00\xff\x01".as_slice()),
+                "binary xattr mangled across .mcr save"
+            );
+            assert_eq!(
+                get_attr(&mcr, "user.openrecorder_test_empty").as_deref(),
+                Some(b"".as_slice()),
+                "empty xattr lost across .mcr save"
+            );
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&mcr).unwrap().permissions().mode() & 0o7777,
+                pre_save_mode,
+                "setgid/mode lost across .mcr save"
+            );
+        }
 
         // App-private JSON store.
         let store = dir.join("settings.json");
@@ -3810,6 +3927,52 @@ mod tests {
         // Attribute copy against a missing source is a no-op, never
         // a save failure.
         copy_file_attributes_best_effort(&dir.join("missing"), &fresh);
+    }
+
+    /// Degrade pin: when the destination filesystem refuses xattrs
+    /// outright (procfs here; a FAT/exFAT user directory in the
+    /// wild), the attribute copy logs and returns — it must never
+    /// panic or turn into a save failure, and the source file keeps
+    /// its attributes untouched.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attribute_copy_degrades_on_xattrless_destination() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = temp_file("atomic-xattr-degrade")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let src = dir.join("tagged.mcr");
+        fs::write(&src, "old").unwrap();
+        let csrc = CString::new(src.as_os_str().as_bytes()).unwrap();
+        let cname = CString::new("user.openrecorder_test_tag").unwrap();
+        let rc = unsafe {
+            libc::setxattr(
+                csrc.as_ptr(),
+                cname.as_ptr(),
+                b"keep-me".as_ptr() as *const libc::c_void,
+                7,
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "setxattr: {}", io::Error::last_os_error());
+        copy_file_attributes_best_effort(&src, Path::new("/proc/self/status"));
+        let mut buf = vec![0u8; 64];
+        let n = unsafe {
+            libc::getxattr(
+                csrc.as_ptr(),
+                cname.as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+            )
+        };
+        assert_eq!(&buf[..n as usize], b"keep-me", "source xattr disturbed");
+        // And a full save onto such a destination shape still works
+        // through the normal path (fresh file, nothing to preserve).
+        let fresh = dir.join("fresh.mcr");
+        write_file_atomic(&fresh, b"hi").unwrap();
+        assert_eq!(fs::read_to_string(&fresh).unwrap(), "hi");
     }
 
     #[cfg(unix)]
