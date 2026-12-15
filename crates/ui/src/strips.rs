@@ -50,6 +50,15 @@ impl ChromeDarkState {
         }
         (self.value, changed)
     }
+
+    /// Forget the last check so the next refresh re-detects
+    /// immediately, bypassing the throttle. The portal
+    /// `SettingChanged` watcher calls this when the desktop reports
+    /// an appearance change, so a flip recolours the caption at
+    /// once instead of up to `CHROME_DARK_REFRESH_INTERVAL` later.
+    fn invalidate(&mut self) {
+        self.last_check = None;
+    }
 }
 
 /// How often the long-lived windows re-check the system theme. A few
@@ -69,11 +78,35 @@ pub fn init_chrome_dark() {
     let mut state = CHROME_DARK.lock().unwrap_or_else(|e| e.into_inner());
     state.value = detect_dark_mode();
     state.last_check = Some(std::time::Instant::now());
+    drop(state);
+    #[cfg(target_os = "linux")]
+    start_portal_settings_watcher();
 }
 
 /// Whether custom caption chrome should render dark (system dark mode).
 pub fn chrome_dark() -> bool {
     CHROME_DARK.lock().unwrap_or_else(|e| e.into_inner()).value
+}
+
+/// The desktop reported an appearance change (portal
+/// `SettingChanged` on Linux): drop the throttle and refresh on
+/// the UI thread right away. The refresh re-runs the full
+/// detection, so the existing source precedence (GTK_THEME,
+/// gsettings, settings.ini, kdeglobals) still decides the value —
+/// the signal is only a wake-up, never the source of truth. A
+/// second wake-up shortly after covers a detector read racing the
+/// desktop's own settings write. Safe to call from any thread;
+/// when no event loop is running yet the invalidation alone makes
+/// the next tick/timer refresh pick the flip up.
+#[cfg(target_os = "linux")]
+fn note_system_theme_changed() {
+    CHROME_DARK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .invalidate();
+    let _ = slint::invoke_from_event_loop(|| {
+        refresh_chrome_dark();
+    });
 }
 
 /// Re-check the system theme (throttled) and return the current
@@ -241,6 +274,89 @@ fn detect_dark_mode_live() -> bool {
 #[cfg(not(target_os = "macos"))]
 fn detect_dark_mode_live() -> bool {
     detect_dark_mode_inner()
+}
+
+/// Whether a portal `SettingChanged(namespace, key, value)` signal
+/// reports an appearance change worth re-detecting for. The
+/// standard namespace is `org.freedesktop.appearance` with key
+/// `color-scheme`; some portal backends also mirror the GNOME
+/// namespace, which is equally authoritative as a wake-up.
+#[cfg(any(target_os = "linux", test))]
+fn is_appearance_setting_changed(namespace: &str, key: &str) -> bool {
+    matches!(
+        (namespace, key),
+        ("org.freedesktop.appearance", "color-scheme")
+            | ("org.gnome.desktop.interface", "color-scheme")
+            | ("org.gnome.desktop.interface", "gtk-theme")
+    )
+}
+
+/// Watch the session bus for portal appearance changes and call
+/// `on_change` for each one. Blocks until the signal stream ends
+/// (bus gone, portal restarted); returns `false` without blocking
+/// when the bus or the match rule is unavailable, in which case
+/// the throttled polling in `refresh_chrome_dark` remains the only
+/// path, exactly as before. `address` overrides the session bus
+/// (the fake-portal test drives a private bus).
+#[cfg(target_os = "linux")]
+fn portal_settings_watch_loop(address: Option<&str>, mut on_change: impl FnMut() + Send) -> bool {
+    let builder = match address {
+        Some(address) => zbus::blocking::connection::Builder::address(address),
+        None => zbus::blocking::connection::Builder::session(),
+    };
+    let Ok(builder) = builder else { return false };
+    let Ok(conn) = builder.build() else {
+        return false;
+    };
+    let Ok(rule) = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface("org.freedesktop.portal.Settings")
+        .and_then(|b| b.member("SettingChanged"))
+        .and_then(|b| b.path("/org/freedesktop/portal/desktop"))
+        .map(|b| b.build())
+    else {
+        return false;
+    };
+    let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(16)) else {
+        return false;
+    };
+    for msg in iter {
+        let Ok(msg) = msg else { break };
+        if let Ok((namespace, key, _value)) = msg
+            .body()
+            .deserialize::<(String, String, zbus::zvariant::OwnedValue)>()
+        {
+            if is_appearance_setting_changed(&namespace, &key) {
+                on_change();
+            }
+        }
+    }
+    true
+}
+
+/// Start the portal `SettingChanged` watcher thread (once per
+/// process). Signal-driven flips land immediately; if the bus or
+/// portal is absent, or the stream later ends (portal restart),
+/// the thread reconnects after a pause and the throttled polling
+/// covers the gap meanwhile — no consent or desktop interaction is
+/// involved, this is a plain settings signal subscription.
+#[cfg(target_os = "linux")]
+fn start_portal_settings_watcher() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::thread::spawn(|| loop {
+            portal_settings_watch_loop(None, || {
+                note_system_theme_changed();
+                // Re-check shortly after in case the first
+                // detection raced the desktop's settings write.
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    note_system_theme_changed();
+                });
+            });
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        });
+    });
 }
 
 /// Linux has no single dark-mode API: GNOME exposes
@@ -2958,6 +3074,158 @@ mod tests {
             || false
         ));
         assert!(!open_dialog.get());
+    }
+
+    #[test]
+    fn chrome_dark_invalidate_bypasses_throttle() {
+        // The portal SettingChanged watcher invalidates the state
+        // when the desktop flips appearance: the very next refresh
+        // must re-detect even inside the throttle window, instead
+        // of waiting out the remaining seconds.
+        let t0 = std::time::Instant::now();
+        let mut state = ChromeDarkState {
+            value: false,
+            last_check: Some(t0),
+        };
+        let inside = t0 + std::time::Duration::from_millis(100);
+        assert!(!state.refresh_changed(inside, || true).0);
+        state.invalidate();
+        let (value, changed) = state.refresh_changed(inside, || true);
+        assert!(value && changed, "invalidated refresh kept stale light");
+        // The throttle re-arms from the forced check.
+        assert!(!state.refresh_changed(inside, || false).1);
+    }
+
+    #[test]
+    fn appearance_setting_changed_namespaces() {
+        assert!(is_appearance_setting_changed(
+            "org.freedesktop.appearance",
+            "color-scheme"
+        ));
+        assert!(is_appearance_setting_changed(
+            "org.gnome.desktop.interface",
+            "color-scheme"
+        ));
+        assert!(is_appearance_setting_changed(
+            "org.gnome.desktop.interface",
+            "gtk-theme"
+        ));
+        // Unrelated settings must not wake a re-detection.
+        assert!(!is_appearance_setting_changed(
+            "org.freedesktop.appearance",
+            "contrast"
+        ));
+        assert!(!is_appearance_setting_changed(
+            "org.gnome.desktop.interface",
+            "font-name"
+        ));
+        assert!(!is_appearance_setting_changed(
+            "org.freedesktop.portal.FileChooser",
+            "color-scheme"
+        ));
+    }
+
+    /// Signal-driven flip against a private bus: a fake portal
+    /// emitting `SettingChanged` for the appearance namespace must
+    /// reach the watcher callback; other namespaces must not.
+    /// Skips where dbus-daemon is unavailable. This proves the
+    /// subscription path only — a real GNOME/KDE desktop flip is
+    /// still real-machine verification.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn portal_setting_changed_reaches_watcher_on_private_bus() {
+        use std::io::{BufRead, BufReader};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FakeSettings;
+        #[zbus::interface(name = "org.freedesktop.portal.Settings")]
+        impl FakeSettings {
+            async fn test_emit(
+                &self,
+                namespace: String,
+                key: String,
+                value: u32,
+                #[zbus(connection)] conn: &zbus::Connection,
+            ) {
+                let _ = conn
+                    .emit_signal(
+                        None::<&str>,
+                        "/org/freedesktop/portal/desktop",
+                        "org.freedesktop.portal.Settings",
+                        "SettingChanged",
+                        &(namespace, key, zbus::zvariant::Value::from(value)),
+                    )
+                    .await;
+            }
+        }
+
+        let Ok(mut daemon) = std::process::Command::new("dbus-daemon")
+            .args([
+                "--session",
+                "--print-address=1",
+                "--print-pid=1",
+                "--nofork",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let mut lines = BufReader::new(daemon.stdout.take().unwrap()).lines();
+        let Some(Ok(address)) = lines.next() else {
+            let _ = daemon.kill();
+            return;
+        };
+
+        let _server = zbus::blocking::connection::Builder::address(address.as_str())
+            .unwrap()
+            .name("org.freedesktop.portal.Desktop")
+            .unwrap()
+            .serve_at("/org/freedesktop/portal/desktop", FakeSettings)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let fires = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&fires);
+        let watch_address = address.clone();
+        std::thread::spawn(move || {
+            portal_settings_watch_loop(Some(&watch_address), move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+        // Let the watcher subscribe before emitting.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let emitter = zbus::blocking::connection::Builder::address(address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+        let emit = |namespace: &str, key: &str, value: u32| {
+            emitter
+                .call_method(
+                    Some("org.freedesktop.portal.Desktop"),
+                    "/org/freedesktop/portal/desktop",
+                    Some("org.freedesktop.portal.Settings"),
+                    "TestEmit",
+                    &(namespace, key, value),
+                )
+                .unwrap();
+        };
+        // Unrelated namespace first: must not fire.
+        emit("org.gnome.desktop.interface", "font-name", 0);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(fires.load(Ordering::SeqCst), 0);
+        // Appearance flip: must fire promptly.
+        emit("org.freedesktop.appearance", "color-scheme", 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while fires.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(fires.load(Ordering::SeqCst), 1);
+
+        let _ = daemon.kill();
     }
 
     #[test]
