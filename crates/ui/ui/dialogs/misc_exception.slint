@@ -7,6 +7,19 @@ import { DialogWindow } from "../dialog_window.slint";
 export component ExceptionForm inherits DialogWindow {
     in property <bool> chrome-dark: false;
     dark-chrome: chrome-dark;
+    // Windows high-contrast caption palette (system colours via Rust).
+    in property <bool> chrome-high-contrast: false;
+    in property <color> chrome-caption-hc-bg: #000000;
+    in property <color> chrome-caption-hc-text: #ffffff;
+    in property <color> chrome-caption-hc-edge: #ffffff;
+    in property <color> chrome-caption-hc-hover-bg: #ffffff;
+    in property <color> chrome-caption-hc-hover-text: #000000;
+    caption-high-contrast: chrome-high-contrast;
+    caption-hc-bg: chrome-caption-hc-bg;
+    caption-hc-text: chrome-caption-hc-text;
+    caption-hc-edge: chrome-caption-hc-edge;
+    caption-hc-hover-bg: chrome-caption-hc-hover-bg;
+    caption-hc-hover-text: chrome-caption-hc-hover-text;
     // Custom caption chrome (DialogWindow); size = C# ClientSize 643x333 + 32.
     preferred-width: 643px;
     preferred-height: 365px;

@@ -43,6 +43,15 @@ export component DialogWindow inherits Window {
     // (`set_dark_chrome`) at window creation; defaults to the Win10
     // light titlebar.
     in property <bool> dark-chrome: false;
+    // Windows high-contrast caption palette; each dialog form
+    // declares `chrome-*` properties set from Rust and forwards
+    // them here.
+    in property <bool> caption-high-contrast: false;
+    in property <color> caption-hc-bg: #000000;
+    in property <color> caption-hc-text: #ffffff;
+    in property <color> caption-hc-edge: #ffffff;
+    in property <color> caption-hc-hover-bg: #ffffff;
+    in property <color> caption-hc-hover-text: #000000;
 
     // NOTE: `y: 0px` is required — without an explicit y Slint's
     // Window child layout vertically centers the caption inside the
@@ -58,6 +67,12 @@ export component DialogWindow inherits Window {
         icon-source: root.caption-icon;
         maximized: root.caption-maximized;
         dark: root.dark-chrome;
+        high-contrast: root.caption-high-contrast;
+        hc-bg: root.caption-hc-bg;
+        hc-text: root.caption-hc-text;
+        hc-edge: root.caption-hc-edge;
+        hc-hover-bg: root.caption-hc-hover-bg;
+        hc-hover-text: root.caption-hc-hover-text;
         close-pressed => { root.caption-close(); }
         min-pressed => { root.caption-minimize(); }
         max-pressed => { root.caption-maximize-toggle(); }
