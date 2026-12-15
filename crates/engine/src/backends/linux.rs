@@ -2059,9 +2059,11 @@ fn wheel_clicks(residual: i32, delta: i32) -> (i32, i32) {
 /// `Key::Unicode` (layout-aware keysym lookup in enigo's X11
 /// transport); named keys use enigo's variants; OEM punctuation VKs
 /// (US-layout positions, as in the specified specified) map to their US
-/// characters. `None` = no Linux equivalent (IME VKs and other
-/// Windows-only codes the specified behaviour could send) — the caller no-ops, matching
-/// the macOS backend's unmapped-VK behaviour.
+/// characters. `None` = no Linux equivalent (synthetic codes such as
+/// VK_PROCESSKEY and other Windows-only codes) — the caller no-ops,
+/// matching the macOS backend's unmapped-VK behaviour. IME mode VKs
+/// map to the X11 Hangul/Henkan keysyms (keysymdef.h), kept in sync
+/// with [`vk_to_keysym`]/[`keysym_to_vk`].
 fn vk_to_key(vk: i32) -> Option<Key> {
     Some(match vk {
         0x08 => Key::Backspace,
@@ -2073,6 +2075,14 @@ fn vk_to_key(vk: i32) -> Option<Key> {
         0x12 => Key::Alt,
         0x13 => Key::Pause,
         0x14 => Key::CapsLock,
+        0x15 => Key::Other(0xFF31), // VK_KANA/VK_HANGUL -> Hangul toggle
+        0x17 => Key::Other(0xFF38), // VK_JUNJA -> Hangul_Jeonja
+        0x18 => Key::Other(0xFF33), // VK_FINAL -> Hangul_End
+        0x19 => Key::Other(0xFF34), // VK_HANJA/VK_KANJI -> Hangul_Hanja
+        0x1C => Key::Other(0xFF23), // VK_IME_CONVERT -> Henkan_Mode
+        0x1D => Key::Other(0xFF22), // VK_IME_NONCONVERT -> Muhenkan
+        0x1E => Key::Other(0xFF21), // VK_IME_ACCEPT -> Kanji
+        0x1F => Key::Other(0xFF2A), // VK_IME_MODECHANGE -> Zenkaku_Hankaku
         0x1B => Key::Escape,
         0x20 => Key::Space,
         0x21 => Key::PageUp,
@@ -2423,6 +2433,17 @@ fn keysym_to_vk(ks: u32) -> Option<i32> {
         0x1008FF32 => 0xB5, // XF86AudioMedia -> SelectMedia
         0x1008FF33 => 0xB6, // XF86MyComputer -> LaunchApplication1
         0x1008FF1D => 0xB7, // XF86Calculator -> LaunchApplication2
+        // IME mode keysyms (keysymdef.h) -> their VKs; the Japanese
+        // Hiragana/Katakana toggle records as VK_KANA (0x15).
+        0xFF31 => 0x15, // Hangul -> VK_KANA/VK_HANGUL
+        0xFF38 => 0x17, // Hangul_Jeonja -> VK_JUNJA
+        0xFF33 => 0x18, // Hangul_End -> VK_FINAL
+        0xFF34 => 0x19, // Hangul_Hanja -> VK_HANJA
+        0xFF23 => 0x1C, // Henkan_Mode -> VK_IME_CONVERT
+        0xFF22 => 0x1D, // Muhenkan -> VK_IME_NONCONVERT
+        0xFF21 => 0x1E, // Kanji -> VK_IME_ACCEPT
+        0xFF2A => 0x1F, // Zenkaku_Hankaku -> VK_IME_MODECHANGE
+        0xFF27 => 0x15, // Hiragana_Katakana -> VK_KANA
         _ => return None,
     })
 }
@@ -2510,6 +2531,17 @@ fn vk_to_keysym(vk: i32) -> Option<u32> {
         0xB5 => 0x1008FF32, // SelectMedia -> XF86AudioMedia
         0xB6 => 0x1008FF33, // LaunchApplication1 -> XF86MyComputer
         0xB7 => 0x1008FF1D, // LaunchApplication2 -> XF86Calculator
+        // IME mode VKs -> X11 Hangul/Henkan keysyms (keysymdef.h);
+        // mirrors `vk_to_key`. VK_PROCESSKEY (0xE5) is synthetic on
+        // Windows and deliberately stays unmapped.
+        0x15 => 0xFF31, // VK_KANA/VK_HANGUL -> Hangul
+        0x17 => 0xFF38, // VK_JUNJA -> Hangul_Jeonja
+        0x18 => 0xFF33, // VK_FINAL -> Hangul_End
+        0x19 => 0xFF34, // VK_HANJA/VK_KANJI -> Hangul_Hanja
+        0x1C => 0xFF23, // VK_IME_CONVERT -> Henkan_Mode
+        0x1D => 0xFF22, // VK_IME_NONCONVERT -> Muhenkan
+        0x1E => 0xFF21, // VK_IME_ACCEPT -> Kanji
+        0x1F => 0xFF2A, // VK_IME_MODECHANGE -> Zenkaku_Hankaku
         _ => return None,
     })
 }
@@ -4844,6 +4876,8 @@ mod tests {
     fn vk_mapping_unmapped_is_none() {
         assert_eq!(vk_to_key(0x00), None);
         assert_eq!(vk_to_key(0x88), None); // F25: beyond enigo/Windows range here
+        assert_eq!(vk_to_key(0xE5), None); // VK_PROCESSKEY is synthetic, no keysym
+        assert_eq!(vk_to_keysym(0xE5), None);
         assert_eq!(vk_to_key(999), None);
         assert_eq!(vk_to_key(-1), None);
     }
@@ -5363,6 +5397,23 @@ mod tests {
             assert_eq!(vk_to_key(vk), Some(Key::Other(ks)), "vk {vk:#x}");
             assert_eq!(keysym_to_vk(ks), Some(vk), "keysym {ks:#x}");
         }
+        // IME mode VKs inject and record through the X11
+        // Hangul/Henkan keysyms instead of no-oping.
+        for (vk, ks) in [
+            (0x15, 0xFF31), // Kana/Hangul
+            (0x17, 0xFF38), // Junja
+            (0x18, 0xFF33), // Final
+            (0x19, 0xFF34), // Hanja/Kanji
+            (0x1C, 0xFF23), // IMEConvert -> Henkan
+            (0x1D, 0xFF22), // IMENonconvert -> Muhenkan
+            (0x1E, 0xFF21), // IMEAccept -> Kanji
+            (0x1F, 0xFF2A), // IMEModeChange -> Zenkaku_Hankaku
+        ] {
+            assert_eq!(vk_to_keysym(vk), Some(ks), "vk {vk:#x}");
+            assert_eq!(vk_to_key(vk), Some(Key::Other(ks)), "vk {vk:#x}");
+            assert_eq!(keysym_to_vk(ks), Some(vk), "keysym {ks:#x}");
+        }
+        assert_eq!(keysym_to_vk(0xFF27), Some(0x15)); // Hiragana_Katakana -> VK_KANA
     }
 
     #[test]

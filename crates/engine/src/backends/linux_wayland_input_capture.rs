@@ -1329,7 +1329,17 @@ fn evdev_to_vk(code: u32) -> Option<i32> {
         81 => 0x63,                              // KEY_KP3
         82 => 0x60,                              // KEY_KP0
         83 => 0x6E,                              // KEY_KPDOT
-        86 => 0xE2,                              // KEY_102ND -> VK_OEM_102 (94 is KEY_MUHENKAN, unmapped like X11)
+        86 => 0xE2,                              // KEY_102ND -> VK_OEM_102
+        // IME mode keys (input-event-codes.h), aligned with the X11
+        // Hangul/Henkan keysym table.
+        85 => 0x1F,  // KEY_ZENKAKUHANKAKU -> VK_IME_MODECHANGE
+        90 => 0x15,  // KEY_KATAKANA -> VK_KANA
+        91 => 0x15,  // KEY_HIRAGANA -> VK_KANA
+        92 => 0x1C,  // KEY_HENKAN -> VK_IME_CONVERT
+        93 => 0x15,  // KEY_KATAKANAHIRAGANA -> VK_KANA
+        94 => 0x1D,  // KEY_MUHENKAN -> VK_IME_NONCONVERT
+        122 => 0x15, // KEY_HANGEUL -> VK_HANGUL
+        123 => 0x19, // KEY_HANJA -> VK_HANJA
         87 => 0x7A,                              // KEY_F11
         88 => 0x7B,                              // KEY_F12
         96 => 0x0D,                              // KEY_KPENTER
@@ -1401,7 +1411,12 @@ mod tests {
         assert_eq!(evdev_to_vk(0), None);
         assert_eq!(evdev_to_vk(0x2C0), None); // BTN_* range is not a key
         assert_eq!(evdev_to_vk(86), Some(0xE2)); // KEY_102ND (86) -> VK_OEM_102
-        assert_eq!(evdev_to_vk(94), None); // KEY_MUHENKAN (94) is not 102ND
+        assert_eq!(evdev_to_vk(94), Some(0x1D)); // KEY_MUHENKAN -> VK_IME_NONCONVERT (not 102ND)
+        assert_eq!(evdev_to_vk(85), Some(0x1F)); // KEY_ZENKAKUHANKAKU
+        assert_eq!(evdev_to_vk(92), Some(0x1C)); // KEY_HENKAN
+        assert_eq!(evdev_to_vk(93), Some(0x15)); // KEY_KATAKANAHIRAGANA
+        assert_eq!(evdev_to_vk(122), Some(0x15)); // KEY_HANGEUL
+        assert_eq!(evdev_to_vk(123), Some(0x19)); // KEY_HANJA
         assert_eq!(evdev_to_vk(117), Some(0xBB)); // KEY_KPEQUAL -> VK_OEM_PLUS (X11 KP_Equal parity)
                                                  // Browser/launch keys record as their Windows VKs, aligned
                                                  // with the X11 keysym table (input-event-codes.h values).
