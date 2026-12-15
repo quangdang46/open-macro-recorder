@@ -109,13 +109,18 @@ fn repeat_six_field_line_ignores_trailing_one() {
 
 // ---------- §4e/§4f/§4h Mouse ----------
 
-/// `WheelDelta` is read ONLY for `Wheel`;
-/// `HorizontalWheel` and every other event ignore `array[4]` entirely and
-/// keep 0 — which is what `ToString` emits.
+/// `WheelDelta` is read for `Wheel` (required) and `HorizontalWheel`
+/// (kept when present, 0 when absent so older short lines load);
+/// every other event ignores `array[4]` entirely and keeps 0.
 #[test]
-fn mouse_wheel_delta_only_for_wheel() {
+fn mouse_wheel_delta_for_wheel_events() {
     let cmd = parse_one("Mouse : 1 : 2 : HorizontalWheel");
     assert_eq!(to_line(&cmd), "Mouse : 1 : 2 : HorizontalWheel : 0 : 0 : 0");
+    let cmd = parse_one("Mouse : 1 : 2 : HorizontalWheel : -3 : 0 : 0");
+    assert_eq!(
+        to_line(&cmd),
+        "Mouse : 1 : 2 : HorizontalWheel : -3 : 0 : 0"
+    );
 
     // Non-wheel event with a NON-NUMERIC delta field still parses.
     let cmd = parse_one("Mouse : 1 : 2 : Click : abc : 0 : 0");

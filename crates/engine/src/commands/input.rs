@@ -716,11 +716,14 @@ impl MacroCommand for MouseCommand {
                 ctx.playback
                     .note_injected_mouse_button(self.mouse_event_code);
             }
-            MouseEventCodes::Wheel => {
+            MouseEventCodes::Wheel | MouseEventCodes::HorizontalWheel => {
                 // `wheelDelta * 120` is unchecked — wrap like it does
                 // (release mode wraps; keep debug builds panic-free too).
+                // HorizontalWheel is recorded and offered in the edit
+                // dialog, and every backend can inject it, so playback
+                // sends it on the horizontal axis instead of dropping it.
                 ctx.host.send_mouse_button(
-                    MouseEventCodes::Wheel,
+                    self.mouse_event_code,
                     self.wheel_delta.wrapping_mul(WHEEL_DELTA),
                 );
             }
@@ -743,8 +746,7 @@ impl MacroCommand for MouseCommand {
                 ctx.host.send_mouse_button(up, 0);
                 ctx.playback.note_injected_mouse_button(up);
             }
-            // Move (and HorizontalWheel, unhandled in the specified behaviour) only
-            // position the cursor.
+            // Move only positions the cursor.
             _ => {}
         }
         None
@@ -756,7 +758,10 @@ impl MacroCommand for MouseCommand {
 
     fn describe(&self) -> Vec<String> {
         let event = self.mouse_event_code.name();
-        if self.mouse_event_code == MouseEventCodes::Wheel {
+        if matches!(
+            self.mouse_event_code,
+            MouseEventCodes::Wheel | MouseEventCodes::HorizontalWheel
+        ) {
             return vec![
                 "MOUSE".to_string(),
                 event.to_string(),
@@ -1828,6 +1833,27 @@ mod tests {
         };
         run(&mut m, 0, &commands, &host, &mut playback, &settings);
         assert_eq!(*host.events.lock().unwrap(), vec!["mouse:Wheel:-240"]);
+    }
+
+    #[test]
+    fn mouse_horizontal_wheel_sends_delta_times_120() {
+        // Recording produces HorizontalWheel commands and every
+        // backend can inject them, so playback must not drop them.
+        let commands = Vec::new();
+        let host = mock_host();
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let mut m = MouseCommand {
+            mouse_event_code: MouseEventCodes::HorizontalWheel,
+            wheel_delta: 2,
+            use_current_position_ignore_xy: true,
+            ..Default::default()
+        };
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec!["mouse:HorizontalWheel:240"]
+        );
     }
 
     #[test]

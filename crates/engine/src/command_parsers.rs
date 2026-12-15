@@ -188,9 +188,10 @@ fn substring1(s: &str) -> Result<String, String> {
 /// `xs`/`ys` lose their first char blindly (`ys.Substring(1)` runs even
 /// when Y carries no prefix, so `Mouse : R10 : 20 : ...` parses Y as `0`
 /// and `Mouse : 10 : R20 : ...` is an `int.Parse` error). `WheelDelta` is
-/// read (`int.Parse(array[4])`) ONLY when the resolved event is `Wheel` —
-/// every other event ignores `array[4]` entirely and keeps 0, which is
-/// also what `ToString` emits. `useCurXY`/`randCoords` keep the
+/// read (`int.Parse(array[4])`) for `Wheel` (required) and
+/// `HorizontalWheel` (kept when present, 0 when the field is absent so
+/// older short lines still load); every other event ignores `array[4]`
+/// entirely and keeps 0. `useCurXY`/`randCoords` keep the
 /// `array.Length > n` guards.
 fn parse_mouse(fields: &[&str]) -> Result<MouseCommand, String> {
     let xs = field(fields, 1)?;
@@ -216,12 +217,16 @@ fn parse_mouse(fields: &[&str]) -> Result<MouseCommand, String> {
         (xs.to_string(), ys.to_string(), CoordinatesMode::Absolute)
     };
     let event = MouseEventCodes::from_event_name(field(fields, 3)?)?;
-    // `if (MouseEventCode == Wheel) WheelDelta = int.Parse(array[4])` —
-    // missing `array[4]` is a real error ONLY for Wheel.
-    let wheel_delta = if event == MouseEventCodes::Wheel {
-        parse_int(field(fields, 4)?)?
-    } else {
-        0
+    // Missing `array[4]` is a real error ONLY for Wheel;
+    // HorizontalWheel keeps a present delta (recorded macros carry
+    // one) and defaults to 0 without it.
+    let wheel_delta = match event {
+        MouseEventCodes::Wheel => parse_int(field(fields, 4)?)?,
+        MouseEventCodes::HorizontalWheel => match fields.get(4) {
+            Some(text) => parse_int(text)?,
+            None => 0,
+        },
+        _ => 0,
     };
     Ok(MouseCommand {
         mouse_x: parse_int(&x_text)?,
