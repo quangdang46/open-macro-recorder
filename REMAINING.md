@@ -137,6 +137,12 @@ evidence from the named platform before it is marked done.
   copy via acl_get_file/acl_set_file is compile-checked only, real
   Finder tags/quarantine/ACL entries still need a Mac.
 
+- Release profile audited 2026-12-16: strip-only kept (thin LTO
+  shrank the compile tool 15% but grew the runner template, which
+  is what compiled macros ship); GUI release size unmeasured on
+  this VM, shrinking the ~30 MB runner needs dependency cuts, not
+  profile flags.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
