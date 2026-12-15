@@ -90,7 +90,12 @@ objc2 = "0.6"
 # survive verbatim; `crates/app/tests/compile_run.rs` exercises the
 # compile->run path end-to-end as the regression check. LTO/codegen
 # flags are deliberately NOT enabled here (build-time cost, no size
-# requirement).
+# requirement). Measured 2026-12-16 (app bins, -j1): strip-only
+# compile 7,438,504 B / run 30,459,192 B; adding lto="thin" gave
+# compile 6,306,984 B (-15%) but run 30,681,584 B (+0.7%) — the run
+# binary is the compiled-macro template, so thin LTO does not shrink
+# what users ship, and it lengthens every release build. panic="abort"
+# is not an option: the runner and strip rely on catch_unwind.
 [profile.release]
 strip = true
 
