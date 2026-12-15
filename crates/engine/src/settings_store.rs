@@ -653,6 +653,7 @@ pub fn license_path() -> Option<PathBuf> {
 /// parse error all yield [`Settings::default`] (`Load` catches
 /// everything and keeps defaults; no backup is kept).
 pub fn load_settings() -> Settings {
+    sweep_config_dir_orphans_once();
     match settings_path() {
         Some(path) => {
             // E1 one-time import: a missing JSON store on Windows means
@@ -831,6 +832,87 @@ pub fn resolve_symlink_target(path: &Path) -> io::Result<PathBuf> {
     ))
 }
 
+/// How old an atomic-write tmp file must be before the startup
+/// sweep treats it as orphaned. A live writer holds its tmp for
+/// milliseconds (write + sync + rename); an hour is far beyond any
+/// real save, so a tmp older than that belongs to a process that
+/// died between creation and rename.
+const ORPHAN_TMP_MIN_AGE_NANOS: u128 = 3_600_000_000_000;
+
+/// Remove orphaned atomic-write tmp files from `dir`: names matching
+/// the exact `<name>.tmp.<pid>.<counter-hex>.<nanos>` scheme the
+/// atomic writers create, stamped more than
+/// [`ORPHAN_TMP_MIN_AGE_NANOS`] before `now_nanos`, and not created
+/// by this process. Anything else — fresh tmp files a concurrent
+/// writer may still rename, this process's own, unrelated user
+/// files that merely contain `.tmp.` — is left alone. Best-effort:
+/// unreadable entries and failed removals are skipped. Returns how
+/// many files were removed.
+pub fn sweep_orphan_tmp_files(dir: &Path, now_nanos: u128) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let own_pid = std::process::id();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        // Split from the right: <base>.tmp.<pid>.<counter>.<nanos>
+        let mut parts = name.rsplitn(4, '.');
+        let (Some(nanos), Some(counter), Some(pid), Some(base)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if !base.ends_with(".tmp") || base.len() <= ".tmp".len() {
+            continue;
+        }
+        let (Ok(pid), Ok(nanos)) = (pid.parse::<u32>(), nanos.parse::<u128>()) else {
+            continue;
+        };
+        if counter.is_empty() || !counter.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        if pid == own_pid || now_nanos.saturating_sub(nanos) <= ORPHAN_TMP_MIN_AGE_NANOS {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|t| t.is_file()) && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Run the orphan-tmp sweep over the config dir once per process.
+/// Called from the store loaders, which every entry point (recorder,
+/// launcher, runner, CLI) reaches at startup; the `Once` keeps
+/// repeated loads from rescanning the directory.
+fn sweep_config_dir_orphans_once() {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(|| {
+        if let Some(dir) = config_dir() {
+            let now_nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            sweep_orphan_tmp_files(&dir, now_nanos);
+        }
+    });
+}
+
+/// Whether a rename-denied [`atomic_replace`] may rewrite `path`
+/// in place: it must be an existing regular file (never a symlink,
+/// whose target an in-place write would clobber) and writable.
+/// The caller tightens its mode to the replacement's before writing
+/// (unix), so credential bytes never land in a group/world-readable
+/// store the rename would have replaced owner-only.
+fn rename_denied_in_place_ok(path: &Path) -> bool {
+    let Ok(md) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    md.file_type().is_file() && !md.permissions().readonly()
+}
+
 /// Replace `path` itself (never following a symlink AT `path`) with
 /// `bytes` via a UNIQUE sibling tmp file + rename — a crash
 /// mid-write leaves the previous file intact instead of a torn one.
@@ -840,6 +922,19 @@ pub fn resolve_symlink_target(path: &Path) -> io::Result<PathBuf> {
 /// collision errors rather than silently truncating another
 /// writer's tmp file; `mode` (unix) applies at that creation.
 fn atomic_replace(path: &Path, bytes: &[u8], mode: u32, preserve_attrs: bool) -> io::Result<()> {
+    atomic_replace_with_rename(path, bytes, mode, preserve_attrs, &mut |tmp, path| {
+        fs::rename(tmp, path)
+    })
+}
+
+/// [`atomic_replace`] with the final rename injected for tests.
+fn atomic_replace_with_rename(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    preserve_attrs: bool,
+    rename_tmp: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(format!(
@@ -876,10 +971,38 @@ fn atomic_replace(path: &Path, bytes: &[u8], mode: u32, preserve_attrs: bool) ->
         let _ = fs::remove_file(&tmp);
         write_result?;
     }
-    match fs::rename(&tmp, path) {
+    match rename_tmp(&tmp, path) {
         Ok(()) => {
             sync_parent_dir(path);
             Ok(())
+        }
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied
+                && rename_denied_in_place_ok(path) =>
+        {
+            // Rename denied after the tmp landed (directory
+            // permission changed mid-save, store locked on Windows)
+            // but the existing store is a writable regular file:
+            // rewrite it in place rather than failing the save.
+            // Symlinks never fall back — an in-place write would
+            // clobber the link target (planted `.bak` symlink).
+            // Tighten to the replacement mode BEFORE truncating so
+            // a loose pre-existing store does not keep exposing the
+            // new bytes.
+            let _ = fs::remove_file(&tmp);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(path)?;
+            file.write_all(bytes)?;
+            file.sync_all()
         }
         Err(e) => {
             let _ = fs::remove_file(&tmp);
@@ -1260,6 +1383,7 @@ pub fn copy_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
             Ok(())
         },
         &mut |effective| fs::copy(from, effective).map(|_| ()),
+        &mut |tmp, effective| fs::rename(tmp, effective),
     )
 }
 
@@ -1274,6 +1398,21 @@ fn write_file_atomic_with(
     bytes: &[u8],
     create_tmp: &mut dyn FnMut(&Path, u32) -> io::Result<fs::File>,
 ) -> io::Result<()> {
+    write_file_atomic_with_rename(path, bytes, create_tmp, &mut |tmp, effective| {
+        fs::rename(tmp, effective)
+    })
+}
+
+/// [`write_file_atomic_with`] with the final rename also injected,
+/// so tests can simulate a rename denied after the tmp was created
+/// and synced (directory permission changed mid-save, destination
+/// locked) — hard to reproduce deterministically on a real fs.
+fn write_file_atomic_with_rename(
+    path: &Path,
+    bytes: &[u8],
+    create_tmp: &mut dyn FnMut(&Path, u32) -> io::Result<fs::File>,
+    rename_tmp: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     write_file_atomic_core(
         path,
         0o666,
@@ -1281,6 +1420,7 @@ fn write_file_atomic_with(
         create_tmp,
         &mut |file| file.write_all(bytes),
         &mut |effective| fs::write(effective, bytes),
+        rename_tmp,
     )
 }
 
@@ -1300,6 +1440,7 @@ fn write_file_atomic_core(
     create_tmp: &mut dyn FnMut(&Path, u32) -> io::Result<fs::File>,
     write_content: &mut dyn FnMut(&mut fs::File) -> io::Result<()>,
     write_in_place: &mut dyn FnMut(&Path) -> io::Result<()>,
+    rename_tmp: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let effective = resolve_symlink_target(path)?;
     let existing = fs::metadata(&effective).ok();
@@ -1386,7 +1527,7 @@ fn write_file_atomic_core(
         let _ = fs::remove_file(&tmp);
         write_result?;
     }
-    match fs::rename(&tmp, &effective) {
+    match rename_tmp(&tmp, &effective) {
         Ok(()) => {
             // Same rename-durability guarantee as the JSON stores:
             // without it a power loss right after a reported-
@@ -1394,6 +1535,20 @@ fn write_file_atomic_core(
             // content (or lose a first save outright).
             sync_parent_dir(&effective);
             Ok(())
+        }
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied
+                && existing.as_ref().is_some_and(|md| md.is_file()) =>
+        {
+            // Rename denied after the tmp landed (directory
+            // permission changed mid-save, destination locked on
+            // Windows) but the existing file itself is writable
+            // (the read-only-file case returned above): fall back
+            // in place, exactly like the read-only-directory tmp
+            // creation denial. Other rename failures (cross-device,
+            // full disk) must not degrade to a truncating write.
+            let _ = fs::remove_file(&tmp);
+            write_in_place(&effective)
         }
         Err(e) => {
             let _ = fs::remove_file(&tmp);
@@ -1777,6 +1932,7 @@ fn apply_pause_play_key_migration(settings: &mut Settings) {
 /// storage yields an empty list; entries beyond [`MAX_RECENT_FILES`] are
 /// dropped.
 pub fn load_recent_files() -> Vec<String> {
+    sweep_config_dir_orphans_once();
     match recent_path() {
         Some(path) => {
             // Same shadowing guard as `load_settings`/`load_license`: a
@@ -1938,6 +2094,7 @@ pub struct LicenseRecord {
 /// mirroring the settings/recent-files import (a torn file must not
 /// shadow valid registry credentials forever).
 pub fn load_license() -> LicenseRecord {
+    sweep_config_dir_orphans_once();
     match license_path() {
         Some(path) => {
             // Same shadowing guard as `load_settings`: a present-but-
@@ -3604,6 +3761,133 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
     }
 
+    /// Rename can be denied after the tmp was created and synced
+    /// (directory permission changed mid-save, destination locked on
+    /// Windows): with a writable existing file the save must fall
+    /// back in place like the read-only-directory case instead of
+    /// failing outright. A non-permission rename failure must NOT
+    /// degrade to a truncating write.
+    #[test]
+    fn write_file_atomic_falls_back_in_place_when_rename_denied() {
+        let dir = temp_file("atomic-rename-denied")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let path = dir.join("macro.mcr");
+        fs::write(&path, "old").unwrap();
+        let denied = &mut |_: &Path, _: &Path| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "rename denied",
+            ))
+        };
+        write_file_atomic_with_rename(&path, b"new", &mut create_tmp_exclusive, denied).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        let litter: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(litter.is_empty(), "tmp litter left behind: {litter:?}");
+
+        // No existing file: nothing to write in place, denial stands.
+        let missing = dir.join("missing.mcr");
+        let err =
+            write_file_atomic_with_rename(&missing, b"new", &mut create_tmp_exclusive, denied)
+                .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!missing.exists());
+
+        // Non-permission rename failure: no truncating fallback.
+        let cross = &mut |_: &Path, _: &Path| {
+            Err(io::Error::new(
+                io::ErrorKind::CrossesDevices,
+                "cross-device",
+            ))
+        };
+        let err =
+            write_file_atomic_with_rename(&path, b"clobber", &mut create_tmp_exclusive, cross)
+                .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::CrossesDevices);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    /// Same rename-denied fallback for the JSON stores: an existing
+    /// regular store file is rewritten in place instead of the save
+    /// failing. A symlinked destination must NOT fall back (the
+    /// in-place write would clobber the link target the rename was
+    /// meant to replace, e.g. a planted `.bak` symlink).
+    #[cfg(unix)]
+    #[test]
+    fn atomic_replace_falls_back_in_place_when_rename_denied() {
+        let dir = temp_file("atomic-json-rename-denied")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let store = dir.join("settings.json");
+        fs::write(&store, "{\"a\":1}").unwrap();
+        let denied = &mut |_: &Path, _: &Path| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "rename denied",
+            ))
+        };
+        atomic_replace_with_rename(&store, b"{\"a\":2}", 0o600, true, denied).unwrap();
+        assert_eq!(fs::read_to_string(&store).unwrap(), "{\"a\":2}");
+        // The pre-existing file was created loose (umask); the
+        // in-place fallback tightens it to the replacement mode.
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&store).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "keep me").unwrap();
+        let link = dir.join("license.json.bak");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let err = atomic_replace_with_rename(&link, b"clobber", 0o600, false, denied).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+    }
+
+    /// A crash/kill between tmp creation and rename orphans
+    /// `<name>.tmp.<pid>.<counter>.<nanos>` in the config dir
+    /// forever. The startup sweep removes only files matching that
+    /// exact scheme, older than the threshold, from another process;
+    /// fresh tmp files (a concurrent writer), this process's own,
+    /// and unrelated user files stay.
+    #[test]
+    fn sweep_orphan_tmp_files_removes_only_stale_foreign_tmp() {
+        let dir = temp_file("orphan-sweep").parent().unwrap().to_path_buf();
+        let now_nanos: u128 = 1_800_000_000_000_000_000;
+        let hour: u128 = 3_600_000_000_000;
+        let stale = dir.join(format!(
+            "settings.json.tmp.4242.1a.{}",
+            now_nanos - 2 * hour
+        ));
+        let fresh = dir.join(format!(
+            "settings.json.tmp.4242.1b.{}",
+            now_nanos - hour / 2
+        ));
+        let own = dir.join(format!(
+            "settings.json.tmp.{}.1c.{}",
+            std::process::id(),
+            now_nanos - 2 * hour
+        ));
+        let user = dir.join("notes.tmp.4242.1d.notanumber");
+        let plain = dir.join("settings.json");
+        for p in [&stale, &fresh, &own, &user, &plain] {
+            fs::write(p, "x").unwrap();
+        }
+        let removed = sweep_orphan_tmp_files(&dir, now_nanos);
+        assert_eq!(removed, 1);
+        assert!(!stale.exists());
+        for p in [&fresh, &own, &user, &plain] {
+            assert!(p.exists(), "{} must survive the sweep", p.display());
+        }
+    }
+
     /// The tmp sibling must be CREATED with the existing file's
     /// mode, not created `0666 & umask` and chmod-ed afterwards:
     /// permission checks happen at open, so another local user who
@@ -3772,6 +4056,7 @@ mod tests {
                 ))
             },
             &mut |_| panic!("in-place fallback must not run on a write failure"),
+            &mut |tmp, effective| fs::rename(tmp, effective),
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);
