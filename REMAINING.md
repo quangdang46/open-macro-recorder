@@ -68,8 +68,11 @@ evidence from the named platform before it is marked done.
   (fake-portal verified; real GNOME/KDE flip still needs desktop
   verification). Windows high-contrast captions follow system colors
   since 2026-12-16 (cross-checked, not yet verified on real
-  Windows); client-area colours under high contrast, macOS Increase
-  Contrast and Linux GTK high-contrast themes are not mapped yet.
+  Windows). Main client surfaces (main window, command list,
+  launcher, dialog background) follow the system palette since
+  2026-12-16; menus, palette rail, strips and per-form widget/label
+  colours under high contrast are not mapped yet, and macOS Increase
+  Contrast / Linux GTK high-contrast detection is in progress.
   Text-only font scaling accessibility (fixed 11 px, no overflow)
   needs elastic layout or whole-window scaling plus per-dialog
   overflow verification.
