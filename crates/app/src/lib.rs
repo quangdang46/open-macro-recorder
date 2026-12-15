@@ -1146,6 +1146,22 @@ fn normalized_absolute(path: &Path) -> std::path::PathBuf {
 /// case table on exotic code points, where erring toward "same" is the
 /// safe direction for an overwrite guard.
 pub fn paths_same(a: &Path, b: &Path) -> bool {
+    // Hard links: two different canonical paths, one inode. The
+    // lexical compare below misses them, so an output hard-linked
+    // to the input (or to the runner template) slipped past the
+    // overwrite guards and compile silently broke the link.
+    // Identity is (device, inode) on unix; on Windows std exposes
+    // no stable file identity, so hard-linked spellings there are
+    // still only caught when the paths themselves match.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if x.dev() == y.dev() && x.ino() == y.ino() {
+                return true;
+            }
+        }
+    }
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(x), Ok(y)) => paths_eq(&x, &y),
         _ => paths_eq(&normalized_symlink_aware(a), &normalized_symlink_aware(b)),
@@ -1895,6 +1911,63 @@ mod tests {
         );
         // The source file is untouched.
         assert_eq!(std::fs::read(&mcr).unwrap(), b"DELAY : 1\n");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// A hard link to the input is the same file under another
+    /// name: canonical paths differ, so the lexical guard missed
+    /// it and compile silently broke the link (the input name kept
+    /// the macro, the output name became an exe). Reject it like
+    /// the identical-path case; same for an output hard-linked to
+    /// the runner template.
+    #[cfg(unix)]
+    #[test]
+    fn compile_rejects_hardlinked_output() {
+        let tmp = std::env::temp_dir().join(format!("or_compile_hardlink_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mcr = tmp.join("in.mcr");
+        std::fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let out_link = tmp.join("out.exe");
+        std::fs::hard_link(&mcr, &out_link).unwrap();
+        assert!(paths_same(&mcr, &out_link));
+        assert!(ensure_output_differs(&mcr, &out_link).is_err());
+
+        let runner = tmp.join("runner-fake");
+        let mut fake_runner = b"\xcf\xfa\xed\xfeFAKE-RUNNER".to_vec();
+        fake_runner.extend_from_slice(RUNNER_TEMPLATE_MARKER);
+        std::fs::write(&runner, &fake_runner).unwrap();
+        let err = compile_macro(
+            &mcr,
+            &out_link,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("identical"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(std::fs::read(&mcr).unwrap(), b"DELAY : 1\n");
+
+        // Output hard-linked to the runner template is rejected by
+        // the template guard in compile_commands.
+        let template_link = tmp.join("template-link.exe");
+        std::fs::hard_link(&runner, &template_link).unwrap();
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let err = compile_commands(
+            &commands,
+            &template_link,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("runner template"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(std::fs::read(&runner).unwrap(), fake_runner);
         std::fs::remove_dir_all(&tmp).ok();
     }
 
