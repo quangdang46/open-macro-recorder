@@ -7,6 +7,25 @@
 // Escape cancels; releasing the drag reports the rect.
 
 export component ImageOverlayForm inherits Window {
+    // Chrome theme pushed by Rust (`bind_chrome_dark!`), same prop set
+    // as every dialog form so the overlay follows live theme flips.
+    // Only the client palette is consumed here (sheet/label/frame);
+    // caption props exist for the shared apply macro.
+    in property <bool> chrome-dark: false;
+    in property <bool> chrome-high-contrast: false;
+    in property <color> chrome-caption-hc-bg: #000000;
+    in property <color> chrome-caption-hc-text: #ffffff;
+    in property <color> chrome-caption-hc-edge: #ffffff;
+    in property <color> chrome-caption-hc-hover-bg: #ffffff;
+    in property <color> chrome-caption-hc-hover-text: #000000;
+    in property <color> chrome-client-hc-face: #000000;
+    in property <color> chrome-client-hc-face-text: #ffffff;
+    in property <color> chrome-client-hc-window: #000000;
+    in property <color> chrome-client-hc-window-text: #ffffff;
+    in property <color> chrome-client-hc-highlight: #ffffff;
+    in property <color> chrome-client-hc-highlight-text: #000000;
+    in property <color> chrome-client-hc-gray-text: #808080;
+    in property <color> chrome-client-hc-border: #ffffff;
     // C# FormBorderStyle=None — chromeless fullscreen overlay.
     no-frame: true;
     // Screen size is set by Rust before showing (Rust knows monitor metrics).
@@ -18,8 +37,9 @@ export component ImageOverlayForm inherits Window {
     default-font-family: "Microsoft Sans Serif";
     // `BackColor = Color.FromArgb(255, 255, 192)` — the whole client
     // is pale yellow; Form.Opacity=0.3 (window alpha) fades it over
-    // the desktop.
-    background: #ffffc0;
+    // the desktop. Under high contrast the sheet takes the system
+    // window colour instead (still faded by the same alpha).
+    background: root.chrome-high-contrast ? root.chrome-client-hc-window : #ffffc0;
     // `Text = "EditFindImageOverlayForm"` (verbatim, sic).
     title: "EditFindImageOverlayForm";
 
@@ -53,7 +73,7 @@ export component ImageOverlayForm inherits Window {
         y: (parent.height - 55px) / 2;
         width: 100%;
         text: "Select a region with your mouse";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-window-text : #000000;
         font-size: 48px;
         font-weight: 700;
         horizontal-alignment: center;
@@ -69,7 +89,7 @@ export component ImageOverlayForm inherits Window {
         height: abs(root.drag-cur-y - root.drag-start-y);
         background: transparent;
         border-width: 1px;
-        border-color: #000000;
+        border-color: root.chrome-high-contrast ? root.chrome-client-hc-highlight : #000000;
     }
 
     // Whole-window mouse target.

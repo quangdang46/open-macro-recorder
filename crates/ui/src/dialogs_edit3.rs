@@ -1980,6 +1980,10 @@ fn open_region_overlay(
             return Err(e);
         }
     };
+    // Follow the system theme like every dialog: under high
+    // contrast the sheet/label/selection frame take the client
+    // palette instead of pale yellow/black.
+    crate::bind_chrome_dark!(overlay);
     overlay_set_screen(&overlay, &**host);
     let overlay_physical = host.screen_coords_physical();
     let on_region: Rc<dyn Fn(Rect)> = Rc::new(on_region);
@@ -3919,5 +3923,29 @@ mod tests {
             search_region: None,
         };
         assert!(none_img.eval_condition(&host));
+    }
+
+    /// The region overlay is a bare Window (no DialogWindow chrome),
+    /// so it needs the shared chrome-* props, the bind call, and
+    /// gated colours of its own — otherwise it stays pale
+    /// yellow/black under a high-contrast theme.
+    #[test]
+    fn image_overlay_follows_high_contrast_palette() {
+        let slint = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("ui/dialogs/misc_image_overlay.slint"),
+        )
+        .unwrap();
+        for needle in [
+            "chrome-high-contrast ? root.chrome-client-hc-window : #ffffc0",
+            "chrome-high-contrast ? root.chrome-client-hc-window-text : #000000",
+            "chrome-high-contrast ? root.chrome-client-hc-highlight : #000000",
+        ] {
+            assert!(slint.contains(needle), "overlay missing gate: {needle}");
+        }
+        assert!(
+            include_str!("dialogs_edit3.rs").contains("bind_chrome_dark!(overlay)"),
+            "overlay must bind the live chrome theme"
+        );
     }
 }
