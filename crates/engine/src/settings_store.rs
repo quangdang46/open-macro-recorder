@@ -147,7 +147,8 @@ pub fn preserve_corrupt_store(path: &Path, shape: StoreShape) {
 /// `serde_json` produces (duplicate keys last-wins, unknown keys
 /// verbatim) and never goes through repair. Only when strict parsing
 /// fails — a torn write missing the final `}`/`]`, a trailing comma,
-/// a hand-edited `NaN`/`Infinity`/`1e999` in one field, an
+/// a hand-edited `NaN`/`Infinity`/`1e999` in one field, JSONC
+/// comments (`//`/`/* */` outside strings), an
 /// unterminated last string — is the text run through the bounded
 /// repair in [`repair_store_json`] and parsed again, so the intact
 /// fields survive and only the damaged field falls back to its
@@ -560,6 +561,28 @@ fn repair_store_json(text: &str) -> Option<String> {
                 in_string = true;
                 i += 1;
             }
+            // JSONC comment outside a string (hand-edited store):
+            // whitespace-equivalent, so emit one space and skip it.
+            // A lone `/` is not a comment and falls through to the
+            // bare-token arm as garbage. An unterminated block
+            // comment runs to EOF; the fields before it still
+            // salvage and EOF closing applies as usual. Block
+            // comments do not nest — the first `*/` ends one.
+            b'/' if matches!(bytes.get(i + 1), Some(b'/' | b'*')) => {
+                out.push(b' ');
+                if bytes[i + 1] == b'/' {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                } else {
+                    i += 2;
+                    while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/'))
+                    {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                }
+            }
             _ => {
                 // Bare token: number, literal, or garbage word.
                 let start = i;
@@ -577,6 +600,11 @@ fn repair_store_json(text: &str) -> Option<String> {
                             | b':'
                             | b'"'
                     )
+                    // A comment hugging a token (`9/*fast*/`) ends
+                    // the token; a lone `/` (`1/2`) stays in it and
+                    // the whole token salvages as garbage.
+                    && !(bytes[i] == b'/'
+                        && matches!(bytes.get(i + 1), Some(b'/' | b'*')))
                 {
                     i += 1;
                 }
@@ -2684,6 +2712,92 @@ mod tests {
         // Truncated array (missing `]`).
         fs::write(&path, b"[\"/a.mcr\", \"/b.mcr\"").unwrap();
         assert_eq!(load_recent_files_from(&path), ["/a.mcr", "/b.mcr"]);
+    }
+
+    #[test]
+    fn salvage_jsonc_comments() {
+        // A hand-edited store with JSONC comments used to fail
+        // salvage entirely and reset every field to defaults.
+        let path = temp_file("salvage-jsonc");
+        fs::write(
+            &path,
+            b"// user settings\n{\n  /* speed */ \"PlaybackSpeed\": 9, // fast\n  \"NumberOfPlaybacks\": /* count */ 7\n}\n",
+        )
+        .unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 9);
+        assert_eq!(loaded.number_of_playbacks, 7);
+
+        // Comments hugging tokens, and a trailing comma whose next
+        // real token hides behind a comment.
+        fs::write(
+            &path,
+            b"{\"PlaybackSpeed\":9/*fast*/,\"NumberOfPlaybacks\":7//count\n,}",
+        )
+        .unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 9);
+        assert_eq!(loaded.number_of_playbacks, 7);
+
+        // Comment markers inside strings are data, including after
+        // an escaped quote.
+        let path = temp_file("salvage-jsonc-string");
+        fs::write(
+            &path,
+            br#"{"Email": "a//b@c", "Code": "/*XYZ*/ \" // keep",}"#,
+        )
+        .unwrap();
+        let record = load_license_from(&path);
+        assert_eq!(record.email, "a//b@c");
+        assert_eq!(record.code, "/*XYZ*/ \" // keep");
+
+        // Braces/quotes inside a block comment do not touch the
+        // bracket stack, and block comments do not nest: the first
+        // `*/` ends the comment.
+        assert_eq!(
+            parse_store_value("{\"a\": /* } ] \" { */ 1}"),
+            Some(serde_json::json!({"a": 1}))
+        );
+        assert_eq!(
+            parse_store_value("{\"a\": /* outer /* inner */ 2}"),
+            Some(serde_json::json!({"a": 2}))
+        );
+
+        // Unterminated block comment (torn edit): the intact fields
+        // before it survive; a value hidden behind it defaults.
+        assert_eq!(
+            parse_store_value("{\"a\": 1 /* torn"),
+            Some(serde_json::json!({"a": 1}))
+        );
+        assert_eq!(
+            parse_store_value("{\"a\": /* torn"),
+            Some(serde_json::json!({"a": null}))
+        );
+        // Line comment running into EOF without a newline.
+        assert_eq!(
+            parse_store_value("{\"a\": 1} // torn"),
+            Some(serde_json::json!({"a": 1}))
+        );
+
+        // Negative cases keep the old refusals: a comment-only file
+        // has no document, and a comment between two concatenated
+        // documents does not disambiguate them.
+        assert_eq!(parse_store_value("// nothing\n/* here */"), None);
+        assert_eq!(parse_store_value("{\"a\": 1} // splice\n{\"a\": 2}"), None);
+
+        // A lone slash is not a comment: it stays a garbage token,
+        // so only that field defaults and siblings survive.
+        let path = temp_file("salvage-jsonc-lone-slash");
+        for bad in ["/", "1/2"] {
+            fs::write(
+                &path,
+                format!("{{\"PlaybackSpeed\": {bad}, \"NumberOfPlaybacks\": 7}}"),
+            )
+            .unwrap();
+            let loaded = load_settings_from(&path);
+            assert_eq!(loaded.playback_speed, 5, "lone slash {bad}");
+            assert_eq!(loaded.number_of_playbacks, 7, "lone slash {bad}");
+        }
     }
 
     #[test]
