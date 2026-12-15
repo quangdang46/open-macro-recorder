@@ -80,8 +80,10 @@ evidence from the named platform before it is marked done.
   Slint 1.18.1; enablement matrix pinned by test). Faking Delete via
   cut would clobber the clipboard, and assigning text externally
   would wipe the undo stack.
-- Shift+marquee additive selection is an approximation, not yet
-  pinned against reference behaviour.
+- Shift+marquee is additive union like Ctrl (pinned 2026-12-16 as a
+  deliberate approximation, not reference-verified; modifier sampled
+  at mouse-down only). The launcher marquee still uses the older
+  clamp bounds.
 - Linux tray backend implemented 2026-12-15 (StatusNotifierItem via
   ksni, watcher-missing fallback preserved); real GNOME/KDE display,
   click/menu, Passive hiding and shell-restart behaviour still need
