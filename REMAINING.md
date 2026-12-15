@@ -71,8 +71,11 @@ evidence from the named platform before it is marked done.
   Windows). Main client surfaces (main window, command list,
   launcher, dialog background) follow the system palette since
   2026-12-16; menus, palette rail, strips and per-form widget/label
-  colours under high contrast are not mapped yet, and macOS Increase
-  Contrast / Linux GTK high-contrast detection is in progress.
+  colours follow the palette since 2026-12-16 (image-overlay tooltip
+  not mapped yet). macOS Increase Contrast and Linux GTK/KDE
+  high-contrast themes are detected since 2026-12-16 with a
+  max-contrast neutral palette approximation (no system palette is
+  exposed there); real toggle/theme verification still pending.
   Text-only font scaling accessibility (fixed 11 px, no overflow)
   needs elastic layout or whole-window scaling plus per-dialog
   overflow verification.
@@ -104,7 +107,9 @@ evidence from the named platform before it is marked done.
   place on ENOSPC (documented tradeoff).
 - Launcher typed relative macro paths are stored absolute since
   2026-12-16 (validated against the current cwd, then absolutized
-  lexically; pre-existing relative entries are not migrated). URL
+  lexically; pre-existing relative entries that resolve under the
+  current cwd are migrated on load since 2026-12-16, unresolvable
+  ones keep their spelling). URL
   starting with `-` passed to xdg-open. Linux IME mode keys map to
   Hangul/Henkan keysyms since 2026-12-16 (VK_PROCESSKEY stays
   unmapped, synthetic).
@@ -113,8 +118,8 @@ evidence from the named platform before it is marked done.
   the interval divides a day). Real launchd/schtasks firing still
   needs macOS/Windows verification.
 - Windows kill-on-close Job Object covers the dotnet child since
-  2026-12-16 (cross-checked only); other macro-launched children are
-  not in a job yet. macOS Insert/NumLock/OEM_102/media keys inject
+  2026-12-16 (cross-checked only); OPEN FILE/URL children detach by
+  design (documented 2026-12-16). macOS Insert/NumLock/OEM_102/media keys inject
   since 2026-12-16 (Apps/Menu and MediaStop have no macOS
   equivalent); real-machine verification still pending.
 - JSON store salvage limits: files over 4 MiB, nesting deeper than
