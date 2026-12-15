@@ -147,6 +147,12 @@ pub fn post_mouse_button(code: MouseEventCodes, delta: i32) -> bool {
 /// bead `open-recorder-rs-qa3`). No delay between the pair; the command
 /// layer owns the specified `PauseExecution(100)` gap.
 pub fn post_key(vk: i32, event_type: KeyboardEventType) -> bool {
+    // Media/volume VKs have no macOS keycode: physical media keys
+    // arrive as NX_SYSDEFINED aux-control events, so inject that
+    // shape instead of a keyboard event.
+    if let Some(nx_keytype) = vk_to_nx_keytype(vk) {
+        return post_media_key(nx_keytype, event_type);
+    }
     let Some(keycode) = vk_to_mac_keycode(vk) else {
         return false;
     };
@@ -170,6 +176,59 @@ pub fn post_key(vk: i32, event_type: KeyboardEventType) -> bool {
     };
     stamp_injected(&event);
     event.post(CGEventTapLocation::HID);
+    true
+}
+
+/// Windows media/volume VK -> IOKit `NX_KEYTYPE_*` aux-control code
+/// (ev_keymap.h). `None` for VKs with no aux-control equivalent
+/// (VK_MEDIA_STOP, browser/launch keys): those stay unmapped rather
+/// than aliasing a different action.
+pub fn vk_to_nx_keytype(vk: i32) -> Option<i64> {
+    Some(match vk {
+        0xAD => 7,  // VK_VOLUME_MUTE -> NX_KEYTYPE_MUTE
+        0xAE => 1,  // VK_VOLUME_DOWN -> NX_KEYTYPE_SOUND_DOWN
+        0xAF => 0,  // VK_VOLUME_UP -> NX_KEYTYPE_SOUND_UP
+        0xB0 => 17, // VK_MEDIA_NEXT_TRACK -> NX_KEYTYPE_NEXT
+        0xB1 => 18, // VK_MEDIA_PREV_TRACK -> NX_KEYTYPE_PREVIOUS
+        0xB3 => 16, // VK_MEDIA_PLAY_PAUSE -> NX_KEYTYPE_PLAY
+        _ => return None,
+    })
+}
+
+/// Post one NX_SYSDEFINED aux-control event (type 14, subtype 8 =
+/// NX_SUBTYPE_AUX_CONTROL_BUTTONS). The key identity rides in the
+/// data1 field (CGEventField 149): NX_KEYTYPE in the high word,
+/// 0x0A00 for down / 0x0B00 for up in the low word — the same
+/// encoding a physical media key produces. `KeyPress` expands to a
+/// down+up pair like [`post_key`].
+fn post_media_key(nx_keytype: i64, event_type: KeyboardEventType) -> bool {
+    let Some(source) = event_source() else {
+        return false;
+    };
+    let states: &[bool] = match event_type {
+        KeyboardEventType::KeyPress => &[true, false],
+        KeyboardEventType::KeyUp => &[false],
+        _ => &[true],
+    };
+    for &down in states {
+        let Ok(event) = CGEvent::new(source.clone()) else {
+            return false;
+        };
+        // SAFETY: CGEventType is repr(u32) and 14 is the documented
+        // NX_SYSDEFINED type; core-graphics simply has no variant
+        // for it. set_type forwards the raw value to CGEventSetType.
+        event.set_type(unsafe { std::mem::transmute::<u32, CGEventType>(14) });
+        event.set_integer_value_field(99, 8); // subtype: aux control buttons
+        let data1 = (nx_keytype << 16) | if down { 0x0A00 } else { 0x0B00 };
+        event.set_integer_value_field(149, data1);
+        event.set_flags(CGEventFlags::from_bits_truncate(if down {
+            0x0A00
+        } else {
+            0x0B00
+        }));
+        stamp_injected(&event);
+        event.post(CGEventTapLocation::HID);
+    }
     true
 }
 
@@ -206,7 +265,19 @@ pub fn vk_to_mac_keycode(vk: i32) -> Option<u16> {
         0x27 => 0x7C, // Right
         0x28 => 0x7D, // Down
         0x2E => 0x75, // VK_DELETE (Del) -> kVK_ForwardDelete
+        // VK_INSERT: Mac keyboards have no Insert key; the Help key
+        // (kVK_Help) occupies the Insert position on extended
+        // keyboards, so inject that physical key. VK_PAUSE already
+        // aliases the same keycode (see below) — the reverse map
+        // keeps Pause as the canonical recording identity.
+        0x2D => 0x72, // VK_INSERT -> kVK_Help (Insert position)
         0x14 => 0x39, // CapsLock
+        // VK_NUMLOCK: the keypad Clear key is the NumLock position
+        // on Mac extended keyboards; VK_CLEAR aliases it too and
+        // stays the reverse map's canonical identity.
+        0x90 => 0x47, // VK_NUMLOCK -> kVK_ANSI_KeypadClear
+        // VK_APPS (Menu key) has no Mac equivalent and stays
+        // unmapped rather than aliasing Command/Control.
         0x0C => 0x47, // VK_CLEAR -> kVK_ANSI_KeypadClear
         0x13 => 0x72, // VK_PAUSE -> kVK_Help
         // Digits 0-9 (VK 0x30..=0x39).
@@ -278,6 +349,7 @@ pub fn vk_to_mac_keycode(vk: i32) -> Option<u16> {
         0xDC => 0x2A, // backslash
         0xDD => 0x1E, // ]
         0xDE => 0x27, // '
+        0xE2 => 0x0A, // VK_OEM_102 (extra ISO key) -> kVK_ISO_Section
         _ => {
             // F-keys VK_F1..F20 (0x70..=0x83) -> ANSI kVK_F* table.
             if (0x70..=0x83).contains(&vk) {
@@ -415,6 +487,7 @@ pub fn mac_keycode_to_vk(keycode: u16) -> Option<i32> {
         0x27 => 0xDE, // '
         0x29 => 0xBA, // ;
         0x2A => 0xDC, // backslash
+        0x0A => 0xE2, // kVK_ISO_Section -> VK_OEM_102
         _ => return None,
     };
     Some(vk)
@@ -863,5 +936,30 @@ mod tests {
         assert_eq!(mac_keycode_to_vk(0x36), Some(0x5C)); // RightCommand -> RWin
                                                          // 0x5D is kVK_JIS_Yen — no VK equivalent, stays unmapped.
         assert_eq!(mac_keycode_to_vk(0x5D), None);
+    }
+
+    #[test]
+    fn insert_numlock_oem102_and_media_keys() {
+        // Insert/NumLock inject the physical key at their position
+        // on a Mac extended keyboard; recording keeps the older
+        // canonical identities (Pause/Clear) for those keycodes.
+        assert_eq!(vk_to_mac_keycode(0x2D), Some(0x72)); // Insert -> Help position
+        assert_eq!(vk_to_mac_keycode(0x90), Some(0x47)); // NumLock -> KeypadClear
+        assert_eq!(mac_keycode_to_vk(0x72), Some(0x13)); // Help records as Pause
+        assert_eq!(mac_keycode_to_vk(0x47), Some(0x0C)); // KeypadClear records as Clear
+                                                         // Extra ISO key round-trips.
+        assert_eq!(vk_to_mac_keycode(0xE2), Some(0x0A)); // OEM_102 -> ISO Section
+        assert_eq!(mac_keycode_to_vk(0x0A), Some(0xE2));
+        // Apps/Menu has no Mac equivalent: pinned unmapped.
+        assert_eq!(vk_to_mac_keycode(0x5D), None);
+        // Media/volume VKs are aux-control events, not keycodes.
+        assert_eq!(vk_to_nx_keytype(0xAD), Some(7)); // mute
+        assert_eq!(vk_to_nx_keytype(0xAE), Some(1)); // volume down
+        assert_eq!(vk_to_nx_keytype(0xAF), Some(0)); // volume up
+        assert_eq!(vk_to_nx_keytype(0xB0), Some(17)); // next track
+        assert_eq!(vk_to_nx_keytype(0xB1), Some(18)); // previous track
+        assert_eq!(vk_to_nx_keytype(0xB3), Some(16)); // play/pause
+        assert_eq!(vk_to_nx_keytype(0xB2), None); // stop: no NX equivalent
+        assert_eq!(vk_to_nx_keytype(0x41), None); // 'A' is a keycode, not media
     }
 }

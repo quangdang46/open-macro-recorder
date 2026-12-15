@@ -315,6 +315,66 @@ fn die_with_parent(cmd: &mut Command) {
 #[cfg(not(target_os = "linux"))]
 fn die_with_parent(_cmd: &mut Command) {}
 
+/// Windows backstop for a hard kill of the recorder (Task Manager
+/// "End task", `TerminateProcess`): no handler can run then, so the
+/// child is assigned to a Job Object with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. The job handle is kept in a
+/// process-lifetime list and never closed explicitly — the OS closes
+/// it when this process exits for any reason, which terminates the
+/// child and every descendant it spawned into the job. Handles
+/// accumulate one per `dotnet` phase (probe/build/run), which is
+/// bounded by how often a macro runs C# and is the price of not
+/// killing still-running grandchildren when a phase merely finishes.
+/// Assignment happens right after spawn (std cannot create the
+/// child suspended and resume it), so a grandchild forked in that
+/// sub-millisecond window can escape the job — the interrupt path's
+/// [`kill_tree`] still covers the graceful-stop cases. Any failure
+/// here degrades to the previous behaviour (no job), never to a
+/// failed spawn.
+#[cfg(windows)]
+fn assign_to_kill_on_close_job(child: &Child) {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    static JOB_HANDLES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+    // SAFETY: all handles are freshly created or borrowed from the
+    // live `Child`; the job handle is stored (never closed) on
+    // success and closed on every failure path.
+    unsafe {
+        let Ok(job) = CreateJobObjectW(None, windows::core::PCWSTR::null()) else {
+            return;
+        };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let configured = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .is_ok();
+        let assigned =
+            configured && AssignProcessToJobObject(job, HANDLE(child.as_raw_handle())).is_ok();
+        if assigned {
+            JOB_HANDLES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(job.0 as usize);
+        } else {
+            let _ = windows::Win32::Foundation::CloseHandle(job);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn assign_to_kill_on_close_job(_child: &Child) {}
+
 /// Spawn a `dotnet` phase child: install the interrupt handler,
 /// arm the die-with-parent backstop, and register the child (with
 /// its temp dir, when it has one) for interrupt cleanup. The
@@ -323,6 +383,7 @@ fn spawn_dotnet(cmd: &mut Command, temp_dir: Option<PathBuf>) -> std::io::Result
     crate::interrupt::install();
     die_with_parent(cmd);
     let child = cmd.spawn()?;
+    assign_to_kill_on_close_job(&child);
     register_active_child(child.id(), temp_dir);
     Ok(child)
 }
