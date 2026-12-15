@@ -5,9 +5,9 @@ nothing here is claimed done until it is verified on the target platform.
 
 ## Snapshot at pause
 
-- Branch `main`, latest pushed commit before this file: `bc26276`
-  (text-field context menu and classic edit shortcuts).
-- Most recent verified counts: ui lib 565/0, app lib 153/0,
+- Branch `main`, latest feature commit at pause: `73e3331`
+  (hold-to-repeat for spinner and list scrollbars).
+- Most recent verified counts: ui lib 566/0, app lib 153/0,
   scheduler 66/0, engine lib 865/0 (one known flaky C# stub test passes
   when run separately).
 - Last overall VM verification (2026-12-13): 1698 passed / 0 failed /
@@ -107,7 +107,7 @@ evidence from the named platform before it is marked done.
 ## How to resume
 
 1. `git pull`, confirm a clean tree on `main`, and check for open PRs.
-2. Clean `target/` if it has grown again (it was 33 GB at pause);
+2. Clean `target/` if it has grown again (it was cleaned at pause);
    never clean while cargo is running, and run only one cargo
    process at a time.
 3. Pick the highest-priority open item above: maintainer decision,
