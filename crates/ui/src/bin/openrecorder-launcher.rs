@@ -303,6 +303,10 @@ fn main_inner() -> ExitCode {
     openrecorder_ui::fonts::register_segoe_ui();
     openrecorder_ui::fonts::register_ms_sans_serif();
 
+    // Whole-window accessibility scale, shared with the recorder:
+    // export before the first window is created (see `ui_scale`).
+    openrecorder_ui::ui_scale::apply_ui_scale(&openrecorder_engine::load_settings());
+
     // `Program.Main`: only `nominimize` is meaningful (checked as
     // `GetCommandLineArgs()[1]` in C# — first real arg here).
     let args: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();

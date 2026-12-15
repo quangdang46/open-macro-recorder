@@ -62,6 +62,13 @@ pub struct Settings {
     pub standart_toolbar: bool,
     pub insert_toolbar: bool,
     pub check_for_updates: bool,
+    /// Whole-window UI scale in percent (100 = native). Accessibility
+    /// addition with no specified counterpart: the fixed 11 px text and
+    /// absolute-pixel dialog layouts cannot grow text alone without
+    /// clipping, so the UI scales the entire window (layout stays in
+    /// logical pixels, nothing overflows). Applied at startup; a
+    /// `SLINT_SCALE_FACTOR` already in the environment wins.
+    pub ui_scale_percent: i32,
 
     // ---- window geometry (-1 = unset) ----
     // C# keeps these in the registry (`WindowTop`/`WindowLeft`/
@@ -112,6 +119,7 @@ impl Default for Settings {
             standart_toolbar: true,
             insert_toolbar: true,
             check_for_updates: true,
+            ui_scale_percent: 100,
             window_top: -1,
             window_left: -1,
             window_width: -1,
@@ -123,6 +131,13 @@ impl Default for Settings {
 impl Settings {
     /// Specified: `PlaybackIgnoreTimeouts ? 0 : 1.3^(PlaybackSpeed-5)`.
     /// Only DELAY commands consume this.
+    /// Effective whole-window scale factor for `ui_scale_percent`,
+    /// clamped to 50%..=300% so a hand-edited store cannot produce an
+    /// unusable (or negative/zero) window. Exactly 1.0 at the default.
+    pub fn ui_scale_factor(&self) -> f32 {
+        self.ui_scale_percent.clamp(50, 300) as f32 / 100.0
+    }
+
     pub fn speed_coefficient(&self) -> f64 {
         if self.playback_ignore_timeouts {
             0.0
@@ -150,6 +165,30 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ignored.speed_coefficient(), 0.0);
+    }
+
+    #[test]
+    fn ui_scale_factor_defaults_to_one_and_clamps() {
+        assert_eq!(Settings::default().ui_scale_factor(), 1.0);
+        for (percent, factor) in [
+            (150, 1.5),
+            (50, 0.5),
+            (300, 3.0),
+            (0, 0.5),
+            (-20, 0.5),
+            (10_000, 3.0),
+        ] {
+            let s = Settings {
+                ui_scale_percent: percent,
+                ..Default::default()
+            };
+            assert_eq!(s.ui_scale_factor(), factor, "percent {percent}");
+        }
+        // Stores written before the field existed load at 100%.
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.ui_scale_percent, 100);
+        let json = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(json.contains("\"UiScalePercent\":100"));
     }
 
     #[test]
