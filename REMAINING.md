@@ -66,8 +66,13 @@ evidence from the named platform before it is marked done.
 
 - Theme: portal `SettingChanged` instant flip implemented 2026-12-15
   (fake-portal verified; real GNOME/KDE flip still needs desktop
-  verification). Text-only font scaling accessibility (fixed 11 px,
-  no overflow) and Windows high-contrast are not deeply audited.
+  verification). Windows high-contrast captions follow system colors
+  since 2026-12-16 (cross-checked, not yet verified on real
+  Windows); client-area colours under high contrast, macOS Increase
+  Contrast and Linux GTK high-contrast themes are not mapped yet.
+  Text-only font scaling accessibility (fixed 11 px, no overflow)
+  needs elastic layout or whole-window scaling plus per-dialog
+  overflow verification.
 - Text-field context menu: Delete row, Undo/Paste greying by
   undo-stack/clipboard state, and right-click caret placement are
   blocked on the toolkit exposing delete-selection / can-undo /
