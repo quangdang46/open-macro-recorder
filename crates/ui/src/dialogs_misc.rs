@@ -90,6 +90,10 @@ pub const SPEED_POSITION_MIN: i32 = 1;
 pub const SPEED_POSITION_MAX: i32 = 9;
 /// `tbNumberOfPlaybacks` Maximum.
 pub const MAX_NUMBER_OF_PLAYBACKS: i32 = 99999;
+/// `Settings.UiScalePercent` bounds (whole-window accessibility
+/// scale; mirrors the clamp in `Settings::ui_scale_factor`).
+pub const UI_SCALE_PERCENT_MIN: i32 = 50;
+pub const UI_SCALE_PERCENT_MAX: i32 = 300;
 
 /// Verbatim `lnkSmartRec_LinkClicked` MessageBox text.
 pub const SMART_REC_INFO_TEXT: &str = "By default Macro Recorder records mouse actions in absolute\r\ncoordinates (i.e. coordinates relative to the top left corner of the screen).\r\n\r\nCheck this option and Macro Recorder will\r\nattempt to record window-relative coordinates when necessary.\r\n\r\nE.g. - when you perform actions with your desktop or taskbar,\r\nMacro Recorder will record absolute screen coordinates. But as soon\r\nas you switch to a specific window, Macro Recorder will start\r\nrecording your actions in window-relative coordinates.\r\nSee the manual for more info.";
@@ -115,6 +119,10 @@ pub struct SettingsDraft {
     pub disable_startup_screen: bool,
     pub play_rec_forms_on_right: bool,
     pub hide_rec_confirmation: bool,
+    /// `Settings.UiScalePercent` (50..=300, applies next launch).
+    pub ui_scale_percent: i32,
+    /// Verbatim interface-scale spin text (U2) — parsed on OK.
+    pub ui_scale_percent_text: String,
     // ---- Recording tab ----
     pub enable_mouse_rec: bool,
     pub enable_keyboard_rec: bool,
@@ -152,6 +160,13 @@ impl SettingsDraft {
             disable_startup_screen: settings.disable_startup_screen,
             play_rec_forms_on_right: settings.play_rec_forms_on_the_right,
             hide_rec_confirmation: settings.hide_recording_confirmation,
+            ui_scale_percent: settings
+                .ui_scale_percent
+                .clamp(UI_SCALE_PERCENT_MIN, UI_SCALE_PERCENT_MAX),
+            ui_scale_percent_text: settings
+                .ui_scale_percent
+                .clamp(UI_SCALE_PERCENT_MIN, UI_SCALE_PERCENT_MAX)
+                .to_string(),
             enable_mouse_rec: settings.enable_mouse_recording,
             enable_keyboard_rec: settings.enable_keyboard_recording,
             spy_mode: settings.spy_mode,
@@ -221,6 +236,9 @@ impl SettingsDraft {
         settings.block_input_on_playback = self.block_keyboard;
         settings.play_rec_forms_on_the_right = self.play_rec_forms_on_right;
         settings.hide_recording_confirmation = self.hide_rec_confirmation;
+        settings.ui_scale_percent = self
+            .ui_scale_percent
+            .clamp(UI_SCALE_PERCENT_MIN, UI_SCALE_PERCENT_MAX);
     }
 
     /// `ValidateHotkeys` — the five duplicate-chord checks in the specified
@@ -278,9 +296,18 @@ impl SettingsDraft {
                     message: "Invalid number in \"Number of playbacks\".",
                 },
             )?;
+        let ui_scale_percent = parse_spin_text(
+            &self.ui_scale_percent_text,
+            UI_SCALE_PERCENT_MIN,
+            UI_SCALE_PERCENT_MAX,
+        )
+        .ok_or(HotkeyConflict {
+            message: "Invalid number in \"Interface scale\".",
+        })?;
         self.validate_hotkeys()?;
         let mut draft = self.clone();
         draft.number_of_playbacks = number_of_playbacks;
+        draft.ui_scale_percent = ui_scale_percent;
         draft.apply_to_settings(settings);
         Ok(())
     }
@@ -349,6 +376,8 @@ pub fn settings_draft_from_form(form: &SettingsForm) -> SettingsDraft {
         disable_startup_screen: form.get_disable_startup_screen(),
         play_rec_forms_on_right: form.get_play_rec_forms_on_right(),
         hide_rec_confirmation: form.get_hide_rec_confirmation(),
+        ui_scale_percent: form.get_ui_scale_percent(),
+        ui_scale_percent_text: form.get_ui_scale_percent_text().to_string(),
         enable_mouse_rec: form.get_enable_mouse_rec(),
         enable_keyboard_rec: form.get_enable_keyboard_rec(),
         spy_mode: form.get_spy_mode(),
@@ -390,6 +419,8 @@ pub fn apply_settings_draft_to_form(draft: &SettingsDraft, form: &SettingsForm) 
     form.set_disable_startup_screen(draft.disable_startup_screen);
     form.set_play_rec_forms_on_right(draft.play_rec_forms_on_right);
     form.set_hide_rec_confirmation(draft.hide_rec_confirmation);
+    form.set_ui_scale_percent(draft.ui_scale_percent);
+    form.set_ui_scale_percent_text(draft.ui_scale_percent.to_string().into());
     form.set_enable_mouse_rec(draft.enable_mouse_rec);
     // `SettingsForm_Load` freezes rbRecMouse/rbNoRecMouse `.Enabled` at
     // the load-time `cbEnableMouseRec.Checked` — `CheckedChanged` only
@@ -1387,6 +1418,7 @@ mod tests {
             record_mouse_offsets: true,
             step_by_step_play_key: 0x71,
             hide_recording_confirmation: true,
+            ui_scale_percent: 150,
             ..Default::default()
         };
         let draft = SettingsDraft::from_settings(&s);
@@ -1398,6 +1430,36 @@ mod tests {
             serde_json::to_string(&s).unwrap(),
             serde_json::to_string(&back).unwrap()
         );
+    }
+
+    #[test]
+    fn ui_scale_percent_commits_clamped_and_rejects_garbage() {
+        // Typed values clamp to 50..=300 on OK; garbage text rejects
+        // like the playbacks spin (U2) instead of keeping a stale %.
+        let mut draft = SettingsDraft::from_settings(&Settings::default());
+        assert_eq!(draft.ui_scale_percent, 100);
+        draft.ui_scale_percent_text = "150".into();
+        let mut settings = Settings::default();
+        draft.commit(&mut settings).unwrap();
+        assert_eq!(settings.ui_scale_percent, 150);
+        draft.ui_scale_percent_text = "999".into();
+        draft.commit(&mut settings).unwrap();
+        assert_eq!(settings.ui_scale_percent, UI_SCALE_PERCENT_MAX);
+        draft.ui_scale_percent_text = "10".into();
+        draft.commit(&mut settings).unwrap();
+        assert_eq!(settings.ui_scale_percent, UI_SCALE_PERCENT_MIN);
+        draft.ui_scale_percent_text = "abc".into();
+        let before = settings.ui_scale_percent;
+        assert!(draft.commit(&mut settings).is_err());
+        assert_eq!(settings.ui_scale_percent, before);
+        // A hand-edited out-of-range store loads clamped into the spin.
+        let stored = Settings {
+            ui_scale_percent: 500,
+            ..Default::default()
+        };
+        let draft = SettingsDraft::from_settings(&stored);
+        assert_eq!(draft.ui_scale_percent, UI_SCALE_PERCENT_MAX);
+        assert_eq!(draft.ui_scale_percent_text, "300");
     }
 
     #[test]
