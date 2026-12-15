@@ -102,13 +102,18 @@ evidence from the named platform before it is marked done.
 - Launcher typed relative macro paths are stored absolute since
   2026-12-16 (validated against the current cwd, then absolutized
   lexically; pre-existing relative entries are not migrated). URL
-  starting with `-` passed to xdg-open; IME virtual key is `None`
-  on Linux.
+  starting with `-` passed to xdg-open. Linux IME mode keys map to
+  Hangul/Henkan keysyms since 2026-12-16 (VK_PROCESSKEY stays
+  unmapped, synthetic).
 - launchd/cron recurring start date honoured since 2026-12-15
   (guard at-or-after FirstRun; launchd hourly phase anchored when
   the interval divides a day). Real launchd/schtasks firing still
   needs macOS/Windows verification.
-- Windows: Job Object so `kill -9` does not orphan child processes.
+- Windows kill-on-close Job Object covers the dotnet child since
+  2026-12-16 (cross-checked only); other macro-launched children are
+  not in a job yet. macOS Insert/NumLock/OEM_102/media keys inject
+  since 2026-12-16 (Apps/Menu and MediaStop have no macOS
+  equivalent); real-machine verification still pending.
 - JSON store salvage limits: files over 4 MiB, nesting deeper than
   512, JSONC, or two concatenated documents fall back to defaults
   plus a `.bak` copy.
