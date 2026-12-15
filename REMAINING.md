@@ -99,8 +99,11 @@ evidence from the named platform before it is marked done.
   is not checked, hardlink store/compile atomicity breaks the link,
   and the read-only-directory COPY fallback can still truncate in
   place on ENOSPC (documented tradeoff).
-- Launcher typed relative-path persistence; URL starting with `-`
-  passed to xdg-open; IME virtual key is `None` on Linux.
+- Launcher typed relative macro paths are stored absolute since
+  2026-12-16 (validated against the current cwd, then absolutized
+  lexically; pre-existing relative entries are not migrated). URL
+  starting with `-` passed to xdg-open; IME virtual key is `None`
+  on Linux.
 - launchd/cron recurring start date honoured since 2026-12-15
   (guard at-or-after FirstRun; launchd hourly phase anchored when
   the interval divides a day). Real launchd/schtasks firing still
