@@ -65,7 +65,8 @@ slint = { version = "1", features = [
 raw-window-handle = "0.6"
 # Launcher NotifyIcon port (internal design notes E6). 0.26.1 published
 # 2026-10-07 (>7 days before this pin). Only built on Windows/macOS —
-# on Linux tray-icon needs libappindicator/ksni which we don't pull.
+# On Linux the launcher tray uses ksni (StatusNotifierItem)
+# directly instead — see crates/ui/src/tray.rs.
 tray-icon = "0.26"
 # rfd: EditHotkeyForm browse picker + the delete "Are you sure?" Yes/No
 # MessageBox equivalent (no Slint message-box widget exists).

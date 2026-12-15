@@ -43,7 +43,7 @@ use openrecorder_ui::launcher_dialogs::{
 };
 use openrecorder_ui::launcher_runtime::{LauncherRuntime, GHOST_ROW_ID_BASE};
 use openrecorder_ui::strips::{self, PlaybackStripState};
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use openrecorder_ui::tray::TrayEvent;
 use openrecorder_ui::{LauncherEditHotkeyForm, LauncherRow, LauncherSettingsForm, LauncherWindow};
 use slint::{ComponentHandle, ModelRc, VecModel};
@@ -60,12 +60,12 @@ enum LauncherCmd {
     Exit,
 }
 
-/// The platform tray slot contents. `LauncherTray` is `!Send` and only
-/// exists on Windows/macOS (see `tray.rs`); elsewhere the slot is a
+/// The platform tray slot contents. `LauncherTray` only exists on
+/// Windows/macOS/Linux (see `tray.rs`); elsewhere the slot is a
 /// unit type so the same code compiles everywhere.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 type PlatformTray = Option<openrecorder_ui::tray::LauncherTray>;
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 type PlatformTray = Option<()>;
 
 /// Shared tray handle (`Rc` because `TrayIcon` is `!Send` and every
@@ -373,8 +373,9 @@ enum MinimizeToTrayAction {
     /// A tray icon exists to restore from: hide the window and show
     /// the icon (`MainForm_Resize`).
     HideToTray,
-    /// No tray icon to restore from (no tray backend, e.g. Linux,
-    /// or tray creation failed): hiding would strand the window,
+    /// No tray icon to restore from (no tray backend, or tray
+    /// creation failed, e.g. no StatusNotifier host on Linux):
+    /// hiding would strand the window,
     /// so minimize normally — taskbar/Dock restore still works and
     /// the button is not silently dead.
     Minimize,
@@ -557,7 +558,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
 
     // ---- tray icon (NotifyIcon port) ---------------------------------------
     // `TrayIcon` is `!Send`: created and polled on this UI thread only.
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     let tray_inner: PlatformTray = match openrecorder_ui::tray::LauncherTray::new() {
         Ok(t) => {
             // `MainForm_Resize` compatibility applied at construction: the
@@ -570,7 +571,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             None
         }
     };
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     let tray_inner: PlatformTray = None;
     let tray: TraySlot = Rc::new(RefCell::new(tray_inner));
 
@@ -658,7 +659,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         if pulse_topmost {
             let _ = strips::pulse_topmost(window.window());
         }
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
             if let Some(t) = tray.borrow().as_ref() {
                 t.set_visible(false);
@@ -728,7 +729,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     {
         let weak = window.as_weak();
         let state_mt = Rc::clone(&state);
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         let tray = Rc::clone(&tray);
         window.on_minimize_to_tray(move || {
             // btnMin_Click -> WindowState.Minimized -> MainForm_Resize:
@@ -736,9 +737,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             // already set `hidden = true`.)
             guard_ui_action(|| {
                 let Some(win) = weak.upgrade() else { return };
-                #[cfg(any(windows, target_os = "macos"))]
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 let have_tray = tray.borrow().as_ref().is_some();
-                #[cfg(not(any(windows, target_os = "macos")))]
+                #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
                 let have_tray = false;
                 match minimize_to_tray_action(state_mt.borrow().dialog_open, have_tray) {
                     MinimizeToTrayAction::Ignore => {
@@ -762,7 +763,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     }
                     MinimizeToTrayAction::HideToTray => {
                         let _ = win.hide();
-                        #[cfg(any(windows, target_os = "macos"))]
+                        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                         {
                             if let Some(t) = tray.borrow().as_ref() {
                                 t.set_visible(true);
@@ -1074,7 +1075,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
 
     // ---- initial rows + start visibility -------------------------------------
     state.borrow_mut().refresh_rows(&window);
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     {
         // MainForm_Resize compatibility: icon visible iff the form is hidden.
         if let Some(t) = tray.borrow().as_ref() {
@@ -1083,8 +1084,8 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     }
     // `StartMinimized` starts hidden ONLY when a tray icon exists to
     // restore from — with no tray (creation failed, or no tray
-    // backend at all, e.g. Linux where the tick tray-poll is cfg'd
-    // out) hiding at boot would strand the window forever. Same
+    // backend at all) hiding at boot would strand the window
+    // forever. Same
     // guard as the minimize-to-tray toolbar button.
     let have_tray = tray.borrow().as_ref().is_some();
     if !minimized || !have_tray {
@@ -1119,7 +1120,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 }
 
                 // Tray-icon double-click / "Show" / "Exit" menu.
-                #[cfg(any(windows, target_os = "macos"))]
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 {
                     if let Some(t) = tray.borrow().as_ref() {
                         for event in t.poll_events() {
@@ -1147,13 +1148,13 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 // exposes no minimise event, so poll `is_minimized` on the
                 // tick; unminimize first so `hide()` leaves a clean state
                 // (same end state as the specified `Hide()` — not iconic).
-                // Windows/macOS only: without a tray backend (Linux) hiding
+                // Only where a tray backend exists: without one hiding
                 // the window would leave no restore path. Same strand guard
                 // as the minimize-to-tray toolbar button: if `LauncherTray::new`
                 // failed there is no tray icon to restore from, so leave the
                 // window iconic (taskbar/Dock restore still works) instead of
                 // hiding it.
-                #[cfg(any(windows, target_os = "macos"))]
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 if !state.borrow().dialog_open
                     && !win.get_hidden()
                     && tray.borrow().as_ref().is_some()

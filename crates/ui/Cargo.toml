@@ -28,6 +28,10 @@ ab_glyph = "0.2.32"
 # (fallback_prompt.rs). Pure-Rust D-Bus; already in the workspace
 # lockfile via the engine's Wayland backend and rfd/accesskit.
 zbus = "5"
+# StatusNotifierItem tray for the launcher (tray.rs). async-io
+# runtime + blocking API: the same ksni build i-slint-core already
+# pulls into the lockfile, so no new crates enter the tree.
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon.workspace = true
