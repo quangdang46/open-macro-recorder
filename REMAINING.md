@@ -81,8 +81,9 @@ evidence from the named platform before it is marked done.
   ksni, watcher-missing fallback preserved); real GNOME/KDE display,
   click/menu, Passive hiding and shell-restart behaviour still need
   desktop verification (see Linux checklist above).
-- Mouse-offsets anchor behaviour through pause is not yet pinned.
-- `Recorder::clear()` has no UI caller.
+- Mouse-offsets anchor through pause pinned 2026-12-15 (anchor
+  retained, paused movement does not move it); `Recorder::clear()`
+  resets the anchor and remains without a UI caller by design.
 - `write_file_atomic` rename-failure fallback; orphan temp files have
   no startup sweep; hardlink compile output == source and hardlink
   store/compile atomicity break the link; read-only-directory COPY
@@ -100,8 +101,8 @@ evidence from the named platform before it is marked done.
   plus a `.bak` copy.
 - UTF-32 without BOM `.mcr` opens empty by design; cp1258/SJIS/GBK
   are out of scope; FIFO/device input can block indefinitely.
-- Import picker during Replace recording keeps the old macro plus the
-  imported rows.
+- Import picker during Replace recording fixed 2026-12-15 (only
+  imported rows join the merge base).
 - chown success is unverified (sandbox lacks CAP_CHOWN); macOS xattr
   handling is compile-checked only.
 
