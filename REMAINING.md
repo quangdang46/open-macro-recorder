@@ -82,8 +82,8 @@ evidence from the named platform before it is marked done.
   would wipe the undo stack.
 - Shift+marquee is additive union like Ctrl (pinned 2026-12-16 as a
   deliberate approximation, not reference-verified; modifier sampled
-  at mouse-down only). The launcher marquee still uses the older
-  clamp bounds.
+  at mouse-down only). Launcher marquee shares the same intersect
+  bounds since 2026-12-16.
 - Linux tray backend implemented 2026-12-15 (StatusNotifierItem via
   ksni, watcher-missing fallback preserved); real GNOME/KDE display,
   click/menu, Passive hiding and shell-restart behaviour still need
