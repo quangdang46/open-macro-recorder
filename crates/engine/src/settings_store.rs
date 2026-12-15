@@ -154,9 +154,14 @@ pub fn preserve_corrupt_store(path: &Path, shape: StoreShape) {
 /// fields survive and only the damaged field falls back to its
 /// default via the callers' per-field lenient probes. Repair never
 /// invents values (a damaged token becomes `null`, an incomplete
-/// member is dropped) and refuses ambiguous input (two concatenated
-/// documents, oversized or absurdly nested text), which keeps the old
-/// whole-document-defaults fallback. Note the file on disk is still
+/// member is dropped) and refuses ambiguous input (oversized or
+/// absurdly nested text), which keeps the old
+/// whole-document-defaults fallback. Two concatenated documents
+/// (sync splice / append after a torn save) salvage the FIRST
+/// complete document: saves are atomic replaces, never appends, so
+/// there is no evidence the second is newer, and trailing garbage
+/// after a complete document is dropped the same way. Note the
+/// file on disk is still
 /// corrupt after a salvaged load, so [`preserve_corrupt_store`]
 /// deliberately keeps using the STRICT parse: the first save still
 /// preserves the original bytes as `.bak`.
@@ -363,6 +368,10 @@ fn repair_store_json(text: &str) -> Option<String> {
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len() + 16);
     let mut stack: Vec<Frame> = Vec::new();
     let mut top_done = false;
+    // The top-level value was an object/array (every store shape):
+    // once it completes, anything after it is a spliced second
+    // document or trailing garbage and is dropped (first wins).
+    let mut top_was_container = false;
     let mut in_string = false;
     let mut string_pos = TokenPos::Value;
     // Output length before a trailing incomplete escape (`\` or
@@ -370,6 +379,9 @@ fn repair_store_json(text: &str) -> Option<String> {
     let mut incomplete_escape: Option<usize> = None;
     let mut i = 0;
     while i < bytes.len() {
+        if top_done && top_was_container && stack.is_empty() {
+            break;
+        }
         let b = bytes[i];
         if in_string {
             match b {
@@ -455,6 +467,9 @@ fn repair_store_json(text: &str) -> Option<String> {
                 i += 1;
             }
             b'{' | b'[' => {
+                if stack.is_empty() {
+                    top_was_container = true;
+                }
                 prepare_token(&mut out, &mut stack, top_done, true)?;
                 if stack.len() >= MAX_SALVAGE_DEPTH {
                     return None;
@@ -2785,6 +2800,68 @@ mod tests {
     }
 
     #[test]
+    fn salvage_concatenated_documents_keeps_first() {
+        // Two complete documents spliced together (sync conflict /
+        // append after a torn save): the first complete document
+        // wins instead of every setting resetting to defaults.
+        // Saves are atomic replaces, never appends, so there is no
+        // evidence the second document is newer; it stays
+        // recoverable from the `.bak` preserved on save (below).
+        let path = temp_file("salvage-concat");
+        fs::write(&path, b"{\"PlaybackSpeed\": 9}{\"PlaybackSpeed\": 1}").unwrap();
+        assert_eq!(load_settings_from(&path).playback_speed, 9);
+
+        // Whitespace/newlines and JSONC comments between (and after)
+        // the documents do not change the outcome.
+        fs::write(
+            &path,
+            b"// splice\n{\"PlaybackSpeed\": 9}\n  // second copy\n{\"PlaybackSpeed\": 1}\n",
+        )
+        .unwrap();
+        assert_eq!(load_settings_from(&path).playback_speed, 9);
+        assert_eq!(
+            parse_store_value("{\"a\": 1} /* splice */ {\"a\": 2}  "),
+            Some(serde_json::json!({"a": 1}))
+        );
+        // Trailing garbage after a complete document is dropped the
+        // same way.
+        assert_eq!(
+            parse_store_value("{\"a\": 1} trailing-garbage"),
+            Some(serde_json::json!({"a": 1}))
+        );
+
+        // Array stores salvage their first document too.
+        let path = temp_file("salvage-concat-recent");
+        fs::write(&path, b"[\"/a.mcr\"]\n[\"/b.mcr\"]").unwrap();
+        assert_eq!(load_recent_files_from(&path), ["/a.mcr"]);
+
+        // A first document that never completes keeps the old
+        // whole-document fallback: do not jump to the second
+        // document and guess.
+        let path = temp_file("salvage-concat-broken-first");
+        fs::write(&path, b"{\"PlaybackSpeed\": 9 {\"PlaybackSpeed\": 1}").unwrap();
+        assert_eq!(load_settings_from(&path).playback_speed, 5);
+        fs::write(&path, b"garbage {\"PlaybackSpeed\": 9}").unwrap();
+        assert_eq!(load_settings_from(&path).playback_speed, 5);
+
+        // Salvaged is not valid: the first save still preserves the
+        // exact spliced bytes as `.bak` (both documents recoverable
+        // by hand) and writes the first document's values.
+        let path = temp_file("salvage-concat-bak");
+        let original = b"{\"ForeignKey\": \"keep\", \"PlaybackSpeed\": 9}\n{\"PlaybackSpeed\": 1}";
+        fs::write(&path, original).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 9);
+        save_settings_to(&path, &loaded).unwrap();
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            original
+        );
+        assert!(fs::read_to_string(&path).unwrap().contains("ForeignKey"));
+        assert_eq!(load_settings_from(&path).playback_speed, 9);
+    }
+
+    #[test]
     fn salvage_jsonc_comments() {
         // A hand-edited store with JSONC comments used to fail
         // salvage entirely and reset every field to defaults.
@@ -2849,11 +2926,13 @@ mod tests {
             Some(serde_json::json!({"a": 1}))
         );
 
-        // Negative cases keep the old refusals: a comment-only file
-        // has no document, and a comment between two concatenated
-        // documents does not disambiguate them.
+        // A comment-only file has no document; a comment between
+        // two concatenated documents still salvages the first.
         assert_eq!(parse_store_value("// nothing\n/* here */"), None);
-        assert_eq!(parse_store_value("{\"a\": 1} // splice\n{\"a\": 2}"), None);
+        assert_eq!(
+            parse_store_value("{\"a\": 1} // splice\n{\"a\": 2}"),
+            Some(serde_json::json!({"a": 1}))
+        );
 
         // A lone slash is not a comment: it stays a garbage token,
         // so only that field defaults and siblings survive.
@@ -2882,10 +2961,11 @@ mod tests {
         fs::write(&path, b"{ not json !!!").unwrap();
         assert_eq!(load_settings_from(&path).playback_speed, 5);
 
-        // Two concatenated documents are ambiguous (sync splice):
-        // do not guess which one wins.
+        // Two concatenated documents (sync splice) salvage the
+        // first complete one; see
+        // `salvage_concatenated_documents_keeps_first`.
         fs::write(&path, b"{\"PlaybackSpeed\": 9}{\"PlaybackSpeed\": 1}").unwrap();
-        assert_eq!(load_settings_from(&path).playback_speed, 5);
+        assert_eq!(load_settings_from(&path).playback_speed, 9);
     }
 
     #[test]
