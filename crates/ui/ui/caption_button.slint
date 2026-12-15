@@ -7,6 +7,15 @@ export component CaptionButton inherits Rectangle {
     // System dark mode: the Wine reference's caption goes dark
     // (#212527 face, #5a5e60 ink) while the client stays light.
     in property <bool> dark: false;
+    // Windows high-contrast theme: system caption palette
+    // (GetSysColor via the host) overrides the hardcoded
+    // light/dark caption colours, hover included — HC themes
+    // use the highlight pair instead of the red close hover.
+    in property <bool> high-contrast: false;
+    in property <color> hc-bg: #000000;
+    in property <color> hc-text: #ffffff;
+    in property <color> hc-hover-bg: #ffffff;
+    in property <color> hc-hover-text: #000000;
     callback clicked();
 
     // Screen-reader name/action (glyph-only button otherwise).
@@ -17,7 +26,8 @@ export component CaptionButton inherits Rectangle {
     width: 46px;
     height: 32px;
     background: btn.has-hover
-        ? (kind == 3 ? #c42b1c : (dark ? #3c4043 : #e5e5e5))
+        ? (high-contrast ? hc-hover-bg
+            : (kind == 3 ? #c42b1c : (dark ? #3c4043 : #e5e5e5)))
         : #00000000;
 
     btn := TouchArea {
@@ -25,9 +35,11 @@ export component CaptionButton inherits Rectangle {
     }
 
     // glyph color: white on red close-hover, else caption ink.
-    property <color> glyph-color: (kind == 3 && btn.has-hover)
-        ? #ffffff
-        : (dark ? #5a5e60 : #1b1b1b);
+    property <color> glyph-color: high-contrast
+        ? (btn.has-hover ? hc-hover-text : hc-text)
+        : ((kind == 3 && btn.has-hover)
+            ? #ffffff
+            : (dark ? #5a5e60 : #1b1b1b));
 
     // minimize — 10x2 centered line
     if (kind == 0) : Rectangle {
@@ -54,7 +66,7 @@ export component CaptionButton inherits Rectangle {
         border-color: root.glyph-color;
         // front square must occlude the back one — fill with the caption
         // face colour so it blends into the titlebar.
-        background: dark ? #212527 : #ffffff;
+        background: high-contrast ? hc-bg : (dark ? #212527 : #ffffff);
     }
     if (kind == 2) : Rectangle {
         width: 8px; height: 8px;

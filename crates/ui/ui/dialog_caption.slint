@@ -29,6 +29,14 @@ export component DialogCaption inherits Rectangle {
     // System dark mode (set by the host window's `dark-chrome`): the
     // reference's caption face is #212527 with #5a5e60 ink under macOS dark.
     in property <bool> dark: false;
+    // Windows high-contrast system caption palette (see
+    // caption_button.slint); forwarded to the caption buttons.
+    in property <bool> high-contrast: false;
+    in property <color> hc-bg: #000000;
+    in property <color> hc-text: #ffffff;
+    in property <color> hc-edge: #ffffff;
+    in property <color> hc-hover-bg: #ffffff;
+    in property <color> hc-hover-text: #000000;
     callback close-pressed();
     callback min-pressed();
     callback max-pressed();
@@ -38,11 +46,11 @@ export component DialogCaption inherits Rectangle {
     // Win10/11 light caption — real OpenMacroRecorder uses the native Windows
     // caption, which on modern Windows is a flat white titlebar. Under
     // system dark mode the Wine reference renders #212527/#202020 instead.
-    background: dark ? #212527 : #ffffff;
+    background: high-contrast ? hc-bg : (dark ? #212527 : #ffffff);
     caption-edge := Rectangle {
         x: 0px; y: parent.height - 1px;
         width: 100%; height: 1px;
-        background: dark ? #202020 : #e5e5e5;
+        background: high-contrast ? hc-edge : (dark ? #202020 : #e5e5e5);
     }
 
     cap-drag := WindowMoveArea {
@@ -57,7 +65,7 @@ export component DialogCaption inherits Rectangle {
         }
         cap-title := Text {
             text: root.title-text;
-            color: dark ? #5a5e60 : #1b1b1b;
+            color: high-contrast ? hc-text : (dark ? #5a5e60 : #1b1b1b);
             font-size: 12px;
             x: root.show-icon ? 34px : 12px;
             y: 0px;
@@ -79,18 +87,33 @@ export component DialogCaption inherits Rectangle {
             height: parent.height;
             kind: 0;
             dark: root.dark;
+            high-contrast: root.high-contrast;
+            hc-bg: root.hc-bg;
+            hc-text: root.hc-text;
+            hc-hover-bg: root.hc-hover-bg;
+            hc-hover-text: root.hc-hover-text;
             clicked => { root.min-pressed(); }
         }
         if root.show-max : cap-max := CaptionButton {
             height: parent.height;
             kind: root.maximized ? 2 : 1;
             dark: root.dark;
+            high-contrast: root.high-contrast;
+            hc-bg: root.hc-bg;
+            hc-text: root.hc-text;
+            hc-hover-bg: root.hc-hover-bg;
+            hc-hover-text: root.hc-hover-text;
             clicked => { root.max-pressed(); }
         }
         if root.show-close : cap-close := CaptionButton {
             height: parent.height;
             kind: 3;
             dark: root.dark;
+            high-contrast: root.high-contrast;
+            hc-bg: root.hc-bg;
+            hc-text: root.hc-text;
+            hc-hover-bg: root.hc-hover-bg;
+            hc-hover-text: root.hc-hover-text;
             clicked => { root.close-pressed(); }
         }
     }

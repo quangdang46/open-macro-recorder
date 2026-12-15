@@ -11,6 +11,19 @@ export component WelcomeForm inherits DialogWindow {
     resize-border-width: 8px;
     in property <bool> chrome-dark: false;
     dark-chrome: chrome-dark;
+    // Windows high-contrast caption palette (system colours via Rust).
+    in property <bool> chrome-high-contrast: false;
+    in property <color> chrome-caption-hc-bg: #000000;
+    in property <color> chrome-caption-hc-text: #ffffff;
+    in property <color> chrome-caption-hc-edge: #ffffff;
+    in property <color> chrome-caption-hc-hover-bg: #ffffff;
+    in property <color> chrome-caption-hc-hover-text: #000000;
+    caption-high-contrast: chrome-high-contrast;
+    caption-hc-bg: chrome-caption-hc-bg;
+    caption-hc-text: chrome-caption-hc-text;
+    caption-hc-edge: chrome-caption-hc-edge;
+    caption-hc-hover-bg: chrome-caption-hc-hover-bg;
+    caption-hc-hover-text: chrome-caption-hc-hover-text;
     // Custom the desktop UI caption (no-frame): 32px bar + 137px client =
     // 169px outer for the specified ClientSize 386x137. C# FormBorderStyle
     // stays Sizable (default 4), MaximizeBox=MinimizeBox=false ->

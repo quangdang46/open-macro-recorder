@@ -475,7 +475,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    window.set_chrome_dark(openrecorder_ui::strips::chrome_dark());
+    openrecorder_ui::apply_chrome_theme!(window, openrecorder_ui::strips::chrome_theme());
 
     // `.mcr` parse failure inside `Replay` -> `Program.Main` catch ->
     // modal `ExceptionForm` -> process exit. Replay can fire on the
@@ -1106,6 +1106,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         // retried every tick (see main.rs `record_strip_pos`).
         let mut playback_strip_pos: Option<(i32, i32)> = None;
         let mut playback_hide_ticks = 0u32;
+        let last_caption_theme = std::cell::Cell::new(strips::chrome_theme());
         let tick = slint::Timer::default();
         tick.start(slint::TimerMode::Repeated, TICK, move || {
             guard_ui_action(|| {
@@ -1114,9 +1115,11 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 // Caption chrome tracks the system theme live (throttled
                 // inside) — flipping GNOME/KDE/macOS dark mode mid-session
                 // recolours the caption without a restart.
-                let dark = strips::refresh_chrome_dark();
-                if win.get_chrome_dark() != dark {
-                    win.set_chrome_dark(dark);
+                strips::refresh_chrome_dark();
+                let theme = strips::chrome_theme();
+                if last_caption_theme.get() != theme {
+                    last_caption_theme.set(theme);
+                    openrecorder_ui::apply_chrome_theme!(win, theme);
                 }
 
                 // Tray-icon double-click / "Show" / "Exit" menu.

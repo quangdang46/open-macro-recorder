@@ -24,8 +24,76 @@ use openrecorder_engine::{hotkey_string, PlaybackEvent, Settings};
 /// the system appearance live. The custom caption follows the SYSTEM
 /// appearance — the Wine reference's titlebar goes dark under macOS
 /// dark mode even though its client stays light.
+/// Caption colours taken from the operating system while a
+/// high-contrast theme is active (Windows `GetSysColor`). The
+/// custom caption is drawn by us, so without these it kept its
+/// light face and ink under a high-contrast theme that recolours
+/// every native caption. RGB triples; converted to Slint colours
+/// at the apply site.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CaptionColors {
+    pub bg: [u8; 3],
+    pub text: [u8; 3],
+    pub edge: [u8; 3],
+    pub hover_bg: [u8; 3],
+    pub hover_text: [u8; 3],
+}
+
+impl CaptionColors {
+    /// Map Win32 `COLORREF` system colours (0x00BBGGRR) onto the
+    /// caption palette: active-caption face/text for the bar,
+    /// active border for its bottom edge, highlight pair for
+    /// caption-button hover (including close — high-contrast
+    /// themes do not keep the red close hover).
+    fn from_sys_colors(
+        active_caption: u32,
+        caption_text: u32,
+        active_border: u32,
+        highlight: u32,
+        highlight_text: u32,
+    ) -> Self {
+        fn rgb(colorref: u32) -> [u8; 3] {
+            [
+                (colorref & 0xff) as u8,
+                ((colorref >> 8) & 0xff) as u8,
+                ((colorref >> 16) & 0xff) as u8,
+            ]
+        }
+        Self {
+            bg: rgb(active_caption),
+            text: rgb(caption_text),
+            edge: rgb(active_border),
+            hover_bg: rgb(highlight),
+            hover_text: rgb(highlight_text),
+        }
+    }
+}
+
+/// One snapshot of the system appearance the caption follows:
+/// dark-mode flag plus, when a high-contrast theme is active, the
+/// system caption palette that overrides the hardcoded light/dark
+/// caption colours.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ChromeTheme {
+    pub dark: bool,
+    pub high_contrast: Option<CaptionColors>,
+}
+
+impl ChromeTheme {
+    const LIGHT: Self = Self {
+        dark: false,
+        high_contrast: None,
+    };
+    #[cfg(test)]
+    const DARK: Self = Self {
+        dark: true,
+        high_contrast: None,
+    };
+}
+
+/// Cached caption theme snapshot + last detection time.
 struct ChromeDarkState {
-    value: bool,
+    value: ChromeTheme,
     last_check: Option<std::time::Instant>,
 }
 
@@ -36,8 +104,8 @@ impl ChromeDarkState {
     fn refresh_changed(
         &mut self,
         now: std::time::Instant,
-        detect: impl FnOnce() -> bool,
-    ) -> (bool, bool) {
+        detect: impl FnOnce() -> ChromeTheme,
+    ) -> (ChromeTheme, bool) {
         let due = self
             .last_check
             .is_none_or(|last| now.duration_since(last) >= CHROME_DARK_REFRESH_INTERVAL);
@@ -67,7 +135,7 @@ impl ChromeDarkState {
 const CHROME_DARK_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 
 static CHROME_DARK: std::sync::Mutex<ChromeDarkState> = std::sync::Mutex::new(ChromeDarkState {
-    value: false,
+    value: ChromeTheme::LIGHT,
     last_check: None,
 });
 
@@ -76,7 +144,7 @@ static CHROME_DARK: std::sync::Mutex<ChromeDarkState> = std::sync::Mutex::new(Ch
 /// `detect_dark_mode_inner`); macOS/Linux follow the system theme.
 pub fn init_chrome_dark() {
     let mut state = CHROME_DARK.lock().unwrap_or_else(|e| e.into_inner());
-    state.value = detect_dark_mode();
+    state.value = detect_chrome_theme();
     state.last_check = Some(std::time::Instant::now());
     drop(state);
     #[cfg(target_os = "linux")]
@@ -85,6 +153,16 @@ pub fn init_chrome_dark() {
 
 /// Whether custom caption chrome should render dark (system dark mode).
 pub fn chrome_dark() -> bool {
+    CHROME_DARK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .value
+        .dark
+}
+
+/// Current caption theme snapshot (dark flag + high-contrast
+/// system palette when active).
+pub fn chrome_theme() -> ChromeTheme {
     CHROME_DARK.lock().unwrap_or_else(|e| e.into_inner()).value
 }
 
@@ -117,14 +195,16 @@ fn note_system_theme_changed() {
 /// instead of keeping its creation-time caption until reopened.
 pub fn refresh_chrome_dark() -> bool {
     let mut state = CHROME_DARK.lock().unwrap_or_else(|e| e.into_inner());
-    CHROME_DARK_TARGETS.with(|targets| {
-        push_chrome_dark_if_changed(
-            &mut state,
-            &mut targets.borrow_mut(),
-            std::time::Instant::now(),
-            detect_dark_mode_live,
-        )
-    })
+    CHROME_DARK_TARGETS
+        .with(|targets| {
+            push_chrome_dark_if_changed(
+                &mut state,
+                &mut targets.borrow_mut(),
+                std::time::Instant::now(),
+                detect_chrome_theme_live,
+            )
+        })
+        .dark
 }
 
 /// Weak setters of the currently open dialogs' `chrome-dark`
@@ -133,17 +213,17 @@ pub fn refresh_chrome_dark() -> bool {
 /// not `Send`), hence thread-local storage.
 #[derive(Default)]
 struct ChromeDarkTargets {
-    targets: Vec<Box<dyn FnMut(bool) -> bool>>,
+    targets: Vec<Box<dyn FnMut(ChromeTheme) -> bool>>,
 }
 
 impl ChromeDarkTargets {
-    fn register(&mut self, target: impl FnMut(bool) -> bool + 'static) {
+    fn register(&mut self, target: impl FnMut(ChromeTheme) -> bool + 'static) {
         self.targets.push(Box::new(target));
     }
 
-    /// Push `dark` to every live target, dropping dead ones.
-    fn apply(&mut self, dark: bool) {
-        self.targets.retain_mut(|target| target(dark));
+    /// Push `theme` to every live target, dropping dead ones.
+    fn apply(&mut self, theme: ChromeTheme) {
+        self.targets.retain_mut(|target| target(theme));
     }
 
     #[cfg(test)]
@@ -158,8 +238,8 @@ fn push_chrome_dark_if_changed(
     state: &mut ChromeDarkState,
     targets: &mut ChromeDarkTargets,
     now: std::time::Instant,
-    detect: impl FnOnce() -> bool,
-) -> bool {
+    detect: impl FnOnce() -> ChromeTheme,
+) -> ChromeTheme {
     let (value, changed) = state.refresh_changed(now, detect);
     if changed {
         targets.apply(value);
@@ -181,8 +261,8 @@ thread_local! {
 /// starts the refresh timer: dialogs can be the only window alive
 /// (startup Trial gate, the fallback-prompt helper process), where
 /// no main-window/launcher tick exists to drive `refresh_chrome_dark`.
-pub fn register_chrome_dark_target(target: impl FnMut(bool) -> bool + 'static) {
-    let current = chrome_dark();
+pub fn register_chrome_dark_target(target: impl FnMut(ChromeTheme) -> bool + 'static) {
+    let current = chrome_theme();
     CHROME_DARK_TARGETS.with(|targets| {
         let mut targets = targets.borrow_mut();
         targets.register(target);
@@ -211,13 +291,11 @@ pub fn register_chrome_dark_target(target: impl FnMut(bool) -> bool + 'static) {
 #[macro_export]
 macro_rules! bind_chrome_dark {
     ($form:ident) => {{
-        $form.set_chrome_dark($crate::strips::chrome_dark());
+        $crate::apply_chrome_theme!($form, $crate::strips::chrome_theme());
         let weak = slint::ComponentHandle::as_weak(&$form);
-        $crate::strips::register_chrome_dark_target(move |dark| match weak.upgrade() {
+        $crate::strips::register_chrome_dark_target(move |theme| match weak.upgrade() {
             Some(form) => {
-                if form.get_chrome_dark() != dark {
-                    form.set_chrome_dark(dark);
-                }
+                $crate::apply_chrome_theme!(form, theme);
                 true
             }
             None => false,
@@ -225,8 +303,92 @@ macro_rules! bind_chrome_dark {
     }};
 }
 
-fn detect_dark_mode() -> bool {
-    detect_dark_mode_inner()
+/// Push a caption theme snapshot into a dialog form: the
+/// `chrome-dark` flag and high-contrast caption palette
+/// properties the form declares itself (forwarded to
+/// `DialogWindow` in its `.slint` file). A macro because every generated form type
+/// exposes the same inherent setter names but no shared trait.
+#[macro_export]
+macro_rules! apply_chrome_theme {
+    ($form:ident, $theme:expr) => {{
+        let theme = $theme;
+        $form.set_chrome_dark(theme.dark);
+        $form.set_chrome_high_contrast(theme.high_contrast.is_some());
+        if let Some(colors) = theme.high_contrast {
+            $form.set_chrome_caption_hc_bg($crate::strips::caption_slint_color(colors.bg));
+            $form.set_chrome_caption_hc_text($crate::strips::caption_slint_color(colors.text));
+            $form.set_chrome_caption_hc_edge($crate::strips::caption_slint_color(colors.edge));
+            $form.set_chrome_caption_hc_hover_bg($crate::strips::caption_slint_color(
+                colors.hover_bg,
+            ));
+            $form.set_chrome_caption_hc_hover_text($crate::strips::caption_slint_color(
+                colors.hover_text,
+            ));
+        }
+    }};
+}
+
+/// RGB triple to a Slint colour (caption palette apply sites).
+pub fn caption_slint_color(rgb: [u8; 3]) -> slint::Color {
+    slint::Color::from_rgb_u8(rgb[0], rgb[1], rgb[2])
+}
+
+fn detect_chrome_theme() -> ChromeTheme {
+    ChromeTheme {
+        dark: detect_dark_mode_inner(),
+        high_contrast: detect_high_contrast_caption_colors(),
+    }
+}
+
+/// Windows high-contrast caption palette, when a high-contrast
+/// theme is active. `SPI_GETHIGHCONTRAST` reports the flag;
+/// `GetSysColor` supplies the theme's caption/highlight colours
+/// so the custom caption matches the native captions around it.
+/// Other platforms have no equivalent system caption palette to
+/// mirror here (macOS Increase Contrast and Linux high-contrast
+/// GTK themes remain unaudited residuals).
+#[cfg(windows)]
+fn detect_high_contrast_caption_colors() -> Option<CaptionColors> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetSysColor, COLOR_ACTIVEBORDER, COLOR_ACTIVECAPTION, COLOR_CAPTIONTEXT, COLOR_HIGHLIGHT,
+        COLOR_HIGHLIGHTTEXT,
+    };
+    use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST};
+    let mut hc = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        dwFlags: 0,
+        lpszDefaultScheme: std::ptr::null_mut(),
+    };
+    // SAFETY: `hc` is a valid HIGHCONTRASTW out-pointer with
+    // cbSize set; SPI_GETHIGHCONTRAST only writes dwFlags (and
+    // the scheme pointer, which we never read or free — it
+    // points into system-owned storage for this query).
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            std::mem::size_of::<HIGHCONTRASTW>() as u32,
+            &mut hc as *mut HIGHCONTRASTW as *mut _,
+            0,
+        )
+    };
+    if ok == 0 || hc.dwFlags & HCF_HIGHCONTRASTON == 0 {
+        return None;
+    }
+    // SAFETY: GetSysColor takes a plain index and returns a
+    // COLORREF; no preconditions.
+    Some(CaptionColors::from_sys_colors(
+        unsafe { GetSysColor(COLOR_ACTIVECAPTION) },
+        unsafe { GetSysColor(COLOR_CAPTIONTEXT) },
+        unsafe { GetSysColor(COLOR_ACTIVEBORDER) },
+        unsafe { GetSysColor(COLOR_HIGHLIGHT) },
+        unsafe { GetSysColor(COLOR_HIGHLIGHTTEXT) },
+    ))
+}
+
+#[cfg(not(windows))]
+fn detect_high_contrast_caption_colors() -> Option<CaptionColors> {
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -257,11 +419,26 @@ fn detect_dark_mode_inner() -> bool {
 }
 
 /// Live re-detection for `refresh_chrome_dark`. Linux re-runs the
-/// same desktop checks as startup; Windows stays light (parity).
+/// same desktop checks as startup; Windows stays light outside
+/// high-contrast themes (parity), whose palette is re-read so
+/// toggling high contrast mid-session recolours the caption.
 /// macOS cannot re-read `effectiveAppearance` — `force_light_appearance`
 /// pinned it to Aqua — so read the system-wide `AppleInterfaceStyle`
 /// default instead ("Dark" when dark mode is on, absent when light;
 /// it tracks the auto/sunset schedule too).
+#[cfg(target_os = "macos")]
+fn detect_chrome_theme_live() -> ChromeTheme {
+    ChromeTheme {
+        dark: detect_dark_mode_live(),
+        high_contrast: None,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_chrome_theme_live() -> ChromeTheme {
+    detect_chrome_theme()
+}
+
 #[cfg(target_os = "macos")]
 fn detect_dark_mode_live() -> bool {
     use objc2_foundation::{NSString, NSUserDefaults};
@@ -269,11 +446,6 @@ fn detect_dark_mode_live() -> bool {
     defaults
         .stringForKey(&NSString::from_str("AppleInterfaceStyle"))
         .is_some_and(|style| style.to_string() == "Dark")
-}
-
-#[cfg(not(target_os = "macos"))]
-fn detect_dark_mode_live() -> bool {
-    detect_dark_mode_inner()
 }
 
 /// Whether a portal `SettingChanged(namespace, key, value)` signal
@@ -2990,19 +3162,20 @@ mod tests {
         // detector spawns gsettings).
         let t0 = std::time::Instant::now();
         let mut state = ChromeDarkState {
-            value: false,
+            value: ChromeTheme::LIGHT,
             last_check: Some(t0),
         };
         let detects = std::cell::Cell::new(0);
         let detect = || {
             detects.set(detects.get() + 1);
-            true
+            ChromeTheme::DARK
         };
         // Inside the throttle window: stale value, no detection.
         assert!(
             !state
                 .refresh_changed(t0 + std::time::Duration::from_millis(100), detect)
                 .0
+                .dark
         );
         assert_eq!(detects.get(), 0);
         // Past the window: live change picked up.
@@ -3013,11 +3186,12 @@ mod tests {
                     detect
                 )
                 .0
+                .dark
         );
         assert_eq!(detects.get(), 1);
         // Flipping back to light is picked up the same way.
         let t1 = t0 + CHROME_DARK_REFRESH_INTERVAL * 2 + std::time::Duration::from_millis(10);
-        assert!(!state.refresh_changed(t1, || false).0);
+        assert!(!state.refresh_changed(t1, || ChromeTheme::LIGHT).0.dark);
     }
 
     #[test]
@@ -3030,14 +3204,14 @@ mod tests {
         // the value did not change.
         let t0 = std::time::Instant::now();
         let mut state = ChromeDarkState {
-            value: false,
+            value: ChromeTheme::LIGHT,
             last_check: Some(t0),
         };
         let mut targets = ChromeDarkTargets::default();
         let open_dialog = std::rc::Rc::new(std::cell::Cell::new(false));
         let seen = std::rc::Rc::clone(&open_dialog);
-        targets.register(move |dark| {
-            seen.set(dark);
+        targets.register(move |theme| {
+            seen.set(theme.dark);
             true
         });
         // A dialog closed before the flip: its weak handle is dead.
@@ -3046,33 +3220,24 @@ mod tests {
 
         // No flip: no push, dead target not yet pruned by a push.
         let t1 = t0 + CHROME_DARK_REFRESH_INTERVAL + std::time::Duration::from_millis(1);
-        assert!(!push_chrome_dark_if_changed(
-            &mut state,
-            &mut targets,
-            t1,
-            || false
-        ));
+        assert!(
+            !push_chrome_dark_if_changed(&mut state, &mut targets, t1, || ChromeTheme::LIGHT).dark
+        );
         assert!(!open_dialog.get());
 
         // Flip to dark: the open dialog recolours live, dead pruned.
         let t2 = t1 + CHROME_DARK_REFRESH_INTERVAL + std::time::Duration::from_millis(1);
-        assert!(push_chrome_dark_if_changed(
-            &mut state,
-            &mut targets,
-            t2,
-            || true
-        ));
+        assert!(
+            push_chrome_dark_if_changed(&mut state, &mut targets, t2, || ChromeTheme::DARK).dark
+        );
         assert!(open_dialog.get(), "open dialog caption stayed light");
         assert_eq!(targets.len(), 1);
 
         // Flip back to light reaches it too.
         let t3 = t2 + CHROME_DARK_REFRESH_INTERVAL + std::time::Duration::from_millis(1);
-        assert!(!push_chrome_dark_if_changed(
-            &mut state,
-            &mut targets,
-            t3,
-            || false
-        ));
+        assert!(
+            !push_chrome_dark_if_changed(&mut state, &mut targets, t3, || ChromeTheme::LIGHT).dark
+        );
         assert!(!open_dialog.get());
     }
 
@@ -3084,16 +3249,78 @@ mod tests {
         // of waiting out the remaining seconds.
         let t0 = std::time::Instant::now();
         let mut state = ChromeDarkState {
-            value: false,
+            value: ChromeTheme::LIGHT,
             last_check: Some(t0),
         };
         let inside = t0 + std::time::Duration::from_millis(100);
-        assert!(!state.refresh_changed(inside, || true).0);
+        assert!(!state.refresh_changed(inside, || ChromeTheme::DARK).0.dark);
         state.invalidate();
-        let (value, changed) = state.refresh_changed(inside, || true);
-        assert!(value && changed, "invalidated refresh kept stale light");
+        let (value, changed) = state.refresh_changed(inside, || ChromeTheme::DARK);
+        assert!(
+            value.dark && changed,
+            "invalidated refresh kept stale light"
+        );
         // The throttle re-arms from the forced check.
-        assert!(!state.refresh_changed(inside, || false).1);
+        assert!(!state.refresh_changed(inside, || ChromeTheme::LIGHT).1);
+    }
+
+    #[test]
+    fn caption_colors_map_colorref_bgr_to_rgb() {
+        // COLORREF is 0x00BBGGRR: a pure-red system colour arrives
+        // as 0x000000FF and must land as RGB [255, 0, 0], not blue.
+        let colors = CaptionColors::from_sys_colors(
+            0x0000_0000, // black caption face (HC black theme)
+            0x00FF_FFFF, // white caption text
+            0x00FF_FFFF, // white active border
+            0x00FF_FF00, // cyan highlight (B=FF,G=FF,R=00)
+            0x0000_0000, // black highlight text
+        );
+        assert_eq!(colors.bg, [0, 0, 0]);
+        assert_eq!(colors.text, [255, 255, 255]);
+        assert_eq!(colors.edge, [255, 255, 255]);
+        assert_eq!(colors.hover_bg, [0, 255, 255]);
+        assert_eq!(colors.hover_text, [0, 0, 0]);
+    }
+
+    #[test]
+    fn high_contrast_flip_pushes_palette_to_open_dialogs() {
+        // Toggling a Windows high-contrast theme mid-session must
+        // push the system caption palette into open dialogs (and
+        // clear it again when the theme turns off), even though
+        // the dark flag itself never changes on Windows.
+        let hc = ChromeTheme {
+            dark: false,
+            high_contrast: Some(CaptionColors::from_sys_colors(
+                0,
+                0x00FF_FFFF,
+                0x00FF_FFFF,
+                0x00FF_FF00,
+                0,
+            )),
+        };
+        let t0 = std::time::Instant::now();
+        let mut state = ChromeDarkState {
+            value: ChromeTheme::LIGHT,
+            last_check: Some(t0),
+        };
+        let mut targets = ChromeDarkTargets::default();
+        let seen = std::rc::Rc::new(std::cell::Cell::new(ChromeTheme::LIGHT));
+        let sink = std::rc::Rc::clone(&seen);
+        targets.register(move |theme| {
+            sink.set(theme);
+            true
+        });
+        let t1 = t0 + CHROME_DARK_REFRESH_INTERVAL + std::time::Duration::from_millis(1);
+        let value = push_chrome_dark_if_changed(&mut state, &mut targets, t1, || hc);
+        assert_eq!(value, hc);
+        assert_eq!(seen.get(), hc, "open dialog never got HC palette");
+        // Same palette again: no change, no push needed.
+        let t2 = t1 + CHROME_DARK_REFRESH_INTERVAL + std::time::Duration::from_millis(1);
+        push_chrome_dark_if_changed(&mut state, &mut targets, t2, || hc);
+        // HC off: palette clears live.
+        let t3 = t2 + CHROME_DARK_REFRESH_INTERVAL + std::time::Duration::from_millis(1);
+        push_chrome_dark_if_changed(&mut state, &mut targets, t3, || ChromeTheme::LIGHT);
+        assert_eq!(seen.get(), ChromeTheme::LIGHT);
     }
 
     #[test]

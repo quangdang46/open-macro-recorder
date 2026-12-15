@@ -293,6 +293,20 @@ fn first_palette_child(win: &ui::MainWindow, spec: i32) -> i32 {
         .unwrap_or(-1)
 }
 
+/// Push a caption theme snapshot into the main window (dark flag
+/// + Windows high-contrast system palette when active).
+fn apply_main_caption_theme(window: &ui::MainWindow, theme: ui::strips::ChromeTheme) {
+    window.set_dark_chrome(theme.dark);
+    window.set_caption_high_contrast(theme.high_contrast.is_some());
+    if let Some(colors) = theme.high_contrast {
+        window.set_caption_hc_bg(ui::strips::caption_slint_color(colors.bg));
+        window.set_caption_hc_text(ui::strips::caption_slint_color(colors.text));
+        window.set_caption_hc_edge(ui::strips::caption_slint_color(colors.edge));
+        window.set_caption_hc_hover_bg(ui::strips::caption_slint_color(colors.hover_bg));
+        window.set_caption_hc_hover_text(ui::strips::caption_slint_color(colors.hover_text));
+    }
+}
+
 fn main() -> ExitCode {
     // Linux clipboard-serve helper subprocess: own the X11
     // selection so SET CLIPBOARD survives this process exiting.
@@ -703,7 +717,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             return ExitCode::FAILURE;
         }
     };
-    window.set_dark_chrome(ui::strips::chrome_dark());
+    apply_main_caption_theme(&window, ui::strips::chrome_theme());
 
     // Context menu tree is static (BuildContextMenu — every item enabled
     // in the specified), so populate it once alongside the palette rail.
@@ -1677,6 +1691,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let mut last_overflow_cutoff: Option<i32> = None;
         // `Screen.PrimaryScreen.Bounds` — primary display only;
         // `screen_width` is the all-monitor union edge (engine clamps).
+        let last_caption_theme = std::cell::Cell::new(ui::strips::chrome_theme());
         let screen_w = recorder.host().primary_screen_width();
         let screen_h = recorder.host().primary_screen_height();
         let screen_physical = recorder.host().screen_coords_physical();
@@ -1687,9 +1702,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // Caption chrome tracks the system theme live (throttled
                 // inside) — flipping GNOME/KDE/macOS dark mode mid-session
                 // recolours the caption without a restart.
-                let dark = ui::strips::refresh_chrome_dark();
-                if win.get_dark_chrome() != dark {
-                    win.set_dark_chrome(dark);
+                ui::strips::refresh_chrome_dark();
+                let theme = ui::strips::chrome_theme();
+                if last_caption_theme.get() != theme {
+                    last_caption_theme.set(theme);
+                    apply_main_caption_theme(&win, theme);
                 }
                 // the desktop UI resets each dropdown's incremental-search
                 // buffer when it closes. Esc/activation close through
