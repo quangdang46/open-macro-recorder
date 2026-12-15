@@ -71,8 +71,8 @@ evidence from the named platform before it is marked done.
   Windows). Main client surfaces (main window, command list,
   launcher, dialog background) follow the system palette since
   2026-12-16; menus, palette rail, strips and per-form widget/label
-  colours follow the palette since 2026-12-16 (image-overlay tooltip
-  not mapped yet). macOS Increase Contrast and Linux GTK/KDE
+  colours follow the palette since 2026-12-16, image-overlay
+  included. macOS Increase Contrast and Linux GTK/KDE
   high-contrast themes are detected since 2026-12-16 with a
   max-contrast neutral palette approximation (no system palette is
   exposed there); real toggle/theme verification still pending.
