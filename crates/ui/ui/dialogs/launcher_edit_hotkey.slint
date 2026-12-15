@@ -73,7 +73,7 @@ export component LauncherEditHotkeyForm inherits DialogWindow {
     max-height: 168px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
-    background: #f0f0f0;
+    background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
     title: "Edit Hotkey";
     // `$this.Icon` — the launcher form's dedicated 16px icon
     // (EditHotkeyForm/SettingsForm share it), not the app icon.
@@ -121,11 +121,20 @@ export component LauncherEditHotkeyForm inherits DialogWindow {
         x: 12px;
         y: 17px;
         text: "Macro file:";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
 
     // tbPath @96,14 174x20
     path-edit := DlgEdit {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Macro file";
         x: 96px;
         y: 14px;
@@ -135,6 +144,15 @@ export component LauncherEditHotkeyForm inherits DialogWindow {
 
     // btnBrowse "browse..." @276,12 75x23
     btn-browse := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 276px;
         y: 12px;
         width: 75px;
@@ -147,11 +165,20 @@ export component LauncherEditHotkeyForm inherits DialogWindow {
         x: 12px;
         y: 44px;
         text: "Bind to hotkey:";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
 
     // hotkeyControl1 @96,41 255x20 — launcher variant (no Win modifier).
     hk := HotkeyControl {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Bind to hotkey";
         x: 96px;
         y: 41px;
@@ -163,6 +190,15 @@ export component LauncherEditHotkeyForm inherits DialogWindow {
 
     // btnOK @195,101 75x23 — AcceptButton in C#.
     btn-ok := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 195px;
         y: 101px;
         width: 75px;
@@ -174,6 +210,15 @@ export component LauncherEditHotkeyForm inherits DialogWindow {
 
     // btnCancel @276,101 75x23 — CancelButton in C#.
     btn-cancel := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 276px;
         y: 101px;
         width: 75px;

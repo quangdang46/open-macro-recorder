@@ -46,7 +46,7 @@ export component AboutForm inherits DialogWindow {
     max-height: 230px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
-    background: #f0f0f0;
+    background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
     title: "About Macro Recorder";
 
     caption-close => { root.ok(); }
@@ -84,7 +84,7 @@ export component AboutForm inherits DialogWindow {
         x: 160px;
         y: 13px;
         text: "Macro Recorder";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         font-size: 11px;
     }
     // label2 "Version" (160,48); lblVersion (208,48).
@@ -92,13 +92,13 @@ export component AboutForm inherits DialogWindow {
         x: 160px;
         y: 48px;
         text: "Version";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
     Text {
         x: 208px;
         y: 48px;
         text: root.version-text;
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
     // label3 (160,80).
     Text {
@@ -106,7 +106,7 @@ export component AboutForm inherits DialogWindow {
         y: 80px;
         width: 200px;
         text: "Copyright OpenMacroRecorder contributors";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         // Wider fallback fonts (Linux without Microsoft Sans Serif)
         // overflow the 200px designer width; wrap onto a second line
         // (fits above lblDescription) instead of clipping mid-word.
@@ -118,12 +118,21 @@ export component AboutForm inherits DialogWindow {
         y: 115px;
         width: 200px;
         text: root.description-text;
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         wrap: word-wrap;
     }
 
     // btnOK (291,164,75x23) — AcceptButton+CancelButton.
     btn-ok := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 291px;
         y: 164px;
         width: 75px;

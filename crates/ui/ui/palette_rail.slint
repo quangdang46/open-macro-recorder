@@ -35,6 +35,18 @@ export struct PaletteEntry {
 }
 
 export component PaletteRail inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     // toolStrip2 Size.Width=60 is a DESIGN-pixel value; MainForm is the
     // only form with AutoScaleDimensions 9x20. The live Wine reference
     // (892x698 window = 1476x1172 client) puts the rail/list boundary
@@ -46,7 +58,7 @@ export component PaletteRail inherits Rectangle {
     // ToolStripProfessionalRenderer gradient on a vertical strip runs
     // left-to-right, darkening toward the list edge — measured on the
     // real-app screenshots (~#fcfcfc left -> ~#f3f3f3 right).
-    background: @linear-gradient(90deg, #fcfcfc 0%, #f8f8f8 55%, #f3f3f3 100%);
+    background: root.high-contrast ? root.hc-face : @linear-gradient(90deg, #fcfcfc 0%, #f8f8f8 55%, #f3f3f3 100%);
 
     // View > "Show insert toolbar" toggle (Settings.InsertToolbar).
     in property <bool> insert-toolbar-visible: true;
@@ -163,7 +175,7 @@ export component PaletteRail inherits Rectangle {
                     y: (parent.height - 1px) / 2;
                     width: parent.width - 8px;
                     height: 1px;
-                    background: #a0a0a0;
+                    background: root.high-contrast ? root.hc-border : #a0a0a0;
                 }
 
                 if entry.kind != 1 : btn := Rectangle {
@@ -173,7 +185,7 @@ export component PaletteRail inherits Rectangle {
                     // the desktop UI keeps the dropdown owner highlighted while
                     // its popup is open (pressed state), not just on hover.
                     property <bool> lit: touch.has-hover || i == root.open-index;
-                    background: lit ? #316ac5 : transparent;
+                    background: lit ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
 
                     // Rail icon. Reference ink measures ~21px wide x ~20px
                     // tall centred near x19 — ~2px left of rail centre and
@@ -194,7 +206,7 @@ export component PaletteRail inherits Rectangle {
                         x: parent.width - 9px;
                         y: (parent.height - 7px) / 2;
                         text: "▼";
-                        color: btn.lit ? #ffffff : #404040;
+                        color: btn.lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff) : (root.high-contrast ? root.hc-face-text : #404040);
                         font-size: 6px;
                     }
 
@@ -273,13 +285,13 @@ export component PaletteRail inherits Rectangle {
             width: 100%;
             height: 31px;
             property <bool> lit: ov-touch.has-hover || root.overflow-open;
-            background: lit ? #316ac5 : transparent;
+            background: lit ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
 
             Text {
                 x: parent.width - 12px;
                 y: parent.height - 12px;
                 text: "›";
-                color: overflow-btn.lit ? #ffffff : #404040;
+                color: overflow-btn.lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff) : (root.high-contrast ? root.hc-face-text : #404040);
                 font-size: 10px;
             }
 
@@ -326,7 +338,7 @@ export component PaletteRail inherits Rectangle {
         y: 5px;
         width: 1px;
         height: parent.height - 5px;
-        background: #a4a4a4;
+        background: root.high-contrast ? root.hc-border : #a4a4a4;
     }
 
     // Rail-item clicks while a popup is open are handled one level up:
@@ -354,6 +366,18 @@ export component PaletteRail inherits Rectangle {
 // rail's right edge. Rendered at MainWindow body level (above the command
 // list) so it is not covered by the list sibling.
 export component PalettePopup inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in property <PaletteEntry> entry;
     // rail-local y of the popup's top edge (PaletteRail.popup-y).
     in property <length> rail-y;
@@ -373,11 +397,11 @@ export component PalettePopup inherits Rectangle {
     height: entry.menu-height * 1px;
     // ToolStripDropDownMenu renders on a white surface like every other
     // the desktop UI dropdown (context menus use `white` too).
-    background: white;
+    background: root.high-contrast ? root.hc-window : white;
     border-width: 1px;
-    border-color: #a0a0a0;
+    border-color: root.high-contrast ? root.hc-border : #a0a0a0;
     // CS_DROPSHADOW — the desktop UI dropdowns cast a soft shadow down-right.
-    drop-shadow-color: #40000000;
+    drop-shadow-color: root.high-contrast ? transparent : #40000000;
     drop-shadow-offset-x: 2px;
     drop-shadow-offset-y: 3px;
     drop-shadow-blur: 6px;
@@ -401,7 +425,7 @@ export component PalettePopup inherits Rectangle {
                 // (menu_strip.slint): line ends ~3px inside the border.
                 width: parent.width - 36px;
                 height: 1px;
-                background: #a0a0a0;
+                background: root.high-contrast ? root.hc-border : #a0a0a0;
             }
             // Swallow clicks on separators — the desktop UI does nothing there
             // and keeps the dropdown open (same as menu_strip.slint).
@@ -416,7 +440,7 @@ export component PalettePopup inherits Rectangle {
                 // not an OR term — it would keep the hovered row lit
                 // after the selection moved elsewhere (two lit rows).
                 property <bool> lit: i == root.highlight;
-                background: lit ? #316ac5 : transparent;
+                background: lit ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
 
                 // Dropdowns cloned from the menu items keep the
                 // ~34px image/check margin even though rail popups
@@ -426,7 +450,7 @@ export component PalettePopup inherits Rectangle {
                     y: (parent.height - 12px) / 2;
                     text: child.label;
                     // the desktop UI dropdown highlight: white on #316ac5.
-                    color: menu-btn.lit ? #ffffff : #000000;
+                    color: menu-btn.lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff) : (root.high-contrast ? root.hc-window-text : #000000);
                     font-size: 11px;
                     overflow: elide;
                     width: parent.width - 34px - 14px;
@@ -473,6 +497,18 @@ export component PalettePopup inherits Rectangle {
 // back to the shared `palette-open-index`/`PalettePopup` path via their
 // `spec-index`, exactly like a visible rail dropdown.
 export component PaletteOverflowPopup inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in property <[PaletteEntry]> entries;
     // Rust-computed popup content size (`palette_overflow_height/width`).
     in property <length> popup-height;
@@ -496,10 +532,10 @@ export component PaletteOverflowPopup inherits Rectangle {
     y: rail-y;
     width: popup-width;
     height: popup-height;
-    background: white;
+    background: root.high-contrast ? root.hc-window : white;
     border-width: 1px;
-    border-color: #a0a0a0;
-    drop-shadow-color: #40000000;
+    border-color: root.high-contrast ? root.hc-border : #a0a0a0;
+    drop-shadow-color: root.high-contrast ? transparent : #40000000;
     drop-shadow-offset-x: 2px;
     drop-shadow-offset-y: 3px;
     drop-shadow-blur: 6px;
@@ -518,7 +554,7 @@ export component PaletteOverflowPopup inherits Rectangle {
                 y: (parent.height - 1px) / 2;
                 width: parent.width - 36px;
                 height: 1px;
-                background: #a0a0a0;
+                background: root.high-contrast ? root.hc-border : #a0a0a0;
             }
             // Swallow clicks on separators — the desktop UI does nothing there
             // and keeps the dropdown open (same as menu_strip.slint).
@@ -533,13 +569,13 @@ export component PaletteOverflowPopup inherits Rectangle {
                 // not an OR term — it would keep the hovered row lit
                 // after the selection moved elsewhere (two lit rows).
                 property <bool> lit: i == root.highlight;
-                background: lit ? #316ac5 : transparent;
+                background: lit ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
 
                 Text {
                     x: 34px;
                     y: (parent.height - 12px) / 2;
                     text: e.label;
-                    color: menu-btn.lit ? #ffffff : #000000;
+                    color: menu-btn.lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff) : (root.high-contrast ? root.hc-window-text : #000000);
                     font-size: 11px;
                     overflow: elide;
                     width: parent.width - 34px - (e.kind == 2 ? 22px : 14px);
@@ -551,7 +587,7 @@ export component PaletteOverflowPopup inherits Rectangle {
                     x: parent.width - 16px;
                     y: (parent.height - 10px) / 2;
                     text: "›";
-                    color: menu-btn.lit ? #ffffff : #404040;
+                    color: menu-btn.lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff) : (root.high-contrast ? root.hc-window-text : #404040);
                     font-size: 10px;
                 }
 

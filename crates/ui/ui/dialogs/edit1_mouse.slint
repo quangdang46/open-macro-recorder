@@ -139,6 +139,15 @@ export component EditMouseForm inherits EditDialogBase {
     // key-scope (see below).
     // cmbEventType @79,35 206x21 (DropDownList=2, 11 items incl HorizontalWheel)
     event-combo := EditableCombo {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Event type";
         x: 79px;
         y: 35px;
@@ -160,6 +169,15 @@ export component EditMouseForm inherits EditDialogBase {
     // lnkRelativeCurrHelp(28), cbUseCurrentCoords(29), numRandomize(30),
     // lblRandomizeHelp(33).
     grp := GroupBoxPanel {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 79px;
         y: 82px;
         width: 407px;
@@ -168,6 +186,15 @@ export component EditMouseForm inherits EditDialogBase {
 
         // textX @9,19 80x20 / textY @95,19 80x20
         x-edit := WinSpinInt {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Coordinates X";
             x: 9px;
             y: 19px;
@@ -179,6 +206,15 @@ export component EditMouseForm inherits EditDialogBase {
             enabled: !root.use-current-coords;
         }
         y-edit := WinSpinInt {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Coordinates Y";
             x: 95px;
             y: 19px;
@@ -194,13 +230,13 @@ export component EditMouseForm inherits EditDialogBase {
             x: 6px;
             y: 42px;
             text: root.cursor-x;
-            color: #696969;
+            color: root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #696969;
         }
         Text {
             x: 92px;
             y: 42px;
             text: root.cursor-y;
-            color: #696969;
+            color: root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #696969;
         }
 
         // label4 F2/F3 hint @212,21 (AutoSize in C# — designer 189x26 is
@@ -210,11 +246,20 @@ export component EditMouseForm inherits EditDialogBase {
             y: 21px;
             height: 26px;
             text: "Press F2 to capture current position\nPress F3 to hide main recorder window";
-            color: #696969;
+            color: root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #696969;
         }
 
         // rbAbsolute @9,76 / rbRelativeToWnd @9,99 / rbRelativeToCurr @9,122
         rb-absolute := DlgRadioButton {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 9px;
             y: 76px;
             text: "The above coordinates are absolute (screen-based)";
@@ -226,6 +271,15 @@ export component EditMouseForm inherits EditDialogBase {
             arrow-next => { root.coords-mode = 1; rb-relative-wnd.focus-control(); }
         }
         rb-relative-wnd := DlgRadioButton {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 9px;
             y: 99px;
             text: "The above coordinates are relative to the active (foreground) window";
@@ -237,6 +291,15 @@ export component EditMouseForm inherits EditDialogBase {
             arrow-next => { root.coords-mode = 2; rb-relative-curr.focus-control(); }
         }
         rb-relative-curr := DlgRadioButton {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 9px;
             y: 122px;
             text: "The above coordinates are offset to the previous mouse position";
@@ -250,6 +313,15 @@ export component EditMouseForm inherits EditDialogBase {
 
         // lnkRelativeCurrHelp "?" @350,124
         help-link := QuestionLink {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 350px;
             y: 124px;
             clicked => { root.field-help("relative-curr"); }
@@ -257,6 +329,15 @@ export component EditMouseForm inherits EditDialogBase {
 
         // cbUseCurrentCoords @9,145
         use-cur := DlgCheckBox {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 9px;
             y: 145px;
             text: "Ignore the above coordinates - execute at the current position.";
@@ -272,6 +353,15 @@ export component EditMouseForm inherits EditDialogBase {
             text: "Randomize coordinates by ";
         }
         rand-edit := WinSpinInt {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Randomize coordinates by";
             x: 147px;
             y: 177px;
@@ -287,6 +377,15 @@ export component EditMouseForm inherits EditDialogBase {
             text: "pixels";
         }
         help-link-2 := QuestionLink {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 227px;
             y: 179px;
             clicked => { root.field-help("randomize"); }
@@ -302,9 +401,18 @@ export component EditMouseForm inherits EditDialogBase {
         text: "Wheel:";
         // C# lblWheel.Enabled tracks txWheelDelta.Enabled — the desktop UI
         // disabled Label renders GrayText.
-        color: root.is-wheel-event ? #000000 : #6d6d6d;
+        color: root.is-wheel-event ? root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000 : root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #6d6d6d;
     }
     wheel-edit := WinSpinInt {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Wheel";
         x: 79px;
         y: 303px;
@@ -319,6 +427,15 @@ export component EditMouseForm inherits EditDialogBase {
     // Dropdown overlay — declared last so it paints above sibling
     // controls (a the desktop UI ComboBox dropdown is a top-level window).
     if event-combo.open && event-combo.values.length > 0 : ComboPopup {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 79px;
         y: 56px;
         width: 206px;

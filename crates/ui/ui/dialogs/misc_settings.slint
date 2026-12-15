@@ -16,6 +16,18 @@ import { DialogWindow } from "../dialog_window.slint";
 
 // One tab header in the TabControl strip.
 component SettingsTabHeader inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in property <string> title: "";
     in property <bool> selected: false;
     // Set while the TabControl scope has keyboard focus — the desktop UI draws
@@ -28,28 +40,28 @@ component SettingsTabHeader inherits Rectangle {
     height: 21px;
     // Unselected tab face samples #f0f0f0 (themed Control gray) on the
     // reference, not the darker #e1e1e1 previously used.
-    background: root.selected ? #ffffff : #f0f0f0;
+    background: root.selected ? root.high-contrast ? root.hc-window : #ffffff : root.high-contrast ? root.hc-face : #f0f0f0;
     border-width: 1px;
-    border-color: #a0a0a0;
+    border-color: root.high-contrast ? root.hc-border : #a0a0a0;
 
     // "Open" the bottom border of the selected tab into the page below.
     if root.selected : Rectangle {
         y: parent.height - 1px;
         width: 100%;
         height: 2px;
-        background: #ffffff;
+        background: root.high-contrast ? root.hc-window : #ffffff;
     }
     label := Text {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         text: root.title;
-        color: #000000;
+        color: root.high-contrast ? (root.selected ? root.hc-window-text : root.hc-face-text) : #000000;
         font-size: 11px;
     }
     TouchArea {
         clicked => { root.activate(); }
     }
-    if root.selected && root.kb-focused : WinFocusRect { }
+    if root.selected && root.kb-focused : WinFocusRect { line-color: root.high-contrast ? root.hc-window-text : #000000; }
     callback activate();
 }
 
@@ -95,7 +107,7 @@ export component SettingsForm inherits DialogWindow {
     max-height: 409px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
-    background: #f0f0f0;
+    background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
     title: "Settings";
 
     // C# SettingsForm_FormClosing cancels whenever DialogResult==None, so the
@@ -201,13 +213,22 @@ export component SettingsForm inherits DialogWindow {
         width: 475px;
         height: 324px;
         border-width: 1px;
-        border-color: #a0a0a0;
+        border-color: root.chrome-high-contrast ? root.chrome-client-hc-border : #a0a0a0;
         background: transparent;
     }
     // btnOK (331,342) / btnCancel (412,342). Declared before the
     // TabControl scope so Slint's declaration-order Tab traversal hits
     // them first — C# TabIndex: btnOK=0, btnCancel=1, tabControl1=2.
     btn-ok := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 331px;
         y: 342px;
         width: 75px;
@@ -218,6 +239,15 @@ export component SettingsForm inherits DialogWindow {
         clicked => { root.ok(); }
     }
     btn-cancel := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 412px;
         y: 342px;
         width: 75px;
@@ -253,24 +283,60 @@ export component SettingsForm inherits DialogWindow {
             spacing: 0px;
 
             SettingsTabHeader {
+                high-contrast: root.chrome-high-contrast;
+                hc-face: root.chrome-client-hc-face;
+                hc-face-text: root.chrome-client-hc-face-text;
+                hc-window: root.chrome-client-hc-window;
+                hc-window-text: root.chrome-client-hc-window-text;
+                hc-highlight: root.chrome-client-hc-highlight;
+                hc-highlight-text: root.chrome-client-hc-highlight-text;
+                hc-gray-text: root.chrome-client-hc-gray-text;
+                hc-border: root.chrome-client-hc-border;
                 title: "General";
                 selected: root.current-tab == 0;
                 kb-focused: tab-scope.has-focus;
                 activate => { root.current-tab = 0; }
             }
             SettingsTabHeader {
+                high-contrast: root.chrome-high-contrast;
+                hc-face: root.chrome-client-hc-face;
+                hc-face-text: root.chrome-client-hc-face-text;
+                hc-window: root.chrome-client-hc-window;
+                hc-window-text: root.chrome-client-hc-window-text;
+                hc-highlight: root.chrome-client-hc-highlight;
+                hc-highlight-text: root.chrome-client-hc-highlight-text;
+                hc-gray-text: root.chrome-client-hc-gray-text;
+                hc-border: root.chrome-client-hc-border;
                 title: "Recording settings";
                 selected: root.current-tab == 1;
                 kb-focused: tab-scope.has-focus;
                 activate => { root.current-tab = 1; }
             }
             SettingsTabHeader {
+                high-contrast: root.chrome-high-contrast;
+                hc-face: root.chrome-client-hc-face;
+                hc-face-text: root.chrome-client-hc-face-text;
+                hc-window: root.chrome-client-hc-window;
+                hc-window-text: root.chrome-client-hc-window-text;
+                hc-highlight: root.chrome-client-hc-highlight;
+                hc-highlight-text: root.chrome-client-hc-highlight-text;
+                hc-gray-text: root.chrome-client-hc-gray-text;
+                hc-border: root.chrome-client-hc-border;
                 title: "Playback settings";
                 selected: root.current-tab == 2;
                 kb-focused: tab-scope.has-focus;
                 activate => { root.current-tab = 2; }
             }
             SettingsTabHeader {
+                high-contrast: root.chrome-high-contrast;
+                hc-face: root.chrome-client-hc-face;
+                hc-face-text: root.chrome-client-hc-face-text;
+                hc-window: root.chrome-client-hc-window;
+                hc-window-text: root.chrome-client-hc-window-text;
+                hc-highlight: root.chrome-client-hc-highlight;
+                hc-highlight-text: root.chrome-client-hc-highlight-text;
+                hc-gray-text: root.chrome-client-hc-gray-text;
+                hc-border: root.chrome-client-hc-border;
                 title: "Keyboard shortcuts (hotkeys)";
                 selected: root.current-tab == 3;
                 kb-focused: tab-scope.has-focus;
@@ -288,7 +354,7 @@ export component SettingsForm inherits DialogWindow {
         visible: root.current-tab == 0;
         // TabPage.UseVisualStyleBackColor -> the page face is Window white,
         // not the form's #f0f0f0 Control gray (reference pixels confirm).
-        background: #ffffff;
+        background: root.chrome-high-contrast ? root.chrome-client-hc-window : #ffffff;
         clip: true;
 
         // All coords are tabPage-local (designer values). A few checkbox
@@ -298,6 +364,15 @@ export component SettingsForm inherits DialogWindow {
         // line under wider fallback fonts (Linux without Microsoft Sans
         // Serif). Same reason on the Recording/Playback tabs.
         WinCheckBox {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 75px;
             y: 32px;
             width: 372px;
@@ -306,6 +381,15 @@ export component SettingsForm inherits DialogWindow {
             checked <=> root.auto-play-shell-open;
         }
         WinCheckBox {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 75px;
             y: 100px;
             width: 372px;
@@ -315,6 +399,15 @@ export component SettingsForm inherits DialogWindow {
             enabled: root.auto-close-enabled;
         }
         WinCheckBox {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 75px;
             y: 163px;
             width: 300px;
@@ -322,6 +415,15 @@ export component SettingsForm inherits DialogWindow {
             checked <=> root.disable-startup-screen;
         }
         WinCheckBox {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 75px;
             y: 203px;
             width: 320px;
@@ -329,6 +431,15 @@ export component SettingsForm inherits DialogWindow {
             checked <=> root.play-rec-forms-on-right;
         }
         WinCheckBox {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 75px;
             y: 243px;
             width: 300px;
@@ -344,12 +455,21 @@ export component SettingsForm inherits DialogWindow {
         width: 467px;
         height: 298px;
         visible: root.current-tab == 1;
-        background: #ffffff;
+        background: root.chrome-high-contrast ? root.chrome-client-hc-window : #ffffff;
         clip: true;
 
         // Declaration order = the desktop UI Tab order: cbEnableMouseRec (TI 0),
         // cbEnableKeyboardRecording (TI 6), cbSpyMode (TI 7).
         WinCheckBox {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 20px;
             y: 75px;
             width: 200px;
@@ -357,6 +477,15 @@ export component SettingsForm inherits DialogWindow {
             checked <=> root.enable-mouse-rec;
         }
         WinCheckBox {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 20px;
             y: 45px;
             width: 200px;
@@ -364,6 +493,15 @@ export component SettingsForm inherits DialogWindow {
             checked <=> root.enable-keyboard-rec;
         }
         WinCheckBox {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 20px;
             y: 14px;
             width: 200px;
@@ -373,6 +511,15 @@ export component SettingsForm inherits DialogWindow {
 
         // grpMouse "Mouse recording" (130,77,331x215), enabled by cbEnableMouseRec.
         grp-mouse := GroupBoxPanel {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 130px;
             y: 77px;
             width: 331px;
@@ -394,6 +541,15 @@ export component SettingsForm inherits DialogWindow {
             // the desktop UI collapses the pair to one tab stop; keep them
             // adjacent in declaration order.
             rb-clicks-only := WinRadioML {
+                high-contrast: root.chrome-high-contrast;
+                hc-face: root.chrome-client-hc-face;
+                hc-face-text: root.chrome-client-hc-face-text;
+                hc-window: root.chrome-client-hc-window;
+                hc-window-text: root.chrome-client-hc-window-text;
+                hc-highlight: root.chrome-client-hc-highlight;
+                hc-highlight-text: root.chrome-client-hc-highlight-text;
+                hc-gray-text: root.chrome-client-hc-gray-text;
+                hc-border: root.chrome-client-hc-border;
                 x: 42px;
                 y: 19px;
                 width: 240px;
@@ -408,6 +564,15 @@ export component SettingsForm inherits DialogWindow {
                 arrow-next => { root.record-mouse-moves = true; rb-moves-also.focus-control(); }
             }
             rb-moves-also := WinRadioML {
+                high-contrast: root.chrome-high-contrast;
+                hc-face: root.chrome-client-hc-face;
+                hc-face-text: root.chrome-client-hc-face-text;
+                hc-window: root.chrome-client-hc-window;
+                hc-window-text: root.chrome-client-hc-window-text;
+                hc-highlight: root.chrome-client-hc-highlight;
+                hc-highlight-text: root.chrome-client-hc-highlight-text;
+                hc-gray-text: root.chrome-client-hc-gray-text;
+                hc-border: root.chrome-client-hc-border;
                 x: 42px;
                 y: 55px;
                 width: 240px;
@@ -422,6 +587,15 @@ export component SettingsForm inherits DialogWindow {
                 arrow-next => { root.record-mouse-moves = false; rb-clicks-only.focus-control(); }
             }
             WinCheckBox {
+                high-contrast: root.chrome-high-contrast;
+                hc-face: root.chrome-client-hc-face;
+                hc-face-text: root.chrome-client-hc-face-text;
+                hc-window: root.chrome-client-hc-window;
+                hc-window-text: root.chrome-client-hc-window-text;
+                hc-highlight: root.chrome-client-hc-highlight;
+                hc-highlight-text: root.chrome-client-hc-highlight-text;
+                hc-gray-text: root.chrome-client-hc-gray-text;
+                hc-border: root.chrome-client-hc-border;
                 x: 42px;
                 y: 91px;
                 width: 260px;
@@ -432,6 +606,15 @@ export component SettingsForm inherits DialogWindow {
 
             // grpAdvanced "Advanced" (35,114,254x95) — TI 13, tabs last.
             GroupBoxPanel {
+                high-contrast: root.chrome-high-contrast;
+                hc-face: root.chrome-client-hc-face;
+                hc-face-text: root.chrome-client-hc-face-text;
+                hc-window: root.chrome-client-hc-window;
+                hc-window-text: root.chrome-client-hc-window-text;
+                hc-highlight: root.chrome-client-hc-highlight;
+                hc-highlight-text: root.chrome-client-hc-highlight-text;
+                hc-gray-text: root.chrome-client-hc-gray-text;
+                hc-border: root.chrome-client-hc-border;
                 x: 35px;
                 y: 114px;
                 width: 254px;
@@ -440,6 +623,15 @@ export component SettingsForm inherits DialogWindow {
                 enabled: root.enable-mouse-rec;
 
                 WinCheckBox {
+                    high-contrast: root.chrome-high-contrast;
+                    hc-face: root.chrome-client-hc-face;
+                    hc-face-text: root.chrome-client-hc-face-text;
+                    hc-window: root.chrome-client-hc-window;
+                    hc-window-text: root.chrome-client-hc-window-text;
+                    hc-highlight: root.chrome-client-hc-highlight;
+                    hc-highlight-text: root.chrome-client-hc-highlight-text;
+                    hc-gray-text: root.chrome-client-hc-gray-text;
+                    hc-border: root.chrome-client-hc-border;
                     x: 9px;
                     y: 19px;
                     width: 236px;
@@ -449,6 +641,15 @@ export component SettingsForm inherits DialogWindow {
                     enabled: root.enable-mouse-rec;
                 }
                 WinCheckBox {
+                    high-contrast: root.chrome-high-contrast;
+                    hc-face: root.chrome-client-hc-face;
+                    hc-face-text: root.chrome-client-hc-face-text;
+                    hc-window: root.chrome-client-hc-window;
+                    hc-window-text: root.chrome-client-hc-window-text;
+                    hc-highlight: root.chrome-client-hc-highlight;
+                    hc-highlight-text: root.chrome-client-hc-highlight-text;
+                    hc-gray-text: root.chrome-client-hc-gray-text;
+                    hc-border: root.chrome-client-hc-border;
                     x: 9px;
                     y: 55px;
                     width: 236px;
@@ -458,6 +659,15 @@ export component SettingsForm inherits DialogWindow {
                     enabled: root.enable-mouse-rec;
                 }
                 link-more-info := WinLink {
+                    high-contrast: root.chrome-high-contrast;
+                    hc-face: root.chrome-client-hc-face;
+                    hc-face-text: root.chrome-client-hc-face-text;
+                    hc-window: root.chrome-client-hc-window;
+                    hc-window-text: root.chrome-client-hc-window-text;
+                    hc-highlight: root.chrome-client-hc-highlight;
+                    hc-highlight-text: root.chrome-client-hc-highlight-text;
+                    hc-gray-text: root.chrome-client-hc-gray-text;
+                    hc-border: root.chrome-client-hc-border;
                     x: 174px;
                     y: 32px;
                     width: 60px;
@@ -476,7 +686,7 @@ export component SettingsForm inherits DialogWindow {
         width: 467px;
         height: 298px;
         visible: root.current-tab == 2;
-        background: #ffffff;
+        background: root.chrome-high-contrast ? root.chrome-client-hc-window : #ffffff;
         clip: true;
 
         // Declaration order = the desktop UI Tab order: cbHidePlayWnd (TI 11),
@@ -485,6 +695,15 @@ export component SettingsForm inherits DialogWindow {
         // (TI 6), then groupBox3 (TI 15) child tbNumberOfPlaybacks (TI 8)
         // and cbDontRestorePosition (TI 16, a page-level control here).
         WinCheckBox {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 28px;
             y: 194px;
             width: 260px;
@@ -492,6 +711,15 @@ export component SettingsForm inherits DialogWindow {
             checked <=> root.hide-play-wnd;
         }
         WinCheckBox {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 28px;
             y: 217px;
             width: 260px;
@@ -499,6 +727,15 @@ export component SettingsForm inherits DialogWindow {
             checked <=> root.block-keyboard;
         }
         WinCheckBox {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 28px;
             y: 240px;
             width: 260px;
@@ -509,6 +746,15 @@ export component SettingsForm inherits DialogWindow {
 
         // groupBox2 "Playback speed" (28,6,409x97).
         GroupBoxPanel {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 28px;
             y: 6px;
             width: 409px;
@@ -516,6 +762,15 @@ export component SettingsForm inherits DialogWindow {
             title: "Playback speed";
 
             WinCheckBox {
+                high-contrast: root.chrome-high-contrast;
+                hc-face: root.chrome-client-hc-face;
+                hc-face-text: root.chrome-client-hc-face-text;
+                hc-window: root.chrome-client-hc-window;
+                hc-window-text: root.chrome-client-hc-window-text;
+                hc-highlight: root.chrome-client-hc-highlight;
+                hc-highlight-text: root.chrome-client-hc-highlight-text;
+                hc-gray-text: root.chrome-client-hc-gray-text;
+                hc-border: root.chrome-client-hc-border;
                 x: 65px;
                 y: 68px;
                 width: 340px;
@@ -527,6 +782,15 @@ export component SettingsForm inherits DialogWindow {
             // Min=1 Max=9 Value=1, ticks at every value (TickFrequency=1,
             // TickStyle.BottomRight).
             WinTrackBar {
+                high-contrast: root.chrome-high-contrast;
+                hc-face: root.chrome-client-hc-face;
+                hc-face-text: root.chrome-client-hc-face-text;
+                hc-window: root.chrome-client-hc-window;
+                hc-window-text: root.chrome-client-hc-window-text;
+                hc-highlight: root.chrome-client-hc-highlight;
+                hc-highlight-text: root.chrome-client-hc-highlight-text;
+                hc-gray-text: root.chrome-client-hc-gray-text;
+                hc-border: root.chrome-client-hc-border;
                 field-label: "Playback speed";
                 x: 119px;
                 y: 16px;
@@ -542,24 +806,33 @@ export component SettingsForm inherits DialogWindow {
                 y: 51px;
                 text: "Slow";
                 // C# grays the speed labels while "Ignore timeouts" is on.
-                color: root.playback-ignore-timeouts ? #6d6d6d : #000000;
+                color: root.playback-ignore-timeouts ? root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #6d6d6d : root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             }
             Text {
                 x: 176px;
                 y: 51px;
                 text: "Normal";
-                color: root.playback-ignore-timeouts ? #6d6d6d : #000000;
+                color: root.playback-ignore-timeouts ? root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #6d6d6d : root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             }
             Text {
                 x: 248px;
                 y: 51px;
                 text: "Fast";
-                color: root.playback-ignore-timeouts ? #6d6d6d : #000000;
+                color: root.playback-ignore-timeouts ? root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #6d6d6d : root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             }
         }
 
         // groupBox3 "Continuous replay" (28,109,409x69).
         GroupBoxPanel {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 28px;
             y: 109px;
             width: 409px;
@@ -570,10 +843,19 @@ export component SettingsForm inherits DialogWindow {
                 x: 105px;
                 y: 21px;
                 text: "replay";
-                color: #000000;
+                color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             }
             // tbNumberOfPlaybacks NumericUpDown (146,19,66x20) max 99999.
             WinSpinInt {
+                high-contrast: root.chrome-high-contrast;
+                hc-face: root.chrome-client-hc-face;
+                hc-face-text: root.chrome-client-hc-face-text;
+                hc-window: root.chrome-client-hc-window;
+                hc-window-text: root.chrome-client-hc-window-text;
+                hc-highlight: root.chrome-client-hc-highlight;
+                hc-highlight-text: root.chrome-client-hc-highlight-text;
+                hc-gray-text: root.chrome-client-hc-gray-text;
+                hc-border: root.chrome-client-hc-border;
                 field-label: "Continuous replay times";
                 x: 146px;
                 y: 19px;
@@ -587,18 +869,27 @@ export component SettingsForm inherits DialogWindow {
                 x: 218px;
                 y: 21px;
                 text: "times";
-                color: #000000;
+                color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             }
             Text {
                 x: 105px;
                 y: 42px;
                 width: 300px;
                 text: "(set to '0' for infinite playback, until aborted)";
-                color: #000000;
+                color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             }
         }
 
         WinCheckBox {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 28px;
             y: 262px;
             width: 300px;
@@ -614,7 +905,7 @@ export component SettingsForm inherits DialogWindow {
         width: 467px;
         height: 298px;
         visible: root.current-tab == 3;
-        background: #ffffff;
+        background: root.chrome-high-contrast ? root.chrome-client-hc-window : #ffffff;
         clip: true;
 
         // label9 at (59,21) — system-wide note.
@@ -623,7 +914,7 @@ export component SettingsForm inherits DialogWindow {
             y: 21px;
             width: 400px;
             text: "These keyboard shortcuts are \"system-wide\". This means they are fired\neven if Macro Recorder is not the foreground window.";
-            color: #000000;
+            color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             wrap: word-wrap;
         }
 
@@ -632,9 +923,18 @@ export component SettingsForm inherits DialogWindow {
             x: 42px;
             y: 77px;
             text: "Play / Pause / Resume playback:";
-            color: #000000;
+            color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         }
         hk-pause-play := HotkeyControl {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Play / Pause / Resume playback";
             x: 218px;
             y: 74px;
@@ -647,9 +947,18 @@ export component SettingsForm inherits DialogWindow {
             x: 42px;
             y: 104px;
             text: "Abort playback:";
-            color: #000000;
+            color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         }
         hk-abort-play := HotkeyControl {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Abort playback";
             x: 218px;
             y: 101px;
@@ -662,9 +971,18 @@ export component SettingsForm inherits DialogWindow {
             x: 42px;
             y: 189px;
             text: "Start / Pause / Resume recording:";
-            color: #000000;
+            color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         }
         hk-record := HotkeyControl {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Start / Pause / Resume recording";
             x: 218px;
             y: 186px;
@@ -677,9 +995,18 @@ export component SettingsForm inherits DialogWindow {
             x: 42px;
             y: 215px;
             text: "Abort recording:";
-            color: #000000;
+            color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         }
         hk-abort-rec := HotkeyControl {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Abort recording";
             x: 218px;
             y: 212px;
@@ -694,9 +1021,18 @@ export component SettingsForm inherits DialogWindow {
             x: 42px;
             y: 130px;
             text: "Step-by-step playback";
-            color: #000000;
+            color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         }
         hk-step-by-step := HotkeyControl {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Step-by-step playback";
             x: 218px;
             y: 127px;

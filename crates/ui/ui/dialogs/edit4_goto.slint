@@ -79,11 +79,20 @@ export component EditGotoForm inherits EditDialogBase {
         x: 32px;
         y: 137px;
         text: "Where to jump (label name):";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
     // cmbLabelName at (177,134,261x21); its dropdown renders via the
     // ComboPopup overlay at the end of dlg-keys (see below).
     label-combo := EditableCombo {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 177px;
         y: 134px;
         width: 261px;
@@ -98,6 +107,15 @@ export component EditGotoForm inherits EditDialogBase {
     // Dropdown overlay — declared last so it paints above sibling
     // controls (a the desktop UI ComboBox dropdown is a top-level window).
     if label-combo.open && label-combo.values.length > 0 : ComboPopup {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 177px;
         y: 155px;
         width: 261px;

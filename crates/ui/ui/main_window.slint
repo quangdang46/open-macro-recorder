@@ -1169,6 +1169,15 @@ export component MainWindow inherits Window {
             // menu_strip.slint. `open-index`/`open-x` feed the dropdown
             // overlay below; body content starts right under it.
             menu-strip := MenuStrip {
+                high-contrast: root.caption-high-contrast;
+                hc-face: root.client-hc-face;
+                hc-face-text: root.client-hc-face-text;
+                hc-window: root.client-hc-window;
+                hc-window-text: root.client-hc-window-text;
+                hc-highlight: root.client-hc-highlight;
+                hc-highlight-text: root.client-hc-highlight-text;
+                hc-gray-text: root.client-hc-gray-text;
+                hc-border: root.client-hc-border;
                 open-index <=> root.menu-open-index;
                 open-x <=> root.menu-open-x;
                 menu-kb: root.menu-kb;
@@ -1522,6 +1531,15 @@ export component MainWindow inherits Window {
                 // palette.rs from insert_spec.rs; the rail component and its
                 // dropdown popup are owned by the ui-palette bead.
                 palette := PaletteRail {
+                    high-contrast: root.caption-high-contrast;
+                    hc-face: root.client-hc-face;
+                    hc-face-text: root.client-hc-face-text;
+                    hc-window: root.client-hc-window;
+                    hc-window-text: root.client-hc-window-text;
+                    hc-highlight: root.client-hc-highlight;
+                    hc-highlight-text: root.client-hc-highlight-text;
+                    hc-gray-text: root.client-hc-gray-text;
+                    hc-border: root.client-hc-border;
                     entries: root.palette-entries;
                     entries-height: root.palette-entries-height;
                     insert-toolbar-visible: root.insert-toolbar-visible;
@@ -1728,6 +1746,15 @@ export component MainWindow inherits Window {
         // past the window — AL15c); y = caption + menu strip + toolbar
         // height (56px = 32 caption + 24 strip, body coords).
         if root.open-menu == 0 : DropDownMenu {
+            high-contrast: root.caption-high-contrast;
+            hc-face: root.client-hc-face;
+            hc-face-text: root.client-hc-face-text;
+            hc-window: root.client-hc-window;
+            hc-window-text: root.client-hc-window-text;
+            hc-highlight: root.client-hc-highlight;
+            hc-highlight-text: root.client-hc-highlight-text;
+            hc-gray-text: root.client-hc-gray-text;
+            hc-border: root.client-hc-border;
             popup-width: 627px; // recordSpecial dropdown designer width
             x: max(0px, min(rec-caret.x, root.width - 627px));
             y: 56px + (root.standard-toolbar-visible ? 34px : 0px);
@@ -1744,6 +1771,15 @@ export component MainWindow inherits Window {
             }
         }
         if root.open-menu == 1 : DropDownMenu {
+            high-contrast: root.caption-high-contrast;
+            hc-face: root.client-hc-face;
+            hc-face-text: root.client-hc-face-text;
+            hc-window: root.client-hc-window;
+            hc-window-text: root.client-hc-window-text;
+            hc-highlight: root.client-hc-highlight;
+            hc-highlight-text: root.client-hc-highlight-text;
+            hc-gray-text: root.client-hc-gray-text;
+            hc-border: root.client-hc-border;
             popup-width: 614px; // playPartial dropdown designer width
             x: max(0px, min(play-caret.x, root.width - 614px));
             y: 56px + (root.standard-toolbar-visible ? 34px : 0px);
@@ -1766,6 +1802,15 @@ export component MainWindow inherits Window {
         // inside PalettePopup; y = caption+menu+toolbar offset +
         // rail-local popup-y.
         if root.palette-open-index >= 0 : PalettePopup {
+            high-contrast: root.caption-high-contrast;
+            hc-face: root.client-hc-face;
+            hc-face-text: root.client-hc-face-text;
+            hc-window: root.client-hc-window;
+            hc-window-text: root.client-hc-window-text;
+            hc-highlight: root.client-hc-highlight;
+            hc-highlight-text: root.client-hc-highlight-text;
+            hc-gray-text: root.client-hc-gray-text;
+            hc-border: root.client-hc-border;
             entry: root.palette-entries[root.palette-open-index];
             rail-y: 56px
                 + (root.standard-toolbar-visible ? 34px : 0px)
@@ -1790,6 +1835,15 @@ export component MainWindow inherits Window {
         // so a latched `palette-overflow-open` (restore_overflow with no
         // overflow button) can't leave an invisible popup owning keys.
         if root.palette-overflow-effective : PaletteOverflowPopup {
+            high-contrast: root.caption-high-contrast;
+            hc-face: root.client-hc-face;
+            hc-face-text: root.client-hc-face-text;
+            hc-window: root.client-hc-window;
+            hc-window-text: root.client-hc-window-text;
+            hc-highlight: root.client-hc-highlight;
+            hc-highlight-text: root.client-hc-highlight-text;
+            hc-gray-text: root.client-hc-gray-text;
+            hc-border: root.client-hc-border;
             entries: root.palette-overflow-entries;
             popup-height: root.palette-overflow-height;
             popup-width: root.palette-overflow-width;
@@ -1829,6 +1883,15 @@ export component MainWindow inherits Window {
         // below the strip (56px = 32 caption + 24 strip) so the titles
         // stay clickable for hover-switching; any outside press dismisses.
         if root.menu-open-index >= 0 : MenuDropOverlay {
+            high-contrast: root.caption-high-contrast;
+            hc-face: root.client-hc-face;
+            hc-face-text: root.client-hc-face-text;
+            hc-window: root.client-hc-window;
+            hc-window-text: root.client-hc-window-text;
+            hc-highlight: root.client-hc-highlight;
+            hc-highlight-text: root.client-hc-highlight-text;
+            hc-gray-text: root.client-hc-gray-text;
+            hc-border: root.client-hc-border;
             open-index <=> root.menu-open-index;
             menu-x: root.menu-open-x;
             undo-enabled: root.undo-enabled;
@@ -1872,6 +1935,15 @@ export component MainWindow inherits Window {
         // is placed at the cursor inside ContextMenu with ContextMenuStrip
         // edge flipping. `if` destroys it on close, resetting submenu state.
         if root.context-menu-visible : ContextMenu {
+            high-contrast: root.caption-high-contrast;
+            hc-face: root.client-hc-face;
+            hc-face-text: root.client-hc-face-text;
+            hc-window: root.client-hc-window;
+            hc-window-text: root.client-hc-window-text;
+            hc-highlight: root.client-hc-highlight;
+            hc-highlight-text: root.client-hc-highlight-text;
+            hc-gray-text: root.client-hc-gray-text;
+            hc-border: root.client-hc-border;
             x: 0px;
             y: 0px;
             width: 100%;

@@ -46,7 +46,7 @@ export component ExceptionForm inherits DialogWindow {
     max-height: 365px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
-    background: #f0f0f0;
+    background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
     title: "Exception";
 
     caption-close => { root.closed(); }
@@ -74,10 +74,19 @@ export component ExceptionForm inherits DialogWindow {
         x: 12px;
         y: 9px;
         text: "Error!";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
     // txException read-only multiline (12,34,619x258).
     tx-exception := DlgEdit {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Error!";
         x: 12px;
         y: 34px;
@@ -89,6 +98,15 @@ export component ExceptionForm inherits DialogWindow {
     }
     // btnCopy (351,298,199x23).
     btn-copy-error-details-to-clipboard := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 351px;
         y: 298px;
         width: 199px;
@@ -99,6 +117,15 @@ export component ExceptionForm inherits DialogWindow {
     }
     // btnClose (556,298,75x23), AcceptButton.
     btn-close := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 556px;
         y: 298px;
         width: 75px;

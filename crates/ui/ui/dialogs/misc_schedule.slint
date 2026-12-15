@@ -48,7 +48,7 @@ export component ScheduleForm inherits DialogWindow {
     max-height: 280px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
-    background: #f0f0f0;
+    background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
     title: "Schedule a macro";
 
     caption-close => { root.cancel(); }
@@ -125,7 +125,7 @@ export component ScheduleForm inherits DialogWindow {
         // dialog is 425px wide, so use the full client width and wrap.
         width: 401px;
         text: "This will create a scheduled task in Windows' built-in task-scheduler.";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         wrap: word-wrap;
     }
 
@@ -134,6 +134,15 @@ export component ScheduleForm inherits DialogWindow {
     // Declared first so Slint's declaration-order traversal matches.
     // btnOK (257,214,75x23); btnCancel (338,215,75x21).
     btn-ok := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 257px;
         y: 214px;
         width: 75px;
@@ -144,6 +153,15 @@ export component ScheduleForm inherits DialogWindow {
         clicked => { root.ok(); }
     }
     btn-cancel := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 338px;
         y: 215px;
         width: 75px;
@@ -154,6 +172,15 @@ export component ScheduleForm inherits DialogWindow {
 
     // groupBox1 "How often do you want it to start?" (15,46,198x136).
     GroupBoxPanel {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 15px;
         y: 46px;
         width: 198px;
@@ -163,6 +190,15 @@ export component ScheduleForm inherits DialogWindow {
         // Radios at group coords (6,19/42/65/88/111); "Every" row also holds
         // hours/hr/minutes/min nudges (enabled only in hourly mode).
         freq-daily := WinRadioML {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 6px;
             y: 19px;
             width: 48px;
@@ -174,6 +210,15 @@ export component ScheduleForm inherits DialogWindow {
             arrow-next => { root.frequency = 1; freq-weekly.focus-control(); }
         }
         freq-weekly := WinRadioML {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 6px;
             y: 42px;
             width: 61px;
@@ -185,6 +230,15 @@ export component ScheduleForm inherits DialogWindow {
             arrow-next => { root.frequency = 2; freq-monthly.focus-control(); }
         }
         freq-monthly := WinRadioML {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 6px;
             y: 65px;
             width: 62px;
@@ -196,6 +250,15 @@ export component ScheduleForm inherits DialogWindow {
             arrow-next => { root.frequency = 3; freq-onetime.focus-control(); }
         }
         freq-onetime := WinRadioML {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 6px;
             y: 88px;
             width: 67px;
@@ -207,6 +270,15 @@ export component ScheduleForm inherits DialogWindow {
             arrow-next => { root.frequency = 4; freq-every.focus-control(); }
         }
         freq-every := WinRadioML {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 6px;
             y: 111px;
             width: 52px;
@@ -220,6 +292,15 @@ export component ScheduleForm inherits DialogWindow {
         // hours NumericUpDown (62,110,36x20) max 23; "hr" (100,113);
         // minutes (119,110,36x20) 1..59; "min" (158,113).
         WinSpinInt {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Every hr";
             x: 62px;
             y: 110px;
@@ -236,9 +317,18 @@ export component ScheduleForm inherits DialogWindow {
             text: "hr";
             // C# lblHr.Enabled=false until "Every" — the desktop UI disabled
             // Label renders GrayText, not black.
-            color: root.frequency == 4 ? #000000 : #6d6d6d;
+            color: root.frequency == 4 ? root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000 : root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #6d6d6d;
         }
         WinSpinInt {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Every min";
             x: 119px;
             y: 110px;
@@ -254,7 +344,7 @@ export component ScheduleForm inherits DialogWindow {
             y: 113px;
             text: "min";
             // C# lblMin.Enabled=false until "Every" — GrayText when disabled.
-            color: root.frequency == 4 ? #000000 : #6d6d6d;
+            color: root.frequency == 4 ? root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000 : root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #6d6d6d;
         }
     }
 
@@ -263,7 +353,7 @@ export component ScheduleForm inherits DialogWindow {
         x: 239px;
         y: 55px;
         text: "First run at:";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
     // dateTimePicker1 — declared last inside dlg-keys so its calendar
     // popup overlay draws above every other control (it covers the OK /
@@ -279,6 +369,15 @@ export component ScheduleForm inherits DialogWindow {
         clicked => { root.cal-popup-open = false; }
     }
     date-picker := WinDateTimePicker {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 242px;
         y: 74px;
         width: 149px;
@@ -300,6 +399,15 @@ export component ScheduleForm inherits DialogWindow {
     // linkLabel1 "Open task schedulter..." (12,219) — sic typo verbatim.
     // C# TabIndex 7: last focusable control on the form.
     link-open-task-schedulter := WinLink {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 12px;
         y: 219px;
         width: 117px;

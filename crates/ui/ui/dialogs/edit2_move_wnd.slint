@@ -103,7 +103,7 @@ export component EditMoveWndForm inherits EditDialogBase {
         // the text width, so no fixed width (kept 26px = 2 lines).
         height: 26px;
         text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
-        color: #696969;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #696969;
     }
 
     // C# TabIndex order: cmbWindows(15) -> btnRefresh(16) ->
@@ -113,6 +113,15 @@ export component EditMoveWndForm inherits EditDialogBase {
     // at the end of dlg-keys (see below).
     // cmbWindows @86,66 324x21
     windows-combo := EditableCombo {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Window title";
         x: 86px;
         y: 66px;
@@ -126,6 +135,15 @@ export component EditMoveWndForm inherits EditDialogBase {
 
     // btnRefresh "refresh" @417,64 75x23
     btn-refresh := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 417px;
         y: 64px;
         width: 75px;
@@ -136,6 +154,15 @@ export component EditMoveWndForm inherits EditDialogBase {
 
     // cbTreatAsRegex @86,135
     regex-cb := DlgCheckBox {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 86px;
         y: 135px;
         text: "Treat the above as a Regular Expression (for advanced users)";
@@ -148,6 +175,15 @@ export component EditMoveWndForm inherits EditDialogBase {
     // the desktop UI treats a radio group as ONE tab stop; approximated by
     // keeping each radio focusable in order.
     grp := GroupBoxPanel {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 12px;
         y: 194px;
         width: 480px;
@@ -168,6 +204,15 @@ export component EditMoveWndForm inherits EditDialogBase {
         // numX/numY/numWidth/numHeight Maximum = 10000, Minimum = 0
         // (designer defaults; negative coords are rejected like the specified).
         x-edit := WinSpinInt {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "X";
             x: 29px;
             y: 19px;
@@ -183,6 +228,15 @@ export component EditMoveWndForm inherits EditDialogBase {
             text: "Y:";
         }
         y-edit := WinSpinInt {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Y";
             x: 29px;
             y: 45px;
@@ -198,6 +252,15 @@ export component EditMoveWndForm inherits EditDialogBase {
             text: "Height:";
         }
         h-edit := WinSpinInt {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Height";
             x: 161px;
             y: 45px;
@@ -213,6 +276,15 @@ export component EditMoveWndForm inherits EditDialogBase {
             text: "Width:";
         }
         w-edit := WinSpinInt {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             field-label: "Width";
             x: 161px;
             y: 19px;
@@ -226,6 +298,15 @@ export component EditMoveWndForm inherits EditDialogBase {
         // btnGetWndPos @3,101 468x23 (TabIndex 8) — label is dynamic
         // (get-size-text); C# toolTip1 tooltip uses the FULL combo text.
         btn-get-size := DlgButton {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 3px;
             y: 101px;
             width: 468px;
@@ -240,6 +321,15 @@ export component EditMoveWndForm inherits EditDialogBase {
         // rbMaximize @271,17 / rbMinimize @271,40 / rbNormal @271,64
         // (TabIndex 9/10/11 — one the desktop UI tab stop for the radio group)
         rb-maximize := DlgRadioButton {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 271px;
             y: 17px;
             text: "Maximize";
@@ -250,6 +340,15 @@ export component EditMoveWndForm inherits EditDialogBase {
             arrow-next => { root.window-state = 1; rb-minimize.focus-control(); }
         }
         rb-minimize := DlgRadioButton {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 271px;
             y: 40px;
             text: "Minimize";
@@ -260,6 +359,15 @@ export component EditMoveWndForm inherits EditDialogBase {
             arrow-next => { root.window-state = 2; rb-normal.focus-control(); }
         }
         rb-normal := DlgRadioButton {
+            high-contrast: root.chrome-high-contrast;
+            hc-face: root.chrome-client-hc-face;
+            hc-face-text: root.chrome-client-hc-face-text;
+            hc-window: root.chrome-client-hc-window;
+            hc-window-text: root.chrome-client-hc-window-text;
+            hc-highlight: root.chrome-client-hc-highlight;
+            hc-highlight-text: root.chrome-client-hc-highlight-text;
+            hc-gray-text: root.chrome-client-hc-gray-text;
+            hc-border: root.chrome-client-hc-border;
             x: 271px;
             y: 64px;
             text: "Normal";
@@ -274,6 +382,15 @@ export component EditMoveWndForm inherits EditDialogBase {
     // Dropdown overlay — declared last so it paints above sibling
     // controls (a the desktop UI ComboBox dropdown is a top-level window).
     if windows-combo.open && windows-combo.values.length > 0 : ComboPopup {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 86px;
         y: 87px;
         width: 324px;

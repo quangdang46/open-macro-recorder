@@ -22,26 +22,38 @@ import { DialogWindow } from "dialog_window.slint";
 /// top border (caption background knocks out the border line). Children are
 /// placed in designer coords relative to the group box's top-left corner.
 export component GroupBoxPanel inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in property <string> title: "";
     /// the desktop UI `GroupBox.Enabled`: disabling keeps the frame/border
     /// identical but draws the caption text in GrayText.
     in property <bool> enabled: true;
     border-width: 1px;
-    border-color: #a0a0a0;
-    background: #f0f0f0;
+    border-color: root.high-contrast ? root.hc-border : #a0a0a0;
+    background: root.high-contrast ? root.hc-face : #f0f0f0;
 
     if root.title != "" : cap-bg := Rectangle {
         x: 8px;
         y: -7px;
         width: cap-txt.preferred-width + 6px;
         height: 15px;
-        background: #f0f0f0;
+        background: root.high-contrast ? root.hc-face : #f0f0f0;
 
         cap-txt := Text {
             x: 3px;
             y: 1px;
             text: root.title;
-            color: root.enabled ? #000000 : #6d6d6d;
+            color: root.enabled ? root.high-contrast ? root.hc-face-text : #000000 : root.high-contrast ? root.hc-gray-text : #6d6d6d;
         }
     }
 
@@ -210,6 +222,8 @@ export component DlgButton inherits Rectangle {
     in property <bool> high-contrast: false;
     in property <color> hc-face: #000000;
     in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
     in property <color> hc-highlight: #ffffff;
     in property <color> hc-highlight-text: #000000;
     in property <color> hc-gray-text: #808080;
@@ -293,6 +307,7 @@ export component DlgButton inherits Rectangle {
         // Themed buttons inset the focus rectangle a few px inside the face.
         fr := WinFocusRect {
             visible: parent.has-focus;
+            line-color: root.high-contrast ? ((ta.pressed || ta.has-hover) && root.enabled ? root.hc-highlight-text : root.hc-face-text) : #000000;
             inset: 3px;
         }
     }
@@ -321,6 +336,18 @@ export component DlgButton inherits Rectangle {
 /// omitted and Undo is enabled whenever the field is editable;
 /// activating it with an empty undo stack is a no-op.)
 export component TextEditContextMenu inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in property <bool> has-selection: false;
     in property <bool> read-only: false;
     in property <bool> has-text: false;
@@ -395,10 +422,10 @@ export component TextEditContextMenu inherits Rectangle {
     Rectangle {
         width: 100%;
         height: 100%;
-        background: #ffffff;
+        background: root.high-contrast ? root.hc-window : #ffffff;
         border-width: 1px;
-        border-color: #a0a0a0;
-        drop-shadow-color: #40000000;
+        border-color: root.high-contrast ? root.hc-border : #a0a0a0;
+        drop-shadow-color: root.high-contrast ? transparent : #40000000;
         drop-shadow-offset-x: 2px;
         drop-shadow-offset-y: 3px;
         drop-shadow-blur: 6px;
@@ -452,7 +479,7 @@ export component TextEditContextMenu inherits Rectangle {
                 width: parent.width - 2px;
                 height: 22px;
                 background: root.highlighted == i && root.row-enabled(i)
-                    ? #316ac5 : transparent;
+                    ? root.high-contrast ? root.hc-highlight : #316ac5 : transparent;
                 accessible-role: button;
                 accessible-label: label;
                 accessible-enabled: root.row-enabled(i);
@@ -463,8 +490,8 @@ export component TextEditContextMenu inherits Rectangle {
                     text: label;
                     font-size: 11px;
                     color: root.highlighted == i && root.row-enabled(i)
-                        ? #ffffff
-                        : (root.row-enabled(i) ? #000000 : #6d6d6d);
+                        ? root.high-contrast ? root.hc-highlight-text : #ffffff
+                        : (root.row-enabled(i) ? root.high-contrast ? root.hc-window-text : #000000 : root.high-contrast ? root.hc-gray-text : #6d6d6d);
                 }
                 TouchArea {
                     width: 100%;
@@ -486,14 +513,14 @@ export component TextEditContextMenu inherits Rectangle {
                 y: 26px;
                 width: parent.width - 30px;
                 height: 1px;
-                background: #a0a0a0;
+                background: root.high-contrast ? root.hc-border : #a0a0a0;
             }
             Rectangle {
                 x: 25px;
                 y: 99px;
                 width: parent.width - 30px;
                 height: 1px;
-                background: #a0a0a0;
+                background: root.high-contrast ? root.hc-border : #a0a0a0;
             }
         }
     }
@@ -504,6 +531,18 @@ export component TextEditContextMenu inherits Rectangle {
 /// 1px border. `single-line: false` gives a multiline TextBox (word-wrap,
 /// Enter inserts newlines, vertical scrollbar like ScrollBars.Vertical).
 export component DlgEdit inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in-out property <string> text;
     in property <bool> enabled: true;
     in property <bool> read-only: false;
@@ -526,9 +565,9 @@ export component DlgEdit inherits Rectangle {
 
     // Themed Edit control: white sunken face, ~#7a7a7a 1px border
     // (lighter when disabled).
-    background: root.enabled ? #ffffff : #f0f0f0;
+    background: root.enabled ? root.high-contrast ? root.hc-window : #ffffff : root.high-contrast ? root.hc-face : #f0f0f0;
     border-width: 1px;
-    border-color: root.enabled ? #7a7a7a : #a0a0a0;
+    border-color: root.high-contrast ? root.hc-border : (root.enabled ? #7a7a7a : #a0a0a0);
     clip: !root.single-line;
 
     // Invisible probe measuring the wrapped content height — same text
@@ -618,11 +657,11 @@ export component DlgEdit inherits Rectangle {
         wrap: root.single-line ? TextWrap.no-wrap : TextWrap.word-wrap;
         input-type <=> root.input-type;
         font-size: 11px;
-        color: root.text-color;
+        color: root.high-contrast ? (root.enabled ? root.hc-window-text : root.hc-gray-text) : root.text-color;
         horizontal-alignment: left;
         vertical-alignment: root.single-line ? center : top;
-        selection-background-color: #3e89f3;
-        selection-foreground-color: #ffffff;
+        selection-background-color: root.high-contrast ? root.hc-highlight : #3e89f3;
+        selection-foreground-color: root.high-contrast ? root.hc-highlight-text : #ffffff;
         accessible-label: root.field-label;
         accessible-read-only: root.read-only;
         accessible-enabled: root.enabled;
@@ -687,6 +726,15 @@ export component DlgEdit inherits Rectangle {
     }
 
     ctx-menu := TextEditContextMenu {
+        high-contrast: root.high-contrast;
+        hc-face: root.hc-face;
+        hc-face-text: root.hc-face-text;
+        hc-window: root.hc-window;
+        hc-window-text: root.hc-window-text;
+        hc-highlight: root.hc-highlight;
+        hc-highlight-text: root.hc-highlight-text;
+        hc-gray-text: root.hc-gray-text;
+        hc-border: root.hc-border;
         has-selection: ti.cursor-position-byte-offset
             != ti.anchor-position-byte-offset;
         read-only: root.read-only;
@@ -707,9 +755,9 @@ export component DlgEdit inherits Rectangle {
         y: 1px;
         width: 15px;
         height: parent.height - 2px;
-        background: #f0f0f0;
+        background: root.high-contrast ? root.hc-face : #f0f0f0;
         border-width: 1px;
-        border-color: #a0a0a0;
+        border-color: root.high-contrast ? root.hc-border : #a0a0a0;
 
         property <length> view: parent.height;
         property <length> max-scroll: Math.max(
@@ -724,9 +772,9 @@ export component DlgEdit inherits Rectangle {
             y: 1px + parent.scroll-y / Math.max(parent.max-scroll, 1px) * parent.travel;
             width: 13px;
             height: parent.thumb-h;
-            background: parent.max-scroll > 0px ? #c8c8c8 : #e4e4e4;
+            background: root.high-contrast ? root.hc-face : (parent.max-scroll > 0px ? #c8c8c8 : #e4e4e4);
             border-width: 1px;
-            border-color: parent.max-scroll > 0px ? #7a7a7a : #a0a0a0;
+            border-color: root.high-contrast ? root.hc-border : (parent.max-scroll > 0px ? #7a7a7a : #a0a0a0);
         }
 
         sb-ta := TouchArea {
@@ -775,6 +823,18 @@ export component DlgEdit inherits Rectangle {
 /// the desktop UI CheckBox approximation: 13px box + label, 17px row height.
 /// `checked` is two-way bound by the parent (`checked <=> root.foo`).
 export component DlgCheckBox inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in-out property <bool> checked: false;
     in property <bool> enabled: true;
     in property <string> text: "";
@@ -787,16 +847,16 @@ export component DlgCheckBox inherits Rectangle {
         width: 13px;
         height: 13px;
         // the desktop UI checkbox glyph: 13px box, ~#7a7a7a border, white face.
-        background: #ffffff;
+        background: root.high-contrast ? root.hc-window : #ffffff;
         border-width: 1px;
-        border-color: root.enabled ? #7a7a7a : #a0a0a0;
+        border-color: root.high-contrast ? root.hc-border : (root.enabled ? #7a7a7a : #a0a0a0);
 
         if root.checked : Text {
             width: 100%;
             height: 100%;
             text: "✓";
             // Disabled glyph is SystemColors.GrayText.
-            color: root.enabled ? #000000 : #6d6d6d;
+            color: root.enabled ? root.high-contrast ? root.hc-window-text : #000000 : root.high-contrast ? root.hc-gray-text : #6d6d6d;
             horizontal-alignment: center;
             vertical-alignment: center;
             font-size: 11px;
@@ -826,7 +886,7 @@ export component DlgCheckBox inherits Rectangle {
             x: 18px;
             y: (parent.height - self.height) / 2;
             text: root.text;
-            color: root.enabled ? #000000 : #6d6d6d;
+            color: root.enabled ? root.high-contrast ? root.hc-face-text : #000000 : root.high-contrast ? root.hc-gray-text : #6d6d6d;
             font-size: 11px;
         }
 
@@ -847,6 +907,7 @@ export component DlgCheckBox inherits Rectangle {
 
         fr := WinFocusRect {
             visible: parent.has-focus;
+            line-color: root.high-contrast ? root.hc-face-text : #000000;
         }
     }
 
@@ -866,6 +927,18 @@ export component DlgCheckBox inherits Rectangle {
 /// `in` property — the parent owns exclusivity (bind `checked: sel == N`,
 /// `clicked => { sel = N; }`).
 export component DlgRadioButton inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in property <bool> checked: false;
     in property <bool> enabled: true;
     in property <string> text: "";
@@ -884,8 +957,8 @@ export component DlgRadioButton inherits Rectangle {
         border-radius: 6.5px;
         // the desktop UI radio glyph: circle with ~#7a7a7a border.
         border-width: 1px;
-        border-color: root.enabled ? #7a7a7a : #a0a0a0;
-        background: #ffffff;
+        border-color: root.high-contrast ? root.hc-border : (root.enabled ? #7a7a7a : #a0a0a0);
+        background: root.high-contrast ? root.hc-window : #ffffff;
 
         if root.checked : Rectangle {
             width: 7px;
@@ -893,7 +966,7 @@ export component DlgRadioButton inherits Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             border-radius: 3.5px;
-            background: root.enabled ? #000000 : #6d6d6d;
+            background: root.enabled ? root.high-contrast ? root.hc-window-text : #000000 : root.high-contrast ? root.hc-gray-text : #6d6d6d;
         }
     }
 
@@ -926,7 +999,7 @@ export component DlgRadioButton inherits Rectangle {
             x: 18px;
             y: (parent.height - self.height) / 2;
             text: root.text;
-            color: root.enabled ? #000000 : #6d6d6d;
+            color: root.enabled ? root.high-contrast ? root.hc-face-text : #000000 : root.high-contrast ? root.hc-gray-text : #6d6d6d;
             font-size: 11px;
         }
 
@@ -942,6 +1015,7 @@ export component DlgRadioButton inherits Rectangle {
 
         fr := WinFocusRect {
             visible: parent.has-focus;
+            line-color: root.high-contrast ? root.hc-face-text : #000000;
         }
     }
 
@@ -968,6 +1042,18 @@ export component DlgRadioButton inherits Rectangle {
 /// item sets `text` + `current-index` and fires `activated`. Typing custom
 /// text leaves `current-index` untouched (Rust glue may reset it to -1).
 export component EditableCombo inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in property <[string]> values: [];
     in-out property <string> text: "";
     in-out property <int> current-index: -1;
@@ -1170,9 +1256,9 @@ export component EditableCombo inherits Rectangle {
     }
 
     // Themed ComboBox: sunken white field, ~#7a7a7a 1px border.
-    background: #ffffff;
+    background: root.high-contrast ? root.hc-window : #ffffff;
     border-width: 1px;
-    border-color: root.enabled ? #7a7a7a : #a0a0a0;
+    border-color: root.high-contrast ? root.hc-border : (root.enabled ? #7a7a7a : #a0a0a0);
 
     // Closed ComboBox mouse wheel: the native control moves the
     // selection one item per 120-unit notch (clamped, no wrap),
@@ -1365,11 +1451,11 @@ export component EditableCombo inherits Rectangle {
             read-only <=> root.read-only;
             single-line: true;
             font-size: 11px;
-            color: #000000;
+            color: root.high-contrast ? (root.enabled ? root.hc-window-text : root.hc-gray-text) : #000000;
             horizontal-alignment: left;
             vertical-alignment: center;
-            selection-background-color: #3e89f3;
-            selection-foreground-color: #ffffff;
+            selection-background-color: root.high-contrast ? root.hc-highlight : #3e89f3;
+            selection-foreground-color: root.high-contrast ? root.hc-highlight-text : #ffffff;
             accessible-role: combobox;
             accessible-label: root.field-label;
             accessible-value: root.text;
@@ -1439,6 +1525,15 @@ export component EditableCombo inherits Rectangle {
     }
 
     ctx-menu := TextEditContextMenu {
+        high-contrast: root.high-contrast;
+        hc-face: root.hc-face;
+        hc-face-text: root.hc-face-text;
+        hc-window: root.hc-window;
+        hc-window-text: root.hc-window-text;
+        hc-highlight: root.hc-highlight;
+        hc-highlight-text: root.hc-highlight-text;
+        hc-gray-text: root.hc-gray-text;
+        hc-border: root.hc-border;
         has-selection: ti.cursor-position-byte-offset
             != ti.anchor-position-byte-offset;
         read-only: false;
@@ -1456,17 +1551,18 @@ export component EditableCombo inherits Rectangle {
         width: 20px;
         height: parent.height;
         // Themed combo dropdown button: light vertical gradient face.
-        background: !root.enabled ? #e4e4e4
+        background: root.high-contrast ? (caret-touch.has-hover && root.enabled ? root.hc-highlight : root.hc-face)
+            : (!root.enabled ? #e4e4e4
             : (caret-touch.has-hover ? #dbe9f9
-            : @linear-gradient(180deg, #f7f7f7 0%, #ececec 100%));
+            : @linear-gradient(180deg, #f7f7f7 0%, #ececec 100%)));
         border-width: 1px;
-        border-color: root.enabled ? #7a7a7a : #a0a0a0;
+        border-color: root.high-contrast ? root.hc-border : (root.enabled ? #7a7a7a : #a0a0a0);
 
         Text {
             width: 100%;
             height: 100%;
             text: "▼";
-            color: root.enabled ? #404040 : #a0a0a0;
+            color: root.high-contrast ? (!root.enabled ? root.hc-gray-text : (caret-touch.has-hover ? root.hc-highlight-text : root.hc-face-text)) : (root.enabled ? #404040 : #a0a0a0);
             horizontal-alignment: center;
             vertical-alignment: center;
             font-size: 8px;
@@ -1491,6 +1587,7 @@ export component EditableCombo inherits Rectangle {
     // rect shows for either.
     fr := WinFocusRect {
         visible: kb-scope.has-focus || ti.has-focus;
+        line-color: root.high-contrast ? root.hc-window-text : #000000;
     }
 
     if root.open && !root.external-popup && root.values.length > 0 : dd := Rectangle {
@@ -1502,10 +1599,10 @@ export component EditableCombo inherits Rectangle {
         accessible-role: list;
         accessible-label: root.field-label;
         accessible-item-count: root.values.length;
-        background: #ffffff;
+        background: root.high-contrast ? root.hc-window : #ffffff;
         // the desktop UI dropdown list border (~#7a7a7a).
         border-width: 1px;
-        border-color: #7a7a7a;
+        border-color: root.high-contrast ? root.hc-border : #7a7a7a;
 
         Flickable {
             width: 100%;
@@ -1533,7 +1630,7 @@ export component EditableCombo inherits Rectangle {
                     }
                 }
                 background: (item-touch.has-hover || i == root.highlighted-index)
-                    ? #316ac5 : transparent;
+                    ? root.high-contrast ? root.hc-highlight : #316ac5 : transparent;
 
                 Text {
                     x: 6px;
@@ -1541,7 +1638,7 @@ export component EditableCombo inherits Rectangle {
                     width: parent.width - 12px;
                     text: item;
                     color: (item-touch.has-hover || i == root.highlighted-index)
-                        ? #ffffff : #000000;
+                        ? root.high-contrast ? root.hc-highlight-text : #ffffff : root.high-contrast ? root.hc-window-text : #000000;
                     font-size: 11px;
                     overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
                 }
@@ -1580,6 +1677,18 @@ export component EditableCombo inherits Rectangle {
 /// `if combo.open : ComboPopup { ... }` (destroying it on close matches
 /// the internal dropdown's `if root.open` semantics).
 export component ComboPopup inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in property <[string]> values: [];
     // Owning combo's field-label, forwarded as the list's accessible name.
     in property <string> field-label: "";
@@ -1595,10 +1704,10 @@ export component ComboPopup inherits Rectangle {
     accessible-role: list;
     accessible-label: root.field-label;
     accessible-item-count: root.values.length;
-    background: #ffffff;
+    background: root.high-contrast ? root.hc-window : #ffffff;
     // the desktop UI dropdown list border (~#7a7a7a).
     border-width: 1px;
-    border-color: #7a7a7a;
+    border-color: root.high-contrast ? root.hc-border : #7a7a7a;
 
     // Same as EditableCombo: opening highlights the current item.
     // Bound to the same underlying props as the combo's own handler via
@@ -1657,7 +1766,7 @@ export component ComboPopup inherits Rectangle {
                 root.activated(item);
             }
             background: (item-touch.has-hover || i == root.highlighted-index)
-                ? #316ac5 : transparent;
+                ? root.high-contrast ? root.hc-highlight : #316ac5 : transparent;
 
             Text {
                 x: 6px;
@@ -1665,7 +1774,7 @@ export component ComboPopup inherits Rectangle {
                 width: parent.width - 12px;
                 text: item;
                 color: (item-touch.has-hover || i == root.highlighted-index)
-                    ? #ffffff : #000000;
+                    ? root.high-contrast ? root.hc-highlight-text : #ffffff : root.high-contrast ? root.hc-window-text : #000000;
                 font-size: 11px;
                 overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
             }
@@ -1693,6 +1802,18 @@ export component ComboPopup inherits Rectangle {
 
 /// the desktop UI LinkLabel "?" help affordance (AutoSize ~13x13, link colour).
 export component QuestionLink inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     width: 13px;
     height: 13px;
     in property <bool> enabled: true;
@@ -1719,8 +1840,8 @@ export component QuestionLink inherits Rectangle {
             // (#0000FF), ActiveLinkColor = Color.Red (#FF0000) on hover.
             // VisitedLinkColor (#800080) is never reached — the help
             // link doesn't navigate.
-            color: root.enabled ? (ta.has-hover ? #ff0000 : #0000ff)
-                : #6d6d6d;
+            color: root.enabled ? (root.high-contrast ? root.hc-highlight : (ta.has-hover ? #ff0000 : #0000ff))
+                : root.high-contrast ? root.hc-gray-text : #6d6d6d;
             horizontal-alignment: center;
             vertical-alignment: center;
             font-size: 11px;
@@ -1733,8 +1854,8 @@ export component QuestionLink inherits Rectangle {
             x: (parent.width - link-text.preferred-width) / 2;
             width: link-text.preferred-width;
             height: 1px;
-            background: root.enabled ? (ta.has-hover ? #ff0000 : #0000ff)
-                : #6d6d6d;
+            background: root.enabled ? (root.high-contrast ? root.hc-highlight : (ta.has-hover ? #ff0000 : #0000ff))
+                : root.high-contrast ? root.hc-gray-text : #6d6d6d;
         }
 
         ta := TouchArea {
@@ -1749,6 +1870,7 @@ export component QuestionLink inherits Rectangle {
 
         fr := WinFocusRect {
             visible: parent.has-focus;
+            line-color: root.high-contrast ? root.hc-face-text : #000000;
         }
     }
 
@@ -1949,13 +2071,13 @@ export component EditDialogBase inherits DialogWindow {
         lblHelpTxt := Text {
             text: "more help about IF statements";
             // SystemColors.HotTrack (#0066CC), FontStyle.Underline.
-            color: #0066cc;
+            color: root.caption-high-contrast ? root.client-hc-highlight : #0066cc;
         }
         Rectangle {
             y: parent.height - 1px;
             width: 100%;
             height: 1px;
-            background: #0066cc;
+            background: root.caption-high-contrast ? root.client-hc-highlight : #0066cc;
         }
     }
     if root.show-if-chrome : TouchArea {
@@ -1989,6 +2111,8 @@ export component EditDialogBase inherits DialogWindow {
             high-contrast: root.caption-high-contrast;
             hc-face: root.client-hc-face;
             hc-face-text: root.client-hc-face-text;
+            hc-window: root.client-hc-window;
+            hc-window-text: root.client-hc-window-text;
             hc-highlight: root.client-hc-highlight;
             hc-highlight-text: root.client-hc-highlight-text;
             hc-gray-text: root.client-hc-gray-text;
@@ -2008,6 +2132,8 @@ export component EditDialogBase inherits DialogWindow {
             high-contrast: root.caption-high-contrast;
             hc-face: root.client-hc-face;
             hc-face-text: root.client-hc-face-text;
+            hc-window: root.client-hc-window;
+            hc-window-text: root.client-hc-window-text;
             hc-highlight: root.client-hc-highlight;
             hc-highlight-text: root.client-hc-highlight-text;
             hc-gray-text: root.client-hc-gray-text;
@@ -2028,6 +2154,8 @@ export component EditDialogBase inherits DialogWindow {
             high-contrast: root.caption-high-contrast;
             hc-face: root.client-hc-face;
             hc-face-text: root.client-hc-face-text;
+            hc-window: root.client-hc-window;
+            hc-window-text: root.client-hc-window-text;
             hc-highlight: root.client-hc-highlight;
             hc-highlight-text: root.client-hc-highlight-text;
             hc-gray-text: root.client-hc-gray-text;

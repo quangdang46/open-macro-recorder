@@ -23,6 +23,18 @@ export struct MenuRow {
 // palette rail's dropdown: white bg, 1px #a0a0a0 border, #316ac5 hover).
 // The parent toggles `visible` and positions it under the caret button.
 export component DropDownMenu inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     in property <[MenuRow]> items;
     // the desktop UI ToolStripMenuItem rows are 30px tall (designer
     // `Size.Height = 30`); +2px for the 1px border top and bottom.
@@ -37,12 +49,12 @@ export component DropDownMenu inherits Rectangle {
     // hover writes the index back so Enter activates the hovered row.
     in-out property <int> highlight: -1;
     width: popup-width;
-    background: white;
+    background: root.high-contrast ? root.hc-window : white;
     border-width: 1px;
-    border-color: #a0a0a0;
+    border-color: root.high-contrast ? root.hc-border : #a0a0a0;
     // CS_DROPSHADOW — the desktop UI dropdowns cast a soft shadow down-right
     // (same values as menu_strip.slint/context_menu.slint panels).
-    drop-shadow-color: #40000000;
+    drop-shadow-color: root.high-contrast ? transparent : #40000000;
     drop-shadow-offset-x: 2px;
     drop-shadow-offset-y: 3px;
     drop-shadow-blur: 6px;
@@ -61,7 +73,7 @@ export component DropDownMenu inherits Rectangle {
         // lit after the selection moved elsewhere (two lit rows;
         // the desktop UI ToolStripDropDown has one Selected).
         property <bool> lit: row.enabled && i == root.highlight;
-        background: lit ? #316ac5 : transparent;
+        background: lit ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
         // No menu-item role in Slint 1.18 — button + enabled state.
         accessible-role: button;
         accessible-label: row.label;
@@ -81,8 +93,8 @@ export component DropDownMenu inherits Rectangle {
             text: row.label;
             // the desktop UI ToolStripDropDown highlight: white text on #316ac5;
             // disabled items render grey text, not translucency.
-            color: lit ? #ffffff
-                : (row.enabled ? #000000 : #6d6d6d);
+            color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                : (row.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
             font-size: 11px;
             overflow: elide;
             width: parent.width - 43px - 14px - (row.shortcut != "" ? 100px : 0px);
@@ -92,8 +104,8 @@ export component DropDownMenu inherits Rectangle {
             x: parent.width - 33px - self.width;
             y: (parent.height - 12px) / 2;
             text: row.shortcut;
-            color: lit ? #ffffff
-                : (row.enabled ? #000000 : #6d6d6d);
+            color: lit ? (root.high-contrast ? root.hc-highlight-text : #ffffff)
+                : (row.enabled ? (root.high-contrast ? root.hc-window-text : #000000) : (root.high-contrast ? root.hc-gray-text : #6d6d6d));
             font-size: 11px;
         }
 

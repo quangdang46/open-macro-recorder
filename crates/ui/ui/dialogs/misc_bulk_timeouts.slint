@@ -47,7 +47,7 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
     max-height: 300px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
-    background: #f0f0f0;
+    background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
     title: "Bulk Edit Timeouts";
 
     caption-close => { root.cancel(); }
@@ -79,7 +79,7 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
         y: 9px;
         width: 285px;
         text: "Use this form to set the timeouts for the delay\nevents in the selection to the specified value.";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         wrap: word-wrap;
     }
 
@@ -88,9 +88,18 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
         x: 12px;
         y: 57px;
         text: "Milliseconds:";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
     ntb-ms := WinSpinInt {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Milliseconds";
         x: 85px;
         y: 55px;
@@ -103,6 +112,15 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
 
     // rbAll (15,111); rbNotLess (15,134,~257x30); rbNotGreater (15,170,~282x30).
     rb-all := WinRadioML {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 15px;
         y: 111px;
         width: 282px;
@@ -114,6 +132,15 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
         arrow-next => { root.mode = 1; rb-not-less.focus-control(); }
     }
     rb-not-less := WinRadioML {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 15px;
         y: 134px;
         width: 282px;
@@ -126,6 +153,15 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
         arrow-next => { root.mode = 2; rb-not-greater.focus-control(); }
     }
     rb-not-greater := WinRadioML {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 15px;
         y: 170px;
         width: 282px;
@@ -140,6 +176,15 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
 
     // btnOk (141,233,75x23); btnCancel (222,233,75x23).
     btn-ok := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 141px;
         y: 233px;
         width: 75px;
@@ -150,6 +195,15 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
         clicked => { root.ok(); }
     }
     btn-cancel := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 222px;
         y: 233px;
         width: 75px;

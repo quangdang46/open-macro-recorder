@@ -37,6 +37,18 @@
 //    owner — that orchestration lives in the Rust glue, not the strip.
 
 export component RecordStrip inherits Window {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     // `FormBorderStyle.None` — the native frame/taskbar entry must not
     // appear even for the ~1s before `install_strip_chrome` strips it
     // (and permanently on Linux, where the Win32/AppKit chrome paths
@@ -54,7 +66,7 @@ export component RecordStrip inherits Window {
     // ToolStripProfessionalRenderer gradient — reference_recordform.png
     // measures 253 top -> 249 mid -> 246 bottom across the 31px strip
     // (the 243 edge pixels are a screenshot border artifact).
-    background: @linear-gradient(180deg, #fdfdfd 0%, #f9f9f9 50%, #f6f6f6 100%);
+    background: root.high-contrast ? root.hc-face : @linear-gradient(180deg, #fdfdfd 0%, #f9f9f9 50%, #f6f6f6 100%);
     title: "RecordForm";
     // `RecordForm.$this.Icon` — dedicated small form icon (borderless
     // window, so never painted, but the asset is the faithful one).
@@ -97,7 +109,7 @@ export component RecordStrip inherits Window {
             y: 4px + i * 4px;
             width: 2px;
             height: 2px;
-            background: #000000;
+            background: root.high-contrast ? root.hc-face-text : #000000;
         }
     }
 
@@ -108,7 +120,7 @@ export component RecordStrip inherits Window {
         // AutoSize grows ~8px for the longer "Resume recording" caption.
         width: root.is-paused ? 122px : 114px;
         height: 28px;
-        background: pause-touch.has-hover ? #316ac5 : transparent;
+        background: pause-touch.has-hover ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
         accessible-role: button;
         accessible-label: root.pause-text;
         accessible-description: root.pause-tip;
@@ -127,7 +139,7 @@ export component RecordStrip inherits Window {
             y: (parent.height - 12px) / 2;
             width: parent.width - 33px;
             text: root.pause-text;
-            color: pause-touch.has-hover ? white : #000000;
+            color: pause-touch.has-hover ? (root.high-contrast ? root.hc-highlight-text : white) : (root.high-contrast ? root.hc-face-text : #000000);
             overflow: elide;
         }
 
@@ -155,14 +167,14 @@ export component RecordStrip inherits Window {
             y: 5px;
             width: 1px;
             height: 20px;
-            background: #b9b9b9;
+            background: root.high-contrast ? root.hc-border : #b9b9b9;
         }
         Rectangle {
             x: 3px;
             y: 5px;
             width: 1px;
             height: 20px;
-            background: #ffffff;
+            background: root.high-contrast ? root.hc-face : #ffffff;
         }
     }
 
@@ -174,7 +186,7 @@ export component RecordStrip inherits Window {
         y: (parent.height - 28px) / 2;
         width: 115px;
         height: 28px;
-        background: stop-touch.has-hover ? #316ac5 : transparent;
+        background: stop-touch.has-hover ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
         accessible-role: button;
         accessible-label: "Stop recording";
         accessible-description: root.stop-tip;
@@ -193,7 +205,7 @@ export component RecordStrip inherits Window {
             y: (parent.height - 12px) / 2;
             width: parent.width - 33px;
             text: "Stop recording";
-            color: stop-touch.has-hover ? white : #000000;
+            color: stop-touch.has-hover ? (root.high-contrast ? root.hc-highlight-text : white) : (root.high-contrast ? root.hc-face-text : #000000);
             font-weight: 700;
             overflow: elide;
         }

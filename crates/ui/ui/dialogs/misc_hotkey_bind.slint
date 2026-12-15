@@ -62,7 +62,7 @@ export component HotkeyBindDialog inherits DialogWindow {
     // reference behaviour) — a port-invented dialog, but match its
     // declared face rather than the stock default.
     default-font-family: "Arial";
-    background: #f0f0f0;
+    background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
     title: "Bind macros to hotkeys";
     caption-show-min: true;
     caption-show-max: true;
@@ -99,16 +99,16 @@ export component HotkeyBindDialog inherits DialogWindow {
         y: 12px;
         width: parent.width - 24px;
         height: 20px;
-        background: #e1e1e1;
+        background: root.chrome-high-contrast ? root.chrome-client-hc-face : #e1e1e1;
         border-width: 1px;
-        border-color: #a0a0a0;
+        border-color: root.chrome-high-contrast ? root.chrome-client-hc-border : #a0a0a0;
 
         Text {
             x: 4px;
             y: 2px;
             width: 280px;
             text: "Macro file";
-            color: #000000;
+            color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             font-weight: 700;
         }
         Text {
@@ -116,7 +116,7 @@ export component HotkeyBindDialog inherits DialogWindow {
             y: 2px;
             width: 90px;
             text: "Hotkey";
-            color: #000000;
+            color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             font-weight: 700;
         }
         Text {
@@ -124,7 +124,7 @@ export component HotkeyBindDialog inherits DialogWindow {
             y: 2px;
             width: 110px;
             text: "Modifiers";
-            color: #000000;
+            color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             font-weight: 700;
         }
     }
@@ -144,16 +144,16 @@ export component HotkeyBindDialog inherits DialogWindow {
             for row[i] in root.rows : Rectangle {
                 width: 496px;
                 height: 22px;
-                background: Math.mod(i, 2) == 1 ? #f7f7f7 : #ffffff;
+                background: Math.mod(i, 2) == 1 ? root.chrome-high-contrast ? root.chrome-client-hc-face : #f7f7f7 : root.chrome-high-contrast ? root.chrome-client-hc-window : #ffffff;
                 border-width: 1px;
-                border-color: #e1e1e1;
+                border-color: root.chrome-high-contrast ? root.chrome-client-hc-border : #e1e1e1;
 
                 Text {
                     x: 4px;
                     y: 3px;
                     width: 280px;
                     text: row.file;
-                    color: #000000;
+                    color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
                     overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
                 }
                 Text {
@@ -161,7 +161,7 @@ export component HotkeyBindDialog inherits DialogWindow {
                     y: 3px;
                     width: 90px;
                     text: row.hotkey;
-                    color: #000000;
+                    color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
                     overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
                 }
                 Text {
@@ -169,7 +169,7 @@ export component HotkeyBindDialog inherits DialogWindow {
                     y: 3px;
                     width: 110px;
                     text: row.modifiers;
-                    color: #000000;
+                    color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
                     overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
                 }
             }
@@ -178,6 +178,15 @@ export component HotkeyBindDialog inherits DialogWindow {
 
     // btnClose bottom-right (anchored BR in the desktop UI).
     btn-close := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: parent.width - 87px;
         y: parent.height - 38px;
         width: 75px;

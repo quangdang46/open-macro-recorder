@@ -25,6 +25,18 @@
 // changing the value.
 
 export component WinDateTimePicker inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
     // `dateTimePicker1.Value` parts. `month` is 1..=12.
     in-out property <int> year: 2024;
     in-out property <int> month: 1;
@@ -301,9 +313,9 @@ export component WinDateTimePicker inherits Rectangle {
 
     // ---- field chrome (same as DlgEdit / EditableCombo caret zone) --------
 
-    background: root.enabled ? #ffffff : #f0f0f0;
+    background: root.enabled ? root.high-contrast ? root.hc-window : #ffffff : root.high-contrast ? root.hc-face : #f0f0f0;
     border-width: 1px;
-    border-color: #a0a0a0;
+    border-color: root.high-contrast ? root.hc-border : #a0a0a0;
 
     edit-input := TextInput {
         x: 4px;
@@ -311,7 +323,7 @@ export component WinDateTimePicker inherits Rectangle {
         width: parent.width - 26px;
         height: parent.height;
         text <=> root.edit-text;
-        color: root.enabled ? #000000 : #6D6D6D;
+        color: root.enabled ? root.high-contrast ? root.hc-window-text : #000000 : root.high-contrast ? root.hc-gray-text : #6D6D6D;
         font-size: 11px;
         horizontal-alignment: left;
         vertical-alignment: center;
@@ -417,27 +429,28 @@ export component WinDateTimePicker inherits Rectangle {
         y: 0px;
         width: 20px;
         height: parent.height;
-        background: drop-touch.has-hover && root.enabled ? #dbe9f9
+        background: root.high-contrast ? (drop-touch.has-hover && root.enabled ? root.hc-highlight : root.hc-face)
+            : (drop-touch.has-hover && root.enabled ? #dbe9f9
             : root.popup-open ? #d6d6d6
-            : root.enabled ? #f0f0f0 : #e1e1e1;
+            : root.enabled ? #f0f0f0 : #e1e1e1);
         border-width: 1px;
-        border-color: #a0a0a0;
+        border-color: root.high-contrast ? root.hc-border : #a0a0a0;
 
         glyph := Rectangle {
             x: (parent.width - 11px) / 2;
             y: (parent.height - 11px) / 2;
             width: 11px;
             height: 11px;
-            background: #ffffff;
+            background: root.high-contrast ? root.hc-window : #ffffff;
             border-width: 1px;
-            border-color: #404040;
+            border-color: root.high-contrast ? root.hc-border : #404040;
             // Header band.
             Rectangle {
                 x: 0px;
                 y: 0px;
                 width: 100%;
                 height: 3px;
-                background: #7a7a7a;
+                background: root.high-contrast ? root.hc-border : #7a7a7a;
             }
             // Two rows of three 1px day dots.
             for gr in 2 : Rectangle {
@@ -446,7 +459,7 @@ export component WinDateTimePicker inherits Rectangle {
                     x: 2px + gc * 3px;
                     width: 1px;
                     height: 1px;
-                    background: #404040;
+                    background: root.high-contrast ? root.hc-window-text : #404040;
                 }
             }
         }
@@ -467,9 +480,9 @@ export component WinDateTimePicker inherits Rectangle {
         y: parent.height;
         width: parent.width;
         height: 3px + root.header-h + 1px + root.dow-h + root.cell-h * 6;
-        background: #ffffff;
+        background: root.high-contrast ? root.hc-window : #ffffff;
         border-width: 1px;
-        border-color: #a0a0a0;
+        border-color: root.high-contrast ? root.hc-border : #a0a0a0;
 
         // Header: « prev-year, ‹ prev-month, "Month Year", ›, ».
         header := Rectangle {
@@ -488,12 +501,12 @@ export component WinDateTimePicker inherits Rectangle {
                 width: 15px;
                 height: parent.height - 2px;
                 background: py-touch.has-hover && root.can-prev-year
-                    ? #d6d6d6 : transparent;
+                    ? root.high-contrast ? root.hc-highlight : #d6d6d6 : transparent;
                 Text {
                     width: 100%;
                     height: 100%;
                     text: "«";
-                    color: root.can-prev-year ? #000000 : #a0a0a0;
+                    color: root.can-prev-year ? root.high-contrast ? root.hc-window-text : #000000 : root.high-contrast ? root.hc-gray-text : #a0a0a0;
                     font-size: 10px;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -513,12 +526,12 @@ export component WinDateTimePicker inherits Rectangle {
                 width: 15px;
                 height: parent.height - 2px;
                 background: pm-touch.has-hover && root.can-prev-month
-                    ? #d6d6d6 : transparent;
+                    ? root.high-contrast ? root.hc-highlight : #d6d6d6 : transparent;
                 Text {
                     width: 100%;
                     height: 100%;
                     text: "‹";
-                    color: root.can-prev-month ? #000000 : #a0a0a0;
+                    color: root.can-prev-month ? root.high-contrast ? root.hc-window-text : #000000 : root.high-contrast ? root.hc-gray-text : #a0a0a0;
                     font-size: 10px;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -538,12 +551,12 @@ export component WinDateTimePicker inherits Rectangle {
                 width: 15px;
                 height: parent.height - 2px;
                 background: nm-touch.has-hover && root.can-next-month
-                    ? #d6d6d6 : transparent;
+                    ? root.high-contrast ? root.hc-highlight : #d6d6d6 : transparent;
                 Text {
                     width: 100%;
                     height: 100%;
                     text: "›";
-                    color: root.can-next-month ? #000000 : #a0a0a0;
+                    color: root.can-next-month ? root.high-contrast ? root.hc-window-text : #000000 : root.high-contrast ? root.hc-gray-text : #a0a0a0;
                     font-size: 10px;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -563,12 +576,12 @@ export component WinDateTimePicker inherits Rectangle {
                 width: 15px;
                 height: parent.height - 2px;
                 background: ny-touch.has-hover && root.can-next-year
-                    ? #d6d6d6 : transparent;
+                    ? root.high-contrast ? root.hc-highlight : #d6d6d6 : transparent;
                 Text {
                     width: 100%;
                     height: 100%;
                     text: "»";
-                    color: root.can-next-year ? #000000 : #a0a0a0;
+                    color: root.can-next-year ? root.high-contrast ? root.hc-window-text : #000000 : root.high-contrast ? root.hc-gray-text : #a0a0a0;
                     font-size: 10px;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -585,7 +598,7 @@ export component WinDateTimePicker inherits Rectangle {
                 height: parent.height;
                 text: root.month-names[root.view-month - 1]
                     + " " + root.view-year.to-string-unlocalized();
-                color: #000000;
+                color: root.high-contrast ? root.hc-window-text : #000000;
                 font-size: 11px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -599,7 +612,7 @@ export component WinDateTimePicker inherits Rectangle {
             y: 1px + root.header-h;
             width: parent.width - 2px;
             height: 1px;
-            background: #e1e1e1;
+            background: root.high-contrast ? root.hc-border : #e1e1e1;
         }
 
         // Weekday header — Su Mo Tu We Th Fr Sa.
@@ -615,7 +628,7 @@ export component WinDateTimePicker inherits Rectangle {
                 width: root.cell-w;
                 height: parent.height;
                 text: root.dow-names[i];
-                color: #404040;
+                color: root.high-contrast ? root.hc-window-text : #404040;
                 font-size: 10px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -669,19 +682,21 @@ export component WinDateTimePicker inherits Rectangle {
                 accessible-label: day-cell.cy.to-string-unlocalized() + "-" + root.pad2(day-cell.cm) + "-" + root.pad2(day-cell.cd);
                 accessible-enabled: root.enabled;
                 accessible-action-default => { if (root.enabled) { root.pick-day(day-cell.cy, day-cell.cm, day-cell.cd); } }
-                background: foc ? #0078d7
-                    : sel ? #cce4f7
-                    : cell-touch.has-hover && root.enabled ? #dcebfa
-                    : today-mark ? #ffe1a8
+                background: foc ? root.high-contrast ? root.hc-highlight : #0078d7
+                    : sel ? root.high-contrast ? root.hc-highlight : #cce4f7
+                    : cell-touch.has-hover && root.enabled ? root.high-contrast ? root.hc-highlight : #dcebfa
+                    : today-mark ? root.high-contrast ? root.hc-face : #ffe1a8
                     : transparent;
 
                 Text {
                     width: 100%;
                     height: 100%;
                     text: day-cell.cd.to-string-unlocalized();
-                    color: day-cell.foc ? #ffffff
-                        : !day-cell.in-month ? #8f8f8f
-                        : #000000;
+                    color: day-cell.foc || day-cell.sel
+                        || (cell-touch.has-hover && root.enabled)
+                        ? root.high-contrast ? root.hc-highlight-text : #ffffff
+                        : !day-cell.in-month ? root.high-contrast ? root.hc-gray-text : #8f8f8f
+                        : root.high-contrast ? root.hc-window-text : #000000;
                     font-size: 10px;
                     horizontal-alignment: center;
                     vertical-alignment: center;

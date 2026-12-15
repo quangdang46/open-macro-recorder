@@ -71,7 +71,7 @@ export component LauncherSettingsForm inherits DialogWindow {
     max-height: 302px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
-    background: #f0f0f0;
+    background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
     title: "Settings";
     // `$this.Icon` — the launcher form's dedicated 16px icon
     // (EditHotkeyForm/SettingsForm share it), not the app icon.
@@ -107,6 +107,15 @@ export component LauncherSettingsForm inherits DialogWindow {
         ok => { root.ok(); }
         cancel => { root.cancel(); }
     auto-start-check := DlgCheckBox {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 12px;
         y: 35px;
         text: "Auto start Macro Launcher with Windows";
@@ -115,6 +124,15 @@ export component LauncherSettingsForm inherits DialogWindow {
 
     // cbStartMinimized @12,70 — "Start minimized"
     DlgCheckBox {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 12px;
         y: 70px;
         text: "Start minimized";
@@ -123,6 +141,15 @@ export component LauncherSettingsForm inherits DialogWindow {
 
     // cbHidePlayWnd @12,104 — verbatim escaped quotes
     DlgCheckBox {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 12px;
         y: 104px;
         text: "Hide the blue \"Playing\" box";
@@ -134,11 +161,20 @@ export component LauncherSettingsForm inherits DialogWindow {
         x: 9px;
         y: 149px;
         text: "Abort playback hotkey:";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
 
     // hkControl @12,165 282x20 — launcher variant (no Win modifier).
     hk := HotkeyControl {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Abort playback hotkey";
         x: 12px;
         y: 165px;
@@ -150,6 +186,15 @@ export component LauncherSettingsForm inherits DialogWindow {
 
     // btnOk @138,235 75x23 — AcceptButton in C#.
     btn-ok := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 138px;
         y: 235px;
         width: 75px;
@@ -161,6 +206,15 @@ export component LauncherSettingsForm inherits DialogWindow {
 
     // btnCancel @219,235 75x23 — CancelButton in C#.
     btn-cancel := DlgButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 219px;
         y: 235px;
         width: 75px;

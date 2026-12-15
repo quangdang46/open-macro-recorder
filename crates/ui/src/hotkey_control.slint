@@ -16,6 +16,18 @@
 //   hotkey-string  - same chord text without the transient override label
 //
 export component HotkeyControl inherits Rectangle {
+    // Windows high-contrast client palette (system colours via
+    // Rust, forwarded from the owning window). Outside high
+    // contrast every colour keeps its hardcoded value.
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-face-text: #ffffff;
+    in property <color> hc-window: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-highlight-text: #000000;
+    in property <color> hc-gray-text: #808080;
+    in property <color> hc-border: #ffffff;
 
     /// `Control.Enabled` — forwarded to the inner edit field (Rectangle
     /// has no `enabled` of its own); disabling greys the face/border
@@ -47,9 +59,9 @@ export component HotkeyControl inherits Rectangle {
     // (BorderStyle.Fixed3D default; never ReadOnly — it simply swallows
     // every keystroke in KeyPress/KeyDown), so it gets the identical
     // EDIT treatment rather than the bare-TextInput look it had before.
-    background: root.enabled ? #ffffff : #f0f0f0;
+    background: root.enabled ? root.high-contrast ? root.hc-window : #ffffff : root.high-contrast ? root.hc-face : #f0f0f0;
     border-width: 1px;
-    border-color: root.enabled ? #7a7a7a : #a0a0a0;
+    border-color: root.high-contrast ? root.hc-border : (root.enabled ? #7a7a7a : #a0a0a0);
     clip: true;
 
     // Internal state -------------------------------------------------------
@@ -153,11 +165,11 @@ export component HotkeyControl inherits Rectangle {
         // no feedback loop.
         text: root.edit-guard >= 0 ? root.display-text : "";
         font-size: 11px;
-        color: #000000;
+        color: root.high-contrast ? (root.enabled ? root.hc-window-text : root.hc-gray-text) : #000000;
         horizontal-alignment: left;
         vertical-alignment: center;
-        selection-background-color: #3e89f3;
-        selection-foreground-color: #ffffff;
+        selection-background-color: root.high-contrast ? root.hc-highlight : #3e89f3;
+        selection-foreground-color: root.high-contrast ? root.hc-highlight-text : #ffffff;
         accessible-label: root.field-label;
         accessible-read-only: true;
         accessible-enabled: root.enabled;

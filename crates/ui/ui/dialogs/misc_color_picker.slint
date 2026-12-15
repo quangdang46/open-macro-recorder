@@ -47,7 +47,7 @@ export component ColorPickerForm inherits DialogWindow {
     caption-height: 23px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
-    background: #f0f0f0;
+    background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
     title: "Color picker";
 
     caption-close => { root.closed(); }
@@ -127,25 +127,25 @@ export component ColorPickerForm inherits DialogWindow {
         x: 12px;
         y: 9px;
         text: "X:";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
     Text {
         x: 35px;
         y: 9px;
         text: root.cursor-x;
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
     Text {
         x: 116px;
         y: 9px;
         text: "Y:";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
     Text {
         x: 139px;
         y: 9px;
         text: root.cursor-y;
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
 
     // lblColor 260x60 @ (12,29), white bg, sunken border, centered text.
@@ -156,12 +156,12 @@ export component ColorPickerForm inherits DialogWindow {
         height: 60px;
         background: root.sampled-color;
         border-width: 1px;
-        border-color: #7f7f7f;
+        border-color: root.chrome-high-contrast ? root.chrome-client-hc-border : #7f7f7f;
         Text {
             width: 100%;
             height: 100%;
             text: "Color under mouse";
-            color: #000000;
+            color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             font-size: 20px;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -173,6 +173,6 @@ export component ColorPickerForm inherits DialogWindow {
         x: 12px;
         y: 100px;
         text: "Press F2 when done";
-        color: #000000;
+        color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
 }

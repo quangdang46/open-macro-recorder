@@ -64,6 +64,15 @@ export component EditSetClipForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
         enter-commits: !clip-edit.input-has-focus;
     clip-edit := DlgEdit {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Store the following text/number in the clipboard";
         x: 37px;
         y: 113px;
@@ -76,6 +85,15 @@ export component EditSetClipForm inherits EditDialogBase {
 
     // rbExplicit @15,90 "Store the following text/number in the clipboard:"
     rb-explicit := DlgRadioButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 15px;
         y: 90px;
         text: "Store the following text/number in the clipboard:";
@@ -88,6 +106,15 @@ export component EditSetClipForm inherits EditDialogBase {
 
     // rbPromptForValue @12,236 "Prompt the user for a value during playback"
     rb-prompt := DlgRadioButton {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         x: 12px;
         y: 236px;
         text: "Prompt the user for a value during playback";
@@ -100,6 +127,15 @@ export component EditSetClipForm inherits EditDialogBase {
 
     // tbPromptText @248,235 244x20
     prompt-edit := DlgEdit {
+        high-contrast: root.chrome-high-contrast;
+        hc-face: root.chrome-client-hc-face;
+        hc-face-text: root.chrome-client-hc-face-text;
+        hc-window: root.chrome-client-hc-window;
+        hc-window-text: root.chrome-client-hc-window-text;
+        hc-highlight: root.chrome-client-hc-highlight;
+        hc-highlight-text: root.chrome-client-hc-highlight-text;
+        hc-gray-text: root.chrome-client-hc-gray-text;
+        hc-border: root.chrome-client-hc-border;
         field-label: "Prompt the user for a value during playback";
         x: 248px;
         y: 235px;
