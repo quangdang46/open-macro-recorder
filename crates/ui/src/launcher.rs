@@ -211,7 +211,7 @@ impl LauncherStore {
                                 .map(|(vk, modifier, path, enabled)| HotkeyEntry {
                                     vk,
                                     modifier: modifier & 0xF,
-                                    path,
+                                    path: migrated_entry_path(path),
                                     enabled,
                                     ..HotkeyEntry::default()
                                 })
@@ -302,6 +302,31 @@ impl LauncherStore {
     }
 }
 
+/// Pin a pre-existing relative entry path to the cwd that can
+/// resolve it right now. Entries persisted before commit-time
+/// absolutizing (or hand-edited / imported) replay against whatever
+/// cwd the next launcher process starts in, so a relative spelling
+/// silently fails the replay file-exists gate — or resolves to a
+/// same-named file elsewhere. Only a relative path that is a real
+/// file under THIS cwd is absolutized (lexically, same spelling);
+/// unresolvable relative, absolute, URL and empty spellings keep
+/// their exact form — no guessing, no deletion. Load does not
+/// rewrite the store; the pinned spelling persists through the
+/// existing save-on-close.
+fn migrated_entry_path(path: String) -> String {
+    let p = Path::new(&path);
+    if path.is_empty() || p.is_absolute() || !p.is_file() {
+        return path;
+    }
+    match std::path::absolute(p) {
+        Ok(abs) => match abs.to_str() {
+            Some(s) => s.to_string(),
+            None => path,
+        },
+        Err(_) => path,
+    }
+}
+
 /// Per-element tolerant `launcher.json` parse (open-recorder-rs-53i).
 /// The previous whole-document `serde_json::from_str::<LauncherStore>`
 /// let ONE malformed `Hotkeys[]` entry — or a wrong-typed
@@ -338,6 +363,7 @@ fn parse_store_lenient(text: &str) -> LauncherStore {
                         // match what registration actually arms.
                         .map(|mut e| {
                             e.modifier &= 0xF;
+                            e.path = migrated_entry_path(e.path);
                             e
                         })
                         .take(MAX_LAUNCHER_ENTRIES + 1)
@@ -760,6 +786,63 @@ mod tests {
         assert_eq!(next_sort(0, true, 0), (0, false));
         assert_eq!(next_sort(0, false, 1), (1, true));
         entries.clear();
+    }
+
+    #[test]
+    fn load_migrates_resolvable_relative_paths_only() {
+        // Pre-existing entries persisted with a relative spelling
+        // (typed before commit-time absolutizing, hand-edited JSON,
+        // or imported from the registry) replay against whatever cwd
+        // the next launcher process happens to start in — autostart /
+        // Run key / terminal all differ — so the `File.Exists` gate
+        // silently fails, or a same-named file elsewhere plays. On
+        // load, a relative entry that resolves to a real file under
+        // THIS cwd is pinned absolute (lexically, same spelling);
+        // anything else — unresolvable relative, absolute, URL,
+        // empty — keeps its exact spelling: no guessing, no deletion.
+        // Load itself must not rewrite the store file; the migrated
+        // spelling persists through the existing save-on-close.
+        let name = format!("orw-launcher-migrate-{}.mcr", std::process::id());
+        fs::write(&name, "Keyboard : A : KeyDown\n").unwrap();
+        let dir = std::env::temp_dir().join(format!("launcher-migrate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let abs = dir.join("abs.mcr").to_string_lossy().into_owned();
+        let missing = format!("orw-launcher-missing-{}.mcr", std::process::id());
+        let json = format!(
+            r#"{{"Hotkeys":[
+                {{"Key":88,"Modifier":2,"Path":"./{name}","Enabled":true}},
+                {{"Key":89,"Modifier":2,"Path":"{missing}","Enabled":true}},
+                {{"Key":90,"Modifier":2,"Path":{abs:?},"Enabled":true}},
+                {{"Key":91,"Modifier":2,"Path":"https://example.invalid/x.mcr","Enabled":true}},
+                {{"Key":92,"Modifier":2,"Path":"","Enabled":true}}
+            ],"StartLauncherMinimized":false}}"#
+        );
+        let path = dir.join("launcher.json");
+        fs::write(&path, &json).unwrap();
+
+        let loaded = LauncherStore::load_from(&path);
+        let on_disk_after_load = fs::read_to_string(&path).unwrap();
+        // Persist through the normal save path and reload: the pinned
+        // spelling is stable, the rest still verbatim.
+        loaded.save_to(&path).unwrap();
+        let reloaded = LauncherStore::load_from(&path);
+        let _ = fs::remove_file(&name);
+        let _ = fs::remove_dir_all(&dir);
+
+        let expected_abs = std::path::absolute(&name)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(loaded.entries.len(), 5);
+        assert_eq!(loaded.entries[0].path, expected_abs);
+        assert!(Path::new(&loaded.entries[0].path).is_absolute());
+        assert_eq!(loaded.entries[1].path, missing);
+        assert_eq!(loaded.entries[2].path, abs);
+        assert_eq!(loaded.entries[3].path, "https://example.invalid/x.mcr");
+        assert_eq!(loaded.entries[4].path, "");
+        assert_eq!(on_disk_after_load, json, "load must not rewrite the store");
+        assert_eq!(reloaded.entries, loaded.entries);
     }
 
     #[test]
