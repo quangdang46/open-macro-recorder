@@ -76,7 +76,10 @@ evidence from the named platform before it is marked done.
   would wipe the undo stack.
 - Shift+marquee additive selection is an approximation, not yet
   pinned against reference behaviour.
-- Linux has no tray backend; minimise falls back instead.
+- Linux tray backend implemented 2026-12-15 (StatusNotifierItem via
+  ksni, watcher-missing fallback preserved); real GNOME/KDE display,
+  click/menu, Passive hiding and shell-restart behaviour still need
+  desktop verification (see Linux checklist above).
 - Mouse-offsets anchor behaviour through pause is not yet pinned.
 - `Recorder::clear()` has no UI caller.
 - `write_file_atomic` rename-failure fallback; orphan temp files have
