@@ -1706,7 +1706,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let mut strip_shown = false;
         let mut strip_paused: Option<bool> = None;
         let mut playback_strip_shown = false;
-        let mut playback_state_pushed: Option<ui::strips::PlaybackStripState> = None;
+        let mut playback_state_pushed: Option<PlaybackStripPush> = None;
         // Strip origins persist while the strip is shown: `set_position`
         // on a not-yet-realised winit window is dropped (the OS centres
         // it instead), so re-apply every tick until the window exists.
@@ -2288,11 +2288,25 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // Playback strip (PlaybackForm): push the whole
                 // `PlaybackStripState` only when it changed — engine events
                 // arrive on the worker thread, so the 50 ms tick is the
-                // marshalling point (same as the record strip).
+                // marshalling point (same as the record strip). The
+                // button tips are part of the push key: they derive from
+                // the hotkey settings, not the state, so a hotkey change
+                // in Settings while the finished strip is still up must
+                // re-push even though the state itself is unchanged
+                // (the record strip re-pushes its tips every tick).
                 if want_playback_strip {
                     let state = recorder.playback_state();
-                    if playback_state_pushed.as_ref() != Some(&state) {
-                        playback_state_pushed = Some(state.clone());
+                    let s = recorder.settings();
+                    let pause_tip = ui::strips::playback_pause_tip(state.pause_text, &s);
+                    let stop_tip = ui::strips::playback_button_tips(&s).1;
+                    if playback_strip_push_needed(
+                        playback_state_pushed.as_ref(),
+                        &state,
+                        &pause_tip,
+                        &stop_tip,
+                    ) {
+                        playback_state_pushed =
+                            Some((state.clone(), pause_tip.clone(), stop_tip.clone()));
                         if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade())
                         {
                             strip.set_status_text(state.status_text.as_str().into());
@@ -2311,11 +2325,8 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                             // AutoToolTip = button Text: the pause button's
                             // verb tracks Pause/Resume/Play, stop is static,
                             // close has no hotkey suffix.
-                            let s = recorder.settings();
-                            strip.set_pause_tip(
-                                ui::strips::playback_pause_tip(state.pause_text, &s).into(),
-                            );
-                            strip.set_stop_tip(ui::strips::playback_button_tips(&s).1.into());
+                            strip.set_pause_tip(pause_tip.into());
+                            strip.set_stop_tip(stop_tip.into());
                             strip.set_close_tip(ui::strips::PLAYBACK_CLOSE_TIP.into());
                         }
                     }
@@ -2525,6 +2536,31 @@ fn refresh_window(
     }
     window.set_command_current_index(state.current_index().map(|i| i as i32).unwrap_or(-1));
     window.set_command_has_selection(!state.selection().is_empty());
+}
+
+/// What the shell tick last pushed to the playback strip: the state
+/// plus the settings-derived button tips. The tips are NOT part of
+/// [`ui::strips::PlaybackStripState`] (they read the hotkey settings),
+/// so keying the push cache on the state alone left stale hotkey
+/// suffixes on the strip after a Settings hotkey change made while
+/// the finished strip was still visible.
+type PlaybackStripPush = (ui::strips::PlaybackStripState, String, String);
+
+/// The playback-strip push decision: re-push when nothing was pushed
+/// yet (strip just shown), the state changed, or either button tip
+/// changed (hotkey settings edited under a visible strip).
+fn playback_strip_push_needed(
+    pushed: Option<&PlaybackStripPush>,
+    state: &ui::strips::PlaybackStripState,
+    pause_tip: &str,
+    stop_tip: &str,
+) -> bool {
+    match pushed {
+        None => true,
+        Some((pushed_state, pushed_pause_tip, pushed_stop_tip)) => {
+            pushed_state != state || pushed_pause_tip != pause_tip || pushed_stop_tip != stop_tip
+        }
+    }
 }
 
 /// The `refresh_window` row-rebuild decision (zau): `true` means the
@@ -2891,5 +2927,75 @@ mod tests {
             rows.iter().map(|r| r.selected).collect::<Vec<_>>(),
             vec![true, false, true]
         );
+    }
+
+    // ---- playback strip push decision -----------------------------------
+
+    fn strip_state() -> ui::strips::PlaybackStripState {
+        ui::strips::PlaybackStripState {
+            status_text: "Stopped.".into(),
+            progress_value: 50,
+            play_count: "1/1".into(),
+            paused: false,
+            finished: true,
+            pause_text: ui::strips::PauseButtonText::Play,
+            pause_enabled: true,
+            abort_enabled: false,
+            exit_enabled: true,
+            visible: true,
+        }
+    }
+
+    #[test]
+    fn strip_push_first_push_and_unchanged() {
+        let state = strip_state();
+        assert!(playback_strip_push_needed(
+            None,
+            &state,
+            "Play(Ctrl+P)",
+            "Stop(Ctrl+Q)"
+        ));
+        let pushed = (state.clone(), "Play(Ctrl+P)".into(), "Stop(Ctrl+Q)".into());
+        assert!(!playback_strip_push_needed(
+            Some(&pushed),
+            &state,
+            "Play(Ctrl+P)",
+            "Stop(Ctrl+Q)"
+        ));
+    }
+
+    #[test]
+    fn strip_push_on_hotkey_tip_change_with_same_state() {
+        // Finished strip still up, user edits the pause/abort hotkeys
+        // in Settings: the state is unchanged, but the tips must
+        // re-push or the strip keeps advertising the old chords.
+        let state = strip_state();
+        let pushed = (state.clone(), "Play(Ctrl+P)".into(), "Stop(Ctrl+Q)".into());
+        assert!(playback_strip_push_needed(
+            Some(&pushed),
+            &state,
+            "Play(Ctrl+F9)",
+            "Stop(Ctrl+Q)"
+        ));
+        assert!(playback_strip_push_needed(
+            Some(&pushed),
+            &state,
+            "Play(Ctrl+P)",
+            "Stop(Ctrl+F10)"
+        ));
+    }
+
+    #[test]
+    fn strip_push_on_state_change_with_same_tips() {
+        let pushed = (strip_state(), "Play(Ctrl+P)".into(), "Stop(Ctrl+Q)".into());
+        let mut state = strip_state();
+        state.status_text = "Playing...".into();
+        state.finished = false;
+        assert!(playback_strip_push_needed(
+            Some(&pushed),
+            &state,
+            "Play(Ctrl+P)",
+            "Stop(Ctrl+Q)"
+        ));
     }
 }
