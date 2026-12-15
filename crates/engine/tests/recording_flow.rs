@@ -501,17 +501,8 @@ fn recorded_macro_round_trips_through_mcr_and_playback() {
         .map(|c| c.lock().unwrap().to_line())
         .collect::<Vec<_>>()
         .join("\r\n");
-    // Identical except one pinned parity quirk: the reference parser
-    // only reads the WheelDelta field for `Wheel`, so a recorded
-    // HorizontalWheel delta is written to the file but dropped on
-    // load (playback ignores HorizontalWheel either way).
-    assert_eq!(
-        reparsed,
-        text.replace(
-            "Mouse : 10 : 10 : HorizontalWheel : 1 : 0 : 0",
-            "Mouse : 10 : 10 : HorizontalWheel : 0 : 0 : 0"
-        )
-    );
+    // Identical, including the recorded HorizontalWheel delta.
+    assert_eq!(reparsed, text);
 
     // Playback reproduces the injected sequence (delays collapse:
     // 10ms recorded gaps play back in real time, well under timeout).

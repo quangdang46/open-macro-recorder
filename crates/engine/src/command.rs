@@ -368,8 +368,7 @@ pub struct MouseDialogFields {
     pub mouse_x: i32,
     pub mouse_y: i32,
     pub mouse_event_code: MouseEventCodes,
-    /// Only persisted when the event is `Wheel` (the specified checks
-    /// `cmbEventType.Text == "Wheel"`, NOT `HorizontalWheel`).
+    /// Persisted for `Wheel` and `HorizontalWheel`.
     pub wheel_delta: i32,
     pub use_current_position_ignore_xy: bool,
     pub coordinates_mode: CoordinatesMode,

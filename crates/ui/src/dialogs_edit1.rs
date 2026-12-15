@@ -14,9 +14,8 @@
 //! intentionally has no entry point (non-editable, like the specified).
 //!
 //! spec-faithful quirks preserved:
-//! - `SaveCommand` persists `WheelDelta` only when the event text is
-//!   exactly `"Wheel"` — `"HorizontalWheel"` enables the box but leaves
-//!   the stored delta untouched.
+//! - `SaveCommand` persists `WheelDelta` for `Wheel` and
+//!   `HorizontalWheel` (both enable the delta box and playback).
 //! - `EditKeyboardForm` index 0 (`"key by keycode..."`) wins over typed
 //!   text exactly like `SelectedIndex == 0` in C#.
 //! - `EditDelayForm` only assigns `tbRandomizeMS` when `Randomize` is
@@ -468,8 +467,8 @@ impl MouseDraft {
     }
 
     /// `SaveCommand` — validate and write back through the engine
-    /// accessor. `WheelDelta` is only overwritten for `"Wheel"` (the specified
-    /// quirk: `HorizontalWheel` enables the box but doesn't save).
+    /// accessor. `WheelDelta` is overwritten for `Wheel` and
+    /// `HorizontalWheel` (the events that enable the delta box).
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         let prev = match cmd.edit_dialog_fields() {
             Some(EditDialogFields::Mouse(f)) => f,
@@ -493,11 +492,14 @@ impl MouseDraft {
         // combo accepts (" Wheel ", the numeric discriminant "522",
         // a comma list OR-ing to Wheel) must save the delta too —
         // keying on the exact text "Wheel" silently kept the old
-        // delta for those. `HorizontalWheel` still keeps the old
-        // delta (the specified quirk).
+        // delta for those. `HorizontalWheel` saves its delta too:
+        // the box is enabled for it and playback injects it.
         let mouse_event_code = MouseEventCodes::from_event_name(&self.event_text)
             .map_err(|_| DialogReject::InvalidNumber("Event"))?;
-        let wheel_delta = if mouse_event_code == MouseEventCodes::Wheel {
+        let wheel_delta = if matches!(
+            mouse_event_code,
+            MouseEventCodes::Wheel | MouseEventCodes::HorizontalWheel
+        ) {
             parse_clamped(
                 &self.wheel_delta_text,
                 -WHEEL_DELTA_MAX,
@@ -1996,7 +1998,7 @@ mod tests {
     }
 
     #[test]
-    fn mouse_apply_wheel_delta_only_for_wheel() {
+    fn mouse_apply_wheel_delta_for_wheel_events() {
         // "Wheel" persists the delta.
         let mut cmd = MouseCommand {
             wheel_delta: 7,
@@ -2008,7 +2010,7 @@ mod tests {
         draft.apply(&mut cmd).unwrap();
         assert_eq!(cmd.wheel_delta, 4);
 
-        // "HorizontalWheel" enables the box but keeps the old delta .
+        // "HorizontalWheel" enables the box and saves the delta.
         let mut cmd = MouseCommand {
             wheel_delta: 7,
             ..Default::default()
@@ -2017,7 +2019,7 @@ mod tests {
         draft.event_text = "HorizontalWheel".to_string();
         draft.wheel_delta_text = "4".to_string();
         draft.apply(&mut cmd).unwrap();
-        assert_eq!(cmd.wheel_delta, 7);
+        assert_eq!(cmd.wheel_delta, 4);
         assert_eq!(cmd.mouse_event_code, MouseEventCodes::HorizontalWheel);
     }
 
@@ -2526,7 +2528,7 @@ mod tests {
         assert_eq!(draft.y_text, "-10000");
         assert_eq!(draft.wheel_delta_text, "1000");
         assert_eq!(draft.randomize_text, "100");
-        // WheelDelta only saves when the event text is "Wheel" .
+        // WheelDelta saves for wheel events.
         draft.event_text = "Wheel".to_string();
         draft.apply(&mut cmd).unwrap();
         assert_eq!(cmd.mouse_x, 10_000);
