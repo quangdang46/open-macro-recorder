@@ -493,6 +493,9 @@ fn main_inner() -> ExitCode {
     openrecorder_ui::fonts::register_ms_sans_serif();
 
     let settings = eng::load_settings();
+    // Whole-window accessibility scale: must be exported before the
+    // first window is created (see `ui_scale`); 100% is a no-op.
+    ui::ui_scale::apply_ui_scale(&settings);
     let launch = app::cli::ui_launch(&cli, &settings);
 
     // `Program.Main`: named mutex -> SingleInstanceGuard. A second

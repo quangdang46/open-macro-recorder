@@ -49,6 +49,7 @@ pub mod record_play;
 pub(crate) mod record_tap;
 pub mod strips;
 pub mod tray;
+pub mod ui_scale;
 
 #[cfg(test)]
 mod stdio_panic_guard {
