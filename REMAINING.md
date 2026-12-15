@@ -64,9 +64,10 @@ evidence from the named platform before it is marked done.
 
 ## Known residuals that are fixable without new hardware
 
-- Theme: portal `SettingChanged` instant flip (currently throttled to
-  at most 3 s); text-only font scaling accessibility (fixed 11 px, no
-  overflow); Windows high-contrast not deeply audited.
+- Theme: portal `SettingChanged` instant flip implemented 2026-12-15
+  (fake-portal verified; real GNOME/KDE flip still needs desktop
+  verification). Text-only font scaling accessibility (fixed 11 px,
+  no overflow) and Windows high-contrast are not deeply audited.
 - Text-field context menu: Delete row, Undo/Paste greying by
   undo-stack/clipboard state, and right-click caret placement are
   blocked on the toolkit exposing delete-selection / can-undo /
