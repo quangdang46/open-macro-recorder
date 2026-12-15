@@ -67,9 +67,13 @@ evidence from the named platform before it is marked done.
 - Theme: portal `SettingChanged` instant flip (currently throttled to
   at most 3 s); text-only font scaling accessibility (fixed 11 px, no
   overflow); Windows high-contrast not deeply audited.
-- Text-field context menu: no Delete row yet; Undo/Paste not greyed
-  by undo-stack/clipboard state; right-click does not move the caret
-  (TextInput API limit).
+- Text-field context menu: Delete row, Undo/Paste greying by
+  undo-stack/clipboard state, and right-click caret placement are
+  blocked on the toolkit exposing delete-selection / can-undo /
+  can-paste / byte-offset-for-position (audited 2026-12-15 against
+  Slint 1.18.1; enablement matrix pinned by test). Faking Delete via
+  cut would clobber the clipboard, and assigning text externally
+  would wipe the undo stack.
 - Shift+marquee additive selection is an approximation, not yet
   pinned against reference behaviour.
 - Linux has no tray backend; minimise falls back instead.
