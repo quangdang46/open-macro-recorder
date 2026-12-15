@@ -2458,11 +2458,24 @@ impl AppState {
     // ---------- clipboard (cut/copy/paste) -------------------------------------
 
     /// `OnCopy` — selected commands' `ToString()` + `"\r\n"` each (trailing
-    /// CRLF) to the OS clipboard: `Clipboard.Clear()` then
+    /// CRLF) to the OS clipboard via
     /// `ClipboardHelper.SetClipboardValue(text, preserveAfterExit: true)`.
-    pub fn copy(&mut self) {
+    ///
+    /// Deliberate deviation from the reference's `Clipboard.Clear()`
+    /// before the set: `SetClipboardValue`'s contention gate returns
+    /// WITHOUT writing when another process keeps the clipboard open
+    /// (and its write retries can all fail), so clearing first wipes
+    /// the user's previous clipboard and leaves nothing to paste —
+    /// with Cut deleting the rows on top. The publish itself replaces
+    /// every format on all backends, so the pre-clear is redundant.
+    /// Returns whether the copy landed (read back from the host;
+    /// line-ending-insensitive, some owners normalize CRLF) — the
+    /// internal buffer only updates on success, and `cut` only
+    /// deletes then. Without a host the internal buffer is the
+    /// clipboard, so the copy always lands.
+    pub fn copy(&mut self) -> bool {
         if self.selection.is_empty() {
-            return;
+            return false;
         }
         let mut text = String::new();
         for &i in &self.selection {
@@ -2473,16 +2486,25 @@ impl AppState {
             }
         }
         if let Some(host) = &self.clipboard_host {
-            host.clipboard_clear();
             clipboard::set_clipboard_value(&text, host.as_ref());
+            let landed = host
+                .clipboard_get_text()
+                .is_some_and(|got| got.replace("\r\n", "\n") == text.replace("\r\n", "\n"));
+            if !landed {
+                return false;
+            }
         }
         self.clipboard_text = text;
+        true
     }
 
-    /// `OnCut` — copy then `DeleteSelected`.
+    /// `OnCut` — copy then `DeleteSelected`, but only when the copy
+    /// actually landed on the clipboard (see [`Self::copy`]): deleting
+    /// after a failed copy would leave the rows nowhere pasteable.
     pub fn cut(&mut self) {
-        self.copy();
-        self.delete_selected(false);
+        if self.copy() {
+            self.delete_selected(false);
+        }
     }
 
     /// `OnPaste` — the specified loop splits on `"\n"`, trims each segment
@@ -4836,6 +4858,51 @@ mod tests {
         // Undo the delete.
         assert!(state.undo());
         assert_eq!(names(&state), vec!["DELAY", "COMMENT"]);
+    }
+
+    #[test]
+    fn contended_clipboard_copy_preserves_old_text_and_cut_keeps_rows() {
+        // Another process keeps the clipboard open: SetClipboardValue's
+        // contention gate returns without writing. Copy must not wipe
+        // the previous clipboard (no pre-clear), and Cut must not
+        // delete rows whose copy never landed — paste reads the OS
+        // clipboard, so the rows would be nowhere pasteable.
+        use openrecorder_engine::PlatformHost;
+        struct ContendedHost {
+            text: Mutex<String>,
+        }
+        impl PlatformHost for ContendedHost {
+            fn clipboard_get_text(&self) -> Option<String> {
+                Some(self.text.lock().unwrap().clone())
+            }
+            fn clipboard_set_text(&self, text: &str) {
+                *self.text.lock().unwrap() = text.to_string();
+            }
+            fn clipboard_clear(&self) {
+                self.text.lock().unwrap().clear();
+            }
+            fn clipboard_wait_for_free(&self) -> bool {
+                false
+            }
+        }
+        let host = Arc::new(ContendedHost {
+            text: Mutex::new("previous clipboard".to_string()),
+        });
+        let mut state = state_with_commands(&["DELAY : 100", "COMMENT : hi"]);
+        state.set_clipboard_host(host.clone());
+        state.set_selection(&[0]);
+        assert!(!state.copy(), "contended copy must report not landed");
+        assert_eq!(
+            host.clipboard_get_text().as_deref(),
+            Some("previous clipboard")
+        );
+        assert!(state.clipboard_text().is_empty());
+        state.cut();
+        assert_eq!(names(&state), vec!["DELAY", "COMMENT"], "cut keeps rows");
+        assert_eq!(
+            host.clipboard_get_text().as_deref(),
+            Some("previous clipboard")
+        );
     }
 
     #[test]
