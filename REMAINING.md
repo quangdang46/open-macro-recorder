@@ -1,9 +1,9 @@
 # Remaining work
 
-Paused intentionally on 2026-12-14 (Asia/Saigon). Resume from this file;
+Paused 2026-12-14, resumed 2026-12-15 (Asia/Saigon) at the maintainer's request. Work from this file;
 nothing here is claimed done until it is verified on the target platform.
 
-## Snapshot at pause
+## Snapshot at pause (2026-12-14)
 
 - Branch `main`, latest feature commit at pause: `73e3331`
   (hold-to-repeat for spinner and list scrollbars).
