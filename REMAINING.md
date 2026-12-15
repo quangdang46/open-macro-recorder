@@ -115,15 +115,13 @@ evidence from the named platform before it is marked done.
   since 2026-12-16 (Apps/Menu and MediaStop have no macOS
   equivalent); real-machine verification still pending.
 - JSON store salvage limits: files over 4 MiB, nesting deeper than
-  512, JSONC, or two concatenated documents fall back to defaults
-  plus a `.bak` copy.
+  512, or two concatenated documents fall back to defaults plus a
+  `.bak` copy. JSONC comments salvage since 2026-12-16.
 - UTF-32 without BOM `.mcr` rescued by sniffing since 2026-12-16;
   cp1258/SJIS/GBK remain out of scope. FIFO/device macro paths fail
   fast in the engine text reader; the app CLI still reads bytes
   directly so `--play /dev/stdin` keeps working (a FIFO there can
-  block by design). JSON store salvage bounds (>4 MiB, depth >512,
-  two concatenated documents) are deliberate; JSONC comments still
-  fall back to defaults plus `.bak`.
+  block by design).
 - Import picker during Replace recording fixed 2026-12-15 (only
   imported rows join the merge base).
 - chown success is unverified (sandbox lacks CAP_CHOWN); macOS xattr
