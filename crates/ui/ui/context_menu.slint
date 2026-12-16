@@ -273,6 +273,12 @@ export component ContextMenuSubPanel inherits Rectangle {
     // (the desktop UI ContextMenuStrip behaviour).
     in property <length> vp-w: 100000px;
     in property <length> abs-left: 0px;
+    // Full content height (rows only, excluding the 1px top/bottom
+    // border) — the parent passes submenu-height - 2. The clone
+    // Insert panel is 596px, taller than a minimum-height window's
+    // body, so the parent clamps this panel's height and the rows
+    // scroll in a Flickable like MenuDropPanel (DOC-14b).
+    in property <length> content-h: 100px;
     // Layout y of the open-sub row, written by the row itself
     // when `open-sub` lands on it — the hoisted popup below
     // anchors here. Hoisting (vs nesting in the row) keeps the
@@ -295,14 +301,38 @@ export component ContextMenuSubPanel inherits Rectangle {
 
     callback item-activated(string);
 
+    // Scrollable rows (see `content-h`): inset 1px so scrolled rows
+    // never paint over the border, same as MenuDropPanel. The leaf
+    // popup stays hoisted outside the Flickable (it would clip).
+    flick := Flickable {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        content-width: parent.width - 2px;
+        content-height: root.content-h;
+
     vl := VerticalLayout {
         width: 100%;
-        height: 100%;
+        height: root.content-h;
         spacing: 0px;
 
         for item[i] in root.items : row := Rectangle {
             height: item.separator ? sep-row-h : item-row-h;
             width: 100%;
+            // Scroll-into-view for keyboard nav (same idiom as
+            // MenuDropPanel): reveal the highlighted row with the
+            // minimum scroll; no-op when the content fits.
+            property <bool> is-key-sel: root.key-sel == i;
+            changed is-key-sel => {
+                if (is-key-sel) {
+                    if (self.y < -flick.content-y) {
+                        flick.content-y = -self.y;
+                    } else if (self.y + self.height > -flick.content-y + flick.height) {
+                        flick.content-y = -(self.y + self.height - flick.height);
+                    }
+                }
+            }
             // Publish this row's y for the hoisted popup below
             // (same idiom as MenuDropPanel `sub-anchor-y`).
             property <bool> is-open-sub: root.open-sub == i;
@@ -465,6 +495,7 @@ export component ContextMenuSubPanel inherits Rectangle {
 
         }
     }
+    }
 
     // Leaf popup — hoisted out of the row (see `sub-anchor-y`)
     // so it paints and hit-tests above later rows. `if`
@@ -490,7 +521,10 @@ export component ContextMenuSubPanel inherits Rectangle {
             : root.abs-left + 1px - pop-w >= 0px ? 1px - pop-w
             : max(-root.abs-left, root.vp-w - pop-w - root.abs-left);
         x: pop-x;
-        y: root.sub-anchor-y;
+        // Clamp inside this panel: the IF leaf (374px) anchored
+        // ~402px down the clone Insert panel otherwise runs past
+        // the window bottom and its last rows are unreachable.
+        y: max(1px, min(1px + root.sub-anchor-y + flick.content-y, root.height - 1px - root.items[root.open-sub].submenu-height * 1px));
         // the desktop UI auto-sizes each dropdown to its widest item —
         // the designer `Size.Width` carried on `submenu-width`.
         width: root.items[root.open-sub].submenu-width * 1px;
@@ -539,6 +573,10 @@ export component ContextMenuPanel inherits Rectangle {
     // the body's right edge (the desktop UI ContextMenuStrip behaviour). This
     // panel's absolute x is `root.x` (direct child of `ContextMenu`).
     in property <length> vp-w: 100000px;
+    // Viewport height (overlay/body px) — the Insert submenu panel
+    // (596px) clamps to it and scrolls instead of running past the
+    // window bottom at minimum window height.
+    in property <length> vp-h: 100000px;
     // Layout y of the open-sub row, written by the row itself
     // when `open-sub` lands on it — the hoisted popup below
     // anchors here. Hoisting (vs nesting in the row) keeps the
@@ -761,9 +799,13 @@ export component ContextMenuPanel inherits Rectangle {
             : root.x + 1px - pop-w >= 0px ? 1px - pop-w
             : max(-root.x, root.vp-w - pop-w - root.x);
         x: pop-x;
-        y: root.sub-anchor-y;
+        // Clamp inside the overlay (root.y is this panel's overlay
+        // y): the Insert submenu anchored mid-panel otherwise runs
+        // past the window bottom; height clamps and rows scroll.
+        y: max(-root.y + 1px, min(root.sub-anchor-y, root.vp-h - root.y - min(root.items[root.open-sub].submenu-height * 1px, root.vp-h - 2px) - 1px));
         width: root.items[root.open-sub].submenu-width * 1px;
-        height: root.items[root.open-sub].submenu-height * 1px;
+        height: min(root.items[root.open-sub].submenu-height * 1px, root.vp-h - 2px);
+        content-h: root.items[root.open-sub].submenu-height * 1px - 2px;
         items: root.items[root.open-sub].children;
         abs-left: root.x + pop-x;
         vp-w: root.vp-w;
@@ -868,6 +910,7 @@ export component ContextMenu inherits Rectangle {
         height: root.menu-height;
         items: root.items;
         vp-w: root.width;
+        vp-h: root.height;
         open-sub <=> root.open-sub1;
         open-sub2 <=> root.open-sub2;
         key-sel <=> root.sel-top;

@@ -5619,7 +5619,7 @@ mod tests {
         let outcome = state.menu_action("file.open-recent:/nonexistent/dir/gone.mcr");
         assert!(
             matches!(outcome, MenuOutcome::FileOpenFailed { .. }),
-            "missing recent file must notify, got {outcome:?}"
+            "missing recent file must notify"
         );
         assert_eq!(state.recent_files(), &["/nonexistent/dir/other.mcr"]);
     }
