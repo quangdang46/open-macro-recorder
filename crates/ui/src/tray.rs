@@ -33,7 +33,7 @@
 //! i-slint-core already pulls into the lockfile). [`LauncherTray`]
 //! is therefore `cfg(any(windows, target_os = "macos",
 //! target_os = "linux"))` with the same `new`/`set_visible`/
-//! `poll_events` surface on every platform; the menu model above is
+//! `is_available`/`poll_events` surface on every platform; the menu model above is
 //! platform-free so it stays unit-testable everywhere. On Linux the
 //! icon only exists while a StatusNotifier host is running —
 //! `LauncherTray::new` fails without one and the launcher keeps its
@@ -252,6 +252,15 @@ mod imp {
             let _ = self.icon.set_visible(visible);
         }
 
+        /// Whether a tray icon can actually be displayed right now —
+        /// the host's strand guard keys minimise-to-tray on this, not
+        /// mere construction. The Windows/macOS shell tray always
+        /// exists once built; the Linux backend reports watcher
+        /// presence instead (see its `is_available`).
+        pub fn is_available(&self) -> bool {
+            true
+        }
+
         /// Drain pending tray-icon + menu events. Call on the UI thread
         /// (e.g. from a `slint::Timer` tick); each returned event maps to
         /// one `LauncherRuntime::request_show`/`request_exit`.
@@ -375,6 +384,11 @@ mod linux_imp {
         /// Shared with [`LauncherTray::set_visible`]: `true` while the
         /// launcher window is hidden to the tray (icon shown).
         visible: Arc<AtomicBool>,
+        /// Shared with [`LauncherTray::is_available`]: `true` while a
+        /// StatusNotifierWatcher/host is present to display the icon.
+        /// `spawn` only succeeds with a watcher up, so this starts
+        /// `true`; `watcher_offline`/`watcher_online` track it after.
+        online: Arc<AtomicBool>,
     }
 
     impl SniTray {
@@ -451,12 +465,22 @@ mod linux_imp {
         /// If the window is currently hidden to this icon, ask the
         /// host to show it again so it is not stranded with no
         /// restore path; keep the service alive so the icon returns
-        /// when a watcher does.
+        /// when a watcher does. Until then `online` stays `false` so
+        /// the host's minimise-to-tray strand guard falls back to a
+        /// normal minimise instead of hiding the window into an icon
+        /// no host displays.
         fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
+            self.online.store(false, Ordering::Relaxed);
             if self.visible.load(Ordering::Relaxed) {
                 self.send(TrayEvent::ShowWindow);
             }
             true
+        }
+
+        /// A watcher/host is back — the icon can be displayed again,
+        /// so minimise-to-tray may hide to it once more.
+        fn watcher_online(&self) {
+            self.online.store(true, Ordering::Relaxed);
         }
     }
 
@@ -467,6 +491,7 @@ mod linux_imp {
         handle: Handle<SniTray>,
         events: mpsc::Receiver<TrayEvent>,
         visible: Arc<AtomicBool>,
+        online: Arc<AtomicBool>,
     }
 
     impl LauncherTray {
@@ -497,17 +522,30 @@ mod linux_imp {
             };
             let (tx, rx) = mpsc::channel();
             let visible = Arc::new(AtomicBool::new(false));
+            let online = Arc::new(AtomicBool::new(true));
             let tray = SniTray {
                 events: tx,
                 icon,
                 visible: Arc::clone(&visible),
+                online: Arc::clone(&online),
             };
             let handle = tray.spawn().map_err(|e| e.to_string())?;
             Ok(Self {
                 handle,
                 events: rx,
                 visible,
+                online,
             })
+        }
+
+        /// Whether a watcher/host is present to display the icon
+        /// right now. Construction succeeding is not enough: the
+        /// watcher can die mid-session (shell restart, tray plugin
+        /// disabled) while the window is shown, and hiding to the
+        /// tray then would strand it — the host keys its
+        /// minimise-to-tray strand guard on this.
+        pub fn is_available(&self) -> bool {
+            self.online.load(Ordering::Relaxed)
         }
 
         /// Icon shown iff the launcher window is hidden to the tray.
@@ -542,6 +580,7 @@ mod linux_imp {
                     events: tx,
                     icon: None,
                     visible: Arc::new(AtomicBool::new(false)),
+                    online: Arc::new(AtomicBool::new(true)),
                 },
                 rx,
             )
@@ -606,6 +645,21 @@ mod linux_imp {
             t.visible.store(true, Ordering::Relaxed);
             assert!(t.watcher_offline(ksni::OfflineReason::No));
             assert_eq!(rx.try_recv(), Ok(TrayEvent::ShowWindow));
+        }
+
+        #[test]
+        fn watcher_presence_tracks_availability() {
+            // The host's minimise-to-tray strand guard keys on this:
+            // a watcher that dies while the window is shown must make
+            // the tray unavailable (normal minimise fallback) until a
+            // watcher returns, or the window hides into an icon no
+            // host displays.
+            let (t, _rx) = tray();
+            assert!(t.online.load(Ordering::Relaxed));
+            assert!(t.watcher_offline(ksni::OfflineReason::No));
+            assert!(!t.online.load(Ordering::Relaxed));
+            t.watcher_online();
+            assert!(t.online.load(Ordering::Relaxed));
         }
     }
 }
