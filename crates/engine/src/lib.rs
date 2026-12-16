@@ -76,11 +76,11 @@ pub use settings::Settings;
 pub use settings_store::{
     add_recent_file, config_dir, copy_file_atomic, copy_file_attributes_best_effort, license_path,
     load_license, load_license_from, load_recent_files, load_recent_files_from, load_settings,
-    load_settings_from, parse_store_value, preserve_corrupt_store, read_store_text, recent_path,
-    record_recent_file, resolve_symlink_target, save_license, save_license_to, save_recent_files,
-    save_recent_files_to, save_settings, save_settings_to, settings_path, sweep_orphan_tmp_files,
-    sweep_orphan_tmp_files_for,
-    write_file_atomic, write_json_atomic, LicenseRecord, StoreShape, MAX_RECENT_FILES,
+    load_settings_from, parse_store_value, posix_acl_access_mask, preserve_corrupt_store,
+    read_store_text, recent_path, record_recent_file, resolve_symlink_target, save_license,
+    save_license_to, save_recent_files, save_recent_files_to, save_settings, save_settings_to,
+    settings_path, sweep_orphan_tmp_files, sweep_orphan_tmp_files_for, write_file_atomic,
+    write_json_atomic, LicenseRecord, StoreShape, MAX_RECENT_FILES,
 };
 pub use single_instance::{
     forward_to_instance, send_request, AcquireError, InstanceKind, InstanceServer, ShowMeRequest,

@@ -1369,6 +1369,77 @@ pub fn copy_file_attributes_best_effort(old: &Path, tmp: &Path) {
     let _ = (old, tmp);
 }
 
+/// The POSIX ACL mask (`rwx` bits) of the access ACL on `path`, or
+/// `None` when the file has no access ACL (or the platform has no
+/// POSIX ACLs — macOS extended ACLs and Windows NTFS ACLs are not
+/// masks and are not reported here).
+///
+/// Callers that chmod a replacement file after
+/// [`copy_file_attributes_best_effort`] carried the ACL over need
+/// this: on a file with an ACL, the group permission bits ARE the
+/// mask, so a chmod that widens the group bits (compile-to-EXE
+/// adding execute where read was granted) silently widens the
+/// effective permissions of every named user/group entry the mask
+/// was holding back. Capping the chmod's group bits at this mask
+/// keeps every entry's effective permissions at or below the
+/// original file's.
+///
+/// Fail-safe: an ACL that exists but cannot be read or parsed
+/// reports `Some(0)` (cap everything) rather than `None`, so a
+/// read failure can only narrow, never widen.
+pub fn posix_acl_access_mask(path: &Path) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let cname = CString::new("system.posix_acl_access").expect("static name");
+        match get_xattr_value(&cpath, &cname) {
+            Ok(bytes) => parse_posix_acl_mask(&bytes).unwrap_or(Some(0)),
+            Err(e)
+                if e.raw_os_error() == Some(libc::ENODATA)
+                    || e.raw_os_error() == Some(libc::ENOTSUP) =>
+            {
+                None
+            }
+            Err(_) => Some(0),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Extract the mask entry's permission bits from a
+/// `system.posix_acl_access` value (kernel encoding: a little-
+/// endian version word, then 8-byte tag/perm/id entries).
+/// `Ok(None)` for a well-formed ACL with no mask entry (only the
+/// base user/group/other entries, where chmod group bits act on
+/// the owning group directly and cannot widen a named entry);
+/// `Err` for a malformed value.
+#[cfg(target_os = "linux")]
+fn parse_posix_acl_mask(bytes: &[u8]) -> Result<Option<u32>, ()> {
+    const ACL_MASK: u16 = 0x10;
+    // POSIX_ACL_XATTR_VERSION.
+    if bytes.len() < 4 || u32::from_le_bytes(bytes[..4].try_into().map_err(|_| ())?) != 2 {
+        return Err(());
+    }
+    let entries = &bytes[4..];
+    if entries.len() % 8 != 0 {
+        return Err(());
+    }
+    for entry in entries.chunks_exact(8) {
+        let tag = u16::from_le_bytes(entry[..2].try_into().map_err(|_| ())?);
+        if tag == ACL_MASK {
+            let perm = u16::from_le_bytes(entry[2..4].try_into().map_err(|_| ())?);
+            return Ok(Some(u32::from(perm) & 0o7));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(unix)]
 fn copy_file_attributes_unix(old: &Path, tmp: &Path) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
