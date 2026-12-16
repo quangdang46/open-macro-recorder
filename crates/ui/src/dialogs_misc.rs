@@ -744,11 +744,27 @@ impl FirstRunDateTime {
         if t.next().is_some() {
             return None;
         }
-        let year: i32 = y.parse().ok()?;
-        let month: u32 = m.parse().ok()?;
-        let day: u32 = day.parse().ok()?;
-        let hour: u32 = h.parse().ok()?;
-        let minute: u32 = min.parse().ok()?;
+        // Components are the picker's fixed-width digit segments:
+        // Rust's integer parse also accepts a leading '+' (and any
+        // zero-padding width), so "+2024-+1-+1 +9:+5" and
+        // "02024-001-001 009:005" used to parse and then silently
+        // re-format to a different string. Require plain digits —
+        // 4 for the year, 1-2 for the rest (single-digit typed
+        // segments stay tolerated).
+        fn digits(s: &str, max: usize) -> Option<u32> {
+            if s.is_empty() || s.len() > max || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse().ok()
+        }
+        if y.len() != 4 {
+            return None;
+        }
+        let year = digits(y, 4)? as i32;
+        let month = digits(m, 2)?;
+        let day = digits(day, 2)?;
+        let hour = digits(h, 2)?;
+        let minute = digits(min, 2)?;
         let dt = Self {
             year,
             month,
@@ -1708,6 +1724,24 @@ mod tests {
         assert!(FirstRunDateTime::parse("9999-01-01 10:00").is_none());
         assert!(FirstRunDateTime::parse("1753-01-01 00:00").is_some());
         assert!(FirstRunDateTime::parse("9998-12-31 23:59").is_some());
+        // Signed / over-padded segments are not picker text: Rust's
+        // integer parse accepted them and `format()` then rewrote
+        // the string, so the typed text silently changed meaning.
+        for bad in [
+            "+2024-+1-+1 +9:+5",
+            "02024-01-01 09:05",
+            "2024-001-01 09:05",
+            "2024-01-01 009:05",
+            "999-01-01 09:05",
+            "2024-1a-01 09:05",
+        ] {
+            assert!(FirstRunDateTime::parse(bad).is_none(), "input {bad:?}");
+        }
+        // Single-digit segments stay tolerated and canonicalize.
+        assert_eq!(
+            FirstRunDateTime::parse("2024-1-5 9:5").unwrap().format(),
+            "2024-01-05  09:05"
+        );
     }
 
     #[test]

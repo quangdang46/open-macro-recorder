@@ -269,21 +269,47 @@ pub(crate) fn multiline_text(text: &str) -> String {
 }
 
 /// the desktop UI `NumericUpDown` text parse (en-US assumption, like the rest
-/// of this implementation): optional sign, digits, `,` group separators before the
-/// `.` decimal point. Rejects exponent/`NaN`/`inf` — `decimal.Parse`
-/// (`NumberStyles.Number`) takes none of those, unlike `f64::parse`.
+/// of this implementation): `decimal.Parse` with `NumberStyles.Number`
+/// (leading/trailing white, leading OR trailing sign, decimal point,
+/// thousands separators). Rejects exponent/`NaN`/`inf`/parentheses —
+/// `NumberStyles.Number` takes none of those, unlike `f64::parse`.
 pub(crate) fn parse_updown_decimal(text: &str) -> Option<f64> {
-    let t = text.trim();
-    if t.is_empty()
-        || !t
-            .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | ','))
-    {
+    // .NET `Number.IsWhite` — space and `\t`..=`\r` only. Rust's
+    // Unicode `trim()` also stripped NBSP/em-space, which
+    // `decimal.Parse` treats as junk (same rule as `parse_numeric`).
+    let t = text.trim_matches(|c: char| c == ' ' || ('\t'..='\r').contains(&c));
+    // `AllowTrailingSign`: "5-" is -5. A sign at BOTH ends, or a
+    // second sign anywhere (caught by the grammar loop below), is
+    // junk.
+    let (t, trailing) = match t.strip_suffix(['+', '-']) {
+        Some(rest) => (rest, Some(t.as_bytes()[t.len() - 1])),
+        None => (t, None),
+    };
+    let (t, leading) = match t.strip_prefix(['+', '-']) {
+        Some(rest) => (rest, Some(t.as_bytes()[0])),
+        None => (t, None),
+    };
+    if t.is_empty() || (trailing.is_some() && leading.is_some()) {
         return None;
     }
-    // en-US: group separators may precede the decimal point only —
-    // "1,234.5" ok, "1.234,5" invalid (same rule as `parse_numeric`).
-    if t.find('.').is_some_and(|d| t[d..].contains(',')) {
+    let neg = leading == Some(b'-') || trailing == Some(b'-');
+    // Grammar (same `ParseNumber` state machine `parse_numeric`
+    // pins): digits with at most one '.', where the ',' group
+    // separator is consumed only once a digit has been seen and
+    // before the decimal point — so ",500", "-,5" and ",.5" are
+    // junk while "500,", "1,,000" and "1,.5" parse, and "1.234,5"
+    // (comma after the point) is junk under the en-US pin.
+    let b = t.as_bytes();
+    let (mut seen_digit, mut seen_decimal) = (false, false);
+    for &c in b {
+        match c {
+            b'0'..=b'9' => seen_digit = true,
+            b'.' if !seen_decimal => seen_decimal = true,
+            b',' if seen_digit && !seen_decimal => {}
+            _ => return None,
+        }
+    }
+    if !seen_digit {
         return None;
     }
     // `decimal.Parse` throws OverflowException past decimal.MaxValue
@@ -292,12 +318,14 @@ pub(crate) fn parse_updown_decimal(text: &str) -> Option<f64> {
     // f64 infinity (or a finite-but-huge value) silently clamp to the
     // field Maximum on commit.
     const DECIMAL_MAX: f64 = 7.922_816_251_426_434e28;
-    t.chars()
+    let magnitude: f64 = t
+        .chars()
         .filter(|&c| c != ',')
         .collect::<String>()
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite() && v.abs() <= DECIMAL_MAX)
+        .parse()
+        .ok()?;
+    let v = if neg { -magnitude } else { magnitude };
+    (v.is_finite() && v.abs() <= DECIMAL_MAX).then_some(v)
 }
 
 /// the desktop UI NumericUpDown can never hold invalid text; the free-text
@@ -2075,6 +2103,36 @@ mod tests {
         // At/under decimal.MaxValue still parses (then clamps).
         assert!(parse_updown_decimal("79228162514264337593543950335").is_some());
         assert_eq!(parse_updown_decimal("1,234.5"), Some(1234.5));
+
+        // `NumberStyles.Number` grammar edges (en-US pin, same
+        // `ParseNumber` state machine as engine `parse_numeric`):
+        // a group separator before any digit is junk — these used
+        // to parse by simply stripping every ','.
+        for bad in [
+            ",500", "-,5", "+,5", ",.5", "1.234,5", "1e3", "NaN", "inf", "(5)", "$5",
+        ] {
+            assert_eq!(parse_updown_decimal(bad), None, "input {bad:?}");
+        }
+        // Separators after a digit (even doubled / trailing / right
+        // before the point) parse, like `double.TryParse`.
+        assert_eq!(parse_updown_decimal("500,"), Some(500.0));
+        assert_eq!(parse_updown_decimal("1,,000"), Some(1000.0));
+        assert_eq!(parse_updown_decimal("1,.5"), Some(1.5));
+        // `AllowTrailingSign` is part of `NumberStyles.Number`.
+        assert_eq!(parse_updown_decimal("5-"), Some(-5.0));
+        assert_eq!(parse_updown_decimal("1,234.5-"), Some(-1234.5));
+        assert_eq!(parse_updown_decimal("5+"), Some(5.0));
+        for bad in ["-5-", "+5+", "-5+", "+", "-", "-+", "5--"] {
+            assert_eq!(parse_updown_decimal(bad), None, "input {bad:?}");
+        }
+        // Only .NET white (space, \t..=\r) is trimmed; NBSP and
+        // other Unicode spaces are junk, not padding.
+        assert_eq!(parse_updown_decimal(" \t-2.5\r\n"), Some(-2.5));
+        assert_eq!(parse_updown_decimal("\u{A0}5\u{A0}"), None);
+        assert_eq!(parse_updown_decimal("\u{2003}5"), None);
+        // Non-ASCII digits/signs stay junk under the en-US pin.
+        assert_eq!(parse_updown_decimal("５"), None);
+        assert_eq!(parse_updown_decimal("\u{2212}5"), None);
 
         let mut cmd = MouseCommand::default();
         let mut draft = MouseDraft::load(&cmd).unwrap();
