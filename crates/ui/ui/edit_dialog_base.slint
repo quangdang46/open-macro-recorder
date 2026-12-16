@@ -1065,6 +1065,273 @@ export component DlgRadioButton inherits Rectangle {
     callback arrow-next();
 }
 
+/// Vertical scrollbar for a combo dropdown whose list overflows the
+/// height cap (112-item key list, window-title/process lists): the
+/// native dropdown shows a themed bar only while content overflows.
+/// Same hand-rolled Win32 pattern as the command list: 17px wide,
+/// arrow line-scroll (one 22px row) with hold-to-repeat, track page
+/// zones, proportional draggable thumb. Declared after the Flickable
+/// (which stays full-width underneath) so wheel over the bar still
+/// scrolls the list. Slider accessible semantics like the other
+/// hand-rolled bars (Slint 1.18 has no scrollbar role).
+component ComboScrollBar inherits Rectangle {
+    in property <bool> high-contrast: false;
+    in property <color> hc-face: #000000;
+    in property <color> hc-window-text: #ffffff;
+    in property <color> hc-highlight: #ffffff;
+    in property <color> hc-border: #ffffff;
+    in property <string> field-label: "";
+    in property <length> content-h: 0px;
+    in property <bool> enabled: true;
+    // Flickable content-y of the owning dropdown (<= 0).
+    in-out property <length> viewport-y: 0px;
+    width: 17px;
+
+    private property <length> view-h: root.height;
+    private property <length> max-scroll: max(root.content-h - root.view-h, 0px);
+    private property <length> arrow-h: 17px;
+    private property <length> track-h: max(root.view-h - root.arrow-h * 2, 0px);
+    private property <length> thumb-h: max(min(
+        max(root.view-h * root.view-h / max(root.content-h, root.view-h), 24px),
+        root.track-h), 0px);
+    private property <length> thumb-range: max(root.track-h - root.thumb-h, 0px);
+    private property <length> thumb-y: root.thumb-range == 0px
+            || root.max-scroll == 0px ? 0px :
+        (min(max(-root.viewport-y, 0px), root.max-scroll)
+            / root.max-scroll) * root.thumb-range;
+
+    private property <length> drag-start-y: 0px;
+    private property <length> drag-start-scroll: 0px;
+
+    // Hold-to-repeat for arrows / page zones, as the command list:
+    // step on mouse-down, first repeat after 200ms, then every 50ms
+    // while held inside the pressed zone. -2 page-up, -1 line-up,
+    // 1 line-down, 2 page-down, 0 = not held.
+    private property <int> sb-repeat-action: 0;
+    private property <bool> sb-inside: false;
+    private property <bool> sb-repeat-live: false;
+    private property <length> sb-press-y: 0px;
+    function sb-step() {
+        if (!root.enabled || root.max-scroll <= 0px) { return; }
+        if (root.sb-repeat-action == -1) {
+            root.viewport-y = min(root.viewport-y + 22px, 0px);
+        } else if (root.sb-repeat-action == 1) {
+            root.viewport-y = max(root.viewport-y - 22px,
+                                  -root.max-scroll);
+        } else if (root.sb-repeat-action == -2) {
+            if (root.sb-press-y < root.arrow-h + root.thumb-y) {
+                root.viewport-y = min(
+                    root.viewport-y + (root.view-h - 22px), 0px);
+            }
+        } else if (root.sb-repeat-action == 2) {
+            if (root.sb-press-y
+                    > root.arrow-h + root.thumb-y + root.thumb-h) {
+                root.viewport-y = max(
+                    root.viewport-y - (root.view-h - 22px),
+                    -root.max-scroll);
+            }
+        }
+    }
+    function sb-arm(action: int, press-y: length) {
+        root.sb-repeat-action = action;
+        root.sb-inside = true;
+        root.sb-repeat-live = false;
+        root.sb-press-y = press-y;
+        root.sb-step();
+    }
+    sb-repeat-delay := Timer {
+        interval: 200ms;
+        running: root.sb-repeat-action != 0 && root.sb-inside
+            && !root.sb-repeat-live;
+        triggered => {
+            root.sb-repeat-live = true;
+            root.sb-step();
+        }
+    }
+    sb-repeat-timer := Timer {
+        interval: 50ms;
+        running: root.sb-repeat-action != 0 && root.sb-inside
+            && root.sb-repeat-live;
+        triggered => { root.sb-step(); }
+    }
+
+    accessible-role: slider;
+    accessible-label: root.field-label + " scroll position";
+    accessible-value: (root.max-scroll > 0px
+        ? Math.round(min(max(-root.viewport-y, 0px), root.max-scroll)
+            / root.max-scroll * 100) : 0)
+        .to-string-unlocalized();
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 100;
+    accessible-value-step: root.max-scroll > 0px
+        ? 22px / root.max-scroll * 100 : 0;
+    accessible-enabled: root.enabled && root.max-scroll > 0px;
+    accessible-action-increment => { if (root.enabled && root.max-scroll > 0px) { root.viewport-y = max(root.viewport-y - 22px, -root.max-scroll); } }
+    accessible-action-decrement => { if (root.enabled && root.max-scroll > 0px) { root.viewport-y = min(root.viewport-y + 22px, 0px); } }
+    background: root.high-contrast ? root.hc-face : #fefefe;
+    Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: root.high-contrast ? root.hc-border : #a4a4a4; }
+
+    page-up := TouchArea {
+        x: 0px;
+        y: root.arrow-h;
+        width: parent.width;
+        height: max(root.thumb-y, 0px);
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down
+                    && ev.button == PointerEventButton.left
+                    && root.enabled) {
+                root.sb-arm(-2, root.arrow-h + self.mouse-y);
+            } else if (ev.kind == PointerEventKind.move
+                    && root.sb-repeat-action == -2) {
+                root.sb-inside = self.mouse-x >= 0px
+                    && self.mouse-x < self.width
+                    && self.mouse-y >= 0px
+                    && self.mouse-y < self.height;
+            } else if (ev.kind == PointerEventKind.up
+                    && ev.button == PointerEventButton.left) {
+                root.sb-repeat-action = 0;
+            }
+        }
+    }
+    page-down := TouchArea {
+        x: 0px;
+        y: root.arrow-h + root.thumb-y + root.thumb-h;
+        width: parent.width;
+        height: max(root.view-h - root.arrow-h * 2
+                    - root.thumb-y - root.thumb-h, 0px);
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down
+                    && ev.button == PointerEventButton.left
+                    && root.enabled) {
+                root.sb-arm(2, root.arrow-h + root.thumb-y
+                    + root.thumb-h + self.mouse-y);
+            } else if (ev.kind == PointerEventKind.move
+                    && root.sb-repeat-action == 2) {
+                root.sb-inside = self.mouse-x >= 0px
+                    && self.mouse-x < self.width
+                    && self.mouse-y >= 0px
+                    && self.mouse-y < self.height;
+            } else if (ev.kind == PointerEventKind.up
+                    && ev.button == PointerEventButton.left) {
+                root.sb-repeat-action = 0;
+            }
+        }
+    }
+
+    thumb := Rectangle {
+        x: 1px;
+        width: parent.width - 1px;
+        height: root.thumb-h;
+        y: root.thumb-y + root.arrow-h;
+        background: root.high-contrast ? (thumb-ta.has-hover || thumb-ta.pressed ? root.hc-highlight : root.hc-face)
+            : (thumb-ta.pressed ? #dcdcdc
+            : thumb-ta.has-hover ? #e8e8e8 : #f3f3f3);
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: 1px;
+            background: root.high-contrast ? root.hc-border : #a4a4a4;
+        }
+        thumb-ta := TouchArea {
+            pointer-event(ev) => {
+                if (!root.enabled) { return; }
+                if (ev.kind == PointerEventKind.down
+                        && ev.button == PointerEventButton.left) {
+                    root.drag-start-y = thumb-ta.mouse-y;
+                    root.drag-start-scroll = -root.viewport-y;
+                } else if (ev.kind == PointerEventKind.move
+                           && thumb-ta.pressed) {
+                    let dy = thumb-ta.mouse-y - root.drag-start-y;
+                    if (root.thumb-range > 0px) {
+                        let scrolled = root.drag-start-scroll
+                            + dy * root.max-scroll / root.thumb-range;
+                        root.viewport-y = -min(max(scrolled, 0px),
+                                               root.max-scroll);
+                    }
+                }
+            }
+        }
+    }
+
+    scroll-up := Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: root.arrow-h;
+        background: root.high-contrast ? root.hc-face : (root.enabled && up-ta.has-hover ? #e4e4e4 : #fefefe);
+        border-width: 1px;
+        border-color: root.high-contrast ? root.hc-border : #a4a4a4;
+        Path {
+            x: 5px;
+            y: 6px;
+            width: 7px;
+            height: 5px;
+            fill: root.high-contrast ? root.hc-window-text : (root.enabled ? #404040 : #a0a0a0);
+            MoveTo { x: 0; y: 5; }
+            LineTo { x: 3.5; y: 0; }
+            LineTo { x: 7; y: 5; }
+            LineTo { x: 0; y: 5; }
+        }
+        up-ta := TouchArea {
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down
+                        && ev.button == PointerEventButton.left
+                        && root.enabled) {
+                    root.sb-arm(-1, self.mouse-y);
+                } else if (ev.kind == PointerEventKind.move
+                        && root.sb-repeat-action == -1) {
+                    root.sb-inside = self.mouse-x >= 0px
+                        && self.mouse-x < self.width
+                        && self.mouse-y >= 0px
+                        && self.mouse-y < self.height;
+                } else if (ev.kind == PointerEventKind.up
+                        && ev.button == PointerEventButton.left) {
+                    root.sb-repeat-action = 0;
+                }
+            }
+        }
+    }
+    scroll-down := Rectangle {
+        x: 0px;
+        y: parent.height - root.arrow-h;
+        width: parent.width;
+        height: root.arrow-h;
+        background: root.high-contrast ? root.hc-face : (root.enabled && down-ta.has-hover ? #e4e4e4 : #fefefe);
+        border-width: 1px;
+        border-color: root.high-contrast ? root.hc-border : #a4a4a4;
+        Path {
+            x: 5px;
+            y: 6px;
+            width: 7px;
+            height: 5px;
+            fill: root.high-contrast ? root.hc-window-text : (root.enabled ? #404040 : #a0a0a0);
+            MoveTo { x: 0; y: 0; }
+            LineTo { x: 3.5; y: 5; }
+            LineTo { x: 7; y: 0; }
+            LineTo { x: 0; y: 0; }
+        }
+        down-ta := TouchArea {
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down
+                        && ev.button == PointerEventButton.left
+                        && root.enabled) {
+                    root.sb-arm(1, self.mouse-y);
+                } else if (ev.kind == PointerEventKind.move
+                        && root.sb-repeat-action == 1) {
+                    root.sb-inside = self.mouse-x >= 0px
+                        && self.mouse-x < self.width
+                        && self.mouse-y >= 0px
+                        && self.mouse-y < self.height;
+                } else if (ev.kind == PointerEventKind.up
+                        && ev.button == PointerEventButton.left) {
+                    root.sb-repeat-action = 0;
+                }
+            }
+        }
+    }
+}
+
 /// Editable the desktop UI ComboBox (DropDownStyle=DropDown): a text field plus a
 /// "▼" caret button and an in-place dropdown fed by `values`. Picking an
 /// item sets `text` + `current-index` and fires `activated`. Typing custom
@@ -1104,6 +1371,11 @@ export component EditableCombo inherits Rectangle {
     in-out property <int> highlighted-index: -1;
     private property <length> dd-height:
         min(root.dropdown-max-height, max(0, root.values.length) * 22px);
+    // Native dropdown scrollbar appears only while the list
+    // overflows the height cap; rows then give up its 17px.
+    private property <bool> dd-overflow:
+        max(0, root.values.length) * 22px > root.dd-height;
+    private property <length> dd-scroll-w: root.dd-overflow ? 17px : 0px;
 
     // Opening always highlights the currently selected item, like
     // the desktop UI resetting the dropdown's current position on show.
@@ -1641,7 +1913,7 @@ export component EditableCombo inherits Rectangle {
             for item[i] in root.values : Rectangle {
                 x: 0px;
                 y: i * 22px;
-                width: 100%;
+                width: parent.width - root.dd-scroll-w;
                 height: 22px;
                 accessible-role: list-item;
                 accessible-label: item;
@@ -1688,6 +1960,21 @@ export component EditableCombo inherits Rectangle {
                 }
             }
         }
+
+        if root.dd-overflow : ComboScrollBar {
+            x: parent.width - 17px;
+            y: 0px;
+            height: parent.height;
+            high-contrast: root.high-contrast;
+            hc-face: root.hc-face;
+            hc-window-text: root.hc-window-text;
+            hc-highlight: root.hc-highlight;
+            hc-border: root.hc-border;
+            field-label: root.field-label;
+            content-h: max(0, root.values.length) * 22px;
+            enabled: root.enabled;
+            viewport-y <=> root.dd-viewport-y;
+        }
     }
 
     callback activated(string);
@@ -1728,6 +2015,9 @@ export component ComboPopup inherits Rectangle {
     in property <length> dd-max-height: 200px;
 
     height: min(root.dd-max-height, max(0, root.values.length) * 22px);
+    private property <bool> dd-overflow:
+        max(0, root.values.length) * 22px > root.height;
+    private property <length> dd-scroll-w: root.dd-overflow ? 17px : 0px;
     // Screen-reader list semantics for the dropdown rows below.
     accessible-role: list;
     accessible-label: root.field-label;
@@ -1779,7 +2069,7 @@ export component ComboPopup inherits Rectangle {
         for item[i] in root.values : Rectangle {
             x: 0px;
             y: i * 22px;
-            width: 100%;
+            width: parent.width - root.dd-scroll-w;
             height: 22px;
             accessible-role: list-item;
             accessible-label: item;
@@ -1823,6 +2113,20 @@ export component ComboPopup inherits Rectangle {
                 }
             }
         }
+    }
+
+    if root.dd-overflow : ComboScrollBar {
+        x: parent.width - 17px;
+        y: 0px;
+        height: parent.height;
+        high-contrast: root.high-contrast;
+        hc-face: root.hc-face;
+        hc-window-text: root.hc-window-text;
+        hc-highlight: root.hc-highlight;
+        hc-border: root.hc-border;
+        field-label: root.field-label;
+        content-h: max(0, root.values.length) * 22px;
+        viewport-y <=> root.dd-viewport-y;
     }
 
     callback activated(string);
