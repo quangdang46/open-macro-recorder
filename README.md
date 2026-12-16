@@ -44,16 +44,21 @@ macOS, and Linux.
     metafile renderer for image matching)
   - Window management: activate, close, move, wait for window
   - File, registry, process, and system actions
-  - `RUN CSHARP` scripts executed through an installed .NET runtime
+  - `RUN CSHARP` scripts executed through an installed .NET SDK
+    (a runtime-only install cannot build them)
   - .NET-flavoured regular expressions (lookaround, backreferences,
     balancing groups, conditionals, …)
 - **Visual editor** — command list with drag-and-drop, per-command edit
   dialogs, indent guides, and a macro launcher with per-macro hotkeys
-- **Compile macros to standalone EXE** files you can share and run anywhere
-- **Scheduler** — run macros on a schedule (Windows Task Scheduler, macOS,
-  and Linux crontab backends)
+- **Compile macros to a standalone executable** you can share — the
+  output embeds the runner for the platform it was compiled on, so
+  compile on (or supply a runner template for) the target platform
+- **Scheduler** — run macros on a schedule (Windows Task Scheduler,
+  macOS launchd, and Linux crontab backends)
 - **`.mcr` macro files** — open, edit, and save macros in the plain-text
-  `.mcr` format, including file association and double-click playback
+  `.mcr` format, including `.mcr` file association on Windows and Linux
+  (double-click opens the macro in the editor; macOS association needs
+  a bundled `.app` and is not wired up yet)
 - **Cross-platform backends** — Windows (Win32 low-level hooks), macOS
   (event taps), and Linux/X11 (XInput2 recording, EWMH window control,
   screen capture); on Wayland-native sessions input injection goes
@@ -68,7 +73,9 @@ macOS, and Linux.
   injection, no second dialog), and text clipboard goes through
   the Clipboard portal on that same session (the selection lives
   while the session does; a clipboard-only macro therefore pays
-  the same one-time consent dialog)
+  the same one-time consent dialog). Wayland-native sessions still
+  cannot do window management, block physical input, or list
+  windows — those commands warn instead of pretending to work
 
 ## Screenshots
 
@@ -113,13 +120,16 @@ cd open-macro-recorder
 # Engine + CLI tools (lightweight)
 cargo build --release -p openrecorder-engine -p openrecorder-app
 
-# Full app including the GUI
-cargo build --release --workspace
+# Full app including the GUI (default members; the internal spike
+# crates are excluded)
+cargo build --release
 ```
 
 On Linux you also need the usual X11/Wayland development libraries
-(`libxkbcommon-dev`, `libfontconfig-dev`, XCB/X11 dev packages, PipeWire dev
-headers) from your distribution's package manager.
+(`libxkbcommon-dev`, `libfontconfig-dev`, XCB/X11 dev packages) from your
+distribution's package manager. Wayland screen capture additionally uses
+the system `libpipewire-0.3` at runtime (loaded dynamically, so no
+PipeWire development headers are needed to build).
 
 Run the tests:
 
@@ -148,11 +158,14 @@ Building the workspace produces four executables (in `target/release/`):
 ```bash
 openrecorder [file.mcr] [/a] [/c] [/sched]   # GUI; /a autoplay, /c close
                                              # after autoplay, /sched scheduler
-openrecorder --play <file.mcr>               # play headlessly, no GUI
+openrecorder --play <file.mcr|.mcrpack|.exe> # play headlessly, no GUI
 openrecorder-launcher [nominimize]           # hotkey macro launcher
 openrecorder-compile <in.mcr> -o <out.exe>   # compile a macro to a
                                              # standalone executable
-openrecorder-run [file.mcr]                  # play a macro / compiled exe
+                                             # (see --help for abort/pause
+                                             # keys, --hideplaybox,
+                                             # --blockinput, --force)
+openrecorder-run [file.mcr|.mcrpack|.exe]    # play a macro / compiled exe
 ```
 
 Every executable accepts `--help` and `--version` as its first argument.
@@ -162,14 +175,16 @@ Every executable accepts `--help` and `--version` as its first argument.
 Working today: recording/playback on Windows, macOS, and Linux/X11; all 48
 commands; `.mcr` round-trip; compile-to-EXE; scheduler backends; launcher;
 image/pixel search including WMF/EMF/EMF+ metafile rendering; .NET regex
-compatibility; `RUN CSHARP` via `dotnet`.
+compatibility; `RUN CSHARP` via an installed .NET SDK.
 
 Still in progress: final pixel-level UI verification (screenshots above are
 from Linux/X11), real-desktop smoke tests on Windows/macOS (including
 verifying the Wayland portal paths — RemoteDesktop injection,
 GlobalShortcuts hotkeys, InputCapture recording, PipeWire screen
 capture, Clipboard selection — against real GNOME/KDE consent
-dialogs), and metafile glyph-text rendering.
+dialogs), and some metafile rendering corners: glyph text fails
+cleanly instead of rendering, exact GDI halftone is approximated, and
+a few line-cap and image-effect variants are not implemented.
 
 ## Contributing
 
