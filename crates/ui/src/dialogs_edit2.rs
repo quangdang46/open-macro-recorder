@@ -84,7 +84,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
     multiline_text, notify_reject_focus, process_names_for_dialog,
-    reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
+    reject_escaped_field_unrepresentable, reject_field_separator, reject_last_field_separator,
     single_line_text, window_titles_for_dialog, DialogReject, EditDialogHooks, FocusField,
     NotifyRequest,
 };
@@ -1124,12 +1124,17 @@ impl SetClipDraft {
             });
         }
         // The clip text itself is escaped on write, but the prompt
-        // text after it is a raw trailing field.
+        // text after it is a raw trailing field. Prompting clears
+        // the stored text, so only check it when it will be kept.
+        let text = multiline_text(self.clip_text.trim());
+        if !self.prompt_for_value {
+            reject_escaped_field_unrepresentable(&text)?;
+        }
         let prompt_text = single_line_text(&self.prompt_text).trim().to_string();
         reject_last_field_separator(&prompt_text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::SetClipboard(
             openrecorder_engine::command::SetClipboardDialogFields {
-                text: multiline_text(self.clip_text.trim()),
+                text,
                 prompt_for_value: self.prompt_for_value,
                 prompt_text,
             },
@@ -1258,7 +1263,7 @@ impl TypeTextDraft {
         // trailing " :", a literal " :: " or a literal "{#crlf#}"
         // would silently change (or drop the row) on save/reload.
         let stored = multiline_text(&self.text_value);
-        reject_escaped_last_field_unrepresentable(&stored)?;
+        reject_escaped_field_unrepresentable(&stored)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
             openrecorder_engine::command::PlainTextDialogFields { text: stored },
         ));
@@ -2898,6 +2903,60 @@ mod tests {
                 focus: "clip",
             })
         );
+    }
+
+    #[test]
+    fn set_clip_rejects_unrepresentable_spellings() {
+        // SET CLIPBOARD text is an escaped MIDDLE field: a trailing
+        // " :" merges with the flag separator (shifting flag/prompt),
+        // and literal " :: " / "{#crlf#}" unescape to other text.
+        let cmd = shared(SetClipboardCommand::new("orig"));
+        for bad in ["foo :", ":", "a :: b", "x{#crlf#}y"] {
+            assert!(
+                matches!(
+                    SetClipDraft {
+                        clip_text: bad.into(),
+                        prompt_for_value: false,
+                        prompt_text: String::new(),
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::Message(_))
+                ),
+                "text {bad:?} must be rejected"
+            );
+        }
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::SetClipboard(ref f) if f.text == "orig"
+        ));
+        // Representable neighbours stay accepted (trimmed store).
+        for ok in ["a : b", "a ::", ":: b"] {
+            SetClipDraft {
+                clip_text: ok.into(),
+                prompt_for_value: false,
+                prompt_text: String::new(),
+            }
+            .commit(&cmd)
+            .unwrap();
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::SetClipboard(ref f) if f.text == ok
+            ));
+        }
+        // Prompt mode clears the stored text, so a stale
+        // unrepresentable value must not block saving the prompt.
+        SetClipDraft {
+            clip_text: "a :: b".into(),
+            prompt_for_value: true,
+            prompt_text: "Enter:".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::SetClipboard(ref f)
+                if f.text.is_empty() && f.prompt_for_value
+        ));
     }
 
     // -- INCREMENT CLIPBOARD -----------------------------------------------------
