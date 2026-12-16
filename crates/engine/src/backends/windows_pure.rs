@@ -264,6 +264,30 @@ pub const IDC_WAIT_RESOURCE: usize = 32514;
 /// the NUL), matching the specified behaviour `entry.resize(4096, 0)` verbatim.
 pub const RAS_ENTRY_BUFFER_UNITS: usize = 4096;
 
+/// Interpret `RasDialDlgW`'s result: TRUE means the connection was
+/// established; FALSE means it was not — the user cancelled the dial
+/// dialog, or an error occurred and `RASDIALDLG.dwError` carries the
+/// RAS/Win32 code (zero on a plain cancel). Discarding FALSE (the old
+/// behaviour) let the macro run on believing the VPN was up after a
+/// cancel or a failed dial, unlike the Linux `nmcli` / macOS
+/// `scutil` arms, which report activation failure as a playback
+/// error. Pure so the mapping is unit-testable off-Windows.
+pub fn ras_dial_result(established: bool, dw_error: u32, entry_name: &str) -> Result<(), String> {
+    if established {
+        return Ok(());
+    }
+    if dw_error != 0 {
+        Err(format!(
+            "RasDialDlg failed connecting to {entry_name:?} (error {dw_error})"
+        ))
+    } else {
+        Err(format!(
+            "RasDialDlg did not establish a connection to {entry_name:?} \
+             (cancelled or dismissed)"
+        ))
+    }
+}
+
 pub fn ras_entry_utf16_buffer(entry_name: &str) -> Vec<u16> {
     let mut entry: Vec<u16> = entry_name.encode_utf16().collect();
     entry.push(0);
@@ -1101,6 +1125,20 @@ mod tests {
         let buf = ras_entry_utf16_buffer(&long);
         assert_eq!(buf.len(), RAS_ENTRY_BUFFER_UNITS);
         assert!(buf.iter().all(|&u| u == b'x' as u16));
+    }
+
+    #[test]
+    fn ras_dial_false_is_a_failure_not_silent_success() {
+        // TRUE = connection established.
+        assert!(ras_dial_result(true, 0, "Office VPN").is_ok());
+        // FALSE + dwError = dial/auth failure, code surfaced.
+        let err = ras_dial_result(false, 691, "Office VPN").unwrap_err();
+        assert!(err.contains("Office VPN"), "{err}");
+        assert!(err.contains("691"), "{err}");
+        // FALSE + dwError 0 = user cancelled the dial dialog; the
+        // macro must not proceed as if the VPN were up.
+        let err = ras_dial_result(false, 0, "Office VPN").unwrap_err();
+        assert!(err.contains("did not establish"), "{err}");
     }
 
     // ---- szExeFile decode (process.rs) ----

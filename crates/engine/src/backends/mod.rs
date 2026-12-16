@@ -264,6 +264,28 @@ pub(crate) fn macos_connect_vpn_argv(name: &str) -> Vec<String> {
     vec!["--nc".to_string(), "start".to_string(), name.to_string()]
 }
 
+/// Argv for polling a macOS VPN service after `start`
+/// (`scutil --nc status <name>`). `start` is fire-and-forget — it
+/// returns as soon as the request is accepted, before the tunnel is
+/// up (or has failed) — so the backend polls this until the status
+/// word reads `Connected`, like the Linux `nmcli --wait` and Windows
+/// dial-dialog arms block until activation settles. Pure and
+/// compiled everywhere so it is unit-testable off-macOS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn macos_connect_vpn_status_argv(name: &str) -> Vec<String> {
+    vec!["--nc".to_string(), "status".to_string(), name.to_string()]
+}
+
+/// Status word from `scutil --nc status <name>` output: the first
+/// line is the bare state (`Connected` / `Connecting` /
+/// `Disconnected` / `Disconnecting`), followed by extended
+/// key/value lines. `None` for empty output. Pure, like
+/// [`macos_connect_vpn_status_argv`].
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn macos_scutil_status_word(stdout: &str) -> Option<&str> {
+    stdout.lines().map(str::trim).find(|l| !l.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,5 +394,31 @@ mod tests {
             vec!["--nc", "start", "Office VPN"]
         );
         assert_eq!(macos_connect_vpn_argv(""), vec!["--nc", "start", ""]);
+    }
+
+    #[test]
+    fn macos_scutil_status_word_reads_first_line_only() {
+        // Regression: `scutil --nc start` is fire-and-forget, so the
+        // backend polls `--nc status`; the state is the first line,
+        // the extended block below it must not confuse the match
+        // (it can itself contain the word Connected in values).
+        assert_eq!(
+            macos_connect_vpn_status_argv("Office VPN"),
+            vec!["--nc", "status", "Office VPN"]
+        );
+        assert_eq!(
+            macos_scutil_status_word("Connected\nExtended Status <dictionary> {\n}"),
+            Some("Connected")
+        );
+        assert_eq!(
+            macos_scutil_status_word("Disconnected\n"),
+            Some("Disconnected")
+        );
+        assert_eq!(
+            macos_scutil_status_word("  Connecting  \n"),
+            Some("Connecting")
+        );
+        assert_eq!(macos_scutil_status_word(""), None);
+        assert_eq!(macos_scutil_status_word("\n \n"), None);
     }
 }

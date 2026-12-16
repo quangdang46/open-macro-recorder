@@ -31,7 +31,7 @@ pub use recorder::{
     MacInputRecorder, RecordedInputEvent, RecordedMouseButton, MACOS_SCROLL_UNITS_PER_NOTCH,
 };
 
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -895,20 +895,80 @@ impl PlatformHost for MacosHost {
         );
     }
 
-    /// `ConnectVpn` -> `scutil --nc start <name>`. A failure is a
-    /// playback error, like the Linux `nmcli` arm: the following
-    /// commands must not run believing the VPN is up. `run_tool`
-    /// only logged to stderr, which a GUI-launched app never shows,
-    /// so an unknown connection name silently did nothing. The
-    /// bound matches Linux's `--wait 60` plus margin — a credential
-    /// prompt needs longer than `run_tool`'s 5 s.
+    /// `ConnectVpn` -> `scutil --nc start <name>`, then poll
+    /// `scutil --nc status <name>` until `Connected`. `start` alone
+    /// is fire-and-forget: it returns once the request is accepted,
+    /// before the tunnel is up — and before an auth/handshake
+    /// failure sends it back to `Disconnected` — so reporting
+    /// success on its exit code let the following commands race a
+    /// tunnel that might never come up. The Linux `nmcli --wait`
+    /// and Windows dial-dialog arms both block until activation
+    /// settles; this arm now does too, bounded by the same ~65 s
+    /// (a credential prompt needs longer than `run_tool`'s 5 s).
+    /// A failure is a playback error: the following commands must
+    /// not run believing the VPN is up.
     fn connect_vpn(&self, name: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(65);
         let mut cmd = Command::new("/usr/sbin/scutil");
-        cmd.args(crate::backends::macos_connect_vpn_argv(name));
+        cmd.args(crate::backends::macos_connect_vpn_argv(name))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         match output_with_timeout(cmd, Duration::from_secs(65)) {
             Some(out) if out.status.success() => {}
             Some(out) => panic!("scutil exited with {} connecting to {name:?}", out.status),
             None => panic!("scutil did not finish connecting to {name:?}"),
+        }
+        // Poll the status word. `Disconnected` only counts as
+        // failure once the service has been seen leaving it
+        // (`Connecting`) or a grace period has passed — the first
+        // read after `start` can still show the pre-start state.
+        let started = std::time::Instant::now();
+        let mut seen_connecting = false;
+        loop {
+            let mut cmd = Command::new("/usr/sbin/scutil");
+            cmd.args(crate::backends::macos_connect_vpn_status_argv(name))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            match output_with_timeout(cmd, Duration::from_secs(5)) {
+                Some(out) if out.status.success() => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    match crate::backends::macos_scutil_status_word(&stdout) {
+                        Some("Connected") => return,
+                        Some("Connecting") | Some("Disconnecting") => {
+                            seen_connecting = true;
+                        }
+                        Some("Disconnected")
+                            if seen_connecting || started.elapsed() > Duration::from_secs(5) =>
+                        {
+                            panic!(
+                                "VPN {name:?} disconnected before connecting \
+                                 (scutil --nc status: Disconnected)"
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                Some(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let detail = stderr.lines().map(str::trim).find(|l| !l.is_empty());
+                    match detail {
+                        Some(detail) => panic!(
+                            "scutil --nc status exited with {} for {name:?}: {detail}",
+                            out.status
+                        ),
+                        None => {
+                            panic!("scutil --nc status exited with {} for {name:?}", out.status)
+                        }
+                    }
+                }
+                None => panic!("scutil --nc status did not finish for {name:?}"),
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("VPN {name:?} did not reach Connected within 65s");
+            }
+            std::thread::sleep(Duration::from_millis(250));
         }
     }
 

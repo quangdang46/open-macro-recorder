@@ -2292,6 +2292,88 @@ fn run_system_command(argv: &[&str], timeout: std::time::Duration) -> Result<(),
     }
 }
 
+/// Like [`run_system_command`], but returns the tool's stdout.
+/// Stdout is drained on a thread from spawn (a listing larger than
+/// the ~64 KiB pipe buffer must not deadlock the tool until the
+/// timeout), and collecting it after exit is bounded by a grace
+/// period so a grandchild holding the pipe open cannot hang the
+/// caller past the tool's own exit.
+fn run_system_command_capture(
+    argv: &[&str],
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    let Some((prog, args)) = argv.split_first() else {
+        return Ok(String::new());
+    };
+    let mut child = std::process::Command::new(prog)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to run {prog}: {e}"))?;
+    let stdout_rx = child.stdout.take().map(|mut stdout| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+        rx
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                let buf = stdout_rx
+                    .and_then(|rx| rx.recv_timeout(std::time::Duration::from_millis(500)).ok())
+                    .unwrap_or_default();
+                return Ok(String::from_utf8_lossy(&buf).into_owned());
+            }
+            Ok(Some(status)) => return Err(format!("{prog} exited with {status}")),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{prog} did not finish within {timeout:?}"));
+            }
+            Err(e) => return Err(format!("failed to run {prog}: {e}")),
+        }
+    }
+}
+
+/// Does `nmcli -t -f NAME,UUID connection show --active` output list
+/// `target` (by connection name or UUID — `connection up id` accepts
+/// both)? Terse mode backslash-escapes `:` and `\` inside values;
+/// the UUID field never contains either, so the last `:` is the
+/// separator. Exact match only: a merely similar active name must
+/// not mask a failed activation.
+fn nmcli_active_connections_contain(stdout: &str, target: &str) -> bool {
+    stdout.lines().any(|line| {
+        let Some((name, uuid)) = line.rsplit_once(':') else {
+            return false;
+        };
+        if uuid.trim() == target {
+            return true;
+        }
+        let mut unescaped = String::with_capacity(name.len());
+        let mut chars = name.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    unescaped.push(next);
+                }
+            } else {
+                unescaped.push(c);
+            }
+        }
+        unescaped == target
+    })
+}
+
 // ---- global input capture (XInput2 raw events) + hotkeys (XGrabKey) ----
 //
 // Recording / `watch_any_input` use XInput2 RAW events selected on the
@@ -4605,7 +4687,31 @@ impl PlatformHost for LinuxHost {
             &["nmcli", "--wait", "60", "connection", "up", "id", name],
             std::time::Duration::from_secs(65),
         ) {
-            panic!("{e}");
+            // Already-active is success, not failure: `nmcli
+            // connection up` errors ("Connection ... is already
+            // active") when the VPN is already up — autoconnect, a
+            // previous macro run — while the Windows dial dialog
+            // and macOS `scutil --nc start` both treat that state
+            // as connected. The macro's goal (VPN up) is met, so
+            // only report the error when the connection is not in
+            // fact active now.
+            let already_active = run_system_command_capture(
+                &[
+                    "nmcli",
+                    "-t",
+                    "-f",
+                    "NAME,UUID",
+                    "connection",
+                    "show",
+                    "--active",
+                ],
+                std::time::Duration::from_secs(10),
+            )
+            .map(|out| nmcli_active_connections_contain(&out, name))
+            .unwrap_or(false);
+            if !already_active {
+                panic!("{e}");
+            }
         }
     }
     fn tick_count(&self) -> i64 {
@@ -5169,6 +5275,32 @@ mod tests {
             "failure report waited on grandchild stderr: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn nmcli_active_match_is_exact_and_unescapes_terse_names() {
+        // Regression: RASCONNECT on an already-active VPN failed the
+        // macro (`nmcli connection up` errors on duplicate
+        // activation); the already-active check must recognise the
+        // connection by exact name or UUID, including terse-mode
+        // escaping of `:`/`\` in the name.
+        let out = "Office VPN:11111111-2222-3333-4444-555555555555\n\
+                   Corp\\:East:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n\
+                   Wired connection 1:99999999-8888-7777-6666-555555555555\n";
+        assert!(nmcli_active_connections_contain(out, "Office VPN"));
+        assert!(nmcli_active_connections_contain(
+            out,
+            "11111111-2222-3333-4444-555555555555"
+        ));
+        assert!(nmcli_active_connections_contain(out, "Corp:East"));
+        // Similar-but-not-equal names do not mask a real failure.
+        assert!(!nmcli_active_connections_contain(out, "Office"));
+        assert!(!nmcli_active_connections_contain(out, "office vpn"));
+        assert!(!nmcli_active_connections_contain("", "Office VPN"));
+        assert!(!nmcli_active_connections_contain(
+            "no-separator",
+            "Office VPN"
+        ));
     }
 
     #[test]

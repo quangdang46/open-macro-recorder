@@ -695,16 +695,22 @@ fn ras_dial_connection(entry_name: &str) -> Result<(), String> {
     let mut info: RasDialDlgInfo = unsafe { std::mem::zeroed() };
     info.dw_size = std::mem::size_of::<RasDialDlgInfo>() as u32;
     // SAFETY: `entry` and `info` outlive the call; `info` layout matches
-    // rasdlg.h (packed(4), ULONG_PTR reserved fields).
-    unsafe {
-        let _ = ras_dial_dlg(
+    // rasdlg.h (packed(4), ULONG_PTR reserved fields). The BOOL result
+    // and `info.dwError` decide success: FALSE (cancel or dial/auth failure) must surface as a
+    // playback error like the Linux/macOS arms, not silent success
+    // while the macro runs on believing the VPN is up.
+    let (established, dw_error) = unsafe {
+        let established = ras_dial_dlg(
             std::ptr::null(),
             entry.as_ptr(),
             std::ptr::null(),
             std::ptr::addr_of_mut!(info),
-        );
+        ) != 0;
+        // Copy read of a packed field — no reference is formed.
+        let dw_error = info.dw_error;
         // SAFETY: balances LoadLibraryW.
         let _ = FreeLibrary(module);
-    }
-    Ok(())
+        (established, dw_error)
+    };
+    pure::ras_dial_result(established, dw_error, entry_name)
 }
