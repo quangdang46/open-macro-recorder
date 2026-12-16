@@ -201,8 +201,11 @@ evidence from the named platform before it is marked done.
   2026-12-16. Deleted settings keys are not resurrected on save.
 - `.mcr` format: SET CLIPBOARD separator escaping and the
   IF PROCESS EXISTS regex flag round-trip since 2026-12-16; other
-  raw trailing/middle text fields can still truncate or shift at
-  the field separator and need a format decision. UTF-32 without
+  Escaped text fields (TYPE TEXT, MESSAGE BOX, IF MESSAGE,
+  IF CLIPBOARD, SET CLIPBOARD) now reject overlapping `" : : "`
+  spellings that re-split on reload, and RUN CSHARP rejects a
+  literal `{#crlf#}` (2026-12-17, test-pending); remaining raw
+  fields were audited exact, COMMENT round-trips by prefix read. UTF-32 without
   BOM is rescued by sniffing; cp1258/SJIS/GBK remain out of scope.
   FIFO/device macro paths fail fast in the engine text reader; the
   app CLI still reads bytes directly so `--play /dev/stdin` keeps
@@ -236,8 +239,10 @@ evidence from the named platform before it is marked done.
   garbage sanitized to unbound; test-pending); `-0` sign
   and >50-digit mantissa numeric edges;
   FIND IMAGE adversarial near-match tiling cost;
-  macOS/Linux/text-URL file drag-and-drop
-  (Windows delivery shipped 2026-12-16); no real updater (manual
+  Wayland-native and text/URL file drag-and-drop (Windows,
+  Linux/X11 XDND and macOS delivery shipped, the latter two
+  2026-12-17 via the winit event filter, test-pending, real
+  Finder/XDND check outstanding); no real updater (manual
   check opens the releases page since 2026-12-16); no
   autosave/crash recovery (parity); Save As not added to Recent
   (parity); C# stdout
