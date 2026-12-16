@@ -1,4 +1,4 @@
-//! Slint-generated code for the edit_dialog_base + edit1/edit2
+//! Slint-generated code for the edit1/edit2
 //! Edit*Form dialogs (BUILD-1 split). Generated-only: no handwritten
 //! logic lives here. The edit3/edit4 dialogs live in the sibling
 //! openrecorder-ui-edit34-widgets crate: with all 40 entry points in
@@ -10,7 +10,6 @@
 //! Each generated file is included at the crate root: the entry
 //! points have unique component names, so no module wrappers needed.
 
-include!(concat!(env!("OUT_DIR"), "/edit_dialog_base.rs"));
 include!(concat!(env!("OUT_DIR"), "/edit1_mouse.rs"));
 include!(concat!(env!("OUT_DIR"), "/edit1_keyboard.rs"));
 include!(concat!(env!("OUT_DIR"), "/edit1_delay.rs"));

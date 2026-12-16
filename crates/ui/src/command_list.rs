@@ -5,8 +5,7 @@
 //! `InitializeComponent` is inline in the specification).
 //!
 //! Row model: the generated [`crate::CommandRow`] struct (re-exported by
-//! `main_window.rs`; the standalone `command_list_widget::CommandRow` is the
-//! same shape for direct `CommandList` use). Selection state lives in the
+//! `main_window.rs`). Selection state lives in the
 //! `selected` flag — Slint can't iterate a model to recompute multi-select,
 //! so clicks arrive via `selection-changed(index, ctrl, shift)` and the
 //! parent applies [`click_selection`] + [`apply_selection`].
