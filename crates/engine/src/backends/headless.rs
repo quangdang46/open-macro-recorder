@@ -280,39 +280,34 @@ impl PlatformHost for HeadlessHost {
         // the launch misses (see `macro_path`).
         let resolved = crate::macro_path::resolve_existing(path);
         let plan = open_file_plan(&resolved, &cwd, path_var.as_deref());
-        match open_file_launch(&plan, arguments, run_as_admin) {
-            OpenFileLaunch::Direct(argv) => {
-                let mut cmd = std::process::Command::new(&argv[0]);
-                cmd.args(&argv[1..]);
-                match spawn_detached_reaped(cmd) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.raw_os_error() == Some(libc::ENOEXEC) => {
-                        // An executable file with no shebang (or a
-                        // foreign-format binary): a POSIX shell runs
-                        // it as a shell script, arguments included
-                        // (the `execvp` ENOEXEC fallback). Handing it
-                        // to `xdg-open` instead opened it in an editor
-                        // / associated app and silently dropped the
-                        // macro's arguments.
-                        let shell_argv = enoexec_shell_argv(&argv);
-                        let mut cmd = std::process::Command::new(&shell_argv[0]);
-                        cmd.args(&shell_argv[1..]);
-                        spawn_detached_reaped(cmd).map_err(|e| {
-                            format!(
-                                "could not run {} via /bin/sh: {e}",
-                                argv[0].to_string_lossy()
-                            )
-                        })
-                    }
-                    Err(_) => {
-                        // Interpreter/other spawn failure on a file the
-                        // shell would still hand to an associated app.
-                        let mut cmd = std::process::Command::new("xdg-open");
-                        cmd.arg(&argv[0]);
-                        run_launcher(cmd, std::time::Duration::from_secs(5))
-                    }
+        // A document/folder/scheme target with extra arguments:
+        // `xdg-open` cannot forward them (appending them is a
+        // syntax error there), so resolve the associated
+        // application up front — as this user, before any `pkexec`
+        // elevation, so the user's own associations decide — and
+        // launch it directly with the arguments intact. Only when
+        // no associated app can be resolved does the launch fall
+        // back to `xdg-open` and drop them, as before.
+        let associated = match &plan {
+            OpenFilePlan::XdgOpen(target)
+                if !crate::backends::split_arguments(arguments).is_empty() =>
+            {
+                let resolved =
+                    associated_document_argv(target, arguments, &cwd, path_var.as_deref());
+                if resolved.is_none() {
+                    crate::err_line!(
+                        "openrecorder: warning: could not resolve an associated \
+                         application for {}; opening it without the macro's arguments",
+                        target.display()
+                    );
                 }
+                resolved
             }
+            _ => None,
+        };
+        match open_file_launch(&plan, arguments, run_as_admin, associated) {
+            OpenFileLaunch::Direct(argv) => spawn_open_file_direct(&argv, true),
+            OpenFileLaunch::Associated(argv) => spawn_open_file_direct(&argv, false),
             OpenFileLaunch::Elevated(argv) => {
                 // `run_as_admin` must never silently degrade to an
                 // unprivileged launch: if `pkexec` is missing or the
@@ -328,9 +323,10 @@ impl PlatformHost for HeadlessHost {
                     .map_err(|e| format!("elevated launch failed: {e}"))
             }
             OpenFileLaunch::XdgOpen(argv) => {
-                // `xdg-open` has no way to forward `arguments` to the
-                // associated app; opening the document/folder at all
-                // beats the old direct-exec failure being swallowed.
+                // Plain document open, or the fallback when no
+                // associated app could be resolved for the extra
+                // arguments (logged above): opening the
+                // document/folder at all beats failing the launch.
                 let mut cmd = std::process::Command::new(&argv[0]);
                 cmd.args(&argv[1..]);
                 run_launcher(cmd, std::time::Duration::from_secs(5))
@@ -447,26 +443,79 @@ fn open_file_plan(
     }
 }
 
+/// Spawn an `OPEN FILE` program/associated-app argv detached. A
+/// shebang-less executable retries through `/bin/sh` with its
+/// arguments intact (the `execvp` ENOEXEC fallback); handing it
+/// to `xdg-open` instead opened it in an editor / associated app
+/// and silently dropped the macro's arguments. Only the direct
+/// program arm falls back to `xdg-open` on other spawn failures
+/// (interpreter missing etc. — the shell would still hand the
+/// file to an associated app); an associated-app argv already
+/// names the app, so its spawn failure is reported as-is.
+#[cfg(target_os = "linux")]
+fn spawn_open_file_direct(
+    argv: &[std::ffi::OsString],
+    xdg_open_fallback: bool,
+) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    match spawn_detached_reaped(cmd) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::ENOEXEC) => {
+            let shell_argv = enoexec_shell_argv(argv);
+            let mut cmd = std::process::Command::new(&shell_argv[0]);
+            cmd.args(&shell_argv[1..]);
+            spawn_detached_reaped(cmd).map_err(|e| {
+                format!(
+                    "could not run {} via /bin/sh: {e}",
+                    argv[0].to_string_lossy()
+                )
+            })
+        }
+        Err(_) if xdg_open_fallback => {
+            let mut cmd = std::process::Command::new("xdg-open");
+            cmd.arg(&argv[0]);
+            run_launcher(cmd, std::time::Duration::from_secs(5))
+        }
+        Err(e) => Err(format!("could not run {}: {e}", argv[0].to_string_lossy())),
+    }
+}
+
 /// The concrete argv for a Linux `OPEN FILE` launch. Pure so the
-/// admin mapping is unit-testable without spawning anything.
+/// admin mapping is unit-testable without spawning anything;
+/// `associated` is the pre-resolved associated-application argv
+/// for a document target carrying extra arguments (see
+/// [`associated_document_argv`]).
 #[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 enum OpenFileLaunch {
     /// Spawn the program directly (macro arguments forwarded,
     /// split quote-aware like .NET's `ParseArgumentsIntoList`).
     Direct(Vec<std::ffi::OsString>),
+    /// Spawn the document's associated application directly, extra
+    /// arguments forwarded — `xdg-open` has no way to pass them on.
+    Associated(Vec<std::ffi::OsString>),
     /// `run_as_admin`: launch through `pkexec` (the polkit elevation
-    /// prompt, the Linux analogue of the Windows `runas` verb). The
-    /// document arm elevates `xdg-open` itself so the associated app
-    /// runs elevated, matching `runas` on a document.
+    /// prompt, the Linux analogue of the Windows `runas` verb). A
+    /// document with extra arguments elevates its associated app
+    /// (arguments intact); without them it elevates `xdg-open`
+    /// itself so the associated app still runs elevated, matching
+    /// `runas` on a document.
     Elevated(Vec<std::ffi::OsString>),
-    /// Hand a document/folder to `xdg-open` (arguments cannot be
-    /// forwarded through it and are dropped).
+    /// Hand a document/folder to `xdg-open`. Reached with extra
+    /// arguments only when no associated application could be
+    /// resolved; they cannot be forwarded through `xdg-open` and
+    /// are dropped (the caller logs that).
     XdgOpen(Vec<std::ffi::OsString>),
 }
 
 #[cfg(target_os = "linux")]
-fn open_file_launch(plan: &OpenFilePlan, arguments: &str, run_as_admin: bool) -> OpenFileLaunch {
+fn open_file_launch(
+    plan: &OpenFilePlan,
+    arguments: &str,
+    run_as_admin: bool,
+    associated: Option<Vec<std::ffi::OsString>>,
+) -> OpenFileLaunch {
     use std::ffi::OsString;
     match plan {
         OpenFilePlan::Direct(program) => {
@@ -496,21 +545,519 @@ fn open_file_launch(plan: &OpenFilePlan, arguments: &str, run_as_admin: bool) ->
                 OpenFileLaunch::Direct(argv)
             }
         }
-        OpenFilePlan::XdgOpen(target) => {
-            if run_as_admin {
-                OpenFileLaunch::Elevated(vec![
-                    OsString::from("pkexec"),
-                    OsString::from("xdg-open"),
-                    target.clone().into_os_string(),
-                ])
-            } else {
-                OpenFileLaunch::XdgOpen(vec![
-                    OsString::from("xdg-open"),
-                    target.clone().into_os_string(),
-                ])
+        OpenFilePlan::XdgOpen(target) => match associated {
+            // Extra arguments present and the associated app
+            // resolved: launch it (elevated if asked) with the
+            // arguments already appended by the resolver. Every
+            // token stays a separate argv entry — no shell ever
+            // re-parses the target or the arguments, dash-leading
+            // or not.
+            Some(argv) if run_as_admin => {
+                let mut elevated = vec![OsString::from("pkexec")];
+                // Same ENOEXEC guard as the direct program arm: a
+                // shebang-less associated script cannot retry
+                // inside `pkexec`, so route it through `/bin/sh`.
+                if argv
+                    .first()
+                    .is_some_and(|program| needs_shell_interpreter(std::path::Path::new(program)))
+                {
+                    elevated.push(OsString::from("/bin/sh"));
+                }
+                elevated.extend(argv);
+                OpenFileLaunch::Elevated(elevated)
+            }
+            Some(argv) => OpenFileLaunch::Associated(argv),
+            None if run_as_admin => OpenFileLaunch::Elevated(vec![
+                OsString::from("pkexec"),
+                OsString::from("xdg-open"),
+                target.clone().into_os_string(),
+            ]),
+            None => OpenFileLaunch::XdgOpen(vec![
+                OsString::from("xdg-open"),
+                target.clone().into_os_string(),
+            ]),
+        },
+    }
+}
+
+/// The target forms a desktop entry's field codes expand to:
+/// `%f`/`%F` take the local path, `%u`/`%U` the URI.
+#[cfg(target_os = "linux")]
+struct AssociatedTarget {
+    file: std::ffi::OsString,
+    uri: String,
+}
+
+/// Resolve the argv that opens document/folder/scheme `target`
+/// in its associated application with the macro's extra
+/// `arguments` appended, or `None` when that cannot be done
+/// faithfully (missing target, no default association, no usable
+/// `Exec=`, a `Terminal=true` entry whose terminal only
+/// `xdg-open` knows how to pick, …) and the caller must fall
+/// back to `xdg-open`, dropping the arguments. The association
+/// is the invoking user's (`xdg-mime query default`, the same
+/// lookup `xdg-open` performs), resolved before elevation so an
+/// elevated open does not silently switch to root's associations
+/// the way `pkexec xdg-open …` did. The program is absolutised:
+/// `pkexec` only accepts an absolute program, and a bare name
+/// must not be re-resolved against a later `PATH`.
+#[cfg(target_os = "linux")]
+fn associated_document_argv(
+    target: &std::path::Path,
+    arguments: &str,
+    cwd: &std::path::Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<Vec<std::ffi::OsString>> {
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+    let extra = crate::backends::split_arguments(arguments);
+    if extra.is_empty() {
+        return None;
+    }
+    let is_desktop_entry = target
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("desktop"));
+    let (desktop_path, associated_target) = if is_desktop_entry && target.is_file() {
+        // Opening a `.desktop` entry itself: its own `Exec=` is
+        // the program, and there is no document to substitute.
+        (target.to_path_buf(), None)
+    } else if let Some(scheme) = scheme_target(target) {
+        let mime = format!("x-scheme-handler/{scheme}");
+        let id = xdg_mime_query(&["default", &mime])?;
+        let desktop_path = find_desktop_file(&id, &xdg_data_dirs())?;
+        let uri = target.to_string_lossy().into_owned();
+        (
+            desktop_path,
+            Some(AssociatedTarget {
+                file: OsString::from(uri.as_str()),
+                uri,
+            }),
+        )
+    } else if target.exists() {
+        let mime = xdg_mime_query(&["filetype", &target.to_string_lossy()])?;
+        let id = xdg_mime_query(&["default", &mime])?;
+        let desktop_path = find_desktop_file(&id, &xdg_data_dirs())?;
+        (
+            desktop_path,
+            Some(AssociatedTarget {
+                file: target.as_os_str().to_os_string(),
+                uri: file_uri(target),
+            }),
+        )
+    } else {
+        // Missing target: `xdg-open` reports it; there is no
+        // association to resolve from a file that is not there.
+        return None;
+    };
+    let mut argv = desktop_entry_argv(&desktop_path, associated_target.as_ref(), &extra)?;
+    let program = std::path::PathBuf::from(&argv[0]);
+    argv[0] = if program.is_absolute() {
+        argv[0].clone()
+    } else if program.components().count() > 1 {
+        cwd.join(&program).into_os_string()
+    } else {
+        // Bare program name (the common `Exec=code %F` shape, or
+        // an `env VAR=… app` prefix): resolve through `PATH` the
+        // way the shell/`xdg-open` would. Not found means the
+        // association is stale — fall back rather than hand
+        // `pkexec` a name it rejects.
+        path_var
+            .and_then(|v| {
+                std::env::split_paths(v)
+                    .map(|dir| dir.join(&program))
+                    .find(|candidate| {
+                        std::fs::metadata(candidate)
+                            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                            .unwrap_or(false)
+                    })
+            })?
+            .into_os_string()
+    };
+    // A relative `PATH` entry could still leave the program
+    // relative (or dash-leading); absolutise against the cwd.
+    let program = std::path::PathBuf::from(&argv[0]);
+    if !program.is_absolute() {
+        argv[0] = cwd.join(&program).into_os_string();
+    }
+    Some(argv)
+}
+
+/// The scheme of a bare scheme target (`mailto:…`) the plan kept
+/// verbatim, mirroring `open_file_plan`'s scheme test; `None`
+/// for anything path-shaped.
+#[cfg(target_os = "linux")]
+fn scheme_target(target: &std::path::Path) -> Option<String> {
+    if target.is_absolute() {
+        return None;
+    }
+    let text = target.to_str()?;
+    if text.contains('/') {
+        return None;
+    }
+    let (scheme, rest) = text.split_once(':')?;
+    (!rest.is_empty()
+        && scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+    .then(|| scheme.to_ascii_lowercase())
+}
+
+/// `file://` URI for an absolute path, percent-encoding every
+/// byte outside the URI path-safe set so a `#`, `?`, space or
+/// non-UTF-8 byte in the name cannot truncate or split it.
+#[cfg(target_os = "linux")]
+fn file_uri(path: &std::path::Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'/'
+                    | b':'
+                    | b'@'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            )
+        {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
+/// Run `xdg-mime query …` and return its first output line.
+/// Bounded: a wedged query must not hang playback, so it is
+/// killed after a few seconds and treated as no association.
+#[cfg(target_os = "linux")]
+fn xdg_mime_query(args: &[&str]) -> Option<String> {
+    let mut child = std::process::Command::new("xdg-mime")
+        .arg("query")
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut out = String::new();
+                use std::io::Read;
+                child.stdout.take()?.read_to_string(&mut out).ok()?;
+                let line = out.lines().next()?.trim();
+                return (!line.is_empty()).then(|| line.to_string());
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// XDG data directories in association precedence order
+/// (`$XDG_DATA_HOME`, then `$XDG_DATA_DIRS`), spec defaults when
+/// unset; relative entries are invalid per spec and skipped.
+#[cfg(target_os = "linux")]
+fn xdg_data_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| std::path::PathBuf::from(home).join(".local/share"))
+                .filter(|p| p.is_absolute())
+        });
+    if let Some(dir) = data_home {
+        dirs.push(dir);
+    }
+    match std::env::var_os("XDG_DATA_DIRS") {
+        Some(value) if !value.is_empty() => {
+            dirs.extend(std::env::split_paths(&value).filter(|p| p.is_absolute()));
+        }
+        _ => {
+            dirs.push(std::path::PathBuf::from("/usr/local/share"));
+            dirs.push(std::path::PathBuf::from("/usr/share"));
+        }
+    }
+    dirs
+}
+
+/// Locate desktop file `id` under `<data-dir>/applications/`,
+/// honouring the spec's subdirectory mapping (an entry at
+/// `applications/foo/bar.desktop` has ID `foo-bar.desktop`).
+/// The id comes from `xdg-mime`; anything path-shaped is
+/// rejected rather than followed outside the applications dirs.
+#[cfg(target_os = "linux")]
+fn find_desktop_file(id: &str, data_dirs: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    if !id.ends_with(".desktop") || id.contains('/') || id.contains('\\') {
+        return None;
+    }
+    for dir in data_dirs {
+        let applications = dir.join("applications");
+        let direct = applications.join(id);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if let Some(found) = find_desktop_file_in(&applications, &applications, id, 0) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn find_desktop_file_in(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    id: &str,
+    depth: usize,
+) -> Option<std::path::PathBuf> {
+    if depth > 4 {
+        return None;
+    }
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_desktop_file_in(root, &path, id, depth + 1) {
+                return Some(found);
+            }
+        } else if path.extension().is_some_and(|e| e == "desktop") {
+            let derived = path
+                .strip_prefix(root)
+                .ok()?
+                .to_string_lossy()
+                .replace('/', "-");
+            if derived == id {
+                return Some(path);
             }
         }
     }
+    None
+}
+
+/// Build the launch argv from a desktop entry's `Exec=` line:
+/// field codes expand to `target` (`%f`/`%F` path, `%u`/`%U`
+/// URI, `%i` icon, `%c` name, `%k` entry location, `%%` a
+/// literal percent; deprecated codes vanish), a target with no
+/// file/URI code to land in is appended so the document still
+/// opens, and the macro's extra arguments follow verbatim.
+/// `None` for an entry that cannot be launched this way (no
+/// `Exec=`, `Terminal=true`, `Hidden=true`, a field code where
+/// the program belongs) — the caller falls back to `xdg-open`.
+#[cfg(target_os = "linux")]
+fn desktop_entry_argv(
+    desktop_path: &std::path::Path,
+    target: Option<&AssociatedTarget>,
+    extra: &[String],
+) -> Option<Vec<std::ffi::OsString>> {
+    use std::ffi::OsString;
+    let contents = std::fs::read_to_string(desktop_path).ok()?;
+    let mut in_entry = false;
+    let (mut exec, mut name, mut icon) = (None, None, None);
+    let (mut terminal, mut hidden) = (false, false);
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "Exec" => exec = Some(value.trim().to_string()),
+            "Name" => name = Some(value.trim().to_string()),
+            "Icon" => icon = Some(value.trim().to_string()),
+            "Terminal" => terminal = value.trim() == "true",
+            "Hidden" => hidden = value.trim() == "true",
+            _ => {}
+        }
+    }
+    if terminal || hidden {
+        return None;
+    }
+    let tokens = tokenize_desktop_exec(&exec?);
+    if tokens.is_empty()
+        || tokens[0].contains("%f")
+        || tokens[0].contains("%F")
+        || tokens[0].contains("%u")
+        || tokens[0].contains("%U")
+    {
+        return None;
+    }
+    let mut argv: Vec<OsString> = Vec::new();
+    let mut target_placed = false;
+    for token in &tokens {
+        match token.as_str() {
+            "%f" | "%F" => {
+                target_placed = true;
+                if let Some(target) = target {
+                    argv.push(target.file.clone());
+                }
+            }
+            "%u" | "%U" => {
+                target_placed = true;
+                if let Some(target) = target {
+                    argv.push(OsString::from(target.uri.as_str()));
+                }
+            }
+            "%i" => {
+                if let Some(icon) = &icon {
+                    argv.push(OsString::from("--icon"));
+                    argv.push(OsString::from(icon.as_str()));
+                }
+            }
+            "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {}
+            _ => {
+                let (expanded, placed) = expand_desktop_token(
+                    token,
+                    target,
+                    name.as_deref(),
+                    icon.as_deref(),
+                    desktop_path,
+                );
+                target_placed |= placed;
+                if !expanded.is_empty() || !token.starts_with('%') {
+                    argv.push(OsString::from(expanded));
+                }
+            }
+        }
+    }
+    if argv.is_empty() {
+        return None;
+    }
+    if let Some(target) = target {
+        if !target_placed {
+            argv.push(target.file.clone());
+        }
+    }
+    argv.extend(extra.iter().map(|arg| OsString::from(arg.as_str())));
+    Some(argv)
+}
+
+/// Expand field codes embedded in one `Exec=` token
+/// (`--file=%f`); returns the token and whether a file/URI code
+/// was present. Unknown codes stay verbatim.
+#[cfg(target_os = "linux")]
+fn expand_desktop_token(
+    token: &str,
+    target: Option<&AssociatedTarget>,
+    name: Option<&str>,
+    icon: Option<&str>,
+    desktop_path: &std::path::Path,
+) -> (String, bool) {
+    let mut out = String::new();
+    let mut placed = false;
+    let mut chars = token.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('f' | 'F') => {
+                placed = true;
+                if let Some(target) = target {
+                    out.push_str(&target.file.to_string_lossy());
+                }
+            }
+            Some('u' | 'U') => {
+                placed = true;
+                if let Some(target) = target {
+                    out.push_str(&target.uri);
+                }
+            }
+            Some('i') => out.push_str(icon.unwrap_or_default()),
+            Some('c') => out.push_str(name.unwrap_or_default()),
+            Some('k') => out.push_str(&desktop_path.to_string_lossy()),
+            Some('%') => out.push('%'),
+            Some('d' | 'D' | 'n' | 'N' | 'v' | 'm') => {}
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    (out, placed)
+}
+
+/// Split a desktop entry `Exec=` value into argv tokens per the
+/// Desktop Entry Specification: whitespace separates, double
+/// quotes group, backslash escapes the next character (the
+/// value-level `\s`/`\n`/`\t`/`\r` escapes included).
+#[cfg(target_os = "linux")]
+fn tokenize_desktop_exec(exec: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut started = false;
+    let mut chars = exec.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                started = true;
+            }
+            '\\' => {
+                started = true;
+                match chars.next() {
+                    Some('s') => current.push(' '),
+                    Some('n') => current.push('\n'),
+                    Some('t') => current.push('\t'),
+                    Some('r') => current.push('\r'),
+                    Some(other) => current.push(other),
+                    None => current.push('\\'),
+                }
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if started {
+                    tokens.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            c => {
+                started = true;
+                current.push(c);
+            }
+        }
+    }
+    if started {
+        tokens.push(current);
+    }
+    tokens
 }
 
 /// Whether an executable file can only run via a shell: no `#!`
@@ -1278,7 +1825,7 @@ mod tests {
         // neither `pkexec` nor `xdg-open` sees an option.
         let missing = open_file_plan("-missing.txt", &dir, Some(&path_var));
         assert_eq!(
-            open_file_launch(&missing, "", true),
+            open_file_launch(&missing, "", true, None),
             OpenFileLaunch::Elevated(vec![
                 OsString::from("pkexec"),
                 OsString::from("xdg-open"),
@@ -1286,7 +1833,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            open_file_launch(&missing, "", false),
+            open_file_launch(&missing, "", false, None),
             OpenFileLaunch::XdgOpen(vec![
                 OsString::from("xdg-open"),
                 dir.join("-missing.txt").into_os_string(),
@@ -1324,7 +1871,7 @@ mod tests {
         use std::ffi::OsString;
         let program = OpenFilePlan::Direct(std::path::PathBuf::from("/opt/my app/tool"));
         assert_eq!(
-            open_file_launch(&program, "--flag \"a b\"", true),
+            open_file_launch(&program, "--flag \"a b\"", true, None),
             OpenFileLaunch::Elevated(vec![
                 OsString::from("pkexec"),
                 OsString::from("/opt/my app/tool"),
@@ -1333,15 +1880,19 @@ mod tests {
             ])
         );
         assert_eq!(
-            open_file_launch(&program, "--flag", false),
+            open_file_launch(&program, "--flag", false, None),
             OpenFileLaunch::Direct(vec![
                 OsString::from("/opt/my app/tool"),
                 OsString::from("--flag"),
             ])
         );
         let document = OpenFilePlan::XdgOpen(std::path::PathBuf::from("/home/u/notes.txt"));
+        // No associated app resolved: the `xdg-open` fallback
+        // still elevates, and the extra arguments are dropped
+        // there (the caller logs that) rather than appended —
+        // `xdg-open` rejects them as a syntax error.
         assert_eq!(
-            open_file_launch(&document, "--ignored", true),
+            open_file_launch(&document, "--ignored", true, None),
             OpenFileLaunch::Elevated(vec![
                 OsString::from("pkexec"),
                 OsString::from("xdg-open"),
@@ -1349,12 +1900,239 @@ mod tests {
             ])
         );
         assert_eq!(
-            open_file_launch(&document, "", false),
+            open_file_launch(&document, "", false, None),
             OpenFileLaunch::XdgOpen(vec![
                 OsString::from("xdg-open"),
                 OsString::from("/home/u/notes.txt"),
             ])
         );
+    }
+
+    /// Regression: an elevated document open dropped the macro's
+    /// extra arguments — the launch was `pkexec xdg-open
+    /// <document>` whatever the arguments said. With the
+    /// associated app resolved, both the elevated and the plain
+    /// launch carry the arguments verbatim (dash-leading and
+    /// quoted alike) as separate argv entries after the document.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_open_file_document_arguments_reach_associated_app() {
+        use std::ffi::OsString;
+        let document = OpenFilePlan::XdgOpen(std::path::PathBuf::from("/home/u/-notes.txt"));
+        let associated = || {
+            Some(vec![
+                OsString::from("/usr/bin/editor"),
+                OsString::from("/home/u/-notes.txt"),
+                OsString::from("--line"),
+                OsString::from("42"),
+                OsString::from("a b"),
+            ])
+        };
+        assert_eq!(
+            open_file_launch(&document, "--line 42 \"a b\"", true, associated()),
+            OpenFileLaunch::Elevated(vec![
+                OsString::from("pkexec"),
+                OsString::from("/usr/bin/editor"),
+                OsString::from("/home/u/-notes.txt"),
+                OsString::from("--line"),
+                OsString::from("42"),
+                OsString::from("a b"),
+            ])
+        );
+        assert_eq!(
+            open_file_launch(&document, "--line 42 \"a b\"", false, associated()),
+            OpenFileLaunch::Associated(vec![
+                OsString::from("/usr/bin/editor"),
+                OsString::from("/home/u/-notes.txt"),
+                OsString::from("--line"),
+                OsString::from("42"),
+                OsString::from("a b"),
+            ])
+        );
+        // A shebang-less associated script routes through
+        // `/bin/sh` under `pkexec`, arguments intact, exactly
+        // like an elevated direct program.
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-associated-enoexec-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("editor-script");
+        std::fs::write(&script, b"echo \"$@\"\n").unwrap();
+        assert_eq!(
+            open_file_launch(
+                &document,
+                "--line 42",
+                true,
+                Some(vec![
+                    script.clone().into_os_string(),
+                    OsString::from("/home/u/-notes.txt"),
+                    OsString::from("--line"),
+                    OsString::from("42"),
+                ]),
+            ),
+            OpenFileLaunch::Elevated(vec![
+                OsString::from("pkexec"),
+                OsString::from("/bin/sh"),
+                script.into_os_string(),
+                OsString::from("/home/u/-notes.txt"),
+                OsString::from("--line"),
+                OsString::from("42"),
+            ])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The associated-app argv is built from the desktop entry's
+    /// `Exec=` field codes, with the macro's extra arguments
+    /// appended after the substituted document; entries that
+    /// cannot be launched faithfully decline so the caller falls
+    /// back to `xdg-open`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_entry_argv_expands_field_codes_and_appends_arguments() {
+        use std::ffi::OsString;
+        let dir =
+            std::env::temp_dir().join(format!("openrecorder-desktop-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("share/applications/foo")).unwrap();
+        let write_entry = |rel: &str, body: &str| {
+            let path = dir.join(rel);
+            std::fs::write(&path, body).unwrap();
+            path
+        };
+        let target = AssociatedTarget {
+            file: OsString::from("/home/u/my notes #1.txt"),
+            uri: file_uri(std::path::Path::new("/home/u/my notes #1.txt")),
+        };
+        let extra = vec!["--line".to_string(), "42".to_string()];
+
+        // %f substitution, quoted Exec token, extra args last.
+        let editor = write_entry(
+            "share/applications/editor.desktop",
+            "[Desktop Entry]\nName=Editor\nExec=/usr/bin/editor --title \"My Editor\" %f\n",
+        );
+        assert_eq!(
+            desktop_entry_argv(&editor, Some(&target), &extra),
+            Some(vec![
+                OsString::from("/usr/bin/editor"),
+                OsString::from("--title"),
+                OsString::from("My Editor"),
+                OsString::from("/home/u/my notes #1.txt"),
+                OsString::from("--line"),
+                OsString::from("42"),
+            ])
+        );
+        // %U gets the percent-encoded file URI, never the raw path.
+        let browser = write_entry(
+            "share/applications/browser.desktop",
+            "[Desktop Entry]\nExec=browser %U\n",
+        );
+        assert_eq!(
+            desktop_entry_argv(&browser, Some(&target), &extra),
+            Some(vec![
+                OsString::from("browser"),
+                OsString::from("file:///home/u/my%20notes%20%231.txt"),
+                OsString::from("--line"),
+                OsString::from("42"),
+            ])
+        );
+        // No file/URI code: the document is appended before the
+        // extra arguments so it still opens.
+        let viewer = write_entry(
+            "share/applications/viewer.desktop",
+            "[Desktop Entry]\nExec=viewer --fullscreen\n",
+        );
+        assert_eq!(
+            desktop_entry_argv(&viewer, Some(&target), &extra),
+            Some(vec![
+                OsString::from("viewer"),
+                OsString::from("--fullscreen"),
+                OsString::from("/home/u/my notes #1.txt"),
+                OsString::from("--line"),
+                OsString::from("42"),
+            ])
+        );
+        // A `.desktop` target itself: no document to substitute,
+        // the field code vanishes and the arguments still land.
+        assert_eq!(
+            desktop_entry_argv(&editor, None, &extra),
+            Some(vec![
+                OsString::from("/usr/bin/editor"),
+                OsString::from("--title"),
+                OsString::from("My Editor"),
+                OsString::from("--line"),
+                OsString::from("42"),
+            ])
+        );
+        // Terminal/Hidden/no-Exec entries decline (xdg-open
+        // fallback), as does a field code in program position.
+        for (rel, body) in [
+            (
+                "share/applications/term.desktop",
+                "[Desktop Entry]\nExec=vim %f\nTerminal=true\n",
+            ),
+            (
+                "share/applications/hidden.desktop",
+                "[Desktop Entry]\nExec=vim %f\nHidden=true\n",
+            ),
+            (
+                "share/applications/noexec.desktop",
+                "[Desktop Entry]\nName=NoExec\nDBusActivatable=true\n",
+            ),
+            (
+                "share/applications/bad.desktop",
+                "[Desktop Entry]\nExec=%f --flag\n",
+            ),
+        ] {
+            let path = write_entry(rel, body);
+            assert_eq!(
+                desktop_entry_argv(&path, Some(&target), &extra),
+                None,
+                "{rel} must decline"
+            );
+        }
+        // Desktop-file lookup: direct ID and the subdirectory
+        // ID mapping, with path-shaped IDs rejected.
+        let nested = write_entry(
+            "share/applications/foo/bar.desktop",
+            "[Desktop Entry]\nExec=bar %f\n",
+        );
+        let data_dirs = vec![dir.join("share")];
+        assert_eq!(
+            find_desktop_file("editor.desktop", &data_dirs),
+            Some(editor.clone())
+        );
+        assert_eq!(
+            find_desktop_file("foo-bar.desktop", &data_dirs),
+            Some(nested)
+        );
+        assert_eq!(find_desktop_file("../editor.desktop", &data_dirs), None);
+        assert_eq!(find_desktop_file("missing.desktop", &data_dirs), None);
+
+        // End to end without `xdg-mime`: a `.desktop` target with
+        // arguments resolves to its own Exec, program
+        // absolutised for `pkexec`; a missing document declines.
+        let cwd = dir.clone();
+        assert_eq!(
+            associated_document_argv(&editor, "--line 42", &cwd, None),
+            Some(vec![
+                OsString::from("/usr/bin/editor"),
+                OsString::from("--title"),
+                OsString::from("My Editor"),
+                OsString::from("--line"),
+                OsString::from("42"),
+            ])
+        );
+        assert_eq!(
+            associated_document_argv(&dir.join("missing.txt"), "--line 42", &cwd, None),
+            None
+        );
+        // No extra arguments: never resolve, `xdg-open` keeps
+        // the plain document open exactly as before.
+        assert_eq!(associated_document_argv(&editor, "  ", &cwd, None), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Regression: an elevated shebang-less script was handed to
@@ -1387,7 +2165,7 @@ mod tests {
             _ => unreachable!(),
         };
         assert_eq!(
-            open_file_launch(&script, "alpha \"beta gamma\"", true),
+            open_file_launch(&script, "alpha \"beta gamma\"", true, None),
             OpenFileLaunch::Elevated(vec![
                 OsString::from("pkexec"),
                 OsString::from("/bin/sh"),
@@ -1399,7 +2177,7 @@ mod tests {
         // Unprivileged arm unchanged: direct spawn, ENOEXEC retry
         // at spawn time.
         assert!(matches!(
-            open_file_launch(&script, "", false),
+            open_file_launch(&script, "", false, None),
             OpenFileLaunch::Direct(_)
         ));
 
@@ -1408,7 +2186,7 @@ mod tests {
             ("binary", &b"\x7fELF\x02\x01\x01\0"[..]),
         ] {
             let plan = write(name, bytes);
-            let argv = match open_file_launch(&plan, "", true) {
+            let argv = match open_file_launch(&plan, "", true, None) {
                 OpenFileLaunch::Elevated(argv) => argv,
                 other => panic!("expected Elevated, got {other:?}"),
             };
