@@ -33,7 +33,13 @@
 //!   holds — a newer value written by another process wins. Foreign
 //!   keys (`Email`/`Code`/`Hotkey*`/`RecentFile*` equivalents stored by
 //!   sibling stores, or unknown keys) are preserved verbatim, matching
-//!   `SetValue`'s never-delete semantics. See [`merge_settings_document`].
+//!   `SetValue`'s never-delete semantics. One exception: a known key
+//!   whose raw stored value load had to sanitize away (clamped, reset,
+//!   wrong-typed, migrated) heals to the sanitized value on the next
+//!   save, while the file still holds that exact raw value — otherwise
+//!   the garbage would persist forever, since the sanitized value
+//!   equals the load snapshot and no save would ever rewrite it.
+//!   See [`merge_settings_document`].
 
 use std::collections::HashMap;
 use std::fs;
@@ -740,18 +746,52 @@ pub fn load_settings() -> Settings {
 /// [`parse_settings_lenient`]. Also records the per-path snapshot that
 /// [`save_settings_to`] diffs against for the per-key merge (W4-H1).
 pub fn load_settings_from(path: &Path) -> Settings {
-    let mut settings = match read_store_text(path) {
+    let (mut settings, raw_text) = match read_store_text(path) {
         Ok(text) => {
             let mut s = parse_settings_lenient(&text);
             normalize_stored_window_origin(&text, &mut s);
-            s
+            (s, Some(text))
         }
-        Err(_) => Settings::default(),
+        Err(_) => (Settings::default(), None),
     };
     apply_pause_play_key_migration(&mut settings);
     sanitize_loaded_settings(&mut settings);
-    record_settings_snapshot(path, &settings);
+    let garbage = raw_text
+        .as_deref()
+        .map(|text| garbage_settings_values(text, &settings))
+        .unwrap_or_default();
+    record_settings_snapshot(path, &settings, garbage);
     settings
+}
+
+/// Known keys whose raw stored value load had to alter or drop —
+/// clamped (`PlaybackSpeed: 1000`), reset (`WindowWidth: 0`),
+/// wrong-typed (`NumberOfPlaybacks: "many"`), migrated
+/// (`PausePlayKey: 19`), or normalized (stored `WindowTop: -1`).
+/// The per-key merge would otherwise keep that raw garbage in the
+/// file forever: the sanitized in-memory value equals the load
+/// snapshot, so no save ever rewrites the key. Remembering the exact
+/// raw value lets the next save heal it — but only while the file
+/// still holds that exact value, so a foreign edit after load wins.
+/// Unknown/foreign keys are never garbage; absent keys are not
+/// garbage either (a deleted key must not be resurrected).
+fn garbage_settings_values(text: &str, settings: &Settings) -> SettingsDocument {
+    let Some(serde_json::Value::Object(raw)) = parse_store_value(text) else {
+        return SettingsDocument::new();
+    };
+    let Ok(loaded) = settings_to_json_map(settings) else {
+        return SettingsDocument::new();
+    };
+    raw.into_iter()
+        .filter(|(key, value)| {
+            let known = loaded.contains_key(key)
+                || matches!(
+                    key.as_str(),
+                    "WindowTop" | "WindowLeft" | "WindowWidth" | "WindowHeight"
+                );
+            known && loaded.get(key) != Some(value)
+        })
+        .collect()
 }
 
 /// W4-M8: per-field tolerant document parse. `Settings.Load` reads
@@ -1775,9 +1815,17 @@ fn write_file_atomic_core(
 
 type SettingsDocument = serde_json::Map<String, serde_json::Value>;
 
-static SETTINGS_SNAPSHOTS: Mutex<Option<HashMap<PathBuf, SettingsDocument>>> = Mutex::new(None);
+/// Per-path load snapshot: our serialized document plus the raw
+/// garbage values load sanitized away (see
+/// [`garbage_settings_values`]), so the next save can heal them.
+struct SettingsSnapshot {
+    doc: SettingsDocument,
+    garbage: SettingsDocument,
+}
 
-fn settings_snapshots() -> std::sync::MutexGuard<'static, Option<HashMap<PathBuf, SettingsDocument>>>
+static SETTINGS_SNAPSHOTS: Mutex<Option<HashMap<PathBuf, SettingsSnapshot>>> = Mutex::new(None);
+
+fn settings_snapshots() -> std::sync::MutexGuard<'static, Option<HashMap<PathBuf, SettingsSnapshot>>>
 {
     // A poisoned lock just means a previous holder panicked mid-update;
     // the map contents stay valid, so recover rather than propagate.
@@ -1842,11 +1890,11 @@ fn snapshot_key(path: &Path) -> PathBuf {
 }
 
 /// Record `settings` as this process's last-known document for `path`.
-fn record_settings_snapshot(path: &Path, settings: &Settings) {
+fn record_settings_snapshot(path: &Path, settings: &Settings, garbage: SettingsDocument) {
     if let Ok(doc) = settings_to_json_map(settings) {
         settings_snapshots()
             .get_or_insert_with(HashMap::new)
-            .insert(snapshot_key(path), doc);
+            .insert(snapshot_key(path), SettingsSnapshot { doc, garbage });
     }
 }
 
@@ -1922,6 +1970,11 @@ fn read_settings_document(path: &Path) -> SettingsDocument {
 ///   operation (`SetValue` only writes), so deletion is a deliberate,
 ///   documented divergence required by our sentinel encoding; it only
 ///   ever removes keys THIS process changed.
+/// - **garbage raw value from load** (clamped/reset/wrong-typed/
+///   migrated at load, see [`garbage_settings_values`]) -> healed to
+///   our value (or removed, for an unset `Window*`) while the file
+///   still holds that exact raw value; a foreign rewrite or deletion
+///   after load wins instead.
 /// - **no snapshot** (this process never loaded the file — e.g. a
 ///   first-run save or the registry import) -> write every known key,
 ///   preserving foreign keys already on disk. Same coverage as the old
@@ -1944,15 +1997,31 @@ fn merge_settings_document(path: &Path, ours: &SettingsDocument) -> SettingsDocu
                 // anyway. Materializing our stale in-memory value
                 // here silently undid that reset on the next
                 // unrelated save (toolbar toggle, geometry on close).
-                if snapshot.get(key) != Some(value) {
+                if snapshot.doc.get(key) != Some(value) {
                     merged.insert(key.clone(), value.clone());
                 }
             }
             // Keys we unset since the snapshot (Window* -1 omission):
             // remove them so "unset" round-trips as absent.
-            for key in snapshot.keys() {
+            for key in snapshot.doc.keys() {
                 if !ours.contains_key(key) {
                     merged.remove(key);
+                }
+            }
+            // Heal garbage raw values load sanitized away, while the
+            // file still holds exactly that raw value. A foreign
+            // rewrite (merged differs from the raw garbage) or
+            // deletion (key absent) after load wins.
+            for (key, raw) in &snapshot.garbage {
+                if merged.get(key) == Some(raw) {
+                    match ours.get(key) {
+                        Some(value) => {
+                            merged.insert(key.clone(), value.clone());
+                        }
+                        None => {
+                            merged.remove(key);
+                        }
+                    }
                 }
             }
         }
@@ -2082,7 +2151,13 @@ pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
     // (the first save moved the snapshot forward).
     settings_snapshots()
         .get_or_insert_with(HashMap::new)
-        .insert(snapshot_key(path), ours);
+        .insert(
+            snapshot_key(path),
+            SettingsSnapshot {
+                doc: ours,
+                garbage: SettingsDocument::new(),
+            },
+        );
     Ok(())
 }
 
@@ -2098,6 +2173,10 @@ pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
 /// Alt|Control|Shift|Win) pass through untouched.
 fn sanitize_loaded_settings(settings: &mut Settings) {
     settings.playback_speed = settings.playback_speed.clamp(0, 9);
+    // Same 50..=300 range the Settings spin and `ui_scale_factor`
+    // clamp to — sanitize here too so the in-memory (and next saved)
+    // value is the representable one, not hand-edited garbage.
+    settings.ui_scale_percent = settings.ui_scale_percent.clamp(50, 300);
     settings.number_of_playbacks = settings.number_of_playbacks.clamp(0, 99_999);
     for mods in [
         &mut settings.abort_play_key_mod,
@@ -3699,6 +3778,74 @@ mod tests {
         let loaded = load_settings_from(&path);
         assert_eq!(loaded.window_width, 7680);
         assert_eq!(loaded.window_height, 700);
+    }
+
+    #[test]
+    fn garbage_values_heal_on_next_save() {
+        // Load sanitizes hand-edited garbage in memory (WindowWidth 0
+        // -> unset, PlaybackSpeed 1000 -> 9, UiScalePercent 10000 ->
+        // 300, wrong-typed NumberOfPlaybacks -> default), but the
+        // per-key merge used to keep the file's raw garbage verbatim
+        // forever: the sanitized value equals the load snapshot, so
+        // no save ever rewrote the key. The garbage key must heal on
+        // the next save — while foreign keys stay untouched and an
+        // in-range PlaybackSpeed 0 (the clamp's deliberate floor)
+        // round-trips as 0.
+        let path = temp_file("garbage-heal");
+        fs::write(
+            &path,
+            br#"{"WindowWidth":0,"PlaybackSpeed":1000,"UiScalePercent":10000,"NumberOfPlaybacks":"many","FutureKey":"keep"}"#,
+        )
+        .unwrap();
+        let mut ours = load_settings_from(&path);
+        assert_eq!(ours.window_width, -1);
+        assert_eq!(ours.playback_speed, 9);
+        assert_eq!(ours.ui_scale_percent, 300);
+        assert_eq!(ours.number_of_playbacks, 1);
+
+        ours.pause_on_mouse = true;
+        save_settings_to(&path, &ours).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(doc.get("WindowWidth").is_none(), "{doc}");
+        assert_eq!(doc["PlaybackSpeed"], serde_json::json!(9));
+        assert_eq!(doc["UiScalePercent"], serde_json::json!(300));
+        assert_eq!(doc["NumberOfPlaybacks"], serde_json::json!(1));
+        assert_eq!(doc["FutureKey"], serde_json::json!("keep"));
+        assert_eq!(doc["PauseOnMouse"], serde_json::json!(true));
+
+        // UiScalePercent below the floor clamps up on load too, and
+        // PlaybackSpeed 0 is in range: neither is rewritten away.
+        fs::write(&path, br#"{"UiScalePercent":-5,"PlaybackSpeed":0}"#).unwrap();
+        let mut ours = load_settings_from(&path);
+        assert_eq!(ours.ui_scale_percent, 50);
+        assert_eq!(ours.playback_speed, 0);
+        ours.pause_on_mouse = true;
+        save_settings_to(&path, &ours).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["UiScalePercent"], serde_json::json!(50));
+        assert_eq!(doc["PlaybackSpeed"], serde_json::json!(0));
+    }
+
+    #[test]
+    fn foreign_edit_after_load_wins_over_garbage_healing() {
+        // Healing only replaces the exact garbage raw value seen at
+        // load. If another process (or the user) rewrites or deletes
+        // the key after our load, that newer state wins — same
+        // per-key last-writer rule as every other merge case.
+        let path = temp_file("garbage-heal-foreign");
+        fs::write(&path, br#"{"PlaybackSpeed":1000,"WindowWidth":0}"#).unwrap();
+        let mut ours = load_settings_from(&path);
+        assert_eq!(ours.playback_speed, 9);
+        fs::write(&path, br#"{"PlaybackSpeed":3}"#).unwrap();
+        ours.pause_on_mouse = true;
+        save_settings_to(&path, &ours).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["PlaybackSpeed"], serde_json::json!(3));
+        assert!(doc.get("WindowWidth").is_none(), "{doc}");
+        assert_eq!(doc["PauseOnMouse"], serde_json::json!(true));
     }
 
     #[test]
