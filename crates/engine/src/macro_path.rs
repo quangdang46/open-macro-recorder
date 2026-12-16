@@ -12,13 +12,21 @@
 //! paths behave like the specified on any host OS"; this module
 //! extends the same intent to the other file commands.
 //!
-//! The translation is deliberately conservative: the literal spelling
-//! wins whenever it exists (a Unix file really named `a\b.txt` keeps
-//! working), and the `\` -> `/` spelling is used only when it (for a
-//! write target: it or its parent directory) actually exists. A path
-//! that exists in neither spelling is returned verbatim, so error
-//! reporting and missing-file behaviour are unchanged. On Windows
-//! both separators are native and every path is returned verbatim.
+//! The translation is deliberately conservative for reads: the
+//! literal spelling wins whenever it exists (a Unix file really
+//! named `a\b.txt` keeps working), the `\` -> `/` spelling is used
+//! only when it actually exists, and a path that exists in neither
+//! spelling is returned verbatim, so missing-file behaviour is
+//! unchanged. A write target (COPY FILE destination) is the one
+//! exception: verbatim there does not error, it silently creates a
+//! literal `gone\dst.txt` file in the parent directory when the
+//! intended folder does not exist, where the specified `File.Copy`
+//! throws DirectoryNotFound. So a write target is translated
+//! whenever the literal file does not exist — unless its literal
+//! parent directory really is a directory whose name contains a
+//! backslash (`a\b\new.txt` with a literal `a\b` folder), which
+//! keeps the literal spelling. On Windows both separators are
+//! native and every path is returned verbatim.
 //!
 //! Relative paths still resolve against the process working
 //! directory on every surface (UI, `--play`, scheduler, launcher,
@@ -49,9 +57,10 @@ pub(crate) fn resolve_existing(path: &str) -> Cow<'_, str> {
 
 /// Resolve a path that is about to be written (COPY FILE target),
 /// where the file itself usually does not exist yet: the translated
-/// spelling is used when its parent directory exists, so the copy
-/// lands in `sub\` instead of creating a literal `sub\dst.txt` file
-/// in the working directory.
+/// spelling is used so the copy lands in `sub\` instead of creating
+/// a literal `sub\dst.txt` file in the working directory — and when
+/// `sub\` does not exist either, the copy errors like the specified
+/// `File.Copy` instead of silently creating that literal file.
 pub(crate) fn resolve_for_write(path: &str) -> Cow<'_, str> {
     resolve(path, true)
 }
@@ -67,13 +76,23 @@ fn resolve(path: &str, for_write: bool) -> Cow<'_, str> {
         return Cow::Borrowed(path);
     }
     let translated = path.replace('\\', "/");
-    let translated_path = Path::new(&translated);
-    let usable = translated_path.exists()
-        || (for_write
-            && translated_path
-                .parent()
-                .is_some_and(|parent| parent.is_dir()));
-    if usable {
+    if for_write {
+        // A literal parent directory whose own name contains a
+        // backslash (`a\b\new.txt` under a real `a\b` folder) is
+        // a genuine Unix spelling; keep it. Any other write target
+        // translates even when the translated parent is missing, so
+        // the copy fails with DirectoryNotFound like the specified
+        // `File.Copy` instead of creating a literal backslash file.
+        let literal_parent_is_backslash_dir = Path::new(path)
+            .parent()
+            .is_some_and(|parent| parent.to_string_lossy().contains('\\') && parent.is_dir());
+        return if literal_parent_is_backslash_dir {
+            Cow::Borrowed(path)
+        } else {
+            Cow::Owned(translated)
+        };
+    }
+    if Path::new(&translated).exists() {
         Cow::Owned(translated)
     } else {
         Cow::Borrowed(path)
@@ -315,10 +334,20 @@ mod tests {
             resolve_for_write(&target),
             format!("{}/sub/new.txt", dir.display())
         );
-        // Parent missing in both spellings: verbatim (the copy error
-        // surfaces exactly as before).
+        // Parent missing in both spellings: still translated, so
+        // the copy errors (DirectoryNotFound, like the specified
+        // `File.Copy`) instead of silently creating a literal
+        // `gone\\new.txt` file in the parent directory.
         let orphan = format!("{}\\gone\\new.txt", dir.display());
-        assert_eq!(resolve_for_write(&orphan), orphan);
+        assert_eq!(
+            resolve_for_write(&orphan),
+            format!("{}/gone/new.txt", dir.display())
+        );
+        // A literal parent directory whose name contains a
+        // backslash is a genuine Unix spelling and wins.
+        std::fs::create_dir_all(dir.join("lit\\dir")).unwrap();
+        let literal = format!("{}/lit\\dir\\new.txt", dir.display());
+        assert_eq!(resolve_for_write(&literal), literal);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
