@@ -55,7 +55,7 @@ use openrecorder_engine::settings::Settings;
 use openrecorder_engine::settings_store::{self, config_dir};
 
 use crate::dialogs_edit1::single_line_text;
-use crate::launcher::{HotkeyEntry, LauncherStore};
+use crate::launcher::{sanitize_hotkey_vk, HotkeyEntry, LauncherStore};
 use crate::launcher_runtime::LauncherRuntime;
 use crate::{LauncherEditHotkeyForm, LauncherSettingsForm};
 
@@ -93,7 +93,11 @@ impl HotkeyDraft {
     pub fn from_entry(entry: &HotkeyEntry) -> Self {
         Self {
             path: entry.path.clone(),
-            vk: entry.vk,
+            // A garbage VK displayed as "None"/"?" yet committed
+            // back verbatim; seed it unbound so display and commit
+            // agree (load already sanitizes — this covers entries
+            // constructed in memory).
+            vk: sanitize_hotkey_vk(entry.vk),
             modifier: entry.modifier & LAUNCHER_MOD_MASK,
         }
     }
@@ -139,7 +143,7 @@ impl HotkeyDraft {
             return Err(INVALID_PATH_MESSAGE);
         }
         entry.path = stored_macro_path(&path);
-        entry.vk = self.vk;
+        entry.vk = sanitize_hotkey_vk(self.vk);
         entry.modifier = self.modifier & LAUNCHER_MOD_MASK;
         Ok(())
     }
@@ -150,7 +154,7 @@ impl HotkeyDraft {
     /// already happened. No validation.
     pub fn apply_unchecked(&self, entry: &mut HotkeyEntry) {
         entry.path = single_line_text(&self.path);
-        entry.vk = self.vk;
+        entry.vk = sanitize_hotkey_vk(self.vk);
         entry.modifier = self.modifier & LAUNCHER_MOD_MASK;
     }
 }
@@ -1455,6 +1459,41 @@ mod tests {
         assert!(d.commit(&mut target).is_err());
         assert_eq!(target.vk, 0);
         assert!(!target.enabled);
+    }
+
+    #[test]
+    fn garbage_vk_draft_never_commits() {
+        // EditHotkey on a garbage-VK entry used to display "None"
+        // (vk <= 0) or "999999"/"?" (vk > 255) while OK wrote the
+        // garbage straight back — the chord looked unbound but
+        // stayed enabled-and-unregistrable forever. The draft now
+        // sanitizes like the settings hotkeys: garbage seeds and
+        // commits as unbound (0), OK is gated on the path alone
+        // (never blocked by the VK), and valid VKs pass through.
+        let dir = temp_dir("garbage-vk");
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "Keyboard : A : KeyDown\n").unwrap();
+        let good = mcr.to_string_lossy().to_string();
+
+        for garbage in [-1, -999, 256, 999_999, i32::MAX, i32::MIN] {
+            let mut e = entry();
+            e.vk = garbage;
+            assert_eq!(HotkeyDraft::from_entry(&e).vk, 0, "seed {garbage}");
+            let d = HotkeyDraft {
+                path: good.clone(),
+                vk: garbage,
+                modifier: MOD_CTRL,
+            };
+            let mut target = entry();
+            assert_eq!(d.commit(&mut target), Ok(()), "commit {garbage}");
+            assert_eq!(target.vk, 0, "commit {garbage}");
+            d.apply_unchecked(&mut target);
+            assert_eq!(target.vk, 0, "apply_unchecked {garbage}");
+        }
+        let mut e = entry();
+        e.vk = 226; // OEM code: valid, untouched
+        assert_eq!(HotkeyDraft::from_entry(&e).vk, 226);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
