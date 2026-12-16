@@ -98,15 +98,88 @@ pub enum TrayEvent {
     Exit,
 }
 
+/// Tray artwork target edge in pixels. The shell draws the icon at
+/// ~16-24px logical (Windows notification area, macOS menu bar,
+/// Linux StatusNotifier hosts), i.e. up to ~48px physical on HiDPI —
+/// a 48px frame downscales cleanly at every scale, while the largest
+/// frame in the embedded `.ico` (128px) goes through the shell's
+/// low-quality icon scaler and, on Linux, ships a 16x larger
+/// StatusNotifier pixmap than any host displays.
+const TRAY_ICON_TARGET_PX: u32 = 48;
+
+/// Rebuild `bytes` as a single-entry `.ico` holding only the frame
+/// closest to `target` px (smallest frame at or above the target,
+/// else the largest; higher bit depth breaks ties), so the `image`
+/// decoder — whose `IcoDecoder` always picks the largest frame and
+/// exposes no frame-selection API — decodes that frame instead.
+/// Returns `None` for non-ICO input or a malformed/truncated
+/// directory; callers fall back to decoding the original bytes.
+fn ico_frame_for_target(bytes: &[u8], target: u32) -> Option<Vec<u8>> {
+    fn u16le(b: &[u8]) -> Option<u16> {
+        Some(u16::from_le_bytes(b.get(..2)?.try_into().ok()?))
+    }
+    fn u32le(b: &[u8]) -> Option<u32> {
+        Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?))
+    }
+    // ICONDIR: reserved(0), type(1 = icon), count.
+    if u16le(bytes)? != 0 || u16le(bytes.get(2..)?)? != 1 {
+        return None;
+    }
+    let count = usize::from(u16le(bytes.get(4..)?)?);
+    if count == 0 {
+        return None;
+    }
+    // (rank, entry index): frames at/above target rank by ascending
+    // size, smaller frames after them by descending size; bit depth
+    // descending breaks size ties.
+    let mut best: Option<((u8, i64, i64), usize, usize, usize)> = None;
+    for i in 0..count {
+        let entry = bytes.get(6 + i * 16..6 + (i + 1) * 16)?;
+        // Width/height bytes of 0 mean 256.
+        let width = match entry[0] {
+            0 => 256,
+            w => u32::from(w),
+        };
+        let bpp = i64::from(u16le(entry.get(6..)?)?);
+        let size = usize::try_from(u32le(entry.get(8..)?)?).ok()?;
+        let offset = usize::try_from(u32le(entry.get(12..)?)?).ok()?;
+        if size == 0 || offset.checked_add(size)? > bytes.len() {
+            return None;
+        }
+        let rank = if width >= target {
+            (0, i64::from(width), -bpp)
+        } else {
+            (1, -i64::from(width), -bpp)
+        };
+        if best.is_none_or(|(r, ..)| rank < r) {
+            best = Some((rank, i, offset, size));
+        }
+    }
+    let (_, index, offset, size) = best?;
+    let mut out = Vec::with_capacity(6 + 16 + size);
+    out.extend_from_slice(&bytes[..4]); // reserved + type
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&bytes[6 + index * 16..6 + (index + 1) * 16]);
+    // The copied entry still points at its old offset; the frame now
+    // follows the single-entry directory directly.
+    out[6 + 12..6 + 16].copy_from_slice(&22u32.to_le_bytes());
+    out.extend_from_slice(bytes.get(offset..offset + size)?);
+    Some(out)
+}
+
 /// Decode `.ico`/image bytes to the RGBA buffer `tray_icon::Icon`
-/// wants. the desktop UI `NotifyIcon` picks a size-appropriate frame (~16-32px
-/// for the tray); `image` 0.25's `IcoDecoder::new` always selects the
-/// highest-bpp/largest `DirEntry` (`best_entry` is private — no frame
-/// selection API is exposed), so `load_from_memory` hands the tray a
-/// larger frame than the desktop UI would. Residual: the OS downscales it;
-/// picking a ~32px frame would need a hand-rolled ICO directory parse.
+/// wants, selecting the tray-sized ICO frame (see
+/// [`TRAY_ICON_TARGET_PX`]) instead of the largest one the `image`
+/// decoder would pick on its own. Non-ICO or malformed input decodes
+/// as-is, preserving the previous behaviour.
 pub fn icon_rgba_from_bytes(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
-    let image = image::load_from_memory(bytes).map_err(|e| format!("decode icon: {e}"))?;
+    let framed = ico_frame_for_target(bytes, TRAY_ICON_TARGET_PX);
+    let image = match &framed {
+        Some(single) => image::load_from_memory(single)
+            .or_else(|_| image::load_from_memory(bytes))
+            .map_err(|e| format!("decode icon: {e}"))?,
+        None => image::load_from_memory(bytes).map_err(|e| format!("decode icon: {e}"))?,
+    };
     let rgba = image.to_rgba8();
     let (w, h) = rgba.dimensions();
     Ok((rgba.into_raw(), w, h))
@@ -709,5 +782,31 @@ mod tests {
         assert!(w > 0 && h > 0);
         assert_eq!(rgba.len(), (w * h * 4) as usize);
         assert!(rgba.chunks_exact(4).any(|px| px[3] > 0));
+    }
+
+    #[test]
+    fn embedded_tray_icon_uses_tray_sized_frame() {
+        // The embedded .ico carries frames up to 128px; handing the
+        // largest to the tray leaves downscaling to the shell's icon
+        // scaler (and bloats the Linux StatusNotifier pixmap). The
+        // tray-sized 48px frame must be selected instead.
+        let (_rgba, w, h) = embedded_icon_rgba().expect("embedded tray icon decodes");
+        assert_eq!((w, h), (TRAY_ICON_TARGET_PX, TRAY_ICON_TARGET_PX));
+    }
+
+    #[test]
+    fn ico_frame_selection_rejects_non_ico_and_truncated() {
+        assert!(ico_frame_for_target(b"", 48).is_none());
+        assert!(ico_frame_for_target(b"\x89PNG\r\n\x1a\n", 48).is_none());
+        // Header promises one entry the bytes do not contain.
+        assert!(ico_frame_for_target(&[0, 0, 1, 0, 1, 0], 48).is_none());
+        // Entry points past the end of the buffer.
+        let mut bogus = vec![0u8; 6 + 16];
+        bogus[2] = 1;
+        bogus[4] = 1;
+        bogus[6] = 48;
+        bogus[6 + 8..6 + 12].copy_from_slice(&100u32.to_le_bytes());
+        bogus[6 + 12..6 + 16].copy_from_slice(&22u32.to_le_bytes());
+        assert!(ico_frame_for_target(&bogus, 48).is_none());
     }
 }
