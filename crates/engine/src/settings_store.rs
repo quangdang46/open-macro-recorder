@@ -115,6 +115,30 @@ pub fn preserve_corrupt_store(path: &Path, shape: StoreShape) {
     if loadable {
         return;
     }
+    preserve_store_backup_bytes(path, &bytes, "is corrupt and could not be loaded");
+}
+
+/// Preserve a store file's exact bytes as `<file>.bak` before a save
+/// overwrites it, for callers that know the load was LOSSY even
+/// though the file parsed as the expected shape — e.g. the launcher
+/// store dropping a malformed `Hotkeys[]` element, truncating an
+/// over-cap list, or ignoring unknown keys: the first save-on-close
+/// used to destroy that content silently because
+/// [`preserve_corrupt_store`] (correctly) saw a valid document.
+/// Same `.bak` discipline as [`preserve_corrupt_store`]: owner-only
+/// tmp+rename replace, identical `.bak` left alone, best-effort —
+/// a failed backup never blocks the save.
+pub fn preserve_store_backup(path: &Path) {
+    let Ok(bytes) = fs::read(path) else {
+        return;
+    };
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return;
+    }
+    preserve_store_backup_bytes(path, &bytes, "contains entries that could not be loaded");
+}
+
+fn preserve_store_backup_bytes(path: &Path, bytes: &[u8], reason: &str) {
     let mut bak_os = path.as_os_str().to_os_string();
     bak_os.push(".bak");
     let bak = PathBuf::from(bak_os);
@@ -130,17 +154,15 @@ pub fn preserve_corrupt_store(path: &Path, shape: StoreShape) {
     // owner-only from creation, so the replacement always is too.
     // No attribute preservation: an ACL/xattr on a previous `.bak`
     // must not re-loosen the owner-only replacement.
-    let written = atomic_replace(&bak, &bytes, 0o600, false);
+    let written = atomic_replace(&bak, bytes, 0o600, false);
     match written {
         Ok(()) => crate::err_line!(
-            "openrecorder: {} is corrupt and could not be loaded; \
-             original preserved at {}",
+            "openrecorder: {} {reason}; original preserved at {}",
             path.display(),
             bak.display()
         ),
         Err(e) => crate::err_line!(
-            "openrecorder: {} is corrupt and could not be loaded; \
-             preserving it at {} failed: {e}",
+            "openrecorder: {} {reason}; preserving it at {} failed: {e}",
             path.display(),
             bak.display()
         ),
