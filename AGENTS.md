@@ -32,12 +32,12 @@ cargo test -p openrecorder-engine -p openrecorder-app
 # the ui-*-widgets crates, so this builds within ~6 GB of RAM; on
 # memory-tight machines use `-j1` — parallel rustc invocations on the
 # widget crates thrash.
-cargo build --workspace
+cargo build
 ```
 
 On Linux, the usual X11/Wayland development libraries are required
-(`libxkbcommon-dev`, `libfontconfig-dev`, XCB/X11 dev packages, PipeWire dev
-headers).
+(`libxkbcommon-dev`, `libfontconfig-dev`, XCB/X11 dev packages; PipeWire is loaded dynamically at
+runtime, no dev headers needed).
 
 ## Working conventions
 
