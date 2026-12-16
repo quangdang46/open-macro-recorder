@@ -24,10 +24,15 @@ Guidance for contributors and coding agents working on OpenMacroRecorder.
   `cargo build --manifest-path crates/spike/Cargo.toml` (likewise
   `crates/spike-screen`).
 - `packaging/` — macOS `.app` bundle template (`Info.plist.in`, icon
-  builder, assembly test) and Linux desktop/MIME files (assembly
-  test); `scripts/package-macos.sh` assembles
-  `target/OpenMacroRecorder.app` and `scripts/package-linux.sh` a
-  `usr/` staging tree + tarball, both from release binaries.
+  builder, assembly test), Linux desktop/MIME files (assembly
+  test) and the Windows assembly test; `scripts/package-macos.sh`
+  assembles `target/OpenMacroRecorder.app`,
+  `scripts/package-linux.sh` a `usr/` staging tree + tarball, and
+  `scripts/package-windows.sh` a portable folder + zip of the four
+  `.exe` files, all from release binaries. The GUI exes embed
+  `crates/ui/app.manifest` (PerMonitorV2, longPathAware,
+  supportedOS) via `crates/ui/build.rs`; there is no Windows
+  installer yet.
 - `assets/` — icons and README artwork.
 - `tests/` — macro fixtures used by the engine test suites.
 

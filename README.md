@@ -159,6 +159,15 @@ scripts/package-linux.sh   # writes target/open-macro-recorder-<version>-linux{,
 sudo tar -xzf target/open-macro-recorder-*-linux.tar.gz -C /
 ```
 
+On Windows, assemble a portable folder + zip (all four executables,
+which must stay together; the `.mcr` association registers itself
+under HKCU on first launch):
+
+```bash
+cargo build --release
+scripts/package-windows.sh # writes target/open-macro-recorder-<version>-windows{,.zip}
+```
+
 ## Project layout
 
 ```
@@ -168,9 +177,10 @@ crates/
   ui/       Slint frontend: recorder, editor dialogs, launcher, play strip
   ui-*-widgets/  Generated Slint code, split out to bound build memory
   app/      CLI, .mcr association, scheduler, compile-to-EXE + runner
-packaging/  macOS .app bundle template (Info.plist, icon builder) and
-            Linux desktop/MIME files
-scripts/    Packaging helpers (package-macos.sh, package-linux.sh)
+packaging/  macOS .app bundle template (Info.plist, icon builder),
+            Linux desktop/MIME files, Windows assembly test
+scripts/    Packaging helpers (package-macos.sh, package-linux.sh,
+            package-windows.sh)
 ```
 
 The engine is UI-independent and fully testable headlessly; the Slint UI is a
