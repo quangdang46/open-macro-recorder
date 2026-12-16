@@ -329,9 +329,14 @@ impl MacroCommand for IfWindowExistsCommand {
         vec!["IF WINDOW EXISTS".to_string(), self.window_name.clone()]
     }
     fn to_line(&self) -> String {
+        // Escape the field separator like every other caption command
+        // (IF WINDOW IN FOCUS / WAIT FOR / CLOSE / SWITCH / MOVE): the
+        // parser unescapes ` :: ` back to ` : `, so emitting the caption
+        // raw truncated it at the first ` : ` on reload and shifted the
+        // regex flag into the wrong field.
         format!(
             "IF WINDOW EXISTS : {} : {}",
-            self.window_name,
+            self.window_name.replace(" : ", " :: "),
             flag(self.treat_as_regex)
         )
     }
@@ -2215,6 +2220,17 @@ mod tests {
             }
             .to_line(),
             "IF WINDOW EXISTS : w : 1"
+        );
+        // A caption containing the field separator must escape it, or
+        // reload truncates the caption and loses the regex flag (the
+        // parser unescapes ` :: ` like the other caption commands).
+        assert_eq!(
+            IfWindowExistsCommand {
+                window_name: "a : b".into(),
+                treat_as_regex: true
+            }
+            .to_line(),
+            "IF WINDOW EXISTS : a :: b : 1"
         );
         assert_eq!(
             IfWindowInFocusCommand {
