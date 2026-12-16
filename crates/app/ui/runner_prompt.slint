@@ -48,6 +48,13 @@ export component RunnerPromptDialog inherits Window {
     // passes the engine default (REPEAT uses 1).
     in-out property <string> int-text: "1";
     in-out property <string> string-value: "";
+    // Message/confirm height, sized Rust-side from the text like the
+    // native MessageBox auto-size (96px floor = the short-message
+    // box; prompt modes keep the PromptForm 152px). Without this a
+    // long or multiline MESSAGE BOX / IF MESSAGE was clipped to the
+    // fixed 96px box — the tail of the message was simply unreadable
+    // in a compiled exe.
+    in property <length> dialog-height: 96px;
 
     // affirmative=true -> OK / Yes / prompt-accepted; false -> No.
     // The caption X is routed through `close-requested` in Rust with the
@@ -57,7 +64,7 @@ export component RunnerPromptDialog inherits Window {
 
     title: root.dialog-title;
     width: 292px;
-    height: root.mode >= 2 ? 152px : 96px;
+    height: root.mode >= 2 ? 152px : root.dialog-height;
     background: #f0f0f0;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
@@ -166,16 +173,28 @@ export component RunnerPromptDialog inherits Window {
             visible: root.mode == 4;
         }
 
-        // Message/confirm body — the MessageBox text area (modes 0/1 reuse
-        // lbl-prompt's slot but the text can be long; give it room).
-        msg-body := Text {
+        // Message/confirm body — the MessageBox text area. Wraps like
+        // the native box and scrolls (wheel) when the text outgrows
+        // even the Rust-sized dialog height cap, so no part of a long
+        // MESSAGE BOX / IF MESSAGE is unreachable.
+        msg-body := Flickable {
             x: 12px;
             y: 14px;
             width: parent.width - 24px;
             height: parent.height - 60px;
-            text: root.prompt-text;
-            color: #000000;
+            content-width: self.width;
+            content-height: msg-text.preferred-height;
             visible: !root.is-prompt;
+            msg-text := Text {
+                // 292px dialog - 24px margins; fixed so the wrap
+                // width cannot feed back through the Flickable.
+                width: 268px;
+                text: root.prompt-text;
+                color: #000000;
+                wrap: word-wrap;
+                accessible-role: text;
+                accessible-label: root.prompt-text;
+            }
         }
 
         // btnOK — AcceptButton position (205,85,75x23) in prompt modes;
