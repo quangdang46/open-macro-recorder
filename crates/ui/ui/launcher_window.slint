@@ -1165,11 +1165,17 @@ export component LauncherWindow inherits DialogWindow {
                             if (!listview.scroll-enabled) { return; }
                             if (ev.kind == PointerEventKind.down
                                 && ev.button == PointerEventButton.left) {
-                                listview.drag-start-y = thumb-ta.mouse-y;
+                                // Pointer y in bar coords (thumb-
+                                // local mouse-y would subtract the
+                                // moving thumb's own travel:
+                                // half-speed drag, no track end).
+                                listview.drag-start-y = listview.arrow-h
+                                    + listview.thumb-y + thumb-ta.mouse-y;
                                 listview.drag-start-scroll = -flick.content-y;
                             } else if (ev.kind == PointerEventKind.move
                                        && thumb-ta.pressed) {
-                                let dy = thumb-ta.mouse-y - listview.drag-start-y;
+                                let dy = listview.arrow-h + listview.thumb-y
+                                    + thumb-ta.mouse-y - listview.drag-start-y;
                                 if (listview.thumb-range > 0px) {
                                     let scrolled = listview.drag-start-scroll
                                         + dy * listview.max-scroll / listview.thumb-range;
