@@ -1073,7 +1073,7 @@ impl ScheduledMacros {
 
     /// Linux analogue of [`record_schtasks_marker`]: persist the cron
     /// spec fingerprint after a crontab install that did not report
-    /// failure. The fingerprint is prefixed `cron2:` so a home
+    /// failure. The fingerprint is prefixed `cron3:` so a home
     /// directory shared across a dual-boot (same `scheduled.json` +
     /// sidecar, different OS) cannot mistake a schtasks fingerprint
     /// for a cron one.
@@ -1109,15 +1109,16 @@ fn schtasks_spec_key(m: &ScheduledMacro, exe: &str) -> String {
 /// Stable fingerprint of everything the cron block derives from the
 /// entry + exe — same shape as [`schtasks_spec_key`] (the raw entry
 /// fields, so the fingerprint stays stable across launches), prefixed
-/// `cron2:` so the shared sidecar map cannot confuse it with a
+/// `cron3:` so the shared sidecar map cannot confuse it with a
 /// schtasks fingerprint on a dual-booted home directory.
 fn cron_spec_key(m: &ScheduledMacro, exe: &str) -> String {
-    // `cron2:` — the recurring start-date guard changed the emitted
-    // block without changing any entry field, so the fingerprint
+    // `cron3:` — the OneTime run-window bound changed the emitted
+    // block without changing any entry field (as the recurring
+    // start-date guard did at `cron2:`), so the fingerprint
     // version bumps or `apply_all` would dedup-skip existing
-    // unguarded blocks forever.
+    // unbounded-guard blocks forever.
     format!(
-        "cron2:{}",
+        "cron3:{}",
         serde_json::to_string(&(exe, m)).unwrap_or_default()
     )
 }
@@ -1338,8 +1339,17 @@ fn cron_schedule_exprs_at(
 /// and an exact-minute guard would reject that late fire, so the
 /// macro would never run and the block would leak, re-checking
 /// yearly against a guard whose minute no longer matches. The
-/// self-deletion then removes the block after the macro plays
-/// (even if the exe fails to spawn: "once" still means once).
+/// at-or-after side is bounded to one day past the picked minute,
+/// though: a pick missed while the machine was off (or cron was
+/// stopped) leaves the block installed, and the line's next
+/// invocation is the same month/day a YEAR later — an unbounded
+/// guard ran the "once" macro a year late. An invocation later
+/// than the bound deletes the block WITHOUT running, so it
+/// cannot leak and re-check yearly forever; the launchd and
+/// schtasks OneTime specs are date-specific and never re-fire
+/// after a missed start either. The self-deletion then removes
+/// the block after the macro plays (even if the exe fails to
+/// spawn: "once" still means once).
 /// The `\%` escapes are crontab-level: cron turns `\%` into the
 /// literal `%` the shell's `date` format needs.
 ///
@@ -1374,17 +1384,24 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
     let cron_quote = |s: &str| sh_single_quote(s).replace('%', "\\%");
     let base = format!("{} {} /a /c", cron_quote(exe), cron_quote(&m.file));
     if m.frequency == Frequency::OneTime {
-        format!(
-            "[ \"$(date +\\%Y\\%m\\%d\\%H\\%M)\" -ge \
-             {:04}{:02}{:02}{:02}{:02} ] && \
-             {{ {base} ; crontab -l 2>/dev/null | grep -vE ': {}$' | crontab -; }} \
-             # openrecorder-onetime: {marker}",
-            start.year(),
-            start.month(),
-            start.day(),
-            start.hour(),
-            start.minute(),
+        // Run window: [picked minute, picked minute + 1 day]. The
+        // upper bound is what stops a missed pick from running at
+        // the next annual occurrence (see the doc above); past it
+        // the block deletes itself without running.
+        let latest = start + Duration::days(1);
+        let delete = format!(
+            "crontab -l 2>/dev/null | grep -vE ': {}$' | crontab -",
             cron_marker_pattern(marker)
+        );
+        format!(
+            "now=$(date +\\%Y\\%m\\%d\\%H\\%M); \
+             if [ \"$now\" -ge {} ] && [ \"$now\" -le {} ]; then \
+             {base}; {delete}; \
+             elif [ \"$now\" -gt {} ]; then {delete}; fi \
+             # openrecorder-onetime: {marker}",
+            start_stamp(start),
+            start_stamp(latest),
+            start_stamp(latest)
         )
     } else if let Some(boundary) = recurring_start_boundary(m, hh, mm) {
         // Recurring cron fields have no start date: a Daily entry
@@ -3498,9 +3515,12 @@ mod tests {
                 "/usr/local/bin/openrecorder",
                 "test.mcr_u20_-_u20_Macro"
             ),
-            "[ \"$(date +\\%Y\\%m\\%d\\%H\\%M)\" -ge 209906101430 ] && \
-             { '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c ; \
-             crontab -l 2>/dev/null | grep -vE ': test\\.mcr_u20_-_u20_Macro$' | crontab -; } \
+            "now=$(date +\\%Y\\%m\\%d\\%H\\%M); \
+             if [ \"$now\" -ge 209906101430 ] && [ \"$now\" -le 209906111430 ]; then \
+             '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c; \
+             crontab -l 2>/dev/null | grep -vE ': test\\.mcr_u20_-_u20_Macro$' | crontab -; \
+             elif [ \"$now\" -gt 209906111430 ]; then \
+             crontab -l 2>/dev/null | grep -vE ': test\\.mcr_u20_-_u20_Macro$' | crontab -; fi \
              # openrecorder-onetime: test.mcr_u20_-_u20_Macro"
         );
         // Recurring entries carry the start-date guard (entry()
@@ -3517,17 +3537,109 @@ mod tests {
     #[test]
     fn cron_onetime_guard_accepts_late_fire() {
         // Cron invokes skipped jobs late (suspend/resume, wall-clock
-        // jump, daemon restart): the guard must accept any stamp at
-        // or after the picked minute, not only the exact minute, or
-        // a late fire neither runs the macro nor self-deletes and
-        // the block leaks, re-checking yearly forever. Earlier
-        // years (cron has no year field) must still be rejected.
+        // jump, daemon restart): the guard must accept stamps after
+        // the picked minute, not only the exact minute, or a late
+        // fire neither runs the macro nor self-deletes and the
+        // block leaks, re-checking yearly forever. The acceptance
+        // window is bounded to one day past the pick, though: a
+        // pick missed while the machine was off would otherwise
+        // run at the next annual occurrence (see
+        // `cron_onetime_missed_by_more_than_a_day_deletes_without_running`).
+        // Earlier years (cron has no year field) must still be
+        // rejected without deleting.
         let m = entry(Frequency::OneTime);
         let cmd = cron_command(&m, "/usr/local/bin/openrecorder", "x");
         assert!(
-            cmd.contains("[ \"$(date +\\%Y\\%m\\%d\\%H\\%M)\" -ge 209906101430 ]"),
+            cmd.contains(
+                "[ \"$now\" -ge 209906101430 ] && [ \"$now\" -le 209906111430 ]"
+            ),
             "{cmd}"
         );
+        assert!(cmd.contains("elif [ \"$now\" -gt 209906111430 ]"), "{cmd}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cron_onetime_missed_by_more_than_a_day_deletes_without_running() {
+        // A OneTime block whose picked minute passed while the
+        // machine was off (or cron was stopped) stays in the
+        // crontab: cron fields have no year, so the line's next
+        // invocation is the SAME month/day a year later. The
+        // at-or-after guard alone accepted that invocation and ran
+        // the "once" macro a year late. A late invocation within a
+        // day (suspend/clock jump) must still run; one later than
+        // that must delete the block WITHOUT running, so it cannot
+        // leak and re-check yearly forever; an early invocation
+        // (picked year not reached) must keep the block.
+        let dir = tmpdir("cron_onetime_late");
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let cron_file = dir.join("crontab.txt");
+        let ran_file = dir.join("ran.txt");
+        let stub = bin.join("crontab");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = \"-l\" ]; then cat \"$CRON_FILE\" 2>/dev/null || exit 1; else cat > \"$CRON_FILE.tmp\" && mv \"$CRON_FILE.tmp\" \"$CRON_FILE\"; fi\n",
+        )
+        .unwrap();
+        let exe = bin.join("openrecorder-stub");
+        fs::write(&exe, "#!/bin/sh\ntouch \"$RAN_FILE\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let m = entry(Frequency::OneTime);
+        let marker = cron_marker(&m);
+        let seed = format!(
+            "# unrelated\n0 0 * * * /bin/true\n\
+             # openrecorder-begin: {marker}\n\
+             30 14 10 6 * placeholder # openrecorder-onetime: {marker}\n\
+             # openrecorder-end: {marker}\n"
+        );
+        let fire = |start: NaiveDateTime| {
+            fs::write(&cron_file, &seed).unwrap();
+            let _ = fs::remove_file(&ran_file);
+            let cmd = cron_command_at(&m, &exe.to_string_lossy(), &marker, start);
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let status = std::process::Command::new("sh")
+                .args(["-c", &cmd])
+                .env("PATH", path)
+                .env("CRON_FILE", &cron_file)
+                .env("RAN_FILE", &ran_file)
+                .status()
+                .unwrap();
+            assert!(status.success(), "command failed: {cmd}");
+            fs::read_to_string(&cron_file).unwrap_or_default()
+        };
+        let now = Local::now().naive_local();
+
+        // Missed by two days (the annual-invocation shape): delete
+        // the block, do NOT run the macro, keep unrelated lines.
+        let text = fire(now - Duration::days(2));
+        assert!(
+            !ran_file.exists(),
+            "macro must not run a year late: {text}"
+        );
+        assert!(!text.contains("openrecorder-begin"), "{text}");
+        assert!(text.contains("# unrelated"), "{text}");
+
+        // Late by an hour (suspend/clock jump): run, then delete.
+        let text = fire(now - Duration::hours(1));
+        assert!(ran_file.exists(), "late fire within a day must run");
+        assert!(!text.contains("openrecorder-begin"), "{text}");
+
+        // Early (picked year not reached): keep the block, no run.
+        let text = fire(now + Duration::days(1));
+        assert!(!ran_file.exists(), "early fire must not run: {text}");
+        assert!(text.contains("openrecorder-begin"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3574,12 +3686,13 @@ mod tests {
         // `run_argv` naive quoting round-trips it unchanged.
         assert!(!script.contains('"'), "{script}");
 
-        // OneTime installs the self-removal too (two `crontab -l`s:
-        // the outer upsert pipeline + the firing line's own cleanup).
+        // OneTime installs the self-removal too (three `crontab -l`s:
+        // the outer upsert pipeline + the firing line's run-window
+        // and missed-window cleanups).
         let m = entry(Frequency::OneTime);
         let script = cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).unwrap();
         assert!(script.contains("30 14 10 6 *"), "{script}");
-        assert_eq!(script.matches("crontab -l").count(), 2, "{script}");
+        assert_eq!(script.matches("crontab -l").count(), 3, "{script}");
     }
 
     #[test]
@@ -3844,10 +3957,10 @@ mod tests {
         assert_eq!(calls[0].0, "sh");
         assert!(calls[0].1.contains("crontab"), "{}", calls[0].1);
         assert!(calls[0].1.contains("30 14 * * *"), "{}", calls[0].1);
-        // Marker sidecar recorded with the cron2: prefix (v2 =
-        // recurring start-date guard in the emitted block).
+        // Marker sidecar recorded with the cron3: prefix (v3 =
+        // OneTime run-window bound in the emitted block).
         let markers = fs::read_to_string(dir.join("scheduled.applied.json")).unwrap();
-        assert!(markers.contains("cron2:"), "{markers}");
+        assert!(markers.contains("cron3:"), "{markers}");
         let _ = fs::remove_dir_all(&dir);
     }
 
