@@ -34,13 +34,22 @@ fn main() {
         // shipping a stale fixed version that disagreed with the
         // StringFileInfo strings below after a version bump.
         let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
-        let mut parts = pkg_version
+        // Numeric core only: a prerelease/build-metadata suffix
+        // (`0.2.0-beta.1`) must not leak into the four-field text
+        // (`0.2.0-beta.1.0`) or zero the patch field, and each WORD
+        // component clamps at 65535 so it cannot bleed into its
+        // neighbour. Mirrors `dialogs_misc::version_text_for`.
+        let core = pkg_version.split(['-', '+']).next().unwrap_or_default();
+        let mut parts = core
             .split('.')
-            .map(|n| n.parse::<u64>().unwrap_or(0));
-        let version_fixed: u64 = (parts.next().unwrap_or(0) << 48)
-            | (parts.next().unwrap_or(0) << 32)
-            | (parts.next().unwrap_or(0) << 16);
-        let version_text = format!("{pkg_version}.0");
+            .map(|n| n.parse::<u64>().unwrap_or(0).min(0xFFFF));
+        let (major, minor, patch) = (
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+        );
+        let version_fixed: u64 = (major << 48) | (minor << 32) | (patch << 16);
+        let version_text = format!("{major}.{minor}.{patch}.0");
         res.set("Comments", "Macro Recorder")
             .set("CompanyName", "OpenMacroRecorder")
             .set("FileDescription", "MacroRecorder")
