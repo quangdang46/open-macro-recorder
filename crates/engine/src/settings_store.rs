@@ -2451,7 +2451,9 @@ pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
 /// this, a stored `PlaybackSpeed` of e.g. 1000 makes
 /// `speed_coefficient()` astronomically large (inf at i32::MAX), so
 /// every DELAY saturates to ~24 days and playback wedges; a negative
-/// `NumberOfPlaybacks` makes Play silently run zero passes; garbage
+/// `NumberOfPlaybacks` makes Play silently run zero passes (and must
+/// NOT clamp to 0 — 0 is the deliberate "infinite" value, so garbage
+/// negatives reset to the default 1 instead); garbage
 /// modifier bits make two visibly identical chords compare unequal in
 /// the Settings duplicate check; a hotkey VK outside the byte range
 /// (e.g. 999999) can never register and renders as a truncated chord
@@ -2465,7 +2467,15 @@ fn sanitize_loaded_settings(settings: &mut Settings) {
     // clamp to — sanitize here too so the in-memory (and next saved)
     // value is the representable one, not hand-edited garbage.
     settings.ui_scale_percent = settings.ui_scale_percent.clamp(50, 300);
-    settings.number_of_playbacks = settings.number_of_playbacks.clamp(0, 99_999);
+    // 0 = infinite is a deliberate stored value and passes through;
+    // a negative is garbage that ran zero passes in the specified
+    // loop — clamping it to 0 would turn that into infinite
+    // playback, so reset it to the default single pass.
+    settings.number_of_playbacks = if settings.number_of_playbacks < 0 {
+        1
+    } else {
+        settings.number_of_playbacks.min(99_999)
+    };
     for mods in [
         &mut settings.abort_play_key_mod,
         &mut settings.pause_play_key_mod,
@@ -3596,7 +3606,15 @@ mod tests {
         fs::write(&path, br#"{"PlaybackSpeed":-1000,"NumberOfPlaybacks":-5}"#).unwrap();
         let loaded = load_settings_from(&path);
         assert_eq!(loaded.playback_speed, 0);
-        assert_eq!(loaded.number_of_playbacks, 0);
+        // NOT 0: 0 means infinite playbacks, so clamping a garbage
+        // negative to the floor would wedge Play into an endless
+        // loop. It resets to the default single pass instead.
+        assert_eq!(loaded.number_of_playbacks, 1);
+
+        // A stored 0 is the deliberate infinite value, untouched.
+        let path = temp_file("clamp-zero-playbacks");
+        fs::write(&path, br#"{"NumberOfPlaybacks":0}"#).unwrap();
+        assert_eq!(load_settings_from(&path).number_of_playbacks, 0);
     }
 
     #[test]
@@ -4158,6 +4176,52 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(doc["UiScalePercent"], serde_json::json!(50));
         assert_eq!(doc["PlaybackSpeed"], serde_json::json!(0));
+    }
+
+    #[test]
+    fn garbage_geometry_and_wrong_types_do_not_poison_other_settings() {
+        // Remaining settings-minors matrix: extreme window origins,
+        // float/string window sizes, string-for-number/bool fields
+        // and a negative playback count in ONE document. Each bad
+        // field falls back on its own; valid siblings and foreign
+        // keys survive load AND the healing save. Origins pass raw
+        // here by design — the apply-time getter
+        // (`csharp_window_origin`) clamps anything outside the
+        // working area to 0, so an off-screen origin cannot hide
+        // the window.
+        let path = temp_file("garbage-matrix");
+        fs::write(
+            &path,
+            br#"{"WindowTop":2147483647,"WindowLeft":-99999,"WindowWidth":900.5,"WindowHeight":"700","UiScalePercent":0,"PlaybackSpeed":"fast","SpyMode":"yes","NumberOfPlaybacks":-5,"PauseOnMouse":true,"FutureKey":{"x":1}}"#,
+        )
+        .unwrap();
+        let mut ours = load_settings_from(&path);
+        assert_eq!(ours.window_top, i32::MAX);
+        assert_eq!(ours.window_left, -99_999);
+        assert_eq!(ours.window_width, -1);
+        assert_eq!(ours.window_height, -1);
+        assert_eq!(ours.ui_scale_percent, 50);
+        assert_eq!(ours.playback_speed, 5);
+        assert!(!ours.spy_mode);
+        assert_eq!(ours.number_of_playbacks, 1);
+        assert!(ours.pause_on_mouse);
+
+        ours.block_input_on_playback = true;
+        save_settings_to(&path, &ours).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        // Wrong-typed sizes heal to absent (unset -> 900x700), the
+        // negative count heals to 1 (never 0/infinite), foreign and
+        // valid keys are preserved verbatim.
+        assert!(doc.get("WindowWidth").is_none(), "{doc}");
+        assert!(doc.get("WindowHeight").is_none(), "{doc}");
+        assert_eq!(doc["NumberOfPlaybacks"], serde_json::json!(1));
+        assert_eq!(doc["UiScalePercent"], serde_json::json!(50));
+        assert_eq!(doc["PlaybackSpeed"], serde_json::json!(5));
+        assert_eq!(doc["SpyMode"], serde_json::json!(false));
+        assert_eq!(doc["PauseOnMouse"], serde_json::json!(true));
+        assert_eq!(doc["BlockInputOnPlayback"], serde_json::json!(true));
+        assert_eq!(doc["FutureKey"], serde_json::json!({"x": 1}));
     }
 
     #[test]
