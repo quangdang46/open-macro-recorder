@@ -553,13 +553,26 @@ pub fn compile_commands(
     // Clean up a previous crash's orphan compile tmp for THIS
     // output in the user's directory (exact app pattern, stale
     // stamp and mtime, foreign pid — see the engine sweep).
-    eng::sweep_orphan_tmp_files_for(
-        &effective_output,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0),
-    );
+    let sweep_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    eng::sweep_orphan_tmp_files_for(&effective_output, sweep_now);
+    if compile_output_name_is_long(&effective_output) {
+        // Long-name outputs use the short tmp base (see
+        // `create_compile_tmp`), whose orphans the sweep above
+        // cannot match — sweep that base in the same directory too.
+        // The stale-stamp + stale-mtime guards still protect a
+        // concurrent compile's live tmp.
+        if let Some(dir) = effective_output.parent() {
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            };
+            eng::sweep_orphan_tmp_files_for(&dir.join(COMPILE_TMP_SHORT_BASE), sweep_now);
+        }
+    }
     let (tmp, mut tmp_file) = create_compile_tmp(&effective_output)
         .with_context(|| format!("cannot write {}", output.display()))?;
     // Permissions of a previous output, captured before the rename
@@ -686,6 +699,22 @@ fn output_is_hard_linked(path: &Path, md: &std::fs::Metadata) -> bool {
     }
 }
 
+/// File-name length above which the compile tmp cannot be named
+/// `<output>.tmp.<pid>.<counter>.<nanos>`: the suffix alone is
+/// ~30 bytes, so a perfectly valid 240-255-byte output name (the
+/// common `NAME_MAX`) made tmp creation fail `ENAMETOOLONG` and the
+/// whole compile reported "cannot write" for a writable output.
+/// Such outputs get a short fixed tmp base in the same directory
+/// instead (still pid+counter+nanos unique, still `create_new`).
+const COMPILE_TMP_LONG_NAME: usize = 200;
+const COMPILE_TMP_SHORT_BASE: &str = ".omr-compile";
+
+fn compile_output_name_is_long(output: &Path) -> bool {
+    output
+        .file_name()
+        .is_some_and(|n| n.as_encoded_bytes().len() > COMPILE_TMP_LONG_NAME)
+}
+
 /// Create the compile tmp sibling exclusively: unique name (pid +
 /// counter + nanos, the `write_json_atomic` scheme), `create_new` so
 /// a pre-planted file or symlink at a guessed name is never followed
@@ -697,8 +726,7 @@ fn create_compile_tmp(output: &Path) -> std::io::Result<(std::path::PathBuf, std
     static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut last_err = None;
     for _ in 0..16 {
-        let mut tmp_name = output.as_os_str().to_os_string();
-        tmp_name.push(format!(
+        let suffix = format!(
             ".tmp.{}.{:x}.{}",
             std::process::id(),
             TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -706,8 +734,18 @@ fn create_compile_tmp(output: &Path) -> std::io::Result<(std::path::PathBuf, std
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
-        ));
-        let tmp = std::path::PathBuf::from(tmp_name);
+        );
+        let tmp = if compile_output_name_is_long(output) {
+            let name = format!("{COMPILE_TMP_SHORT_BASE}{suffix}");
+            match output.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir.join(name),
+                _ => std::path::PathBuf::from(name),
+            }
+        } else {
+            let mut tmp_name = output.as_os_str().to_os_string();
+            tmp_name.push(suffix);
+            std::path::PathBuf::from(tmp_name)
+        };
         match open_compile_tmp_exclusive(&tmp) {
             Ok(file) => return Ok((tmp, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
@@ -2577,6 +2615,85 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(litter.is_empty(), "tmp litter: {litter:?}");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    fn fake_runner_template(dir: &Path) -> std::path::PathBuf {
+        let runner = dir.join("runner-fake");
+        let mut template = b"\x7fELF\x02\x01\x01\x00FAKE-ELF".to_vec();
+        template.extend_from_slice(RUNNER_TEMPLATE_MARKER);
+        std::fs::write(&runner, &template).unwrap();
+        runner
+    }
+
+    /// A valid output name near `NAME_MAX` (255 bytes) used to fail
+    /// the whole compile: the tmp sibling appended
+    /// `.tmp.<pid>.<counter>.<nanos>` (~30 bytes) to the full name,
+    /// so tmp creation hit `ENAMETOOLONG` and a writable output
+    /// reported "cannot write". Long names now use a short tmp base
+    /// in the same directory; no tmp litter remains either way.
+    #[test]
+    fn compile_long_output_name_near_name_max() {
+        let tmp = std::env::temp_dir().join(format!("or_compile_long_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = fake_runner_template(&tmp);
+        // 247 + ".exe" = 251-byte file name: legal, but the old tmp
+        // name would have been ~281 bytes.
+        let out = tmp.join(format!("{}.exe", "a".repeat(247)));
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        compile_commands(
+            &commands,
+            &out,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap();
+        assert!(std::fs::read(&out).unwrap().len() > 0);
+        let litter: Vec<_> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(litter.is_empty(), "tmp litter: {litter:?}");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Empty / whitespace-only and comment-only macros compile
+    /// successfully (0 and 1 commands): the runner plays an empty
+    /// payload to exit 0, so compile must not invent an error the
+    /// reference build does not have — and the payload must still
+    /// round-trip through extraction.
+    #[test]
+    fn compile_empty_and_comment_only_macro() {
+        let tmp = std::env::temp_dir().join(format!("or_compile_empty_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = fake_runner_template(&tmp);
+        for (name, text, want) in [
+            ("empty", "", 0usize),
+            ("blank", "  \n\n", 0),
+            ("comment", "COMMENT : only a note\n", 1),
+        ] {
+            let mcr = tmp.join(format!("{name}.mcr"));
+            std::fs::write(&mcr, text).unwrap();
+            let out = tmp.join(format!("{name}.exe"));
+            let report = compile_macro(
+                &mcr,
+                &out,
+                &runner,
+                &eng::CompiledExeSettings::default(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(report.total_commands, want, "{name}");
+            assert_eq!(report.compiled_commands, want, "{name}");
+            let bytes = std::fs::read(&out).unwrap();
+            let payload = extract_embedded_payload(&bytes).expect("payload round-trips");
+            assert!(
+                String::from_utf8_lossy(payload).contains("abortkey="),
+                "{name}: trailer missing"
+            );
+        }
         std::fs::remove_dir_all(&tmp).ok();
     }
 
