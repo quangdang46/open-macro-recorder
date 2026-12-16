@@ -1360,6 +1360,13 @@ export component EditableCombo inherits Rectangle {
     // When true the in-place dropdown is suppressed and the dialog must
     // render a `ComboPopup` overlay instead (see ComboPopup below).
     in property <bool> external-popup: false;
+    // Client height of the hosting window, for dropdown placement:
+    // the in-window list cannot paint past the window edge like a
+    // native top-level dropdown, so near the bottom it flips above
+    // the field when there is more room there and otherwise clamps
+    // its height to the roomier side (rows scroll). The default is
+    // EditDialogBase's 375px client height; other hosts override.
+    in property <length> viewport-height: 375px;
     /// Accessible name for screen readers (adjacent label text);
     /// forwarded to the inner field's `accessible-label`.
     in property <string> field-label: "";
@@ -1369,8 +1376,24 @@ export component EditableCombo inherits Rectangle {
     // Keyboard-highlighted dropdown row (the desktop UI tracks a separate
     // "current" item while the list is open).
     in-out property <int> highlighted-index: -1;
-    private property <length> dd-height:
+    private property <length> dd-desired-height:
         min(root.dropdown-max-height, max(0, root.values.length) * 22px);
+    // Room below/above the field inside the host window. A native
+    // dropdown is top-level and flips above the field near the
+    // screen bottom; this in-window list must also stay inside the
+    // window, so flip when above is roomier and clamp the height
+    // to the roomier side either way (the lowest edit-dialog combo
+    // has 188px below / 166px above for a 200px list — unclamped,
+    // its last rows painted past the dialog's bottom edge).
+    private property <length> dd-space-below:
+        root.viewport-height - (root.y + root.height);
+    private property <length> dd-space-above: root.y;
+    private property <bool> dd-flip:
+        root.dd-desired-height > root.dd-space-below
+        && root.dd-space-above > root.dd-space-below;
+    private property <length> dd-height:
+        max(0px, min(root.dd-desired-height,
+            max(root.dd-space-below, root.dd-space-above)));
     // Native dropdown scrollbar appears only while the list
     // overflows the height cap; rows then give up its 17px.
     private property <bool> dd-overflow:
@@ -1892,7 +1915,9 @@ export component EditableCombo inherits Rectangle {
 
     if root.open && !root.external-popup && root.values.length > 0 : dd := Rectangle {
         x: 0px;
-        y: parent.height;
+        // Below the field normally; flipped above it near the
+        // host window's bottom edge (see dd-flip).
+        y: root.dd-flip ? -root.dd-height : parent.height;
         width: parent.width;
         height: root.dd-height;
         // Screen-reader list semantics for the dropdown rows below.
@@ -1987,7 +2012,10 @@ export component EditableCombo inherits Rectangle {
 /// combos early for C# TabIndex order render this overlay as the LAST
 /// child inside the dialog's key scope — it then paints above every
 /// sibling. The dialog sets x/y/width (combo x, combo y + 21px, combo
-/// width) and two-way binds `values`/`open`/`highlighted-index`/`text`/
+/// width); near the dialog's bottom edge the panel flips above the
+/// combo / clamps its height instead of painting past the edge
+/// (see `viewport-height`). It two-way binds
+/// `values`/`open`/`highlighted-index`/`text`/
 /// `current-index` to the owning combo, typically under
 /// `if combo.open : ComboPopup { ... }` (destroying it on close matches
 /// the internal dropdown's `if root.open` semantics).
@@ -2013,19 +2041,27 @@ export component ComboPopup inherits Rectangle {
     in-out property <int> current-index: -1;
     // Same cap as EditableCombo's `dropdown-max-height`.
     in property <length> dd-max-height: 200px;
+    // Same host-window client height as EditableCombo's
+    // `viewport-height` (EditDialogBase default).
+    in property <length> viewport-height: 375px;
 
-    height: min(root.dd-max-height, max(0, root.values.length) * 22px);
+    private property <length> dd-desired-height:
+        min(root.dd-max-height, max(0, root.values.length) * 22px);
+    // root.y is the combo's bottom edge (dialog sets combo y + 21px).
+    // Flip above the combo when the list does not fit below and
+    // above is roomier; clamp the height to the roomier side either
+    // way so no row paints past the dialog edge (lowest combo:
+    // 188px below / 166px above for a 200px list).
+    private property <length> dd-space-below: root.viewport-height - root.y;
+    private property <length> dd-space-above: root.y - 21px;
+    private property <bool> dd-flip:
+        root.dd-desired-height > root.dd-space-below
+        && root.dd-space-above > root.dd-space-below;
+    height: max(0px, min(root.dd-desired-height,
+        max(root.dd-space-below, root.dd-space-above)));
     private property <bool> dd-overflow:
         max(0, root.values.length) * 22px > root.height;
     private property <length> dd-scroll-w: root.dd-overflow ? 17px : 0px;
-    // Screen-reader list semantics for the dropdown rows below.
-    accessible-role: list;
-    accessible-label: root.field-label;
-    accessible-item-count: root.values.length;
-    background: root.high-contrast ? root.hc-window : #ffffff;
-    // the desktop UI dropdown list border (~#7a7a7a).
-    border-width: 1px;
-    border-color: root.high-contrast ? root.hc-border : #7a7a7a;
 
     // Same as EditableCombo: opening highlights the current item.
     // Bound to the same underlying props as the combo's own handler via
@@ -2060,73 +2096,91 @@ export component ComboPopup inherits Rectangle {
         }
     }
 
-    Flickable {
+    // The visible panel: below the combo normally, flipped above
+    // it near the dialog bottom (root stays anchored at the
+    // combo bottom edge the dialog set).
+    panel := Rectangle {
+        x: 0px;
+        y: root.dd-flip ? -(21px + root.height) : 0px;
         width: 100%;
         height: 100%;
-        content-height: max(0, root.values.length) * 22px;
-        content-y <=> root.dd-viewport-y;
+        // Screen-reader list semantics for the dropdown rows below.
+        accessible-role: list;
+        accessible-label: root.field-label;
+        accessible-item-count: root.values.length;
+        background: root.high-contrast ? root.hc-window : #ffffff;
+        // the desktop UI dropdown list border (~#7a7a7a).
+        border-width: 1px;
+        border-color: root.high-contrast ? root.hc-border : #7a7a7a;
 
-        for item[i] in root.values : Rectangle {
-            x: 0px;
-            y: i * 22px;
-            width: parent.width - root.dd-scroll-w;
-            height: 22px;
-            accessible-role: list-item;
-            accessible-label: item;
-            accessible-item-index: i;
-            accessible-item-count: root.values.length;
-            accessible-item-selectable: true;
-            accessible-item-selected: i == root.current-index;
-            accessible-action-default => {
-                root.text = item;
-                root.current-index = i;
-                root.open = false;
-                root.activated(item);
-            }
-            background: (item-touch.has-hover || i == root.highlighted-index)
-                ? root.high-contrast ? root.hc-highlight : #316ac5 : transparent;
+        Flickable {
+            width: 100%;
+            height: 100%;
+            content-height: max(0, root.values.length) * 22px;
+            content-y <=> root.dd-viewport-y;
 
-            Text {
-                x: 6px;
-                y: (parent.height - self.height) / 2;
-                width: parent.width - 12px;
-                text: item;
-                color: (item-touch.has-hover || i == root.highlighted-index)
-                    ? root.high-contrast ? root.hc-highlight-text : #ffffff : root.high-contrast ? root.hc-window-text : #000000;
-                font-size: 11px;
-                overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
-            }
-
-            item-touch := TouchArea {
-                // the desktop UI moves the keyboard highlight under the
-                // pointer so Enter commits the hovered row.
-                pointer-event(ev) => {
-                    if (ev.kind == PointerEventKind.move) {
-                        root.highlighted-index = i;
-                    }
-                }
-                clicked => {
+            for item[i] in root.values : Rectangle {
+                x: 0px;
+                y: i * 22px;
+                width: parent.width - root.dd-scroll-w;
+                height: 22px;
+                accessible-role: list-item;
+                accessible-label: item;
+                accessible-item-index: i;
+                accessible-item-count: root.values.length;
+                accessible-item-selectable: true;
+                accessible-item-selected: i == root.current-index;
+                accessible-action-default => {
                     root.text = item;
                     root.current-index = i;
                     root.open = false;
                     root.activated(item);
                 }
+                background: (item-touch.has-hover || i == root.highlighted-index)
+                    ? root.high-contrast ? root.hc-highlight : #316ac5 : transparent;
+
+                Text {
+                    x: 6px;
+                    y: (parent.height - self.height) / 2;
+                    width: parent.width - 12px;
+                    text: item;
+                    color: (item-touch.has-hover || i == root.highlighted-index)
+                        ? root.high-contrast ? root.hc-highlight-text : #ffffff : root.high-contrast ? root.hc-window-text : #000000;
+                    font-size: 11px;
+                    overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
+                }
+
+                item-touch := TouchArea {
+                    // the desktop UI moves the keyboard highlight under the
+                    // pointer so Enter commits the hovered row.
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.move) {
+                            root.highlighted-index = i;
+                        }
+                    }
+                    clicked => {
+                        root.text = item;
+                        root.current-index = i;
+                        root.open = false;
+                        root.activated(item);
+                    }
+                }
             }
         }
-    }
 
-    if root.dd-overflow : ComboScrollBar {
-        x: parent.width - 17px;
-        y: 0px;
-        height: parent.height;
-        high-contrast: root.high-contrast;
-        hc-face: root.hc-face;
-        hc-window-text: root.hc-window-text;
-        hc-highlight: root.hc-highlight;
-        hc-border: root.hc-border;
-        field-label: root.field-label;
-        content-h: max(0, root.values.length) * 22px;
-        viewport-y <=> root.dd-viewport-y;
+        if root.dd-overflow : ComboScrollBar {
+            x: parent.width - 17px;
+            y: 0px;
+            height: parent.height;
+            high-contrast: root.high-contrast;
+            hc-face: root.hc-face;
+            hc-window-text: root.hc-window-text;
+            hc-highlight: root.hc-highlight;
+            hc-border: root.hc-border;
+            field-label: root.field-label;
+            content-h: max(0, root.values.length) * 22px;
+            viewport-y <=> root.dd-viewport-y;
+        }
     }
 
     callback activated(string);

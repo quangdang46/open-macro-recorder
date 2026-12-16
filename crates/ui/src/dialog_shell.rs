@@ -7712,6 +7712,63 @@ mod tests {
         );
     }
 
+    /// Combo dropdown flip/clamp audit: the in-window list always
+    /// opened below the field at its full capped height, so the
+    /// lowest edit-dialog combos (popup top 185/187px in the 375px
+    /// client, 200px cap) painted their last rows past the dialog's
+    /// bottom edge — unclickable, scrollbar thumb clipped. A native
+    /// dropdown is top-level and flips above the field near the
+    /// screen bottom; both dropdown forms now flip when above is
+    /// roomier and clamp the height to the roomier side either way
+    /// (rows scroll), so the panel always stays inside the host
+    /// window (`viewport-height`, EditDialogBase's client height).
+    #[test]
+    fn combo_dropdown_flips_or_clamps_inside_dialog() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let base = std::fs::read_to_string(dir.join("ui/edit_dialog_base.slint")).unwrap();
+
+        // Both forms know the host client height and derive the
+        // room below/above the field from their anchored position.
+        assert_eq!(
+            base.matches("in property <length> viewport-height: 375px;")
+                .count(),
+            2,
+            "EditableCombo and ComboPopup both need the host height"
+        );
+        assert!(
+            base.contains(
+                "root.viewport-height - (root.y + root.height)"
+            ) && base.contains("root.viewport-height - root.y")
+                && base.contains("private property <length> dd-space-above: root.y - 21px;"),
+            "space below/above must come from the anchored combo position"
+        );
+        // Flip only when the list does not fit below and above is
+        // roomier; height clamps to the roomier side in both forms.
+        assert_eq!(
+            base.matches(
+                "root.dd-desired-height > root.dd-space-below\n        && root.dd-space-above > root.dd-space-below;"
+            )
+            .count(),
+            2,
+            "flip condition must exist in both dropdown forms"
+        );
+        assert!(
+            base.contains(
+                "max(0px, min(root.dd-desired-height,\n            max(root.dd-space-below, root.dd-space-above)))"
+            ) && base.contains(
+                "height: max(0px, min(root.dd-desired-height,\n        max(root.dd-space-below, root.dd-space-above)));"
+            ),
+            "dropdown height must clamp to the roomier side"
+        );
+        // Panel placement: internal list above the field, external
+        // panel above the combo (root stays at the combo bottom).
+        assert!(
+            base.contains("y: root.dd-flip ? -root.dd-height : parent.height;")
+                && base.contains("y: root.dd-flip ? -(21px + root.height) : 0px;"),
+            "flipped dropdown must render above the field"
+        );
+    }
+
     /// Menu checkable audit (residual of the main-surface batch):
     /// toggle rows exposed `accessible-checkable` only while checked,
     /// because the menu model could not distinguish a toggle row from
