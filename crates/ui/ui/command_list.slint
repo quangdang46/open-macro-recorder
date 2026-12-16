@@ -944,6 +944,21 @@ export component CommandList inherits Rectangle {
         y: root.header-h;
         width: root.scroll-w;
         height: root.view-h;
+        // Screen-reader scroll position: Slint has no scrollbar
+        // role, so slider semantics (WinTrackBar pattern) — percent
+        // scrolled, increment/decrement = one arrow line-scroll.
+        accessible-role: slider;
+        accessible-label: "Commands scroll position";
+        accessible-value: (root.max-scroll > 0px
+            ? Math.round(-flick.content-y / root.max-scroll * 100) : 0)
+            .to-string-unlocalized();
+        accessible-value-minimum: 0;
+        accessible-value-maximum: 100;
+        accessible-value-step: root.max-scroll > 0px
+            ? root.row-h / root.max-scroll * 100 : 0;
+        accessible-enabled: root.scroll-enabled;
+        accessible-action-increment => { if (root.scroll-enabled) { flick.content-y = max(flick.content-y - root.row-h, -root.max-scroll); } }
+        accessible-action-decrement => { if (root.scroll-enabled) { flick.content-y = min(flick.content-y + root.row-h, 0px); } }
         // Reference 0.1.0 themed scrollbar: 1px #a4a4a4 side borders around
         // a #fefefe (254) track — no gray #f0f0f0 wash.
         background: root.high-contrast ? root.hc-face : #fefefe;
