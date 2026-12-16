@@ -609,7 +609,64 @@ pub fn register_all() {
 
 #[cfg(test)]
 mod tests {
-    use super::key_code_strict;
+    use super::{key_code_strict, parse_mouse};
+    use crate::command::MacroCommand;
+    use crate::primitives::{CoordinatesMode, MouseEventCodes};
+
+    #[test]
+    fn parse_mouse_boundary_values_round_trip() {
+        // i32 extremes survive parse + serialize verbatim on every
+        // numeric field (coords, wheel delta, randomize).
+        let m = parse_mouse(&[
+            "Mouse",
+            "-2147483648",
+            "2147483647",
+            "Wheel",
+            "-2147483648",
+            "1",
+            "-5",
+        ])
+        .unwrap();
+        assert_eq!(m.mouse_x, i32::MIN);
+        assert_eq!(m.mouse_y, i32::MAX);
+        assert_eq!(m.mouse_event_code, MouseEventCodes::Wheel);
+        assert_eq!(m.wheel_delta, i32::MIN);
+        assert!(m.use_current_position_ignore_xy);
+        assert_eq!(m.randomize_coordinates_by, -5);
+        assert_eq!(
+            m.to_line(),
+            "Mouse : -2147483648 : 2147483647 : Wheel : -2147483648 : 1 : -5"
+        );
+
+        // One past the i32 range is an int.Parse error, not a clamp.
+        assert!(parse_mouse(&["Mouse", "2147483648", "0", "Click"]).is_err());
+        assert!(parse_mouse(&["Mouse", "0", "-2147483649", "Click"]).is_err());
+        assert!(parse_mouse(&["Mouse", "0", "0", "Wheel", "2147483648"]).is_err());
+    }
+
+    #[test]
+    fn parse_mouse_optional_field_boundaries() {
+        // Wheel REQUIRES its delta field; HorizontalWheel defaults to 0
+        // without one (older short lines); other events ignore a
+        // present delta entirely and keep 0.
+        assert!(parse_mouse(&["Mouse", "1", "2", "Wheel"]).is_err());
+        let h = parse_mouse(&["Mouse", "1", "2", "HorizontalWheel"]).unwrap();
+        assert_eq!(h.wheel_delta, 0);
+        let c = parse_mouse(&["Mouse", "1", "2", "Click", "7"]).unwrap();
+        assert_eq!(c.wheel_delta, 0);
+
+        // useCurXY is the exact string "1" — "01"/"true" are false —
+        // and a missing randCoords defaults to 0.
+        let m = parse_mouse(&["Mouse", "C-10", "C20", "Move", "0", "01"]).unwrap();
+        assert_eq!(
+            m.coordinates_mode,
+            CoordinatesMode::RelativeToCurrentMousePosition
+        );
+        assert!(!m.use_current_position_ignore_xy);
+        assert_eq!(m.randomize_coordinates_by, 0);
+        let m = parse_mouse(&["Mouse", "1", "2", "Move", "0", "true"]).unwrap();
+        assert!(!m.use_current_position_ignore_xy);
+    }
 
     /// `KeyboardCommand.GetCodeByKey` boundary pins (audit w4 §4.8 / T9).
     /// The C# does `key.IndexOf("KeyCode") > -1` (culture-sensitive

@@ -1890,6 +1890,190 @@ mod tests {
     }
 
     #[test]
+    fn mouse_boundary_wheel_delta_overflow_wraps() {
+        // `wheelDelta * 120` is unchecked C# int math: i32::MAX * 120
+        // wraps to -120 and i32::MIN * 120 wraps to 0 — no panic, and
+        // the sign flip is the specified behaviour, not a clamp.
+        let commands = Vec::new();
+        let settings = Settings::default();
+        for (code, delta, sent) in [
+            (MouseEventCodes::Wheel, i32::MAX, -120),
+            (MouseEventCodes::Wheel, i32::MIN, 0),
+            (MouseEventCodes::HorizontalWheel, i32::MAX, -120),
+            (MouseEventCodes::HorizontalWheel, -1, -120),
+        ] {
+            let host = mock_host();
+            let mut playback = mock_playback();
+            let mut m = MouseCommand {
+                mouse_event_code: code,
+                wheel_delta: delta,
+                use_current_position_ignore_xy: true,
+                ..Default::default()
+            };
+            run(&mut m, 0, &commands, &host, &mut playback, &settings);
+            assert_eq!(
+                *host.events.lock().unwrap(),
+                vec![format!("mouse:{}:{sent}", code.name())],
+                "delta {delta}"
+            );
+        }
+    }
+
+    #[test]
+    fn mouse_boundary_coordinate_offsets_wrap() {
+        let commands = Vec::new();
+        let settings = Settings::default();
+
+        // Absolute negative coords (monitor left/above primary) pass
+        // through untouched.
+        let host = mock_host();
+        let mut playback = mock_playback();
+        let mut m = MouseCommand {
+            mouse_x: -1920,
+            mouse_y: -1080,
+            mouse_event_code: MouseEventCodes::Move,
+            ..Default::default()
+        };
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(*host.cursor.lock().unwrap(), Some((-1920, -1080)));
+
+        // C mode: cursor + offset wraps unchecked like C# int addition.
+        let host = mock_host();
+        *host.cursor.lock().unwrap() = Some((i32::MAX, i32::MIN));
+        let mut m = MouseCommand {
+            mouse_x: 1,
+            mouse_y: -1,
+            mouse_event_code: MouseEventCodes::Move,
+            coordinates_mode: CoordinatesMode::RelativeToCurrentMousePosition,
+            ..Default::default()
+        };
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(*host.cursor.lock().unwrap(), Some((i32::MIN, i32::MAX)));
+
+        // C mode with no readable cursor position falls back to (0, 0)
+        // as the anchor instead of skipping the move.
+        let host = mock_host();
+        let mut m = MouseCommand {
+            mouse_x: -5,
+            mouse_y: 7,
+            mouse_event_code: MouseEventCodes::Move,
+            coordinates_mode: CoordinatesMode::RelativeToCurrentMousePosition,
+            ..Default::default()
+        };
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(*host.cursor.lock().unwrap(), Some((-5, 7)));
+
+        // R mode with no foreground window moves absolutely (the
+        // GetWindowRect-failure no-move arm needs the strict tri-state,
+        // which this mock collapses to "no window").
+        let host = mock_host();
+        let mut m = MouseCommand {
+            mouse_x: 10,
+            mouse_y: 20,
+            mouse_event_code: MouseEventCodes::Move,
+            coordinates_mode: CoordinatesMode::RelativeToForegroundWnd,
+            ..Default::default()
+        };
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(*host.cursor.lock().unwrap(), Some((10, 20)));
+
+        // R mode: rect origin + offset wraps unchecked.
+        let mut host = mock_host();
+        host.fg_rect = Some(Rect::new(i32::MAX - 10, i32::MIN + 10, 0, 0));
+        let mut m = MouseCommand {
+            mouse_x: 20,
+            mouse_y: -20,
+            mouse_event_code: MouseEventCodes::Move,
+            coordinates_mode: CoordinatesMode::RelativeToForegroundWnd,
+            ..Default::default()
+        };
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(
+            *host.cursor.lock().unwrap(),
+            Some((
+                (i32::MAX - 10).wrapping_add(20),
+                (i32::MIN + 10).wrapping_add(-20)
+            ))
+        );
+    }
+
+    #[test]
+    fn mouse_boundary_middle_other_and_use_current() {
+        let commands = Vec::new();
+        let settings = Settings::default();
+        let host = mock_host();
+        let mut playback = mock_playback();
+
+        // Middle down/up dispatch verbatim (drag with the wheel button).
+        for code in [
+            MouseEventCodes::MiddleButtonDown,
+            MouseEventCodes::MiddleButtonUp,
+        ] {
+            let mut m = MouseCommand {
+                mouse_event_code: code,
+                use_current_position_ignore_xy: true,
+                ..Default::default()
+            };
+            run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        }
+        // Recorded side buttons (WM_XBUTTONDOWN 523) position the cursor
+        // but inject nothing — inert exactly like the reference, whose
+        // MouseEventCodes has no XButton member.
+        let mut m = MouseCommand {
+            mouse_x: 3,
+            mouse_y: 4,
+            mouse_event_code: MouseEventCodes::Other(523),
+            ..Default::default()
+        };
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec![
+                "mouse:MiddleButtonDown:0",
+                "mouse:MiddleButtonUp:0",
+                "cursor:3,4"
+            ]
+        );
+
+        // use-current skips positioning entirely, including the
+        // randomize step — a stale out-of-range randomize value left in
+        // the dialog must not panic a click-at-cursor command.
+        let host = mock_host();
+        let mut m = MouseCommand {
+            mouse_x: 100,
+            mouse_y: 100,
+            mouse_event_code: MouseEventCodes::Move,
+            use_current_position_ignore_xy: true,
+            randomize_coordinates_by: 1 << 30,
+            ..Default::default()
+        };
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert!(host.events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mouse_boundary_shift_coordinates() {
+        // Bulk-edit coordinate shift: C-mode (offset) commands are
+        // skipped, absolute/R commands shift with unchecked wrap.
+        let mut c = MouseCommand {
+            mouse_x: 10,
+            mouse_y: 20,
+            coordinates_mode: CoordinatesMode::RelativeToCurrentMousePosition,
+            ..Default::default()
+        };
+        c.shift_coordinates(5, -5);
+        assert_eq!((c.mouse_x, c.mouse_y), (10, 20));
+
+        let mut a = MouseCommand {
+            mouse_x: i32::MAX,
+            mouse_y: i32::MIN,
+            ..Default::default()
+        };
+        a.shift_coordinates(1, -1);
+        assert_eq!((a.mouse_x, a.mouse_y), (i32::MIN, i32::MAX));
+    }
+
+    #[test]
     fn keyboard_events() {
         let commands = Vec::new();
         let host = mock_host();
