@@ -76,8 +76,11 @@ pub enum RunCSharpOutcome {
     /// killed.
     Stopped,
     /// The script ran but `Main` exited non-zero (or was killed by a
-    /// signal, reported as `-1`).
-    NonZeroExit(i32),
+    /// signal, reported as `-1`). The string is the tail of the
+    /// script's stderr (the unhandled-exception report, when there
+    /// is one) — in the GUI there is no console, so inherited stderr
+    /// alone would leave the user with a bare exit code.
+    NonZeroExit(i32, String),
     /// An infrastructure failure (temp dir, spawning, …) with a
     /// human-readable message for the `ShowMessage` channel.
     Error(String),
@@ -707,6 +710,33 @@ fn probe_dotnet_list(
     }
 }
 
+/// Condense a crashed script's stderr for the `ShowMessage` channel:
+/// start at the `Unhandled exception.` line when present (earlier
+/// stderr is the script's own logging), keep at most 6 lines /
+/// 1000 chars so a spewing script cannot flood the message dialog.
+fn crash_detail(stderr_text: &str) -> String {
+    let start = stderr_text
+        .find("Unhandled exception")
+        .map(|i| stderr_text[..i].rfind('\n').map(|n| n + 1).unwrap_or(0))
+        .unwrap_or(0);
+    let mut detail = String::new();
+    for line in stderr_text[start..].lines().take(6) {
+        if !detail.is_empty() {
+            detail.push('\n');
+        }
+        detail.push_str(line.trim_end());
+        if detail.len() >= 1000 {
+            break;
+        }
+    }
+    let mut cap = detail.len().min(1000);
+    while cap > 0 && !detail.is_char_boundary(cap) {
+        cap -= 1;
+    }
+    detail.truncate(cap);
+    detail.trim().to_string()
+}
+
 /// Execute one `RUN CSHARP` payload. See the module docs for the design.
 pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome {
     // Stop may have landed between the engine's command-boundary check
@@ -842,18 +872,59 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
         run.env("DOTNET_ROLL_FORWARD", "LatestMajor");
     }
     run.current_dir(&dir);
+    // Stderr is piped (stdout stays inherited): a drain thread tees
+    // it live to our own stderr — terminal users see exactly what
+    // they saw with full inheritance — and keeps a bounded tail so
+    // a crash can report the unhandled exception through
+    // `ShowMessage` instead of a bare exit code (the GUI has no
+    // console; the exception text was simply lost there). The tail
+    // is capped so a spewing script cannot grow memory unbounded.
+    run.stderr(Stdio::piped());
     let mut child = match spawn_dotnet(&mut run, Some(dir.clone())) {
         Ok(c) => c,
         Err(_) => return RunCSharpOutcome::DotnetMissing,
     };
     let run_pid = child.id();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    if let Some(mut stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            const TAIL_CAP: usize = 64 * 1024;
+            let mut tail: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let _ = std::io::stderr().write_all(&chunk[..n]);
+                        tail.extend_from_slice(&chunk[..n]);
+                        if tail.len() > TAIL_CAP {
+                            let excess = tail.len() - TAIL_CAP;
+                            tail.drain(..excess);
+                        }
+                    }
+                }
+            }
+            let _ = stderr_tx.send(tail);
+        });
+    }
     let run_outcome = wait_child(&mut child, is_stopped, None);
     clear_active_child(run_pid);
     match run_outcome {
         WaitOutcome::Stopped => RunCSharpOutcome::Stopped,
         WaitOutcome::TimedOut => RunCSharpOutcome::Stopped, // unreachable: no timeout set
         WaitOutcome::Finished(status) if status.success() => RunCSharpOutcome::Executed,
-        WaitOutcome::Finished(status) => RunCSharpOutcome::NonZeroExit(status.code().unwrap_or(-1)),
+        WaitOutcome::Finished(status) => {
+            // Bounded like the probe drain: a grandchild holding the
+            // pipe open must not wedge playback after the script died.
+            let tail = stderr_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_default();
+            RunCSharpOutcome::NonZeroExit(
+                status.code().unwrap_or(-1),
+                crash_detail(&String::from_utf8_lossy(&tail)),
+            )
+        }
     }
 }
 
@@ -1158,6 +1229,11 @@ case "$1" in
         echo $! >> "$STUB_MARKER"
         wait
         ;;
+      crash)
+        echo "Unhandled exception. System.InvalidOperationException: boom from script" >&2
+        echo "   at Program.Main() in Program.cs:line 5" >&2
+        exit 134
+        ;;
     esac
     echo "ran $1 rollforward=${DOTNET_ROLL_FORWARD:-}" >> "$STUB_MARKER"
     ;;
@@ -1242,6 +1318,22 @@ esac
             assert_eq!(
                 out,
                 RunCSharpOutcome::CompileError("Line 3: ; expected".to_string())
+            );
+        }
+
+        #[test]
+        fn stub_dotnet_crash_surfaces_stderr_exception() {
+            // A script that throws: dotnet prints the unhandled
+            // exception to stderr and exits non-zero. In the GUI
+            // there is no console, so inherited stderr is invisible
+            // and the user only saw "exited with code N" with no
+            // hint what threw. The outcome must carry the exception.
+            let _stub = StubDotnet::new("crash");
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            let debug = format!("{out:?}");
+            assert!(
+                debug.contains("InvalidOperationException") && debug.contains("boom from script"),
+                "crash outcome lost the stderr exception: {debug}"
             );
         }
 
