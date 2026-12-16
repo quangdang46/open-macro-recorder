@@ -323,6 +323,12 @@ export component MenuMidPanel inherits Rectangle {
     // (the desktop UI ToolStripDropDown behaviour).
     in property <length> vp-w: 100000px;
     in property <length> abs-left: 0px;
+    // Full content height (rows only, excluding the 1px top/bottom
+    // border) — the parent passes sub-h - 2. The clone Insert panel
+    // is 596px, taller than a minimum-height window's drop panel, so
+    // the parent clamps this panel's height and the rows scroll in a
+    // Flickable like MenuDropPanel (DOC-14b).
+    in property <length> content-h: 100px;
     // Layout y of the open-sub row, written by the row itself
     // when `open-sub` lands on it — the hoisted popup below
     // anchors here. Hoisting (vs nesting in the row) keeps the
@@ -342,15 +348,39 @@ export component MenuMidPanel inherits Rectangle {
 
     callback item-activated(string, int);
 
+    // Scrollable rows (see `content-h`): inset 1px so scrolled rows
+    // never paint over the border, same as MenuDropPanel. The leaf
+    // popup stays hoisted outside the Flickable (it would clip).
+    flick := Flickable {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        content-width: parent.width - 2px;
+        content-height: root.content-h;
+
     vl := VerticalLayout {
         width: 100%;
-        height: 100%;
+        height: root.content-h;
         spacing: 0px;
 
         for item[i] in root.items : row := Rectangle {
             visible: item.visible;
             height: item.sep ? 6px : 30px;
             width: 100%;
+            // Scroll-into-view for keyboard nav (same idiom as
+            // MenuDropPanel): reveal the highlighted row with the
+            // minimum scroll; no-op when the content fits.
+            property <bool> is-key-sel: root.key-sel == i;
+            changed is-key-sel => {
+                if (is-key-sel) {
+                    if (self.y < -flick.content-y) {
+                        flick.content-y = -self.y;
+                    } else if (self.y + self.height > -flick.content-y + flick.height) {
+                        flick.content-y = -(self.y + self.height - flick.height);
+                    }
+                }
+            }
             // Publish this row's y for the hoisted popup below
             // (same idiom as MenuDropPanel `sub-anchor-y`).
             property <bool> is-open-sub: root.open-sub == i;
@@ -518,6 +548,7 @@ export component MenuMidPanel inherits Rectangle {
 
         }
     }
+    }
 
     // Leaf popup — hoisted out of the row (see `sub-anchor-y`)
     // so it paints and hit-tests above later rows. `if`
@@ -546,7 +577,10 @@ export component MenuMidPanel inherits Rectangle {
             : root.abs-left + 1px - pop-w >= 0px ? 1px - pop-w
             : max(-root.abs-left, root.vp-w - pop-w - root.abs-left);
         x: pop-x;
-        y: root.sub-anchor-y;
+        // Clamp inside this panel: the IF leaf (374px) anchored
+        // ~402px down the clone Insert panel otherwise runs past
+        // the window bottom and its last rows are unreachable.
+        y: max(1px, min(1px + root.sub-anchor-y + flick.content-y, root.height - 1px - root.items[root.open-sub].sub-h * 1px));
         width: root.items[root.open-sub].sub-w * 1px;
         height: root.items[root.open-sub].sub-h * 1px;
         items: root.items[root.open-sub].children;
@@ -1035,7 +1069,10 @@ export component MenuDropPanel inherits Rectangle {
         x: pop-x;
         y: max(1px, min(1px + root.sub-anchor-y + flick.content-y, root.height - 1px - root.items[root.open-sub].sub-h * 1px));
         width: root.items[root.open-sub].sub-w * 1px;
-        height: root.items[root.open-sub].sub-h * 1px;
+        // Clamp to this panel (the clone Insert mid panel is 596px,
+        // taller than a minimum-height window); rows scroll inside.
+        height: min(root.items[root.open-sub].sub-h * 1px, root.height - 2px);
+        content-h: root.items[root.open-sub].sub-h * 1px - 2px;
         items: root.items[root.open-sub].children;
         abs-left: root.x + pop-x;
         vp-w: root.vp-w;

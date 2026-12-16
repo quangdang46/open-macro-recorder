@@ -7657,6 +7657,52 @@ mod tests {
     ///    left keyboard focus wherever it was, so arrows/Delete went
     ///    to the wrong control and the launcher's HideSelection paint
     ///    stayed hidden.
+    /// Tall Insert submenus must stay inside the window: the clone
+    /// Insert panel is 596px and its IF leaf 374px anchored ~402px
+    /// down, so at the preferred 698px window (and worse at the
+    /// 544px minimum) an unclamped leaf/sub popup ran past the
+    /// window bottom and its last rows were unreachable by mouse
+    /// and invisible to keyboard nav. The drop panel already
+    /// clamps + scrolls (DOC-14b); the mid/sub panels must do the
+    /// same and leaf popups must clamp their y inside the parent.
+    #[test]
+    fn insert_submenu_popups_clamp_and_scroll_inside_window() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let strip = std::fs::read_to_string(ui.join("menu_strip.slint")).unwrap();
+        assert!(
+            strip.contains(
+                "height: min(root.items[root.open-sub].sub-h * 1px, root.height - 2px);"
+            ) && strip.contains("content-h: root.items[root.open-sub].sub-h * 1px - 2px;"),
+            "MenuMidPanel height must clamp to the drop panel and scroll"
+        );
+        assert!(
+            strip
+                .matches(
+                    "y: max(1px, min(1px + root.sub-anchor-y + flick.content-y, \
+                     root.height - 1px - root.items[root.open-sub].sub-h * 1px));"
+                )
+                .count()
+                >= 2,
+            "MenuLeafPanel y must clamp inside the mid panel"
+        );
+        let ctx = std::fs::read_to_string(ui.join("context_menu.slint")).unwrap();
+        assert!(
+            ctx.contains(
+                "height: min(root.items[root.open-sub].submenu-height * 1px, root.vp-h - 2px);"
+            ) && ctx.contains(
+                "content-h: root.items[root.open-sub].submenu-height * 1px - 2px;"
+            ),
+            "ContextMenuSubPanel height must clamp to the overlay and scroll"
+        );
+        assert!(
+            ctx.contains(
+                "y: max(1px, min(1px + root.sub-anchor-y + flick.content-y, \
+                 root.height - 1px - root.items[root.open-sub].submenu-height * 1px));"
+            ),
+            "ContextMenuLeafPanel y must clamp inside the sub panel"
+        );
+    }
+
     #[test]
     fn right_click_context_menu_and_any_button_focus_parity() {
         let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
