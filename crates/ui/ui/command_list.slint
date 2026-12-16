@@ -30,8 +30,9 @@
 //
 // .mcr file drop from the OS file manager is handled at the WINDOW
 // level in Rust (`file_drop.rs`: Windows DragAcceptFiles/WM_DROPFILES
-// subclass, dirty-gated open; macOS/Linux delivery and text/URL drops
-// are documented residuals there). The reference only sets AllowDrop
+// subclass, Linux/X11 + macOS via the winit event filter, dirty-gated
+// open; Wayland-native and text/URL drops are documented residuals
+// there). The reference only sets AllowDrop
 // on the ListView for its internal ItemDrag — there is no form-level
 // file drop anywhere in the reference source, so this is a deliberate
 // usability addition, not parity behaviour.

@@ -68,6 +68,11 @@ memchr = "2"
 # (FormBorderStyle.None/TopMost/ShowInTaskbar=false — internal design notes F4).
 slint = { version = "1", features = [
     "raw-window-handle-06",
+    # `Window::on_winit_window_event` filter so OS file drops reach
+    # `file_drop.rs` on Linux/X11 and macOS: winit 0.30 emits
+    # `WindowEvent::DroppedFile` there (XDND / NSDraggingDestination),
+    # but the Slint winit backend itself discards those events.
+    "unstable-winit-030",
     # Runtime font registration for "Segoe UI" (toolbar RECORD/PLAY
     # labels) — the face ships with Windows but not macOS; we probe
     # local font dirs (incl. Wine prefixes) and register what we find.

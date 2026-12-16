@@ -25,14 +25,26 @@
 //!   drops still land when the app runs elevated and Explorer does not
 //!   (UIPI would otherwise swallow them silently — exactly the
 //!   restart-as-admin case this app supports).
+//! - Linux/X11 + macOS delivery: winit 0.30 already implements the OS
+//!   side (XDND with `text/uri-list` parsing on X11,
+//!   `NSDraggingDestination` + `registerForDraggedTypes` on macOS) and
+//!   emits one `WindowEvent::DroppedFile` per path, but the Slint 1.18
+//!   winit backend discards those events in its dispatch match. The
+//!   `unstable-winit-030` `on_winit_window_event` filter runs before
+//!   that match, so non-Windows builds queue each dropped path from
+//!   the filter instead. Windows keeps `WM_DROPFILES` only — arming
+//!   the filter there too would deliver every drop twice (winit has
+//!   its own Windows drop handler).
 //!
-//! Residuals (documented, not faked): macOS/Linux delivery needs
-//! platform work Slint/winit does not provide (NSView
-//! `registerForDraggedTypes` subclassing / XDND + Wayland data-device),
-//! and text/URL drops (including into text fields) need an OLE
-//! `IDropTarget` on Windows rather than `WM_DROPFILES`, which only
-//! carries files. The planning logic is platform-independent so those
-//! deliveries can plug into the same queue when they land.
+//! Residuals (documented, not faked): Wayland-native sessions get no
+//! delivery — winit 0.30.13's Wayland backend has no data-device
+//! drag-and-drop at all (it never emits `DroppedFile`), so a drop
+//! there still does nothing; XWayland windows go through XDND above.
+//! Text/URL drops (including into text fields) are likewise not
+//! delivered anywhere: winit's events carry files only, and Windows
+//! would need an OLE `IDropTarget` rather than `WM_DROPFILES`. The
+//! planning logic is platform-independent so those deliveries can
+//! plug into the same queue when they land.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -45,10 +57,42 @@ pub fn new_drop_queue() -> DropQueue {
     Arc::new(Mutex::new(Vec::new()))
 }
 
-/// Take every queued drop batch (oldest first).
+/// Bound one gesture / the queue so a pathological drop cannot queue
+/// unbounded work for the tick. Excess is dropped at the OS boundary;
+/// 256 files is far past any real macro drop.
+const MAX_PATHS_PER_DROP: usize = 256;
+#[cfg(windows)]
+const MAX_QUEUED_BATCHES: usize = 16;
+
+/// Queue one dropped path as its own batch (the winit delivery shape:
+/// one `DroppedFile` event per path, no end-of-gesture signal).
+/// Bounded by total queued paths, not batch count, so a large
+/// multi-file drop is not truncated at `MAX_QUEUED_BATCHES` files.
+#[cfg(not(windows))]
+fn queue_dropped_path(queue: &DropQueue, path: PathBuf) {
+    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+    if q.iter().map(Vec::len).sum::<usize>() < MAX_PATHS_PER_DROP {
+        q.push(vec![path]);
+    }
+}
+
+/// Take every queued drop batch (oldest first), coalesced into ONE
+/// batch. The winit delivery queues one batch per path with no
+/// gesture boundary, and the shell tick drains every ~50 ms, so
+/// everything queued between ticks is one gesture in practice (two
+/// human drops cannot land inside one tick). Coalescing is also the
+/// safer main-window semantics if that ever raced: the first macro
+/// opens and the rest are named in a notice, instead of a second
+/// batch silently opening over the first.
 pub fn drain_drops(queue: &DropQueue) -> Vec<Vec<PathBuf>> {
     let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-    std::mem::take(&mut *q)
+    let batches = std::mem::take(&mut *q);
+    let paths: Vec<PathBuf> = batches.into_iter().flatten().collect();
+    if paths.is_empty() {
+        Vec::new()
+    } else {
+        vec![paths]
+    }
 }
 
 /// True for a `.mcr` file name, extension compared case-insensitively
@@ -197,11 +241,9 @@ pub fn notices_text(notices: &[String]) -> String {
 }
 
 /// Try to arm OS file-drop delivery on `window`, queueing batches into
-/// `queue`. Returns `true` when no further attempts are needed
-/// (installed, already installed, or a platform with no delivery yet —
-/// see the module residual note); `false` while the native window does
-/// not exist yet, so the shell tick can retry like the strip chrome.
-/// Idempotent: the tick may call this every frame.
+/// `queue`. Returns `true` when armed; `false` while the native
+/// window does not exist yet, so the shell tick can retry like the
+/// strip chrome. Idempotent: the tick may call this every frame.
 pub fn try_install_file_drop(window: &slint::Window, queue: &DropQueue) -> bool {
     #[cfg(windows)]
     {
@@ -209,14 +251,47 @@ pub fn try_install_file_drop(window: &slint::Window, queue: &DropQueue) -> bool 
     }
     #[cfg(not(windows))]
     {
-        let _ = (window, queue);
+        use slint::winit_030::{EventResult, WinitWindowAccessor};
+        if !window.has_winit_window() {
+            // Native window not created yet (or a non-winit backend,
+            // which has no drop delivery — retrying each tick is a
+            // cheap flag check and self-heals if the window appears).
+            return false;
+        }
+        // The backend has ONE event-filter slot per window; this
+        // module owns it (nothing else in the app registers one).
+        // Re-registering every tick replaces the filter with an
+        // equivalent stateless closure over the same queue, which is
+        // harmless and also re-arms after window recreation. Every
+        // event propagates: Slint ignores `DroppedFile` itself, and
+        // swallowing anything else would break input handling.
+        let queue = queue.clone();
+        window.on_winit_window_event(move |_window, event| {
+            if let Some(path) = dropped_path_from_event(event) {
+                queue_dropped_path(&queue, path);
+            }
+            EventResult::Propagate
+        });
         true
+    }
+}
+
+/// The dropped path carried by a winit window event, if any.
+/// `HoveredFile`/`HoveredFileCancelled` deliberately map to `None`:
+/// there is no hover affordance to drive, and acting before the drop
+/// lands would open files the user may still drag away.
+#[cfg(not(windows))]
+fn dropped_path_from_event(event: &slint::winit_030::winit::event::WindowEvent) -> Option<PathBuf> {
+    use slint::winit_030::winit::event::WindowEvent;
+    match event {
+        WindowEvent::DroppedFile(path) => Some(path.clone()),
+        _ => None,
     }
 }
 
 #[cfg(windows)]
 mod win {
-    use super::DropQueue;
+    use super::{DropQueue, MAX_PATHS_PER_DROP, MAX_QUEUED_BATCHES};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::collections::HashMap;
     use std::ffi::OsString;
@@ -234,11 +309,6 @@ mod win {
     /// alongside `WM_DROPFILES`/`WM_COPYDATA` for drops into an
     /// elevated window (Microsoft's documented trio).
     const WM_COPYGLOBALDATA: u32 = 0x0049;
-    /// Bound one gesture / the queue so a pathological drop cannot
-    /// queue unbounded work for the tick. Excess is dropped at the OS
-    /// boundary; 256 files is far past any real macro drop.
-    const MAX_PATHS_PER_DROP: u32 = 256;
-    const MAX_QUEUED_BATCHES: usize = 16;
 
     struct Subclass {
         prev_proc: isize,
@@ -363,8 +433,8 @@ mod win {
         // count, then each index for its length (excluding the NUL)
         // and contents, per DragQueryFileW's contract.
         unsafe {
-            let count =
-                DragQueryFileW(hdrop, 0xFFFF_FFFF, std::ptr::null_mut(), 0).min(MAX_PATHS_PER_DROP);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, std::ptr::null_mut(), 0)
+                .min(MAX_PATHS_PER_DROP as u32);
             for i in 0..count {
                 let len = DragQueryFileW(hdrop, i, std::ptr::null_mut(), 0);
                 if len == 0 {
@@ -529,7 +599,10 @@ mod tests {
     }
 
     #[test]
-    fn drop_queue_drains_in_order_and_empties() {
+    fn drop_queue_drains_coalesced_in_order_and_empties() {
+        // Per-path batches (winit delivery) and per-gesture batches
+        // (Windows) queued between ticks drain as ONE batch, order
+        // preserved, so a multi-file drop plans as one gesture.
         let queue = new_drop_queue();
         queue.lock().unwrap().push(vec![PathBuf::from("a.mcr")]);
         queue
@@ -537,8 +610,48 @@ mod tests {
             .unwrap()
             .push(vec![PathBuf::from("b.mcr"), PathBuf::from("c.txt")]);
         let drained = drain_drops(&queue);
-        assert_eq!(drained.len(), 2);
-        assert_eq!(drained[0], vec![PathBuf::from("a.mcr")]);
+        assert_eq!(
+            drained,
+            vec![vec![
+                PathBuf::from("a.mcr"),
+                PathBuf::from("b.mcr"),
+                PathBuf::from("c.txt")
+            ]]
+        );
         assert!(drain_drops(&queue).is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn winit_drop_events_queue_only_dropped_files() {
+        use slint::winit_030::winit::event::WindowEvent;
+        let dropped = WindowEvent::DroppedFile(PathBuf::from("/tmp/x.mcr"));
+        assert_eq!(
+            dropped_path_from_event(&dropped),
+            Some(PathBuf::from("/tmp/x.mcr"))
+        );
+        // Hover/cancel must never queue: the user may drag away.
+        let hovered = WindowEvent::HoveredFile(PathBuf::from("/tmp/x.mcr"));
+        assert_eq!(dropped_path_from_event(&hovered), None);
+        assert_eq!(
+            dropped_path_from_event(&WindowEvent::HoveredFileCancelled),
+            None
+        );
+        assert_eq!(dropped_path_from_event(&WindowEvent::CloseRequested), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn queued_drop_paths_are_bounded_by_total_not_batches() {
+        // A drop larger than the Windows batch bound still queues in
+        // full (per-path batches), up to the total-path bound.
+        let queue = new_drop_queue();
+        for i in 0..MAX_PATHS_PER_DROP + 10 {
+            queue_dropped_path(&queue, PathBuf::from(format!("f{i}.mcr")));
+        }
+        let drained = drain_drops(&queue);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].len(), MAX_PATHS_PER_DROP);
+        assert_eq!(drained[0][0], PathBuf::from("f0.mcr"));
     }
 }

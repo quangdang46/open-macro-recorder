@@ -1687,8 +1687,8 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     });
 
     // OS file drag-and-drop onto the main window (`file_drop`): the
-    // Windows subclass queues batches here; the shell tick arms the
-    // subclass (retrying until the native window exists) and drains.
+    // platform delivery queues batches here; the shell tick arms it
+    // (retrying until the native window exists) and drains.
     let drop_queue = ui::file_drop::new_drop_queue();
 
     // Shell tick: drain second-instance requests + playback UiRequests,
