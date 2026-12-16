@@ -102,6 +102,13 @@ export component ContextMenuLeafPanel inherits Rectangle {
     // the row under the pointer (and the highlight persists after the
     // pointer leaves, like the desktop UI `Selected`).
     in-out property <int> key-sel: -1;
+    // Full content height (rows only, excluding the 1px top/bottom
+    // border) — the parent passes submenu-height - 2. The IF leaf
+    // is 374px; in a body shorter than that the parent clamps this
+    // panel's height and the rows scroll in a Flickable like
+    // ContextMenuSubPanel, instead of the last rows running past
+    // the window bottom unreachable.
+    in property <length> content-h: 100px;
 
     private property <length> item-row-h: 30px;
     private property <length> sep-row-h: 6px;
@@ -117,14 +124,37 @@ export component ContextMenuLeafPanel inherits Rectangle {
 
     callback item-activated(string);
 
+    // Scrollable rows (see `content-h`): inset 1px so scrolled rows
+    // never paint over the border, same as ContextMenuSubPanel.
+    flick := Flickable {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        content-width: parent.width - 2px;
+        content-height: root.content-h;
+
     vl := VerticalLayout {
         width: 100%;
-        height: 100%;
+        height: root.content-h;
         spacing: 0px;
 
         for item[i] in root.items : row := Rectangle {
             height: item.separator ? sep-row-h : item-row-h;
             width: 100%;
+            // Scroll-into-view for keyboard nav (same idiom as
+            // ContextMenuSubPanel): reveal the highlighted row with
+            // the minimum scroll; no-op when the content fits.
+            property <bool> is-key-sel: root.key-sel == i;
+            changed is-key-sel => {
+                if (is-key-sel) {
+                    if (self.y < -flick.content-y) {
+                        flick.content-y = -self.y;
+                    } else if (self.y + self.height > -flick.content-y + flick.height) {
+                        flick.content-y = -(self.y + self.height - flick.height);
+                    }
+                }
+            }
 
             if item.separator : Rectangle {
                 // the desktop UI dropdown separators are inset under the
@@ -235,6 +265,7 @@ export component ContextMenuLeafPanel inherits Rectangle {
                 }
             }
         }
+    }
     }
 }
 
@@ -524,11 +555,12 @@ export component ContextMenuSubPanel inherits Rectangle {
         // Clamp inside this panel: the IF leaf (374px) anchored
         // ~402px down the clone Insert panel otherwise runs past
         // the window bottom and its last rows are unreachable.
-        y: max(1px, min(1px + root.sub-anchor-y + flick.content-y, root.height - 1px - root.items[root.open-sub].submenu-height * 1px));
+        y: max(1px, min(1px + root.sub-anchor-y + flick.content-y, root.height - 1px - min(root.items[root.open-sub].submenu-height * 1px, root.height - 2px)));
         // the desktop UI auto-sizes each dropdown to its widest item —
         // the designer `Size.Width` carried on `submenu-width`.
         width: root.items[root.open-sub].submenu-width * 1px;
-        height: root.items[root.open-sub].submenu-height * 1px;
+        height: min(root.items[root.open-sub].submenu-height * 1px, root.height - 2px);
+        content-h: root.items[root.open-sub].submenu-height * 1px - 2px;
         items: root.items[root.open-sub].children;
         key-sel <=> root.sel-leaf;
         item-activated(a) => { root.item-activated(a); }
