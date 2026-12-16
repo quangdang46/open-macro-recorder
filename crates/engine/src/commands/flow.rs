@@ -6,9 +6,50 @@
 
 use crate::command::{CommandContext, CommandKind, MacroCommand};
 
+/// The matching ENDREPEAT of the REPEAT at `repeat_index`, depth-counted
+/// like the EXIT LOOP scan. `None` for an unterminated REPEAT, whose body
+/// runs to the end of the list.
+pub(crate) fn matching_endrepeat(ctx: &CommandContext, repeat_index: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for i in (repeat_index + 1)..ctx.commands.len() {
+        match ctx.command_kind(i) {
+            Some(CommandKind::Repeat) => depth += 1,
+            Some(CommandKind::EndRepeat) => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Pop every active repeater whose loop the jump to `target` leaves:
+/// its matching ENDREPEAT sits at or before the landing index, so
+/// execution resumes outside that loop (crossing IF/REPEAT structure —
+/// the ELSE/ENDIF after the ENDREPEAT). Leaving the entry behind made
+/// `IF ITERATION` observe a dead loop and let a later stray ENDREPEAT
+/// iterate it, the same stale-repeater class GOTO out of a loop pops.
+/// An unterminated REPEAT runs to the end of the list, so a forward
+/// skip stays inside it and its entry is kept.
+fn pop_repeaters_crossed_by_skip(ctx: &mut CommandContext, target: usize) {
+    let mut i = 0;
+    while i < ctx.repeaters.len() {
+        let crossed = matching_endrepeat(ctx, ctx.repeaters[i].command_index)
+            .is_some_and(|end| end <= target);
+        if crossed {
+            ctx.repeaters.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// `ElseCommand.SkipToENDIF`: scan forward counting nested IFs; the ENDIF
 /// at depth 0 terminates the skip (its index is the jump target).
-pub(crate) fn skip_to_endif(ctx: &CommandContext) -> usize {
+pub(crate) fn skip_to_endif(ctx: &mut CommandContext) -> usize {
     let mut depth = 0usize;
     let mut i = ctx.index;
     while i < ctx.commands.len().saturating_sub(1) {
@@ -24,13 +65,14 @@ pub(crate) fn skip_to_endif(ctx: &CommandContext) -> usize {
             _ => {}
         }
     }
+    pop_repeaters_crossed_by_skip(ctx, i);
     i
 }
 
 /// `IfMacroCommand.SkipToELSEOrENDIF`: like `skip_to_endif` but stops at
 /// the first depth-0 ELSE or ENDIF. Nested ELSEs are ignored; only ENDIF
 /// decrements the depth.
-pub(crate) fn skip_to_else_or_endif(ctx: &CommandContext) -> usize {
+pub(crate) fn skip_to_else_or_endif(ctx: &mut CommandContext) -> usize {
     let mut depth = 0usize;
     let mut i = ctx.index;
     while i < ctx.commands.len().saturating_sub(1) {
@@ -49,6 +91,7 @@ pub(crate) fn skip_to_else_or_endif(ctx: &CommandContext) -> usize {
             _ => {}
         }
     }
+    pop_repeaters_crossed_by_skip(ctx, i);
     i
 }
 
@@ -210,27 +253,16 @@ impl MacroCommand for GotoCommand {
             if inside {
                 break;
             }
-            // Pop the repeater and reset its counter — the counter
-            // lives on the shared command object, so the reset hits
-            // every REMAINING entry pushed for the same REPEAT
-            // (emulated per-entry; see `RepeatCommand::process`).
+            // Pop the repeater — and every sibling entry pushed for
+            // the SAME REPEAT: they are one shared loop, and the jump
+            // leaves it entirely, so a surviving sibling would be a
+            // stale entry for `IF ITERATION` / a stray ENDREPEAT to
+            // observe (and would shield every outer loop below it
+            // from this same pop loop). Then keep checking the next
+            // distinct loop outwards.
             if let Some(popped) = ctx.repeaters.pop() {
-                for r in ctx.repeaters.iter_mut() {
-                    if r.command_index == popped.command_index {
-                        r.iteration = 0;
-                    }
-                }
-                // Entries pushed for the SAME REPEAT are one shared
-                // loop, not nested loops: popping one entry and
-                // resetting the shared counter is the whole exit, so
-                // stop instead of also popping its siblings.
-                if ctx
-                    .repeaters
-                    .last()
-                    .is_some_and(|r| r.command_index == popped.command_index)
-                {
-                    break;
-                }
+                ctx.repeaters
+                    .retain(|r| r.command_index != popped.command_index);
             }
         }
         Some(command_index)
@@ -300,17 +332,16 @@ impl MacroCommand for ExitLoopCommand {
                 if ctx.repeaters.is_empty() {
                     panic!("Stack empty.");
                 }
-                // C# pops the repeater and resets its counter on success;
-                // dropping it here is observably identical — EXCEPT the
-                // counter is shared per command in the specified, so remaining
-                // entries for the same REPEAT must see the reset.
-                if let Some(popped) = ctx.repeaters.pop() {
-                    for r in ctx.repeaters.iter_mut() {
-                        if r.command_index == popped.command_index {
-                            r.iteration = 0;
-                        }
-                    }
-                }
+                // Pop every repeater whose loop this jump leaves
+                // (matching ENDREPEAT at or before the landing row).
+                // Reached by GOTO into an inner body whose REPEAT
+                // never executed, the top entry is an OUTER loop
+                // whose ENDREPEAT is past the landing row — popping
+                // it would kill that loop while jumping only past
+                // the inner ENDREPEAT. An unterminated inner REPEAT
+                // shares the outer ENDREPEAT as its match, so both
+                // entries pop when the jump lands past it.
+                pop_repeaters_crossed_by_skip(ctx, i);
                 Some(i)
             }
             None => Some(ctx.commands.len() - 1),
@@ -370,6 +401,25 @@ pub struct EndRepeatCommand;
 impl MacroCommand for EndRepeatCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         let pos = ctx.repeaters.len().checked_sub(1)?;
+        // Only iterate the innermost repeater when THIS row is its
+        // matching ENDREPEAT. An extra ENDREPEAT (or one whose REPEAT
+        // row was jumped over, so no entry was pushed for it) closes
+        // no active loop: iterating whatever happens to be on top
+        // would prematurely advance/pop an OUTER loop and skip the
+        // rest of its body. A stray ENDREPEAT is a no-op, like the
+        // empty-stack case.
+        match matching_endrepeat(ctx, ctx.repeaters[pos].command_index) {
+            Some(end) if end == ctx.index => {}
+            Some(end) if end < ctx.index => {
+                // The innermost loop's ENDREPEAT is already behind
+                // us (crossing structure left the entry stale):
+                // drop it instead of iterating a dead loop.
+                let stale = ctx.repeaters[pos].command_index;
+                ctx.repeaters.retain(|r| r.command_index != stale);
+                return None;
+            }
+            _ => return None,
+        }
         let (jump, command_index, iteration) = {
             let state = &mut ctx.repeaters[pos];
             let again = state.iterate();
@@ -981,7 +1031,7 @@ mod tests {
             paused: AtomicBool::new(false),
         };
         let settings = Settings::default();
-        let cx = ctx(
+        let mut cx = ctx(
             0,
             &commands,
             &labels,
@@ -990,7 +1040,7 @@ mod tests {
             &mut playback,
             &settings,
         );
-        assert_eq!(skip_to_else_or_endif(&cx), 1);
+        assert_eq!(skip_to_else_or_endif(&mut cx), 1);
     }
 
     #[test]
@@ -1033,7 +1083,7 @@ mod tests {
             stopped: AtomicBool::new(false),
             paused: AtomicBool::new(false),
         };
-        let cx = ctx(
+        let mut cx = ctx(
             0,
             &commands,
             &labels,
@@ -1042,7 +1092,7 @@ mod tests {
             &mut playback,
             &settings,
         );
-        assert_eq!(skip_to_else_or_endif(&cx), 1);
+        assert_eq!(skip_to_else_or_endif(&mut cx), 1);
     }
 
     #[test]
@@ -1132,11 +1182,11 @@ mod tests {
     }
 
     #[test]
-    fn goto_pop_reset_hits_same_command_siblings() {
+    fn goto_out_pops_same_command_siblings() {
         // REPEAT@0 .. ENDOREPEAT@3 ; label "out"@5 outside -> pop. A
-        // second live entry for the same REPEAT keeps its slot but its
-        // counter must reset (`ResetInternalCounter` hits the shared
-        // command object).
+        // second live entry for the same REPEAT is the same shared
+        // loop the jump leaves, so it pops too instead of staying
+        // stale (and shielding outer loops from the pop loop).
         let commands = vec![
             cmd(CommandKind::Repeat),
             cmd(CommandKind::Other),
@@ -1177,16 +1227,15 @@ mod tests {
             &settings,
         );
         assert_eq!(c.process(&mut cx), Some(5));
-        assert_eq!(repeaters.len(), 1);
-        assert_eq!(repeaters[0].iteration, 0);
+        assert!(repeaters.is_empty());
     }
 
     #[test]
-    fn exit_loop_pop_reset_hits_same_command_siblings() {
+    fn exit_loop_pops_same_command_siblings() {
         // EXIT LOOP@0 scans: REPEAT@1 -> depth 1, ENDOREPEAT@3 ->
-        // depth 0, ENDOREPEAT@4 -> match. Pops the top entry and resets
-        // the shared counter; the remaining same-command entry must see
-        // iteration 0.
+        // depth 0, ENDOREPEAT@4 -> match. The jump lands past the
+        // loop's own ENDREPEAT@3, so both sibling entries for the
+        // exited REPEAT pop instead of one staying stale.
         let commands = vec![
             cmd(CommandKind::Other),
             cmd(CommandKind::Repeat),
@@ -1224,8 +1273,7 @@ mod tests {
             &settings,
         );
         assert_eq!(c.process(&mut cx), Some(4));
-        assert_eq!(repeaters.len(), 1);
-        assert_eq!(repeaters[0].iteration, 0);
+        assert!(repeaters.is_empty());
     }
 
     #[test]

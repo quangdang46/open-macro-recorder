@@ -25,7 +25,7 @@ use crate::screen_match::{
 /// condition holds, otherwise the absolute index of the matching
 /// ELSE/ENDIF — the engine adds 1, so an ELSE index resumes inside the
 /// else-branch and an ENDIF index resumes after the block.
-fn if_process(ok: bool, ctx: &CommandContext) -> Option<usize> {
+fn if_process(ok: bool, ctx: &mut CommandContext) -> Option<usize> {
     if ok {
         None
     } else {
