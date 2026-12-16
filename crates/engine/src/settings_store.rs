@@ -1808,7 +1808,10 @@ fn read_settings_document(path: &Path) -> SettingsDocument {
 /// - **unchanged** -> keep the file's CURRENT value verbatim, even when
 ///   it differs from ours — that difference means another process wrote
 ///   the key after we loaded, and C# would not have overwritten it
-///   either (we never called the setter). Known limitation shared with
+///   either (we never called the setter). Absence is kept absent too:
+///   a store/key deleted after our load (the user's reset-to-defaults)
+///   must not be resurrected from our stale in-memory copy by an
+///   unrelated save. Known limitation shared with
 ///   C#: if WE changed a key and another process changed it later, the
 ///   later write wins only until our next save of that same key.
 /// - **absent from `ours` but present in the snapshot** — a `Window*`
@@ -1832,10 +1835,16 @@ fn merge_settings_document(path: &Path, ours: &SettingsDocument) -> SettingsDocu
     match snapshot {
         Some(snapshot) => {
             for (key, value) in ours {
-                // Write when the value changed since our last load, or
-                // when the file simply lacks the key (e.g. first save
-                // after a foreign writer produced a partial document).
-                if snapshot.get(key) != Some(value) || !merged.contains_key(key) {
+                // Write only when the value changed since our last
+                // load. A key absent from the file stays absent when
+                // we did not change it: absence is meaningful — the
+                // user deleted the store (or the key) to reset to
+                // defaults, or a foreign writer produced a partial
+                // document whose missing keys reload as defaults
+                // anyway. Materializing our stale in-memory value
+                // here silently undid that reset on the next
+                // unrelated save (toolbar toggle, geometry on close).
+                if snapshot.get(key) != Some(value) {
                     merged.insert(key.clone(), value.clone());
                 }
             }
@@ -3355,6 +3364,48 @@ mod tests {
         assert_eq!(doc["AbortPlayKey"], serde_json::json!(999));
         assert_eq!(doc["HidePlayWnd"], serde_json::json!(true));
         let _ = fs::remove_file(&link);
+    }
+
+    /// Deleting `settings.json` (or individual keys) while the app is
+    /// running is how a user resets settings to defaults. The per-key
+    /// merge must respect that deletion: an unrelated save (toolbar
+    /// toggle, window geometry on close) writes only the keys this
+    /// process changed, never resurrecting the stale in-memory values
+    /// for keys that are simply absent from the file now.
+    #[test]
+    fn save_does_not_resurrect_externally_deleted_settings() {
+        let path = temp_file("merge-deleted");
+        fs::write(&path, br#"{"PlaybackSpeed":9,"WindowTop":100}"#).unwrap();
+        let mut ours = load_settings_from(&path);
+        assert_eq!(ours.playback_speed, 9);
+
+        // User deletes the whole store to reset, then this process
+        // saves one unrelated change.
+        fs::remove_file(&path).unwrap();
+        ours.pause_on_mouse = true;
+        save_settings_to(&path, &ours).unwrap();
+
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["PauseOnMouse"], serde_json::json!(true));
+        assert!(doc.get("PlaybackSpeed").is_none(), "{doc}");
+        assert!(doc.get("WindowTop").is_none(), "{doc}");
+        // Reload sees the reset: default speed, unset geometry.
+        let reloaded = load_settings_from(&path);
+        assert_eq!(reloaded.playback_speed, Settings::default().playback_speed);
+        assert_eq!(reloaded.window_top, -1);
+        assert!(reloaded.pause_on_mouse);
+
+        // Same for a single key deleted from an otherwise intact file.
+        fs::write(&path, br#"{"PlaybackSpeed":9,"PauseOnMouse":true}"#).unwrap();
+        let mut ours = load_settings_from(&path);
+        fs::write(&path, br#"{"PauseOnMouse":true}"#).unwrap();
+        ours.hide_play_wnd = true;
+        save_settings_to(&path, &ours).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["HidePlayWnd"], serde_json::json!(true));
+        assert!(doc.get("PlaybackSpeed").is_none(), "{doc}");
     }
 
     #[test]
