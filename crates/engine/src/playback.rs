@@ -992,7 +992,25 @@ impl Shared {
         if self.waiting_for_user.load(Ordering::SeqCst) {
             return;
         }
-        self.is_paused.store(true, Ordering::SeqCst);
+        // A stale pause landing after stop/finish (a queued
+        // PauseOnMouse event racing the run's end, a late strip/host
+        // callback) must not resurrect the run as "Paused.": the
+        // status emit flips the finished strip back to paused/resume
+        // and the unconditional `block_input(false)` below could
+        // release a block a concurrent engine instance just took.
+        // Duplicate pauses are dropped the same way — one Paused
+        // status per pause, not one per stray mouse burst. The
+        // swap-then-check order keeps the final flag truthful when
+        // stop/finish interleaves: they clear `is_paused`, and a
+        // pause that observes their `is_stopped`/`finished` rolls
+        // its own set back instead of emitting.
+        if self.is_paused.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if self.is_stopped.load(Ordering::SeqCst) || self.finished.load(Ordering::SeqCst) {
+            self.is_paused.store(false, Ordering::SeqCst);
+            return;
+        }
         // Specified PausePlayback releases the input block while paused —
         // `BlockInput(false)` unconditionally, like `StopPlayback`.
         self.quiet(|| {
@@ -1332,6 +1350,19 @@ impl Shared {
         // branch feeds this method directly (bypassing
         // `notify_mouse_move`), so the gate lives in this single funnel.
         if !self.settings_lock().pause_on_mouse {
+            return;
+        }
+        // Same funnel, same reasoning: the poll loop and the host
+        // watch both skip moves while paused/stopped (the specified
+        // unhooks the mouse hook then), but a direct feed through
+        // `notify_mouse_move` bypassed them — moves during pause
+        // kept feeding the counter and re-emitting Paused, and a
+        // burst after finish paused a dead run. Gate here so every
+        // feed path agrees.
+        if self.is_paused.load(Ordering::SeqCst)
+            || self.is_stopped.load(Ordering::SeqCst)
+            || self.finished.load(Ordering::SeqCst)
+        {
             return;
         }
         let last = self.time_of_last_move.swap(now, Ordering::SeqCst);
@@ -3734,6 +3765,63 @@ mod tests {
             f.engine.shared.notify_mouse_move_at(i * 10);
         }
         assert!(wait_for(|| f.engine.is_paused(), 2000));
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+    }
+
+    #[test]
+    fn pause_after_finish_is_dropped() {
+        // A stale pause (queued PauseOnMouse burst, late host
+        // callback) landing after the run finished must not flip
+        // the engine back to paused or emit a Paused status after
+        // Finished — the strip reads that as a resumable pause.
+        let mut s = settings();
+        s.pause_on_mouse = true;
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![kb(65)]);
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        f.engine.pause();
+        for i in 0..12i64 {
+            f.engine.shared.notify_mouse_move_at(i * 10);
+        }
+        assert!(!f.engine.is_paused());
+        let statuses: Vec<String> = f
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                PlaybackEvent::StatusChanged(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !statuses.iter().any(|t| t.starts_with("Paused.")),
+            "stale pause emitted Paused after finish: {statuses:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_pause_emits_paused_once() {
+        // Repeated pause requests while already paused (mouse
+        // bursts, double strip clicks) emit one Paused status.
+        let f = fixture(settings(), vec![delay(60000), kb(65)]);
+        f.engine.start();
+        f.engine.pause();
+        f.engine.pause();
+        assert!(f.engine.is_paused());
+        let paused_statuses = f
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, PlaybackEvent::StatusChanged(t) if t.starts_with("Paused.")))
+            .count();
+        assert_eq!(paused_statuses, 1);
         f.engine.stop();
         assert!(wait_for(|| !f.engine.worker_alive(), 5000));
     }
