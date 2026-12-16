@@ -102,9 +102,10 @@ evidence from the named platform before it is marked done.
 - Atomic writes since 2026-12-16: orphan temp files in the config
   directory are swept at startup (stale foreign tmp only),
   rename-denied saves fall back to in-place writes, and hard-linked
-  compile output is rejected on Unix. Remaining: orphan tmp in
-  arbitrary user directories is not swept, Windows hardlink identity
-  is not checked, hardlink store/compile atomicity breaks the link,
+  compile output is rejected (Unix inode + Windows volume/file-index
+  identity since 2026-12-16, real NTFS run pending). Remaining:
+  orphan tmp in arbitrary user directories is not swept, hardlink
+  store/compile atomicity breaks the link,
   and the read-only-directory COPY fallback can still truncate in
   place on ENOSPC (documented tradeoff).
 - Launcher typed relative macro paths are stored absolute since
