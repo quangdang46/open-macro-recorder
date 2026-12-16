@@ -82,6 +82,16 @@ fn read_self_bytes() -> Result<Vec<u8>> {
     std::fs::read(&exe).with_context(|| format!("cannot read own executable {}", exe.display()))
 }
 
+/// Whether the own-exe image provably carries no embedded payload
+/// for the `-h`/unknown-flag pre-checks in `main`: readable with no
+/// payload, or unreadable at all (nothing playable either way).
+fn no_embedded_payload(self_bytes: &Result<Vec<u8>>) -> bool {
+    match self_bytes {
+        Ok(b) => app::extract_embedded_payload(b).is_none(),
+        Err(_) => true,
+    }
+}
+
 fn payload_from_self(bytes: &[u8]) -> Result<String> {
     match app::extract_embedded_payload(bytes) {
         Some(payload) => Ok(openrecorder_engine::mcr::decode_csharp_bytes(payload)),
@@ -189,14 +199,14 @@ fn main() -> ExitCode {
     // second read+scan of a potentially tens-of-MB compiled exe.
     let self_bytes = read_self_bytes();
     // Honour `-h` only when there is genuinely nothing to play: no
-    // positional payload AND no embedded one. `extract_embedded_payload`
-    // returning `None` is exactly the "No embedded macro found." case an
-    // unreadable own-exe falls through to run(), which reports the real
-    // error (same as the old `payload_self()` error-string match).
-    let no_embedded = matches!(
-        self_bytes.as_deref(),
-        Ok(b) if app::extract_embedded_payload(b).is_none()
-    );
+    // positional payload AND no embedded one. An unreadable own-exe
+    // (deleted/replaced binary mid-upgrade) also counts as no
+    // embedded payload: it cannot play one either way, so `--help`
+    // must still print usage and an unknown flag must still be a
+    // usage error instead of both being swallowed on the way to
+    // playing a positional file. A bare invocation still falls
+    // through to run(), which reports the real read error.
+    let no_embedded = no_embedded_payload(&self_bytes);
     if help && !has_positional && no_embedded {
         openrecorder_engine::out_line!("{USAGE}");
         return ExitCode::SUCCESS;
@@ -262,6 +272,18 @@ mod tests {
         // Bare `--` adds no positional.
         assert!(positional_args(&argv(&["--"])).is_empty());
         assert!(positional_args(&argv(&[])).is_empty());
+    }
+
+    #[test]
+    fn unreadable_own_exe_counts_as_no_embedded_payload() {
+        // Deleted/replaced binary: `--help` and unknown-flag checks
+        // must still apply (nothing embedded can play), while a
+        // readable image WITH a payload keeps ignoring argv.
+        let unreadable: Result<Vec<u8>> = Err(anyhow::anyhow!("cannot read own executable"));
+        assert!(no_embedded_payload(&unreadable));
+        assert!(no_embedded_payload(&Ok(b"MZbare-template".to_vec())));
+        let compiled = app::append_payload(b"MZtemplate", b"DELAY : 1\n");
+        assert!(!no_embedded_payload(&Ok(compiled)));
     }
 
     #[test]

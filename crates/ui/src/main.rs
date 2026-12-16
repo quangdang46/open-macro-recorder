@@ -444,7 +444,11 @@ fn main_inner() -> ExitCode {
     // scheduled `--play` whose file argument expanded away must fail
     // loudly (exit 1) instead of opening the GUI / forwarding to the
     // running instance and exiting 0 with the macro never played.
-    if cli.headless_play_missing_file() {
+    if cli.headless_play_missing_file() || cli.headless_play_extra_args() {
+        // Extra arguments after the `--play` file are rejected too:
+        // silently playing the first file (dropping a second file or
+        // a typo'd flag) exits 0 for a macro the user did not ask
+        // for — the runner template rejects the same shapes.
         openrecorder_engine::err_line!(
             "usage: openrecorder --play <file.mcr|file.mcrpack|file.exe>"
         );
