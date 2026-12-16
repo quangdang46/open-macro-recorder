@@ -70,7 +70,15 @@
 //!     `a :: b.txt` would load as `a : b.txt`), and joining trailing
 //!     fields on parse would break the extra-fields-ignored behaviour
 //!     of hand-edited files — so the format keeps the loss and the edit
-//!     dialogs reject `" : "` in these fields instead.
+//!     dialogs reject `" : "` in these fields instead. A raw LAST field
+//!     of exactly `":"` is likewise unrepresentable (its line ends in
+//!     `" : :"`, the trailing strip leaves a dangling-colon keyword,
+//!     and the row vanishes); a lone `":"` in a middle field
+//!     re-splits to itself. Paste and ImportMacro feed text through
+//!     this same parser, so they cannot smuggle an unrepresentable
+//!     raw value into the collection either — truncation/shift
+//!     happens at parse time, and serialize -> re-parse is stable
+//!     from there.
 //! * All `int`/`uint` parsing and array indexing — return `Err(message)` for
 //!   malformed fields, mirroring `int.Parse`/`array[n]` throws.
 //! * Coordinate prefixes `R`/`C`, rect field orders, base64 image payloads,
