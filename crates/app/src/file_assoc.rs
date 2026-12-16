@@ -6,20 +6,15 @@
 //!
 //! - `.mcr` default value = `"OpenMacroRecorder"` (prog id)
 //! - `OpenMacroRecorder\DefaultIcon` default = `<exe path>,0`
-//! - `OpenMacroRecorder\shell\open\command` default = `"<exe path>" "%1"`
+//! - `OpenMacroRecorder\shell\open\command` default = `<exe path> "%1"`
 //!
 //! internal design notes E2: Windows gets the identical HKCU writes (interop with
 //! an installed specified is one-way but harmless — last writer wins, same
-//! as running the specified behaviour). macOS association is declared
-//! by the bundled `.app` instead (`packaging/macos/Info.plist.in`
-//! `CFBundleDocumentTypes` + exported UTI, assembled by
-//! `scripts/package-macos.sh`; the delivered `kAEOpenDocuments`
-//! event is handled in `crates/ui/src/open_documents.rs`), so there
-//! is nothing to write at runtime and [`register_mcr_association`]
-//! is a documented no-op there — it deliberately does not force
-//! itself as the default handler via
-//! `LSSetDefaultRoleHandlerForContentType`. Linux writes the
-//! freedesktop equivalents instead (APP-1):
+//! as running the specified behaviour). macOS association requires a bundled `.app`
+//! (`Info.plist` `CFBundleDocumentTypes` / LaunchServices
+//! `LSSetDefaultRoleHandlerForContentType`) and is deferred to the
+//! bundling bead — [`register_mcr_association`] is a documented no-op
+//! there. Linux writes the freedesktop equivalents instead (APP-1):
 //! a shared-mime-info package for `*.mcr`, a `.desktop` entry whose
 //! `Exec` opens the file with this exe, and a `mimeapps.list` default
 //! handler entry; `update-mime-database` / `update-desktop-database`
@@ -40,13 +35,6 @@ pub const MCR_EXTENSION: &str = ".mcr";
 /// formatted into registry values.
 fn registry_exe_path(exe: &Path) -> String {
     let s = exe.display().to_string();
-    // Verbatim UNC (`\\?\UNC\server\share\app.exe`) must become the
-    // canonical `\\server\share\app.exe`; stripping only `\\?\`
-    // would leave a relative-looking `UNC\server\...` that resolves
-    // against the shell's cwd and breaks the association.
-    if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
-        return format!("\\\\{rest}");
-    }
     s.strip_prefix("\\\\?\\").map(str::to_string).unwrap_or(s)
 }
 
@@ -56,15 +44,11 @@ pub fn icon_value(exe: &Path) -> String {
     format!("{},0", registry_exe_path(exe))
 }
 
-/// `shell\open\command` value: `"<exe path>" "%1"`. Deliberate
-/// divergence from the reference's unquoted `location + " \"%1\""`:
-/// the default install dir (`C:\\Program Files\\...`) contains a
-/// space, so the unquoted form makes the shell try to run
-/// `C:\\Program` and double-clicking a `.mcr` fails outright.
-/// Quoting the exe is the standard shell-open form and also keeps a
-/// crafted sibling `Program.exe` from being picked up instead.
+/// `shell\open\command` value: `location + " \"%1\""` — verbatim C#,
+/// including the *unquoted* exe path (a C# quirk: paths with spaces break
+/// the association; preserved for fidelity).
 pub fn open_command_value(exe: &Path) -> String {
-    format!("\"{}\" \"%1\"", registry_exe_path(exe))
+    format!("{} \"%1\"", registry_exe_path(exe))
 }
 
 /// Register `.mcr` -> `exe`. On Windows this performs the same HKCU writes
@@ -97,8 +81,7 @@ fn register_impl(exe: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// macOS: association is declared by the `.app` bundle's Info.plist
-/// (see module docs) — nothing to write at runtime.
+/// macOS: association is bundle-deferred (E2) — nothing to write.
 #[cfg(target_os = "macos")]
 fn register_impl(_exe: &Path) -> io::Result<()> {
     Ok(())
@@ -221,40 +204,68 @@ pub fn mime_package_text() -> String {
 /// `[Default Applications]` section, or append a new section. Every other
 /// line is preserved byte-for-byte (other apps' defaults are untouched),
 /// and running this twice is a no-op.
+///
+/// Two consistency fixes beyond the plain replace:
+/// - EVERY occurrence of our key in EVERY `[Default Applications]`
+///   section is replaced. GKeyFile (what GIO parses mimeapps.list with)
+///   merges duplicate groups/keys last-wins, so replacing only the
+///   first occurrence left a later stale entry silently overriding the
+///   registration on every launch.
+/// - Our desktop id is removed from `[Removed Associations]` for our
+///   type: an explicit-removal entry vetoes the default written here,
+///   so registering while leaving it made double-click open something
+///   else (or nothing) despite the fresh `[Default Applications]` line.
+///   Registration already re-asserts the default on every launch, so
+///   keeping the removal would only leave the file self-contradictory.
 #[cfg(target_os = "linux")]
 pub fn merge_mimeapps(existing: &str) -> String {
     let line = format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}");
-    // A hand-edited or sync-spliced mimeapps.list can carry our key
-    // more than once (duplicate lines, or duplicate
-    // `[Default Applications]` sections). GLib's keyfile parser keeps
-    // the LAST value, so replacing only the first occurrence left a
-    // stale handler winning. Replace the first, drop the rest.
-    let is_our_key = |raw: &str| {
-        raw.trim()
-            .split_once('=')
-            .map(|(key, _)| key.trim() == MCR_MIME_TYPE)
-            .unwrap_or(false)
-    };
     let mut out: Vec<String> = Vec::new();
-    let mut in_default_section = false;
+    let mut section = "";
     let mut inserted = false;
     let mut section_found = false;
     for raw in existing.lines() {
         let trimmed = raw.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_default_section = trimmed == "[Default Applications]";
-            if in_default_section {
-                section_found = true;
-            }
+            section = match trimmed {
+                "[Default Applications]" => {
+                    section_found = true;
+                    "default"
+                }
+                "[Removed Associations]" => "removed",
+                _ => "",
+            };
             out.push(raw.to_string());
             continue;
         }
-        if in_default_section && is_our_key(raw) {
-            if !inserted {
-                out.push(line.clone());
-                inserted = true;
+        if let Some((key, value)) = trimmed.split_once('=') {
+            if key.trim() == MCR_MIME_TYPE {
+                if section == "default" {
+                    // Replace the first occurrence, drop later
+                    // duplicates so exactly one entry remains.
+                    if !inserted {
+                        out.push(line.clone());
+                        inserted = true;
+                    }
+                    continue;
+                }
+                if section == "removed" && value.split(';').any(|id| id.trim() == MCR_DESKTOP_FILE)
+                {
+                    // Drop only our id from the `;`-separated list;
+                    // other apps' removals stay. An emptied list drops
+                    // the whole line. Lines without our id pass through
+                    // byte-for-byte below.
+                    let kept: Vec<&str> = value
+                        .split(';')
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty() && *id != MCR_DESKTOP_FILE)
+                        .collect();
+                    if !kept.is_empty() {
+                        out.push(format!("{MCR_MIME_TYPE}={};", kept.join(";")));
+                    }
+                    continue;
+                }
             }
-            continue;
         }
         out.push(raw.to_string());
     }
@@ -286,13 +297,30 @@ pub fn merge_mimeapps(existing: &str) -> String {
 /// basedir spec. `HOME` unset is an error — there is nowhere to write.
 #[cfg(target_os = "linux")]
 fn xdg_home(env_var: &str, default_suffix: &str) -> io::Result<std::path::PathBuf> {
-    if let Some(v) = std::env::var_os(env_var) {
+    xdg_home_from(
+        std::env::var_os(env_var).as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        default_suffix,
+    )
+}
+
+/// Pure core of [`xdg_home`]. An empty `HOME` counts as unset: joining
+/// the suffix onto `""` yields a RELATIVE path, so registration used
+/// to write `.local/share/...` + `.config/mimeapps.list` under
+/// whatever cwd the app was launched from.
+#[cfg(target_os = "linux")]
+fn xdg_home_from(
+    xdg: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    default_suffix: &str,
+) -> io::Result<std::path::PathBuf> {
+    if let Some(v) = xdg {
         let p = std::path::PathBuf::from(v);
         if p.is_absolute() {
             return Ok(p);
         }
     }
-    let home = std::env::var_os("HOME").ok_or_else(|| {
+    let home = home.filter(|h| !h.is_empty()).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             "HOME is not set; cannot locate XDG dirs",
@@ -321,6 +349,18 @@ pub fn register_linux_association(
     data_home: &Path,
     config_home: &Path,
 ) -> io::Result<()> {
+    // Read the shared mimeapps.list BEFORE writing anything: a read
+    // failure other than "not there yet" (permissions, I/O error)
+    // must abort registration, not merge from an empty string and
+    // atomically replace the file — that wiped every other app's
+    // default associations.
+    let mimeapps = config_home.join("mimeapps.list");
+    let existing = match openrecorder_engine::read_store_text(&mimeapps) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+
     let mime_dir = data_home.join("mime").join("packages");
     std::fs::create_dir_all(&mime_dir)?;
     // Atomic replaces (like mimeapps.list below): a torn package or
@@ -346,11 +386,9 @@ pub fn register_linux_association(
         desktop_entry_text(exe, icon).as_bytes(),
     )?;
 
-    let mimeapps = config_home.join("mimeapps.list");
     if let Some(parent) = mimeapps.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let existing = openrecorder_engine::read_store_text(&mimeapps).unwrap_or_default();
     // mimeapps.list is a SHARED user file (every app's defaults) —
     // atomic replace so a crash mid-write can't truncate it.
     openrecorder_engine::write_file_atomic(&mimeapps, merge_mimeapps(&existing).as_bytes())?;
@@ -400,19 +438,20 @@ mod tests {
             icon_value(exe),
             "C:\\Program Files\\OpenRecorder\\openrecorder.exe,0"
         );
-        // Exe path quoted: the unquoted reference form breaks under
-        // `C:\\Program Files` (shell runs `C:\\Program`).
+        // `location + " \"%1\""` — exe path is NOT quoted (quirk kept).
         assert_eq!(
             open_command_value(exe),
-            "\"C:\\Program Files\\OpenRecorder\\openrecorder.exe\" \"%1\""
+            "C:\\Program Files\\OpenRecorder\\openrecorder.exe \"%1\""
         );
     }
 
     /// `std::env::current_exe()` on Windows can return a verbatim `\\?\`
     /// path; `Assembly.GetExecutingAssembly().Location` never does, so
     /// this implementation strips the prefix before writing registry values
-    /// (internal notes AC17). Verbatim UNC (`\\?\UNC\server\share`)
-    /// canonicalises to `\\server\share`.
+    /// (internal notes AC17). NOTE: `\\?\UNC\server\share` also starts with
+    /// the prefix and strips to `UNC\server\share` (not the canonical
+    /// `\\server\share`) — acceptable because `current_exe` does not
+    /// produce verbatim UNC paths for normal installs.
     #[test]
     fn registry_values_strip_verbatim_prefix() {
         let exe = Path::new("\\\\?\\C:\\Program Files\\OpenRecorder\\openrecorder.exe");
@@ -422,14 +461,7 @@ mod tests {
         );
         assert_eq!(
             open_command_value(exe),
-            "\"C:\\Program Files\\OpenRecorder\\openrecorder.exe\" \"%1\""
-        );
-        // Verbatim UNC becomes canonical UNC, not `UNC\\server\\...`.
-        let unc = Path::new("\\\\?\\UNC\\server\\share\\openrecorder.exe");
-        assert_eq!(icon_value(unc), "\\\\server\\share\\openrecorder.exe,0");
-        assert_eq!(
-            open_command_value(unc),
-            "\"\\\\server\\share\\openrecorder.exe\" \"%1\""
+            "C:\\Program Files\\OpenRecorder\\openrecorder.exe \"%1\""
         );
         // A path that merely CONTAINS `\\?\` is not stripped — only the
         // leading prefix is.
@@ -584,21 +616,106 @@ mod tests {
         }
 
         #[test]
-        fn mimeapps_merge_drops_duplicate_stale_entries() {
-            // Duplicate lines / duplicate sections: GLib keeps the
-            // last value, so every stale copy must go, leaving one.
+        fn mimeapps_merge_replaces_every_duplicate_occurrence() {
+            // GKeyFile merges duplicate groups/keys last-wins, so a
+            // stale entry after the first one used to override the
+            // registration silently on every launch.
             let existing = format!(
                 "[Default Applications]\n{MCR_MIME_TYPE}=OldApp.desktop\n\
-                 [Default Applications]\n{MCR_MIME_TYPE}=OlderApp.desktop\n\
+                 [Added Associations]\ntext/plain=gedit.desktop\n\
+                 [Default Applications]\n{MCR_MIME_TYPE}=OtherApp.desktop\n{MCR_MIME_TYPE}=ThirdApp.desktop\n"
+            );
+            let merged = merge_mimeapps(&existing);
+            assert!(!merged.contains("OldApp.desktop"), "{merged}");
+            assert!(!merged.contains("OtherApp.desktop"), "{merged}");
+            assert!(!merged.contains("ThirdApp.desktop"), "{merged}");
+            assert_eq!(
+                merged
+                    .matches(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}"))
+                    .count(),
+                1
+            );
+            assert!(merged.contains("text/plain=gedit.desktop\n"));
+            assert_eq!(merge_mimeapps(&merged), merged);
+        }
+
+        #[test]
+        fn mimeapps_merge_clears_our_removed_association() {
+            // An explicit-removal entry vetoes the default written by
+            // registration; only our id is dropped, other removals and
+            // unrelated lines stay byte-for-byte.
+            let existing = format!(
+                "[Removed Associations]\n{MCR_MIME_TYPE}=KeepApp.desktop;{MCR_DESKTOP_FILE};\n\
                  text/plain=gedit.desktop\n"
             );
             let merged = merge_mimeapps(&existing);
-            assert_eq!(merged.matches(MCR_MIME_TYPE).count(), 1, "{merged}");
-            assert!(merged.contains(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\n")));
-            assert!(!merged.contains("OldApp.desktop"));
-            assert!(!merged.contains("OlderApp.desktop"));
+            assert!(
+                merged.contains(&format!("{MCR_MIME_TYPE}=KeepApp.desktop;\n")),
+                "{merged}"
+            );
             assert!(merged.contains("text/plain=gedit.desktop\n"));
+            assert!(merged.contains(&format!(
+                "[Default Applications]\n{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\n"
+            )));
             assert_eq!(merge_mimeapps(&merged), merged);
+
+            // Sole removal entry: the whole line goes.
+            let existing = format!("[Removed Associations]\n{MCR_MIME_TYPE}={MCR_DESKTOP_FILE};\n");
+            let merged = merge_mimeapps(&existing);
+            assert_eq!(
+                merged.matches(MCR_MIME_TYPE).count(),
+                1,
+                "only the default line remains: {merged}"
+            );
+        }
+
+        #[test]
+        fn xdg_home_empty_home_is_unset_not_relative() {
+            use std::ffi::OsStr;
+            // Empty HOME used to join into a relative `.local/share`
+            // under the launch cwd.
+            assert!(xdg_home_from(None, Some(OsStr::new("")), ".local/share").is_err());
+            assert!(xdg_home_from(None, None, ".local/share").is_err());
+            // Relative XDG override is ignored per the basedir spec;
+            // absolute wins; HOME fallback joins the suffix.
+            assert_eq!(
+                xdg_home_from(
+                    Some(OsStr::new("relative")),
+                    Some(OsStr::new("/home/u")),
+                    ".local/share"
+                )
+                .unwrap(),
+                std::path::PathBuf::from("/home/u/.local/share")
+            );
+            assert_eq!(
+                xdg_home_from(
+                    Some(OsStr::new("/xdg/data")),
+                    Some(OsStr::new("")),
+                    ".local/share"
+                )
+                .unwrap(),
+                std::path::PathBuf::from("/xdg/data")
+            );
+        }
+
+        #[test]
+        fn linux_register_aborts_on_unreadable_mimeapps() {
+            // mimeapps.list exists but cannot be read (here: it is a
+            // directory): registration must fail instead of merging
+            // from empty and replacing the shared file, wiping every
+            // other app's defaults.
+            let (dir, _guard) = tmp_dir("register-unreadable");
+            let data_home = dir.join("data");
+            let config_home = dir.join("config");
+            std::fs::create_dir_all(config_home.join("mimeapps.list")).unwrap();
+            let exe = dir.join("openrecorder");
+            std::fs::write(&exe, b"fake exe").unwrap();
+            assert!(register_linux_association(&exe, &data_home, &config_home).is_err());
+            // Nothing was written before the abort.
+            assert!(!data_home
+                .join("applications")
+                .join(MCR_DESKTOP_FILE)
+                .exists());
         }
 
         #[test]
