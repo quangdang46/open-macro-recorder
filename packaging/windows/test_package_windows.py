@@ -171,6 +171,9 @@ def check_installer_script(version):
     assert (f'"Software\\Classes\\{prog_id}\\shell\\open\\command"'
             in nsi)
     assert '\'"$INSTDIR\\openrecorder.exe" "%1"\'' in nsi
+    # DefaultIcon quotes the exe too, matching icon_value in
+    # file_assoc.rs (the app rewrites both values on every launch).
+    assert '\'"$INSTDIR\\openrecorder.exe",0\'' in nsi
     uninstall = nsi.split('Section "Uninstall"')[1]
     assert f'ReadRegStr $0 HKCU "Software\\Classes\\{extension}" ""' \
         in uninstall

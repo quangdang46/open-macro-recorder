@@ -5,8 +5,14 @@
 //! C# writes, under `HKCU\Software\Classes`:
 //!
 //! - `.mcr` default value = `"OpenMacroRecorder"` (prog id)
-//! - `OpenMacroRecorder\DefaultIcon` default = `<exe path>,0`
-//! - `OpenMacroRecorder\shell\open\command` default = `<exe path> "%1"`
+//! - `OpenMacroRecorder\DefaultIcon` default = `"<exe path>",0`
+//! - `OpenMacroRecorder\shell\open\command` default = `"<exe path>" "%1"`
+//!
+//! The exe path is quoted in both values: the installer writes the
+//! quoted form, and this launch-time registration overwrites it on
+//! every start, so an unquoted value here would break double-click
+//! for install folders containing spaces (e.g. under Program Files)
+//! even though the installer had it right.
 //!
 //! internal design notes E2: Windows gets the identical HKCU writes (interop with
 //! an installed specified is one-way but harmless — last writer wins, same
@@ -38,17 +44,20 @@ fn registry_exe_path(exe: &Path) -> String {
     s.strip_prefix("\\\\?\\").map(str::to_string).unwrap_or(s)
 }
 
-/// `DefaultIcon` value: `location + ",0"` — the exe path followed by the
-/// icon index, verbatim C# (no quoting).
+/// `DefaultIcon` value: the quoted exe path followed by the icon
+/// index. Quoting keeps install folders containing spaces parseable
+/// (and matches what the installer writes before first launch).
 pub fn icon_value(exe: &Path) -> String {
-    format!("{},0", registry_exe_path(exe))
+    format!("\"{}\",0", registry_exe_path(exe))
 }
 
-/// `shell\open\command` value: `location + " \"%1\""` — verbatim C#,
-/// including the *unquoted* exe path (a C# quirk: paths with spaces break
-/// the association; preserved for fidelity).
+/// `shell\open\command` value: the quoted exe path followed by the
+/// quoted `%1` file argument. The exe path must be quoted — this
+/// value is rewritten on every launch, overwriting the installer's
+/// quoted command, and an unquoted path containing spaces makes
+/// Explorer split it and fail to find the program.
 pub fn open_command_value(exe: &Path) -> String {
-    format!("{} \"%1\"", registry_exe_path(exe))
+    format!("\"{}\" \"%1\"", registry_exe_path(exe))
 }
 
 /// Register `.mcr` -> `exe`. On Windows this performs the same HKCU writes
@@ -141,8 +150,8 @@ pub fn desktop_exec_quote(arg: &str) -> String {
 }
 
 /// `Exec` value for the desktop entry: the exe path followed by `%f`
-/// (single file argument, freedesktop spec) — unlike the Windows
-/// `open_command_value` quirk, an unquoted Linux `Exec` with spaces
+/// (single file argument, freedesktop spec) — like the quoted Windows
+/// `open_command_value`, an unquoted Linux `Exec` with spaces
 /// would split the path and break the association outright.
 #[cfg(target_os = "linux")]
 pub fn desktop_exec_value(exe: &Path) -> String {
@@ -432,16 +441,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_values_match_csharp_format() {
+    fn registry_values_quote_exe_path() {
         let exe = Path::new("C:\\Program Files\\OpenRecorder\\openrecorder.exe");
+        // Both values quote the exe path so a space-containing install
+        // folder survives Explorer's command-line parsing; this
+        // launch-time write overwrites the installer's quoted values.
         assert_eq!(
             icon_value(exe),
-            "C:\\Program Files\\OpenRecorder\\openrecorder.exe,0"
+            "\"C:\\Program Files\\OpenRecorder\\openrecorder.exe\",0"
         );
-        // `location + " \"%1\""` — exe path is NOT quoted (quirk kept).
         assert_eq!(
             open_command_value(exe),
-            "C:\\Program Files\\OpenRecorder\\openrecorder.exe \"%1\""
+            "\"C:\\Program Files\\OpenRecorder\\openrecorder.exe\" \"%1\""
         );
     }
 
@@ -457,16 +468,16 @@ mod tests {
         let exe = Path::new("\\\\?\\C:\\Program Files\\OpenRecorder\\openrecorder.exe");
         assert_eq!(
             icon_value(exe),
-            "C:\\Program Files\\OpenRecorder\\openrecorder.exe,0"
+            "\"C:\\Program Files\\OpenRecorder\\openrecorder.exe\",0"
         );
         assert_eq!(
             open_command_value(exe),
-            "C:\\Program Files\\OpenRecorder\\openrecorder.exe \"%1\""
+            "\"C:\\Program Files\\OpenRecorder\\openrecorder.exe\" \"%1\""
         );
         // A path that merely CONTAINS `\\?\` is not stripped — only the
         // leading prefix is.
         let exe2 = Path::new("C:\\dir\\\\?\\file.exe");
-        assert_eq!(icon_value(exe2), "C:\\dir\\\\?\\file.exe,0");
+        assert_eq!(icon_value(exe2), "\"C:\\dir\\\\?\\file.exe\",0");
     }
 
     #[cfg(target_os = "macos")]

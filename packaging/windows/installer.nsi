@@ -185,7 +185,7 @@ Section "OpenMacroRecorder" SecMain
   WriteRegStr HKCU "Software\Classes\OpenMacroRecorder" "" \
     "OpenMacroRecorder macro"
   WriteRegStr HKCU "Software\Classes\OpenMacroRecorder\DefaultIcon" "" \
-    "$INSTDIR\openrecorder.exe,0"
+    '"$INSTDIR\openrecorder.exe",0'
   WriteRegStr HKCU \
     "Software\Classes\OpenMacroRecorder\shell\open\command" "" \
     '"$INSTDIR\openrecorder.exe" "%1"'
