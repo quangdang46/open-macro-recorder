@@ -91,8 +91,12 @@ evidence from the named platform before it is marked done.
 - **Packaging:** macOS `.app` bundle packaging shipped 2026-12-16
   (`packaging/` template, `scripts/package-macos.sh`, `.mcr`
   document type, open-documents handler; assembly test passes,
-  real-Mac verification above). Windows installer/manifest and
-  Linux desktop/icon packaging are still open.
+  real-Mac verification above). Linux desktop/icon packaging also
+  shipped (`packaging/linux/` .desktop + mime package,
+  `scripts/package-linux.sh` staging tree + tarball;
+  `test_package_linux.py` passes 2026-12-16, real GNOME/KDE check
+  above). Windows manifest is embedded; only a Windows installer
+  is still open.
 - **Screen search:** offset-monitor dead zones are masked to real
   monitor rects since 2026-12-16 (FIND PIXEL/IMAGE and IF PIXEL no
   longer match phantom black pixels between monitors; backends that
@@ -118,8 +122,10 @@ evidence from the named platform before it is marked done.
   Run values, duplicate desktop keys (last wins), and escaped
   `Icon=` paths since 2026-12-16; the Windows Run value quotes the
   exe path. Windows StartupApproved and macOS launchctl disable
-  states are not yet reflected in the probe. A stale entry after
-  the binary moves only self-heals via Settings OK.
+  states are reflected in the probe, and a stale entry after the
+  binary moves self-heals at launcher startup (audited closed
+  2026-12-16, probe-composition pin test added, test-pending);
+  real Windows/macOS toggle checks above.
 - **Accessibility:** Welcome/Settings/misc surfaces, the launcher
   toolbar/sort headers (Tab stops, Enter/Delete on the list), and
   Trial/Register initial focus (Username when Evaluate is disabled)
@@ -172,7 +178,10 @@ evidence from the named platform before it is marked done.
   Elevated Linux document opens still drop extra arguments.
 - Scheduler: launchd/cron recurring start dates honoured, cron
   OneTime missed-window handling, and crontab newline glue fixed
-  2026-12-15/16. Already-missed OneTime blocks are not healed.
+  2026-12-15/16. Already-missed OneTime blocks heal at startup
+  (removed without running past the 1-day window, tombstone marker;
+  audited closed 2026-12-16, selectivity pin test added,
+  test-pending).
   Real launchd/schtasks firing still needs macOS/Windows
   verification.
 - Windows kill-on-close Job Object covers the dotnet child since
