@@ -162,27 +162,52 @@ enum Tilde {
 
 /// Look up `name` for expansion. `percent` marks the `%VAR%`
 /// spelling: Windows variable names are case-insensitive, so
-/// `%home%` finds `HOME`, and the profile/temp aliases apply.
-/// `$VAR` is the Unix spelling and stays case-sensitive, like the
-/// shell. A defined-but-empty variable expands to nothing; a
-/// non-UTF-8 value does not expand (the literal spelling is kept
-/// rather than lossy-mangled).
+/// `%home%` finds `HOME` and `%mixedcase%` finds a variable actually
+/// defined as `MixedCase`, and the profile/temp aliases apply only
+/// when no same-named (in any case) variable is defined. `$VAR` is
+/// the Unix spelling and stays case-sensitive, like the shell. A
+/// defined-but-empty variable expands to nothing; a non-UTF-8 value
+/// does not expand (the literal spelling is kept rather than
+/// lossy-mangled, and no alias is substituted for it).
 fn env_lookup(name: &str, percent: bool) -> Option<String> {
-    if let Ok(value) = std::env::var(name) {
-        return Some(value);
+    match std::env::var(name) {
+        Ok(value) => return Some(value),
+        Err(std::env::VarError::NotUnicode(_)) => return None,
+        Err(std::env::VarError::NotPresent) => {}
     }
     if !percent {
         return None;
     }
-    let upper = name.to_ascii_uppercase();
-    if upper != name {
-        if let Ok(value) = std::env::var(&upper) {
-            return Some(value);
-        }
+    // Case-insensitive match against the names actually defined:
+    // checking only the upper-case form missed a variable defined
+    // in mixed case (`MixedCase` referenced as `%MIXEDCASE%`), which
+    // the shell would have found. A Unix environment can hold
+    // several names that differ only in case (impossible on
+    // Windows); prefer the upper-case form, then the first in
+    // sorted order, so the choice is deterministic.
+    let folded = name.to_lowercase();
+    let mut matches: Vec<(String, Option<String>)> = std::env::vars_os()
+        .filter_map(|(key, value)| {
+            let key = key.into_string().ok()?;
+            (key.to_lowercase() == folded).then(|| (key, value.into_string().ok()))
+        })
+        .collect();
+    if !matches.is_empty() {
+        matches.sort_by(|a, b| a.0.cmp(&b.0));
+        let upper = name.to_uppercase();
+        let chosen = matches
+            .iter()
+            .find(|(key, _)| *key == upper)
+            .unwrap_or(&matches[0]);
+        return chosen.1.clone();
     }
-    match upper.as_str() {
+    match name.to_ascii_uppercase().as_str() {
         "USERPROFILE" => std::env::var("HOME").ok(),
-        "TEMP" | "TMP" => Some(std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string())),
+        "TEMP" | "TMP" => match std::env::var("TMPDIR") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotUnicode(_)) => None,
+            Err(std::env::VarError::NotPresent) => Some("/tmp".to_string()),
+        },
         _ => None,
     }
 }
@@ -266,10 +291,23 @@ fn expand_spellings<'a>(
                 }
             }
             b'%' => {
+                // The candidate name runs to the next `%`: unlike
+                // the shell's `$VAR`, a `%VAR%` name is not limited
+                // to `[A-Za-z0-9_]` — defined names can contain
+                // Unicode, `-`, `.` or spaces (`%ProgramFiles(x86)%`
+                // already needed the parentheses), and the shell
+                // expands those. A path separator, quote, `=` or
+                // control character ends the candidate instead, so
+                // two unrelated percents in a path/argument string
+                // never pair up; an undefined candidate stays
+                // literal and scanning resumes after the first `%`,
+                // so `100% sure %HOME%` still expands `HOME`.
                 let start = i + 1;
                 let mut j = start;
                 while j < bytes.len()
-                    && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'(' | b')'))
+                    && bytes[j] != b'%'
+                    && !matches!(bytes[j], b'/' | b'\\' | b'"' | b'=')
+                    && !bytes[j].is_ascii_control()
                 {
                     j += 1;
                 }
@@ -364,13 +402,35 @@ mod expand_tests {
             "HOME" => Some("/home/u"),
             "EMPTY" => Some(""),
             "ProgramFiles(x86)" => Some("/opt/pf86"),
+            "MixedCase" => Some("/mixed"),
+            "TIẾNG" => Some("/unicode"),
+            "MY-VAR.1" => Some("/hyphen"),
+            "MY VAR" => Some("/space"),
+            "NESTED" => Some("%TEMP% $HOME ~"),
+            "QUOTE" => Some("\""),
             _ => None,
         };
         if exact.is_some() || !percent {
             return exact.map(str::to_string);
         }
+        // Case-insensitive against the defined names, then aliases.
+        let folded = name.to_lowercase();
+        for defined in [
+            "HOME",
+            "EMPTY",
+            "ProgramFiles(x86)",
+            "MixedCase",
+            "TIẾNG",
+            "MY-VAR.1",
+            "MY VAR",
+            "NESTED",
+            "QUOTE",
+        ] {
+            if defined.to_lowercase() == folded {
+                return lookup(defined, false);
+            }
+        }
         match name.to_ascii_uppercase().as_str() {
-            "HOME" => Some("/home/u".to_string()),
             "USERPROFILE" => Some("/home/u".to_string()),
             "TEMP" | "TMP" => Some("/tmp".to_string()),
             _ => None,
@@ -428,6 +488,65 @@ mod expand_tests {
         assert_eq!(path("/srv/~/x"), "/srv/~/x");
         // `$VAR` stays case-sensitive like the shell.
         assert_eq!(path("$home/x"), "$home/x");
+    }
+
+    #[test]
+    fn percent_names_are_not_limited_to_shell_characters() {
+        // Regression: the `%VAR%` scanner only accepted
+        // `[A-Za-z0-9_()]`, so a defined variable whose name
+        // contains Unicode, `-`, `.` or a space — all legal in an
+        // environment block and expanded by the shell — stayed
+        // literal in an `OPEN FILE` target, and a mixed-case
+        // definition was missed by an upper/lower-case reference.
+        assert_eq!(path("%TIẾNG%/x"), "/unicode/x");
+        assert_eq!(path("%tiếng%/x"), "/unicode/x");
+        assert_eq!(path("%MY-VAR.1%/x"), "/hyphen/x");
+        assert_eq!(path("%MY VAR%/x"), "/space/x");
+        assert_eq!(path("%MIXEDCASE%/x"), "/mixed/x");
+        assert_eq!(path("%mixedcase%/x"), "/mixed/x");
+        // `$VAR` keeps the shell's name charset and case
+        // sensitivity, even braced.
+        assert_eq!(path("${TIẾNG}/x"), "${TIẾNG}/x");
+        assert_eq!(path("$MixedCase/x"), "/mixed/x");
+        assert_eq!(path("$mixedcase/x"), "$mixedcase/x");
+        // An undefined candidate containing spaces does not swallow
+        // a later real spelling, and adjacent spellings both
+        // expand.
+        assert_eq!(args("100% sure %HOME%"), "100% sure /home/u");
+        assert_eq!(path("%HOME%%TEMP%"), "/home/u/tmp");
+        // A separator between percents means they are not a pair,
+        // while an `=` before the spelling is ordinary argument
+        // syntax and the spelling still expands.
+        assert_eq!(path("%HOME/x%"), "%HOME/x%");
+        assert_eq!(args("--opt=%HOME%"), "--opt=/home/u");
+    }
+
+    #[test]
+    fn expanded_values_are_not_rescanned() {
+        // No recursion: spellings inside a value stay literal, so a
+        // self-referential value cannot loop, and a quote inside a
+        // value does not toggle the argument quoting state (the
+        // word-leading `~` after it still expands).
+        assert_eq!(path("%NESTED%/x"), "%TEMP% $HOME ~/x");
+        assert_eq!(args("$NESTED ~/x"), "%TEMP% $HOME ~ /home/u/x");
+        assert_eq!(args("$QUOTE ~/x"), "\" /home/u/x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_lookup_percent_is_case_insensitive_against_defined_names() {
+        // The real lookup, not the fixture above: a mixed-case
+        // definition is found by any-case `%VAR%` reference, while
+        // the `$VAR` form stays exact.
+        let name = "OpenrecMixedCaseXYZ";
+        std::env::set_var(name, "/mixed-real");
+        let lower = "openrecmixedcasexyz";
+        let upper = "OPENRECMIXEDCASEXYZ";
+        assert_eq!(env_lookup(lower, true).as_deref(), Some("/mixed-real"));
+        assert_eq!(env_lookup(upper, true).as_deref(), Some("/mixed-real"));
+        assert_eq!(env_lookup(lower, false), None);
+        std::env::remove_var(name);
+        assert_eq!(env_lookup(upper, true), None);
     }
 
     #[test]
