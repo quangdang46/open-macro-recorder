@@ -707,11 +707,58 @@ fn auto_start_probe() -> Option<bool> {
     Some(plist.exists())
 }
 
+/// Whether an XDG autostart entry's text actually autostarts.
+/// Existence alone is not enough: disabling the entry in GNOME
+/// Tweaks / Startup Applications keeps the file and flips
+/// `X-GNOME-Autostart-enabled` to `false`, and the desktop-entry
+/// spec's `Hidden=true` masks the entry entirely. Probing mere
+/// existence showed the checkbox checked for a disabled entry, and
+/// pressing OK for an unrelated change then rewrote the entry with
+/// `X-GNOME-Autostart-enabled=true` — silently re-enabling an
+/// autostart the user had turned off outside the app.
 #[cfg(target_os = "linux")]
-fn auto_start_probe() -> Option<bool> {
+fn autostart_entry_enabled(text: &str) -> bool {
+    let mut in_entry = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "Hidden" if value.eq_ignore_ascii_case("true") => return false,
+            "X-GNOME-Autostart-enabled" if value.eq_ignore_ascii_case("false") => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn auto_start_probe_in(dir: &Path) -> bool {
     // Checkbox reflects the real XDG autostart entry, like the
     // Run-key / LaunchAgents probes on Windows/macOS.
-    autostart_dir().map(|d| d.join(AUTOSTART_DESKTOP_FILE).exists())
+    match std::fs::read_to_string(dir.join(AUTOSTART_DESKTOP_FILE)) {
+        Ok(text) => autostart_entry_enabled(&text),
+        // Missing entry: not registered. Unreadable-but-present:
+        // don't claim disabled (OK would then delete a live entry
+        // the user never unchecked).
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn auto_start_probe() -> Option<bool> {
+    autostart_dir().map(|d| auto_start_probe_in(&d))
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -1126,6 +1173,47 @@ mod tests {
         assert!(!icon_path.exists(), "installed icon removed with entry");
         // disable when absent is not an error
         apply_auto_start_linux_in(&dir, Some(&data_dir), exe, false).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Disabling autostart in GNOME keeps the entry file and flips
+    /// `X-GNOME-Autostart-enabled` to false (spec masking uses
+    /// `Hidden=true`): the probe must report disabled, or the
+    /// checkbox lies checked and an unrelated Settings OK rewrites
+    /// the entry enabled again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_autostart_probe_honours_desktop_disabled_entry() {
+        let dir = temp_dir("autostart-probe");
+        let exe = Path::new("/usr/bin/openrecorder-launcher");
+        assert!(!auto_start_probe_in(&dir), "no entry -> not registered");
+        apply_auto_start_linux_in(&dir, None, exe, true).unwrap();
+        assert!(auto_start_probe_in(&dir), "fresh entry -> registered");
+
+        let path = dir.join(AUTOSTART_DESKTOP_FILE);
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(
+            &path,
+            text.replace(
+                "X-GNOME-Autostart-enabled=true",
+                "X-GNOME-Autostart-enabled=false",
+            ),
+        )
+        .unwrap();
+        assert!(
+            !auto_start_probe_in(&dir),
+            "GNOME-disabled entry must probe disabled"
+        );
+
+        fs::write(&path, format!("{text}Hidden=true\n")).unwrap();
+        assert!(
+            !auto_start_probe_in(&dir),
+            "Hidden=true masks the entry entirely"
+        );
+
+        // Keys outside [Desktop Entry] don't count.
+        fs::write(&path, format!("{text}[Desktop Action x]\nHidden=true\n")).unwrap();
+        assert!(auto_start_probe_in(&dir));
         let _ = fs::remove_dir_all(&dir);
     }
 
