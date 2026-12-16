@@ -796,6 +796,22 @@ impl PixelSearchDraft {
     }
 }
 
+/// Decimal colour field as the engine's unsigned parse reads it:
+/// surrounding whitespace and a sign are allowed, and "-0" (any run
+/// of zeros) is 0 — only a nonzero negative is out of range. The
+/// plain `u32` parse rejected "-0", so a line the engine accepted
+/// could not be reopened in the dialog.
+fn parse_decimal_color_field(text: &str) -> Option<u32> {
+    let t = text.trim();
+    if let Some(rest) = t.strip_prefix('-') {
+        if !rest.is_empty() && rest.bytes().all(|b| b == b'0') {
+            return Some(0);
+        }
+        return None;
+    }
+    t.parse::<u32>().ok()
+}
+
 /// `FIND PIXEL : <color> : <fg> : <rect> : <T> : <L> : <B> : <R>` and
 /// `IF PIXEL FOUND : ...` share the field layout — colour is DECIMAL on
 /// disk (the dialog shows hex). `None` on a malformed line.
@@ -804,7 +820,7 @@ pub fn pixel_search_draft_from_line(line: &str) -> Option<PixelSearchDraft> {
     if f.len() < 4 || (f[0] != "FIND PIXEL" && f[0] != "IF PIXEL FOUND") {
         return None;
     }
-    let color = f[1].parse::<u32>().ok()?;
+    let color = parse_decimal_color_field(f[1])?;
     let rect = if f.len() > 4 {
         // File order T:L:B:R at fields 4..=7 -> Rect edges.
         Rect::new(
@@ -1018,7 +1034,7 @@ pub fn if_pixel_color_draft_from_line(line: &str) -> Option<IfPixelColorDraft> {
     Some(IfPixelColorDraft {
         x_text: x.to_string(),
         y_text: y.to_string(),
-        rgb_text: format_color_hex(f[3].parse::<u32>().ok()?),
+        rgb_text: format_color_hex(parse_decimal_color_field(f[3])?),
         // The engine stores one flag; the parser sets it when EITHER
         // coordinate had the `R` prefix.
         relative_coords: xr || yr,
@@ -3458,6 +3474,13 @@ mod tests {
         assert_eq!(d2.rgb_text, "0000FF");
         assert!(!d2.search_in && !d2.search_rect);
         assert!(pixel_search_draft_from_line("MOUSE : x").is_none());
+        // Signed-zero colour, as the engine's unsigned parse
+        // accepts it; a nonzero negative still rejects.
+        let d3 = pixel_search_draft_from_line("FIND PIXEL : -0 : 0 : 0").unwrap();
+        assert_eq!(d3.rgb_text, "000000");
+        assert!(pixel_search_draft_from_line("FIND PIXEL : -1 : 0 : 0").is_none());
+        let d4 = if_pixel_color_draft_from_line("IF PIXEL COLOR EQUALS : 1 : 2 : -00 : 0").unwrap();
+        assert_eq!(d4.rgb_text, "000000");
     }
 
     #[test]
