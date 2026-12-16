@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=OpenMacroRecorder
+GenericName=Macro Recorder
+Comment=Record, edit and play macros (.mcr)
+Exec=openrecorder %f
+Icon=open-macro-recorder
+Terminal=false
+Categories=Utility;
+MimeType=application/x-open-macro-recorder;
+Keywords=macro;automation;recorder;playback;
+StartupNotify=false
