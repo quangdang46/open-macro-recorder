@@ -123,8 +123,8 @@ evidence from the named platform before it is marked done.
 - **Accessibility:** Welcome/Settings/misc surfaces, the launcher
   toolbar/sort headers (Tab stops, Enter/Delete on the list), and
   Trial/Register initial focus (Username when Evaluate is disabled)
-  were fixed 2026-12-16. Scrollbars still lack accessible slider
-  semantics; a real screen-reader pass is in the desktop list above.
+  were fixed 2026-12-16. Scrollbar sliders and the spinbox gained accessible
+  set-value semantics 2026-12-16 (test-pending); a real screen-reader pass is in the desktop list above.
 - Theme: portal `SettingChanged` instant flip implemented 2026-12-15
   (fake-portal verified). Windows high-contrast captions and client
   surfaces follow system colors since 2026-12-16; menus, palette
@@ -205,7 +205,9 @@ evidence from the named platform before it is marked done.
   splitting the runner from the app lib or a rendering change, both
   maintainer decisions.
 - Smaller open items: MOVE WINDOW ±100000 clamp; settings minors
-  (`WindowWidth:0` garbage key, `PlaybackSpeed=0` clamp); `-0` sign
+  closed 2026-12-16 (save-side sanitize, negative window origin,
+  compiled-EXE trailer hotkey sanitize; test-pending; launcher
+  hotkey `vk` garbage in the ui crate remains); `-0` sign
   and >50-digit mantissa numeric edges; caption `":: "` ambiguity;
   FIND IMAGE adversarial near-match tiling cost; file-watch extra
   prompt on rescan churn; macOS/Linux/text-URL file drag-and-drop
