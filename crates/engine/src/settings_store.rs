@@ -944,33 +944,125 @@ pub fn resolve_symlink_target(path: &Path) -> io::Result<PathBuf> {
 /// died between creation and rename.
 const ORPHAN_TMP_MIN_AGE_NANOS: u128 = 3_600_000_000_000;
 
+/// Whether a process with `pid` currently exists. Conservative:
+/// anything short of a definite "no such process" counts as alive,
+/// so the orphan sweep below never deletes a file whose writer
+/// might still be running (a reused pid merely delays the sweep
+/// until that process exits — litter, never data loss). `pid == 0`
+/// is never a writer this app spawned a tmp for.
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // A pid above i32::MAX cannot be probed: cast to pid_t it
+        // would go negative, and kill(2) reads negative pids as
+        // process groups. Real pids never reach there, so treat
+        // the stamp as unprovable and keep the file.
+        if pid > i32::MAX as u32 {
+            return true;
+        }
+        // SAFETY: kill(pid, 0) sends no signal; it only probes
+        // existence/permission.
+        if unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+            return true;
+        }
+        // EPERM: exists but owned by another user. ESRCH: gone.
+        // Anything else is not proof of death.
+        io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(windows)]
+    {
+        // kernel32, declared like GetDiskFreeSpaceExW below (the
+        // windows crate feature is not enabled in this crate).
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+            fn GetExitCodeProcess(handle: *mut std::ffi::c_void, exit_code: *mut u32) -> i32;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+            fn GetLastError() -> u32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_INVALID_PARAMETER: u32 = 87;
+        // SAFETY: plain kernel32 calls; the handle, when non-null,
+        // is closed on every path below.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                // INVALID_PARAMETER is the documented "no such
+                // pid"; ACCESS_DENIED and friends mean it exists.
+                return GetLastError() != ERROR_INVALID_PARAMETER;
+            }
+            let mut exit_code = STILL_ACTIVE;
+            let queried = GetExitCodeProcess(handle, &mut exit_code) != 0;
+            CloseHandle(handle);
+            // A failed query is not proof of death either.
+            !queried || exit_code == STILL_ACTIVE
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        // No probe available: keep the file rather than guess.
+        true
+    }
+}
+
 /// Remove orphaned atomic-write tmp files from `dir`: names matching
 /// the exact `<name>.tmp.<pid>.<counter-hex>.<nanos>` scheme the
-/// atomic writers create, stamped more than
+/// atomic writers create (and the `<name>.snap.…` scheme the
+/// streamed in-place rollback snapshot uses — see
+/// [`stream_in_place_backup`]), stamped more than
 /// [`ORPHAN_TMP_MIN_AGE_NANOS`] before `now_nanos`, not created by
-/// this process, and not modified within the same window. The mtime
-/// condition matters for the streaming writers (COPY FILE, compile):
-/// a copy that legitimately runs for over an hour carries an old
-/// name stamp but a fresh mtime, and must not be swept from under
-/// its writer. Anything else — fresh tmp files a concurrent writer
-/// may still rename, this process's own, unrelated user files that
-/// merely contain `.tmp.` — is left alone. Best-effort: unreadable
+/// this process, whose writer pid no longer exists, and not
+/// modified within the same window. The mtime condition matters
+/// for the streaming writers (COPY FILE, compile): a copy that
+/// legitimately runs for over an hour carries an old name stamp
+/// but a fresh mtime, and must not be swept from under its writer.
+/// The pid condition covers the writer whose tmp mtime goes stale
+/// while it is still alive: a streamed snapshot is fully written
+/// (mtime frozen) before the in-place overwrite it protects even
+/// starts, and that overwrite — a huge COPY FILE from a slow
+/// source — can legitimately run past the age threshold; stamp +
+/// mtime alone would delete the live rollback snapshot mid-copy.
+/// Anything else — fresh tmp files a concurrent writer may still
+/// rename, this process's own, unrelated user files that merely
+/// contain `.tmp.` — is left alone. Best-effort: unreadable
 /// entries and failed removals are skipped. Returns how many files
 /// were removed.
+///
+/// Note what the sweep deliberately does NOT do: restore a `.snap`
+/// orphan over its destination. The suffix proves the orphan holds
+/// the destination's OLD content, but nothing in the name, stamp or
+/// mtimes proves the destination's current state — it may be torn
+/// by the crashed write, may hold that write's completed new
+/// content (crash after the final sync, before the snapshot was
+/// removed), or may hold a later edit by the user or another app.
+/// Restoring would roll back the latter two. Safe auto-restore
+/// needs a durable journal (old/new lengths + hashes recorded
+/// before the destination is touched) plus a way to tell a torn
+/// splice from a later edit, or a user decision; until then the
+/// snapshot is a manual-salvage copy whose window closes when this
+/// sweep reclaims it. Orphans in arbitrary user directories whose
+/// destination is never written again are likewise undiscoverable
+/// without scanning directories this app has no business scanning;
+/// the triggers are the config dir at startup and the destination
+/// being written again (reading it must not sweep: that is exactly
+/// when a torn destination's salvage copy matters most).
 pub fn sweep_orphan_tmp_files(dir: &Path, now_nanos: u128) -> usize {
-    sweep_orphan_tmp_files_filtered(dir, None, now_nanos)
+    sweep_orphan_tmp_files_filtered(dir, None, now_nanos, &pid_is_alive)
 }
 
 /// [`sweep_orphan_tmp_files`] narrowed to orphans of one destination
-/// file: only `<file-name>.tmp.<pid>.<counter-hex>.<nanos>` siblings
-/// of `path` are candidates. This is the form safe to run in
-/// arbitrary user directories (macro save, COPY FILE destination,
-/// compile output), where sweeping every stale tmp-shaped name
-/// would reach files this save has no business touching; orphans of
-/// the very file being written again are unambiguously this app's.
+/// file: only `<file-name>.tmp.<pid>.<counter-hex>.<nanos>` (and
+/// `.snap.…`) siblings of `path` are candidates. This is the form
+/// safe to run in arbitrary user directories (macro save, COPY FILE
+/// destination, compile output), where sweeping every stale
+/// tmp-shaped name would reach files this save has no business
+/// touching; orphans of the very file being written again are
+/// unambiguously this app's.
 pub fn sweep_orphan_tmp_files_for(path: &Path, now_nanos: u128) -> usize {
-    let (Some(dir), Some(base)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
-    else {
+    let (Some(dir), Some(base)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
         return 0;
     };
     let dir = if dir.as_os_str().is_empty() {
@@ -978,10 +1070,18 @@ pub fn sweep_orphan_tmp_files_for(path: &Path, now_nanos: u128) -> usize {
     } else {
         dir
     };
-    sweep_orphan_tmp_files_filtered(dir, Some(base), now_nanos)
+    sweep_orphan_tmp_files_filtered(dir, Some(base), now_nanos, &pid_is_alive)
 }
 
-fn sweep_orphan_tmp_files_filtered(dir: &Path, only_base: Option<&str>, now_nanos: u128) -> usize {
+/// [`sweep_orphan_tmp_files_filtered`] with the writer-liveness
+/// probe injected, so tests do not depend on which pids happen to
+/// exist on the test machine.
+fn sweep_orphan_tmp_files_filtered(
+    dir: &Path,
+    only_base: Option<&str>,
+    now_nanos: u128,
+    pid_alive: &dyn Fn(u32) -> bool,
+) -> usize {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
@@ -990,18 +1090,25 @@ fn sweep_orphan_tmp_files_filtered(dir: &Path, only_base: Option<&str>, now_nano
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        // Split from the right: <base>.tmp.<pid>.<counter>.<nanos>
+        // Split from the right:
+        // <base>.tmp.<pid>.<counter>.<nanos> (new content awaiting
+        // rename) or <base>.snap.<pid>.<counter>.<nanos> (old
+        // content snapshotted before an in-place overwrite).
         let mut parts = name.rsplitn(4, '.');
         let (Some(nanos), Some(counter), Some(pid), Some(base)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
             continue;
         };
-        if !base.ends_with(".tmp") || base.len() <= ".tmp".len() {
+        let Some(dest) = base
+            .strip_suffix(".tmp")
+            .or_else(|| base.strip_suffix(".snap"))
+            .filter(|dest| !dest.is_empty())
+        else {
             continue;
-        }
+        };
         if let Some(only) = only_base {
-            if &base[..base.len() - ".tmp".len()] != only {
+            if dest != only {
                 continue;
             }
         }
@@ -1011,7 +1118,14 @@ fn sweep_orphan_tmp_files_filtered(dir: &Path, only_base: Option<&str>, now_nano
         if counter.is_empty() || !counter.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        if pid == own_pid || now_nanos.saturating_sub(nanos) <= ORPHAN_TMP_MIN_AGE_NANOS {
+        // pid 0 is never a writer; a live pid may still be writing
+        // (see the sweep doc comment — a streamed snapshot's mtime
+        // freezes before the overwrite it protects starts).
+        if pid == 0
+            || pid == own_pid
+            || pid_alive(pid)
+            || now_nanos.saturating_sub(nanos) <= ORPHAN_TMP_MIN_AGE_NANOS
+        {
             continue;
         }
         if !entry.file_type().is_ok_and(|t| t.is_file()) {
@@ -1181,7 +1295,7 @@ fn ensure_space_for_in_place(path: &Path, old_len: u64, new_len: Option<u64>) ->
 /// for error rollback (see [`write_bytes_in_place`]). Settings,
 /// macros and the other stores are far below this. A destination
 /// above it (a large COPY FILE target) streams its snapshot to a
-/// sibling tmp file instead when the directory allows creating one
+/// `.snap` sibling file instead when the directory allows creating one
 /// and the free space covers snapshot plus growth; only when that
 /// is impossible too (read-only directory, rename denied at create
 /// time, near-full disk) does it rely on the space preflight plus
@@ -1190,12 +1304,17 @@ const IN_PLACE_BACKUP_CAP: u64 = 32 * 1024 * 1024;
 
 /// Snapshot of a destination's old content, held while an in-place
 /// overwrite runs so a mid-write failure can roll back. The file
-/// variant's tmp sibling is removed on drop — after a successful
-/// overwrite and after a rollback alike — and its name follows the
-/// atomic writers' `.tmp.<pid>.<counter>.<nanos>` scheme, so a
-/// crash that strands it is reclaimed by the orphan sweep (until
-/// then it is also the manual-salvage copy of the old content; the
-/// loaders do not restore from it automatically).
+/// variant's sibling is removed on drop — after a successful
+/// overwrite and after a rollback alike — and its name follows a
+/// `.snap.<pid>.<counter>.<nanos>` scheme distinct from the atomic
+/// writers' `.tmp.…` new-content siblings, so a crash-stranded
+/// orphan is identifiable as the OLD content (manual salvage, and
+/// a prerequisite for any future journal-based auto-restore; see
+/// [`sweep_orphan_tmp_files`] for why restoring it automatically
+/// is not safe today) while still being reclaimed by the orphan
+/// sweep. Snapshots stranded by older builds used the `.tmp.…`
+/// scheme and are indistinguishable from partial new content —
+/// another reason no loader may guess-restore an orphan.
 enum InPlaceBackup {
     Memory(Vec<u8>),
     File { tmp: PathBuf, file: fs::File },
@@ -1215,12 +1334,12 @@ impl Drop for InPlaceBackup {
 }
 
 /// Best-effort snapshot of the current content of `path` for
-/// rollback: in memory up to `cap`, streamed to a sibling tmp file
+/// rollback: in memory up to `cap`, streamed to a `.snap` sibling file
 /// above it. `None` when the file is empty, unreadable (a
 /// write-only destination must still be writable in place, as a
 /// truncating writer would), changed size while being read (the
 /// snapshot would not be a faithful copy of either version), or —
-/// for the streamed form — the directory refuses the tmp sibling
+/// for the streamed form — the directory refuses the `.snap` sibling
 /// or the known free space cannot hold the snapshot on top of the
 /// `growth` bytes the overwrite itself still needs. Taking the
 /// snapshot never touches the destination, so every failure here
@@ -1246,10 +1365,11 @@ fn read_in_place_backup(path: &Path, old_len: u64) -> Option<Vec<u8>> {
 }
 
 /// [`take_in_place_backup`]'s streamed form for destinations above
-/// the memory cap. The tmp sibling is created exclusively with the
-/// destination's own mode (unix) so the snapshot never exposes the
-/// old content more widely than the destination itself does — the
-/// JSON-store callers have already tightened that to owner-only.
+/// the memory cap. The `.snap` sibling (see [`InPlaceBackup`]) is
+/// created exclusively with the destination's own mode (unix) so
+/// the snapshot never exposes the old content more widely than the
+/// destination itself does — the JSON-store callers have already
+/// tightened that to owner-only.
 fn stream_in_place_backup(path: &Path, old_len: u64, growth: u64) -> Option<InPlaceBackup> {
     let mut source = fs::File::open(path).ok()?;
     if source.metadata().map(|md| md.len()).ok()? != old_len {
@@ -1263,12 +1383,12 @@ fn stream_in_place_backup(path: &Path, old_len: u64, growth: u64) -> Option<InPl
             return None;
         }
     }
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    static SNAP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(format!(
-        ".tmp.{}.{:x}.{}",
+        ".snap.{}.{:x}.{}",
         std::process::id(),
-        TMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+        SNAP_COUNTER.fetch_add(1, Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1347,7 +1467,7 @@ fn rollback_in_place(file: &mut fs::File, backup: Option<&mut InPlaceBackup>, ol
 ///   the write fails with the old content still whole and the
 ///   partial tail is truncated back off;
 /// - the old content is snapshotted first (in memory up to
-///   [`IN_PLACE_BACKUP_CAP`], streamed to a sibling tmp file above
+///   [`IN_PLACE_BACKUP_CAP`], streamed to a `.snap` sibling file above
 ///   it when the directory and free space allow), and any later
 ///   failure rewrites it before returning the error. The restore
 ///   writes within the allocation the file already holds, so it
@@ -1361,10 +1481,12 @@ fn rollback_in_place(file: &mut fs::File, backup: Option<&mut InPlaceBackup>, ol
 /// there is no entry to make durable (unlike the rename path).
 ///
 /// Residual, documented tradeoff: a crash or power loss mid-write
-/// (no chance to roll back; a streamed snapshot tmp may survive as
-/// a manual-salvage copy until the orphan sweep, but nothing
-/// restores it automatically), a destination no snapshot could be
-/// taken of (unreadable, or above the memory cap in a read-only
+/// (no chance to roll back; a streamed `.snap` snapshot may survive
+/// as a manual-salvage copy until the orphan sweep, but nothing
+/// restores it automatically — see [`sweep_orphan_tmp_files`] for
+/// why that cannot be done safely from the orphan alone), a
+/// destination no snapshot could be taken of (unreadable, or above
+/// the memory cap in a read-only
 /// directory / without room for the snapshot), and a rollback that
 /// itself fails can still leave the file torn — only the
 /// tmp+rename path, unavailable exactly in the read-only-directory
@@ -5443,9 +5565,13 @@ mod tests {
     /// A crash/kill between tmp creation and rename orphans
     /// `<name>.tmp.<pid>.<counter>.<nanos>` in the config dir
     /// forever. The startup sweep removes only files matching that
-    /// exact scheme, older than the threshold, from another process;
-    /// fresh tmp files (a concurrent writer), this process's own,
-    /// and unrelated user files stay.
+    /// exact scheme (or the `.snap` snapshot scheme), older than
+    /// the threshold, from another, now-dead process; fresh tmp
+    /// files (a concurrent writer), this process's own, a still-
+    /// live writer's (its snapshot mtime freezes before the
+    /// overwrite it protects starts, so stamp+mtime alone would
+    /// delete a live rollback snapshot mid-copy), a pid-0 stamp
+    /// (never a writer), and unrelated user files stay.
     #[test]
     fn sweep_orphan_tmp_files_removes_only_stale_foreign_tmp() {
         let dir = temp_file("orphan-sweep").parent().unwrap().to_path_buf();
@@ -5455,6 +5581,15 @@ mod tests {
             "settings.json.tmp.4242.1a.{}",
             now_nanos - 2 * hour
         ));
+        let stale_snap = dir.join(format!(
+            "settings.json.snap.4242.1e.{}",
+            now_nanos - 2 * hour
+        ));
+        let live_writer = dir.join(format!(
+            "settings.json.snap.4243.1f.{}",
+            now_nanos - 2 * hour
+        ));
+        let pid_zero = dir.join(format!("settings.json.tmp.0.20.{}", now_nanos - 2 * hour));
         let fresh = dir.join(format!(
             "settings.json.tmp.4242.1b.{}",
             now_nanos - hour / 2
@@ -5466,27 +5601,101 @@ mod tests {
         ));
         let user = dir.join("notes.tmp.4242.1d.notanumber");
         let plain = dir.join("settings.json");
-        for p in [&stale, &fresh, &own, &user, &plain] {
+        for p in [
+            &stale,
+            &stale_snap,
+            &live_writer,
+            &pid_zero,
+            &fresh,
+            &own,
+            &user,
+            &plain,
+        ] {
             fs::write(p, "x").unwrap();
         }
         // The sweep also requires a stale mtime (a still-streaming
-        // writer keeps it fresh); age the stale candidate's mtime
-        // to match its name stamp.
+        // writer keeps it fresh); age the stale candidates' mtimes
+        // to match their name stamps.
+        for p in [&stale, &stale_snap, &live_writer, &pid_zero] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(
+                    std::time::UNIX_EPOCH
+                        + std::time::Duration::from_nanos((now_nanos - 2 * hour) as u64),
+                )
+                .unwrap();
+        }
+        // Injected liveness: only pid 4243 is alive, so the result
+        // does not depend on which pids exist on the test machine.
+        let removed = sweep_orphan_tmp_files_filtered(&dir, None, now_nanos, &|pid| pid == 4243);
+        assert_eq!(removed, 2);
+        assert!(!stale.exists());
+        assert!(!stale_snap.exists());
+        for p in [&live_writer, &pid_zero, &fresh, &own, &user, &plain] {
+            assert!(p.exists(), "{} must survive the sweep", p.display());
+        }
+    }
+
+    /// The liveness probe itself: this process is alive, pid 0 is
+    /// never a writer. (A definitely-dead pid cannot be named
+    /// reliably — it may be reused — so dead-pid sweeping is
+    /// covered through the injected predicate above.)
+    #[test]
+    fn pid_is_alive_probes_self_and_zero() {
+        assert!(pid_is_alive(std::process::id()));
+        assert!(!pid_is_alive(0));
+    }
+
+    /// Pin the documented no-auto-restore limit: a `.snap` orphan
+    /// proves it holds the destination's OLD content, but the
+    /// destination may be torn, may hold the crashed write's
+    /// completed new content, or may hold a later user edit —
+    /// name/stamp/mtime cannot tell those apart, so neither the
+    /// loader nor the sweep may roll the destination back to the
+    /// snapshot. The orphan survives as a manual-salvage copy
+    /// until the stale sweep reclaims it; the destination bytes
+    /// are never touched by either.
+    #[test]
+    fn orphan_snapshot_is_salvage_only_not_auto_restored() {
+        let dir = temp_file("orphan-snap-no-restore")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let hour: u128 = 3_600_000_000_000;
+        // Destination holds content newer than the snapshot (a
+        // completed write or a later edit — indistinguishable from
+        // a torn splice by metadata alone).
+        let dest = dir.join("macro.mcr");
+        fs::write(&dest, "newer-content").unwrap();
+        let snap = dir.join(format!("macro.mcr.snap.4242.1a.{}", now_nanos - 2 * hour));
+        fs::write(&snap, "old-content").unwrap();
         fs::OpenOptions::new()
             .write(true)
-            .open(&stale)
+            .open(&snap)
             .unwrap()
             .set_modified(
                 std::time::UNIX_EPOCH
                     + std::time::Duration::from_nanos((now_nanos - 2 * hour) as u64),
             )
             .unwrap();
-        let removed = sweep_orphan_tmp_files(&dir, now_nanos);
+
+        // Reading the destination does not restore (or sweep) it.
+        assert_eq!(read_store_text(&dest).unwrap(), "newer-content");
+        assert!(snap.exists(), "read must not sweep the salvage copy");
+
+        // The stale sweep reclaims the orphan but still does not
+        // roll the destination back.
+        let removed =
+            sweep_orphan_tmp_files_filtered(&dir, Some("macro.mcr"), now_nanos, &|_| false);
         assert_eq!(removed, 1);
-        assert!(!stale.exists());
-        for p in [&fresh, &own, &user, &plain] {
-            assert!(p.exists(), "{} must survive the sweep", p.display());
-        }
+        assert!(!snap.exists());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "newer-content");
     }
 
     /// Orphans in arbitrary user directories (macro save, COPY FILE,
@@ -5498,7 +5707,10 @@ mod tests {
     /// destination performs the sweep opportunistically.
     #[test]
     fn sweep_orphan_tmp_files_for_only_same_destination() {
-        let dir = temp_file("orphan-sweep-for").parent().unwrap().to_path_buf();
+        let dir = temp_file("orphan-sweep-for")
+            .parent()
+            .unwrap()
+            .to_path_buf();
         let now_nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -5527,7 +5739,12 @@ mod tests {
         age_mtime(&orphan, 2 * hour);
         age_mtime(&other, 2 * hour);
         // `streaming` keeps its fresh mtime despite the old stamp.
-        assert_eq!(sweep_orphan_tmp_files_for(&dest, now_nanos), 1);
+        // Injected dead-pid predicate: pid 4242 may exist on the
+        // test machine, and a live writer's orphan must survive.
+        assert_eq!(
+            sweep_orphan_tmp_files_filtered(&dir, Some("macro.mcr"), now_nanos, &|_| false),
+            1
+        );
         assert!(!orphan.exists());
         for p in [&streaming, &other, &user, &dest] {
             assert!(p.exists(), "{} must survive the sweep", p.display());
@@ -5540,7 +5757,13 @@ mod tests {
         age_mtime(&orphan2, 2 * hour);
         write_file_atomic(&dest, b"new").unwrap();
         assert_eq!(fs::read_to_string(&dest).unwrap(), "new");
-        assert!(!orphan2.exists(), "write must sweep its own orphan");
+        // Swept unless pid 4242 happens to be a live process on
+        // this machine, in which case keeping it is the point.
+        assert_eq!(
+            orphan2.exists(),
+            pid_is_alive(4242),
+            "write must sweep its own orphan (unless its pid is live)"
+        );
         assert!(other.exists(), "other file's tmp is not ours to sweep");
     }
 
@@ -5636,8 +5859,7 @@ mod tests {
                 }
                 copy_file_region(source, file, start, end)
             };
-        let err =
-            copy_in_place_with(&src, &dst, Some(new.len() as u64), fail_prefix).unwrap_err();
+        let err = copy_in_place_with(&src, &dst, Some(new.len() as u64), fail_prefix).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);
         assert_eq!(fs::read(&dst).unwrap(), old);
 
@@ -5651,10 +5873,13 @@ mod tests {
 
     /// A destination above the in-memory snapshot cap used to have
     /// no rollback at all: a mid-write failure left the torn prefix
-    /// in place. It now streams the snapshot to a sibling tmp file
-    /// (cap injected small here instead of a 32 MiB fixture), rolls
-    /// back from it, and removes it on both the failure and the
-    /// success path — for the byte writer and the COPY FILE writer.
+    /// in place. It now streams the snapshot to a `.snap` sibling
+    /// file (cap injected small here instead of a 32 MiB fixture) —
+    /// distinct from the atomic writers' `.tmp` new-content
+    /// siblings, so a crash-stranded orphan is identifiable as the
+    /// old content — rolls back from it, and removes it on both
+    /// the failure and the success path, for the byte writer and
+    /// the COPY FILE writer.
     #[test]
     fn in_place_backup_streams_to_sibling_tmp_over_memory_cap() {
         let dir = temp_file("in-place-streamed-backup")
@@ -5665,7 +5890,10 @@ mod tests {
             fs::read_dir(dir)
                 .unwrap()
                 .flatten()
-                .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+                .filter(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    name.contains(".tmp.") || name.contains(".snap.")
+                })
                 .count()
         };
         let old: Vec<u8> = (0..64u8).collect();
@@ -5677,27 +5905,54 @@ mod tests {
         let path = dir.join("big.mcr");
         fs::write(&path, &old).unwrap();
         let mut calls = 0;
+        let mut snap_seen: Vec<String> = Vec::new();
         let fail_prefix = &mut |file: &mut fs::File, chunk: &[u8]| {
             calls += 1;
             if calls == 1 {
+                // The snapshot sibling exists before the destination
+                // is touched, under the `.snap` scheme.
+                snap_seen = fs::read_dir(&dir)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.contains(".snap."))
+                    .collect();
                 return file.write_all(chunk);
             }
             file.write_all(&chunk[..chunk.len() / 2])?;
             Err(io::Error::new(io::ErrorKind::StorageFull, "enospc"))
         };
         let err = write_bytes_in_place_with_cap(&path, &new, fail_prefix, 8).unwrap_err();
+        assert_eq!(
+            snap_seen.len(),
+            1,
+            "one .snap sibling during write: {snap_seen:?}"
+        );
+        assert!(
+            snap_seen[0].starts_with(&format!("big.mcr.snap.{}.", std::process::id())),
+            "snapshot name carries destination + writer pid: {}",
+            snap_seen[0]
+        );
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);
         assert_eq!(
             fs::read(&path).unwrap(),
             old,
             "streamed snapshot rolls back"
         );
-        assert_eq!(tmp_siblings(&dir), 0, "snapshot tmp removed after rollback");
+        assert_eq!(
+            tmp_siblings(&dir),
+            0,
+            "snapshot sibling removed after rollback"
+        );
 
         // Success over the cap lands exactly and leaves no snapshot.
         write_bytes_in_place_with_cap(&path, &new, &mut |f, c| f.write_all(c), 8).unwrap();
         assert_eq!(fs::read(&path).unwrap(), new);
-        assert_eq!(tmp_siblings(&dir), 0, "snapshot tmp removed after success");
+        assert_eq!(
+            tmp_siblings(&dir),
+            0,
+            "snapshot sibling removed after success"
+        );
 
         // COPY FILE writer: same streamed rollback.
         let src = dir.join("src.dat");
@@ -5717,7 +5972,11 @@ mod tests {
             copy_in_place_with_cap(&src, &dst, Some(new.len() as u64), fail_prefix, 8).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);
         assert_eq!(fs::read(&dst).unwrap(), old, "streamed snapshot rolls back");
-        assert_eq!(tmp_siblings(&dir), 0, "snapshot tmp removed after rollback");
+        assert_eq!(
+            tmp_siblings(&dir),
+            0,
+            "snapshot sibling removed after rollback"
+        );
     }
 
     /// In-place overwrite replaces content exactly (no stale tail
