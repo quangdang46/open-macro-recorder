@@ -1027,6 +1027,102 @@ mod tests {
     }
 
     #[test]
+    fn trial_days_exact_expiry_boundary() {
+        // `TimeSpan.Days` truncation at the boundary: exactly 39 days
+        // after the start one whole day remains (Evaluate still
+        // enabled), one second later the remaining 23:59:59 truncates
+        // to 0 (expired caption), and past the end the count goes
+        // negative rather than clamping at 0.
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-license-boundary-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = trial_days_left_in(&dir, 40, Local::now().naive_local());
+        let file_ct = creation_local(&dir.join(TRIAL_MARKER_NAME)).unwrap();
+        let dir_ct = creation_local(&dir).unwrap();
+        let start = file_ct.min(dir_ct);
+        assert_eq!(trial_days_left_in(&dir, 40, start), 40);
+        assert_eq!(
+            trial_days_left_in(&dir, 40, start + Duration::days(39)),
+            1
+        );
+        assert_eq!(
+            trial_days_left_in(&dir, 40, start + Duration::days(39) + Duration::seconds(1)),
+            0
+        );
+        assert_eq!(
+            trial_days_left_in(&dir, 40, start + Duration::days(40)),
+            0
+        );
+        assert_eq!(
+            trial_days_left_in(&dir, 40, start + Duration::days(41)),
+            -1
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_or_empty_trial_marker_is_not_rewritten() {
+        // Marker content is never read — only creation timestamps
+        // count — so a garbled or truncated `config.ini` neither
+        // resets nor extends the trial, and the file is left as-is
+        // (creation is write-once; rewriting would move the mtime
+        // fallback start on filesystems without birth times).
+        for (tag, content) in [("garbage", "not an ini file\x00\x01"), ("empty", "")] {
+            let dir = std::env::temp_dir().join(format!(
+                "openrecorder-license-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(TRIAL_MARKER_NAME), content).unwrap();
+            let left = trial_days_left_in(&dir, 40, Local::now().naive_local());
+            assert!((39..=40).contains(&left), "{tag} marker left={left}");
+            assert_eq!(
+                fs::read_to_string(dir.join(TRIAL_MARKER_NAME)).unwrap(),
+                content,
+                "{tag} marker must not be rewritten"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn wrapped_serial_with_whitespace_still_verifies() {
+        // A serial pasted from a wrapped email (CRLF + spaces + tabs
+        // inside the Base64, padding around it) verifies like the
+        // clean serial — `Convert.FromBase64String` ignores every
+        // char <= 0x20.
+        let serial = mint_serial("wrapped@example.com", 2400, false);
+        let mut wrapped = String::from("  ");
+        for (i, chunk) in serial.as_bytes().chunks(16).enumerate() {
+            if i > 0 {
+                wrapped.push_str("\r\n\t ");
+            }
+            wrapped.push_str(std::str::from_utf8(chunk).unwrap());
+        }
+        wrapped.push_str(" \n");
+        assert_eq!(
+            verify_key_at(
+                "wrapped@example.com",
+                &wrapped,
+                dt(2020, 6, 1),
+                dt(2020, 6, 1)
+            ),
+            VerifyResult::Ok
+        );
+    }
+
+    #[test]
     fn trial_marker_content_matches_csharp() {
         assert!(TRIAL_MARKER_CONTENT.contains("[AuthSection]"));
         assert!(TRIAL_MARKER_CONTENT.contains("RGF0ZT1GRjMy"));
