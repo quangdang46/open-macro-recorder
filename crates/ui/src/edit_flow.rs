@@ -892,15 +892,28 @@ impl Default for AppState {
 /// - line endings normalized CRLF -> LF or -> lone CR;
 /// - the final line break stripped (managers with a trim option)
 ///   or extra blank lines appended — copy always ends each row
-///   with CRLF and paste splits on lines, so the trailing break
-///   run carries no payload;
-/// - one trailing NUL terminator included by some owners
-///   (the Wayland portal reader strips the same).
+///   with CRLF and paste splits on lines and skips whitespace-only
+///   ones, so trailing blank/whitespace-only lines carry no
+///   payload (a whitespace-only line BETWEEN rows is still a
+///   mismatch, as is trailing space/tab on a content line);
+/// - trailing NUL terminators included by some owners
+///   (the Wayland portal reader strips the same);
+/// - one leading BOM, added by managers that store/restore the
+///   text as a UTF-8 file (paste strips it too — see
+///   [`AppState::paste`] — so the rows still insert identically).
 fn clipboard_copy_landed(got: &str, want: &str) -> bool {
     fn normalize(s: &str) -> String {
-        let s = s.strip_suffix('\0').unwrap_or(s);
+        let s = s.strip_prefix('\u{feff}').unwrap_or(s);
+        let s = s.trim_end_matches('\0');
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
-        s.trim_end_matches('\n').to_string()
+        let mut lines: Vec<&str> = s.split('\n').collect();
+        while lines
+            .last()
+            .is_some_and(|line| line.trim_matches([' ', '\t']).is_empty())
+        {
+            lines.pop();
+        }
+        lines.join("\n")
     }
     normalize(got) == normalize(want)
 }
@@ -2677,6 +2690,14 @@ impl AppState {
                 self.clipboard_text.clone()
             }
         };
+        // A clipboard owner/manager that stores the text as a UTF-8
+        // file can re-serve it with a leading BOM; it is never part
+        // of the first command line, and leaving it in makes the
+        // first line unparseable (aborting the whole paste).
+        let clipboard_text = clipboard_text
+            .strip_prefix('\u{feff}')
+            .map(str::to_string)
+            .unwrap_or(clipboard_text);
         let mut parsed: Vec<SharedCommand> = Vec::new();
         for line in clipboard_text.split('\n') {
             // `Split("\n", RemoveEmptyEntries)` drops only "" entries.
@@ -5209,6 +5230,18 @@ mod tests {
         assert!(!clipboard_copy_landed("A\r\n", "A\r\nB\r\n"));
         assert!(!clipboard_copy_landed("A\r\nC\r\n", "A\r\nB\r\n"));
         assert!(!clipboard_copy_landed("", "A\r\n"));
+        // Owner rewrites paste inserts identically from: a leading
+        // BOM, trailing whitespace-only lines (paste skips them),
+        // and a run of trailing NUL terminators.
+        assert!(clipboard_copy_landed("\u{feff}A\r\nB\r\n", "A\r\nB\r\n"));
+        assert!(clipboard_copy_landed("A\r\nB\r\n \t\r\n", "A\r\nB\r\n"));
+        assert!(clipboard_copy_landed("A\r\nB\r\n\0\0", "A\r\nB\r\n"));
+        // …but an interior whitespace-only line, trailing space on
+        // a content line, and a payload-significant trailing space
+        // the manager trimmed are still real mismatches.
+        assert!(!clipboard_copy_landed("A\r\n \r\nB\r\n", "A\r\nB\r\n"));
+        assert!(!clipboard_copy_landed("A \r\n", "A\r\n"));
+        assert!(!clipboard_copy_landed("LABEL :\r\n", "LABEL : \r\n"));
     }
 
     #[test]
@@ -5232,7 +5265,7 @@ mod tests {
                 *self.text.lock().unwrap() = (self.rewrite)(text);
             }
         }
-        let rewrites: [fn(&str) -> String; 4] = [
+        let rewrites: [fn(&str) -> String; 6] = [
             // CRLF normalized to LF (the pre-existing tolerance).
             |t| t.replace("\r\n", "\n"),
             // CRLF normalized to lone CR.
@@ -5241,6 +5274,10 @@ mod tests {
             |t| t.trim_end_matches("\r\n").to_string(),
             // Extra blank lines + NUL terminator appended.
             |t| format!("{t}\r\n\0"),
+            // Stored/restored as a UTF-8 file: leading BOM added.
+            |t| format!("\u{feff}{t}"),
+            // Trailing whitespace-only line + NUL run appended.
+            |t| format!("{t} \t\r\n\0\0"),
         ];
         for rewrite in rewrites {
             let host = Arc::new(RewriteHost {
@@ -5348,6 +5385,18 @@ mod tests {
         bad.set_clipboard_text("DELAY : 100\nLABEL\nCOMMENT : x");
         bad.paste();
         assert!(names(&bad).is_empty());
+    }
+
+    #[test]
+    fn paste_tolerates_leading_bom_and_trailing_nuls() {
+        // The read-back verify counts a BOM-prefixed / NUL-terminated
+        // clipboard as landed (see `clipboard_copy_landed`), so paste
+        // must insert the same rows from that text — otherwise cut
+        // could delete rows paste cannot bring back.
+        let mut state = AppState::new();
+        state.set_clipboard_text("\u{feff}DELAY : 100\r\nCOMMENT : hi\r\n\0\0");
+        state.paste();
+        assert_eq!(names(&state), vec!["DELAY", "COMMENT"]);
     }
 
     #[test]
