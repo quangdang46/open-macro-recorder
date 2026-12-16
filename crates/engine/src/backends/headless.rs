@@ -249,9 +249,13 @@ impl PlatformHost for HeadlessHost {
         // has no `--` support): a dash-leading target that is a
         // real file opens via its absolute path, one that is not
         // is rejected here instead of failing as a launcher syntax
-        // error (see `launcher_url_target`).
+        // error (see `launcher_url_target`). A schemeless local
+        // target first gets its environment spellings expanded
+        // (`~/page.html`, `%USERPROFILE%\page.html`), which
+        // `xdg-open` would otherwise look up literally.
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let target = crate::backends::launcher_url_target(url, &cwd)?;
+        let expanded = crate::macro_path::expand_open_url(url);
+        let target = crate::backends::launcher_url_target(&expanded, &cwd)?;
         let mut cmd = std::process::Command::new("xdg-open");
         cmd.arg(&target);
         run_launcher(cmd, std::time::Duration::from_secs(5))
@@ -275,10 +279,19 @@ impl PlatformHost for HeadlessHost {
     ) -> Result<(), String> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let path_var = std::env::var_os("PATH");
+        // Environment spellings (`~/tool.sh`, `$HOME/tool.sh`,
+        // `%USERPROFILE%\notes.txt`) expand first: `ShellExecuteW`
+        // expands `%VAR%` on Windows, but `exec`/`xdg-open` expand
+        // nothing, so the literal spelling silently missed (see
+        // `macro_path`). Arguments expand the same way, before the
+        // quote-aware split downstream.
+        let expanded_path = crate::macro_path::expand_open_file_path(path);
+        let expanded_args = crate::macro_path::expand_open_file_arguments(arguments);
+        let arguments: &str = &expanded_args;
         // Windows-authored `sub\prog` spelling: resolve to the real
         // file before planning, or the `\` reads as a bare name and
         // the launch misses (see `macro_path`).
-        let resolved = crate::macro_path::resolve_existing(path);
+        let resolved = crate::macro_path::resolve_existing(&expanded_path);
         let plan = open_file_plan(&resolved, &cwd, path_var.as_deref());
         // A document/folder/scheme target with extra arguments:
         // `xdg-open` cannot forward them (appending them is a

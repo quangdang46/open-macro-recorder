@@ -24,13 +24,21 @@
 //! directory on every surface (UI, `--play`, scheduler, launcher,
 //! compiled runner), exactly like the specified `File.Exists` /
 //! `Process.Start`; nothing here anchors them to the `.mcr` folder.
-//! Environment-variable spellings (`%TEMP%\x`, `~/x`, `$HOME/x`) are
-//! likewise left verbatim: the specified passes the string straight
-//! to the OS APIs, so any expansion is the OS shell's business
-//! (Windows `ShellExecuteW`), not the macro engine's.
+//!
+//! Environment-variable spellings in `OPEN FILE` / `OPEN WEBSITE`
+//! targets and `OPEN FILE` arguments are the one exception, handled
+//! by [`expand_open_file_path`] and friends below: the specified
+//! hands those strings to Windows `ShellExecuteW`, which expands
+//! `%VAR%` itself, but the Unix launchers (`exec`, `xdg-open`,
+//! `/usr/bin/open`) expand nothing — a macro opening
+//! `%USERPROFILE%\notes.txt`, `~/tool.sh` or `$HOME/tool.sh` (the
+//! last two also being how a Unix user hand-types the path) failed
+//! silently in playback, which swallows launch errors. The plain
+//! file commands (`COPY`/`DELETE`/`IF FILE EXISTS`) keep the
+//! verbatim spelling: `File.Exists` and friends never expanded
+//! anything on Windows either.
 
 use std::borrow::Cow;
-#[cfg(not(windows))]
 use std::path::Path;
 
 /// Resolve a path that is about to be read / opened / tested for
@@ -69,6 +77,206 @@ fn resolve(path: &str, for_write: bool) -> Cow<'_, str> {
         Cow::Owned(translated)
     } else {
         Cow::Borrowed(path)
+    }
+}
+
+/// Expand the environment spellings in an `OPEN FILE` target for a
+/// Unix launcher: a leading `~/` (or a bare `~`), `$VAR` / `${VAR}`
+/// and the Windows `%VAR%` form `ShellExecuteW` would have expanded.
+/// Only variables that are actually defined expand — an undefined
+/// `%NOPE%` / `$NOPE` stays literal, exactly as
+/// `ExpandEnvironmentStrings` leaves it — and a literal path that
+/// already exists wins untouched, like the `\` translation above (a
+/// real directory named `$HOME` keeps working). The Windows
+/// spellings `%USERPROFILE%` and `%TEMP%`/`%TMP%`, which have no
+/// same-named Unix variable, map to `$HOME` and `$TMPDIR` (or
+/// `/tmp`) when the variable itself is undefined, so a shared macro
+/// opening a document under the profile or temp folder still lands
+/// somewhere sensible. Compiled everywhere so it is unit-testable
+/// off Unix; only the Linux/macOS backends call it (on Windows the
+/// shell expands `%VAR%` and `$VAR`/`~` are literal there).
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn expand_open_file_path(path: &str) -> Cow<'_, str> {
+    if Path::new(path).exists() {
+        return Cow::Borrowed(path);
+    }
+    expand_spellings(path, Tilde::LeadingOnly, &env_lookup)
+}
+
+/// Expand the environment spellings in an `OPEN FILE` arguments
+/// string, before the quote-aware split: `ShellExecuteW` expands
+/// `%VAR%` in the parameters too, and a Unix user typing
+/// `$HOME/file.txt` or a word-leading `~/file.txt` means the
+/// expanded path, not a literal `$`/`~` argument. Expansion runs
+/// before splitting, so a value containing spaces splits unless the
+/// macro quoted it (`"%USERPROFILE%\a b.txt"`), matching the
+/// Windows command-line parsing; a quoted `~/…` does not expand
+/// (shell rule), while quoted `$VAR`/`%VAR%` do (Windows rule).
+/// Undefined variables stay literal, so an argument that merely
+/// contains a price or a regex (`$5`, `100%`) is untouched.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn expand_open_file_arguments(arguments: &str) -> Cow<'_, str> {
+    expand_spellings(arguments, Tilde::WordLeading, &env_lookup)
+}
+
+/// Expand the environment spellings in an `OPEN WEBSITE` target
+/// that is really a local path (`~/page.html`,
+/// `%USERPROFILE%\page.html` — `ShellExecuteW` expands and opens
+/// the file). A target with a scheme (`https://…?a=$HOME`) is
+/// returned verbatim: `$`/`%` in a URL query are data, not
+/// spellings to expand.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn expand_open_url(url: &str) -> Cow<'_, str> {
+    if url.contains("://") {
+        return Cow::Borrowed(url);
+    }
+    expand_open_file_path(url)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tilde {
+    /// Only at the very start of the string (a path target).
+    LeadingOnly,
+    /// At the start of any unquoted word (an arguments string).
+    WordLeading,
+}
+
+/// Look up `name` for expansion. `percent` marks the `%VAR%`
+/// spelling: Windows variable names are case-insensitive, so
+/// `%home%` finds `HOME`, and the profile/temp aliases apply.
+/// `$VAR` is the Unix spelling and stays case-sensitive, like the
+/// shell. A defined-but-empty variable expands to nothing; a
+/// non-UTF-8 value does not expand (the literal spelling is kept
+/// rather than lossy-mangled).
+fn env_lookup(name: &str, percent: bool) -> Option<String> {
+    if let Ok(value) = std::env::var(name) {
+        return Some(value);
+    }
+    if !percent {
+        return None;
+    }
+    let upper = name.to_ascii_uppercase();
+    if upper != name {
+        if let Ok(value) = std::env::var(&upper) {
+            return Some(value);
+        }
+    }
+    match upper.as_str() {
+        "USERPROFILE" => std::env::var("HOME").ok(),
+        "TEMP" | "TMP" => Some(std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string())),
+        _ => None,
+    }
+}
+
+fn expand_spellings<'a>(
+    input: &'a str,
+    tilde: Tilde,
+    lookup: &dyn Fn(&str, bool) -> Option<String>,
+) -> Cow<'a, str> {
+    let bytes = input.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut in_quotes = false;
+    let mut i = 0usize;
+    // Append the literal run before `at`, then `replacement`.
+    macro_rules! emit {
+        ($at:expr, $replacement:expr) => {{
+            let buf = out.get_or_insert_with(String::new);
+            buf.push_str(&input[copied..$at]);
+            buf.push_str($replacement);
+        }};
+    }
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                in_quotes = !in_quotes;
+                i += 1;
+            }
+            b'~' if !in_quotes
+                && (i == 0
+                    || (tilde == Tilde::WordLeading && bytes[i - 1].is_ascii_whitespace()))
+                && (i + 1 == bytes.len()
+                    || matches!(bytes[i + 1], b'/' | b'\\')
+                    || (tilde == Tilde::WordLeading && bytes[i + 1].is_ascii_whitespace())) =>
+            {
+                match lookup("HOME", false) {
+                    Some(home) if !home.is_empty() => {
+                        emit!(i, &home);
+                        i += 1;
+                        copied = i;
+                    }
+                    _ => i += 1,
+                }
+            }
+            b'$' => {
+                let (name, end) = if bytes.get(i + 1) == Some(&b'{') {
+                    let start = i + 2;
+                    let mut j = start;
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                    {
+                        j += 1;
+                    }
+                    if j > start
+                        && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_')
+                        && bytes.get(j) == Some(&b'}')
+                    {
+                        (Some(&input[start..j]), j + 1)
+                    } else {
+                        (None, i + 1)
+                    }
+                } else {
+                    let start = i + 1;
+                    let mut j = start;
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                    {
+                        j += 1;
+                    }
+                    if j > start && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
+                        (Some(&input[start..j]), j)
+                    } else {
+                        (None, i + 1)
+                    }
+                };
+                match name.and_then(|name| lookup(name, false).map(|value| (value, end))) {
+                    Some((value, end)) => {
+                        emit!(i, &value);
+                        i = end;
+                        copied = i;
+                    }
+                    None => i += 1,
+                }
+            }
+            b'%' => {
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'(' | b')'))
+                {
+                    j += 1;
+                }
+                let value = if j > start && bytes.get(j) == Some(&b'%') {
+                    lookup(&input[start..j], true)
+                } else {
+                    None
+                };
+                match value {
+                    Some(value) => {
+                        emit!(i, &value);
+                        i = j + 1;
+                        copied = i;
+                    }
+                    None => i += 1,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[copied..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
     }
 }
 
@@ -111,6 +319,122 @@ mod tests {
         // surfaces exactly as before).
         let orphan = format!("{}\\gone\\new.txt", dir.display());
         assert_eq!(resolve_for_write(&orphan), orphan);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod expand_tests {
+    use super::*;
+
+    fn lookup(name: &str, percent: bool) -> Option<String> {
+        // Mirror `env_lookup`'s contract with a fixed environment:
+        // HOME/EMPTY defined, `%VAR%` case-insensitive with the
+        // profile/temp aliases, `$VAR` case-sensitive.
+        let exact = match name {
+            "HOME" => Some("/home/u"),
+            "EMPTY" => Some(""),
+            "ProgramFiles(x86)" => Some("/opt/pf86"),
+            _ => None,
+        };
+        if exact.is_some() || !percent {
+            return exact.map(str::to_string);
+        }
+        match name.to_ascii_uppercase().as_str() {
+            "HOME" => Some("/home/u".to_string()),
+            "USERPROFILE" => Some("/home/u".to_string()),
+            "TEMP" | "TMP" => Some("/tmp".to_string()),
+            _ => None,
+        }
+    }
+
+    fn path(input: &str) -> String {
+        expand_spellings(input, Tilde::LeadingOnly, &lookup).into_owned()
+    }
+
+    fn args(input: &str) -> String {
+        expand_spellings(input, Tilde::WordLeading, &lookup).into_owned()
+    }
+
+    #[test]
+    fn open_file_path_expands_tilde_dollar_and_percent_spellings() {
+        // Regression: the Unix launchers expand nothing, so these
+        // targets — all of which work on Windows via ShellExecuteW
+        // (`%VAR%`) or in any Unix shell (`~/`, `$HOME/`) — failed
+        // silently in playback.
+        assert_eq!(path("~/tool.sh"), "/home/u/tool.sh");
+        assert_eq!(path("~"), "/home/u");
+        assert_eq!(path("$HOME/tool.sh"), "/home/u/tool.sh");
+        assert_eq!(path("${HOME}/tool.sh"), "/home/u/tool.sh");
+        assert_eq!(path("%HOME%/tool.sh"), "/home/u/tool.sh");
+        // Windows-authored spellings: case-insensitive name, the
+        // profile/temp aliases, backslash separators kept for
+        // `resolve_existing` to translate.
+        assert_eq!(path("%home%\\tool.sh"), "/home/u\\tool.sh");
+        assert_eq!(path("%USERPROFILE%\\notes.txt"), "/home/u\\notes.txt");
+        assert_eq!(path("%TEMP%\\out.txt"), "/tmp\\out.txt");
+        assert_eq!(path("%ProgramFiles(x86)%\\app.exe"), "/opt/pf86\\app.exe");
+        // Mid-path expansion, like ExpandEnvironmentStrings.
+        assert_eq!(path("/srv/$HOME/x"), "/srv//home/u/x");
+        // A defined-but-empty variable expands to nothing.
+        assert_eq!(path("$EMPTY/x"), "/x");
+    }
+
+    #[test]
+    fn undefined_and_literal_spellings_stay_verbatim() {
+        assert_eq!(path("$NOPE/x"), "$NOPE/x");
+        assert_eq!(path("%NOPE%/x"), "%NOPE%/x");
+        assert_eq!(path("${NOPE}/x"), "${NOPE}/x");
+        // Not variable spellings at all.
+        assert_eq!(path("$5"), "$5");
+        assert_eq!(path("$$"), "$$");
+        assert_eq!(path("${}/x"), "${}/x");
+        assert_eq!(path("${HOME/x"), "${HOME/x");
+        assert_eq!(path("100%"), "100%");
+        assert_eq!(path("%%"), "%%");
+        assert_eq!(path("%1"), "%1");
+        // `~user` is not expanded (no passwd lookup), and a tilde
+        // that is not leading is data.
+        assert_eq!(path("~root/x"), "~root/x");
+        assert_eq!(path("/srv/~/x"), "/srv/~/x");
+        // `$VAR` stays case-sensitive like the shell.
+        assert_eq!(path("$home/x"), "$home/x");
+    }
+
+    #[test]
+    fn open_file_arguments_expand_word_leading_tilde_and_env() {
+        assert_eq!(args("$HOME/a.txt ~/b.txt"), "/home/u/a.txt /home/u/b.txt");
+        assert_eq!(args("--out %TEMP%\\o.txt"), "--out /tmp\\o.txt");
+        // Quoted env still expands (Windows rule); quoted tilde
+        // does not (shell rule).
+        assert_eq!(args("\"$HOME/a b.txt\""), "\"/home/u/a b.txt\"");
+        assert_eq!(args("\"~/a b.txt\""), "\"~/a b.txt\"");
+        // A tilde glued to a word or after `=` is data, as in the
+        // shell; prices/regexes are untouched.
+        assert_eq!(args("--file=~/a.txt"), "--file=~/a.txt");
+        assert_eq!(args("cost $5 100% ~"), "cost $5 100% /home/u");
+        assert_eq!(args(""), "");
+        assert_eq!(args("--flag \"a b\""), "--flag \"a b\"");
+    }
+
+    #[test]
+    fn open_url_expands_only_local_path_targets() {
+        // A scheme URL is verbatim even when its query looks like a
+        // spelling; a schemeless target is a local path.
+        assert_eq!(
+            expand_open_url("https://example.com/?a=$HOME&b=%TEMP%"),
+            "https://example.com/?a=$HOME&b=%TEMP%"
+        );
+        // The real-environment forms: `~` expands iff HOME is set,
+        // and an existing literal path wins.
+        let dir = std::env::temp_dir().join(format!("or-macro-path-expand-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let literal = dir.join("$HOME");
+        std::fs::write(&literal, b"x").unwrap();
+        assert_eq!(
+            expand_open_file_path(literal.to_str().unwrap()),
+            literal.to_str().unwrap()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
