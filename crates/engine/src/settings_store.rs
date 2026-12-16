@@ -2446,7 +2446,19 @@ pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
     }
     preserve_corrupt_store(path, StoreShape::Object);
     let _save_lock = acquire_settings_save_lock(path);
-    let ours = settings_to_json_map(settings)?;
+    // Sanitize a clone before serializing: load already clamps
+    // hand-edited garbage, but an in-memory value set after load
+    // (geometry write-back on a minimized/degenerate window, a
+    // draft field outside its spin range) would otherwise be
+    // written verbatim — the app minting the very `WindowWidth: 0`
+    // / `PlaybackSpeed: 1000` garbage keys the next load then has
+    // to heal. Only the serialized form is clamped; the caller's
+    // in-memory `Settings` is untouched, and every value the UI
+    // can represent passes through unchanged, so the per-key merge
+    // diff below sees exactly the representable document.
+    let mut sanitized = settings.clone();
+    sanitize_loaded_settings(&mut sanitized);
+    let ours = settings_to_json_map(&sanitized)?;
     let merged = merge_settings_document(path, &ours);
     let json = serde_json::to_string(&serde_json::Value::Object(merged))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -2532,11 +2544,27 @@ fn sanitize_loaded_settings(settings: &mut Settings) {
     // surface — no desktop clamps that to something usable. Reset
     // unusable sizes to unset so the 900x700 default applies. The
     // cap is the X11 16-bit coordinate limit; every real window
-    // (incl. multi-monitor spans) fits under it. Origin needs no
-    // equivalent: the apply-time getter already clamps it.
+    // (incl. multi-monitor spans) fits under it.
     for size in [&mut settings.window_width, &mut settings.window_height] {
         if *size != -1 && !(1..=32_767).contains(size) {
             *size = -1;
+        }
+    }
+    // Window origin: `-1` is the unset sentinel (a STORED -1 was
+    // already rewritten to 0 by `normalize_stored_window_origin` /
+    // `stored_window_origin`, so -1 here means "never stored" and
+    // must survive), but any other negative is a position the
+    // apply-time getter (`csharp_window_origin`) clamps to 0
+    // unconditionally — the specified `WindowTop`/`WindowLeft`
+    // getters clamp every stored `<0` to 0. Normalizing here is
+    // therefore apply-identical, and it lets the garbage-heal merge
+    // rewrite a hand-edited `WindowLeft: -99999` instead of carrying
+    // it in the file (and in memory) forever. Positive origins pass
+    // raw: whether one is off-screen depends on the working area,
+    // which only the apply-time getter knows.
+    for origin in [&mut settings.window_top, &mut settings.window_left] {
+        if *origin < -1 {
+            *origin = 0;
         }
     }
 }
@@ -4206,11 +4234,12 @@ mod tests {
         // float/string window sizes, string-for-number/bool fields
         // and a negative playback count in ONE document. Each bad
         // field falls back on its own; valid siblings and foreign
-        // keys survive load AND the healing save. Origins pass raw
-        // here by design — the apply-time getter
-        // (`csharp_window_origin`) clamps anything outside the
-        // working area to 0, so an off-screen origin cannot hide
-        // the window.
+        // keys survive load AND the healing save. A huge positive
+        // origin passes raw (only the apply-time getter knows the
+        // working area it clamps against), but a negative origin
+        // normalizes to 0 — the exact value that getter yields for
+        // every stored `<0` — so the file heals instead of carrying
+        // `-99999` forever.
         let path = temp_file("garbage-matrix");
         fs::write(
             &path,
@@ -4219,7 +4248,7 @@ mod tests {
         .unwrap();
         let mut ours = load_settings_from(&path);
         assert_eq!(ours.window_top, i32::MAX);
-        assert_eq!(ours.window_left, -99_999);
+        assert_eq!(ours.window_left, 0);
         assert_eq!(ours.window_width, -1);
         assert_eq!(ours.window_height, -1);
         assert_eq!(ours.ui_scale_percent, 50);
@@ -4244,6 +4273,69 @@ mod tests {
         assert_eq!(doc["PauseOnMouse"], serde_json::json!(true));
         assert_eq!(doc["BlockInputOnPlayback"], serde_json::json!(true));
         assert_eq!(doc["FutureKey"], serde_json::json!({"x": 1}));
+        // The negative origin healed to the getter's 0; the huge
+        // positive one is not garbage (its validity is
+        // working-area-dependent) and stays verbatim.
+        assert_eq!(doc["WindowLeft"], serde_json::json!(0));
+        assert_eq!(doc["WindowTop"], serde_json::json!(i32::MAX));
+    }
+
+    #[test]
+    fn garbage_numeric_keys_never_written_on_save() {
+        // Load sanitizes hand-edited garbage, but the save path used
+        // to serialize in-memory values verbatim — so a degenerate
+        // geometry write-back or an out-of-range draft field made
+        // the APP mint `WindowWidth: 0` / `PlaybackSpeed: 1000`
+        // keys that only the next load+save would heal. Saving must
+        // clamp to the same representable ranges load enforces,
+        // while deliberate edge values round-trip untouched:
+        // PlaybackSpeed 0 is the slowest speed (not "off"),
+        // NumberOfPlaybacks 0 is infinite, VK 0 is unbound, and a
+        // -1 window origin/size is the unset sentinel (omitted).
+        let path = temp_file("save-sanitizes");
+        let garbage = Settings {
+            window_width: 0,
+            window_height: -5,
+            window_left: -99_999,
+            playback_speed: 1000,
+            number_of_playbacks: -5,
+            ui_scale_percent: 0,
+            abort_play_key: 999_999,
+            record_key_mod: HotkeyModifiers(999_999),
+            ..Settings::default()
+        };
+        save_settings_to(&path, &garbage).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(doc.get("WindowWidth").is_none(), "{doc}");
+        assert!(doc.get("WindowHeight").is_none(), "{doc}");
+        assert_eq!(doc["WindowLeft"], serde_json::json!(0));
+        assert_eq!(doc["PlaybackSpeed"], serde_json::json!(9));
+        // Negative playbacks reset to 1, never clamp to 0/infinite.
+        assert_eq!(doc["NumberOfPlaybacks"], serde_json::json!(1));
+        assert_eq!(doc["UiScalePercent"], serde_json::json!(50));
+        assert_eq!(doc["AbortPlayKey"], serde_json::json!(0));
+        assert_eq!(doc["RecordKeyMod"], serde_json::json!(999_999 & 0xF));
+        // The caller's in-memory copy is not mutated by saving.
+        assert_eq!(garbage.window_width, 0);
+        assert_eq!(garbage.playback_speed, 1000);
+
+        let deliberate = Settings {
+            playback_speed: 0,
+            number_of_playbacks: 0,
+            abort_play_key: 0,
+            ..Settings::default()
+        };
+        save_settings_to(&path, &deliberate).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["PlaybackSpeed"], serde_json::json!(0));
+        assert_eq!(doc["NumberOfPlaybacks"], serde_json::json!(0));
+        assert_eq!(doc["AbortPlayKey"], serde_json::json!(0));
+        // Default -1 geometry stays omitted (unset), not written.
+        for key in ["WindowTop", "WindowLeft", "WindowWidth", "WindowHeight"] {
+            assert!(doc.get(key).is_none(), "{key} in {doc}");
+        }
     }
 
     #[test]
