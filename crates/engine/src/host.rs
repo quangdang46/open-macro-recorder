@@ -236,6 +236,22 @@ pub trait PlatformHost: Send + Sync {
     fn screen_bounds_may_establish_lazily(&self) -> bool {
         false
     }
+    /// Individual monitor rects (right/bottom EXCLUSIVE) in global
+    /// screen coords, when the backend can enumerate them. The
+    /// [`screen_bounds`](Self::screen_bounds) bounding box of
+    /// offset monitors includes DEAD ZONES no display covers;
+    /// captures report those pixels black, so a dark FIND PIXEL /
+    /// FIND IMAGE needle (or IF PIXEL COLOR black) would match
+    /// there and move the cursor to a point no monitor shows.
+    /// Screen searches mask candidates against these rects.
+    /// `None` = unknown (enumeration unsupported/failed, or a
+    /// lazy backend not yet established — a geometry query must
+    /// not pop consent): searches then keep the bounding-box
+    /// behaviour rather than failing. `Some` must be non-empty
+    /// and complete; a partial list would mask real pixels.
+    fn monitor_rects(&self) -> Option<Vec<Rect>> {
+        None
+    }
     /// `Screen.PrimaryScreen.Bounds` width/height — the MAIN display
     /// only, 0-origin. Window centering, strip placement and overlay
     /// sizing use these; they must NOT see secondary-monitor extents.

@@ -96,6 +96,46 @@ pub fn virtual_screen_bounds() -> Rect {
     }
 }
 
+/// Per-monitor rects (`EnumDisplayMonitors` rcMonitor, virtual-
+/// screen coords) for dead-zone masking: the virtual-screen
+/// bounding box of offset monitors includes area no display
+/// covers, which `BitBlt` reports black. `None` when enumeration
+/// fails or yields nothing — searches then keep bounding-box
+/// behaviour.
+#[cfg(windows)]
+pub fn monitor_rects() -> Option<Vec<Rect>> {
+    unsafe extern "system" fn collect(
+        _monitor: win::Hmonitor,
+        _dc: win::Hdc,
+        rect: *mut win::Rect,
+        data: isize,
+    ) -> i32 {
+        // SAFETY: `data` is the `&mut Vec<Rect>` passed below,
+        // alive for the whole enumeration; `rect` is the
+        // callback's monitor rect, valid for the call.
+        let rects = unsafe { &mut *(data as *mut Vec<Rect>) };
+        if !rect.is_null() {
+            let r = unsafe { &*rect };
+            if r.right > r.left && r.bottom > r.top {
+                rects.push(Rect::new(r.left, r.top, r.right, r.bottom));
+            }
+        }
+        1 // continue enumeration
+    }
+    let mut rects: Vec<Rect> = Vec::new();
+    // SAFETY: NULL dc/clip enumerates every display monitor;
+    // `collect` only writes through the data pointer above.
+    let ok = unsafe {
+        win::EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            collect,
+            &mut rects as *mut Vec<Rect> as isize,
+        )
+    };
+    (ok != 0 && !rects.is_empty()).then_some(rects)
+}
+
 // ---------------------------------------------------------------------------
 // Win32 FFI (minimal hand-rolled bindings — no `windows` crate dependency
 // so this file adds zero Cargo.toml surface).
@@ -182,7 +222,15 @@ mod win {
         pub fn GetSystemMetrics(index: i32) -> i32;
         pub fn GetForegroundWindow() -> Hwnd;
         pub fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        pub fn EnumDisplayMonitors(
+            hdc: Hdc,
+            clip: *const Rect,
+            proc_: unsafe extern "system" fn(Hmonitor, Hdc, *mut Rect, isize) -> i32,
+            data: isize,
+        ) -> i32;
     }
+
+    pub type Hmonitor = *mut c_void;
 
     pub fn is_null<T>(p: *mut T) -> bool {
         p.is_null()

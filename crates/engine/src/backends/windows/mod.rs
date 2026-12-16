@@ -465,6 +465,9 @@ impl PlatformHost for WindowsHost {
     fn screen_bounds(&self) -> Rect {
         screen::virtual_screen_bounds()
     }
+    fn monitor_rects(&self) -> Option<Vec<Rect>> {
+        screen::monitor_rects()
+    }
     fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
         screen::capture_screen_rgb24(rect)
     }
