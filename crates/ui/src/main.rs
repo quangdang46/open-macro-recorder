@@ -1660,6 +1660,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         slot
     });
 
+    // OS file drag-and-drop onto the main window (`file_drop`): the
+    // Windows subclass queues batches here; the shell tick arms the
+    // subclass (retrying until the native window exists) and drains.
+    let drop_queue = ui::file_drop::new_drop_queue();
+
     // Shell tick: drain second-instance requests + playback UiRequests,
     // detect the playback-finished edge (autoclose exit / window re-show)
     // and apply pending window refreshes — all on the UI thread.
@@ -1671,6 +1676,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let rows_stale = Rc::clone(&rows_stale);
         let weak = window.as_weak();
         let ctx = ctx.clone();
+        let drop_queue = drop_queue.clone();
         let autoclose = launch.autoclose;
         // Type-ahead buffers for the open->closed edge reset (see the
         // `*_type_buf` declarations above the nav callbacks).
@@ -1931,6 +1937,18 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     for _ in &reqs {
                         handle_show_me(latest.clone(), &ctx, &win);
                     }
+                }
+
+                // OS file drop onto the main window: arm delivery
+                // (idempotent; retries until the native window exists)
+                // and drain queued batches. A drop is user input to
+                // this window, so unlike the programmatic `ShowMe`
+                // open it is refused while a modal dialog disables
+                // the owner or transport is live — with a notice, so
+                // the gesture is never silently swallowed.
+                ui::file_drop::try_install_file_drop(win.window(), &drop_queue);
+                for paths in ui::file_drop::drain_drops(&drop_queue) {
+                    handle_file_drop(paths, &ctx);
                 }
 
                 // `.mcr` file watcher (`InitFileSystemWatcher`): each queued
@@ -2731,6 +2749,68 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
                 }
                 FileOutcome::NotFound => {}
             }
+        }
+    }
+}
+
+/// OS file drop onto the main window: open the first dropped `.mcr`
+/// through the same dirty gate and error surfacing as `ShowMe`/File >
+/// Open; every path not opened is named in a notice (see
+/// `file_drop::plan_main_drop`). A drop with no openable `.mcr` never
+/// prompts about unsaved changes and never touches the document.
+fn handle_file_drop(paths: Vec<std::path::PathBuf>, ctx: &ShellCtx) {
+    let notice = |text: String| {
+        dialog_shell::message_dialog()
+            .set_title("OpenMacroRecorder")
+            .set_level(rfd::MessageLevel::Warning)
+            .set_description(text)
+            .show();
+    };
+    if ctx.state.borrow_mut().pending_dialog_blocks() {
+        notice(
+            "Close the open dialog before dropping a macro file onto the main window.".to_string(),
+        );
+        return;
+    }
+    if ctx.recorder.is_playing() || ctx.recorder.is_recording() {
+        notice(
+            "Stop playback/recording before dropping a macro file onto the main window."
+                .to_string(),
+        );
+        return;
+    }
+    let plan = ui::file_drop::plan_main_drop(&paths);
+    let Some(path) = plan.open else {
+        if !plan.notices.is_empty() {
+            notice(ui::file_drop::notices_text(&plan.notices));
+        }
+        return;
+    };
+    // `plan_main_drop` already rejected non-UTF-8 names.
+    let path = path.to_str().unwrap_or_default().to_string();
+    let proceed = !ctx.state.borrow().dirty() || dialog_shell::confirm_discard_open();
+    if !proceed {
+        return;
+    }
+    match ctx.state.borrow_mut().open_file(&path) {
+        FileOutcome::Loaded { .. } => {
+            dialog_shell::sync_recorder_collection_after_load(&ctx.state, &ctx.recorder);
+            ctx.refresh.set(true);
+            if !plan.notices.is_empty() {
+                notice(ui::file_drop::notices_text(&plan.notices));
+            }
+        }
+        FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
+            openrecorder_engine::err_line!("openrecorder: cannot load {path}: {e}");
+            dialog_shell::message_dialog()
+                .set_level(rfd::MessageLevel::Error)
+                .set_description(format!("Cannot load {path}:\n{e}"))
+                .show();
+        }
+        // Deleted between the drop and the tick drain — say so
+        // instead of the silent `LoadFile` no-op.
+        FileOutcome::NotFound => {
+            notice(format!("{path} could not be found and was not opened."));
         }
     }
 }
