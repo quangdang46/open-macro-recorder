@@ -8,7 +8,7 @@
 //! by `mcr::parse_commands`/`parse_multiline` (and by
 //! `lib.rs::register_command_parsers`).
 
-use crate::command::SharedCommand;
+use crate::command::{parse_integer, SharedCommand};
 use crate::commands::flow::{
     BreakpointCommand, CommentCommand, ElseCommand, EndIfCommand, EndRepeatCommand,
     ExitLoopCommand, GotoCommand, LabelCommand, PausePlaybackCommand, PlayMacroCommand,
@@ -60,10 +60,9 @@ fn key_code_strict(key: &str) -> Result<i32, String> {
     if culture_contains(key, "KeyCode") {
         // `key.Substring(7)` counts UTF-16 code units.
         let tail = keycode_tail(key);
-        return tail
-            .trim()
-            .parse::<i32>()
-            .map_err(|_| format!("invalid key code `{key}`"));
+        return parse_integer(&tail)
+            .map(|v| v as i32)
+            .ok_or_else(|| format!("invalid key code `{key}`"));
     }
     Ok(vk_by_key_name(key))
 }

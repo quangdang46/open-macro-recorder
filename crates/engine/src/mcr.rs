@@ -88,7 +88,7 @@ use std::error::Error;
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::command::{MacroCommand, SharedCommand};
+use crate::command::{parse_integer, MacroCommand, SharedCommand};
 use crate::primitives::{
     culture_ends_with, culture_index_of, culture_starts_with, utf16_unit_to_byte,
     utf16_units_prefix_len,
@@ -290,7 +290,7 @@ fn delay_prefix(text: &str) -> Option<(usize, i32)> {
     // `Substring(0, num)` — `num` is always a char boundary (it is the
     // UTF-16 offset of a significant char).
     let byte_start = utf16_unit_to_byte(text, num);
-    let ms = text[..byte_start].trim().parse::<i32>().ok()?;
+    let ms = parse_integer(&text[..byte_start])? as i32;
     let end = utf16_unit_to_byte(text, num + " : ".len());
     Some((end, ms))
 }
@@ -1169,6 +1169,27 @@ mod tests {
         let cmds = parse_commands_with("+7 : GOTO : x\n", &f).unwrap();
         assert_eq!(cmds.len(), 2);
         assert_eq!(dump(&log)[0], "fields:DELAY:DELAY|7");
+    }
+
+    #[test]
+    fn delay_prefix_uses_dotnet_integer_grammar() {
+        // `int.TryParse` padding is IsWhite-only and trailing
+        // NULs are tolerated (TrailingZeros): an NBSP-padded
+        // prefix is NOT a delay (whole line unknown), while a
+        // NUL-terminated or long-zero-padded one is. Rust
+        // `trim()` + `parse::<i32>()` got both backwards.
+        let log = new_log();
+        let f = std_factories(&log);
+        let cmds = parse_commands_with("\u{A0}100 : DELAY\n", &f).unwrap();
+        assert!(cmds.is_empty());
+        let cmds = parse_commands_with("100\0 : DELAY\n", &f).unwrap();
+        assert_eq!(cmds.len(), 1);
+        let long_zero = format!("{}100 : DELAY\n", "0".repeat(60));
+        let cmds = parse_commands_with(&long_zero, &f).unwrap();
+        assert_eq!(cmds.len(), 1);
+        // -0 is a consumed nonpositive prefix, like 0.
+        let cmds = parse_commands_with("-0 : DELAY\n", &f).unwrap();
+        assert!(cmds.is_empty());
     }
 
     // -- bare keywords, trailing " :" strip, field split --------------------
