@@ -1899,22 +1899,43 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
                 .find_map(|s| st.view_order.iter().position(|&e| e == *s))
         })
         .unwrap_or(0);
-    let n = st.view_order.len();
-    for off in 1..=n {
-        let row = (cur + off) % n;
-        // Ghost rows match on their snapshot's stale hotkey text —
-        // C# incremental search reads the item text verbatim.
-        let hit = row_entry(&entries, &st.ghosts, st.view_order[row])
-            .map(|e| e.hotkey_display().to_lowercase().starts_with(&needle))
-            .unwrap_or(false);
-        if hit {
-            drop(st);
-            window.set_scroll_request(row as i32);
-            selection_changed(state, window, row as i32, false, false);
-            return true;
-        }
+    // Ghost rows match on their snapshot's stale hotkey text —
+    // incremental search reads the item text verbatim.
+    let texts: Vec<String> = st
+        .view_order
+        .iter()
+        .map(|&id| {
+            row_entry(&entries, &st.ghosts, id)
+                .map(|e| e.hotkey_display())
+                .unwrap_or_default()
+        })
+        .collect();
+    if let Some(row) = type_ahead_target(&texts, &needle, cur) {
+        drop(st);
+        window.set_scroll_request(row as i32);
+        selection_changed(state, window, row as i32, false, false);
     }
     true
+}
+
+/// Pure type-ahead target over the Hotkey column texts: the next row
+/// after `cur` (wrapping) whose text starts with `needle`,
+/// case-insensitively. Extending the buffer ("c" -> "ct") stays on
+/// `cur` while it still matches — searching after it on every
+/// keystroke ping-pongs between same-prefix rows ("Ctrl + F9" /
+/// "Ctrl + F10") and never settles. A fresh or same-char-restarted
+/// buffer (one char) still cycles. Same rule as the command list.
+fn type_ahead_target(texts: &[String], needle: &str, cur: usize) -> Option<usize> {
+    let n = texts.len();
+    if n == 0 {
+        return None;
+    }
+    if needle.chars().count() > 1 && cur < n && texts[cur].to_lowercase().starts_with(needle) {
+        return Some(cur);
+    }
+    (1..=n)
+        .map(|off| (cur + off) % n)
+        .find(|&row| texts[row].to_lowercase().starts_with(needle))
 }
 
 /// `lstHotKeys_ItemChecked` -> `MacroHotkey.IsEnabled` for row id `idx`
@@ -2724,7 +2745,7 @@ mod tests {
     use super::{
         apply_delete_remap, click_selection, marquee_selection, minimize_to_tray_action,
         recover_edit_dialog_open_failure, row_entry, should_exit_after_save, sorted_row_order,
-        type_ahead_active, HotkeyEntry, LauncherState, MinimizeToTrayAction,
+        type_ahead_active, type_ahead_target, HotkeyEntry, LauncherState, MinimizeToTrayAction,
     };
     use openrecorder_ui::launcher_runtime::GHOST_ROW_ID_BASE;
     use std::cell::RefCell;
@@ -2743,6 +2764,22 @@ mod tests {
             "ctrl",
             now - std::time::Duration::from_secs(2)
         ));
+    }
+
+    #[test]
+    fn type_ahead_extending_prefix_stays_on_match() {
+        let texts: Vec<String> = ["Ctrl + F9", "Ctrl + F10", "Shift + F9"]
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        // "c" cycles to the next Ctrl row; extending to "ct"/"ctrl"
+        // stays on it instead of ping-ponging to the other Ctrl row.
+        assert_eq!(type_ahead_target(&texts, "c", 0), Some(1));
+        assert_eq!(type_ahead_target(&texts, "ct", 1), Some(1));
+        assert_eq!(type_ahead_target(&texts, "ctrl", 1), Some(1));
+        // No match / empty list.
+        assert_eq!(type_ahead_target(&texts, "zzz", 1), None);
+        assert_eq!(type_ahead_target(&[], "c", 0), None);
     }
 
     fn entry(vk: i32, path: &str) -> HotkeyEntry {

@@ -670,7 +670,8 @@ pub fn nav_key(st: &MenuNavState, key: NavKey, ctx: &NavCtx) -> NavResult {
 }
 
 /// Index of the next selectable row whose `text` starts with `needle`
-/// (both already lowercase), searching AFTER `from` and wrapping —
+/// (both already lowercase), searching AFTER `from` and wrapping (an extended
+/// multi-char needle stays on `from` while it still matches) —
 /// the desktop UI menu/dropdown incremental search cycles. -1 when none.
 fn type_match(rows: &[NavRow], needle: &str, from: i32) -> i32 {
     let n = rows.len() as i32;
@@ -681,6 +682,18 @@ fn type_match(rows: &[NavRow], needle: &str, from: i32) -> i32 {
     // an out-of-range index would make `rem_euclid` start the search at
     // an arbitrary row. Same guard as `step`: search from the top.
     let from = if from < -1 || from >= n { -1 } else { from };
+    // Extending the buffer ("s" -> "sa") must stay on the row the
+    // shorter prefix already landed on while it still matches —
+    // searching after it on every keystroke ping-pongs between
+    // same-prefix rows (Save / Save as...) and never settles. A
+    // fresh or same-char-restarted buffer (one char) still cycles
+    // to the next match. Same rule as the command list type-ahead.
+    if needle.chars().count() > 1 && from >= 0 {
+        let r = &rows[from as usize];
+        if r.selectable && r.text.to_lowercase().starts_with(needle) {
+            return from;
+        }
+    }
     for off in 1..=n {
         let i = (from + off).rem_euclid(n);
         let r = &rows[i as usize];
@@ -706,6 +719,17 @@ pub fn type_ahead(st: &MenuNavState, needle: &str, ctx: &NavCtx) -> MenuNavState
             // Menu bar: pick the next title whose label starts with the
             // needle and open its dropdown (the desktop UI opens the menu).
             let n = TITLES_TEXT.len() as i32;
+            // Same extend-prefix stay rule as `type_match`.
+            if needle.chars().count() > 1
+                && s.sel_top >= 0
+                && s.sel_top < n
+                && TITLES_TEXT[s.sel_top as usize]
+                    .to_lowercase()
+                    .starts_with(needle)
+            {
+                open_dropdown(&mut s, ctx, s.sel_top);
+                return s;
+            }
             for off in 1..=n {
                 let i = (s.sel_top + off).rem_euclid(n);
                 if TITLES_TEXT[i as usize].to_lowercase().starts_with(needle) {
@@ -1579,6 +1603,47 @@ mod tests {
         // Multi-char needle narrows further.
         let ns = type_ahead(&ns, "ex", &ctx(&menus, &m, &l));
         assert_eq!(ns.sel_drop, 4);
+    }
+
+    #[test]
+    fn type_ahead_extending_prefix_stays_on_match() {
+        // Typing "s" then "a" ("sa") must stay on the row the first
+        // keystroke landed on while it still matches — searching after
+        // it on every keystroke ping-pongs between same-prefix rows
+        // (Save / Save as...) and never settles, the same bug the
+        // command list's type-ahead already guards against. A fresh
+        // single-char needle still cycles to the next match.
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: -1,
+            ..Default::default()
+        };
+        let mut menus = seven_menus();
+        menus[0] = vec![
+            NavRow {
+                text: "Save".into(),
+                ..row(true, false, -1, "a")
+            },
+            NavRow {
+                text: "Save as...".into(),
+                ..row(true, false, -1, "b")
+            },
+            NavRow {
+                text: "Select all".into(),
+                ..row(true, false, -1, "c")
+            },
+        ];
+        let m = vec![];
+        let l = vec![];
+        let ns = type_ahead(&st, "s", &ctx(&menus, &m, &l));
+        assert_eq!(ns.sel_drop, 0);
+        let ns = type_ahead(&ns, "sa", &ctx(&menus, &m, &l));
+        assert_eq!(ns.sel_drop, 0);
+        let ns = type_ahead(&ns, "sav", &ctx(&menus, &m, &l));
+        assert_eq!(ns.sel_drop, 0);
+        // Single-char restart still cycles.
+        let ns = type_ahead(&ns, "s", &ctx(&menus, &m, &l));
+        assert_eq!(ns.sel_drop, 1);
     }
 
     #[test]
