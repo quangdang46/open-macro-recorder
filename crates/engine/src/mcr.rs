@@ -51,10 +51,8 @@
 //! * Field-level unescaping — `mcr` hands factories the raw split fields:
 //!   - [`crate::unescape_text`] (`{#crlf#}` -> CRLF, then ` :: ` -> ` : `)
 //!     for text payloads: `MESSAGE BOX`, `TYPE TEXT`, `IF MESSAGE`,
-//!     `IF CLIPBOARD EQUALS`, `SET CLIPBOARD`. `SET CLIPBOARD` is the
-//!     asymmetric exception on the WRITE side only — its `to_line` emits
-//!     `" : "` raw, so a text containing `" : "` does not round-trip (the
-//!     C# flaw, preserved).
+//!     `IF CLIPBOARD EQUALS`, `SET CLIPBOARD` (write side escapes
+//!     symmetrically via `escape_text`).
 //!   - [`unescape_title`] (` :: ` -> ` : ` only) for window/process titles:
 //!     `WAIT FOR`, `CLOSE WINDOW`, `SWITCH TO WINDOW`, `IF WINDOW EXISTS`,
 //!     `IF PROCESS EXISTS`, `WAIT FOR PROCESS`, `IF WINDOW IN FOCUS`,
@@ -1296,7 +1294,11 @@ mod tests {
             message: format!("int.Parse(`{}`)", "9".repeat(100_000)),
         };
         let shown = err.to_string();
-        assert!(shown.len() < 500, "display is bounded: {} bytes", shown.len());
+        assert!(
+            shown.len() < 500,
+            "display is bounded: {} bytes",
+            shown.len()
+        );
         assert!(shown.contains("(line 3,"), "{shown}");
         assert!(shown.contains("chars total"), "{shown}");
         assert_eq!(err.line_text, huge);

@@ -300,10 +300,9 @@ impl CommandParser for InputParser {
                     var_name: field(&fields, 1)?.to_string(),
                 }),
                 // `SET CLIPBOARD : <text> : <promptFlag> : <promptText>` —
-                // the specified parse runs the FULL `Unescape` chain
-                // (`{#crlf#}` -> CRLF, then ` :: ` -> ` : `;
-                // the specification reference), while `to_line`
-                // writes `" : "` raw — the documented asymmetric flaw.
+                // parse runs the FULL `Unescape` chain (`{#crlf#}` ->
+                // CRLF, then ` :: ` -> ` : `) and `to_line` escapes
+                // symmetrically, so separator text round-trips.
                 "SET CLIPBOARD" => {
                     let mut c = SetClipboardCommand::new(crate::unescape_text(field(&fields, 1)?));
                     c.set_prompt_for_value(flag_field(&fields, 2));
@@ -542,7 +541,7 @@ impl CommandParser for IfParser {
                 window_name: mcr::unescape_title(field(&fields, 1)?),
                 treat_as_regex: flag_field(&fields, 2),
             }),
-            // `to_line` drops the regex flag but files still carry it.
+            // Regex flag in field 2 (older files may omit it).
             "IF PROCESS EXISTS" => mcr::shared_command(IfProcessExistsCommand {
                 process_name: mcr::unescape_title(field(&fields, 1)?),
                 treat_as_regex: flag_field(&fields, 2),
