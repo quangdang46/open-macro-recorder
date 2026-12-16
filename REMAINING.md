@@ -145,8 +145,11 @@ evidence from the named platform before it is marked done.
 - Release profile audited 2026-12-16: strip-only kept (thin LTO
   shrank the compile tool 15% but grew the runner template, which
   is what compiled macros ship); GUI release size unmeasured on
-  this VM, shrinking the ~30 MB runner needs dependency cuts, not
-  profile flags.
+  this VM. Runner trimmed 30.46 MB -> 27.58 MB on 2026-12-16 by
+  dropping Slint's software renderer + system-tray from the app
+  crate (no-GL machines now degrade to headless playback); further
+  cuts need splitting the runner from the app lib or a rendering
+  change, both maintainer decisions.
 
 ## Hard platform limits (documented, not bugs)
 
