@@ -463,6 +463,16 @@ fn startup_approved_disabled(data: &[u8]) -> bool {
     data.first().is_some_and(|b| b & 1 == 1)
 }
 
+/// Windows probe composition (pure, so Linux tests pin it): the
+/// checkbox is on only when the Run value is registered AND no
+/// `StartupApproved\Run` record disables it. A missing approved
+/// record means never toggled in Task Manager = enabled.
+#[cfg(any(windows, test))]
+fn windows_auto_start_probe_value(run_data: Option<&[u8]>, approved_data: Option<&[u8]>) -> bool {
+    run_data.is_some_and(|data| run_value_present(0, data))
+        && !approved_data.is_some_and(startup_approved_disabled)
+}
+
 /// Whether `launchctl print-disabled gui/<uid>` output carries a
 /// disabled override for `label`. The output lists every explicit
 /// override, enabled ones included (`"label" => enabled`, older
@@ -488,6 +498,16 @@ fn launch_agent_plist_disabled(text: &str) -> bool {
     };
     let rest = rest.trim_start();
     rest.starts_with("<true/>") || rest.starts_with("<true />")
+}
+
+/// macOS probe composition for a present plist (pure, so Linux
+/// tests pin it): on only when neither the plist's own `Disabled`
+/// key nor a `launchctl disable` override turns it off. Unknown
+/// override state (`None`, `print-disabled` failed) is not read as
+/// disabled.
+#[cfg(any(target_os = "macos", test))]
+fn launch_agent_probe_value(plist_disabled: bool, override_disabled: Option<bool>) -> bool {
+    !plist_disabled && override_disabled != Some(true)
 }
 
 #[cfg(windows)]
@@ -973,38 +993,37 @@ fn auto_start_probe() -> Option<bool> {
     // GetValue(name, "") != "" — missing value or empty string
     // (just the UTF-16 NUL) -> not registered; a long value still
     // counts (`reg_query_value` sizes/retries on ERROR_MORE_DATA,
-    // `run_value_present` keeps the bare-NUL/empty rule).
-    let registered =
-        reg_query_value(RUN_KEY, AUTOSTART_LABEL).is_some_and(|data| run_value_present(0, &data));
-    if !registered {
-        return Some(false);
-    }
-    // Turned off in Task Manager's Startup tab: the Run value stays
-    // but Explorer will not run it (see the section comment).
-    let disabled = reg_query_value(STARTUP_APPROVED_RUN_KEY, AUTOSTART_LABEL)
-        .is_some_and(|data| startup_approved_disabled(&data));
-    Some(!disabled)
+    // `run_value_present` keeps the bare-NUL/empty rule). Turned
+    // off in Task Manager's Startup tab, the Run value stays but
+    // Explorer will not run it, so the StartupApproved record is
+    // composed in too (see the section comment).
+    Some(windows_auto_start_probe_value(
+        reg_query_value(RUN_KEY, AUTOSTART_LABEL).as_deref(),
+        reg_query_value(STARTUP_APPROVED_RUN_KEY, AUTOSTART_LABEL).as_deref(),
+    ))
 }
 
 #[cfg(target_os = "macos")]
 fn auto_start_probe() -> Option<bool> {
     let plist = launch_agent_plist_path()?;
-    match std::fs::read_to_string(&plist) {
-        Ok(text) => {
-            if launch_agent_plist_disabled(&text) {
-                return Some(false);
-            }
-        }
+    let plist_disabled = match std::fs::read_to_string(&plist) {
+        Ok(text) => launch_agent_plist_disabled(&text),
         // Missing plist: not registered. Unreadable-but-present:
         // don't claim disabled (OK would then delete a live entry
         // the user never unchecked), same as the Linux probe.
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(false),
         Err(_) => return Some(true),
-    }
+    };
     // `launchctl disable` keeps the plist and records the override
     // outside it; unknown override state (print-disabled failed)
-    // is not read as disabled.
-    Some(launchd_disabled_override() != Some(true))
+    // is not read as disabled. No spawn when the plist itself
+    // already disables the entry.
+    let override_disabled = if plist_disabled {
+        None
+    } else {
+        launchd_disabled_override()
+    };
+    Some(launch_agent_probe_value(plist_disabled, override_disabled))
 }
 
 /// Whether an XDG autostart entry's text actually autostarts.
@@ -1895,6 +1914,66 @@ mod tests {
         ));
         assert!(!launch_agent_plist_disabled("<key>Disabled</key><false/>"));
         assert!(!launch_agent_plist_disabled("<key>RunAtLoad</key><true/>"));
+    }
+
+    /// Probe composition pin: an entry that still exists (Run value
+    /// / plist present) but was turned off outside the app —
+    /// Task Manager StartupApproved 0x03, `launchctl disable`
+    /// override, or plist `Disabled` — probes OFF, so the checkbox
+    /// does not lie checked and the stale-entry self-heal (which
+    /// requires probe-on) never re-enables it at startup. No
+    /// disable record, an enabled record, and unknown override
+    /// state all probe ON for a registered entry.
+    #[test]
+    fn autostart_probe_composition_honours_os_disabled_state() {
+        // Windows: Run value bytes are UTF-16LE of the quoted exe.
+        let run: &[u8] = b"\"\0C\0:\0\\\0l\0a\0u\0n\0c\0h\0e\0r\0.\0e\0x\0e\0\"\0\0\0";
+        let approved_disabled: &[u8] = &[0x03, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0];
+        let approved_enabled: &[u8] = &[0x02; 12];
+        assert!(!windows_auto_start_probe_value(
+            Some(run),
+            Some(approved_disabled)
+        ));
+        assert!(windows_auto_start_probe_value(
+            Some(run),
+            Some(approved_enabled)
+        ));
+        assert!(windows_auto_start_probe_value(Some(run), None));
+        assert!(windows_auto_start_probe_value(Some(run), Some(&[])));
+        // Not registered stays off whatever the approved record says.
+        assert!(!windows_auto_start_probe_value(
+            None,
+            Some(approved_enabled)
+        ));
+        assert!(!windows_auto_start_probe_value(
+            Some(&[0, 0]),
+            Some(approved_enabled)
+        ));
+
+        // macOS: present plist, disabled only by override/plist key.
+        assert!(!launch_agent_probe_value(false, Some(true)));
+        assert!(launch_agent_probe_value(false, Some(false)));
+        assert!(launch_agent_probe_value(false, None));
+        assert!(!launch_agent_probe_value(true, None));
+        assert!(!launch_agent_probe_value(true, Some(false)));
+
+        // The disabled probe feeds the heal gate: a stale target
+        // behind a disabled entry is left alone, the same stale
+        // target behind an enabled entry heals at startup.
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        let stale = Path::new("/opt/old/openrecorder-launcher");
+        assert!(!autostart_heal_needed(
+            windows_auto_start_probe_value(Some(run), Some(approved_disabled)),
+            Some(stale),
+            current,
+            false
+        ));
+        assert!(autostart_heal_needed(
+            launch_agent_probe_value(false, Some(false)),
+            Some(stale),
+            current,
+            false
+        ));
     }
 
     /// Stale-entry self-heal: only an enabled entry whose absolute
