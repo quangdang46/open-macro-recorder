@@ -519,6 +519,19 @@ impl WaitForWindowCommand {
 
 impl MacroCommand for WaitForWindowCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // An invalid / .NET-only regex makes every backend poll
+        // silent-false: appear mode then waits out the full timeout
+        // (forever at timeout 0) and disappear mode returns
+        // instantly, both indistinguishable from a real result.
+        // Log once before the loop (never per poll); the wait
+        // behaviour itself keeps the specified silent-false parity,
+        // like IF WINDOW EXISTS.
+        if self.treat_as_regex {
+            crate::commands_if::log_unmatchable_window_regex(
+                &self.window_caption,
+                "WAIT FOR WINDOW",
+            );
+        }
         let caption = self.window_caption.clone();
         let regex = self.treat_as_regex;
         wait_loop(
@@ -1319,6 +1332,54 @@ mod tests {
         let start = Instant::now();
         cmd.process(&mut f.ctx());
         assert!(start.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn wait_for_window_unmatchable_regex_is_logged_and_keeps_silent_false_wait() {
+        // Invalid / .NET-only regex: every backend poll is
+        // silent-false, so disappear returns at once and appear
+        // waits out its timeout. The classification helper is what
+        // `process` logs once before the loop — without it both
+        // outcomes were indistinguishable from a real result (and
+        // appear at timeout 0 hung until stop, unexplained).
+        assert!(crate::commands_if::log_unmatchable_window_regex(
+            "([",
+            "WAIT FOR WINDOW"
+        ));
+        assert!(crate::commands_if::log_unmatchable_window_regex(
+            "(?(a|b)c|d)Notepad",
+            "WAIT FOR WINDOW"
+        ));
+        assert!(!crate::commands_if::log_unmatchable_window_regex(
+            "Note.*",
+            "WAIT FOR WINDOW"
+        ));
+
+        // Disappear + unmatchable: false == target, immediate return.
+        let mut f = Fixture::new();
+        f.host.window_exists_result = false;
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "([".to_string();
+        cmd.exists = false;
+        cmd.treat_as_regex = true;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 1);
+
+        // Appear + unmatchable: waits out the timeout, no hang.
+        let mut f2 = Fixture::new();
+        f2.host.window_exists_result = false;
+        let mut cmd2 = WaitForWindowCommand::new();
+        cmd2.window_caption = "([".to_string();
+        cmd2.exists = true;
+        cmd2.treat_as_regex = true;
+        cmd2.pause_in_milliseconds = 100;
+        let start2 = Instant::now();
+        cmd2.process(&mut f2.ctx());
+        let elapsed = start2.elapsed();
+        assert!(elapsed >= Duration::from_millis(90), "elapsed {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(300), "elapsed {elapsed:?}");
     }
 
     #[test]

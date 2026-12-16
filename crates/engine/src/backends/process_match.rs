@@ -7,6 +7,8 @@
 //! between platforms.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 
 use crate::command::{fold_case_simple, like};
 use crate::dotnet_regex::{compile_user_regex, fancy_is_match, UserRegex};
@@ -31,6 +33,35 @@ fn strip_exe_suffix(name: &str) -> Cow<'_, str> {
         Cow::Borrowed(&name[..keep])
     } else {
         Cow::Borrowed(name)
+    }
+}
+
+/// Whether this unsupported pattern's log line is still owed.
+/// `process_name_matches` is called once per IF PROCESS EXISTS but
+/// every 500 ms by WAIT FOR PROCESS — logging per call spammed
+/// stderr for the whole wait (unbounded at timeout 0). Log each
+/// distinct pattern once per process; the set is capped so a
+/// macro generating endless distinct patterns can't grow it
+/// without bound (past the cap, log every time as before).
+fn unsupported_pattern_log_owed(pattern: &str) -> bool {
+    static LOGGED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let logged = LOGGED.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut logged = logged.lock().unwrap();
+    if logged.contains(pattern) {
+        false
+    } else {
+        if logged.len() < 128 {
+            logged.insert(pattern.to_string());
+        }
+        true
+    }
+}
+
+fn log_unsupported_process_pattern(pattern: &str, what: &str) {
+    if unsupported_pattern_log_owed(pattern) {
+        crate::err_line!(
+            "openrecorder: IF PROCESS EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
+        );
     }
 }
 
@@ -78,9 +109,7 @@ pub(crate) fn process_name_matches(
             UserRegex::Fancy(re) => names.iter().any(|n| fancy_is_match(&re, n)),
             UserRegex::Balancing(re) => names.iter().any(|n| re.is_match(n)),
             UserRegex::UnsupportedDotNet(what) => {
-                crate::err_line!(
-                    "openrecorder: IF PROCESS EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
-                );
+                log_unsupported_process_pattern(stripped.as_ref(), what);
                 false
             }
             UserRegex::Invalid(e) => {
@@ -120,9 +149,7 @@ pub(crate) fn process_name_matches_checked(
             UserRegex::Fancy(re) => Some(names.iter().any(|n| fancy_is_match(&re, n))),
             UserRegex::Balancing(re) => Some(names.iter().any(|n| re.is_match(n))),
             UserRegex::UnsupportedDotNet(what) => {
-                crate::err_line!(
-                    "openrecorder: IF PROCESS EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
-                );
+                log_unsupported_process_pattern(stripped.as_ref(), what);
                 Some(false)
             }
             UserRegex::Invalid(_) => None,
@@ -376,6 +403,21 @@ mod tests {
             restore_truncated_process_name("verylongprocessn", None, 16),
             "verylongprocessn"
         );
+    }
+
+    #[test]
+    fn unsupported_pattern_log_is_owed_once_per_pattern() {
+        // WAIT FOR PROCESS polls `process_name_matches` every
+        // 500 ms; the unsupported-pattern log must fire once per
+        // distinct pattern, not per poll for the whole wait.
+        let pattern = "(?(x|y)z|w)wait-process-dedupe-probe";
+        assert!(unsupported_pattern_log_owed(pattern));
+        assert!(!unsupported_pattern_log_owed(pattern));
+        assert!(!unsupported_pattern_log_owed(pattern));
+        // A different pattern still gets its own line.
+        assert!(unsupported_pattern_log_owed(
+            "(?(x|y)z|w)wait-process-dedupe-probe-2"
+        ));
     }
 
     #[test]
