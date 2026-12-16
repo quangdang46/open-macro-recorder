@@ -899,11 +899,16 @@ impl MacroCommand for RunCSharpCommand {
                     .show_message_captioned(RUN_CSHARP_UNSUPPORTED_MESSAGE, "Macro Recorder");
                 None
             }
-            RunCSharpOutcome::NonZeroExit(code) => {
-                ctx.playback.show_message_captioned(
-                    &format!("RUN CSHARP exited with code {code}"),
-                    "Macro Recorder",
-                );
+            RunCSharpOutcome::NonZeroExit(code, detail) => {
+                // Include the stderr tail (unhandled exception) —
+                // a bare exit code tells the user nothing about
+                // what their script threw.
+                let msg = if detail.is_empty() {
+                    format!("RUN CSHARP exited with code {code}")
+                } else {
+                    format!("RUN CSHARP exited with code {code}\n{detail}")
+                };
+                ctx.playback.show_message_captioned(&msg, "Macro Recorder");
                 None
             }
         }

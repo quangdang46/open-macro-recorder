@@ -346,6 +346,28 @@ pub struct CSharpDraft {
     pub code: String,
 }
 
+/// Entry-point check for `SaveCommand`: a `Main` identifier followed
+/// by optional whitespace and `(`. The literal-substring check this
+/// replaces rejected the standard `Main(string[] args)` (and
+/// `Main ()`) even though the runner executes both fine — valid
+/// code the dialog refused to save. Identifier boundary matters:
+/// `DoMain(` is not an entry point.
+fn has_main_entry(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = code[from..].find("Main") {
+        let at = from + rel;
+        let boundary_before =
+            at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+        let rest = code[at + 4..].trim_start();
+        if boundary_before && rest.starts_with('(') {
+            return true;
+        }
+        from = at + 4;
+    }
+    false
+}
+
 impl CSharpDraft {
     /// `EditCSharpForm_Load`.
     pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
@@ -368,7 +390,7 @@ impl CSharpDraft {
         }
         if self.code.trim().is_empty()
             || !culture_contains(&self.code, "Program")
-            || !culture_contains(&self.code, "Main()")
+            || !has_main_entry(&self.code)
         {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_CSHARP_MESSAGE,
@@ -3023,6 +3045,18 @@ mod tests {
             fields(&cmd),
             EditDialogFields::RunCSharp(ref f) if f.csharp_code == code
         ));
+
+        // The standard args-taking entry point (and spaced parens)
+        // is valid C# the runner executes fine; the dialog must not
+        // reject it for lacking the literal substring "Main()".
+        for good in [
+            "class Program { static void Main(string[] args) {} }",
+            "class Program { static void Main () {} }",
+        ] {
+            let d = CSharpDraft { code: good.into() };
+            let mut guard = lock_command(&cmd).unwrap();
+            assert!(d.apply(&mut *guard).is_ok(), "code {good:?} rejected");
+        }
 
         for bad in ["", "   ", "class Foo {}", "class Program {}"] {
             let d = CSharpDraft { code: bad.into() };
