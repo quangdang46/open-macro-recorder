@@ -51,6 +51,7 @@ fn run_with_timeout(cmd: &mut Command, secs: u64) -> std::process::Output {
 /// copy of the debug runner on a 512MB /tmp tmpfs, so a failed run
 /// that leaves it behind makes the NEXT run's compile fail with
 /// ENOSPC instead of reproducing the specified behaviour failure.
+#[cfg_attr(windows, allow(dead_code))]
 struct TempDirGuard(PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
@@ -70,6 +71,7 @@ fn hermetic_env<'a>(cmd: &'a mut Command, tmp: &Path) -> &'a mut Command {
 /// lock for the whole test so two of them never compile concurrently
 /// (the second compile would fail with ENOSPC instead of testing
 /// anything).
+#[cfg_attr(windows, allow(dead_code))]
 static COMPILE_EXE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Non-Windows only: on Windows `hide_play_wnd` seeds from the real

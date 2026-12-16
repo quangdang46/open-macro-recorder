@@ -2570,13 +2570,13 @@ mod tests {
 
         // Fresh tmp: unique name, owner-only until widened.
         let out = tmp.join("out.exe");
-        let (path_a, file_a) = create_compile_tmp(&out).unwrap();
+        let (path_a, _file_a) = create_compile_tmp(&out).unwrap();
         let (path_b, _file_b) = create_compile_tmp(&out).unwrap();
         assert_ne!(path_a, path_b);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = file_a.metadata().unwrap().permissions().mode() & 0o777;
+            let mode = _file_a.metadata().unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
         std::fs::remove_dir_all(&tmp).ok();

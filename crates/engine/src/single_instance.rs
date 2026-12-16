@@ -357,6 +357,10 @@ impl SingleInstanceGuard {
         path: &Path,
         dir_lock: Option<fd_lock::RwLockWriteGuard<'static, std::fs::File>>,
     ) -> Result<Self, AcquireError> {
+        // Windows exclusion rests on the named mutex; the
+        // directory lock is only held on Unix.
+        #[cfg(windows)]
+        let _ = dir_lock;
         // Bounded: a path being replaced in a tight loop is a broken
         // config dir, not a race to chase forever.
         for _ in 0..10 {

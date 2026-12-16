@@ -71,6 +71,7 @@ pub fn capture_rect_within_limits(rect: Rect) -> bool {
 /// multi-monitor negative origins make hand-built rects easy to flip; the
 /// Windows path uses this before sizing the GDI bitmap so a swapped rect
 /// cannot underflow `width()`/`height()` into a huge allocation.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn normalize_rect(rect: Rect) -> Rect {
     Rect::new(
         rect.left.min(rect.right),
@@ -136,6 +137,7 @@ pub fn switch_color_format_bgr_rgb(color: u32) -> u32 {
 
 /// `0xRRGGBB` -> packed `R,G,B` triplet helper for tests/assertions.
 #[cfg(test)]
+#[cfg_attr(windows, allow(dead_code))]
 pub fn rgb_triplet(color: u32) -> [u8; 3] {
     [
         ((color >> 16) & 0xFF) as u8,

@@ -83,6 +83,7 @@ impl CaptionColors {
     /// black for the dark/inverse one, caption-button hover
     /// inverting the pair. This is an approximation of the
     /// native caption, not a sampled system palette.
+    #[cfg(any(not(windows), test))]
     fn high_contrast_default(dark: bool) -> Self {
         let (bg, text) = if dark {
             ([0, 0, 0], [255, 255, 255])
@@ -133,6 +134,7 @@ impl ClientColors {
     /// Max-contrast neutral client palette for platforms that
     /// expose a high-contrast flag but no system palette
     /// (macOS Increase Contrast, Linux HC themes).
+    #[cfg(not(windows))]
     fn high_contrast_default(dark: bool) -> Self {
         let (bg, text) = if dark {
             ([0, 0, 0], [255, 255, 255])
@@ -176,6 +178,7 @@ pub struct HighContrastColors {
 }
 
 impl HighContrastColors {
+    #[cfg(not(windows))]
     fn high_contrast_default(dark: bool) -> Self {
         Self {
             caption: CaptionColors::high_contrast_default(dark),

@@ -1032,16 +1032,19 @@ mod tests {
 
     /// Serialises the env-mutating tests in this module (env vars are
     /// process-global; see `type_date_env.rs` for the same pattern).
+    #[cfg_attr(windows, allow(dead_code))]
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// RAII guard: sets an env var for the test, restores the old value
     /// (or unsets it) on drop.
+    #[cfg_attr(windows, allow(dead_code))]
     struct EnvGuard {
         key: &'static str,
         old: Option<String>,
     }
 
     impl EnvGuard {
+        #[cfg_attr(windows, allow(dead_code))]
         fn set(key: &'static str, value: &str) -> Self {
             let old = std::env::var(key).ok();
             std::env::set_var(key, value);
