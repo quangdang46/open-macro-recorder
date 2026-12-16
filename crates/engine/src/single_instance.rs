@@ -663,9 +663,33 @@ fn user_scope() -> String {
 /// [`user_scope`] when no config dir resolves.
 fn port_scope() -> String {
     match config_dir() {
-        Some(dir) => format!("cfg:{}", dir.display()),
+        Some(dir) => port_scope_for(&dir),
         None => user_scope(),
     }
+}
+
+/// Scope for one config dir, canonicalised so alternate spellings of
+/// the same dir (symlinked `HOME`, a `/.` component in
+/// `XDG_CONFIG_HOME`) agree. Guard identity is the lock file's
+/// inode, so those spellings contend on the same flock; hashing the
+/// raw spelling instead sent the second instance to a port nobody
+/// listens on and the opened file was silently lost. Falls back to
+/// the raw spelling when the dir cannot be canonicalised (not yet
+/// created, no permission) — both launches then hash the same raw
+/// spelling they resolved.
+fn port_scope_for(dir: &Path) -> String {
+    let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    format!("cfg:{}", resolved.display())
+}
+
+/// Pre-canonicalisation scope, when it differs: builds before the
+/// canonicalised scope listen on the raw-spelling port, so the
+/// forward path tries it during the upgrade window (same role as
+/// [`legacy_instance_addr`]).
+fn raw_port_scope() -> Option<String> {
+    let dir = config_dir()?;
+    let raw = format!("cfg:{}", dir.display());
+    (raw != port_scope_for(&dir)).then_some(raw)
 }
 
 /// Deterministic loopback port for `kind`, derived from the specified behaviour
@@ -841,18 +865,30 @@ pub fn send_request(addr: SocketAddr, request: &ShowMeRequest) -> io::Result<()>
 /// waits out the deadline before broadcasting.
 pub fn forward_to_instance(kind: InstanceKind, request: &ShowMeRequest) -> io::Result<()> {
     let deadline = Instant::now() + FORWARD_RETRY_DEADLINE;
+    // Canonical scoped port first, then the raw-spelling scoped port
+    // a pre-canonicalisation build may still listen on, then legacy.
+    let mut addrs = vec![instance_addr(kind)];
+    if let Some(raw) = raw_port_scope() {
+        addrs.push(SocketAddr::from((
+            [127, 0, 0, 1],
+            port_for_mutex_scoped(kind.mutex_name(), &raw),
+        )));
+    }
+    addrs.push(legacy_instance_addr(kind));
     loop {
-        let scoped = send_request(instance_addr(kind), request);
-        if scoped.is_ok() {
-            return scoped;
+        let mut scoped = None;
+        let mut refused = false;
+        for addr in &addrs {
+            let attempt = send_request(*addr, request);
+            if attempt.is_ok() {
+                return attempt;
+            }
+            refused |= matches!(&attempt, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused);
+            if scoped.is_none() {
+                scoped = Some(attempt);
+            }
         }
-        let legacy = send_request(legacy_instance_addr(kind), request);
-        if legacy.is_ok() {
-            return legacy;
-        }
-        let refused = [&scoped, &legacy]
-            .iter()
-            .any(|r| matches!(r, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused));
+        let scoped = scoped.expect("addrs is never empty");
         if !refused || Instant::now() >= deadline {
             #[cfg(windows)]
             {
@@ -2325,5 +2361,23 @@ mod tests {
         let got = rx.recv_timeout(StdDuration::from_secs(2)).unwrap();
         assert_eq!(got.path.as_deref(), Some("/tmp/startup-race.mcr"));
         binder.join().unwrap().shutdown();
+    }
+
+    /// Guard identity is the lock file's inode, so two spellings of
+    /// the same config dir (symlinked HOME, `/.` component) contend
+    /// on the same flock. The port scope must agree: if it hashes
+    /// the raw spelling, the second instance forwards to a port
+    /// nobody listens on and the opened file is silently lost.
+    #[cfg(unix)]
+    #[test]
+    fn port_scope_agrees_across_config_dir_spellings() {
+        let dir = temp_dir("scope-spelling");
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(port_scope_for(&real), port_scope_for(&link));
+        assert_eq!(port_scope_for(&real), port_scope_for(&real.join(".")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

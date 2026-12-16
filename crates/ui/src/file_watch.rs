@@ -295,7 +295,13 @@ fn notify_cb(
         if is_self_write_echo(&p, self_writes, true) {
             continue;
         }
-        queue_pending(pending, p);
+        // Queue the parent-canonicalised spelling, not the raw event
+        // path: the same file reported through a symlinked parent
+        // and canonically is one change, and exact-match coalescing
+        // on raw spellings queued the identical prompt twice. The
+        // final component stays unresolved, matching
+        // `event_path_matches`.
+        queue_pending(pending, event_candidate(&p));
     }
 }
 
@@ -307,11 +313,15 @@ fn notify_cb(
 /// the `\\?\` prefix `canonicalize` adds. On case-insensitive
 /// filesystems the event may also carry a different case than the
 /// path the file was opened with.
-fn event_path_matches(event_path: &Path, watched: &Path) -> bool {
-    let candidate = match (event_path.parent(), event_path.file_name()) {
+fn event_candidate(event_path: &Path) -> PathBuf {
+    match (event_path.parent(), event_path.file_name()) {
         (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => canon(parent).join(name),
         _ => event_path.to_path_buf(),
-    };
+    }
+}
+
+fn event_path_matches(event_path: &Path, watched: &Path) -> bool {
+    let candidate = event_candidate(event_path);
     if candidate == watched {
         return true;
     }
@@ -1347,5 +1357,45 @@ mod tests {
             Some((Path::new("/tmp/other.mcr"), false)),
             target
         ));
+    }
+
+    /// Same watched file reported under two spellings (symlinked
+    /// parent vs canonical) is ONE external change: the queue must
+    /// coalesce on the canonicalised identity, not the raw event
+    /// spelling, or the shell shows the identical "Reload?" prompt
+    /// twice.
+    #[cfg(unix)]
+    #[test]
+    fn notify_cb_coalesces_same_file_under_different_spellings() {
+        let dir = std::env::temp_dir().join(format!("orw-spelling-{}", std::process::id()));
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let file = real.join("macro.mcr");
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let pending: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let self_writes: Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>> =
+            Mutex::new(HashMap::new());
+        let writing = AtomicBool::new(false);
+        let watched = canon(&file);
+        for p in [link.join("macro.mcr"), canon(&file)] {
+            let ev = notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(p);
+            notify_cb(
+                Ok(ev),
+                &watched,
+                &pending,
+                &self_writes,
+                &writing,
+                &AtomicBool::new(false),
+            );
+        }
+        assert_eq!(
+            pending.lock().unwrap().len(),
+            1,
+            "same file under two spellings queued duplicate prompts"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
