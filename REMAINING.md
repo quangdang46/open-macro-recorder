@@ -153,9 +153,11 @@ evidence from the named platform before it is marked done.
   would wipe the undo stack. Editor Tab leaves the field (toolkit
   limit).
 - Shift+marquee is additive union like Ctrl (pinned 2026-12-16 as a
-  deliberate approximation, not reference-verified; modifier sampled
-  at mouse-down only). Launcher marquee shares the same intersect
-  bounds since 2026-12-16.
+  deliberate approximation, not reference-verified). The additive
+  modifier is sampled live during the drag (move + key events) in
+  both the command list and launcher since 2026-12-17
+  (test-pending); launcher marquee shares the same intersect bounds
+  since 2026-12-16.
 - Linux tray backend implemented 2026-12-15 (StatusNotifierItem via
   ksni, watcher-missing fallback preserved, hide-to-tray refused
   when the watcher is gone since 2026-12-16); real GNOME/KDE
@@ -171,9 +173,13 @@ evidence from the named platform before it is marked done.
   in-place fallback (read-only directory, rename denied,
   hard-linked store) writes growth first and rolls back from a
   snapshot on mid-write failure since 2026-12-16 (test-pending);
-  crash mid-write and destinations over the snapshot cap can
-  still tear. Remaining: orphan tmp in arbitrary user
-  directories is not swept.
+  destinations over the 32 MiB memory cap stream the snapshot to a
+  sibling tmp since 2026-12-17 (test-pending), degrading to the old
+  behaviour in read-only directories or without room for the
+  snapshot. Crash/power-loss mid-write can still tear (the streamed
+  snapshot survives for manual salvage until the orphan sweep; the
+  loader does not auto-restore). Remaining: orphan tmp in arbitrary
+  user directories is not swept.
 - Launcher typed relative macro paths are stored absolute since
   2026-12-16; pre-existing relative entries that resolve under the
   current cwd are migrated on load, unresolvable ones keep their
@@ -206,14 +212,19 @@ evidence from the named platform before it is marked done.
   spellings that re-split on reload, and RUN CSHARP rejects a
   literal `{#crlf#}` (2026-12-17, test-pending); remaining raw
   fields were audited exact, COMMENT round-trips by prefix read. UTF-32 without
-  BOM is rescued by sniffing; cp1258/SJIS/GBK remain out of scope.
+  BOM is rescued by sniffing; SJIS/GBK/cp1258 without BOM decode as
+  cp1252 mojibake (pinned 2026-12-17, test-pending) — structural
+  validity cannot distinguish SJIS from GBK and no mapping/detector
+  crate is in the offline workspace, so real rescue needs a
+  maintainer decision to add a detector dependency.
   FIFO/device macro paths fail fast in the engine text reader; the
   app CLI still reads bytes directly so `--play /dev/stdin` keeps
   working (a FIFO there can block by design).
 - Ownership/xattr/ACL preservation verified on Linux tmpfs
   2026-12-16 (incl. setuid/setgid re-apply after write); macOS ACL
-  copy is compile-checked only. POSIX ACL mask widening on compile
-  output remains.
+  copy is compile-checked only. Compile/save strips an inherited
+  default ACL when the previous file has none since 2026-12-17
+  (test-pending).
 - Release profile audited 2026-12-16: strip-only kept (thin LTO
   shrank the compile tool 15% but grew the runner template, which
   is what compiled macros ship); GUI release size unmeasured on
