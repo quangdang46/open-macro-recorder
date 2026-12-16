@@ -1769,9 +1769,18 @@ fn copy_xattrs(old: &Path, tmp: &Path) {
                 "warning: could not read extended attributes of {} on save: {e}",
                 old.display()
             );
+            // The tmp may carry an access ACL inherited from the
+            // directory's default ACL; without the old file's
+            // attributes to compare against, keeping it could grant
+            // named entries the old file never had (and a later
+            // chmod would widen its mask). Strip it: fail narrow.
+            #[cfg(target_os = "linux")]
+            strip_inherited_posix_acl(&ctmp);
             return;
         }
     };
+    #[cfg(target_os = "linux")]
+    let mut acl_copied = false;
     let mut failures: Vec<String> = Vec::new();
     for name in names {
         #[cfg(target_os = "linux")]
@@ -1798,9 +1807,27 @@ fn copy_xattrs(old: &Path, tmp: &Path) {
         };
         let copied =
             get_xattr_value(&cold, &cname).and_then(|value| set_xattr_value(&ctmp, &cname, &value));
+        #[cfg(target_os = "linux")]
+        if copied.is_ok() && name == b"system.posix_acl_access" {
+            acl_copied = true;
+        }
         if let Err(e) = copied {
             failures.push(format!("{} ({e})", String::from_utf8_lossy(&name)));
         }
+    }
+    // A tmp created in a directory with a default ACL inherits an
+    // access ACL from it. When the old file had no ACL of its own
+    // (explicitly stripped, or moved in from elsewhere) — or its
+    // ACL could not be copied — that inherited ACL must not ride
+    // along: its named entries were never granted on the old file,
+    // and the chmod that finalises the replacement mode writes the
+    // ACL mask, widening their effective permissions (compile-to-EXE
+    // adding group execute over a previous 0640 output granted a
+    // default-ACL named user `r-x` the old file denied). Removing
+    // it leaves exactly the mode bits, like the old file.
+    #[cfg(target_os = "linux")]
+    if !acl_copied {
+        strip_inherited_posix_acl(&ctmp);
     }
     if !failures.is_empty() {
         crate::err_line!(
@@ -1808,6 +1835,28 @@ fn copy_xattrs(old: &Path, tmp: &Path) {
             failures.join(", "),
             old.display()
         );
+    }
+}
+
+/// Remove any `system.posix_acl_access` on the replacement tmp
+/// (see the callers in [`copy_xattrs`]). No ACL present — the
+/// common case outside default-ACL directories — is silent, as is
+/// a filesystem without ACL support; anything else warns, since
+/// the inherited entries then survive onto the replacement.
+#[cfg(target_os = "linux")]
+fn strip_inherited_posix_acl(tmp: &std::ffi::CStr) {
+    let name = std::ffi::CString::new("system.posix_acl_access").expect("static name");
+    // SAFETY: both C strings outlive the call.
+    if unsafe { libc::removexattr(tmp.as_ptr(), name.as_ptr()) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENODATA)
+            && err.raw_os_error() != Some(libc::ENOTSUP)
+        {
+            crate::err_line!(
+                "warning: could not remove inherited POSIX ACL from {} on save: {err}",
+                tmp.to_string_lossy()
+            );
+        }
     }
 }
 
