@@ -262,53 +262,107 @@ impl SingleInstanceGuard {
     /// playback lock: open (creating) the file and take a non-blocking
     /// exclusive flock. `AlreadyRunning` on contention, `Io` on any
     /// other failure.
+    ///
+    /// Two stale-lock guards:
+    /// - A non-regular lock target (FIFO/device via a stray symlink)
+    ///   is rejected: flock on such nodes is either an error or, for
+    ///   e.g. `/dev/null`, succeeds per-open — either way it cannot
+    ///   exclude a second instance, and silently running unguarded
+    ///   is worse than the caller's `Io` degraded path.
+    /// - On Unix the locked fd must still be the file `path` names
+    ///   after the flock lands. If the lock file was unlinked and
+    ///   recreated between open and flock (config cleaner, sync
+    ///   tool), the flock sits on an orphaned inode while the next
+    ///   launch locks the new file — two live instances. Detect the
+    ///   swap and retry on the current file instead.
     fn acquire_file_lock(path: &Path) -> Result<Self, AcquireError> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        // Leaked so the write guard can be 'static inside the returned
-        // handle; the process holds at most one guard per kind.
-        let lock: &'static mut RwLock<std::fs::File> = Box::leak(Box::new(RwLock::new(file)));
-        // Raw pointer for the failure path: `try_write` mutably borrows
-        // `*lock` for the whole match (the Ok guard is 'static), so the
-        // reclaim below cannot reborrow `lock` — a raw pointer carries
-        // no borrow.
-        let raw = lock as *mut RwLock<std::fs::File>;
-        match lock.try_write() {
-            Ok(guard) => Ok(SingleInstanceGuard {
-                _lock: guard,
-                #[cfg(windows)]
-                _mutex: None,
-                path: path.to_path_buf(),
-            }),
-            Err(e) => {
-                // The flock was never acquired, so the leak can be
-                // reclaimed: `raw` is the unique 'static allocation
-                // `Box::leak` produced — reconstructing the Box and
-                // dropping it releases the RwLock and closes the fd.
-                // (Leaving it leaked would pin one fd per failed
-                // `AlreadyRunning`/`Io` probe.)
-                // SAFETY: `raw` came from `Box::leak` above, no other
-                // reference to the allocation is used afterwards, and
-                // `try_write` returned `Err` so no guard exists.
-                unsafe {
-                    drop(Box::from_raw(raw));
+        // Bounded: a path being replaced in a tight loop is a broken
+        // config dir, not a race to chase forever.
+        for _ in 0..10 {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?;
+            if !file.metadata()?.is_file() {
+                return Err(AcquireError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "instance lock path is not a regular file",
+                )));
+            }
+            // Leaked so the write guard can be 'static inside the returned
+            // handle; the process holds at most one guard per kind.
+            let lock: &'static mut RwLock<std::fs::File> = Box::leak(Box::new(RwLock::new(file)));
+            // Raw pointer for the failure/retry paths: `try_write`
+            // mutably borrows `*lock` for the whole match (the Ok
+            // guard is 'static), so the reclaim below cannot reborrow
+            // `lock` — a raw pointer carries no borrow.
+            let raw = lock as *mut RwLock<std::fs::File>;
+            // Reclaim the leak once no guard exists: reconstructing the
+            // Box and dropping it releases the RwLock and closes the
+            // fd. (Leaving it leaked would pin one fd per failed
+            // `AlreadyRunning`/`Io` probe.)
+            // SAFETY: `raw` came from `Box::leak` above, no other
+            // reference to the allocation is used afterwards, and the
+            // caller has dropped any guard `try_write` produced.
+            let reclaim = || unsafe {
+                drop(Box::from_raw(raw));
+            };
+            match lock.try_write() {
+                Ok(guard) => {
+                    if locked_file_is_current(&guard, path) {
+                        return Ok(SingleInstanceGuard {
+                            _lock: guard,
+                            #[cfg(windows)]
+                            _mutex: None,
+                            path: path.to_path_buf(),
+                        });
+                    }
+                    // The file we locked is no longer the file at
+                    // `path` — drop the orphan flock and retry on
+                    // whatever replaced it.
+                    drop(guard);
+                    reclaim();
                 }
-                if e.kind() == io::ErrorKind::WouldBlock {
-                    Err(AcquireError::AlreadyRunning)
-                } else {
-                    Err(AcquireError::Io(e))
+                Err(e) => {
+                    reclaim();
+                    if e.kind() == io::ErrorKind::WouldBlock {
+                        return Err(AcquireError::AlreadyRunning);
+                    }
+                    return Err(AcquireError::Io(e));
                 }
             }
         }
+        Err(AcquireError::Io(io::Error::other(
+            "instance lock file kept being replaced",
+        )))
     }
 
     /// Path of the lock file this guard holds.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+/// True when `path` still names the same file as the locked `file`
+/// (Unix dev+inode identity; `fs::metadata` follows symlinks, matching
+/// the open that produced `file`). A missing/replaced path is `false`.
+/// Non-Unix platforms skip the check: Windows exclusion rests on the
+/// named mutex, the file lock there is only a legacy-build detector.
+fn locked_file_is_current(file: &std::fs::File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (file.metadata(), std::fs::metadata(path)) {
+            (Ok(locked), Ok(named)) => locked.dev() == named.dev() && locked.ino() == named.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path);
+        true
     }
 }
 
@@ -1468,6 +1522,50 @@ mod tests {
         let _g2 = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &d2).unwrap();
         let _ = std::fs::remove_dir_all(&d1);
         let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    /// The unlink/recreate race guard: after the lock file is
+    /// replaced, the locked fd no longer names the file at `path`, so
+    /// `acquire_file_lock` retries instead of holding an orphan flock
+    /// a second launch would never see.
+    #[cfg(unix)]
+    #[test]
+    fn locked_file_is_current_detects_replacement() {
+        let dir = temp_dir("lock-replaced");
+        let path = dir.join("instance.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        assert!(locked_file_is_current(&file, &path));
+        // Replace the path with a fresh inode (cleaner/sync tool).
+        std::fs::remove_file(&path).unwrap();
+        assert!(!locked_file_is_current(&file, &path), "missing path");
+        std::fs::write(&path, b"").unwrap();
+        assert!(
+            !locked_file_is_current(&file, &path),
+            "recreated path is a different inode"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A lock path that is not a regular file (symlink to a device)
+    /// cannot exclude a second instance — flock on `/dev/null`
+    /// succeeds per-open — so acquisition reports `Io` and the
+    /// caller takes its degraded forward-first path instead of
+    /// running silently unguarded.
+    #[cfg(unix)]
+    #[test]
+    fn guard_rejects_non_regular_lock_file() {
+        match SingleInstanceGuard::try_acquire_at(InstanceKind::Recorder, Path::new("/dev/null")) {
+            Err(AcquireError::Io(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+            }
+            other => panic!("expected Io, got {:?}", other.map(|_| ())),
+        }
     }
 
     #[test]
