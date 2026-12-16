@@ -868,6 +868,58 @@ impl Default for AppState {
     }
 }
 
+/// Does a clipboard read-back prove the copied command text landed?
+///
+/// The comparison is exact on every command line — including
+/// payload-significant trailing spaces/tabs (`LABEL : ` must not
+/// read back as `LABEL :`, which paste cannot parse) — but tolerant
+/// of the rewrites a clipboard owner/manager legitimately applies
+/// when it takes over the selection, none of which change what
+/// paste would insert:
+/// - line endings normalized CRLF -> LF or -> lone CR;
+/// - the final line break stripped (managers with a trim option)
+///   or extra blank lines appended — copy always ends each row
+///   with CRLF and paste splits on lines, so the trailing break
+///   run carries no payload;
+/// - one trailing NUL terminator included by some owners
+///   (the Wayland portal reader strips the same).
+fn clipboard_copy_landed(got: &str, want: &str) -> bool {
+    fn normalize(s: &str) -> String {
+        let s = s.strip_suffix('\0').unwrap_or(s);
+        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        s.trim_end_matches('\n').to_string()
+    }
+    normalize(got) == normalize(want)
+}
+
+/// Read-back verify for [`AppState::copy`], with a bounded re-read
+/// poll. Ownership transfer is asynchronous on X11/Wayland: a
+/// clipboard manager taking over the selection (or the X11
+/// serve-helper re-owning it) can make an immediate read return
+/// the previous owner's text, empty, or unreadable even though
+/// the copy landed a moment later — a single read reported that
+/// as a failed copy and `cut` kept rows that were in fact
+/// pasteable. Polling briefly absorbs the handover; a clipboard
+/// that still does not hold the text after the budget (contended
+/// write, concurrent overwrite by another app) is a true
+/// negative and still reports not-landed.
+fn clipboard_read_back_landed(host: &dyn PlatformHost, want: &str) -> bool {
+    // First read is immediate (the common path pays nothing);
+    // then up to ~250 ms of handover grace.
+    for attempt in 0..=10 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if host
+            .clipboard_get_text()
+            .is_some_and(|got| clipboard_copy_landed(&got, want))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl AppState {
     /// Fresh state: default settings, empty recent list, no persistence —
     /// the test-friendly constructor. Use [`AppState::load`] in the app.
@@ -2496,11 +2548,13 @@ impl AppState {
     /// the user's previous clipboard and leaves nothing to paste —
     /// with Cut deleting the rows on top. The publish itself replaces
     /// every format on all backends, so the pre-clear is redundant.
-    /// Returns whether the copy landed (read back from the host;
-    /// line-ending-insensitive, some owners normalize CRLF) — the
-    /// internal buffer only updates on success, and `cut` only
-    /// deletes then. Without a host the internal buffer is the
-    /// clipboard, so the copy always lands.
+    /// Returns whether the copy landed (read back from the host,
+    /// tolerating owner/manager rewrites and ownership-handover
+    /// timing — see [`clipboard_copy_landed`] /
+    /// [`clipboard_read_back_landed`]) — the internal buffer only
+    /// updates on success, and `cut` only deletes then. Without a
+    /// host the internal buffer is the clipboard, so the copy
+    /// always lands.
     pub fn copy(&mut self) -> bool {
         if self.selection.is_empty() {
             return false;
@@ -2515,10 +2569,7 @@ impl AppState {
         }
         if let Some(host) = &self.clipboard_host {
             clipboard::set_clipboard_value(&text, host.as_ref());
-            let landed = host
-                .clipboard_get_text()
-                .is_some_and(|got| got.replace("\r\n", "\n") == text.replace("\r\n", "\n"));
-            if !landed {
+            if !clipboard_read_back_landed(host.as_ref(), &text) {
                 return false;
             }
         }
@@ -5071,6 +5122,143 @@ mod tests {
             host.clipboard_get_text().as_deref(),
             Some("previous clipboard")
         );
+    }
+
+    #[test]
+    fn clipboard_copy_landed_only_forgives_the_tail() {
+        // Interior differences are real mismatches: a dropped or
+        // added blank line between rows, a missing row, or a
+        // changed payload must not be forgiven by the trailing
+        // line-break tolerance.
+        assert!(clipboard_copy_landed("A\r\nB\r\n", "A\r\nB\r\n"));
+        assert!(clipboard_copy_landed("A\nB", "A\r\nB\r\n"));
+        assert!(!clipboard_copy_landed("A\r\n\r\nB\r\n", "A\r\nB\r\n"));
+        assert!(!clipboard_copy_landed("A\r\n", "A\r\nB\r\n"));
+        assert!(!clipboard_copy_landed("A\r\nC\r\n", "A\r\nB\r\n"));
+        assert!(!clipboard_copy_landed("", "A\r\n"));
+    }
+
+    #[test]
+    fn copy_read_back_tolerates_owner_rewrites() {
+        // A clipboard manager/owner that takes over the selection
+        // may re-serve the same command lines with different line
+        // endings, the final line break trimmed (or extra blank
+        // lines appended), or a trailing NUL. Paste inserts the
+        // same rows from all of these, so copy must report landed
+        // (and cut must delete) instead of a false negative.
+        use openrecorder_engine::PlatformHost;
+        struct RewriteHost {
+            text: Mutex<String>,
+            rewrite: fn(&str) -> String,
+        }
+        impl PlatformHost for RewriteHost {
+            fn clipboard_get_text(&self) -> Option<String> {
+                Some(self.text.lock().unwrap().clone())
+            }
+            fn clipboard_set_text(&self, text: &str) {
+                *self.text.lock().unwrap() = (self.rewrite)(text);
+            }
+        }
+        let rewrites: [fn(&str) -> String; 4] = [
+            // CRLF normalized to LF (the pre-existing tolerance).
+            |t| t.replace("\r\n", "\n"),
+            // CRLF normalized to lone CR.
+            |t| t.replace("\r\n", "\r"),
+            // Final line break trimmed by the manager.
+            |t| t.trim_end_matches("\r\n").to_string(),
+            // Extra blank lines + NUL terminator appended.
+            |t| format!("{t}\r\n\0"),
+        ];
+        for rewrite in rewrites {
+            let host = Arc::new(RewriteHost {
+                text: Mutex::new(String::new()),
+                rewrite,
+            });
+            let mut state = state_with_commands(&["DELAY : 100", "COMMENT : hi"]);
+            state.set_clipboard_host(host);
+            state.set_selection(&[0, 1]);
+            assert!(state.copy(), "rewritten read-back must count as landed");
+            assert!(state.clipboard_text().contains("DELAY : 100"));
+            state.cut();
+            assert!(names(&state).is_empty(), "cut deletes after landed copy");
+        }
+    }
+
+    #[test]
+    fn copy_read_back_waits_out_ownership_handover() {
+        // X11/Wayland ownership transfer is asynchronous: reads
+        // landing during a manager takeover (or the serve-helper
+        // re-owning) can see empty/unreadable/previous text even
+        // though the copy landed. The bounded re-read poll must
+        // absorb that instead of reporting a failed copy.
+        use openrecorder_engine::PlatformHost;
+        struct HandoverHost {
+            text: Mutex<String>,
+            stale_reads: Mutex<usize>,
+        }
+        impl PlatformHost for HandoverHost {
+            fn clipboard_get_text(&self) -> Option<String> {
+                let mut stale = self.stale_reads.lock().unwrap();
+                if *stale > 0 {
+                    *stale -= 1;
+                    return match *stale {
+                        2 => Some(String::new()),
+                        1 => None,
+                        _ => Some("previous clipboard".to_string()),
+                    };
+                }
+                Some(self.text.lock().unwrap().clone())
+            }
+            fn clipboard_set_text(&self, text: &str) {
+                *self.text.lock().unwrap() = text.to_string();
+                *self.stale_reads.lock().unwrap() = 3;
+            }
+        }
+        let host = Arc::new(HandoverHost {
+            text: Mutex::new("previous clipboard".to_string()),
+            stale_reads: Mutex::new(0),
+        });
+        let mut state = state_with_commands(&["DELAY : 100", "COMMENT : hi"]);
+        state.set_clipboard_host(host);
+        state.set_selection(&[0]);
+        assert!(state.copy(), "copy landed once handover settled");
+        state.cut();
+        assert_eq!(names(&state), vec!["COMMENT"], "cut deletes the row");
+    }
+
+    #[test]
+    fn copy_read_back_still_rejects_real_mismatches() {
+        // True negatives must stay negative after the poll budget:
+        // (a) another app overwrote the clipboard after our write
+        // — paste would insert its text, not the rows;
+        // (b) a manager trimmed payload-significant trailing
+        // whitespace (`LABEL : ` -> `LABEL :`, unparseable).
+        use openrecorder_engine::PlatformHost;
+        struct FixedHost {
+            text: Mutex<String>,
+        }
+        impl PlatformHost for FixedHost {
+            fn clipboard_get_text(&self) -> Option<String> {
+                Some(self.text.lock().unwrap().clone())
+            }
+            fn clipboard_set_text(&self, _text: &str) {}
+        }
+        for served in ["other app text\r\n", "LABEL :\r\n"] {
+            let host = Arc::new(FixedHost {
+                text: Mutex::new(served.to_string()),
+            });
+            let mut state = state_with_commands(&["LABEL : ", "COMMENT : hi"]);
+            state.set_clipboard_host(host);
+            state.set_selection(&[0]);
+            assert!(!state.copy(), "served {served:?} is not the copy");
+            assert!(state.clipboard_text().is_empty());
+            state.cut();
+            assert_eq!(
+                names(&state),
+                vec!["LABEL", "COMMENT"],
+                "cut keeps rows when the copy did not land"
+            );
+        }
     }
 
     #[test]
