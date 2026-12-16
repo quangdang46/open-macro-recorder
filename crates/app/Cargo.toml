@@ -29,7 +29,31 @@ memchr.workspace = true
 # crates/app cannot depend on crates/ui (the dependency runs the other
 # way). `raw-window-handle-06` exposes `slint::Window::window_handle()`
 # for the borderless/topmost/no-activate native chrome.
-slint.workspace = true
+#
+# Deliberately NOT the workspace slint dependency: `openrecorder-run`
+# is the compiled-macro template, so every crate linked here ships in
+# each compiled macro. The workspace default feature set also pulls
+# the software renderer (tiny-skia) and Slint's system-tray support
+# (ksni on Linux), neither of which the strip/prompt windows use —
+# the tray is the launcher's own tray-icon/ksni code in crates/ui,
+# and the strip renders with the same femtovg renderer as the GUI
+# (a strip that cannot create its window already degrades to
+# headless playback). `unstable-fontique-011` is only used by
+# crates/ui's font registration. Building the whole workspace still
+# unifies features with crates/ui; the saving applies to standalone
+# app builds, which is how the runner template is produced.
+# Accessibility stays enabled so the strip/prompts keep their
+# accesskit tree.
+slint = { version = "1", default-features = false, features = [
+    "std",
+    "backend-winit",
+    "renderer-femtovg",
+    "accessibility",
+    "raw-window-handle-06",
+    # Required by slint 1.18 itself (compile_error without it); the
+    # older compat-1-2 chain only adds linuxkms seat/input support.
+    "compat-1-18",
+] }
 raw-window-handle.workspace = true
 
 [target.'cfg(windows)'.dependencies]
