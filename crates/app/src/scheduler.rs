@@ -1414,11 +1414,12 @@ const ONETIME_EXPIRED_SEP: &str = "|onetime-expired:";
 
 /// How long after its effective boundary a OneTime registration may
 /// still legitimately fire late (cron/launchd invoking a job skipped
-/// during suspend, clock jump). Matches the cron guard's run window
-/// ([`cron_command_at`]: `[boundary, boundary + 1 day]`); past it
-/// the registration is dead weight — cron would only delete it at
-/// the next annual invocation, launchd/schtasks never fire it — so
-/// `apply_all` heals it away instead of leaving it installed.
+/// during suspend, clock jump). Matches the cron and launchd guards'
+/// run window (`[boundary, boundary + 1 day]`); past it the
+/// registration is dead weight — cron would only delete it at the
+/// next annual invocation and the launchd guard would only refuse
+/// it on wake — so `apply_all` heals it away instead of leaving it
+/// installed.
 const ONETIME_RUN_WINDOW_DAYS: i64 = 1;
 
 /// Append the effective OneTime boundary to a spec fingerprint.
@@ -2409,13 +2410,32 @@ fn launchd_plist_at(
     mm: i32,
     onetime: Option<NaiveDateTime>,
 ) -> String {
+    // One effective OneTime boundary shared by the guard below and
+    // the calendar keys (see [`cron_upsert_script_at`] for why two
+    // computations could straddle a minute boundary).
+    let onetime = if m.frequency == Frequency::OneTime {
+        Some(onetime.unwrap_or_else(|| onetime_start(m, hh, mm)))
+    } else {
+        onetime
+    };
     // Recurring launchd specs have no start-date field (see
     // [`recurring_start_boundary`]): gate through `/bin/sh` so a
     // future-picked start is honoured instead of firing at the
     // next matching slot. `$0`/`$@` are the real exe/file/`/a`/`/c`
     // argv, `exec`ed unchanged once the boundary passes; before it
-    // the shell exits 0 having done nothing. OneTime carries its
-    // full date in the calendar keys and needs no guard.
+    // the shell exits 0 having done nothing.
+    //
+    // OneTime needs the mirror-image gate: its calendar keys carry
+    // the full date, so it cannot fire early, but launchd runs a
+    // calendar job missed while the machine was asleep/off once on
+    // wake/login however late that is — a pick slept through for a
+    // week would still play the macro on wake, where the cron
+    // guard deletes a block missed by more than
+    // [`ONETIME_RUN_WINDOW_DAYS`] without running and the startup
+    // heal cannot intervene (the wake fire itself is what launches
+    // the app). Bound the late fire to the same window; past it
+    // the shell exits 0 and the heal removes the plist at the next
+    // app start.
     let guard = match recurring_start_boundary(m, hh, mm) {
         Some(boundary) => format!(
             "   <string>/bin/sh</string>\n\
@@ -2426,7 +2446,18 @@ fn launchd_plist_at(
                 start_stamp(boundary)
             ))
         ),
-        None => String::new(),
+        None => match onetime {
+            Some(start) => format!(
+                "   <string>/bin/sh</string>\n\
+                 \x20   <string>-c</string>\n\
+                 \x20   <string>{}</string>\n",
+                xml_escape(&format!(
+                    "[ \"$(date +%Y%m%d%H%M)\" -le {} ] && exec \"$0\" \"$@\"",
+                    start_stamp(start + Duration::days(ONETIME_RUN_WINDOW_DAYS))
+                ))
+            ),
+            None => String::new(),
+        },
     };
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -6172,6 +6203,153 @@ mod tests {
         let plist = launchd_plist(&m, "exe", 14, 30);
         assert!(
             plist.contains("<key>StartInterval</key><integer>9000</integer>"),
+            "{plist}"
+        );
+    }
+
+    #[test]
+    fn plist_onetime_late_wake_fire_is_bounded() {
+        // launchd runs a calendar job missed while asleep/off once
+        // on wake/login however late — without a bound, a OneTime
+        // pick slept through for a week plays on wake, where cron
+        // deletes a block missed by more than a day unrun and the
+        // startup heal cannot intervene (the wake fire launches
+        // the app). The plist gates on boundary + run window,
+        // mirroring the cron guard; entry() picks 2099-06-10 at
+        // Time 14:30, so the last legitimate stamp is +1 day.
+        let plist = launchd_plist(&entry(Frequency::OneTime), "exe", 14, 30);
+        assert!(plist.contains("<string>/bin/sh</string>"), "{plist}");
+        assert!(
+            plist.contains("-le 209906111430"),
+            "plist lacks late-fire bound: {plist}"
+        );
+        // The calendar keys still carry the picked boundary itself.
+        assert_eq!(
+            plist_onetime_datetime(&plist).to_string(),
+            "2099-06-10 14:30:00"
+        );
+        // The real argv still follows the guard script.
+        assert!(plist.contains("<string>exe</string>"), "{plist}");
+    }
+
+    #[test]
+    fn calendar_edges_emit_unclamped_wall_clock_specs() {
+        // Monthly day 31 / Feb 29: every backend emits the picked
+        // day verbatim, so short months (and non-leap Februaries)
+        // are skipped by the OS scheduler — never clamped to the
+        // 28th/30th or a month-end the user did not pick.
+        let mut m = entry(Frequency::Monthly);
+        m.day_of_month = 31;
+        assert_eq!(cron_schedule_exprs(&m, 14, 30).unwrap(), ["30 14 31 * *"]);
+        assert!(launchd_plist(&m, "exe", 14, 30).contains("<key>Day</key><integer>31</integer>"));
+        assert!(schtasks_create_args(&m, "exe", 14, 30).contains("/sc monthly /d 31 /m *"));
+        m.day_of_month = 29;
+        assert_eq!(cron_schedule_exprs(&m, 14, 30).unwrap(), ["30 14 29 * *"]);
+        assert!(launchd_plist(&m, "exe", 14, 30).contains("<key>Day</key><integer>29</integer>"));
+        assert!(schtasks_create_args(&m, "exe", 14, 30).contains("/sc monthly /d 29 /m *"));
+
+        // OneTime on Feb 29 of a leap year: full date on every
+        // backend (the cron year guard keeps it from firing in an
+        // earlier leap year; see cron_onetime_command_*).
+        let mut m = entry(Frequency::OneTime);
+        m.first_run = "2096-02-29T14:30:00".into(); // 2096 is a leap year
+        m.time = "14:30".into();
+        assert_eq!(cron_schedule_exprs(&m, 14, 30).unwrap(), ["30 14 29 2 *"]);
+        assert_eq!(
+            plist_onetime_datetime(&launchd_plist(&m, "exe", 14, 30)).to_string(),
+            "2096-02-29 14:30:00"
+        );
+        assert!(
+            schtasks_create_args(&m, "exe", 14, 30).contains("/sc once /st 14:30 /sd 2096/02/29")
+        );
+
+        // Weekly across a year boundary: 2023-12-31 was a Sunday
+        // and 2024-01-01 a Monday. The specs carry only the weekday
+        // (0=Sunday on cron/launchd, SUN on schtasks) — no week
+        // number exists to reset at New Year.
+        let sun = ScheduledMacro::at_first_run(
+            "/tmp/macros/test.mcr",
+            Frequency::Weekly,
+            2023,
+            12,
+            31,
+            14,
+            30,
+            0,
+            1,
+        );
+        assert_eq!(sun.day_of_week, 0);
+        assert_eq!(cron_schedule_exprs(&sun, 14, 30).unwrap(), ["30 14 * * 0"]);
+        assert!(
+            launchd_plist(&sun, "exe", 14, 30).contains("<key>Weekday</key><integer>0</integer>")
+        );
+        assert!(schtasks_create_args(&sun, "exe", 14, 30).contains("/sc weekly /d SUN"));
+        let mon = ScheduledMacro::at_first_run(
+            "/tmp/macros/test.mcr",
+            Frequency::Weekly,
+            2024,
+            1,
+            1,
+            14,
+            30,
+            0,
+            1,
+        );
+        assert_eq!(mon.day_of_week, 1);
+
+        // Recurring wall-clock times inside the DST gap (02:30) and
+        // the fall-back repeated hour (01:30) stay verbatim on
+        // every backend: the OS scheduler owns gap/ambiguous
+        // handling for a recurring spec (only the concrete OneTime
+        // boundary is shifted out of a gap — see
+        // dst_gap_boundary_shifts_to_first_existing_minute).
+        for (hh, mm) in [(2, 30), (1, 30)] {
+            let m = entry(Frequency::Daily);
+            assert_eq!(
+                cron_schedule_exprs(&m, hh, mm).unwrap(),
+                [format!("{mm} {hh} * * *")]
+            );
+            let plist = launchd_plist(&m, "exe", hh, mm);
+            assert!(
+                plist.contains(&format!("<key>Hour</key><integer>{hh}</integer>")),
+                "{plist}"
+            );
+            assert!(
+                schtasks_create_args(&m, "exe", hh, mm)
+                    .contains(&format!("/sc daily /st {hh:02}:{mm:02}")),
+                "schtasks daily {hh}:{mm}"
+            );
+        }
+    }
+
+    #[test]
+    fn hourly_anchor_wraps_past_midnight_on_calendar_backends() {
+        // Every 90 minutes anchored 23:30 wraps past midnight:
+        // 23:30, 01:00, 02:30, ... — the same daily set on cron
+        // lines and launchd calendar dicts (16 slots; the interval
+        // divides the day, so the set repeats daily exactly).
+        let mut m = entry(Frequency::Hourly);
+        m.interval_hours = 1;
+        m.interval_minutes = 30;
+        let lines = cron_schedule_exprs(&m, 23, 30).unwrap();
+        assert_eq!(lines.len(), 16);
+        assert_eq!(lines[0], "30 23 * * *");
+        assert_eq!(lines[1], "0 1 * * *");
+        assert_eq!(lines[15], "0 22 * * *");
+        let plist = launchd_plist(&m, "exe", 23, 30);
+        assert_eq!(plist.matches("<key>Hour</key>").count(), 16, "{plist}");
+        assert!(
+            plist.contains(
+                "<key>Hour</key><integer>23</integer>\n            \
+                 <key>Minute</key><integer>30</integer>"
+            ),
+            "{plist}"
+        );
+        assert!(
+            plist.contains(
+                "<key>Hour</key><integer>1</integer>\n            \
+                 <key>Minute</key><integer>0</integer>"
+            ),
             "{plist}"
         );
     }
