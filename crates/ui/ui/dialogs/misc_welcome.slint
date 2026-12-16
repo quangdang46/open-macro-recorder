@@ -356,6 +356,7 @@ export component WelcomeForm inherits DialogWindow {
             // range scrolled, increment/decrement = one row.
             accessible-role: slider;
             accessible-label: "Recent macros scroll position";
+            accessible-orientation: Orientation.vertical;
             accessible-value: (root.max-scroll-row > 0
                 ? Math.round(root.eff-scroll-row * 100 / root.max-scroll-row)
                 : 0).to-string-unlocalized();
@@ -365,6 +366,13 @@ export component WelcomeForm inherits DialogWindow {
                 ? 100 / root.max-scroll-row : 0;
             accessible-action-increment => { root.scroll-by(1); }
             accessible-action-decrement => { root.scroll-by(-1); }
+            accessible-action-set-value(v) => {
+                if (v.is-float()) {
+                    root.scroll-row = Math.round(
+                        min(max(v.to-float(), 0), 100) / 100
+                        * root.max-scroll-row);
+                }
+            }
             background: root.chrome-high-contrast ? root.chrome-client-hc-face : #fefefe;
             Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: root.chrome-high-contrast ? root.chrome-client-hc-border : #a4a4a4; }
 

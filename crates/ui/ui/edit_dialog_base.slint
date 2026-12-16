@@ -765,7 +765,8 @@ export component DlgEdit inherits Rectangle {
         property <length> view: parent.height;
         property <length> max-scroll: Math.max(
             0px, probe.height - view);
-        property <length> scroll-y: Math.min(root.scroll-pos, max-scroll);
+        property <length> scroll-y: Math.max(0px,
+            Math.min(root.scroll-pos, max-scroll));
         property <length> thumb-h: Math.min(
             view, view * view / Math.max(probe.height, view));
         property <length> travel: view - 4px - thumb-h;
@@ -775,6 +776,7 @@ export component DlgEdit inherits Rectangle {
         // increment/decrement = one wheel notch (3 lines).
         accessible-role: slider;
         accessible-label: root.field-label + " scroll position";
+        accessible-orientation: Orientation.vertical;
         accessible-value: (self.max-scroll > 0px
             ? Math.round(self.scroll-y / self.max-scroll * 100) : 0)
             .to-string-unlocalized();
@@ -792,6 +794,12 @@ export component DlgEdit inherits Rectangle {
         accessible-action-decrement => {
             if (root.enabled && self.max-scroll > 0px) {
                 root.scroll-pos = Math.max(0px, self.scroll-y - 42px);
+            }
+        }
+        accessible-action-set-value(v) => {
+            if (root.enabled && self.max-scroll > 0px && v.is-float()) {
+                root.scroll-pos = min(max(v.to-float(), 0), 100)
+                    / 100 * self.max-scroll;
             }
         }
 
@@ -1157,6 +1165,7 @@ component ComboScrollBar inherits Rectangle {
 
     accessible-role: slider;
     accessible-label: root.field-label + " scroll position";
+    accessible-orientation: Orientation.vertical;
     accessible-value: (root.max-scroll > 0px
         ? Math.round(min(max(-root.viewport-y, 0px), root.max-scroll)
             / root.max-scroll * 100) : 0)
@@ -1168,6 +1177,12 @@ component ComboScrollBar inherits Rectangle {
     accessible-enabled: root.enabled && root.max-scroll > 0px;
     accessible-action-increment => { if (root.enabled && root.max-scroll > 0px) { root.viewport-y = max(root.viewport-y - 22px, -root.max-scroll); } }
     accessible-action-decrement => { if (root.enabled && root.max-scroll > 0px) { root.viewport-y = min(root.viewport-y + 22px, 0px); } }
+    accessible-action-set-value(v) => {
+        if (root.enabled && root.max-scroll > 0px && v.is-float()) {
+            root.viewport-y = -min(max(v.to-float(), 0), 100)
+                / 100 * root.max-scroll;
+        }
+    }
     background: root.high-contrast ? root.hc-face : #fefefe;
     Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: root.high-contrast ? root.hc-border : #a4a4a4; }
 

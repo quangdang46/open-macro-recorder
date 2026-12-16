@@ -734,6 +734,7 @@ export component WinTrackBar inherits Rectangle {
         enabled: root.enabled;
         accessible-role: slider;
         accessible-label: root.field-label;
+        accessible-orientation: Orientation.horizontal;
         accessible-value: root.value.to-string-unlocalized();
         accessible-value-minimum: root.minimum;
         accessible-value-maximum: root.maximum;
@@ -745,6 +746,12 @@ export component WinTrackBar inherits Rectangle {
         accessible-action-decrement => { if (root.enabled) {
             root.value = Math.max(root.minimum, root.value - 1);
         } }
+        accessible-action-set-value(v) => {
+            if (root.enabled && v.is-float()) {
+                root.value = Math.min(root.maximum,
+                    Math.max(root.minimum, Math.round(v.to-float())));
+            }
+        }
 
         capture-key-pressed(event) => {
             if (event.text == Key.LeftArrow || event.text == Key.DownArrow) {

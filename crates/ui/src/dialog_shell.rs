@@ -7669,6 +7669,90 @@ mod tests {
         );
     }
 
+    /// Scrollbar slider completeness audit (residual of the
+    /// scrollbar-a11y batch): the bars above advertised
+    /// minimum/maximum/step but no orientation and no
+    /// `accessible-action-set-value`, so an AT client could step
+    /// but not read the axis or set the scroll percent directly
+    /// (UIA RangeValue.SetValue / AccessKit SetValue), unlike
+    /// Slint 1.18's own fluent Slider which sets both. The
+    /// command-list/launcher percent was also unclamped, so an
+    /// overscrolled Flickable could report a value outside
+    /// [0, 100]. Every hand-rolled vertical bar now reports
+    /// Orientation.vertical, clamps its percent, and accepts a
+    /// clamped percent set-value with the same enabled guard as
+    /// increment/decrement; the horizontal WinTrackBar mirrors
+    /// it with Orientation.horizontal. Residual: menu/context
+    /// panels and the HotkeyBind grid scroll via Flickable with
+    /// no visual scrollbar (menu scroll-arrow parity), so there
+    /// is no bar element to annotate there.
+    #[test]
+    fn scrollbar_sliders_report_orientation_and_accept_set_value() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap();
+
+        // One vertical bar each: command list, launcher, Welcome.
+        for rel in [
+            "ui/command_list.slint",
+            "ui/launcher_window.slint",
+            "ui/dialogs/misc_welcome.slint",
+        ] {
+            let src = read(rel);
+            assert_eq!(
+                src.matches("accessible-orientation: Orientation.vertical;")
+                    .count(),
+                1,
+                "{rel} scrollbar must report vertical orientation"
+            );
+            assert!(
+                src.contains("accessible-action-set-value(v) => {")
+                    && src.contains("v.is-float()")
+                    && src.contains("min(max(v.to-float(), 0), 100)"),
+                "{rel} scrollbar must accept a clamped percent set-value"
+            );
+        }
+        // Percent values clamped to the advertised [0, 100] range.
+        let list = read("ui/command_list.slint");
+        assert!(
+            list.contains("min(max(-flick.content-y, 0px), root.max-scroll)"),
+            "command list scrollbar percent must be clamped"
+        );
+        let launcher = read("ui/launcher_window.slint");
+        assert!(
+            launcher.contains("min(max(-flick.content-y, 0px),"),
+            "launcher scrollbar percent must be clamped"
+        );
+
+        // DlgEdit + ComboScrollBar share edit_dialog_base: two
+        // vertical bars, both settable, DlgEdit scroll-y clamped
+        // at both ends.
+        let base = read("ui/edit_dialog_base.slint");
+        assert_eq!(
+            base.matches("accessible-orientation: Orientation.vertical;")
+                .count(),
+            2,
+            "DlgEdit and ComboScrollBar must report vertical orientation"
+        );
+        assert_eq!(
+            base.matches("accessible-action-set-value(v) => {").count(),
+            2,
+            "DlgEdit and ComboScrollBar must accept set-value"
+        );
+        assert!(
+            base.contains("Math.max(0px,\n            Math.min(root.scroll-pos, max-scroll))"),
+            "DlgEdit scrollbar position must clamp at both ends"
+        );
+
+        // Horizontal WinTrackBar: orientation + clamped set-value.
+        let widgets = read("ui/dialogs/misc_widgets.slint");
+        assert!(
+            widgets.contains("accessible-orientation: Orientation.horizontal;")
+                && widgets.contains("accessible-action-set-value(v) => {")
+                && widgets.contains("Math.max(root.minimum, Math.round(v.to-float()))"),
+            "WinTrackBar must report horizontal orientation and accept set-value"
+        );
+    }
+
     /// Combo dropdown scrollbar audit: a long list (112-item key
     /// list, window-title/process lists) overflowed the 200px cap
     /// with no visual scrollbar at all — mouse users got no scroll
