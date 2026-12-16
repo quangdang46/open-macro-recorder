@@ -69,12 +69,14 @@ fn main() {
             .set("FileVersion", &version_text)
             .set("ProductVersion", &version_text)
             .set("Assembly Version", &version_text);
-        // MacroRecorder.exe / MacroLauncher.exe embed a 2583-byte
-        // RT_MANIFEST (asInvoker + dpiAware/dpiAwareness) — byte-
-        // identical to the reference's app.manifest; the vendored copy at
-        // crates/ui/app.manifest is byte-verbatim. winresource only
-        // emits the manifest block when FILETYPE is set (it doubles as
-        // the manifest resource id).
+        // RT_MANIFEST from crates/ui/app.manifest (asInvoker +
+        // PerMonitorV2 dpiAwareness with a True/PM dpiAware fallback,
+        // longPathAware, supportedOS up to Windows 10/11). It started
+        // as the reference manifest and was deliberately extended
+        // beyond it for modern Windows; the manifest wins over the
+        // engine's runtime SetProcessDpiAwarenessContext call.
+        // winresource only emits the manifest block when FILETYPE is
+        // set (it doubles as the manifest resource id).
         res.set_manifest_file(concat!(env!("CARGO_MANIFEST_DIR"), "/app.manifest"));
         // Native Windows uses rc.exe from the MSVC toolkit; cross-compiling
         // needs llvm-rc (LLVM) on PATH or RC_PATH. Don't fail the build over
@@ -121,8 +123,7 @@ fn main() {
             .set("FileVersion", &version_text)
             .set("ProductVersion", &version_text)
             .set("Assembly Version", &version_text);
-        // Same 2583-byte app.manifest as the recorder (byte-identical
-        // in the reference binaries).
+        // Same app.manifest as the recorder.
         res.set_manifest_file(concat!(env!("CARGO_MANIFEST_DIR"), "/app.manifest"));
         let result = res.compile_for("openrecorder-launcher");
         if let Err(e) = result {

@@ -2,7 +2,18 @@
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3" >
 	<asmv3:application>
 		<asmv3:windowsSettings xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">
+			<!-- PerMonitorV2 (Windows 10 1703+) is authoritative where
+			     supported; dpiAware True/PM remains the fallback for
+			     older Windows. The runtime
+			     SetProcessDpiAwarenessContext(PER_MONITOR_AWARE) call
+			     in the engine is then a no-op for these GUI exes
+			     (manifest wins, the failure is ignored) and only
+			     governs the manifest-less runner/headless paths. -->
 			<dpiAware>True/PM</dpiAware>
+			<dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+			<!-- Opt in to paths beyond MAX_PATH (Windows 10 1607+;
+			     still requires the LongPathsEnabled system policy). -->
+			<longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
 		</asmv3:windowsSettings>
 	</asmv3:application>
 	<assemblyIdentity version="1.0.0.0" name="MyApplication.app" />
@@ -31,9 +42,13 @@
   </trustInfo>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
-      <!-- A list of all Windows versions that this application is designed to work with. Windows will automatically select the most compatible environment.-->
-      <!-- If your application is designed to work with Windows 7, uncomment the following supportedOS node-->
-      <!--<supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/>-->
+      <!-- Declaring supportedOS opts out of the legacy version-lie /
+           compatibility shims for these releases; without the
+           Windows 10 GUID, Windows 10/11 report themselves as 8.0. -->
+      <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/> <!-- Windows 7 -->
+      <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"/> <!-- Windows 8 -->
+      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/> <!-- Windows 8.1 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/> <!-- Windows 10/11 -->
     </application>
   </compatibility>
   <!-- Enable themes for Windows common controls and dialogs (Windows XP and later) -->
