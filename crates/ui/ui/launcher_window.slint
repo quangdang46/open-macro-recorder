@@ -1063,8 +1063,10 @@ export component LauncherWindow inherits DialogWindow {
                 // increment/decrement = one arrow line-scroll.
                 accessible-role: slider;
                 accessible-label: "Hotkeys scroll position";
+                accessible-orientation: Orientation.vertical;
                 accessible-value: (listview.max-scroll > 0px
-                    ? Math.round(-flick.content-y / listview.max-scroll * 100)
+                    ? Math.round(min(max(-flick.content-y, 0px),
+                        listview.max-scroll) / listview.max-scroll * 100)
                     : 0).to-string-unlocalized();
                 accessible-value-minimum: 0;
                 accessible-value-maximum: 100;
@@ -1073,6 +1075,12 @@ export component LauncherWindow inherits DialogWindow {
                 accessible-enabled: listview.scroll-enabled;
                 accessible-action-increment => { if (listview.scroll-enabled) { flick.content-y = max(flick.content-y - listview.row-h, -listview.max-scroll); } }
                 accessible-action-decrement => { if (listview.scroll-enabled) { flick.content-y = min(flick.content-y + listview.row-h, 0px); } }
+                accessible-action-set-value(v) => {
+                    if (listview.scroll-enabled && v.is-float()) {
+                        flick.content-y = -min(max(v.to-float(), 0), 100)
+                            / 100 * listview.max-scroll;
+                    }
+                }
                 // Same themed scrollbar as command_list (reference 0.1.0):
                 // #a4a4a4 side borders around a #fefefe track.
                 background: root.chrome-high-contrast ? root.chrome-client-hc-face : #fefefe;
