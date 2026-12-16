@@ -463,10 +463,11 @@ fn fuzz74_encoding_boms_decode_matrix() {
     }
 }
 
-/// UTF-16LE/BE without BOM is sniffed from its NUL pattern (data-loss
-/// rescue — `StreamReader` would open these EMPTY) and parses; the
-/// misdetected encodings still decode to NUL-riddled text where every
-/// line is unknown -> `Ok([])` (EMPTY_OK_FIXTURES members).
+/// UTF-16LE/BE and UTF-32LE without BOM are sniffed from their NUL
+/// pattern (data-loss rescue — `StreamReader` would open these EMPTY)
+/// and parse; the misdetected encodings still decode to NUL-riddled
+/// text where every line is unknown -> `Ok([])` (EMPTY_OK_FIXTURES
+/// members).
 /// VERIFY: `FF FE 00 00` — whether .NET `StreamReader` detects UTF-32 at
 /// all is itself unverified; this implementation sniffs UTF-32LE first.
 #[test]
@@ -475,16 +476,14 @@ fn fuzz74_no_bom_encodings_sniff_or_parse_to_zero() {
     for name in [
         "74-fuzz-encoding-boms-utf16be-nobom.mcr",
         "74-fuzz-encoding-boms-utf16le-nobom.mcr",
+        "74-fuzz-encoding-boms-utf32le-nobom.mcr",
     ] {
         let text = fixture_text(name);
         assert_eq!(text, "DELAY : 5\r\nMouse : 1 : 2 : Click\r\n", "{name}");
         let cmds = mcr::parse_commands(&text).unwrap();
         assert_eq!(cmds.len(), 2, "{name}: expected DELAY + MOUSE");
     }
-    for name in [
-        "74-fuzz-encoding-boms-utf16-nul-first.mcr",
-        "74-fuzz-encoding-boms-utf32le-nobom.mcr",
-    ] {
+    for name in ["74-fuzz-encoding-boms-utf16-nul-first.mcr"] {
         let text = fixture_text(name);
         let cmds = mcr::parse_commands(&text).unwrap();
         assert!(cmds.is_empty(), "{name}: expected 0 commands");
