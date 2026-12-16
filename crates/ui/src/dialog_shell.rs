@@ -8020,6 +8020,27 @@ mod tests {
         );
     }
 
+    /// The File > Recent popup width is estimated from the longest
+    /// stored path with no cap, so a deep path (>~115 chars at the
+    /// 743px minimum window) made the panel wider than the window:
+    /// the flip/clamp pinned its left edge to the window edge and
+    /// the rest ran off-window, clipping paths mid-character with
+    /// no ellipsis. The effective width must clamp to the viewport
+    /// (rows elide inside it; the tooltip still shows the full
+    /// path), and placement must use the clamped width.
+    #[test]
+    fn recent_popup_clamps_width_inside_window() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let strip = std::fs::read_to_string(ui.join("menu_strip.slint")).unwrap();
+        assert!(
+            strip.contains(
+                "property <length> pop-w: min(root.recent-width, root.vp-w - 2px);"
+            ) && strip.contains("width: pop-w;")
+                && !strip.contains("width: root.recent-width;"),
+            "MenuRecentPanel width must clamp to the viewport"
+        );
+    }
+
     /// Re-entering the already-open menu title with the mouse must
     /// not fire `index-changed` — MainWindow's handler resets the
     /// keyboard selection and closes open submenus, so an unguarded
