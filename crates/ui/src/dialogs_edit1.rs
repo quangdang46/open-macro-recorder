@@ -250,6 +250,35 @@ pub(crate) fn single_line_text(text: &str) -> String {
         .collect()
 }
 
+/// Reject text a raw (non-escaped) `.mcr` field cannot represent.
+///
+/// The loader splits command lines on `" : "`. Escaped text fields
+/// (TYPE TEXT, MESSAGE BOX, captions, SET CLIPBOARD text) write
+/// `" :: "` and unescape on load, but the raw fields — file paths,
+/// GOTO/LABEL names, TYPE DATE format, RUN CSHARP code, URL, RAS
+/// name, REPEAT/SET CLIPBOARD prompt text, OPEN FILE arguments —
+/// store `" :: "` literally (pinned by the raw-field fixtures), so
+/// there is no escape to write: a stored `" : "` re-splits on
+/// save/reload, truncating the value and shifting every field after
+/// it. Escaping these fields now would change the meaning of
+/// existing files whose values literally contain `" :: "` (a file
+/// named `a :: b.txt` would load as `a : b.txt`), so the dialog
+/// refuses the unrepresentable text up front instead of letting
+/// save silently corrupt it. A trailing `" :"` is equally lossy:
+/// the loader strips one trailing `" :"` before splitting, and in a
+/// middle field it merges with the following separator into an
+/// extra empty field. Callers pass the exact value that will be
+/// stored (after `single_line_text`/trim normalization, which can
+/// itself create the separator from a pasted newline).
+pub(crate) fn reject_field_separator(stored: &str) -> Result<(), DialogReject> {
+    if stored.contains(" : ") || stored.ends_with(" :") {
+        return Err(DialogReject::Message(
+            "This text cannot contain \" : \" — the macro file format uses it to separate fields, so the text would be cut off when the macro is saved and reloaded. Please remove it.",
+        ));
+    }
+    Ok(())
+}
+
 /// Normalize a multiline editor's text to CRLF line endings — the
 /// specified multiline `TextBox.Text` always returns CRLF, whatever
 /// was typed or pasted. Slint returns LF for typed/pasted lines (and

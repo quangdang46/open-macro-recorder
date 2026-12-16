@@ -59,7 +59,18 @@
 //!     `MOVE WINDOW` caption.
 //!   - [`unescape_csharp`] (`{#crlf#}` only) for `RUN CSHARP` — ` :: ` must
 //!     survive literally.
-//!   - No unescape at all for `LABEL`, `COMMENT`, `GOTO`, etc.
+//!   - No unescape at all for the raw fields: `LABEL`, `COMMENT`, `GOTO`,
+//!     `PLAY MACRO`/`DELETE FILE`/`IF FILE EXISTS`/`COPY FILE`/`OPEN FILE`
+//!     paths and arguments, `TYPE DATE`, `TYPE ENVIRONMENT`, `OPEN
+//!     WEBSITE`, `RASCONNECT`, `REPEAT`/`SET CLIPBOARD` prompt text. Their
+//!     `" :: "` is literal (raw-field fixtures), so a value containing
+//!     `" : "` cannot be represented: it re-splits on save/reload,
+//!     truncating the value and shifting later fields. Escaping these
+//!     fields would change the meaning of existing files (a file named
+//!     `a :: b.txt` would load as `a : b.txt`), and joining trailing
+//!     fields on parse would break the extra-fields-ignored behaviour
+//!     of hand-edited files — so the format keeps the loss and the edit
+//!     dialogs reject `" : "` in these fields instead.
 //! * All `int`/`uint` parsing and array indexing — return `Err(message)` for
 //!   malformed fields, mirroring `int.Parse`/`array[n]` throws.
 //! * Coordinate prefixes `R`/`C`, rect field orders, base64 image payloads,
