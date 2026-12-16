@@ -219,19 +219,28 @@ evidence from the named platform before it is marked done.
   machines now degrade to headless playback); further cuts need
   splitting the runner from the app lib or a rendering change, both
   maintainer decisions.
+- File-watch rescan churn no longer re-prompts for byte-identical
+  known content and declining a prompt drops duplicates queued while
+  it was open; clipboard copy read-back tolerates a leading BOM,
+  trailing whitespace-only lines and a trailing NUL run (paste strips
+  the BOM too); window/process title dialogs reject spellings the
+  macro format cannot store exactly (`" :: "`, trailing `" :"`,
+  overlapping `" : : "`) instead of corrupting them on save/reload
+  (all 2026-12-17, regression tests added, test-pending behind the
+  cargo flock queue).
 - Smaller open items: MOVE WINDOW ±100000 clamp audited closed
   2026-12-16 (already consistent across parse/playback/dialog/
   backends; pin tests added, test-pending); settings minors
   closed 2026-12-16 (save-side sanitize, negative window origin,
   compiled-EXE trailer hotkey sanitize, launcher hotkey `vk`
   garbage sanitized to unbound; test-pending); `-0` sign
-  and >50-digit mantissa numeric edges; caption `":: "` ambiguity;
-  FIND IMAGE adversarial near-match tiling cost; file-watch extra
-  prompt on rescan churn; macOS/Linux/text-URL file drag-and-drop
+  and >50-digit mantissa numeric edges;
+  FIND IMAGE adversarial near-match tiling cost;
+  macOS/Linux/text-URL file drag-and-drop
   (Windows delivery shipped 2026-12-16); no real updater (manual
   check opens the releases page since 2026-12-16); no
   autosave/crash recovery (parity); Save As not added to Recent
-  (parity); clipboard read-back false-negative edge; C# stdout
+  (parity); C# stdout
   inherited and invisible in the GUI.
 
 ## Hard platform limits (documented, not bugs)
