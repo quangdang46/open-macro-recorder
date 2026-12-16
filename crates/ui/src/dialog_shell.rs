@@ -8021,6 +8021,19 @@ mod tests {
                 >= 2,
             "Insert popup must track the scrolled root anchor row"
         );
+        // Keyboard nav must reveal the highlighted row in every
+        // panel (root included): at a clamped height the selected
+        // row can start below the fold, and Enter acting on an
+        // invisible row is the failure the scroll exists to avoid.
+        // Row heights are fixed lengths (30px/6px, 11px elided
+        // labels), so a wide font fallback or whole-window UI
+        // scale cannot grow the panel past this clamp — scale
+        // multiplies panel and overlay alike in logical px.
+        assert!(
+            ctx.matches("changed is-key-sel => {").count() >= 3
+                && ctx.contains("y: max(0px, min(root.py, max(root.height - root.panel-h, 0px)));"),
+            "root panel must stay inside the overlay and scroll its key selection into view"
+        );
     }
 
     /// The File > Recent popup width is estimated from the longest
