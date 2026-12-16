@@ -27,8 +27,12 @@
 //!   plist gates through `/bin/sh` on the picked first-run stamp
 //!   ([`recurring_start_boundary`]) instead of firing at the next
 //!   matching slot before the picked start. OneTime entries whose picked start has passed are
-//!   skipped entirely — re-arming a fired "once" task is the
-//!   w10-registry-equiv re-fire bug.
+//!   never re-armed — re-arming a fired "once" task is the
+//!   w10-registry-equiv re-fire bug — and once the effective
+//!   boundary is more than a day past, `apply_all` heals the dead
+//!   registration away (plist/block/task removed without running,
+//!   logged, tombstoned in the applied-spec marker) instead of
+//!   leaving it installed forever.
 //! - **Windows**: `schtasks /create /tn "<file> - Macro" /tr ... /f
 //!   /rl HIGHEST /it` — the cross-platform design argument strings (lowercase `/sc`,
 //!   `/sd yyyy/MM/dd`) plus `/rl HIGHEST` and `/it`, matching the
@@ -731,6 +735,16 @@ impl ScheduledMacros {
     /// The reference behaviour never re-registers at startup, so a fired
     /// Once-task stays fired. A OneTime whose pick is still in the
     /// future produces a byte-identical spec and is unaffected.
+    ///
+    /// Skipping alone left the dead registration installed forever,
+    /// though: a cron block missed while the machine was off only
+    /// self-deletes at its next ANNUAL invocation (and a pre-bound
+    /// `cron2:` block would RUN a year late), a launchd plist with a
+    /// past calendar date never fires but stays loaded, and an
+    /// expired schtasks task lingers. [`Self::heal_expired_onetime`]
+    /// therefore removes the OS registration once its effective
+    /// boundary is more than the run window in the past — without
+    /// running the macro — and logs that it did so.
     pub fn apply_all(&self, env: &SchedulerEnv) {
         for (i, m) in self.all.iter().enumerate() {
             // Duplicate task-name entries already on disk (hand-edited
@@ -747,6 +761,13 @@ impl ScheduledMacros {
             {
                 continue;
             }
+            // Expired OneTime heal runs BEFORE the gate: the gate
+            // deliberately skips unchanged specs (and, on macOS,
+            // missing plists), which is exactly the state a missed
+            // OneTime registration sits in.
+            if m.frequency == Frequency::OneTime && self.heal_expired_onetime(m, env) {
+                continue;
+            }
             if !self.apply_all_gate(m, env) {
                 continue;
             }
@@ -755,6 +776,116 @@ impl ScheduledMacros {
             }
             self.apply(m, env);
         }
+    }
+
+    /// Remove `m`'s OS registration when its OneTime boundary is
+    /// already missed beyond the run window
+    /// ([`ONETIME_RUN_WINDOW_DAYS`]). Returns `true` when the entry
+    /// is fully handled here (healed now, or healed on an earlier
+    /// start) and `apply_all` must not apply it; `false` when the
+    /// registration may still legitimately fire (future pick, a
+    /// rolled-forward "run ASAP" boundary still pending, or a late
+    /// fire still inside the window) and the normal path decides.
+    ///
+    /// The effective boundary comes from, in order: the boundary
+    /// recorded in the applied-spec marker at registration time
+    /// (trusted only when the marker's spec still matches this entry
+    /// + exe), the launchd plist's own calendar keys (legacy macOS
+    /// registrations recorded no marker), or — legacy Windows/Linux
+    /// markers and never-registered entries — the picked candidate
+    /// itself. The legacy fallback can in principle cancel a
+    /// rolled-forward task registered by an older build less than a
+    /// minute before an upgrade + restart; that narrow window is
+    /// accepted over leaving a pre-bound cron block installed to run
+    /// a year late, and registrations made by this build always
+    /// record their boundary.
+    ///
+    /// Removal is attempted once and then tombstoned in the marker
+    /// (see the OneTime bookkeeping notes at
+    /// [`marker_with_onetime_boundary`]), even when the OS delete
+    /// reports failure — e.g. `schtasks /delete` on a task the user
+    /// already deleted exits nonzero, and retrying on every app
+    /// start would spam the delete forever. The outcome is logged
+    /// either way so a missed macro is never silently dropped. The
+    /// store entry is kept; re-scheduling overwrites it.
+    fn heal_expired_onetime(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
+        let Some(spec) = self.platform_spec_key(m, env) else {
+            return false; // no backend on this platform, nothing installed
+        };
+        let marker = self.load_applied_markers().remove(&task_name(m));
+        if let Some(marker) = &marker {
+            // Already healed on an earlier start: stay handled (and
+            // silent) until the entry/exe changes, which changes the
+            // spec and re-opens the decision below.
+            if marker_spec_part(marker) == spec
+                && marker_onetime_stamp(marker, ONETIME_EXPIRED_SEP).is_some()
+            {
+                return true;
+            }
+        }
+        let (hh, mm) = parse_time(&m.time);
+        let recorded = marker.as_ref().and_then(|marker| {
+            (marker_spec_part(marker) == spec)
+                .then(|| marker_onetime_stamp(marker, ONETIME_BOUNDARY_SEP))
+                .flatten()
+        });
+        let boundary = recorded
+            .or_else(|| {
+                // Legacy macOS: the plist is the boundary record.
+                if cfg!(target_os = "macos") {
+                    fs::read_to_string(Self::plist_path(m, &env.launchd_dir))
+                        .ok()
+                        .and_then(|plist| plist_onetime_boundary(&plist))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| onetime_candidate(m, hh, mm));
+        if boundary + Duration::days(ONETIME_RUN_WINDOW_DAYS) >= Local::now().naive_local() {
+            return false;
+        }
+        // Expired: remove the OS registration WITHOUT running the
+        // macro, mirroring what the cron guard does at its next
+        // annual invocation — just now instead of up to a year
+        // later (and, for a pre-bound block, instead of running).
+        let removed = if cfg!(target_os = "macos") {
+            let path = Self::plist_path(m, &env.launchd_dir);
+            if path.exists() {
+                self.remove_launchd(m, env);
+            }
+            !path.exists()
+        } else if cfg!(windows) {
+            env.runner.try_run_argv(
+                "schtasks",
+                &[
+                    "/delete".to_string(),
+                    "/tn".to_string(),
+                    task_name(m),
+                    "/f".to_string(),
+                ],
+            ) == Some(true)
+        } else {
+            // Linux (platform_spec_key returned Some, so not "other").
+            env.runner
+                .try_run_argv("sh", &["-c".to_string(), cron_remove_script(m)])
+                == Some(true)
+        };
+        self.record_applied_marker(
+            &task_name(m),
+            &format!("{spec}{ONETIME_EXPIRED_SEP}{}", start_stamp(boundary)),
+        );
+        openrecorder_engine::err_line!(
+            "openrecorder: scheduled macro {} was set to run once at {} and that \
+             time has passed; {} its scheduled task without running it",
+            m.file,
+            boundary.format("%Y-%m-%d %H:%M"),
+            if removed {
+                "removed"
+            } else {
+                "could not confirm removal of"
+            }
+        );
+        true
     }
 
     /// `Apply(m)`: skip missing files, then dispatch per-OS.
@@ -766,15 +897,24 @@ impl ScheduledMacros {
             return ApplyOutcome::SkippedMissingFile;
         }
         let (hh, mm) = parse_time(&m.time);
+        // ONE effective OneTime boundary computation, shared by the
+        // backend spec and the recorded marker: computing it again
+        // inside the backend could straddle a minute boundary for a
+        // rolled-forward past pick, and the expiry heal would then
+        // judge a boundary the OS task was never registered with.
+        let onetime = (m.frequency == Frequency::OneTime).then(|| onetime_start(m, hh, mm));
         if cfg!(target_os = "macos") {
-            match self.write_launchd(m, hh, mm, env) {
-                Ok(()) => ApplyOutcome::Applied,
+            match self.write_launchd(m, hh, mm, env, onetime) {
+                Ok(()) => {
+                    self.record_launchd_marker(m, env, onetime);
+                    ApplyOutcome::Applied
+                }
                 Err(e) => ApplyOutcome::Failed(format!("cannot write launchd plist: {e}")),
             }
         } else if cfg!(windows) {
-            match self.write_schtasks(m, hh, mm, env) {
+            match self.write_schtasks(m, hh, mm, env, onetime) {
                 Some(true) => {
-                    self.record_schtasks_marker(m, env);
+                    self.record_schtasks_marker(m, env, onetime);
                     ApplyOutcome::Applied
                 }
                 // schtasks reported failure (nonzero exit / spawn
@@ -793,7 +933,7 @@ impl ScheduledMacros {
                 }
             }
         } else if cfg!(target_os = "linux") {
-            match self.write_crontab(m, hh, mm, env) {
+            match self.write_crontab(m, hh, mm, env, onetime) {
                 // The interval cannot be expressed as a cron schedule
                 // at all — fail loudly (and, via `register`, do NOT
                 // persist a phantom entry) instead of running the
@@ -813,7 +953,7 @@ impl ScheduledMacros {
                     ApplyOutcome::Failed("crontab install status unknown; will retry".to_string())
                 }
                 Ok(Some(true)) => {
-                    self.record_cron_marker(m, env);
+                    self.record_cron_marker(m, env, onetime);
                     ApplyOutcome::Applied
                 }
             }
@@ -835,6 +975,10 @@ impl ScheduledMacros {
     pub fn remove(&mut self, m: &ScheduledMacro, env: &SchedulerEnv) -> io::Result<()> {
         if cfg!(target_os = "macos") {
             self.remove_launchd(m, env);
+            // Drop the boundary marker too, like the other backends:
+            // a re-added identical entry must not inherit a stale
+            // boundary/tombstone from the removed registration.
+            self.remove_applied_marker(&task_name(m));
         } else if cfg!(windows) {
             env.runner.run_argv(
                 "schtasks",
@@ -879,10 +1023,11 @@ impl ScheduledMacros {
         hh: i32,
         mm: i32,
         env: &SchedulerEnv,
+        onetime: Option<NaiveDateTime>,
     ) -> io::Result<()> {
         let dir = &env.launchd_dir;
         fs::create_dir_all(dir)?;
-        let plist = launchd_plist(m, &env.exe, hh, mm);
+        let plist = launchd_plist_at(m, &env.exe, hh, mm, onetime);
         let path = Self::plist_path(m, dir);
         // Skip the rewrite + `unload;load` when the on-disk plist is
         // already identical: `load` restarts the `StartInterval` clock
@@ -949,8 +1094,9 @@ impl ScheduledMacros {
         hh: i32,
         mm: i32,
         env: &SchedulerEnv,
+        onetime: Option<NaiveDateTime>,
     ) -> Option<bool> {
-        let args = schtasks_create_argv(m, &env.exe, hh, mm);
+        let args = schtasks_create_argv_at(m, &env.exe, hh, mm, onetime);
         let status = env.runner.try_run_argv("schtasks", &args);
         if status == Some(true) {
             env.runner
@@ -982,8 +1128,9 @@ impl ScheduledMacros {
         hh: i32,
         mm: i32,
         env: &SchedulerEnv,
+        onetime: Option<NaiveDateTime>,
     ) -> Result<Option<bool>, String> {
-        let script = cron_upsert_script(m, &env.exe, hh, mm)?;
+        let script = cron_upsert_script_at(m, &env.exe, hh, mm, onetime)?;
         Ok(env.runner.try_run_argv("sh", &["-c".to_string(), script]))
     }
 
@@ -1043,17 +1190,31 @@ impl ScheduledMacros {
     }
 
     /// Whether the recorded marker already covers `spec` for `task`.
+    /// The comparison ignores the OneTime boundary/expired suffix
+    /// ([`marker_spec_part`]): a boundary suffix is bookkeeping about
+    /// the SAME spec, and an expired tombstone must keep the gate
+    /// closed so the healed entry is not re-applied (and re-fired).
     fn applied_spec_is_current(&self, task: &str, spec: &str) -> bool {
         self.load_applied_markers()
             .get(task)
-            .is_some_and(|k| k == spec)
+            .is_some_and(|k| marker_spec_part(k) == spec)
     }
 
     /// Persist `m`'s current spec fingerprint under its task name —
     /// called after a `/create` that did not report failure, so the
     /// next `apply_all` skips the identical re-registration.
-    fn record_schtasks_marker(&self, m: &ScheduledMacro, env: &SchedulerEnv) {
-        self.record_applied_marker(&task_name(m), &schtasks_spec_key(m, &env.exe));
+    /// `onetime` is the effective OneTime boundary the task was
+    /// registered with (see [`marker_with_onetime_boundary`]).
+    fn record_schtasks_marker(
+        &self,
+        m: &ScheduledMacro,
+        env: &SchedulerEnv,
+        onetime: Option<NaiveDateTime>,
+    ) {
+        self.record_applied_marker(
+            &task_name(m),
+            &marker_with_onetime_boundary(&schtasks_spec_key(m, &env.exe), onetime),
+        );
     }
 
     /// Drop `m`'s marker on `remove` — a re-added identical entry must
@@ -1077,8 +1238,16 @@ impl ScheduledMacros {
     /// directory shared across a dual-boot (same `scheduled.json` +
     /// sidecar, different OS) cannot mistake a schtasks fingerprint
     /// for a cron one.
-    fn record_cron_marker(&self, m: &ScheduledMacro, env: &SchedulerEnv) {
-        self.record_applied_marker(&task_name(m), &cron_spec_key(m, &env.exe));
+    fn record_cron_marker(
+        &self,
+        m: &ScheduledMacro,
+        env: &SchedulerEnv,
+        onetime: Option<NaiveDateTime>,
+    ) {
+        self.record_applied_marker(
+            &task_name(m),
+            &marker_with_onetime_boundary(&cron_spec_key(m, &env.exe), onetime),
+        );
     }
 
     /// Linux analogue of [`remove_schtasks_marker`].
@@ -1089,6 +1258,39 @@ impl ScheduledMacros {
     /// Linux analogue of [`schtasks_spec_is_current`].
     fn cron_spec_is_current(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
         self.applied_spec_is_current(&task_name(m), &cron_spec_key(m, &env.exe))
+    }
+
+    /// macOS analogue of [`record_schtasks_marker`]. The launchd
+    /// `apply_all` gate is plist existence, not this marker — the
+    /// marker exists so the OneTime expiry heal
+    /// ([`ScheduledMacros::heal_expired_onetime`]) knows the effective
+    /// boundary the plist was registered with, exactly like the
+    /// other backends. (A legacy plist without a marker is parsed
+    /// instead — see [`plist_onetime_boundary`].)
+    fn record_launchd_marker(
+        &self,
+        m: &ScheduledMacro,
+        env: &SchedulerEnv,
+        onetime: Option<NaiveDateTime>,
+    ) {
+        self.record_applied_marker(
+            &task_name(m),
+            &marker_with_onetime_boundary(&launchd_spec_key(m, &env.exe), onetime),
+        );
+    }
+
+    /// The spec fingerprint this platform's backend records for `m`,
+    /// or `None` on a platform with no backend (nothing to heal).
+    fn platform_spec_key(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> Option<String> {
+        if cfg!(target_os = "macos") {
+            Some(launchd_spec_key(m, &env.exe))
+        } else if cfg!(windows) {
+            Some(schtasks_spec_key(m, &env.exe))
+        } else if cfg!(target_os = "linux") {
+            Some(cron_spec_key(m, &env.exe))
+        } else {
+            None
+        }
     }
 }
 
@@ -1121,6 +1323,107 @@ fn cron_spec_key(m: &ScheduledMacro, exe: &str) -> String {
         "cron3:{}",
         serde_json::to_string(&(exe, m)).unwrap_or_default()
     )
+}
+
+/// macOS analogue of [`cron_spec_key`] — prefixed `launchd:` for the
+/// same dual-boot reason. Only used for OneTime boundary bookkeeping;
+/// the launchd `apply_all` gate remains plist existence.
+fn launchd_spec_key(m: &ScheduledMacro, exe: &str) -> String {
+    format!(
+        "launchd:{}",
+        serde_json::to_string(&(exe, m)).unwrap_or_default()
+    )
+}
+
+// ---------------- OneTime expiry bookkeeping ----------------
+//
+// A OneTime entry's picked start (`onetime_candidate`) is NOT always
+// the boundary the OS task was registered with: registering a past
+// pick rolls the boundary forward to "now + 1 minute"
+// (`onetime_start`, run-ASAP-once). The startup heal that removes an
+// already-missed OneTime registration must therefore know the
+// EFFECTIVE boundary, or it would cancel a just-registered
+// rolled-forward task that has not fired yet. The boundary is
+// recorded as a suffix on the applied-spec marker value; after the
+// heal removes the OS task the suffix becomes an "expired"
+// tombstone so the removal (and its log line) happens once, not on
+// every app start. The store entry itself is kept — the reference
+// has no store and leaves the expired task in Task Scheduler, and
+// re-scheduling the same file overwrites entry, marker and OS task
+// together.
+
+/// Marker suffix: `|onetime-boundary:YYYYMMDDHHMM` — the effective
+/// boundary the OS task was registered with.
+const ONETIME_BOUNDARY_SEP: &str = "|onetime-boundary:";
+/// Marker suffix: `|onetime-expired:YYYYMMDDHHMM` — tombstone left
+/// by the expiry heal; the stamp is the boundary that expired.
+const ONETIME_EXPIRED_SEP: &str = "|onetime-expired:";
+
+/// How long after its effective boundary a OneTime registration may
+/// still legitimately fire late (cron/launchd invoking a job skipped
+/// during suspend, clock jump). Matches the cron guard's run window
+/// ([`cron_command_at`]: `[boundary, boundary + 1 day]`); past it
+/// the registration is dead weight — cron would only delete it at
+/// the next annual invocation, launchd/schtasks never fire it — so
+/// `apply_all` heals it away instead of leaving it installed.
+const ONETIME_RUN_WINDOW_DAYS: i64 = 1;
+
+/// Append the effective OneTime boundary to a spec fingerprint.
+/// Non-OneTime registrations (`onetime == None`) keep the bare spec.
+fn marker_with_onetime_boundary(spec: &str, onetime: Option<NaiveDateTime>) -> String {
+    match onetime {
+        Some(boundary) => format!("{spec}{ONETIME_BOUNDARY_SEP}{}", start_stamp(boundary)),
+        None => spec.to_string(),
+    }
+}
+
+/// The spec fingerprint part of a marker value, without any OneTime
+/// boundary/expired suffix. The suffix is the LAST occurrence of its
+/// separator followed by a 12-digit stamp at the very end, so a file
+/// path inside the spec JSON containing the separator text cannot be
+/// mistaken for it.
+fn marker_spec_part(marker: &str) -> &str {
+    for sep in [ONETIME_BOUNDARY_SEP, ONETIME_EXPIRED_SEP] {
+        if marker_onetime_stamp(marker, sep).is_some() {
+            if let Some(pos) = marker.rfind(sep) {
+                return &marker[..pos];
+            }
+        }
+    }
+    marker
+}
+
+/// Parse the `YYYYMMDDHHMM` stamp after the last `sep` in a marker
+/// value, when it is exactly the trailing 12 digits.
+fn marker_onetime_stamp(marker: &str, sep: &str) -> Option<NaiveDateTime> {
+    let pos = marker.rfind(sep)?;
+    let stamp = &marker[pos + sep.len()..];
+    if stamp.len() != 12 || !stamp.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    NaiveDateTime::parse_from_str(stamp, "%Y%m%d%H%M").ok()
+}
+
+/// The OneTime boundary a launchd plist was registered with, parsed
+/// from its `StartCalendarInterval` Year/Month/Day/Hour/Minute
+/// integer pairs. Legacy macOS registrations recorded no marker, so
+/// the plist itself is the boundary record. `None` when any key is
+/// missing/unparseable (a recurring plist, or a hand-edited one) —
+/// the caller then falls back to the picked candidate.
+fn plist_onetime_boundary(plist: &str) -> Option<NaiveDateTime> {
+    let value = |key: &str| -> Option<u32> {
+        let needle = format!("<key>{key}</key><integer>");
+        let start = plist.find(&needle)? + needle.len();
+        let rest = &plist[start..];
+        let end = rest.find("</integer>")?;
+        rest[..end].trim().parse().ok()
+    };
+    NaiveDate::from_ymd_opt(
+        i32::try_from(value("Year")?).ok()?,
+        value("Month")?,
+        value("Day")?,
+    )?
+    .and_hms_opt(value("Hour")?, value("Minute")?, 0)
 }
 
 // ---------------- Linux: crontab ----------------
@@ -1448,6 +1751,19 @@ pub fn cron_upsert_script(
     hh: i32,
     mm: i32,
 ) -> Result<String, String> {
+    cron_upsert_script_at(m, exe, hh, mm, None)
+}
+
+/// [`cron_upsert_script`] with the effective OneTime boundary
+/// supplied by the caller (`apply` shares one computation between
+/// the block and the recorded marker; `None` computes it here).
+fn cron_upsert_script_at(
+    m: &ScheduledMacro,
+    exe: &str,
+    hh: i32,
+    mm: i32,
+    onetime: Option<NaiveDateTime>,
+) -> Result<String, String> {
     // A newline in either path cannot be represented in a crontab
     // line at all — it would split the entry and inject the remainder
     // as further crontab lines. Fail loudly (like an inexpressible
@@ -1458,7 +1774,7 @@ pub fn cron_upsert_script(
     let marker = cron_marker(m);
     // One boundary computation shared by fields + guard (see
     // `cron_schedule_exprs_at`).
-    let start = onetime_start(m, hh, mm);
+    let start = onetime.unwrap_or_else(|| onetime_start(m, hh, mm));
     let exprs = cron_schedule_exprs_at(m, hh, mm, start)?;
     let cmd = cron_command_at(m, exe, &marker, start);
     let mut lines = vec![format!("# openrecorder-begin: {marker}")];
@@ -1802,9 +2118,16 @@ fn shift_forward_out_of_gap(
 /// `Time`; only the `/sd` date is clamped to today when `FirstRun` is
 /// already past — the recurrence itself is unaffected, and a past
 /// start date can't make the task never-fire.
-fn schtasks_start(m: &ScheduledMacro, hh: i32, mm: i32) -> (String, String) {
+/// The effective OneTime boundary may be supplied by the caller
+/// (see [`cron_upsert_script_at`]); `None` computes it here.
+fn schtasks_start_at(
+    m: &ScheduledMacro,
+    hh: i32,
+    mm: i32,
+    onetime: Option<NaiveDateTime>,
+) -> (String, String) {
     if m.frequency == Frequency::OneTime {
-        let s = onetime_start(m, hh, mm);
+        let s = onetime.unwrap_or_else(|| onetime_start(m, hh, mm));
         return (
             format!("{:04}/{:02}/{:02}", s.year(), s.month(), s.day()),
             format!("{:02}:{:02}", s.hour(), s.minute()),
@@ -1853,7 +2176,14 @@ pub fn describe(m: &ScheduledMacro) -> String {
 
 /// `ScheduleKeys(m, hh, mm)` — the `<key>StartCalendarInterval</key>`
 /// dict or `<key>StartInterval</key>` integer, verbatim whitespace.
-fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
+/// The effective OneTime boundary may be supplied by the caller
+/// (see [`cron_upsert_script_at`]); `None` computes it here.
+fn schedule_keys_at(
+    m: &ScheduledMacro,
+    hh: i32,
+    mm: i32,
+    onetime: Option<NaiveDateTime>,
+) -> String {
     // `Cal(params string[] kv)` — alternating key/value pairs.
     let cal = |pairs: &[(&str, String)]| {
         let mut s = String::from("          <key>StartCalendarInterval</key><dict>\n");
@@ -1892,7 +2222,7 @@ fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
         // A past StartBoundary rolls forward via `onetime_start` — see
         // its doc for the specified behaviour TimeTrigger "run ASAP once" semantics.
         Frequency::OneTime => {
-            let start = onetime_start(m, hh, mm);
+            let start = onetime.unwrap_or_else(|| onetime_start(m, hh, mm));
             cal(&[
                 ("Year", start.year().to_string()),
                 ("Month", start.month().to_string()),
@@ -1904,8 +2234,8 @@ fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
         Frequency::Hourly => {
             // Total interval minutes, operands clamped at 0, i64
             // math so a crafted huge value cannot wrap small.
-            let total = i64::from(m.interval_hours.max(0)) * 60
-                + i64::from(m.interval_minutes.max(0));
+            let total =
+                i64::from(m.interval_hours.max(0)) * 60 + i64::from(m.interval_minutes.max(0));
             if (1..=1439).contains(&total) && 1440 % total == 0 {
                 // The interval divides the day, so the firing set
                 // anchored at the picked hh:mm repeats daily
@@ -1997,6 +2327,18 @@ fn xml_escape(s: &str) -> String {
 /// C# omits them; absent means false). `<string>` element text is
 /// [`xml_escape`]d — see the module docs.
 pub fn launchd_plist(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> String {
+    launchd_plist_at(m, exe, hh, mm, None)
+}
+
+/// [`launchd_plist`] with the effective OneTime boundary supplied
+/// by the caller (see [`cron_upsert_script_at`]).
+fn launchd_plist_at(
+    m: &ScheduledMacro,
+    exe: &str,
+    hh: i32,
+    mm: i32,
+    onetime: Option<NaiveDateTime>,
+) -> String {
     // Recurring launchd specs have no start-date field (see
     // [`recurring_start_boundary`]): gate through `/bin/sh` so a
     // future-picked start is honoured instead of firing at the
@@ -2033,7 +2375,7 @@ pub fn launchd_plist(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> String 
         label = xml_escape(&task_name(m)),
         exe = xml_escape(exe),
         file = xml_escape(&m.file),
-        keys = schedule_keys(m, hh, mm),
+        keys = schedule_keys_at(m, hh, mm, onetime),
     )
 }
 
@@ -2046,13 +2388,25 @@ pub fn launchd_plist(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> String 
 /// `RunLevel.Highest` + `LogonType.InteractiveToken`. `hh`/`mm` come
 /// from [`parse_time`].
 pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> Vec<String> {
+    schtasks_create_argv_at(m, exe, hh, mm, None)
+}
+
+/// [`schtasks_create_argv`] with the effective OneTime boundary
+/// supplied by the caller (see [`cron_upsert_script_at`]).
+fn schtasks_create_argv_at(
+    m: &ScheduledMacro,
+    exe: &str,
+    hh: i32,
+    mm: i32,
+    onetime: Option<NaiveDateTime>,
+) -> Vec<String> {
     // The `/tr` VALUE keeps the inner quotes verbatim — `tr` is
     // `"exe" "file" /a /c` and schtasks re-parses it as the action line.
     let tr = format!("\"{exe}\" \"{}\" /a /c", m.file);
     // `/sd`+`/st`: OneTime rolls a missed StartBoundary forward like the
     // specified TimeTrigger's run-ASAP-once; recurring frequencies keep
     // `hh:mm` and only clamp a past `/sd` date to today.
-    let (sd, st) = schtasks_start(m, hh, mm);
+    let (sd, st) = schtasks_start_at(m, hh, mm, onetime);
     // Hand-edited scheduled.json can carry out-of-range intervals —
     // clamp at 0 so `/mo` and the hourly-vs-minute arm choice stay sane
     // (same clamp as the launchd StartInterval in `schedule_keys`);
@@ -3128,7 +3482,7 @@ mod tests {
         let rec = Rec::default();
         let env = test_env(rec.clone(), tmpdir("desc").join("LaunchAgents"));
         let store = ScheduledMacros::at_path(tmpdir("desc").join("scheduled.json"));
-        let status = store.write_schtasks(&entry(Frequency::Daily), 14, 30, &env);
+        let status = store.write_schtasks(&entry(Frequency::Daily), 14, 30, &env, None);
         // `Rec` simulates a successful create (`Some(true)`), so the
         // description stamp runs.
         assert_eq!(status, Some(true));
@@ -3150,7 +3504,7 @@ mod tests {
         let rec = FailRec::default();
         let env = test_env(rec.clone(), tmpdir("descfail").join("LaunchAgents"));
         let store = ScheduledMacros::at_path(tmpdir("descfail").join("scheduled.json"));
-        let status = store.write_schtasks(&entry(Frequency::Daily), 14, 30, &env);
+        let status = store.write_schtasks(&entry(Frequency::Daily), 14, 30, &env, None);
         assert_eq!(status, Some(false));
         // Only the failed create was attempted — no point stamping a
         // description onto a task that was never registered.
@@ -4001,6 +4355,265 @@ mod tests {
             rec.calls()[1].1.contains("30 15 * * *"),
             "{:?}",
             rec.calls()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Already-missed OneTime heal (Linux): a legacy registration
+    /// (marker without a recorded boundary — e.g. a pre-bound
+    /// `cron2:` block) whose pick is long past must be REMOVED by
+    /// startup `apply_all`, without running the macro and without
+    /// re-arming it. Before the heal, the dedup gate + past-OneTime
+    /// skip left the block installed until its next annual cron
+    /// invocation — which, for a pre-bound block, ran the macro a
+    /// year late. The tombstone makes the removal happen once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_linux_heals_already_missed_onetime_block_once() {
+        let dir = tmpdir("onetime_heal_linux");
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut m = entry(Frequency::OneTime);
+        m.file = mcr.to_string_lossy().into_owned();
+        m.first_run = "2020-01-01T00:00:00".into(); // candidate 2020-01-01 14:30
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(m.clone());
+        // Legacy registration: spec marker, no boundary suffix.
+        store.record_cron_marker(&m, &env, None);
+
+        store.apply_all(&env);
+        let calls = rec.calls();
+        assert_eq!(calls.len(), 1, "missed block must be removed: {calls:?}");
+        assert_eq!(calls[0].0, "sh");
+        assert_eq!(calls[0].1, cron_remove_script(&m));
+        assert!(
+            !calls[0].1.contains("/a /c"),
+            "heal must not run the macro: {}",
+            calls[0].1
+        );
+        let markers = fs::read_to_string(dir.join("scheduled.applied.json")).unwrap();
+        assert!(
+            markers.contains("onetime-expired:202001011430"),
+            "tombstone with the expired boundary: {markers}"
+        );
+        // The store entry is kept (history; re-scheduling overwrites).
+        assert_eq!(store.all.len(), 1);
+
+        // Tombstoned: later starts neither re-delete nor re-arm.
+        store.apply_all(&env);
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 1, "heal must happen once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The heal must NOT cancel a rolled-forward OneTime that is
+    /// still pending: registering a past pick rolls the boundary to
+    /// "now + 1 minute" (run-ASAP-once), and that effective boundary
+    /// is recorded in the marker. An app restart inside that minute
+    /// sees a long-past pick but a future boundary — no delete, no
+    /// re-arm. Once the recorded boundary itself is more than the
+    /// run window past, the same entry heals away.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_linux_keeps_rolled_forward_onetime_until_boundary_expires() {
+        let dir = tmpdir("onetime_rolled_linux");
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut m = entry(Frequency::OneTime);
+        m.file = mcr.to_string_lossy().into_owned();
+        m.first_run = "2020-01-01T00:00:00".into();
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(m.clone());
+
+        // Explicit register/apply rolls the boundary forward and
+        // records it in the marker.
+        assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
+        assert_eq!(rec.calls().len(), 1);
+        let marker_path = dir.join("scheduled.applied.json");
+        let markers = fs::read_to_string(&marker_path).unwrap();
+        assert!(
+            markers.contains("onetime-boundary:"),
+            "effective boundary recorded: {markers}"
+        );
+
+        // Restart inside the rolled minute: nothing happens.
+        store.apply_all(&env);
+        assert_eq!(
+            rec.calls().len(),
+            1,
+            "pending rolled-forward OneTime must not be healed away"
+        );
+
+        // Simulate the boundary expiring (machine off past the run
+        // window): rewrite the recorded stamp to a long-past one.
+        let mut aged = markers.clone();
+        aged.replace_range(aged.len() - 14..aged.len() - 2, "202001011430");
+        fs::write(&marker_path, aged).unwrap();
+        store.apply_all(&env);
+        let calls = rec.calls();
+        assert_eq!(calls.len(), 2, "expired boundary must heal: {calls:?}");
+        assert_eq!(calls[1].1, cron_remove_script(&m));
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 2, "heal must happen once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Inside the run window a missed pick may still fire late
+    /// (cron invoking a job skipped during suspend), so `apply_all`
+    /// neither deletes nor re-arms it; past the window it heals.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_linux_onetime_run_window_boundary() {
+        let dir = tmpdir("onetime_window_linux");
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        let pick = |ago: Duration| {
+            let dt = Local::now().naive_local() - ago;
+            let mut m = entry(Frequency::OneTime);
+            m.file = mcr.to_string_lossy().into_owned();
+            m.time = format!("{:02}:{:02}", dt.hour(), dt.minute());
+            m.first_run = dt.format("%Y-%m-%dT%H:%M:%S").to_string();
+            m
+        };
+
+        // Picked 12h ago: inside the 1-day window — untouched.
+        store.all = vec![pick(Duration::hours(12))];
+        store.apply_all(&env);
+        assert!(rec.calls().is_empty(), "in-window pick: {:?}", rec.calls());
+
+        // Picked 2 days ago with no marker at all (never registered
+        // here, or the marker was lost): healed away, once.
+        store.all = vec![pick(Duration::days(2))];
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 1, "past-window pick must heal");
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 1, "heal must happen once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Marker suffix round-trip: the boundary/expired suffix is
+    /// stripped for spec comparison even when the spec JSON itself
+    /// contains the separator text (a crafted file path).
+    #[test]
+    fn onetime_marker_suffix_round_trip() {
+        let boundary = NaiveDate::from_ymd_opt(2030, 5, 6)
+            .unwrap()
+            .and_hms_opt(7, 8, 0)
+            .unwrap();
+        let spec = "cron3:[\"exe\",{\"File\":\"/tmp/|onetime-boundary:111111111111.mcr\"}]";
+        let marker = marker_with_onetime_boundary(spec, Some(boundary));
+        assert_eq!(marker_spec_part(&marker), spec);
+        assert_eq!(
+            marker_onetime_stamp(&marker, ONETIME_BOUNDARY_SEP),
+            Some(boundary)
+        );
+        assert_eq!(marker_onetime_stamp(&marker, ONETIME_EXPIRED_SEP), None);
+        // No boundary -> bare spec, unchanged.
+        assert_eq!(marker_with_onetime_boundary(spec, None), spec);
+        assert_eq!(marker_spec_part(spec), spec);
+    }
+
+    /// Legacy macOS boundary record: the plist's own calendar keys.
+    #[test]
+    fn plist_onetime_boundary_parses_calendar_keys() {
+        let plist = launchd_plist(&entry(Frequency::OneTime), "exe", 14, 30);
+        assert_eq!(
+            plist_onetime_boundary(&plist),
+            NaiveDate::from_ymd_opt(2099, 6, 10)
+                .unwrap()
+                .and_hms_opt(14, 30, 0)
+        );
+        // Recurring plists have no Year key -> no boundary.
+        let daily = launchd_plist(&entry(Frequency::Daily), "exe", 14, 30);
+        assert_eq!(plist_onetime_boundary(&daily), None);
+        assert_eq!(plist_onetime_boundary("not a plist"), None);
+    }
+
+    /// Already-missed OneTime heal (macOS, legacy plist): a plist
+    /// whose calendar date is long past (no marker recorded by the
+    /// older build) is unloaded + deleted by `apply_all`, once.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apply_all_macos_heals_already_missed_onetime_plist_once() {
+        let dir = tmpdir("onetime_heal_macos");
+        let launchd = dir.join("LaunchAgents");
+        fs::create_dir_all(&launchd).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd.clone());
+        let mut m = entry(Frequency::OneTime);
+        m.file = mcr.to_string_lossy().into_owned();
+        m.first_run = "2020-01-01T00:00:00".into();
+        // Legacy plist registered for the picked date itself.
+        let plist = launchd_plist(&entry(Frequency::OneTime), &env.exe, 14, 30)
+            .replace("<integer>2099</integer>", "<integer>2020</integer>");
+        let plist_path = launchd.join("test.mcr - Macro.plist");
+        fs::write(&plist_path, plist).unwrap();
+
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(m);
+        store.apply_all(&env);
+        assert!(!plist_path.exists(), "missed plist must be removed");
+        assert_eq!(rec.calls().len(), 1, "one launchctl unload");
+        assert!(rec.calls()[0].1.contains("unload"), "{:?}", rec.calls());
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 1, "heal must happen once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Already-missed OneTime heal (Windows): a legacy registration
+    /// whose pick is long past is `/delete`d by `apply_all`, once;
+    /// a just-registered rolled-forward pick is left pending.
+    #[cfg(windows)]
+    #[test]
+    fn apply_all_windows_heals_already_missed_onetime_once() {
+        let dir = tmpdir("onetime_heal_win");
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut m = entry(Frequency::OneTime);
+        m.file = mcr.to_string_lossy().into_owned();
+        m.first_run = "2020-01-01T00:00:00".into();
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(m.clone());
+        store.record_schtasks_marker(&m, &env, None); // legacy, no boundary
+
+        store.apply_all(&env);
+        let calls = rec.calls();
+        assert_eq!(calls.len(), 1, "missed task must be deleted: {calls:?}");
+        assert_eq!(calls[0].0, "schtasks");
+        assert!(calls[0].1.contains("/delete"), "{:?}", calls[0]);
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 1, "heal must happen once");
+
+        // Explicit re-register rolls forward; restart must not delete
+        // the pending task.
+        assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
+        let after_apply = rec.calls().len();
+        store.apply_all(&env);
+        assert_eq!(
+            rec.calls().len(),
+            after_apply,
+            "pending rolled-forward OneTime must not be healed away"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -5045,7 +5658,7 @@ mod tests {
 
         // No marker -> spec is stale -> apply_all would register.
         assert!(!store.schtasks_spec_is_current(&m, &env));
-        store.record_schtasks_marker(&m, &env);
+        store.record_schtasks_marker(&m, &env, None);
         assert!(dir.join("scheduled.applied.json").exists());
         assert!(store.schtasks_spec_is_current(&m, &env));
 
@@ -5079,11 +5692,11 @@ mod tests {
         let b = file_entry("/tmp/dirB/x.mcr", Frequency::Weekly);
         assert_eq!(task_name(&a), task_name(&b));
 
-        store.record_schtasks_marker(&a, &env);
+        store.record_schtasks_marker(&a, &env, None);
         // B has a different spec but the SAME task name -> the recorded
         // fingerprint is A's, so B looks stale until applied.
         assert!(!store.schtasks_spec_is_current(&b, &env));
-        store.record_schtasks_marker(&b, &env);
+        store.record_schtasks_marker(&b, &env, None);
         assert!(store.schtasks_spec_is_current(&b, &env));
         // ...and A now looks stale (its fingerprint was overwritten) —
         // matching the OS reality that only ONE task exists.
