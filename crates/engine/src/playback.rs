@@ -2070,8 +2070,8 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
                                 // ELSE likewise skips to its ENDIF
                                 // rather than entering the else body.
                                 let error_jump = match own_kind {
-                                    CommandKind::If => Some(skip_to_else_or_endif(&ctx)),
-                                    CommandKind::Else => Some(skip_to_endif(&ctx)),
+                                    CommandKind::If => Some(skip_to_else_or_endif(&mut ctx)),
+                                    CommandKind::Else => Some(skip_to_endif(&mut ctx)),
                                     _ => None,
                                 };
                                 Err((
@@ -2144,6 +2144,13 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
         if count < i64::from(wrap_num_playbacks) || wrap_num_playbacks == 0 {
             curr = 0;
             this.curr_cmd_number.store(0, Ordering::SeqCst);
+            // A fresh pass starts with a fresh repeater stack, like
+            // `start()`: a well-formed macro ends the pass with an
+            // empty stack, and entries left by crossing/unterminated
+            // REPEAT structure must not leak into the next pass
+            // (observable via IF ITERATION, accumulating a sibling
+            // entry per pass when NumberOfPlaybacks is 0/infinite).
+            this.repeaters_lock().clear();
         }
     }
 

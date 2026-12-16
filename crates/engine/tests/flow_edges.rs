@@ -1098,3 +1098,182 @@ ENDIF
     );
     assert!(f.rig.messages().is_empty());
 }
+
+// ---------- crossing IF/REPEAT structure (control-flow audit 2) ----------
+
+/// Crossing structure: the ELSE/ENDIF sits AFTER the loop's ENDREPEAT,
+/// so a false IF skips clean over the ENDREPEAT. The jump leaves the
+/// loop, so its repeater must pop (like GOTO out of a loop) — a stale
+/// entry is observable afterwards: `IF ITERATION EQUALS : 1` would
+/// still see iteration 0 and take the true branch (C) even though no
+/// loop is active any more. Expected: B (else branch), then D.
+#[test]
+fn if_false_skip_crossing_endrepeat_pops_repeater() {
+    let f = fixture(
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+IF PROCESS EXISTS : no_such_process_xyz
+Keyboard : A : KeyDown
+ENDREPEAT
+ELSE
+Keyboard : B : KeyDown
+ENDIF
+IF ITERATION EQUALS : 1 : 0
+Keyboard : C : KeyDown
+ELSE
+Keyboard : D : KeyDown
+ENDIF
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(66), key(68)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// Same crossing from the other side: a true IF runs its body, then
+/// ELSE skips to the ENDIF — which sits after the ENDREPEAT, so the
+/// skip crosses (and must pop) the loop. Expected: A once, then D
+/// (no stale repeater for IF ITERATION to observe).
+#[test]
+fn else_skip_crossing_endrepeat_pops_repeater() {
+    let f = fixture(
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+IF PROCESS EXISTS : some_process
+Keyboard : A : KeyDown
+ELSE
+Keyboard : B : KeyDown
+ENDREPEAT
+ENDIF
+IF ITERATION EQUALS : 1 : 0
+Keyboard : C : KeyDown
+ELSE
+Keyboard : D : KeyDown
+ENDIF
+",
+    );
+    f.rig.process_exists_result.store(true, Ordering::SeqCst);
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(68)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// An EXTRA ENDREPEAT inside the outer loop (after the inner loop
+/// already closed) must not iterate the OUTER loop: it closes no
+/// active loop, so it is a no-op and C (still inside the outer body)
+/// runs on every outer iteration. Iterating the outer loop from the
+/// stray ENDREPEAT instead would run C only once, after the loop.
+#[test]
+fn extra_endrepeat_does_not_iterate_outer_repeat() {
+    let f = fixture(
+        "\
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+ENDREPEAT
+Keyboard : B : KeyDown
+ENDREPEAT
+Keyboard : C : KeyDown
+ENDREPEAT
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![
+            key(65),
+            key(65),
+            key(66),
+            key(67),
+            key(65),
+            key(65),
+            key(66),
+            key(67),
+            key(65),
+            key(65),
+            key(66),
+            key(67),
+        ])
+    );
+    assert!(f.rig.messages().is_empty());
+}
+
+/// GOTO from the outer loop into the INNER loop's body (the inner
+/// REPEAT row never executes, so no inner repeater is pushed): the
+/// inner ENDREPEAT closes no active loop and must not iterate the
+/// OUTER loop — B is inside the outer body and runs per iteration.
+#[test]
+fn goto_into_inner_repeat_body_endrepeat_does_not_iterate_outer() {
+    let f = fixture(
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+GOTO : inside
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+LABEL : inside
+Keyboard : A : KeyDown
+ENDREPEAT
+Keyboard : B : KeyDown
+ENDREPEAT
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![key(65), key(66), key(65), key(66)])
+    );
+    assert!(f.rig.messages().is_empty());
+}
+
+/// EXIT LOOP reached by GOTO into the inner body (inner repeater
+/// never pushed): its forward scan finds the INNER ENDREPEAT, so it
+/// must not pop the OUTER repeater — B runs per outer iteration.
+#[test]
+fn exit_loop_into_inner_body_does_not_pop_outer() {
+    let f = fixture(
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+GOTO : inside
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+LABEL : inside
+EXIT LOOP
+ENDREPEAT
+Keyboard : B : KeyDown
+ENDREPEAT
+Keyboard : C : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![key(66), key(66), key(67)])
+    );
+    assert!(f.rig.messages().is_empty());
+}
+
+/// An unterminated REPEAT leaves its repeater on the stack at the
+/// end of a playback pass; the next pass (NumberOfPlaybacks = 2)
+/// must start with a fresh stack, not observe the stale entry via
+/// IF ITERATION (A) or accumulate a sibling entry per pass.
+#[test]
+fn unterminated_repeat_does_not_leak_into_next_pass() {
+    let f = fixture(
+        "\
+IF ITERATION EQUALS : 1 : 0
+Keyboard : A : KeyDown
+ELSE
+Keyboard : B : KeyDown
+ENDIF
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+Keyboard : C : KeyDown
+",
+    );
+    let mut settings = Settings::default();
+    settings.number_of_playbacks = 2;
+    f.engine.set_settings(settings);
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![key(66), key(67), key(66), key(67)])
+    );
+    assert!(f.rig.messages().is_empty());
+}
