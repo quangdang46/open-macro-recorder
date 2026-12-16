@@ -308,10 +308,11 @@ fn save_load_round_trip_preserves_every_field() {
         window_left: 20,
         window_width: 800,
         window_height: 600,
+        ui_scale_percent: 150,
     };
 
     save_settings_to(&path, &s).unwrap();
     let loaded = load_settings_from(&path);
-    // serde_json::Value equality covers all 37 persisted fields at once.
+    // serde_json::Value equality covers all persisted fields at once.
     assert_eq!(as_json(&s), as_json(&loaded));
 }
