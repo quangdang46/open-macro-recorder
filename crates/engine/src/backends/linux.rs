@@ -2799,6 +2799,13 @@ fn display_unavailable(_what: &str) -> bool {
 /// and input-diverting, not X11-equivalent (see that module).
 pub struct LinuxInputRecorder {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the capture thread's stop drain delivers queued
+    /// input past the accepting gate. `true` for a plain stop (the
+    /// stop-trigger tail must reach the caller's trim); set
+    /// `false` by `stop_discard_queued` when stopping from pause,
+    /// where queued input occurred while the gate was closed and
+    /// no trim follows.
+    stop_deliver_queued: std::sync::Arc<std::sync::atomic::AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
     handler: Option<std::sync::Arc<dyn Fn(LinuxRecordedEvent, i64) + Send + Sync>>,
     portal: Option<PortalInputCapture>,
@@ -2876,6 +2883,7 @@ impl LinuxInputRecorder {
     pub fn new() -> Self {
         Self {
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stop_deliver_queued: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             join: None,
             handler: None,
             portal: None,
@@ -3007,13 +3015,24 @@ impl LinuxInputRecorder {
             None => std::sync::Arc::new(|_, _| {}),
         };
         self.stop.store(false, Ordering::SeqCst);
+        self.stop_deliver_queued.store(true, Ordering::SeqCst);
         let stop = std::sync::Arc::clone(&self.stop);
+        let stop_deliver_queued = std::sync::Arc::clone(&self.stop_deliver_queued);
         let accepting = self.accepting.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
         let (flush_tx, flush_rx) = std::sync::mpsc::channel::<CaptureFlush>();
         let spawned = std::thread::Builder::new()
             .name("LinuxInputRecorder".into())
-            .spawn(move || capture_loop(stop, handler, accepting, flush_rx, ready_tx));
+            .spawn(move || {
+                capture_loop(
+                    stop,
+                    stop_deliver_queued,
+                    handler,
+                    accepting,
+                    flush_rx,
+                    ready_tx,
+                )
+            });
         match spawned {
             Ok(join) => match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
                 Ok(true) => {
@@ -3041,15 +3060,35 @@ impl LinuxInputRecorder {
     }
 
     pub fn stop(&mut self) {
+        self.stop_inner(true);
+    }
+
+    /// Stop from PAUSE: queued input occurred while the accepting
+    /// gate was closed (held-key auto-repeat, typing right before
+    /// the abort chord) and the caller runs no trim for a paused
+    /// stop — delivering the backlog past the gate would land it
+    /// in the macro untrimmed. The stop drain drops it through
+    /// the closed gate instead, like `flush_discard` on resume.
+    /// (Portal path already gates at delivery; same call.)
+    pub fn stop_discard_queued(&mut self) {
+        self.stop_inner(false);
+    }
+
+    fn stop_inner(&mut self, deliver_queued: bool) {
         if let Some(mut portal) = self.portal.take() {
             portal.stop();
         }
         self.flush_tx = None;
         self.capture_thread = None;
-        // The capture thread drains already-queued input (gate
-        // bypassed) before exiting, so the stop-triggering event
-        // reaches the handler before this join returns and the
-        // caller's trim sees it as the tail.
+        // The capture thread drains already-queued input before
+        // exiting. Plain stop bypasses the gate so the
+        // stop-triggering event reaches the handler before this
+        // join returns and the caller's trim sees it as the tail;
+        // discard stop (from pause) drops it through the gate.
+        // Publish the mode BEFORE the stop flag so the capture
+        // thread can never observe stop without it.
+        self.stop_deliver_queued
+            .store(deliver_queued, Ordering::SeqCst);
         self.stop.store(true, Ordering::SeqCst);
         if let Some(join) = self.join.take() {
             // A handler that stops its own recorder must not join
@@ -3069,6 +3108,7 @@ impl Drop for LinuxInputRecorder {
 
 fn capture_loop(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop_deliver_queued: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handler: std::sync::Arc<dyn Fn(LinuxRecordedEvent, i64) + Send + Sync>,
     accepting: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     flush_rx: std::sync::mpsc::Receiver<CaptureFlush>,
@@ -3249,18 +3289,26 @@ fn capture_loop(
     // before `stop()`'s join returns — the caller's trim assumes
     // it is the tail, and discarding the queue here made the trim
     // eat an earlier legitimate command. Gate bypassed: these
-    // events occurred before the stop mark closed it.
+    // events occurred before the stop mark closed it. Discard
+    // stop (from pause, `stop_discard_queued`) is the inverse:
+    // the queue occurred while the gate was already closed and
+    // no trim follows, so it drops through the gate.
+    let deliver_queued = stop_deliver_queued.load(Ordering::SeqCst);
     for _ in 0..100_000 {
         match conn.poll_for_event() {
-            Ok(Some(ev)) => process!(ev, true),
+            Ok(Some(ev)) => process!(ev, deliver_queued),
             _ => break,
         }
     }
     // Flush a release still pending at stop so a held-then-released
-    // key never leaves a dangling KeyDown in the recording.
-    if let Some((keycode, _, _, event_ms)) = pending_release.take() {
-        if let Some(vk) = keymap.vk_for_keycode(keycode) {
-            emit!(LinuxRecordedEvent::Key { vk, down: false }, true, event_ms);
+    // key never leaves a dangling KeyDown in the recording. In
+    // discard mode the release happened while paused — dropping
+    // it matches the gate (and the resume keyup suppression).
+    if deliver_queued {
+        if let Some((keycode, _, _, event_ms)) = pending_release.take() {
+            if let Some(vk) = keymap.vk_for_keycode(keycode) {
+                emit!(LinuxRecordedEvent::Key { vk, down: false }, true, event_ms);
+            }
         }
     }
 }
@@ -5626,6 +5674,47 @@ mod tests {
                 "iter {iter}: queued click lost on stop: {seen:?}"
             );
         }
+    }
+
+    /// Stop while PAUSED must not deliver input queued during the
+    /// pause: the stop drain bypasses the accepting gate (for the
+    /// stop-trigger tail), and the UI skips the trim when paused —
+    /// so a backlog of paused input (held-key auto-repeat, fast
+    /// typing right before the abort chord) would land in the
+    /// macro untrimmed. Gate closed + flooded queue + discard stop
+    /// must deliver nothing.
+    /// `xvfb-run -a cargo test -p openrecorder-engine --lib -- --ignored linux_x11_stop_while_paused`
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run)"]
+    fn linux_x11_stop_while_paused_discards_queued_input() {
+        use std::sync::mpsc;
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        let host = LinuxHost::new();
+        host.set_cursor_pos(200, 150);
+        let (tx, rx) = mpsc::channel::<LinuxRecordedEvent>();
+        let mut recorder = LinuxInputRecorder::new();
+        // Paused session: the accepting gate is closed.
+        recorder.set_accepting_flag(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            false,
+        )));
+        recorder.set_event_handler(move |ev, _event_ms| {
+            let _ = tx.send(ev);
+        });
+        assert!(recorder.start(), "capture must start under Xvfb");
+        // Flood the server queue faster than the capture thread's
+        // per-event pointer round-trips can drain it, then stop
+        // immediately — a backlog is still queued at stop.
+        for _ in 0..200 {
+            host.send_mouse_button(MouseEventCodes::Click, 0);
+        }
+        recorder.stop_discard_queued();
+        let seen: Vec<LinuxRecordedEvent> = rx.try_iter().collect();
+        assert!(
+            seen.is_empty(),
+            "paused input delivered on stop: {} events, first {:?}",
+            seen.len(),
+            seen.first()
+        );
     }
 
     /// A key release is held ~30 ms by the auto-repeat fold before

@@ -82,6 +82,23 @@ impl InputTapHandle {
         {}
     }
 
+    /// Stop from pause — queued input occurred while the gate was
+    /// closed and no trim follows, so it must drop, not deliver
+    /// past the gate (Linux X11 stop drain). Windows procs drop
+    /// paused input at enqueue and macOS delivers synchronously
+    /// through the gate, so plain `stop` is already discard-safe
+    /// there.
+    pub(crate) fn stop_discard_queued(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(mut recorder) = self.recorder.take() {
+                recorder.stop_discard_queued();
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.stop();
+    }
+
     /// Drain barrier, deliver mode — see `Inner::drain_input_tap`.
     /// No-op where the tap delivers synchronously (macOS CGEventTap
     /// runs the feed inside the tap callback, like the specified
