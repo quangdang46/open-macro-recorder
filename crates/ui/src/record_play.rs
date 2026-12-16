@@ -126,6 +126,14 @@ pub enum UiRequest {
     /// callback; the launcher owns its strip state in the bin, so it
     /// queues this request instead.
     PlaybackWaitUser { waiting: bool },
+    /// A process handoff the shell spawned (elevated relaunch /
+    /// hotkey launcher) finished its start phase: `success` is the
+    /// helper's exit verdict (auth approved + replacement started,
+    /// or launcher still running / forwarded to a running one).
+    /// The shell exits this instance only on success — an auth
+    /// cancel or an instantly-crashing launcher must not take the
+    /// recorder down with it.
+    HandoffFinished { elevated: bool, success: bool },
 }
 
 // ---------- public enums ----------
@@ -2769,6 +2777,12 @@ impl RecorderApp {
     /// Set/replace the state-change listener (Slint refresh hook).
     pub fn set_state_listener(&self, listener: impl Fn() + Send + Sync + 'static) {
         *lock(&self.inner.state_listener) = Some(Arc::new(listener));
+    }
+
+    /// Queue a [`UiRequest`] from a non-UI thread (handoff monitor).
+    pub(crate) fn queue_ui_request(&self, request: UiRequest) {
+        lock(&self.inner.ui_requests).push(request);
+        self.inner.notify();
     }
 
     /// Drain pending [`UiRequest`]s — call from the UI event loop (e.g. a

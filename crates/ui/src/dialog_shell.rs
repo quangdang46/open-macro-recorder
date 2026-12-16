@@ -61,8 +61,9 @@
 //!   choice handling.
 //! - `file.compile-exe` compiles the live collection via
 //!   [`app::compile_commands`] (trial cap + reminder/build dialogs).
-//! - `tools.restart-admin` is a best-effort OS relaunch; failure is
-//!   logged, not fatal.
+//! - `tools.restart-admin` / `tools.bind-hotkeys` hand off to a
+//!   helper process and exit only on its success verdict — an auth
+//!   cancel or instantly-dying launcher leaves the recorder open.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -2873,7 +2874,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
     #[cfg(windows)]
     if !ctx.state.borrow().is_admin {
         if let Some(f) = &file_path {
-            restart_elevated(Some(f.as_str()), true);
+            restart_elevated(ctx, Some(f.as_str()), true);
         }
         return;
     }
@@ -3060,26 +3061,32 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
 
 /// `tools.bind-hotkeys` — `ShowHotkeyBind`: when the sibling
 /// `openrecorder-launcher` binary exists next to the current exe, spawn
-/// it with `nominimize` and exit; otherwise fall back to the
-/// display-only `HotkeyBindDialog`. A spawn failure (binary present but
-/// not executable, ...) takes the same fallback instead of exiting
-/// into nothing.
+/// it with `nominimize` and exit once it is actually up; otherwise
+/// fall back to the display-only `HotkeyBindDialog`. Spawn success
+/// alone is not enough: a launcher that dies instantly (missing
+/// library, corrupt install) previously still took the recorder down
+/// with it, so the exit waits for the handoff verdict
+/// ([`UiRequest::HandoffFinished`]) — still running after the grace
+/// window, or exited 0 by forwarding to an already-running launcher.
 fn launch_hotkey_launcher(ctx: &ShellCtx) {
     let exe_name = format!("openrecorder-launcher{}", std::env::consts::EXE_SUFFIX);
     let launcher = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join(&exe_name)));
     if let Some(path) = launcher {
-        if path.is_file()
-            && try_spawn(
+        if path.is_file() {
+            match spawn_handoff(
+                ctx,
                 std::process::Command::new(&path).arg("nominimize"),
                 "hotkey launcher",
-            )
-        {
-            // `Application.Exit()` runs `MainForm_FormClosing`:
-            // dirty prompt + geometry write-back, same as `file.exit`.
-            exit_app(ctx);
-            return;
+                false,
+                Some(std::time::Duration::from_millis(1500)),
+            ) {
+                // Verdict arrives via `HandoffFinished`; a second
+                // click while it is pending is a no-op.
+                HandoffSpawn::Started | HandoffSpawn::AlreadyInFlight => return,
+                HandoffSpawn::Failed => {}
+            }
         }
     }
     open_hotkey_bind_dialog(ctx);
@@ -4811,6 +4818,9 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
         // Launcher-only — the recorder's host callback updates its own
         // strip state directly and never queues this.
         UiRequest::PlaybackWaitUser { .. } => {}
+        UiRequest::HandoffFinished { elevated, success } => {
+            finish_handoff(ctx, elevated, success);
+        }
     }
 }
 
@@ -5564,29 +5574,150 @@ pub fn platform_is_admin() -> bool {
     false
 }
 
-/// Spawn a helper process (elevated relaunch, sibling launcher) and
-/// report whether it actually started. Callers that exit this instance
-/// on success MUST gate the exit on this: a failed spawn (no `pkexec`
-/// installed, sibling binary not executable, ...) previously still
-/// exited, so the menu click just made the app vanish with nothing
-/// opening in its place.
-fn try_spawn(cmd: &mut std::process::Command, what: &str) -> bool {
-    match cmd.spawn() {
-        Ok(_) => true,
+/// One process handoff (elevated relaunch / hotkey launcher) at a
+/// time: the original stays open while the auth prompt / launcher
+/// start is pending, so without this a second menu click would spawn
+/// a second prompt/helper. Cleared when the verdict is serviced.
+static HANDOFF_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+enum HandoffSpawn {
+    /// Helper spawned; verdict arrives as `HandoffFinished`.
+    Started,
+    /// A previous handoff is still pending — ignore the click.
+    AlreadyInFlight,
+    /// Helper could not even spawn — caller falls back / reports.
+    Failed,
+}
+
+/// Spawn a handoff helper and monitor it on a thread, queueing
+/// [`UiRequest::HandoffFinished`] with the verdict. Spawn success
+/// alone never exits this instance: cancelling the UAC / pkexec /
+/// osascript auth prompt, or a launcher dying instantly, must leave
+/// the recorder open instead of vanishing with nothing in its place.
+///
+/// `grace` is for helpers that ARE the replacement process (the
+/// launcher): still running after the grace window counts as
+/// started, an exit inside it counts by its status (0 = forwarded
+/// to an already-running launcher). Without `grace` the helper is a
+/// short-lived relay (powershell / osascript / pkexec+sh) whose exit
+/// status is the auth verdict.
+fn spawn_handoff(
+    ctx: &ShellCtx,
+    cmd: &mut std::process::Command,
+    what: &str,
+    elevated: bool,
+    grace: Option<std::time::Duration>,
+) -> HandoffSpawn {
+    use std::sync::atomic::Ordering;
+    if HANDOFF_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return HandoffSpawn::AlreadyInFlight;
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
         Err(e) => {
+            HANDOFF_IN_FLIGHT.store(false, Ordering::SeqCst);
             openrecorder_engine::err_line!("openrecorder: cannot start {what}: {e}");
-            false
+            return HandoffSpawn::Failed;
+        }
+    };
+    let recorder = ctx.recorder.clone();
+    std::thread::spawn(move || {
+        let success = handoff_verdict(&mut child, grace);
+        recorder.queue_ui_request(UiRequest::HandoffFinished { elevated, success });
+    });
+    HandoffSpawn::Started
+}
+
+/// The monitor-thread verdict for [`spawn_handoff`] — split out so
+/// the grace/status logic is unit-testable with real short-lived
+/// children.
+fn handoff_verdict(child: &mut std::process::Child, grace: Option<std::time::Duration>) -> bool {
+    match grace {
+        None => child.wait().is_ok_and(|status| status.success()),
+        Some(grace) => {
+            let deadline = std::time::Instant::now() + grace;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => return status.success(),
+                    Ok(None) if std::time::Instant::now() >= deadline => return true,
+                    Ok(None) => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(_) => return false,
+                }
+            }
+        }
+    }
+}
+
+/// Service a [`UiRequest::HandoffFinished`] verdict on the UI thread:
+/// only a successful handoff exits this instance.
+fn finish_handoff(ctx: &ShellCtx, elevated: bool, success: bool) {
+    HANDOFF_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+    match (elevated, success) {
+        (true, true) => {
+            // The document was clean at dispatch (dirty gate), but
+            // the auth prompt gave the user time to edit / start a
+            // recording — quitting now would silently discard that.
+            // Stay open and say so; the elevated instance is already
+            // running (on Windows it forwards back here and exits
+            // once its lock retry expires).
+            if ctx.state.borrow().dirty()
+                || ctx.recorder.is_recording()
+                || ctx.recorder.is_playing()
+            {
+                message_dialog()
+                    .set_level(rfd::MessageLevel::Warning)
+                    .set_title("Restart as administrator")
+                    .set_description(
+                        "The elevated instance has started, but this instance \
+                         has unsaved changes or is recording/playing, so it \
+                         will stay open. Save your changes, then close this \
+                         instance manually.",
+                    )
+                    .show();
+                return;
+            }
+            // `Environment.Exit(0)` parity: no FormClosing, no dirty
+            // prompt, no geometry save.
+            let _ = slint::quit_event_loop();
+        }
+        (true, false) => {
+            // Auth cancelled / helper failed — the recorder stays.
+            message_dialog()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Restart as administrator")
+                .set_description(
+                    "Could not start the elevated instance. \
+                     The application will stay open.",
+                )
+                .show();
+        }
+        (false, true) => {
+            // `Application.Exit()` runs `MainForm_FormClosing`:
+            // dirty prompt + geometry write-back, same as `file.exit`.
+            exit_app(ctx);
+        }
+        (false, false) => {
+            message_dialog()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Bind macros to hotkeys")
+                .set_description(
+                    "The hotkey launcher exited immediately. \
+                     Showing the bound hotkeys instead.",
+                )
+                .show();
+            open_hotkey_bind_dialog(ctx);
         }
     }
 }
 
 /// `VistaSecurity.RestartElevated(arguments, exitOriginal: true)` —
-/// relaunch the binary elevated, then exit this instance like
-/// `Environment.Exit(0)` (no `FormClosing`, no dirty prompt, no geometry
-/// save — matching the specified behaviour exactly). The exit only
-/// happens when the elevated helper actually spawned; on spawn failure
-/// the app stays open and says why instead of vanishing silently.
-fn restart_elevated(file: Option<&str>, sched: bool) {
+/// relaunch the binary elevated and exit this instance once the
+/// helper reports the auth verdict (see [`spawn_handoff`]). The
+/// elevated instance gets `/restart-admin` so it waits for this
+/// instance's single-instance lock instead of forwarding to it.
+fn restart_elevated(ctx: &ShellCtx, file: Option<&str>, sched: bool) {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -5602,24 +5733,30 @@ fn restart_elevated(file: Option<&str>, sched: bool) {
             // paths in single quotes, where a literal `'` must be doubled
             // (`''`) or the quote terminates the string early and the
             // relaunch breaks on paths like `C:\it's\macro.mcr`.
+            // `-ErrorAction Stop` makes a cancelled UAC prompt a
+            // terminating error — without it Start-Process writes a
+            // non-terminating error and powershell still exits 0, so
+            // the monitor would read the cancel as success.
             let ps_quote = |s: &str| s.replace('\'', "''");
             let exe = ps_quote(&exe.display().to_string());
-            let arguments = match file {
-                Some(f) if sched => format!(" \"{f}\" /sched"),
+            let mut arguments = match file {
                 Some(f) => format!(" \"{f}\""),
                 None => String::new(),
             };
-            let command = if arguments.is_empty() {
-                format!("Start-Process -FilePath '{exe}' -Verb RunAs")
-            } else {
-                format!(
-                    "Start-Process -FilePath '{exe}' -ArgumentList '{}' -Verb RunAs",
-                    ps_quote(&arguments)
-                )
-            };
-            try_spawn(
+            if sched {
+                arguments.push_str(" /sched");
+            }
+            arguments.push_str(" /restart-admin");
+            let command = format!(
+                "Start-Process -FilePath '{exe}' -ArgumentList '{}' -Verb RunAs -ErrorAction Stop",
+                ps_quote(&arguments)
+            );
+            spawn_handoff(
+                ctx,
                 std::process::Command::new("powershell").args(["-NoProfile", "-Command", &command]),
                 "elevated relaunch",
+                true,
+                None,
             )
         }
         #[cfg(target_os = "macos")]
@@ -5630,8 +5767,13 @@ fn restart_elevated(file: Option<&str>, sched: bool) {
             // POSIX single-quoted first (a macro named
             // `$(touch /tmp/pwn).mcr` must not execute as admin), then
             // the whole script is escaped for the AppleScript string.
+            // The elevated app is backgrounded (`nohup ... &`) so
+            // osascript exits with the auth verdict instead of waiting
+            // for the whole GUI session; the `kill -0` probe turns an
+            // instantly-crashing elevated instance into a failure
+            // verdict too. A cancelled password prompt exits nonzero.
             let sh_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-            let mut inner = sh_quote(&exe.display().to_string());
+            let mut inner = format!("nohup {}", sh_quote(&exe.display().to_string()));
             if let Some(f) = file {
                 inner.push(' ');
                 inner.push_str(&sh_quote(f));
@@ -5639,21 +5781,40 @@ fn restart_elevated(file: Option<&str>, sched: bool) {
             if sched {
                 inner.push_str(" /sched");
             }
+            inner.push_str(" /restart-admin >/dev/null 2>&1 & pid=$!; sleep 1; kill -0 \"$pid\"");
             let script = format!(
                 "do shell script \"{}\" with administrator privileges",
                 inner.replace('\\', "\\\\").replace('"', "\\\"")
             );
-            try_spawn(
+            spawn_handoff(
+                ctx,
                 std::process::Command::new("osascript").args(["-e", &script]),
                 "elevated relaunch",
+                true,
+                None,
             )
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            // pkexec takes argv directly — no shell, so a file path
-            // containing `$(...)`/backticks/spaces cannot break out or
-            // execute before the elevation prompt.
+            // pkexec itself waits for the program it elevates, so
+            // elevating the GUI directly would leave this instance
+            // open for the whole elevated session (and its exit
+            // status would be the session's, not the auth verdict).
+            // Elevate a tiny `sh` relay instead: it backgrounds the
+            // real binary and exits, so pkexec's status is exactly
+            // "auth approved + instance survived its first second"
+            // (126/127 on cancel/error). Paths travel as argv
+            // (`"$@"`), never interpolated into the shell string, so
+            // a path containing `$(...)`/backticks/spaces cannot
+            // break out. The auth dialog names `/bin/sh` with the
+            // full command line in its details.
             let mut cmd = std::process::Command::new("pkexec");
+            cmd.args([
+                "/bin/sh",
+                "-c",
+                "nohup \"$@\" >/dev/null 2>&1 & pid=$!; sleep 1; kill -0 \"$pid\"",
+                "openrecorder-restart",
+            ]);
             cmd.arg(&exe);
             if let Some(f) = file {
                 cmd.arg(f);
@@ -5661,12 +5822,11 @@ fn restart_elevated(file: Option<&str>, sched: bool) {
             if sched {
                 cmd.arg("/sched");
             }
-            try_spawn(&mut cmd, "elevated relaunch (pkexec)")
+            cmd.arg("/restart-admin");
+            spawn_handoff(ctx, &mut cmd, "elevated relaunch (pkexec)", true, None)
         }
     };
-    if spawned {
-        let _ = slint::quit_event_loop();
-    } else {
+    if matches!(spawned, HandoffSpawn::Failed) {
         message_dialog()
             .set_level(rfd::MessageLevel::Error)
             .set_title("Restart as administrator")
@@ -5689,7 +5849,7 @@ fn restart_as_admin(ctx: &ShellCtx) {
         .file_path()
         .filter(|p| *p != "Untitled")
         .map(str::to_string);
-    restart_elevated(file.as_deref(), false);
+    restart_elevated(ctx, file.as_deref(), false);
 }
 
 // ===========================================================================
@@ -6298,27 +6458,59 @@ mod tests {
         assert!(!claim_once(&flag));
     }
 
-    /// Menu-wiring audit: Tools > Restart as administrator and
-    /// Tools > Bind macros to hotkeys exit this instance after spawning
-    /// a helper — a failed spawn (no `pkexec` installed, sibling
-    /// launcher not executable) must report failure so the callers
-    /// stay open / fall back instead of vanishing silently.
+    /// Handoff audit: Tools > Restart as administrator and Tools >
+    /// Bind macros to hotkeys used to exit this instance as soon as
+    /// the helper SPAWNED — cancelling the UAC/pkexec/osascript auth
+    /// prompt (helper exits nonzero) or a launcher dying instantly
+    /// took the recorder down with nothing in its place. The verdict
+    /// must come from the helper's exit status (relay helpers) or
+    /// grace-window survival (the launcher itself).
     #[test]
-    fn try_spawn_reports_failure_for_missing_program() {
-        assert!(!try_spawn(
-            &mut std::process::Command::new("/nonexistent/openrecorder-helper"),
-            "test helper",
-        ));
+    fn handoff_verdict_reads_helper_exit_status() {
         #[cfg(unix)]
-        assert!(try_spawn(
-            &mut std::process::Command::new("true"),
-            "test helper"
-        ));
+        {
+            let mut ok = std::process::Command::new("true").spawn().unwrap();
+            assert!(handoff_verdict(&mut ok, None));
+            // Auth-cancel shape: helper exits nonzero.
+            let mut cancelled = std::process::Command::new("false").spawn().unwrap();
+            assert!(!handoff_verdict(&mut cancelled, None));
+            // Launcher died instantly inside the grace window.
+            let mut crashed = std::process::Command::new("false").spawn().unwrap();
+            assert!(!handoff_verdict(
+                &mut crashed,
+                Some(std::time::Duration::from_secs(5))
+            ));
+            // Launcher forwarded to an already-running instance.
+            let mut forwarded = std::process::Command::new("true").spawn().unwrap();
+            assert!(handoff_verdict(
+                &mut forwarded,
+                Some(std::time::Duration::from_secs(5))
+            ));
+            // Launcher still running after the grace window = up.
+            let mut running = std::process::Command::new("sleep")
+                .arg("5")
+                .spawn()
+                .unwrap();
+            assert!(handoff_verdict(
+                &mut running,
+                Some(std::time::Duration::from_millis(50))
+            ));
+            let _ = running.kill();
+            let _ = running.wait();
+        }
         #[cfg(windows)]
-        assert!(try_spawn(
-            std::process::Command::new("cmd").args(["/C", "exit"]),
-            "test helper",
-        ));
+        {
+            let mut ok = std::process::Command::new("cmd")
+                .args(["/C", "exit", "0"])
+                .spawn()
+                .unwrap();
+            assert!(handoff_verdict(&mut ok, None));
+            let mut cancelled = std::process::Command::new("cmd")
+                .args(["/C", "exit", "1"])
+                .spawn()
+                .unwrap();
+            assert!(!handoff_verdict(&mut cancelled, None));
+        }
     }
 
     /// File-lifecycle audit: Yes -> Save() -> write fails (read-only /
