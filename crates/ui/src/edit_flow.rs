@@ -2931,12 +2931,22 @@ impl AppState {
             // holds exactly what was just read; if it changed again
             // during the load, the queued prompt must still fire.
             if let Some(w) = &self.file_watch {
-                if w.watched_path() == crate::file_watch::canon(std::path::Path::new(&resolved))
-                    && mcr::read_text_csharp(&resolved)
-                        .map(|cur| cur == text)
-                        .unwrap_or(false)
-                {
-                    w.clear_pending();
+                if w.watched_path() == crate::file_watch::canon(std::path::Path::new(&resolved)) {
+                    // Raw snapshot that still decodes to exactly what
+                    // was loaded: queued prompts are stale, and a
+                    // late duplicate event for this same change must
+                    // not prompt again after the reload.
+                    if let Ok(raw) = std::fs::metadata(&resolved)
+                        .ok()
+                        .filter(|md| md.is_file())
+                        .and_then(|_| std::fs::read(&resolved).ok())
+                        .ok_or(())
+                    {
+                        if mcr::decode_csharp_bytes(&raw) == text {
+                            w.clear_pending();
+                            w.note_known_content(std::path::Path::new(&resolved), &raw);
+                        }
+                    }
                 }
             }
             self.dirty = false;
@@ -3115,7 +3125,7 @@ impl AppState {
         let current = self
             .file_watch
             .as_ref()
-            .map(|w| (w.watched_path().to_path_buf(), w.is_dead()));
+            .map(|w| (w.watched_path().to_path_buf(), w.is_dead() || w.is_stale()));
         if !crate::file_watch::needs_rearm(
             current.as_ref().map(|(p, dead)| (p.as_path(), *dead)),
             &abs,
@@ -3123,6 +3133,19 @@ impl AppState {
             return;
         }
         self.file_watch = crate::file_watch::FileWatch::watch(&abs);
+    }
+
+    /// The user declined the reload prompt for `path` while it held
+    /// `content`: note those bytes so a late duplicate event for
+    /// the same change does not prompt again. A newer overwrite
+    /// (different bytes) still queues — including one already
+    /// queued while the prompt was up, which this does not clear.
+    pub fn note_file_watch_declined(&self, path: &std::path::Path, content: &[u8]) {
+        if let Some(w) = &self.file_watch {
+            if w.watched_path() == crate::file_watch::canon(path) {
+                w.note_known_content(path, content);
+            }
+        }
     }
 
     /// Drain queued external-change events for the shell tick — each
@@ -6424,6 +6447,59 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// The watched file's parent directory is renamed away and a
+    /// fresh directory recreated at the same path (sync tools,
+    /// `git clean` + checkout, tmp cleaners): the OS watch stays on
+    /// the old inode, so without re-arming, external changes in the
+    /// recreated directory never prompt again — `sync_file_watch`
+    /// kept the stranded watcher because the path still matched.
+    /// The next Save must re-arm onto the new directory.
+    #[cfg(unix)]
+    #[test]
+    fn file_watch_rearms_after_parent_dir_recreated() {
+        let dir = std::env::temp_dir().join(format!("orw-recreated-{}", std::process::id()));
+        let moved =
+            std::env::temp_dir().join(format!("orw-recreated-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&moved);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("macro.mcr");
+        let path_str = path.to_string_lossy().into_owned();
+        std::fs::write(&path, "DELAY : 1\n").unwrap();
+
+        let mut state = AppState::new();
+        assert!(matches!(
+            state.open_file(&path_str),
+            FileOutcome::Loaded { .. }
+        ));
+        let _ = state.take_file_watch_events();
+
+        // Parent renamed away, fresh directory recreated in place.
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Save writes into the recreated directory and must re-arm
+        // the watcher onto it.
+        state.save_file(&path_str).unwrap();
+        let _ = state.take_file_watch_events();
+
+        std::fs::write(&path, "DELAY : 9\n").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut events = Vec::new();
+        while events.is_empty() && std::time::Instant::now() < deadline {
+            events = state.take_file_watch_events();
+            if events.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+        assert!(
+            !events.is_empty(),
+            "external change in recreated parent dir missed (watcher stranded)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&moved);
     }
 
     #[test]
