@@ -1632,10 +1632,24 @@ impl Inner {
             // finish — effectively lost if none comes, same as the old
             // unconditional drop but far narrower.
             if self.playing.load(Ordering::SeqCst) {
-                self.pending_ghost_replays
+                // One pending press per ghost: holding the chord
+                // autorepeats the OS hotkey (no MOD_NOREPEAT), and
+                // queueing every repeat would run the macro once per
+                // repeat after the current run finishes. Ghosts are
+                // identified by row id; hidden orphans (no row) by
+                // their armed chord.
+                let mut pending = self
+                    .pending_ghost_replays
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push_back((ghost_row, entry));
+                    .unwrap_or_else(|e| e.into_inner());
+                let already_queued = pending.iter().any(|(row, e)| match (row, ghost_row) {
+                    (Some(a), Some(b)) => *a == b,
+                    (None, None) => e.vk == entry.vk && e.modifier == entry.modifier,
+                    _ => false,
+                });
+                if !already_queued {
+                    pending.push_back((ghost_row, entry));
+                }
             } else {
                 // No list index — `playing_index` stays -1 like an
                 // unknown row.
@@ -2930,6 +2944,43 @@ mod tests {
             rt.playback_run_id(),
             1,
             "disabled ghost's queued press started a second run"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Holding a ghost chord down autorepeats the OS hotkey (no
+    /// MOD_NOREPEAT), and every repeat used to queue another replay:
+    /// the macro then ran once per repeat after the current run
+    /// finished. One pending press per ghost is enough — repeats
+    /// while one is already queued are dropped.
+    #[test]
+    fn queued_ghost_presses_dedupe_per_ghost() {
+        let dir = std::env::temp_dir().join(format!("launcher-gdedupe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.mcr");
+        std::fs::write(&a, "DELAY : 800\n").unwrap();
+        let b = dir.join("b.mcr");
+        std::fs::write(&b, "DELAY : 200\n").unwrap();
+
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, &a.to_string_lossy(), true),
+            entry(0x59, 0, &b.to_string_lossy(), true),
+        ]);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(1, Some(GHOST_ROW_ID_BASE)).is_some());
+
+        assert!(rt.replay_index(0));
+        assert!(rt.is_playing());
+        for _ in 0..3 {
+            assert!(host.press_registered_hotkey(0x59));
+        }
+
+        wait_until_stopped(&rt);
+        assert!(!rt.is_playing());
+        assert_eq!(
+            rt.playback_run_id(),
+            2,
+            "autorepeated ghost presses queued extra replays"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
