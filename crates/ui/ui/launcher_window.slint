@@ -223,8 +223,8 @@ export component LauncherWindow inherits DialogWindow {
     // command_list.slint). `marquee-started` fires on the empty-area
     // mouse-down BEFORE the plain-click sentinel clears the selection
     // (Rust snapshots it); `marquee-changed` reports the intersected
-    // VIEW row range (-1/-1 = none) and whether Ctrl/Shift was held
-    // at mouse-down.
+    // VIEW row range (-1/-1 = none) and whether Ctrl/Shift is held
+    // right now (live during the drag, like command_list.slint).
     callback marquee-started();
     callback marquee-changed(int, int, bool);
     callback marquee-finished();
@@ -523,11 +523,14 @@ export component LauncherWindow inherits DialogWindow {
             private property <length> marquee-h: 0px;
             private property <int> marquee-last-first: -2;
             private property <int> marquee-last-last: -2;
+            private property <bool> marquee-last-additive: false;
 
             // Recompute the rectangle + intersected row range from the
             // press point and the live pointer (content coords).
             // Called on pointer move and from the edge auto-scroll
-            // timer. Reports only on range change.
+            // timer. Reports only on range or additive-mode change
+            // (the additive mode tracks live Ctrl/Shift during the
+            // drag, same as command_list.slint).
             function update-marquee() {
                 let x0 = min(listview.marquee-press-x, listview.marquee-cur-x);
                 let x1 = max(listview.marquee-press-x, listview.marquee-cur-x);
@@ -553,9 +556,13 @@ export component LauncherWindow inherits DialogWindow {
                 let f = last < first ? -1 : first;
                 let l = last < first ? -1 : last;
                 if (f != listview.marquee-last-first
-                    || l != listview.marquee-last-last) {
+                    || l != listview.marquee-last-last
+                    || listview.marquee-additive
+                        != listview.marquee-last-additive) {
                     listview.marquee-last-first = f;
                     listview.marquee-last-last = l;
+                    listview.marquee-last-additive =
+                        listview.marquee-additive;
                     root.marquee-changed(f, l, listview.marquee-additive);
                 }
             }
@@ -730,6 +737,8 @@ export component LauncherWindow inherits DialogWindow {
                                 ev.modifiers.control || ev.modifiers.shift;
                             listview.marquee-last-first = -2;
                             listview.marquee-last-last = -2;
+                            listview.marquee-last-additive =
+                                listview.marquee-additive;
                             root.marquee-started();
                             if (!ev.modifiers.control && !ev.modifiers.shift) {
                                 root.selection-changed(-1, false, false);
@@ -745,6 +754,11 @@ export component LauncherWindow inherits DialogWindow {
                             // press started the gesture. Same 4px
                             // drag threshold before the rectangle
                             // appears (below it, still a plain click).
+                            // Move events carry live modifiers, so the
+                            // additive mode follows Ctrl/Shift pressed
+                            // or released mid-drag (command_list.slint).
+                            listview.marquee-additive =
+                                ev.modifiers.control || ev.modifiers.shift;
                             listview.marquee-cur-x = empty-ta.mouse-x;
                             listview.marquee-cur-y = empty-ta.mouse-y;
                             if (!listview.marquee-active) {
@@ -1336,6 +1350,16 @@ export component LauncherWindow inherits DialogWindow {
                 // printable chars (special keys arrive as PUA/control
                 // text and must fall through to the KeyBindings).
                 key-pressed(event) => {
+                    // Modifier pressed while the marquee pointer is
+                    // stationary: no move event fires, so re-sample
+                    // the additive mode here (command_list.slint).
+                    if (listview.marquee-active
+                        && event.text != Key.Escape) {
+                        listview.marquee-additive =
+                            event.modifiers.control
+                            || event.modifiers.shift;
+                        listview.update-marquee();
+                    }
                     // Escape mid-marquee cancels the rectangle and
                     // restores the pre-drag selection; the rest of
                     // the gesture is swallowed (no re-arm mid-press).
@@ -1352,6 +1376,16 @@ export component LauncherWindow inherits DialogWindow {
                         && !event.modifiers.meta
                         && root.type-ahead(event.text)) {
                         return accept;
+                    }
+                    reject
+                }
+                key-released(event) => {
+                    // Modifier released mid-marquee, stationary pointer.
+                    if (listview.marquee-active) {
+                        listview.marquee-additive =
+                            event.modifiers.control
+                            || event.modifiers.shift;
+                        listview.update-marquee();
                     }
                     reject
                 }

@@ -1646,8 +1646,9 @@ fn click_selection(
 /// selection stores ENTRY ids, so the intersected VIEW rows
 /// `first..=last` (`-1/-1` = none) map through `view_order` — sorted
 /// views and ghost rows included). Plain marquee replaces the
-/// selection; `additive` (Ctrl/Shift at mouse-down) unions with the
-/// pre-drag `base` snapshot. Anchor follows the first intersected
+/// selection; `additive` (Ctrl/Shift currently held, sampled live
+/// during the drag) unions with the pre-drag `base` snapshot.
+/// Anchor follows the first intersected
 /// row, or falls back to the snapshot (additive) / none (plain) when
 /// the rectangle intersects nothing. Bounds are intersected with
 /// `0..view_order.len()` exactly like the recorder: a rectangle

@@ -2286,8 +2286,10 @@ impl AppState {
 
     /// Marquee rectangle now intersects rows `first..=last`
     /// (`-1/-1` = none). Plain marquee replaces the selection;
-    /// `additive` (Ctrl/Shift held at mouse-down) unions with the
-    /// snapshot. `FocusedItem`/anchor follow the first intersected
+    /// `additive` (Ctrl/Shift currently held — the Slint side
+    /// re-reports when the modifier changes mid-drag, even for an
+    /// unchanged range) unions with the snapshot. `FocusedItem`/
+    /// anchor follow the first intersected
     /// row, or fall back to the snapshot (additive) / none (plain)
     /// when the rectangle intersects nothing.
     pub fn on_marquee_changed(&mut self, first: i32, last: i32, additive: bool) {
@@ -7284,6 +7286,44 @@ mod tests {
         assert_eq!(state.selection(), &[0, 1]);
         state.on_marquee_cancelled();
         assert_eq!(state.selection(), &[0, 1]);
+    }
+
+    #[test]
+    fn marquee_modifier_toggled_mid_drag_reselects_from_snapshot() {
+        // The Slint side samples Ctrl/Shift live during the drag and
+        // re-reports the SAME range when the modifier flips, so the
+        // selection must recompute from the pre-drag snapshot in both
+        // directions — pressing Ctrl mid-drag restores the union,
+        // releasing it mid-drag drops back to plain replace.
+        let mut state =
+            state_with_commands(&["ENDIF", "ELSE", "DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.on_selection_changed(0, false, false);
+        // Plain press: snapshot, sentinel clears, plain drag replaces.
+        state.on_marquee_started();
+        state.on_selection_changed(usize::MAX, false, false);
+        state.on_marquee_changed(2, 3, false);
+        assert_eq!(state.selection(), &[2, 3]);
+        // Ctrl pressed mid-drag, rectangle unmoved: union with snapshot.
+        state.on_marquee_changed(2, 3, true);
+        assert_eq!(state.selection(), &[0, 2, 3]);
+        // Ctrl released again mid-drag: back to plain replace.
+        state.on_marquee_changed(2, 3, false);
+        assert_eq!(state.selection(), &[2, 3]);
+        state.on_marquee_finished();
+
+        // Opposite order: Ctrl at mouse-down, released mid-drag.
+        state.on_selection_changed(1, false, false);
+        state.on_marquee_started();
+        state.on_marquee_changed(3, 4, true);
+        assert_eq!(state.selection(), &[1, 3, 4]);
+        state.on_marquee_changed(3, 4, false);
+        assert_eq!(state.selection(), &[3, 4]);
+        // Re-pressing Ctrl over an empty rectangle restores exactly
+        // the snapshot (anchor/current included).
+        state.on_marquee_changed(-1, -1, true);
+        assert_eq!(state.selection(), &[1]);
+        assert_eq!(state.current_index(), Some(1));
+        state.on_marquee_finished();
     }
 
     #[test]

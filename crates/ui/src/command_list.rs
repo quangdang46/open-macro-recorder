@@ -647,9 +647,10 @@ pub fn click_selection(
 /// ListView marquee (selection-rectangle) semantics for a drag
 /// starting in the empty client area: the rows intersecting the
 /// rectangle (`first..=last`, `-1/-1` when it intersects none) become
-/// the selection; with Ctrl or Shift held at mouse-down (`additive`)
-/// they are ADDED to the pre-drag `base` selection instead of
-/// replacing it. Treating Shift exactly like Ctrl (union, never
+/// the selection; with Ctrl or Shift held (`additive`, sampled live
+/// during the drag by the Slint side) they are ADDED to the
+/// pre-drag `base` selection instead of replacing it. Treating
+/// Shift exactly like Ctrl (union, never
 /// toggle or anchor-range) is a deliberate approximation: it keeps
 /// both modifier drags predictable and matches the empty-area click
 /// rule that either modifier preserves the selection, but it is not
