@@ -340,7 +340,7 @@ mod tests {
     #[test]
     fn file_url_percent_decodes_utf8() {
         assert_eq!(
-            file_url_to_path("file:///Users/a/My%20Macro%20%C4%91%C3%A9p.mcr"),
+            file_url_to_path("file:///Users/a/My%20Macro%20%C4%91%E1%BA%B9p.mcr"),
             Some(PathBuf::from("/Users/a/My Macro đẹp.mcr"))
         );
         // An escaped percent sign stays a percent sign.
