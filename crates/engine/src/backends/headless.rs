@@ -286,8 +286,26 @@ impl PlatformHost for HeadlessHost {
                 cmd.args(&argv[1..]);
                 match spawn_detached_reaped(cmd) {
                     Ok(()) => Ok(()),
+                    Err(e) if e.raw_os_error() == Some(libc::ENOEXEC) => {
+                        // An executable file with no shebang (or a
+                        // foreign-format binary): a POSIX shell runs
+                        // it as a shell script, arguments included
+                        // (the `execvp` ENOEXEC fallback). Handing it
+                        // to `xdg-open` instead opened it in an editor
+                        // / associated app and silently dropped the
+                        // macro's arguments.
+                        let shell_argv = enoexec_shell_argv(&argv);
+                        let mut cmd = std::process::Command::new(&shell_argv[0]);
+                        cmd.args(&shell_argv[1..]);
+                        spawn_detached_reaped(cmd).map_err(|e| {
+                            format!(
+                                "could not run {} via /bin/sh: {e}",
+                                argv[0].to_string_lossy()
+                            )
+                        })
+                    }
                     Err(_) => {
-                        // Exec-format/interpreter failure on a file the
+                        // Interpreter/other spawn failure on a file the
                         // shell would still hand to an associated app.
                         let mut cmd = std::process::Command::new("xdg-open");
                         cmd.arg(&argv[0]);
@@ -483,6 +501,17 @@ fn open_file_launch(plan: &OpenFilePlan, arguments: &str, run_as_admin: bool) ->
             }
         }
     }
+}
+
+/// Argv for the ENOEXEC fallback: `/bin/sh <program> <args…>`, so
+/// the script path becomes `$0` and the macro's arguments survive
+/// as `$1…` exactly as a shell launch would pass them.
+#[cfg(target_os = "linux")]
+fn enoexec_shell_argv(argv: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    let mut shell_argv = Vec::with_capacity(argv.len() + 1);
+    shell_argv.push(std::ffi::OsString::from("/bin/sh"));
+    shell_argv.extend(argv.iter().cloned());
+    shell_argv
 }
 
 /// Spawn `cmd` and return immediately; a reaper thread waits on the
@@ -1058,6 +1087,48 @@ mod tests {
                 .is_err(),
             "missing target must not report a successful launch"
         );
+    }
+
+    /// Regression: an executable script without a shebang fails
+    /// direct exec with ENOEXEC; the old fallback handed it to
+    /// `xdg-open` and silently dropped the macro's arguments. It
+    /// must run via `/bin/sh` with the arguments intact, like a
+    /// shell launch.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_open_file_enoexec_script_runs_via_sh_with_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-open-file-enoexec-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("args");
+        let script = dir.join("no-shebang");
+        // No `#!` line: direct exec is ENOEXEC, /bin/sh runs it.
+        std::fs::write(
+            &script,
+            format!("printf '%s|%s' \"$1\" \"$2\" > {}\n", out.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let host = HeadlessHost::new_without_backend_warning();
+        host.open_file_checked(script.to_str().unwrap(), "alpha \"beta gamma\"", false)
+            .unwrap();
+        let mut got = String::new();
+        for _ in 0..100 {
+            if let Ok(s) = std::fs::read_to_string(&out) {
+                if !s.is_empty() {
+                    got = s;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(got, "alpha|beta gamma");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// OPEN FILE resolution: programs run directly, documents /
