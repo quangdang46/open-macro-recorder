@@ -482,11 +482,11 @@ pub trait PlaybackHost: Send {
     }
     /// Marshal work onto the UI thread (no-op if already there).
     fn run_on_ui_thread(&self, _action: Box<dyn FnOnce() + Send>) {}
-    /// Record a key event the KEYBOARD command just injected, so the
-    /// playback engine can release keys still held when playback
-    /// stops/finishes between a recorded KeyDown and its KeyUp
-    /// (abort mid-press). Default: not tracked (direct command
-    /// execution outside the engine).
+    /// Record a key event a command just injected (KEYBOARD, the
+    /// Ctrl+V paste sequence), so the playback engine can release
+    /// keys still held when playback stops/finishes between a
+    /// KeyDown and its KeyUp (abort mid-press). Default: not
+    /// tracked (direct command execution outside the engine).
     fn note_injected_key(&mut self, _vk: i32, _event: KeyboardEventType) {}
     /// Mouse counterpart of [`note_injected_key`](Self::note_injected_key):
     /// a stop/finish mid-drag must not leave the button held.

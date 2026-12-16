@@ -107,17 +107,28 @@ pub fn set_clipboard_value(text: &str, host: &dyn PlatformHost) {
 /// Windows, VK_LWIN/Command on macOS). Events go through
 /// `host.send_keybd_event` — the `keybd_event` port (forced EXTENDEDKEY,
 /// scan 0) — matching the specified `WinApi.keybd_event` calls.
-fn send_control_v(host: &dyn PlatformHost, _playback: &mut dyn PlaybackHost) {
+fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
     let mod_vk = host.shortcut_modifier_vk();
     host.send_keybd_event(mod_vk, KeyboardEventType::KeyDown);
+    // Track both keys in the held-input registry like the KEYBOARD
+    // command does: an abort/interrupt landing in the 100ms gaps
+    // below runs the stop cleanup concurrently (or exits the
+    // process outright on a signal), and its fixed modifier
+    // releases cover LCONTROL/RSHIFT/LMENU only — the macOS
+    // Command modifier (VK_LWIN) and the 'V' itself would stay
+    // physically stuck system-wide.
+    playback.note_injected_key(mod_vk, KeyboardEventType::KeyDown);
     // `MacroCommand.SendControlV` calls the form-less `PauseExecution(100)`
     // overload — no stop check, the gaps always run to completion.
     pause_execution(100, 0, None);
     host.send_keybd_event(0x56, KeyboardEventType::KeyDown); // 'V'
+    playback.note_injected_key(0x56, KeyboardEventType::KeyDown);
     pause_execution(100, 0, None);
     host.send_keybd_event(0x56, KeyboardEventType::KeyUp);
+    playback.note_injected_key(0x56, KeyboardEventType::KeyUp);
     pause_execution(100, 0, None);
     host.send_keybd_event(mod_vk, KeyboardEventType::KeyUp);
+    playback.note_injected_key(mod_vk, KeyboardEventType::KeyUp);
 }
 
 /// The exact clipboard dance shared by TYPE TEXT / TYPE DATE / TYPE
@@ -389,12 +400,14 @@ mod tests {
 
     struct MockPlayback {
         stopped: AtomicBool,
+        noted_keys: Vec<(i32, KeyboardEventType)>,
     }
 
     impl MockPlayback {
         fn running() -> Self {
             Self {
                 stopped: AtomicBool::new(false),
+                noted_keys: Vec::new(),
             }
         }
     }
@@ -408,6 +421,9 @@ mod tests {
         fn stop_playback(&mut self) {}
         fn pause_play_wait_for_user(&mut self) {}
         fn resume_play_wait_for_user(&mut self) {}
+        fn note_injected_key(&mut self, vk: i32, event: KeyboardEventType) {
+            self.noted_keys.push((vk, event));
+        }
     }
 
     fn ctrl_v_keys() -> Vec<String> {
@@ -419,6 +435,29 @@ mod tests {
             "keybd_event(86,KeyUp)".to_string(),
             "keybd_event(162,KeyUp)".to_string(),
         ]
+    }
+
+    #[test]
+    fn paste_notes_held_keys_for_stop_cleanup() {
+        // Regression: SendControlV injected modifier+'V' without
+        // noting them in the held-input registry, so an
+        // abort/interrupt in the 100ms gaps left them stuck (the
+        // stop cleanup's fixed releases do not cover the macOS
+        // Command modifier or 'V'). Every down/up must be noted,
+        // in injection order, balanced at the end.
+        let host = MockHost::new(true);
+        let mut playback = MockPlayback::running();
+        paste(&host, &mut playback);
+        assert_eq!(
+            playback.noted_keys,
+            vec![
+                (162, KeyboardEventType::KeyDown),
+                (86, KeyboardEventType::KeyDown),
+                (86, KeyboardEventType::KeyUp),
+                (162, KeyboardEventType::KeyUp),
+            ]
+        );
+        assert_eq!(host.entries(), ctrl_v_keys());
     }
 
     #[test]
