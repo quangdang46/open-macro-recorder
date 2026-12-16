@@ -201,8 +201,12 @@ export component EditMoveWndForm inherits EditDialogBase {
             y: 21px;
             text: "X:";
         }
-        // numX/numY/numWidth/numHeight Maximum = 10000, Minimum = 0
-        // (designer defaults; negative coords are rejected like the specified).
+        // numX/numY accept negative positions (monitors left of /
+        // above the primary) and all four fields a wide bound; the
+        // designer 0..10000 range blanked such rects to "0" and a
+        // no-op OK destroyed them. Bounds match MoveWndDraft's
+        // MOVE_WND_POS_*/MOVE_WND_SIZE_MAX so the spin text sync
+        // never rewrites a displayed stored value.
         x-edit := WinSpinInt {
             high-contrast: root.chrome-high-contrast;
             hc-face: root.chrome-client-hc-face;
@@ -218,8 +222,8 @@ export component EditMoveWndForm inherits EditDialogBase {
             y: 19px;
             width: 50px;
             text <=> root.x-text;
-            min-value: 0;
-            max-value: 10000;
+            min-value: -100000;
+            max-value: 100000;
             enabled: root.normal-state;
         }
         Text {
@@ -242,8 +246,8 @@ export component EditMoveWndForm inherits EditDialogBase {
             y: 45px;
             width: 50px;
             text <=> root.y-text;
-            min-value: 0;
-            max-value: 10000;
+            min-value: -100000;
+            max-value: 100000;
             enabled: root.normal-state;
         }
         Text {
@@ -267,7 +271,7 @@ export component EditMoveWndForm inherits EditDialogBase {
             width: 50px;
             text <=> root.height-text;
             min-value: 0;
-            max-value: 10000;
+            max-value: 100000;
             enabled: root.normal-state;
         }
         Text {
@@ -291,7 +295,7 @@ export component EditMoveWndForm inherits EditDialogBase {
             width: 50px;
             text <=> root.width-text;
             min-value: 0;
-            max-value: 10000;
+            max-value: 100000;
             enabled: root.normal-state;
         }
 

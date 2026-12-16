@@ -267,8 +267,17 @@ fn updown_i32(text: &str, min: i32, max: i32, field: &'static str) -> Result<i32
         .clamp(min as f64, max as f64) as i32)
 }
 
-/// EditMoveWndForm numX/numY/numWidth/numHeight designer range 0..=10000.
-const MOVE_WND_COORD_MAX: i32 = 10_000;
+/// EditMoveWndForm rect ranges. The designer NumericUpDowns were
+/// 0..=10000, which cannot represent a window on a monitor left of /
+/// above the primary (negative virtual-screen coordinates) or wider
+/// than 10000 px: loading such a stored rect blanked the fields to
+/// "0" and a no-op OK destroyed it. X/Y therefore accept negative
+/// positions and all four fields a wider bound; the `.slint` spins
+/// carry the same min/max so their text sync does not rewrite the
+/// displayed value.
+const MOVE_WND_POS_MIN: i32 = -100_000;
+const MOVE_WND_POS_MAX: i32 = 100_000;
+const MOVE_WND_SIZE_MAX: i32 = 100_000;
 /// EditIncrClipForm nValue Minimum=-100000 / Maximum=100000.
 const INCR_CLIP_MIN: i32 = -100_000;
 const INCR_CLIP_MAX: i32 = 100_000;
@@ -833,37 +842,23 @@ pub struct MoveWndDraft {
 impl MoveWndDraft {
     /// `EditMoveWndForm_Load` — `LoadTextboxesFromRect` assigns
     /// numX/numY/numWidth/numHeight (`Rect.X`=left, `Rect.Y`=top,
-    /// `Rectangle.Width/Height` = edge deltas) inside ONE try/catch:
-    /// `NumericUpDown.Value` throws when the value lands outside
-    /// [Minimum=0, Maximum=10000], the first bad write aborts the rest,
-    /// earlier writes stick, and later fields keep their designer
-    /// default (`Value`=0 -> "0"). Mirrored field-by-field below — a
-    /// clamp would invent data the specified behaviour drops.
+    /// `Rectangle.Width/Height` = edge deltas). The stored values are
+    /// shown verbatim, negative positions included (see
+    /// `MOVE_WND_POS_MIN`): the designer range blanked them to "0"
+    /// and the next OK overwrote the stored rect with zeroes.
     pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
         let EditDialogFields::MoveWindow(f) = cmd.edit_dialog_fields()? else {
             return None;
         };
-        let mut d = Self {
+        Some(Self {
             window_title_text: f.window_caption,
             treat_as_regex: f.treat_as_regex,
             window_state: stored_state_to_dialog(f.state),
-            x_text: "0".to_string(),
-            y_text: "0".to_string(),
-            width_text: "0".to_string(),
-            height_text: "0".to_string(),
-        };
-        for (slot, value) in [
-            (&mut d.x_text, f.rect.x()),
-            (&mut d.y_text, f.rect.y()),
-            (&mut d.width_text, f.rect.width()),
-            (&mut d.height_text, f.rect.height()),
-        ] {
-            if !(0..=MOVE_WND_COORD_MAX).contains(&value) {
-                break;
-            }
-            *slot = value.to_string();
-        }
-        Some(d)
+            x_text: f.rect.x().to_string(),
+            y_text: f.rect.y().to_string(),
+            width_text: f.rect.width().to_string(),
+            height_text: f.rect.height().to_string(),
+        })
     }
 
     /// `SaveCommand` — title check, then (Normal only) non-zero
@@ -887,20 +882,41 @@ impl MoveWndDraft {
         // NumericUpDown whose Value never took the invalid text.
         // Normal still rejects garbage in every field.
         let normal = self.window_state == SLINT_STATE_NORMAL;
-        let coord = |text: &str, field: &'static str, prev: i32| match updown_i32(
-            text,
-            0,
-            MOVE_WND_COORD_MAX,
-            field,
-        ) {
-            Ok(v) => Ok(v),
-            Err(_) if !normal => Ok(prev),
-            Err(e) => Err(e),
+        let coord = |text: &str, min: i32, max: i32, field: &'static str, prev: i32| {
+            match updown_i32(text, min, max, field) {
+                Ok(v) => Ok(v),
+                Err(_) if !normal => Ok(prev),
+                Err(e) => Err(e),
+            }
         };
-        let x = coord(&self.x_text, "X", prev.rect.left)?;
-        let y = coord(&self.y_text, "Y", prev.rect.top)?;
-        let w = coord(&self.width_text, "Width", prev.rect.width())?;
-        let h = coord(&self.height_text, "Height", prev.rect.height())?;
+        let x = coord(
+            &self.x_text,
+            MOVE_WND_POS_MIN,
+            MOVE_WND_POS_MAX,
+            "X",
+            prev.rect.left,
+        )?;
+        let y = coord(
+            &self.y_text,
+            MOVE_WND_POS_MIN,
+            MOVE_WND_POS_MAX,
+            "Y",
+            prev.rect.top,
+        )?;
+        let w = coord(
+            &self.width_text,
+            0,
+            MOVE_WND_SIZE_MAX,
+            "Width",
+            prev.rect.width(),
+        )?;
+        let h = coord(
+            &self.height_text,
+            0,
+            MOVE_WND_SIZE_MAX,
+            "Height",
+            prev.rect.height(),
+        )?;
         if self.window_state == SLINT_STATE_NORMAL && (w == 0 || h == 0) {
             return Err(DialogReject::Message(INVALID_SIZE_MESSAGE));
         }
@@ -929,22 +945,13 @@ impl MoveWndDraft {
             return;
         }
         // `LoadTextboxesFromRect` assigns numX, numY, numWidth,
-        // numHeight in order inside ONE try/catch: NumericUpDown.Value
-        // throws when the value is outside [Minimum=0, Maximum=10000]
-        // and the exception aborts the remaining writes. Mirror that
-        // partial-write-then-abort (a clamp would invent data the
-        // specified drops).
-        for (slot, value) in [
-            (&mut self.x_text, probe.rect.left),
-            (&mut self.y_text, probe.rect.top),
-            (&mut self.width_text, probe.rect.width()),
-            (&mut self.height_text, probe.rect.height()),
-        ] {
-            if !(0..=MOVE_WND_COORD_MAX).contains(&value) {
-                break;
-            }
-            *slot = value.to_string();
-        }
+        // numHeight — verbatim, so a window probed on a monitor
+        // left of / above the primary keeps its negative position
+        // instead of blanking to "0" (see `MOVE_WND_POS_MIN`).
+        self.x_text = probe.rect.left.to_string();
+        self.y_text = probe.rect.top.to_string();
+        self.width_text = probe.rect.width().to_string();
+        self.height_text = probe.rect.height().to_string();
     }
 
     pub fn from_form(form: &EditMoveWndForm) -> Self {
@@ -2496,8 +2503,8 @@ mod tests {
         (MoveWndDraft {
             window_title_text: "w".into(),
             window_state: 2,
-            x_text: "-5".into(),       // clamps to 0
-            y_text: "99999".into(),    // clamps to 10000
+            x_text: "-5".into(),       // negative position kept
+            y_text: "999999".into(),   // clamps to 100000
             width_text: "10.9".into(), // truncates to 10
             height_text: "20".into(),
             ..Default::default()
@@ -2507,7 +2514,7 @@ mod tests {
         assert!(matches!(
             fields(&cmd),
             EditDialogFields::MoveWindow(ref f)
-                if f.rect == Rect::new(0, 10000, 10, 10020)
+                if f.rect == Rect::new(-5, 100000, 5, 100020)
         ));
     }
 
@@ -2972,56 +2979,64 @@ mod tests {
     // numerics ---------------------------------------------------------
     //
     // `NumericUpDown.Value` throws on out-of-range writes; the W8-T4
-    // audit pinned the pre-fix clamp behavior, now mirrored: MoveWnd
-    // load does partial-write-then-abort (LoadTextboxesFromRect's
-    // try/catch) and IncrClip load refuses the draft (the specified exception
-    // escapes Form.Load -> the dialog fails to open).
+    // audit pinned the pre-fix clamp behavior, now mirrored for
+    // IncrClip (load refuses the draft — the specified exception
+    // escapes Form.Load -> the dialog fails to open). MoveWnd is the
+    // deliberate exception below: its designer range cannot represent
+    // negative virtual-screen coordinates at all, so mirroring the
+    // blank-to-"0" load destroyed stored rects on a no-op OK.
 
     #[test]
-    fn move_wnd_out_of_range_rect_partial_aborts_on_load() {
-        // C# EditMoveWndForm.LoadTextboxesFromRect writes numX, numY,
-        // numWidth, numHeight in order inside one try/catch; each
-        // NumericUpDown throws outside [0, 10000] and unwritten fields
-        // keep their designer default Value=0 -> "0".
-        //
-        // left=-100 fails FIRST (numX is written first) -> ALL four
-        // fields stay "0"; OK then hits SaveCommand's Normal-state
-        // width/height==0 rejection.
-        let cmd = shared(MoveWindowCommand {
-            window_caption: "w".into(),
-            treat_as_regex: false,
-            state: 0, // stored normal -> dialog normal radio
-            rect: Rect::new(-100, 20_000, 50, 20_100),
-        });
-        let d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
-        assert_eq!(d.x_text, "0");
-        assert_eq!(d.y_text, "0");
-        assert_eq!(d.width_text, "0");
-        assert_eq!(d.height_text, "0");
-        // SaveCommand: rbNormal && (numWidth==0 || numHeight==0) ->
-        // "Enter a valid width/height please", PreventFormClose.
-        assert!(matches!(
-            d.commit(&cmd),
-            Err(DialogReject::Message(_))
-        ));
+    fn move_wnd_negative_and_wide_rect_round_trips() {
+        // A window on a monitor left of / above the primary has
+        // negative X/Y; a spanned window can exceed the old 10000
+        // size cap. Load must show the stored rect verbatim and a
+        // no-op OK must keep it — in Normal AND in Maximize (rect
+        // fields disabled there, so their text is load output, not
+        // user input).
+        for state in [0, 2] {
+            // stored 0 = Normal, stored 2 = Maximized
+            let cmd = shared(MoveWindowCommand {
+                window_caption: "w".into(),
+                treat_as_regex: false,
+                state,
+                rect: Rect::new(-1920, -200, 1920, 880), // 3840x1080 at (-1920,-200)
+            });
+            let d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            assert_eq!(d.x_text, "-1920");
+            assert_eq!(d.y_text, "-200");
+            assert_eq!(d.width_text, "3840");
+            assert_eq!(d.height_text, "1080");
+            d.commit(&cmd).unwrap();
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::MoveWindow(ref f)
+                    if f.rect == Rect::new(-1920, -200, 1920, 880) && f.state == state
+            ));
+        }
 
-        // Only width out of range: C# writes numX/numY then aborts on
-        // numWidth -> numHeight keeps its default "0" too.
-        let cmd2 = shared(MoveWindowCommand {
+        // Width past the old 10000 cap survives too.
+        let cmd = shared(MoveWindowCommand {
             window_caption: "w".into(),
             treat_as_regex: false,
             state: 0,
             rect: Rect::new(10, 20, 20_010, 120), // width = 20000
         });
-        let d2 = MoveWndDraft::load(&*lock_command(&cmd2).unwrap()).unwrap();
-        assert_eq!(d2.x_text, "10");
-        assert_eq!(d2.y_text, "20");
-        assert_eq!(d2.width_text, "0");
-        assert_eq!(d2.height_text, "0");
+        let d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.width_text, "20000");
+        d.commit(&cmd).unwrap();
         assert!(matches!(
-            d2.commit(&cmd2),
-            Err(DialogReject::Message(_))
+            fields(&cmd),
+            EditDialogFields::MoveWindow(ref f) if f.rect == Rect::new(10, 20, 20_010, 120)
         ));
+
+        // The GetWndPos probe applies a negative rect verbatim.
+        let mut d = MoveWndDraft::default();
+        d.apply_window_probe(move_wnd_probe(0, Rect::new(-800, -100, 800, 700)));
+        assert_eq!(d.x_text, "-800");
+        assert_eq!(d.y_text, "-100");
+        assert_eq!(d.width_text, "1600");
+        assert_eq!(d.height_text, "800");
     }
 
     #[test]
