@@ -44,6 +44,7 @@ pub mod launcher_dialogs;
 pub mod launcher_runtime;
 pub mod licensing;
 pub mod menu_nav;
+pub mod open_documents;
 pub mod palette;
 pub mod popup_nav;
 pub mod record_play;

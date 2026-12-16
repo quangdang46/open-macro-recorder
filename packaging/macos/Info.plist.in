@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- OpenMacroRecorder.app bundle metadata. __VERSION__ is substituted
+     from the workspace Cargo.toml version by scripts/package-macos.sh.
+     The CFBundleDocumentTypes / UTExportedTypeDeclarations pair is
+     what makes Finder offer this app for .mcr files; the delivered
+     kAEOpenDocuments event is handled in crates/ui/src/open_documents.rs. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>OpenMacroRecorder</string>
+	<key>CFBundleDisplayName</key>
+	<string>OpenMacroRecorder</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.quangdang46.open-macro-recorder</string>
+	<key>CFBundleExecutable</key>
+	<string>openrecorder</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>__VERSION__</string>
+	<key>CFBundleVersion</key>
+	<string>__VERSION__</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>OpenMacroRecorder Macro</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>mcr</string>
+			</array>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>io.github.quangdang46.open-macro-recorder.macro</string>
+			</array>
+		</dict>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>io.github.quangdang46.open-macro-recorder.macro</string>
+			<key>UTTypeDescription</key>
+			<string>OpenMacroRecorder Macro</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.plain-text</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>mcr</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/x-open-macro-recorder</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+</dict>
+</plist>

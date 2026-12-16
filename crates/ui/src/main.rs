@@ -468,6 +468,17 @@ fn main_inner() -> ExitCode {
         permissions::request_screen_recording();
     }
 
+    // macOS bundled `.app`: Finder delivers double-clicked `.mcr`
+    // files as a kAEOpenDocuments Apple Event, not argv, and Slint's
+    // winit backend does not forward it — register our handler now,
+    // before the GUI/event loop exists, so the launch-time event is
+    // queued for the shell tick instead of dropped. Headless
+    // `--play` below never drains the queue, and registering in a
+    // process that turns out to be a forwarded second instance is
+    // harmless (LaunchServices sends the event to the running
+    // instance, not to a terminal-launched copy).
+    ui::open_documents::install_open_documents_handler();
+
     // Headless `--play file.mcr` runs BEFORE the single-instance check —
     // the reference design `Program.Main` order; scheduled tasks must work while
     // the UI instance is up.
@@ -1964,6 +1975,24 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 ui::file_drop::try_install_file_drop(win.window(), &drop_queue);
                 for paths in ui::file_drop::drain_drops(&drop_queue) {
                     handle_file_drop(paths, &ctx);
+                }
+
+                // macOS Finder open-documents (double-clicked `.mcr`
+                // in the bundled `.app`): same open path as a file
+                // drop, but DEFERRED while a modal dialog (startup
+                // Trial gate, Welcome, an edit dialog) or transport
+                // is live — a Finder open is not a gesture on this
+                // window, so refusing it with a notice would lose
+                // the file the user just double-clicked. The batch
+                // stays queued and retries on later ticks.
+                if ui::open_documents::has_pending_open_documents()
+                    && !ctx.state.borrow().pending_dialog_blocks()
+                    && !ctx.recorder.is_playing()
+                    && !ctx.recorder.is_recording()
+                {
+                    for paths in ui::open_documents::drain_open_documents() {
+                        handle_file_drop(paths, &ctx);
+                    }
                 }
 
                 // `.mcr` file watcher (`InitFileSystemWatcher`): each queued
