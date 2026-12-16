@@ -1126,14 +1126,22 @@ export component MenuDropPanel inherits Rectangle {
         hc-highlight-text: root.hc-highlight-text;
         hc-gray-text: root.hc-gray-text;
         hc-border: root.hc-border;
+        // `recent-width` is estimated from the longest stored path
+        // with no cap — a deep path made the panel wider than the
+        // window and the clamp below pinned its left edge to the
+        // window edge with the rest off-window (paths clipped
+        // mid-character, no ellipsis). Clamp the effective width
+        // to the viewport; rows elide inside it and the tooltip
+        // still shows the full path.
+        property <length> pop-w: min(root.recent-width, root.vp-w - 2px);
         property <length> pop-x: root.x + root.width - 1px
-                + root.recent-width <= root.vp-w ? root.width - 1px
-            : root.x + 1px - root.recent-width >= 0px
-                ? 1px - root.recent-width
-            : max(-root.x, root.vp-w - root.recent-width - root.x);
+                + pop-w <= root.vp-w ? root.width - 1px
+            : root.x + 1px - pop-w >= 0px
+                ? 1px - pop-w
+            : max(-root.x, root.vp-w - pop-w - root.x);
         x: pop-x;
         y: max(1px, min(1px + root.sub-anchor-y + flick.content-y, root.height - 1px - (root.recent-files.length * 30px + 38px)));
-        width: root.recent-width;
+        width: pop-w;
         height: root.recent-files.length * 30px + 38px;
         files: root.recent-files;
         key-sel <=> root.sel-mid;

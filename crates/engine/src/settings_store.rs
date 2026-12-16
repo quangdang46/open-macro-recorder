@@ -2256,7 +2256,11 @@ pub fn load_recent_files() -> Vec<String> {
             };
             #[cfg(windows)]
             if registry_shadowed {
-                let files = import_windows_registry_recent_files();
+                // Same cleanup as the JSON load — the registry values
+                // are just as hand-editable, and returning them raw
+                // let duplicates/blank rows into the menu (and into
+                // the JSON written below).
+                let files = clean_recent_files(import_windows_registry_recent_files());
                 if !files.is_empty() {
                     let _ = save_recent_files_to(&path, &files);
                     return files;
@@ -2285,9 +2289,19 @@ pub fn load_recent_files_from(path: &Path) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default();
+    clean_recent_files(files)
+}
+
+/// Drop blank entries, dedupe (equivalent spellings count as
+/// repeats), cap at [`MAX_RECENT_FILES`] — shared by the JSON load
+/// and the Windows registry import so neither store can surface
+/// phantom/duplicate menu rows.
+fn clean_recent_files(mut files: Vec<String>) -> Vec<String> {
     // `RecentFiles()` skips `IsNullOrEmpty` entries — a hand-edited
-    // `[""]` must not produce a phantom menu row.
-    files.retain(|f| !f.is_empty());
+    // `[""]` must not produce a phantom menu row. Whitespace-only
+    // entries are the same phantom (blank row, dead click): stored
+    // entries are absolute paths, never whitespace-only.
+    files.retain(|f| !f.trim().is_empty());
     // A hand-edited list can repeat a path; duplicates waste menu
     // slots and break `add_recent_file`'s uniqueness assumption.
     // Keep the first (most recent) occurrence. Equivalent spellings
@@ -3304,6 +3318,18 @@ mod tests {
     fn recent_files_dedupe_on_load() {
         let path = temp_file("recent-dedupe");
         fs::write(&path, br#"["/a.mcr","/a.mcr","/b.mcr","/a.mcr"]"#).unwrap();
+        assert_eq!(load_recent_files_from(&path), ["/a.mcr", "/b.mcr"]);
+    }
+
+    #[test]
+    fn recent_files_whitespace_only_entries_skipped() {
+        // A hand-edited/imported store can carry whitespace-only
+        // entries; they render as blank Recent/Welcome rows that
+        // dead-click (resolve to a nonexistent relative path) and
+        // waste one of the five slots. Stored entries are absolute
+        // paths, so a whitespace-only string is never a real file.
+        let path = temp_file("recent-whitespace");
+        fs::write(&path, "[\"   \",\"/a.mcr\",\"\\t\",\"/b.mcr\"]").unwrap();
         assert_eq!(load_recent_files_from(&path), ["/a.mcr", "/b.mcr"]);
     }
 
