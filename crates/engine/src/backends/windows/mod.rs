@@ -21,12 +21,16 @@ pub use recorder::WinInputRecorder;
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{mpsc, Mutex};
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows::Win32::System::Power::{
+    SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
 use windows::Win32::System::Shutdown::{
     ExitWindowsEx, LockWorkStation, EXIT_WINDOWS_FLAGS, SHUTDOWN_REASON,
@@ -51,6 +55,62 @@ use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rec
 pub struct WindowsHost {
     hotkeys: HotkeyManager,
     last_injected_ms: AtomicI64,
+    keep_awake: Mutex<KeepAwakeState>,
+}
+
+/// Refcounted keep-awake request. `SetThreadExecutionState` state is
+/// PER-THREAD and playback acquires/releases from different threads
+/// (start on the UI thread, finish on the worker), so a dedicated
+/// thread owns the state: it sets
+/// `ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED`
+/// (no idle sleep, no display blank/screensaver), parks until the
+/// release signal, then clears back to plain `ES_CONTINUOUS` on the
+/// same thread and exits. Thread exit alone would also drop the
+/// state; the explicit clear keeps the pairing obvious.
+#[derive(Default)]
+struct KeepAwakeState {
+    count: u32,
+    release: Option<mpsc::Sender<()>>,
+}
+
+impl KeepAwakeState {
+    fn acquire(&mut self) {
+        self.count += 1;
+        if self.count > 1 {
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<()>();
+        let spawned = std::thread::Builder::new()
+            .name("openrecorder-keep-awake".into())
+            .spawn(move || {
+                // SAFETY: plain Win32 call on this dedicated thread.
+                unsafe {
+                    SetThreadExecutionState(
+                        ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED,
+                    );
+                }
+                let _ = rx.recv();
+                // SAFETY: same thread that set the state.
+                unsafe {
+                    SetThreadExecutionState(ES_CONTINUOUS);
+                }
+            });
+        if spawned.is_ok() {
+            self.release = Some(tx);
+        }
+    }
+
+    fn release(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        self.count -= 1;
+        if self.count == 0 {
+            if let Some(tx) = self.release.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
 }
 
 impl WindowsHost {
@@ -71,6 +131,7 @@ impl WindowsHost {
         Self {
             hotkeys: HotkeyManager::new(),
             last_injected_ms: AtomicI64::new(0),
+            keep_awake: Mutex::new(KeepAwakeState::default()),
         }
     }
 
@@ -556,6 +617,14 @@ impl PlatformHost for WindowsHost {
     }
     fn time_end_period(&self, ms: u32) {
         time_end_period(ms);
+    }
+    fn set_keep_awake(&self, awake: bool) {
+        let mut state = self.keep_awake.lock().unwrap_or_else(|e| e.into_inner());
+        if awake {
+            state.acquire();
+        } else {
+            state.release();
+        }
     }
     /// Win32 `BlockInput` — requires the process to have UI access;
     /// returns the API result like the specified `Native.BlockInput(b)`.

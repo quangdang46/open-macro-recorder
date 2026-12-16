@@ -413,6 +413,19 @@ pub trait PlatformHost: Send + Sync {
     /// playback. No-op on non-Windows.
     fn time_begin_period(&self, _ms: u32) {}
     fn time_end_period(&self, _ms: u32) {}
+    /// Hold (`true`) or release (`false`) a keep-awake request: while
+    /// held, the OS must not idle-sleep, blank the display or engage
+    /// the screensaver/lock. Playback acquires it for the whole run —
+    /// injected input resets the idle timer only while commands are
+    /// actually injecting, so a long DELAY / WAIT FOR / WAIT FOR USER
+    /// otherwise lets the machine sleep or lock mid-macro and the
+    /// remaining commands inject into a lock screen (or not at all).
+    /// Best-effort: a backend that cannot inhibit (no session bus, no
+    /// logind) degrades to a no-op rather than failing playback.
+    /// Calls pair up per run but several engines may share one host,
+    /// so backends refcount. The request must NOT block an explicit
+    /// shutdown/logoff (the SHUTDOWN command still has to work).
+    fn set_keep_awake(&self, _awake: bool) {}
     /// Block/unblock physical keyboard+mouse input (Win32 BlockInput).
     /// Returns whether the call succeeded; default false = unsupported.
     fn block_input(&self, _block: bool) -> bool {

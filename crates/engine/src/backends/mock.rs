@@ -761,6 +761,10 @@ impl PlatformHost for MockHost {
         self.record("time_end_period", format!("({ms})"));
     }
 
+    fn set_keep_awake(&self, awake: bool) {
+        self.record("set_keep_awake", format!("(awake={awake})"));
+    }
+
     fn block_input(&self, block: bool) -> bool {
         self.record("block_input", format!("(block={block})"));
         self.block_input_result

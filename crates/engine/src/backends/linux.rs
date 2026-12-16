@@ -270,6 +270,92 @@ pub struct LinuxHost {
     /// the layout changes mid-chord — resolving AltGr vs Alt_R
     /// independently on down and up could leave one of them stuck.
     rmenu_down_keysym: Mutex<Option<u32>>,
+    /// Live keep-awake inhibitors (see [`KeepAwakeState`]).
+    keep_awake: Mutex<KeepAwakeState>,
+}
+
+/// Refcounted keep-awake inhibitors for playback. Two independent
+/// channels, each best-effort:
+/// - `org.freedesktop.ScreenSaver.Inhibit` on the session bus —
+///   stops the screensaver/blank/lock (GNOME/KDE honour it);
+/// - logind `Inhibit("idle:sleep", …, "block")` on the system bus —
+///   the returned fd IS the inhibitor; holding it stops idle action
+///   and suspend. It deliberately does not name `shutdown`, so the
+///   SHUTDOWN command is never blocked by our own inhibitor.
+/// Either channel alone still helps; both failing (headless, no
+/// D-Bus) degrades to the old behaviour with one warning.
+#[derive(Default)]
+struct KeepAwakeState {
+    count: u32,
+    session: Option<(zbus::blocking::Connection, u32)>,
+    logind_fd: Option<zbus::zvariant::OwnedFd>,
+}
+
+impl KeepAwakeState {
+    /// Acquire on the 0→1 transition. Returns `true` when at least
+    /// one inhibitor is actually held.
+    fn acquire(&mut self) -> bool {
+        self.count += 1;
+        if self.count > 1 {
+            return self.session.is_some() || self.logind_fd.is_some();
+        }
+        if let Ok(conn) = zbus::blocking::Connection::session() {
+            let reply = conn.call_method(
+                Some("org.freedesktop.ScreenSaver"),
+                "/org/freedesktop/ScreenSaver",
+                Some("org.freedesktop.ScreenSaver"),
+                "Inhibit",
+                &("OpenMacroRecorder", "Macro playback in progress"),
+            );
+            if let Ok(msg) = reply {
+                if let Ok(cookie) = msg.body().deserialize::<u32>() {
+                    self.session = Some((conn, cookie));
+                }
+            }
+        }
+        if let Ok(conn) = zbus::blocking::Connection::system() {
+            let reply = conn.call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1",
+                Some("org.freedesktop.login1.Manager"),
+                "Inhibit",
+                &(
+                    "idle:sleep",
+                    "OpenMacroRecorder",
+                    "Macro playback in progress",
+                    "block",
+                ),
+            );
+            if let Ok(msg) = reply {
+                if let Ok(fd) = msg.body().deserialize::<zbus::zvariant::OwnedFd>() {
+                    self.logind_fd = Some(fd);
+                }
+            }
+        }
+        self.session.is_some() || self.logind_fd.is_some()
+    }
+
+    /// Release on the 1→0 transition; extra releases are no-ops.
+    fn release(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        self.count -= 1;
+        if self.count > 0 {
+            return;
+        }
+        if let Some((conn, cookie)) = self.session.take() {
+            let _ = conn.call_method(
+                Some("org.freedesktop.ScreenSaver"),
+                "/org/freedesktop/ScreenSaver",
+                Some("org.freedesktop.ScreenSaver"),
+                "UnInhibit",
+                &(cookie,),
+            );
+        }
+        // Dropping the fd releases the logind inhibitor.
+        self.logind_fd = None;
+    }
 }
 
 impl LinuxHost {
@@ -291,6 +377,7 @@ impl LinuxHost {
             warned_keys: Mutex::new(std::collections::HashSet::new()),
             last_injected_ms: AtomicI64::new(0),
             rmenu_down_keysym: Mutex::new(None),
+            keep_awake: Mutex::new(KeepAwakeState::default()),
         }
     }
 
@@ -4657,6 +4744,23 @@ impl PlatformHost for LinuxHost {
         .flatten()
         .unwrap_or(false)
     }
+    fn set_keep_awake(&self, awake: bool) {
+        let mut state = self.keep_awake.lock().unwrap_or_else(|e| e.into_inner());
+        if awake {
+            if !state.acquire() {
+                drop(state);
+                self.warn_backend(
+                    "keep-awake",
+                    "could not inhibit idle sleep/screensaver (no session bus \
+                     or logind); a long macro may be interrupted by sleep or \
+                     screen lock"
+                        .to_string(),
+                );
+            }
+        } else {
+            state.release();
+        }
+    }
     fn shutdown_system(&self, code: i32) {
         if let Some(argv) = shutdown_argv(code) {
             // A refused shutdown (polkit, inhibitor, no systemd)
@@ -5313,6 +5417,27 @@ mod tests {
         );
         assert_eq!(shutdown_argv(3), None);
         assert_eq!(shutdown_argv(-1), None);
+    }
+
+    #[test]
+    fn keep_awake_refcounts_and_tolerates_extra_release() {
+        // Refcount only: whether an inhibitor is actually held
+        // depends on the test machine's buses (headless CI holds
+        // none, a desktop holds both) — either way the count must
+        // pair up and an extra release must not underflow or
+        // uninhibit another holder.
+        let mut state = KeepAwakeState::default();
+        state.release();
+        assert_eq!(state.count, 0);
+        state.acquire();
+        state.acquire();
+        assert_eq!(state.count, 2);
+        state.release();
+        assert_eq!(state.count, 1);
+        state.release();
+        assert_eq!(state.count, 0);
+        assert!(state.session.is_none());
+        assert!(state.logind_fd.is_none());
     }
 
     const MASKS_888: (u32, u32, u32) = (0x00ff_0000, 0x0000_ff00, 0x0000_00ff);

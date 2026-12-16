@@ -520,6 +520,16 @@ struct Shared {
     /// and the host log need the balance exact) and makes the end
     /// idempotent across the several strip-close call sites.
     timer_resolution_held: AtomicBool,
+    /// Whether this run holds the host keep-awake request (no idle
+    /// sleep / display blank / screensaver lock mid-macro). Unlike
+    /// the timer resolution this is per-RUN, not per-strip: acquired
+    /// in `start_inner`, released in `finish_tail` BEFORE the
+    /// `Finished` emit so a restart queued by a Finished handler
+    /// re-acquires instead of the old tail releasing under the new
+    /// run. Held across pause — a paused run resumed by hotkey must
+    /// not inject into a lock screen either. The flag keeps
+    /// acquire/release paired 1:1 across the several finish paths.
+    keep_awake_held: AtomicBool,
     /// `PlayList.RepeatersStack` — lives here (not worker-local) so a
     /// pause/resume keeps the active REPEAT loops, like the specified.
     repeaters: Mutex<Vec<RepeatState>>,
@@ -726,6 +736,7 @@ impl Shared {
         self.is_stopped.store(true, Ordering::SeqCst);
         self.is_paused.store(false, Ordering::SeqCst);
         self.cleanup_input_and_cursor();
+        self.release_keep_awake();
     }
 
     fn number_of_playbacks(&self) -> i32 {
@@ -892,6 +903,10 @@ impl Shared {
         // the `PlaybackForm` ctor and ends only in `FormClosing`, so a
         // hotkey restart must not re-begin while the strip is open.
         this.begin_timer_resolution();
+        // Keep the machine awake for the whole run (see
+        // `keep_awake_held`): a long DELAY/WAIT injects nothing, so
+        // without this the OS idle-sleeps or locks mid-macro.
+        this.acquire_keep_awake();
         // Everything below can panic on a host fault (`run_on_ui_thread`,
         // `block_input`, `try_register_hotkey` inside
         // `register_playback_hotkeys`, an inline hotkey callback). Once
@@ -1266,6 +1281,24 @@ impl Shared {
         }
     }
 
+    /// Acquire the keep-awake request for this run (see
+    /// `keep_awake_held`). Best-effort inside the host; a panic there
+    /// must not kill playback start, hence `quiet` — but the flag is
+    /// set first so the paired release still runs.
+    fn acquire_keep_awake(&self) {
+        if !self.keep_awake_held.swap(true, Ordering::SeqCst) {
+            self.quiet(|| self.host.set_keep_awake(true));
+        }
+    }
+
+    /// Idempotent keep-awake release — `finish_tail` (before the
+    /// `Finished` emit) and the interrupt cleanup path.
+    fn release_keep_awake(&self) {
+        if self.keep_awake_held.swap(false, Ordering::SeqCst) {
+            self.quiet(|| self.host.set_keep_awake(false));
+        }
+    }
+
     /// Guarded unregister of the tracked playback chords — the
     /// `PlaybackForm_FormClosing` `_hkAbort`/`_hkPause` `Registered`-flag
     /// cleanup. `None` slots (failed registration or already-unregistered
@@ -1440,6 +1473,13 @@ impl Shared {
         // BlockInput(false) are not abort-only. (On the abort path
         // `stop()` already ran them; repeating is idempotent.)
         self.cleanup_input_and_cursor();
+        // The run is over: let the machine idle-sleep/lock again.
+        // Released BEFORE the `Finished` emit below so a restart
+        // queued by a Finished handler re-acquires in its
+        // `start_inner` — releasing after the restart block would
+        // drop the request under the new run (its acquire is a
+        // no-op while the flag is still set).
+        self.release_keep_awake();
         // `PlaybackForm` unregisters _hkAbort/_hkPause only in
         // FormClosing — after a finished run they stay live so the pause
         // hotkey can restart playback (`PauseResumePlayback` ->
@@ -2197,6 +2237,7 @@ impl PlaybackEngine {
             orig_mouse_pos: Mutex::new(None),
             compiled_runner: AtomicBool::new(false),
             timer_resolution_held: AtomicBool::new(false),
+            keep_awake_held: AtomicBool::new(false),
             repeaters: Mutex::new(Vec::new()),
             playback_abort_chord: Mutex::new(None),
             playback_pause_chord: Mutex::new(None),
@@ -2670,6 +2711,9 @@ mod tests {
         fn time_end_period(&self, ms: u32) {
             self.rec(format!("time_end_period:{ms}"));
         }
+        fn set_keep_awake(&self, awake: bool) {
+            self.rec(format!("set_keep_awake:{awake}"));
+        }
         fn block_input(&self, block: bool) -> bool {
             self.rec(format!("block_input:{block}"));
             true
@@ -2980,6 +3024,35 @@ mod tests {
         assert_eq!(f.host.calls("time_end_period:").len(), 0);
         f.engine.unregister_playback_hotkeys();
         assert_eq!(f.host.calls("time_end_period:").len(), 1);
+    }
+
+    #[test]
+    fn keep_awake_held_for_run_and_released_at_finish() {
+        // A long DELAY/WAIT injects nothing, so without a keep-awake
+        // request the OS idle-sleeps or locks mid-macro. Unlike the
+        // timer resolution (per-strip), keep-awake is per-RUN:
+        // acquired at every start, released at every finish — a
+        // finished macro must not keep the machine awake forever
+        // while the strip stays open, and a restart re-acquires.
+        let f = fixture(settings(), vec![kb(65)]);
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(f.host.calls("set_keep_awake:true").len(), 1);
+        assert_eq!(f.host.calls("set_keep_awake:false").len(), 1);
+        // Strip close must not double-release.
+        f.engine.unregister_playback_hotkeys();
+        assert_eq!(f.host.calls("set_keep_awake:false").len(), 1);
+        // Restart pairs up again.
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(f.host.calls("set_keep_awake:true").len(), 2);
+        assert_eq!(f.host.calls("set_keep_awake:false").len(), 2);
     }
 
     #[test]
