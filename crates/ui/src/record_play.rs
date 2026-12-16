@@ -1679,7 +1679,14 @@ impl Inner {
         // tail the trims below are meant to remove (C# hook callbacks
         // record synchronously, so it was already recorded there too).
         if let Some(mut tap) = lock(&self.input_tap).take() {
-            tap.stop();
+            // Paused stop: input queued during the pause must drop,
+            // not drain past the closed gate — no trim follows to
+            // remove it (Linux X11; other taps gate at enqueue).
+            if was_paused {
+                tap.stop_discard_queued();
+            } else {
+                tap.stop();
+            }
         }
         // The C# trims AFTER uninstalling the hooks — mirror that order.
         // Skipped when paused (see `was_paused` above): no trigger
