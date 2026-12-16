@@ -298,6 +298,39 @@ pub(crate) fn reject_last_field_separator(stored: &str) -> Result<(), DialogReje
     reject_field_separator(stored)
 }
 
+/// Reject text an ESCAPED last `.mcr` field (TYPE TEXT) cannot
+/// represent, even though the escape chain handles the common cases
+/// (`" : "` writes as `" :: "`, a line break as `"{#crlf#}"`).
+///
+/// Three stored shapes still corrupt silently on save/reload:
+/// a trailing `" :"` (the loader strips one trailing `" :"` before
+/// splitting, so `"foo :"` reloads as `"foo"` and a lone `":"`
+/// drops the whole row — `escape_text` needs a trailing space to
+/// write `" :: "`), a literal `" :: "` (the loader's unescape reads
+/// it back as `" : "`), and a literal `"{#crlf#}"` (read back as a
+/// line break). No alternative encoding exists without changing
+/// what existing files containing those spellings mean, so — like
+/// the raw-field checks above — the dialog refuses them up front.
+/// Callers pass the exact value that will be stored.
+pub(crate) fn reject_escaped_last_field_unrepresentable(stored: &str) -> Result<(), DialogReject> {
+    if stored == ":" || stored.ends_with(" :") {
+        return Err(DialogReject::Message(
+            "This text cannot end with \" :\" — the macro file format would cut it off when the macro is saved and reloaded. Please change it (for example, add a trailing space).",
+        ));
+    }
+    if stored.contains(" :: ") {
+        return Err(DialogReject::Message(
+            "This text cannot contain \" :: \" — the macro file format uses that spelling to store \" : \", so it would change when the macro is saved and reloaded. Please remove one of the colons or the surrounding spaces.",
+        ));
+    }
+    if stored.contains("{#crlf#}") {
+        return Err(DialogReject::Message(
+            "This text cannot contain \"{#crlf#}\" — the macro file format uses that spelling to store a line break, so it would change when the macro is saved and reloaded. Please change it.",
+        ));
+    }
+    Ok(())
+}
+
 /// Normalize a multiline editor's text to CRLF line endings — the
 /// specified multiline `TextBox.Text` always returns CRLF, whatever
 /// was typed or pasted. Slint returns LF for typed/pasted lines (and

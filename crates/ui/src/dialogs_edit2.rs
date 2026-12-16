@@ -83,9 +83,10 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
-    multiline_text, notify_reject_focus, process_names_for_dialog, reject_field_separator,
-    reject_last_field_separator, single_line_text, window_titles_for_dialog, DialogReject,
-    EditDialogHooks, FocusField, NotifyRequest,
+    multiline_text, notify_reject_focus, process_names_for_dialog,
+    reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
+    single_line_text, window_titles_for_dialog, DialogReject, EditDialogHooks, FocusField,
+    NotifyRequest,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
 /// (same C# base form).
@@ -1253,10 +1254,13 @@ impl TypeTextDraft {
                 focus: "text",
             });
         }
+        // The escape chain stores " : " and line breaks, but a
+        // trailing " :", a literal " :: " or a literal "{#crlf#}"
+        // would silently change (or drop the row) on save/reload.
+        let stored = multiline_text(&self.text_value);
+        reject_escaped_last_field_unrepresentable(&stored)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
-            openrecorder_engine::command::PlainTextDialogFields {
-                text: multiline_text(&self.text_value),
-            },
+            openrecorder_engine::command::PlainTextDialogFields { text: stored },
         ));
         Ok(())
     }
@@ -2955,6 +2959,62 @@ mod tests {
                 focus: "text",
             })
         );
+    }
+
+    #[test]
+    fn type_text_rejects_unrepresentable_spellings() {
+        // TYPE TEXT is an escaped last field: " : " and line breaks
+        // round-trip, but a trailing " :" is stripped by the loader
+        // ("foo :" -> "foo", ":" drops the row), and literal
+        // " :: " / "{#crlf#}" are read back as " : " / a line break.
+        // The dialog must refuse those instead of letting save
+        // silently corrupt the typed text; the command stays
+        // untouched on every reject.
+        let cmd = shared(TypeTextCommand {
+            text: "orig".into(),
+        });
+        for bad in ["foo :", ":", "a :: b", "line1{#crlf#}line2", "{#crlf#}"] {
+            assert!(
+                matches!(
+                    TypeTextDraft {
+                        text_value: bad.into(),
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::Message(_))
+                ),
+                "text {bad:?} must be rejected"
+            );
+        }
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::PlainText(ref f) if f.text == "orig"
+        ));
+        // Representable neighbours stay accepted verbatim: the
+        // separator itself, a trailing colon with a trailing space,
+        // "::" without both surrounding spaces, SendKeys-looking
+        // syntax (TYPE TEXT pastes literally), tab, combining marks
+        // and astral-plane emoji.
+        for ok in [
+            "a : b",
+            "foo : ",
+            "a ::",
+            ":: b",
+            "{ENTER} +^%~ (x)",
+            "tab\there e\u{301} \u{1F600}",
+        ] {
+            TypeTextDraft {
+                text_value: ok.into(),
+            }
+            .commit(&cmd)
+            .unwrap();
+            assert!(
+                matches!(
+                    fields(&cmd),
+                    EditDialogFields::PlainText(ref f) if f.text == ok
+                ),
+                "text {ok:?} must be stored verbatim"
+            );
+        }
     }
 
     #[test]
