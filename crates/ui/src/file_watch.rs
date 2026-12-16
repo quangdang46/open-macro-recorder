@@ -36,13 +36,21 @@
 //!   change may have been among them; it queues the same reload
 //!   prompt for the watched file instead of being filtered out with
 //!   the other non-`Modify` kinds.
+//! - Renaming/deleting the watched file's parent directory strands
+//!   the OS watch on the old inode; the parent-gone event marks the
+//!   watcher dead (and `sync_file_watch` also compares the parent
+//!   directory identity), so the next Open/Save re-arms onto a
+//!   recreated directory instead of silently never prompting again.
+//! - Content the user has already incorporated (reload) or declined
+//!   is noted like a self-write, so a late duplicate event for that
+//!   same change does not prompt a second time.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use notify::event::{ModifyKind, RenameMode};
+use notify::event::{ModifyKind, RemoveKind, RenameMode};
 use notify::{EventKind, RecursiveMode, Watcher};
 
 /// Canonicalize so watcher event paths, `begin_self_write` keys and the
@@ -101,6 +109,20 @@ pub struct FileWatch {
     dead: Arc<AtomicBool>,
     /// The file currently being watched (for tests/diagnostics).
     watched: PathBuf,
+    /// `(dev, ino)` of the parent directory at arm time. The OS
+    /// watch follows the directory inode, so if the parent is
+    /// renamed/deleted and recreated at the same path, the watch is
+    /// stranded on the old inode and events in the new directory
+    /// are never delivered — identity mismatch marks it stale.
+    #[cfg(unix)]
+    parent_id: Option<(u64, u64)>,
+}
+
+/// `(dev, ino)` identity of a directory, for stale-watch detection.
+#[cfg(unix)]
+fn dir_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|md| (md.dev(), md.ino()))
 }
 
 /// Whether a `Changed`/rescan notice for `path` is our own save echo:
@@ -184,6 +206,37 @@ fn notify_cb(
             return;
         }
     };
+    // Parent directory renamed away or deleted (inotify
+    // `MOVE_SELF`/`DELETE_SELF` on the watched directory, mapped to
+    // `Modify(Name(From))` / `Remove(Folder)` with the parent path):
+    // the OS watch now follows the old inode, so a directory
+    // recreated at the same path would never be watched and
+    // external changes there would stop prompting silently. Mark
+    // dead so the next Open/Save re-arms — checked before the
+    // self-write window so the notice is not dropped with it.
+    // Renaming/deleting the watched FILE itself does not strand
+    // the directory watch and must not mark dead.
+    if matches!(
+        event.kind,
+        EventKind::Remove(RemoveKind::Folder)
+            | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+    ) {
+        if let Some(parent) = watched.parent() {
+            if event
+                .paths
+                .iter()
+                .any(|p| p == parent || event_path_matches(p, parent))
+                && !dead.swap(true, Ordering::SeqCst)
+            {
+                openrecorder_engine::err_line!(
+                    "openrecorder: watched directory {} was moved or removed; \
+                     external-change prompts paused until the next open/save",
+                    parent.display()
+                );
+            }
+        }
+        return;
+    }
     // `EnableRaisingEvents = false` around `SaveFile`: events
     // observed while our write is in flight are dropped.
     if writing.load(Ordering::SeqCst) {
@@ -330,6 +383,8 @@ impl FileWatch {
             writing,
             dead,
             watched: path.to_path_buf(),
+            #[cfg(unix)]
+            parent_id: dir_id(parent),
         })
     }
 
@@ -372,6 +427,20 @@ impl FileWatch {
         self.writing.store(false, Ordering::SeqCst);
     }
 
+    /// Note content the user has already incorporated (reload) or
+    /// declined, so a late duplicate event for that same change —
+    /// FSEvents latency, Windows repeat notifications delivered
+    /// after the prompt was answered — does not prompt a second
+    /// time. Same content-keyed, TTL-bounded suppression as a
+    /// self-write echo: a genuinely new overwrite has different
+    /// bytes and still queues.
+    pub fn note_known_content(&self, path: &Path, content: &[u8]) {
+        self.self_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(canon(path), (content.to_vec(), std::time::Instant::now()));
+    }
+
     /// Drain queued change events (called from the shell tick).
     pub fn take_pending(&self) -> Vec<PathBuf> {
         std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()))
@@ -398,6 +467,26 @@ impl FileWatch {
     /// watch can no longer be trusted to deliver.
     pub fn is_dead(&self) -> bool {
         self.dead.load(Ordering::SeqCst)
+    }
+
+    /// Whether the parent directory at the watched path is no
+    /// longer the directory this watch was armed on (renamed/
+    /// deleted and recreated, or gone entirely) — the OS watch is
+    /// stranded on the old inode even if no backend error or
+    /// parent-gone event was delivered, so `sync_file_watch` must
+    /// re-arm instead of keeping it for the matching path.
+    pub fn is_stale(&self) -> bool {
+        #[cfg(unix)]
+        {
+            match (self.parent_id, self.watched.parent()) {
+                (Some(armed), Some(parent)) => dir_id(parent) != Some(armed),
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     pub fn watched_path(&self) -> &Path {
@@ -987,6 +1076,109 @@ mod tests {
         std::fs::write(&file, "DELAY : 9\n").unwrap();
         let pending = wait_pending(&w, Duration::from_secs(5));
         assert!(!pending.is_empty(), "external overwrite missed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Renaming or deleting the watched file's PARENT directory
+    /// strands the OS watch on the old inode: a recreated directory
+    /// at the same path is never watched, so external changes there
+    /// stop prompting for the rest of the session — and
+    /// `sync_file_watch` keeps the stranded watcher because the
+    /// path still matches and no backend error was reported. The
+    /// parent-gone events (inotify `DELETE_SELF`/`MOVE_SELF`, mapped
+    /// to `Remove(Folder)` / `Modify(Name(From))` on the parent) must
+    /// mark the watcher dead so the next Open/Save re-arms. Renaming
+    /// or deleting the watched FILE itself must not: the directory
+    /// watch stays valid and a recreate at the same path is seen.
+    #[test]
+    fn notify_cb_parent_gone_marks_watcher_dead() {
+        use notify::event::RemoveKind;
+        let dir = std::env::temp_dir().join(format!("orw-parent-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("macro.mcr");
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+        let watched = canon(&file);
+        let parent = watched.parent().unwrap().to_path_buf();
+
+        let fire = |kind: EventKind, path: PathBuf| -> bool {
+            let pending: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+            let self_writes: Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>> =
+                Mutex::new(HashMap::new());
+            let writing = AtomicBool::new(false);
+            let dead = AtomicBool::new(false);
+            let ev = notify::Event::new(kind).add_path(path);
+            notify_cb(Ok(ev), &watched, &pending, &self_writes, &writing, &dead);
+            assert!(pending.lock().unwrap().is_empty(), "parent-gone queued");
+            dead.load(Ordering::SeqCst)
+        };
+
+        assert!(
+            fire(EventKind::Remove(RemoveKind::Folder), parent.clone()),
+            "parent deleted did not mark watcher dead"
+        );
+        assert!(
+            fire(
+                EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+                parent
+            ),
+            "parent renamed away did not mark watcher dead"
+        );
+        assert!(
+            !fire(EventKind::Remove(RemoveKind::File), watched.clone()),
+            "watched file deleted marked watcher dead"
+        );
+        assert!(
+            !fire(
+                EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+                watched.clone()
+            ),
+            "watched file renamed away marked watcher dead"
+        );
+        assert!(
+            !fire(EventKind::Remove(RemoveKind::Folder), dir.join("sub")),
+            "unrelated subdir removal marked watcher dead"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// After the user reloads (or declines) an external change, a
+    /// late duplicate event for that same change — FSEvents latency,
+    /// Windows repeat notifications — must not prompt again for
+    /// content already incorporated/declined. Noting the known bytes
+    /// suppresses the duplicate; a genuinely new overwrite (different
+    /// bytes) still queues.
+    #[test]
+    fn note_known_content_suppresses_late_duplicate_event() {
+        let dir = std::env::temp_dir().join(format!("orw-known-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("macro.mcr");
+        std::fs::write(&file, "DELAY : 2\n").unwrap();
+
+        let w = FileWatch::watch(&file).expect("watcher");
+        let _ = w.take_pending();
+        w.note_known_content(&file, b"DELAY : 2\n");
+
+        let ev = notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(canon(&file));
+        notify_cb(
+            Ok(ev),
+            w.watched_path(),
+            &w.pending,
+            &w.self_writes,
+            &w.writing,
+            &w.dead,
+        );
+        assert_eq!(
+            w.pending_len(),
+            0,
+            "late duplicate of known content queued a second prompt"
+        );
+
+        // Sentinel: new external content still queues.
+        std::fs::write(&file, "DELAY : 9\n").unwrap();
+        let pending = wait_pending(&w, Duration::from_secs(5));
+        assert!(!pending.is_empty(), "new external change missed");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
