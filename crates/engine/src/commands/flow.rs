@@ -26,6 +26,58 @@ pub(crate) fn matching_endrepeat(ctx: &CommandContext, repeat_index: usize) -> O
     None
 }
 
+/// Active repeaters whose matching ENDREPEAT sits before
+/// `end_exclusive`, computed in ONE stack scan over the command range
+/// instead of one depth-counted scan per repeater. The per-repeater
+/// version is quadratic in the nesting depth (each scan re-locks every
+/// command between the REPEAT and its ENDREPEAT), and it all runs
+/// inside a single `process()` call, so the playback stop flag —
+/// checked between commands — cannot interrupt it: a macro nesting
+/// REPEAT a few ten-thousand deep and then jumping out (GOTO, EXIT
+/// LOOP, an IF/ELSE skip crossing the loops) hung for minutes with
+/// stop unresponsive. Parenthesis matching makes the one pass exact:
+/// an ENDREPEAT closes the innermost still-open REPEAT, which is the
+/// same row the depth-counted scan from that REPEAT finds. The scan
+/// only covers `[outermost active REPEAT, end_exclusive)`, so a jump
+/// inside a loop still only probes up to its target.
+fn repeaters_matched_before(
+    ctx: &CommandContext,
+    end_exclusive: usize,
+) -> std::collections::HashSet<usize> {
+    let wanted: std::collections::HashSet<usize> =
+        ctx.repeaters.iter().map(|r| r.command_index).collect();
+    let mut matched = std::collections::HashSet::new();
+    let Some(&start) = wanted.iter().min() else {
+        return matched;
+    };
+    let end = end_exclusive.min(ctx.commands.len());
+    if start >= end {
+        return matched;
+    }
+    let mut open: Vec<usize> = Vec::new();
+    for i in start..end {
+        // Active repeaters always point at their REPEAT row; push it
+        // as an opener without probing (the row may be the executing
+        // command itself, whose kind is served from the cache anyway).
+        if wanted.contains(&i) {
+            open.push(i);
+            continue;
+        }
+        match ctx.command_kind(i) {
+            Some(CommandKind::Repeat) => open.push(i),
+            Some(CommandKind::EndRepeat) => {
+                if let Some(repeat) = open.pop() {
+                    if wanted.contains(&repeat) {
+                        matched.insert(repeat);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    matched
+}
+
 /// Pop every active repeater whose loop the jump to `target` leaves:
 /// its matching ENDREPEAT sits at or before the landing index, so
 /// execution resumes outside that loop (crossing IF/REPEAT structure —
@@ -35,15 +87,13 @@ pub(crate) fn matching_endrepeat(ctx: &CommandContext, repeat_index: usize) -> O
 /// An unterminated REPEAT runs to the end of the list, so a forward
 /// skip stays inside it and its entry is kept.
 fn pop_repeaters_crossed_by_skip(ctx: &mut CommandContext, target: usize) {
-    let mut i = 0;
-    while i < ctx.repeaters.len() {
-        let crossed = matching_endrepeat(ctx, ctx.repeaters[i].command_index)
-            .is_some_and(|end| end <= target);
-        if crossed {
-            ctx.repeaters.remove(i);
-        } else {
-            i += 1;
-        }
+    if ctx.repeaters.is_empty() {
+        return;
+    }
+    let crossed = repeaters_matched_before(ctx, target.saturating_add(1));
+    if !crossed.is_empty() {
+        ctx.repeaters
+            .retain(|r| !crossed.contains(&r.command_index));
     }
 }
 
@@ -206,10 +256,9 @@ pub struct GotoCommand {
 impl MacroCommand for GotoCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         let command_index = ctx.label_index(&self.label_name)?;
-        while let Some(repeat) = ctx.repeaters.last() {
+        if !ctx.repeaters.is_empty() {
             // The boundary of an active loop is its MATCHING
-            // EndRepeatCommand (depth-counted from the REPEAT, like the
-            // EXIT LOOP scan) — not any later loop's ENDREPEAT, which
+            // EndRepeatCommand — not any later loop's ENDREPEAT, which
             // would make a target between two loops look "inside" the
             // first one. A REPEAT with no matching ENDREPEAT runs to
             // the end of the list, so a forward target is still inside
@@ -221,48 +270,39 @@ impl MacroCommand for GotoCommand {
             // without bound and leaving stale entries for a later
             // ENDREPEAT to iterate.
             //
-            // The scan only has to run up to the target, never past
-            // it: a target before the REPEAT is outside with no scan
-            // at all, and for a forward target the matching ENDREPEAT
-            // is either strictly before it (outside) or at/after it
-            // or absent (inside) — scanning on to the ENDREPEAT would
-            // lock every command in between for nothing. That made a
-            // GOTO in a tight loop over a large REPEAT body (the
-            // common LABEL-above-the-loop pattern) pay a full
-            // body-length lock-and-probe pass per jump.
-            let inside = if command_index < repeat.command_index {
-                false
-            } else {
-                let mut depth = 0usize;
-                let mut inside = true;
-                for i in (repeat.command_index + 1)..command_index {
-                    match ctx.command_kind(i) {
-                        Some(CommandKind::Repeat) => depth += 1,
-                        Some(CommandKind::EndRepeat) => {
-                            if depth == 0 {
-                                inside = false;
-                                break;
-                            }
-                            depth -= 1;
-                        }
-                        _ => {}
-                    }
-                }
-                inside
+            // A loop is left exactly when the target sits before its
+            // REPEAT or its matching ENDREPEAT sits strictly before
+            // the target. Both are decided by one stack scan up to
+            // the target (`repeaters_matched_before`) instead of a
+            // depth-counted scan per popped loop, which was quadratic
+            // in the nesting depth inside this single call — stop,
+            // checked between commands, could not interrupt it.
+            let matched_before = repeaters_matched_before(ctx, command_index);
+            let leaves = |repeat_index: usize| {
+                command_index < repeat_index || matched_before.contains(&repeat_index)
             };
-            if inside {
-                break;
+            // Pop innermost-first until a loop containing the target:
+            // popping a loop also removes every sibling entry pushed
+            // for the SAME REPEAT (one shared loop; a surviving
+            // sibling would be stale for `IF ITERATION` / a stray
+            // ENDREPEAT and would shield outer loops from this pop).
+            // Siblings need not be contiguous, so collect the popped
+            // indices first and retain once at the end.
+            let mut popped: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            let mut top = ctx.repeaters.len();
+            while top > 0 {
+                top -= 1;
+                let repeat_index = ctx.repeaters[top].command_index;
+                if popped.contains(&repeat_index) {
+                    continue;
+                }
+                if !leaves(repeat_index) {
+                    break;
+                }
+                popped.insert(repeat_index);
             }
-            // Pop the repeater — and every sibling entry pushed for
-            // the SAME REPEAT: they are one shared loop, and the jump
-            // leaves it entirely, so a surviving sibling would be a
-            // stale entry for `IF ITERATION` / a stray ENDREPEAT to
-            // observe (and would shield every outer loop below it
-            // from this same pop loop). Then keep checking the next
-            // distinct loop outwards.
-            if let Some(popped) = ctx.repeaters.pop() {
-                ctx.repeaters
-                    .retain(|r| r.command_index != popped.command_index);
+            if !popped.is_empty() {
+                ctx.repeaters.retain(|r| !popped.contains(&r.command_index));
             }
         }
         Some(command_index)
@@ -918,6 +958,89 @@ mod tests {
         assert_eq!(c.process(&mut cx), Some(1));
         assert_eq!(repeaters.len(), 1);
         assert_eq!(probes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn deeply_nested_repeat_jump_out_probes_linearly() {
+        // Regression: popping crossed repeaters used to run one
+        // depth-counted scan per active loop, all inside a single
+        // process() call — quadratic in the nesting depth with the
+        // stop flag (checked between commands) unable to interrupt.
+        // The one-pass matching must probe each command O(1) times.
+        const DEPTH: usize = 512;
+        let host = MockHost;
+        let settings = Settings::default();
+
+        // REPEAT xDEPTH, GOTO@DEPTH, ENDREPEAT xDEPTH, LABEL out:
+        // jumping past every loop pops all DEPTH repeaters.
+        let probes = Arc::new(AtomicUsize::new(0));
+        let mut commands: Vec<SharedCommand> = (0..DEPTH)
+            .map(|_| counting_cmd(CommandKind::Repeat, &probes))
+            .collect();
+        commands.push(counting_cmd(CommandKind::Other, &probes));
+        commands.extend((0..DEPTH).map(|_| counting_cmd(CommandKind::EndRepeat, &probes)));
+        commands.push(counting_cmd(CommandKind::Label, &probes));
+        let out = commands.len() - 1;
+        let labels = HashMap::from([("out".to_string(), out)]);
+        let mut repeaters: Vec<RepeatState> = (0..DEPTH).map(|i| RepeatState::new(i, 3)).collect();
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
+        let mut c = GotoCommand {
+            label_name: "out".into(),
+        };
+        let mut cx = ctx(
+            DEPTH,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(c.process(&mut cx), Some(out));
+        assert!(repeaters.is_empty());
+        assert!(
+            probes.load(Ordering::Relaxed) <= 2 * commands.len(),
+            "probes {} for {} commands",
+            probes.load(Ordering::Relaxed),
+            commands.len()
+        );
+
+        // REPEAT xDEPTH, EXIT LOOP@DEPTH, ENDREPEAT xDEPTH: exits
+        // only the innermost loop, also with linear probing.
+        let probes = Arc::new(AtomicUsize::new(0));
+        let mut commands: Vec<SharedCommand> = (0..DEPTH)
+            .map(|_| counting_cmd(CommandKind::Repeat, &probes))
+            .collect();
+        commands.push(counting_cmd(CommandKind::Other, &probes));
+        commands.extend((0..DEPTH).map(|_| counting_cmd(CommandKind::EndRepeat, &probes)));
+        let labels = HashMap::new();
+        let mut repeaters: Vec<RepeatState> = (0..DEPTH).map(|i| RepeatState::new(i, 3)).collect();
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
+        let mut c = ExitLoopCommand;
+        let mut cx = ctx(
+            DEPTH,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(c.process(&mut cx), Some(DEPTH + 1));
+        assert_eq!(repeaters.len(), DEPTH - 1);
+        assert_eq!(repeaters.last().unwrap().command_index, DEPTH - 2);
+        assert!(
+            probes.load(Ordering::Relaxed) <= 2 * commands.len(),
+            "probes {} for {} commands",
+            probes.load(Ordering::Relaxed),
+            commands.len()
+        );
     }
 
     #[test]
