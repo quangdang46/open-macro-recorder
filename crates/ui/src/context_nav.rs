@@ -176,7 +176,9 @@ fn open_sub1(s: &mut ContextNavState, ctx: &ContextNavCtx) {
     let Some(row) = get(ctx.top, s.sel_top) else {
         return;
     };
-    if !row.popup || row.sub_first < 0 {
+    // the desktop UI: a disabled ToolStripMenuItem never expands its
+    // dropdown (same guard as menu_nav/popup_nav).
+    if !row.selectable || !row.popup || row.sub_first < 0 {
         return;
     }
     s.sub1 = s.sel_top;
@@ -190,7 +192,7 @@ fn open_sub2(s: &mut ContextNavState, ctx: &ContextNavCtx) {
     let Some(row) = get(ctx.sub, s.sel_sub) else {
         return;
     };
-    if !row.popup || row.sub_first < 0 {
+    if !row.selectable || !row.popup || row.sub_first < 0 {
         return;
     }
     s.sub2 = s.sel_sub;
@@ -204,7 +206,7 @@ fn enter_row(s: &mut ContextNavState, ctx: &ContextNavCtx, lvl: Level) -> Option
         Level::Top => {
             let row = get(ctx.top, s.sel_top);
             match row {
-                Some(r) if r.popup && r.sub_first >= 0 => {
+                Some(r) if r.selectable && r.popup && r.sub_first >= 0 => {
                     open_sub1(s, ctx);
                     None
                 }
@@ -215,7 +217,7 @@ fn enter_row(s: &mut ContextNavState, ctx: &ContextNavCtx, lvl: Level) -> Option
         Level::Sub => {
             let row = get(ctx.sub, s.sel_sub);
             match row {
-                Some(r) if r.popup && r.sub_first >= 0 => {
+                Some(r) if r.selectable && r.popup && r.sub_first >= 0 => {
                     open_sub2(s, ctx);
                     None
                 }
@@ -276,7 +278,7 @@ fn right_key(s: &mut ContextNavState, ctx: &ContextNavCtx, lvl: Level) {
         Level::Top => {
             let row = get(ctx.top, s.sel_top);
             if let Some(r) = row {
-                if r.popup && r.sub_first >= 0 {
+                if r.selectable && r.popup && r.sub_first >= 0 {
                     open_sub1(s, ctx);
                 }
             }
@@ -284,7 +286,7 @@ fn right_key(s: &mut ContextNavState, ctx: &ContextNavCtx, lvl: Level) {
         Level::Sub => {
             let row = get(ctx.sub, s.sel_sub);
             if let Some(r) = row {
-                if r.popup && r.sub_first >= 0 {
+                if r.selectable && r.popup && r.sub_first >= 0 {
                     open_sub2(s, ctx);
                 }
             }
@@ -903,6 +905,45 @@ mod tests {
         let res = nav_key(&st_fixed, NavKey::Enter, &c);
         assert_eq!(res.activate.as_deref(), Some("b"));
         assert!(res.dismiss);
+    }
+
+    #[test]
+    fn disabled_popup_row_never_opens_submenu() {
+        // Mirror menu_nav/popup_nav: a disabled popup row must not
+        // expand on Enter/Right even if a stale selection lands on it
+        // (the desktop UI disabled ToolStripMenuItem never expands).
+        let t = vec![
+            row(true, false, -1, "a"),
+            row(false, true, 0, ""), // disabled Insert-style popup row
+            row(true, false, -1, "c"),
+        ];
+        let s = sub();
+        let l = leaf();
+        let c = ctx(&t, &s, &l);
+        let st = ContextNavState {
+            sel_top: 1,
+            ..Default::default()
+        };
+        let res = nav_key(&st, NavKey::Enter, &c);
+        assert!(res.activate.is_none());
+        assert!(!res.dismiss);
+        assert_eq!(res.state.sub1, -1);
+        let res = nav_key(&st, NavKey::Right, &c);
+        assert_eq!(res.state.sub1, -1);
+        // Same guard one level down: disabled sub popup row.
+        let t2 = top();
+        let s2 = vec![row(true, false, -1, "m0"), row(false, true, 1, "")];
+        let st2 = ContextNavState {
+            sel_top: 2,
+            sel_sub: 1,
+            sub1: 2,
+            ..Default::default()
+        };
+        let c2 = ctx(&t2, &s2, &l);
+        let res = nav_key(&st2, NavKey::Enter, &c2);
+        assert_eq!(res.state.sub2, -1);
+        let res = nav_key(&st2, NavKey::Right, &c2);
+        assert_eq!(res.state.sub2, -1);
     }
 
     #[test]
