@@ -3169,15 +3169,24 @@ mod tests {
     fn type_text_rejects_unrepresentable_spellings() {
         // TYPE TEXT is an escaped last field: " : " and line breaks
         // round-trip, but a trailing " :" is stripped by the loader
-        // ("foo :" -> "foo", ":" drops the row), and literal
-        // " :: " / "{#crlf#}" are read back as " : " / a line break.
+        // ("foo :" -> "foo", ":" drops the row), literal
+        // " :: " / "{#crlf#}" are read back as " : " / a line break,
+        // and the overlapping " : : " escapes to a field that still
+        // contains a separator, so it re-splits and truncates.
         // The dialog must refuse those instead of letting save
         // silently corrupt the typed text; the command stays
         // untouched on every reject.
         let cmd = shared(TypeTextCommand {
             text: "orig".into(),
         });
-        for bad in ["foo :", ":", "a :: b", "line1{#crlf#}line2", "{#crlf#}"] {
+        for bad in [
+            "foo :",
+            ":",
+            "a :: b",
+            "a : : b",
+            "line1{#crlf#}line2",
+            "{#crlf#}",
+        ] {
             assert!(
                 matches!(
                     TypeTextDraft {
@@ -3200,6 +3209,7 @@ mod tests {
         // and astral-plane emoji.
         for ok in [
             "a : b",
+            "a : :: b",
             "foo : ",
             "a ::",
             ":: b",
