@@ -1819,8 +1819,33 @@ impl Inner {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .pop_front();
-            let Some((_ghost_row, entry)) = next else {
+            let Some((ghost_row, entry)) = next else {
                 break;
+            };
+            // The press was queued as a snapshot, but the ghost may
+            // have been disabled (or deleted — `remove_ghost` purges
+            // its queue entries, so this is belt-and-braces) or edited
+            // while it waited: unchecking the ghost row is the user's
+            // "stop this chord firing" gesture, so a press queued
+            // before it must not replay a now-disabled macro when its
+            // turn comes. Re-resolve against the live ghost and play
+            // its CURRENT entry (path edits included), skipping the
+            // press entirely when the ghost is gone or disabled.
+            let entry = match ghost_row {
+                Some(row) => {
+                    let current = self
+                        .ghosts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .find(|g| g.ghost_row == Some(row))
+                        .map(|g| g.entry.clone());
+                    match current {
+                        Some(e) if e.enabled => e,
+                        _ => continue,
+                    }
+                }
+                None => entry,
             };
             if self.replay(usize::MAX, &entry) {
                 break;
@@ -2858,6 +2883,47 @@ mod tests {
         assert!(host.press_registered_hotkey(0x58));
         assert!(rt.is_playing());
         wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A ghost-chord press queued during playback must not replay
+    /// after the user unchecks the ghost row while it waits: the
+    /// queue holds a press-time snapshot, and `playback_finished`'s
+    /// drain used to replay it unconditionally — disabling the
+    /// orphan (the "stop this chord firing" gesture) had no effect
+    /// on the already-queued press, so the macro ran anyway when
+    /// the current run finished.
+    #[test]
+    fn queued_ghost_press_dropped_when_ghost_disabled_before_drain() {
+        let dir = std::env::temp_dir().join(format!("launcher-gqueue-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.mcr");
+        std::fs::write(&a, "DELAY : 800\n").unwrap();
+        let b = dir.join("b.mcr");
+        std::fs::write(&b, "DELAY : 3000\n").unwrap();
+
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, &a.to_string_lossy(), true),
+            entry(0x59, 0, &b.to_string_lossy(), true),
+        ]);
+        rt.register_all();
+        // Entry 1 becomes an armed ghost; entry 0 stays live.
+        assert!(rt.remove_entry_remap(1, Some(GHOST_ROW_ID_BASE)).is_some());
+
+        assert!(rt.replay_index(0));
+        assert!(rt.is_playing());
+        // Ghost chord pressed mid-playback queues (single engine).
+        assert!(host.press_registered_hotkey(0x59));
+        // User unchecks the ghost row before run A finishes.
+        rt.set_ghost_enabled(GHOST_ROW_ID_BASE, false);
+
+        wait_until_stopped(&rt);
+        assert!(!rt.is_playing(), "queued ghost press replayed after disable");
+        assert_eq!(
+            rt.playback_run_id(),
+            1,
+            "disabled ghost's queued press started a second run"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
