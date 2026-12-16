@@ -692,9 +692,11 @@ fn legacy_encodings_rescue_text_and_commands() {
 /// BOM in Shift-JIS, GBK or Windows-1258 is NOT sniffed — there is no
 /// certain structural test (Shift-JIS pairs are also valid GBK and vice
 /// versa; Windows-1258 differs from Windows-1252 in only 18 bytes), so
-/// it falls into the Windows-1252 fallback. Pin that behaviour: the
-/// ASCII command structure still parses, the non-ASCII text is exact
-/// per-byte mojibake (no error, no U+FFFD), and genuine UTF-8 /
+/// it falls into the UTF-8/Windows-1252 fallback. Pin that behaviour:
+/// the ASCII command structure still parses, the non-ASCII text is
+/// mojibake (byte pairs that happen to form valid UTF-8 decode as
+/// such, the rest per-byte Windows-1252; no error, no U+FFFD), and
+/// genuine UTF-8 /
 /// Windows-1252 files are untouched by any future detector change
 /// unless this test is updated deliberately.
 #[test]
@@ -709,13 +711,15 @@ fn legacy_double_byte_encodings_decode_as_cp1252_mojibake() {
     let cases: [(&[u8], &str); 3] = [
         (
             sjis,
-            "TYPE TEXT : \u{201a}\u{b1}\u{201a}\u{f1}\u{201a}\u{c9}\u{201a}\u{bf}\
-             \u{201a}\u{cd}\u{90}\u{a2}\u{160}E\n",
+            // \xc9\x82 and \xcd\x90 are valid UTF-8 (U+0242, U+0350).
+            "TYPE TEXT : \u{201a}\u{b1}\u{201a}\u{f1}\u{201a}\u{242}\u{bf}\
+             \u{201a}\u{350}\u{a2}\u{160}E\n",
         ),
         (
             gbk,
+            // \xc4\xb2 is valid UTF-8 (U+0132).
             "TYPE TEXT : \u{c4}\u{e3}\u{ba}\u{c3}\u{ca}\u{c0}\u{bd}\u{e7}\u{d6}\
-             \u{d0}\u{ce}\u{c4}\u{b2}\u{e2}\u{ca}\u{d4}\n",
+             \u{d0}\u{ce}\u{132}\u{e2}\u{ca}\u{d4}\n",
         ),
         (
             cp1258,

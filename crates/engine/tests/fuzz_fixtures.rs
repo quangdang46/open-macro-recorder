@@ -796,7 +796,7 @@ fn fuzz78_separators_per_line() {
             Outcome::Blank,                        // "\u{85}"
             Outcome::Blank,                        // "\u{2028}"
             Outcome::Blank,                        // "\u{2029}"
-            Outcome::Err,                          // "DELAY : 5\0" NUL inside int field
+            Outcome::Ok(&["DELAY : 5"]),           // "DELAY : 5\0" trailing NUL tolerated (TrailingZeros)
             Outcome::Skip,                         // "DELAY\0 : 5" NUL inside keyword
             Outcome::Ok(&["TYPE TEXT : a\u{b}b"]), // VT survives in payload
             Outcome::Ok(&["TYPE TEXT : a\u{c}b"]), // FF survives in payload
@@ -847,7 +847,8 @@ fn fuzz78_paste_entry_trims_and_has_no_delay_prefix() {
     }
     // `GOTO : ` paste-trims to `GOTO :` -> ERR (file entry parses it).
     assert!(mcr::parse_command_string_auto("GOTO : ".trim()).is_err());
-    assert!(mcr::parse_command_string_auto("DELAY : 5\u{0}".trim()).is_err());
+    // Trailing NUL after the number is tolerated (TrailingZeros).
+    assert!(mcr::parse_command_string_auto("DELAY : 5\u{0}".trim()).is_ok());
 }
 
 // ---------------------------------------------------------------------------

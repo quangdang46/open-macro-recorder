@@ -185,9 +185,10 @@ fn raw_field_separator_loss_is_format_inherent() {
     assert_eq!(cmd.lock().unwrap().to_line(), "DELETE FILE : a :: b.txt");
     let cmd = parse_one("TYPE DATE : a :: b");
     assert_eq!(plain_text(&cmd), "a :: b");
-    // Extra trailing fields are ignored, not joined into the value.
+    // TYPE DATE re-joins its tail (a format may contain " : ");
+    // other commands ignore extra trailing fields.
     let cmd = parse_one("TYPE DATE : MM/dd/yyyy : extra-field-ignored");
-    assert_eq!(plain_text(&cmd), "MM/dd/yyyy");
+    assert_eq!(plain_text(&cmd), "MM/dd/yyyy : extra-field-ignored");
     let cmd = parse_one("GOTO : target : extra1 : extra2");
     assert_eq!(cmd.lock().unwrap().to_line(), "GOTO : target");
     // A raw trailing value containing " : " truncates at the

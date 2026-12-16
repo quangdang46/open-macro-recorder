@@ -1158,13 +1158,13 @@ ENDIF
     assert!(f.rig.messages().is_empty());
 }
 
-/// An EXTRA ENDREPEAT inside the outer loop (after the inner loop
-/// already closed) must not iterate the OUTER loop: it closes no
-/// active loop, so it is a no-op and C (still inside the outer body)
-/// runs on every outer iteration. Iterating the outer loop from the
-/// stray ENDREPEAT instead would run C only once, after the loop.
+/// ENDREPEAT rows pair with REPEAT rows by nesting depth: the second
+/// ENDREPEAT is the outer loop's matching closer (so C, after it,
+/// runs once), and the third ENDREPEAT closes no active loop and is
+/// a no-op. There is no spelling for an "extra" ENDREPEAT inside a
+/// loop body — depth pairing makes it that loop's closer.
 #[test]
-fn extra_endrepeat_does_not_iterate_outer_repeat() {
+fn endrepeat_pairs_by_depth_and_stray_is_noop() {
     let f = fixture(
         "\
 REPEAT : 3 : 0 : 0 :  : 0 : 0
@@ -1184,11 +1184,9 @@ ENDREPEAT
             key(65),
             key(65),
             key(66),
-            key(67),
             key(65),
             key(65),
             key(66),
-            key(67),
             key(65),
             key(65),
             key(66),

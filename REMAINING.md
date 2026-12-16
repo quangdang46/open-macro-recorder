@@ -4,22 +4,24 @@ Paused 2026-12-14, resumed 2026-12-15 (Asia/Saigon) at the maintainer's
 request. Work from this file; nothing here is claimed done until it is
 verified on the target platform.
 
-## Snapshot (2026-12-16)
+## Snapshot (2026-12-17)
 
 - Whole-repo user-facing audit batches have been landing continuously
   since the resume: commands, dialogs/flows, CLI/scheduler/compile,
   settings, platform backends, accessibility, tray, high-contrast
   palettes, UI scaling, and packaging (below).
-- Recent verified counts on this VM: engine lib 881 passed (2 known
-  flaky C# stub tests pass when rerun), ui lib 594/0, app lib 158/0,
-  ui binaries 28/0, scheduler 70/0. `cargo check --workspace
-  --all-targets` passes for the host, `x86_64-pc-windows-gnu`, and
-  `aarch64-apple-darwin`. That is VM evidence only — not a claim that
-  every platform is 100%.
-- Several late audit slices merged with regression tests written but
-  their filtered cargo runs still queued behind the single-cargo lock
-  on this VM; treat those areas as code-complete, test-pending until
-  the runs land.
+- Verified counts on this VM (2026-12-17, full suites on local main):
+  engine lib 1001/0 (15 ignored) plus all engine integration suites
+  green, ui lib 693/0, ui binaries 29/0, app 193/0 lib + 20/0 bins.
+  Earlier `cargo check --workspace --all-targets` passes for the host,
+  `x86_64-pc-windows-gnu`, and `aarch64-apple-darwin` predate the
+  latest merges. That is VM evidence only — not a claim that every
+  platform is 100%.
+- The merged-slice verify queue has drained on this VM: the full
+  engine/app/ui suites above cover the regression tests that landed
+  test-pending behind the single-cargo lock. Individual
+  "test-pending" notes below now refer only to the real-machine or
+  cross-platform checks named with them.
 
 ## Decisions needed from the maintainer
 
