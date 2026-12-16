@@ -1666,12 +1666,15 @@ fn moveresize_data(rect: Rect) -> [u32; 5] {
 /// values past i32::MAX negative and shrank the rect, and the
 /// edge arithmetic could overflow).
 fn apply_frame_extents(rect: Rect, extents: [u32; 4]) -> Rect {
-    let extent = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
+    // i64 arithmetic: clamping the extent to i32::MAX first would
+    // land one short of i32::MIN on the subtract side.
+    let sub = |edge: i32, v: u32| (edge as i64 - v as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let add = |edge: i32, v: u32| (edge as i64 + v as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
     Rect::new(
-        rect.left.saturating_sub(extent(extents[0])),
-        rect.top.saturating_sub(extent(extents[2])),
-        rect.right.saturating_add(extent(extents[1])),
-        rect.bottom.saturating_add(extent(extents[3])),
+        sub(rect.left, extents[0]),
+        sub(rect.top, extents[2]),
+        add(rect.right, extents[1]),
+        add(rect.bottom, extents[3]),
     )
 }
 

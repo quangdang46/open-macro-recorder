@@ -658,7 +658,7 @@ impl PlaybackStripUi {
 
         // `set_position` before the winit window exists is dropped — the
         // origin is stored and re-applied every tick (launcher pattern).
-        apply_origin(&strip, origin);
+        apply_origin(&strip, placement);
         if !settings.hide_play_wnd {
             install_strip_chrome(strip.as_weak());
 
@@ -668,7 +668,7 @@ impl PlaybackStripUi {
         }
         Some(Self {
             strip,
-            origin,
+            placement,
             pause_tip_suffix,
         })
     }
@@ -694,7 +694,7 @@ impl PlaybackStripUi {
         // Last visibility pushed to the window — the hideplaybox strip
         // starts hidden and only (re-)shows on a state transition.
         let visible = Rc::new(std::cell::Cell::new(state.borrow().visible));
-        let origin = Rc::new(std::cell::Cell::new(self.origin));
+        let origin = Rc::new(std::cell::Cell::new(self.placement));
         let pause_tip_suffix = self.pause_tip_suffix.clone();
         let engine_for_tick = Arc::clone(engine);
         // Prompt channel -> modal dialogs on this same event loop. The
@@ -784,7 +784,7 @@ impl PlaybackStripUi {
 
         // The window may have been realised between `show()` and here —
         // re-apply the real origin once before entering the loop.
-        apply_origin(&self.strip, self.origin);
+        apply_origin(&self.strip, self.placement);
 
         // hideplaybox=1: the strip starts hidden, so no shown window
         // holds the Slint keepalive — the loop would quit when the

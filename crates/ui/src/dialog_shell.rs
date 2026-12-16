@@ -4930,8 +4930,11 @@ pub fn service_playback_ui_request(req: UiRequest) {
             });
         }
         UiRequest::RunOnUiThread(action) => run_ui_action(action),
-        // Recorder-only request — the launcher has no command list.
-        UiRequest::ConfirmRecordOverwrite | UiRequest::StepPlayback => {}
+        // Recorder-only requests — the launcher has no command list
+        // and never spawns a restart/bind-hotkeys handoff helper.
+        UiRequest::ConfirmRecordOverwrite
+        | UiRequest::StepPlayback
+        | UiRequest::HandoffFinished { .. } => {}
         // The recorder applies WAIT FOR USER strip state inside the host
         // callback; this variant is launcher-only.
         UiRequest::PlaybackWaitUser { .. } => {}
