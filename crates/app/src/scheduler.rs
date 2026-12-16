@@ -1415,6 +1415,16 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
 /// break out of the script. The script itself contains no double
 /// quotes, so the default [`CommandRunner::run_argv`] naive quoting
 /// round-trips it unchanged for runners without a status channel.
+///
+/// The surviving crontab is piped through `awk '{print}'` before the
+/// block is appended: a crontab whose last line has no trailing
+/// newline (hand-installed via `printf ... | crontab -`, an editor
+/// with no-eol set) would otherwise glue the `# openrecorder-begin`
+/// line onto the user's last job — corrupting that job's command,
+/// and the next upsert/remove range-delete would then delete the
+/// user's line along with the block. `awk` re-emits every record
+/// newline-terminated and adds nothing to an already-terminated
+/// file, so no blank lines accumulate across upserts.
 pub fn cron_upsert_script(
     m: &ScheduledMacro,
     exe: &str,
@@ -1441,7 +1451,7 @@ pub fn cron_upsert_script(
     lines.push(format!("# openrecorder-end: {marker}"));
     let quoted: Vec<String> = lines.iter().map(|l| sh_single_quote(l)).collect();
     Ok(format!(
-        "(crontab -l 2>/dev/null | sed {}; printf '%s\\n' {}) | crontab -",
+        "(crontab -l 2>/dev/null | sed {} | awk '{{print}}'; printf '%s\\n' {}) | crontab -",
         cron_block_delete_exprs(m),
         quoted.join(" ")
     ))
@@ -3674,6 +3684,70 @@ mod tests {
         assert_eq!(text.matches("openrecorder-begin").count(), 1, "{text}");
         assert!(!text.contains("'/tmp/a b.mcr'"), "{text}");
         assert!(text.contains("'/tmp/a_b.mcr'"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cron_upsert_does_not_glue_block_onto_unterminated_last_line() {
+        // A crontab whose last line lacks a trailing newline (e.g.
+        // installed by `printf ... | crontab -`) must survive an
+        // upsert intact: without newline normalisation the begin
+        // marker glued onto the user's last job line, corrupting
+        // its command, and the next upsert/remove range-delete then
+        // deleted the user's job along with the block.
+        let dir = tmpdir("cron_noeol");
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let cron_file = dir.join("crontab.txt");
+        let stub = bin.join("crontab");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = \"-l\" ]; then cat \"$CRON_FILE\" 2>/dev/null || exit 1; else cat > \"$CRON_FILE.tmp\" && mv \"$CRON_FILE.tmp\" \"$CRON_FILE\"; fi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let run_script = |script: &str| {
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let status = std::process::Command::new("sh")
+                .args(["-c", script])
+                .env("PATH", path)
+                .env("CRON_FILE", &cron_file)
+                .status()
+                .unwrap();
+            assert!(status.success(), "script failed: {script}");
+            fs::read_to_string(&cron_file).unwrap_or_default()
+        };
+
+        // No trailing newline after the user's only job.
+        fs::write(&cron_file, "0 0 * * * /bin/true").unwrap();
+        let m = entry(Frequency::Daily);
+        let text =
+            run_script(&cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).unwrap());
+        assert!(
+            text.starts_with("0 0 * * * /bin/true\n# openrecorder-begin: "),
+            "user line must stay intact on its own line: {text:?}"
+        );
+        assert_eq!(text.matches("openrecorder-begin").count(), 1, "{text}");
+
+        // Re-upsert (heal path) and remove must both leave the
+        // user's job in place — the range delete may only eat the
+        // marker block.
+        let text =
+            run_script(&cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).unwrap());
+        assert!(text.contains("0 0 * * * /bin/true\n"), "{text:?}");
+        assert_eq!(text.matches("openrecorder-begin").count(), 1, "{text}");
+        let text = run_script(&cron_remove_script(&m));
+        assert_eq!(text, "0 0 * * * /bin/true\n", "{text:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
