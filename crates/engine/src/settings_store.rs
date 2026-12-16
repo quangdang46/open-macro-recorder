@@ -43,7 +43,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -1166,7 +1166,7 @@ fn check_space_for_in_place(
     if new_len.saturating_sub(old_len) > available {
         return Err(io::Error::new(
             io::ErrorKind::StorageFull,
-            "not enough free space to rewrite the file in place;              the existing file was left unchanged",
+            "not enough free space to rewrite the file in place; the existing file was left unchanged",
         ));
     }
     Ok(())
@@ -1177,35 +1177,229 @@ fn ensure_space_for_in_place(path: &Path, old_len: u64, new_len: Option<u64>) ->
     check_space_for_in_place(available_space(path), old_len, new_len)
 }
 
-/// Overwrite `path` in place with `bytes` without truncating first:
-/// write over the old content, then `set_len` to the exact size and
-/// sync. Truncate-then-write (the old `fs::write` fallback) frees
-/// the old blocks and reallocates, so ENOSPC could strike even when
-/// the new content is smaller; overwriting reuses the existing
+/// Largest existing file the in-place writers snapshot into memory
+/// for error rollback (see [`write_bytes_in_place`]). Settings,
+/// macros and the other stores are far below this; a COPY FILE
+/// destination above it relies on the space preflight plus the
+/// growth-first write order alone.
+const IN_PLACE_BACKUP_CAP: u64 = 32 * 1024 * 1024;
+
+/// Best-effort snapshot of the current content of `path` for
+/// rollback. `None` when the file is empty, above
+/// [`IN_PLACE_BACKUP_CAP`], unreadable (a write-only destination
+/// must still be writable in place, as a truncating writer would),
+/// or changed size while being read (the snapshot would not be a
+/// faithful copy of either version).
+fn read_in_place_backup(path: &Path, old_len: u64) -> Option<Vec<u8>> {
+    if old_len == 0 || old_len > IN_PLACE_BACKUP_CAP {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(old_len as usize).ok()?;
+    file.read_to_end(&mut buf).ok()?;
+    (buf.len() as u64 == old_len).then_some(buf)
+}
+
+/// Undo a failed in-place overwrite as far as possible: rewrite the
+/// snapshot (when one was taken) and restore the original length.
+/// With no snapshot this only truncates growth back off, which is
+/// enough when the failure happened while writing the growth tail
+/// and the old prefix was never touched. Best-effort throughout —
+/// the caller returns the original error either way.
+fn rollback_in_place(file: &mut fs::File, backup: Option<&[u8]>, old_len: u64) {
+    if let Some(backup) = backup {
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = file.write_all(backup);
+    }
+    let current_len = file.metadata().map(|md| md.len()).unwrap_or(old_len);
+    if backup.is_some() || current_len > old_len {
+        let _ = file.set_len(old_len);
+    }
+    let _ = file.sync_all();
+}
+
+/// Overwrite `path` in place with `bytes` without truncating first.
+/// Truncate-then-write (the old `fs::write` fallback) frees the old
+/// blocks and reallocates, so ENOSPC could strike even when the
+/// new content is smaller; overwriting reuses the existing
 /// allocation, and the space preflight covers the growth case.
 /// Permissions/inode/xattrs are preserved by construction.
+///
+/// The preflight is only a check, not a reservation: another writer
+/// can fill the disk (or a quota, or copy-on-write/sparse-hole
+/// allocation) between it and the write, so a mid-write ENOSPC used
+/// to leave a torn mix of new prefix and old tail where the intact
+/// original was. Two cheap guards narrow that window:
+///
+/// - growth is written FIRST, past the old end, and synced before
+///   the old prefix is touched — if the new blocks cannot be had,
+///   the write fails with the old content still whole and the
+///   partial tail is truncated back off;
+/// - the old content (up to [`IN_PLACE_BACKUP_CAP`]) is snapshotted
+///   in memory first, and any later failure rewrites it before
+///   returning the error. The restore writes within the allocation
+///   the file already holds, so it can succeed on the full disk
+///   that defeated the growth.
+///
+/// Residual, documented tradeoff: a crash or power loss mid-write
+/// (no chance to roll back), a destination above the snapshot cap
+/// or unreadable, and a rollback that itself fails can still leave
+/// the file torn — only the tmp+rename path, unavailable exactly
+/// in the read-only-directory / rename-denied / hard-link cases
+/// that land here, is crash-atomic.
 fn write_bytes_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_bytes_in_place_with(path, bytes, &mut |file, chunk| file.write_all(chunk))
+}
+
+/// [`write_bytes_in_place`] with the chunk writer injected, so
+/// tests can fail a write halfway (ENOSPC mid-overwrite) without a
+/// full disk.
+fn write_bytes_in_place_with(
+    path: &Path,
+    bytes: &[u8],
+    write_chunk: &mut dyn FnMut(&mut fs::File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
     let old_len = fs::metadata(path).map(|md| md.len()).unwrap_or(0);
     ensure_space_for_in_place(path, old_len, Some(bytes.len() as u64))?;
     let mut file = fs::OpenOptions::new().write(true).open(path)?;
-    file.write_all(bytes)?;
-    file.set_len(bytes.len() as u64)?;
-    file.sync_all()
+    let old_len = file.metadata().map(|md| md.len()).unwrap_or(old_len);
+    let backup = read_in_place_backup(path, old_len);
+    let new_len = bytes.len() as u64;
+    let prefix = if new_len > old_len {
+        // Growth tail first (see the doc comment): on failure the
+        // old prefix is untouched, so truncating the partial tail
+        // restores the file exactly — no snapshot needed.
+        let tail = &bytes[old_len as usize..];
+        let grown = file
+            .seek(SeekFrom::Start(old_len))
+            .and_then(|_| write_chunk(&mut file, tail))
+            .and_then(|()| file.sync_all());
+        if let Err(e) = grown {
+            rollback_in_place(&mut file, None, old_len);
+            return Err(e);
+        }
+        &bytes[..old_len as usize]
+    } else {
+        bytes
+    };
+    // Sync before the final set_len so a shrink's freed tail is
+    // still there to roll back onto if the write itself fails.
+    let written = file
+        .seek(SeekFrom::Start(0))
+        .and_then(|_| write_chunk(&mut file, prefix))
+        .and_then(|()| file.sync_all())
+        .and_then(|()| file.set_len(new_len))
+        .and_then(|()| file.sync_all());
+    if let Err(e) = written {
+        rollback_in_place(&mut file, backup.as_deref(), old_len);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Copy the `[start, end)` region of `source` onto the same offsets
+/// of `file`, returning the bytes actually copied (fewer when the
+/// source shrank after its length was measured).
+fn copy_file_region(
+    source: &mut fs::File,
+    file: &mut fs::File,
+    start: u64,
+    end: u64,
+) -> io::Result<u64> {
+    source.seek(SeekFrom::Start(start))?;
+    file.seek(SeekFrom::Start(start))?;
+    io::copy(&mut source.by_ref().take(end - start), file)
 }
 
 /// [`write_bytes_in_place`] streaming from `from` (COPY FILE's
-/// in-place fallback). Unlike `fs::copy` this does NOT stamp the
-/// source's permissions onto the destination — a private 0600
+/// in-place fallback), with the same growth-first order and
+/// snapshot rollback: a source that dies mid-copy or an ENOSPC the
+/// preflight could not foresee restores the old destination instead
+/// of leaving a torn prefix. Unlike `fs::copy` this does NOT stamp
+/// the source's permissions onto the destination — a private 0600
 /// destination must not widen to the source's 0644 just because the
 /// tmp+rename path was unavailable.
 fn copy_in_place(from: &Path, to: &Path, new_len: Option<u64>) -> io::Result<()> {
-    let old_len = fs::metadata(to).map(|md| md.len()).unwrap_or(0);
-    ensure_space_for_in_place(to, old_len, new_len)?;
+    copy_in_place_with(from, to, new_len, &mut copy_file_region)
+}
+
+/// [`copy_in_place`] with the region copier injected, so tests can
+/// fail a copy halfway (ENOSPC / dying source) without a full disk.
+fn copy_in_place_with(
+    from: &Path,
+    to: &Path,
+    new_len: Option<u64>,
+    copy_region: &mut dyn FnMut(&mut fs::File, &mut fs::File, u64, u64) -> io::Result<u64>,
+) -> io::Result<()> {
+    // Open the source before touching the destination: a missing or
+    // unreadable source must leave the destination whole.
     let mut source = fs::File::open(from)?;
+    let source_len = source
+        .metadata()
+        .ok()
+        .filter(|md| md.is_file())
+        .map(|md| md.len())
+        .or(new_len);
+    let old_len = fs::metadata(to).map(|md| md.len()).unwrap_or(0);
+    ensure_space_for_in_place(to, old_len, source_len)?;
     let mut file = fs::OpenOptions::new().write(true).open(to)?;
-    let copied = io::copy(&mut source, &mut file)?;
-    file.set_len(copied)?;
-    file.sync_all()
+    let old_len = file.metadata().map(|md| md.len()).unwrap_or(old_len);
+    let backup = read_in_place_backup(to, old_len);
+    let Some(source_len) = source_len else {
+        // Unknown length (non-regular source): plain streaming copy,
+        // still snapshot-rolled-back on failure.
+        let copied = file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| io::copy(&mut source, &mut file))
+            .and_then(|copied| file.set_len(copied).map(|()| copied))
+            .and_then(|_| file.sync_all());
+        if let Err(e) = copied {
+            rollback_in_place(&mut file, backup.as_deref(), old_len);
+            return Err(e);
+        }
+        return Ok(());
+    };
+    let prefix_len = old_len.min(source_len);
+    // Growth tail first, exactly like write_bytes_in_place.
+    let mut tail_copied = 0;
+    if source_len > old_len {
+        let grown = copy_region(&mut source, &mut file, old_len, source_len)
+            .and_then(|copied| file.sync_all().map(|()| copied));
+        match grown {
+            Ok(copied) => tail_copied = copied,
+            Err(e) => {
+                rollback_in_place(&mut file, None, old_len);
+                return Err(e);
+            }
+        }
+    }
+    let written = (|| -> io::Result<()> {
+        let prefix_copied = copy_region(&mut source, &mut file, 0, prefix_len)?;
+        file.sync_all()?;
+        // A source that grew after its length was measured: append
+        // the extra, like the streaming io::copy this replaces.
+        // Skipped when a region came up short (source shrank) — the
+        // measured length no longer describes the source.
+        let mut extra_copied = 0;
+        if prefix_copied == prefix_len && tail_copied == source_len - prefix_len {
+            source.seek(SeekFrom::Start(source_len))?;
+            file.seek(SeekFrom::Start(source_len))?;
+            extra_copied = io::copy(&mut source, &mut file)?;
+        }
+        let total = if prefix_copied < prefix_len {
+            prefix_copied
+        } else {
+            prefix_len + tail_copied + extra_copied
+        };
+        file.set_len(total)?;
+        file.sync_all()
+    })();
+    if let Err(e) = written {
+        rollback_in_place(&mut file, backup.as_deref(), old_len);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Replace `path` itself (never following a symlink AT `path`) with
@@ -1789,10 +1983,13 @@ fn sync_parent_dir(path: &Path) {
 ///   outright. Other tmp failures (full disk, quota) still error:
 ///   degrading those to a truncating write would risk the only copy
 ///   exactly when the disk cannot take the new content. The in-place
-///   fallback itself overwrites without truncating first and
-///   refuses up front when the free space cannot hold the growth,
-///   so a known-full disk leaves the old file intact instead of
-///   tearing it on ENOSPC;
+///   fallback itself overwrites without truncating first, refuses
+///   up front when the free space cannot hold the growth, writes
+///   the growth tail before touching the old prefix, and rolls
+///   back to a snapshot of the old content on a mid-write failure
+///   (see [`write_bytes_in_place`] for the residual crash window),
+///   so a full disk leaves the old file intact instead of tearing
+///   it on ENOSPC;
 /// - an existing non-regular file (FIFO/device/directory) is
 ///   refused instead of renamed over: the rename would silently
 ///   destroy the node, where a truncating writer would have
@@ -1857,8 +2054,9 @@ fn same_existing_file(a: &Path, b: &Path) -> bool {
 /// matching `fs::copy`. Symlinked destinations are followed,
 /// read-only destinations error, and the hard-link / read-only-
 /// directory cases fall back in place exactly like
-/// [`write_file_atomic`]'s in-place fallback (space-preflighted
-/// overwrite, destination permissions kept — not `fs::copy`, which
+/// [`write_file_atomic`]'s in-place fallback (space-preflighted,
+/// growth-first overwrite with snapshot rollback on failure,
+/// destination permissions kept — not `fs::copy`, which
 /// would stamp the source's mode onto the destination). Copying a file onto
 /// itself (same spelling, symlink back to the source, hard link)
 /// is a no-op.
@@ -5159,6 +5357,97 @@ mod tests {
         check_space_for_in_place(Some(0), 100, Some(50)).unwrap();
         check_space_for_in_place(None, 100, Some(u64::MAX)).unwrap();
         check_space_for_in_place(Some(0), 100, None).unwrap();
+    }
+
+    /// A mid-write failure in the in-place fallback (ENOSPC the
+    /// preflight could not foresee — another writer filled the
+    /// disk, a quota, copy-on-write allocation) must restore the
+    /// old content, not leave a torn new-prefix/old-tail mix. The
+    /// growth tail is written before the old prefix is touched, so
+    /// a failure there needs no snapshot; a failure overwriting the
+    /// prefix rolls back to the in-memory snapshot.
+    #[test]
+    fn write_bytes_in_place_rolls_back_on_mid_write_failure() {
+        let dir = temp_file("in-place-rollback")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let path = dir.join("macro.mcr");
+        let old = b"old-content-0123456789";
+        let new = b"new-content-0123456789-and-a-growth-tail";
+        fs::write(&path, old).unwrap();
+
+        // Failure while writing the growth tail (first chunk): the
+        // partial tail is truncated back off, old content whole.
+        let fail_tail = &mut |file: &mut fs::File, chunk: &[u8]| {
+            file.write_all(&chunk[..chunk.len() / 2])?;
+            Err(io::Error::new(io::ErrorKind::StorageFull, "enospc"))
+        };
+        let err = write_bytes_in_place_with(&path, new, fail_tail).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read(&path).unwrap(), old);
+
+        // Failure halfway over the old prefix (second chunk, after
+        // the tail landed): the snapshot restores the old content
+        // and length exactly.
+        let mut calls = 0;
+        let fail_prefix = &mut |file: &mut fs::File, chunk: &[u8]| {
+            calls += 1;
+            if calls == 1 {
+                return file.write_all(chunk);
+            }
+            file.write_all(&chunk[..chunk.len() / 2])?;
+            Err(io::Error::new(io::ErrorKind::StorageFull, "enospc"))
+        };
+        let err = write_bytes_in_place_with(&path, new, fail_prefix).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read(&path).unwrap(), old);
+
+        // And a successful growing overwrite still lands exactly.
+        write_bytes_in_place(&path, new).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), new);
+    }
+
+    /// Same rollback for COPY FILE's in-place fallback: a copy that
+    /// fails halfway (ENOSPC, source dying mid-copy) restores the
+    /// old destination instead of leaving a torn prefix; a
+    /// successful in-place copy lands the source exactly, growing
+    /// and shrinking.
+    #[test]
+    fn copy_in_place_rolls_back_on_mid_copy_failure() {
+        let dir = temp_file("copy-in-place-rollback")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let src = dir.join("src.dat");
+        let dst = dir.join("dst.dat");
+        let old = b"old-destination-content";
+        let new = b"new-source-content-that-is-longer";
+        fs::write(&src, new).unwrap();
+        fs::write(&dst, old).unwrap();
+
+        // Fail the prefix region (start == 0) after scribbling over
+        // part of it; the growth tail region copies for real first.
+        let fail_prefix =
+            &mut |source: &mut fs::File, file: &mut fs::File, start: u64, end: u64| {
+                if start == 0 {
+                    file.seek(SeekFrom::Start(0))?;
+                    file.write_all(b"TORN-TORN-TORN")?;
+                    return Err(io::Error::new(io::ErrorKind::StorageFull, "enospc"));
+                }
+                copy_file_region(source, file, start, end)
+            };
+        let err =
+            copy_in_place_with(&src, &dst, Some(new.len() as u64), fail_prefix).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read(&dst).unwrap(), old);
+
+        // Successful growing copy, then a shrinking one.
+        copy_in_place(&src, &dst, Some(new.len() as u64)).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), new);
+        fs::write(&src, b"tiny").unwrap();
+        copy_in_place(&src, &dst, Some(4)).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"tiny");
     }
 
     /// In-place overwrite replaces content exactly (no stale tail
