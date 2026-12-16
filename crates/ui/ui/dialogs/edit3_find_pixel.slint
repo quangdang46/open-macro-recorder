@@ -70,6 +70,10 @@ export component EditFindPixelForm inherits EditDialogBase {
     // C# KeyUp fires on RELEASE — latch the press so the pick fires once
     // per F2 tap (no auto-repeat), same pattern as ColorPickerForm.
     in-out property <bool> f2-down: false;
+    // tbRGBColor_TextChanged: hand-typed hex refreshes the swatch live
+    // (Rust wires this to the sync_*_swatch_text helper).
+    callback rgb-text-changed();
+    changed rgb-text => { root.rgb-text-changed(); }
 
     // C# TabIndex order (BaseEditForm OK=0, Cancel=1 first): tbRGBColor(0),
     // btnCaptureColor(1), cbSearchIn(2), cbRectangle(3), then grpRect

@@ -49,7 +49,12 @@
 //!   `dialogs_edit1`/`dialogs_edit4`).
 //! - F2 / ColorPickerForm sampling uses `get_pixel_rgb` only (the specified
 //!   `WinApi.GetPixelUintColor` path — no 1x1-capture fallback that
-//!   `screen_match::get_pixel_color` adds for playback).
+//!   `screen_match::get_pixel_color` adds for playback); a failed read
+//!   yields no pick instead of the CLR_INVALID magenta (see
+//!   `sample_cursor_pixel`).
+//! - The RGB swatch follows hand-typed hex live (`tbRGBColor_TextChanged`):
+//!   each form forwards `changed rgb-text` as `rgb-text-changed` and the
+//!   openers wire it to the `sync_*_swatch_text` helpers.
 //! - ImageOverlayForm drag coords are GLOBAL-cursor polled
 //!   (`Host::get_cursor_pos` + `overlay_drag_poll`) to match the specified
 //!   `Cursor.Position` reads — see `overlay_cursor_logical` and
@@ -271,16 +276,20 @@ pub struct CursorPixel {
 /// `WinApi.GetCursorPos` + `WinApi.GetPixelUintColor` +
 /// `Ext.SwitchColorFormatBGRRGB`: `Host.GetPixelRgb` returns `0xRRGGBB`
 /// and the double swap is the identity, so the raw `get_pixel_rgb` value
-/// is used verbatim (unsupported -> 0, like the specified null delegate).
-/// Returns `None` only when the cursor position itself is unavailable.
+/// is used verbatim. Returns `None` when the cursor position is
+/// unavailable OR the pixel itself cannot be read (capture denied /
+/// failed, off-screen): the specified Windows `GetPixel` never fails for an
+/// on-screen cursor, but on the capture-based backends a failed read
+/// used to surface as the `0xFF00FF` CLR_INVALID magenta, so F2 / the
+/// colour picker silently wrote a fake magenta into the macro as if
+/// the user had picked it. No pick is better than a wrong pick — the
+/// callers already treat `None` as "leave the fields alone".
 pub fn sample_cursor_pixel(host: &dyn PlatformHost) -> Option<CursorPixel> {
     let (x, y) = host.get_cursor_pos()?;
     Some(CursorPixel {
         x,
         y,
-        // CLR_INVALID -> SwitchColorFormatBGRRGB -> 0x00FF00FF magenta,
-        // the same sentinel IF PIXEL COLOR EQUALS evaluates against.
-        color: host.get_pixel_rgb(x, y).unwrap_or(0xFF00FF),
+        color: host.get_pixel_rgb(x, y)?,
     })
 }
 
@@ -733,9 +742,9 @@ impl PixelSearchDraft {
         }
     }
 
-    /// Live-edit swatch sync (`tbRGBColor_TextChanged` equivalent) — call
-    /// after programmatic `set_rgb_text`; there is no Slint-side changed
-    /// callback for in-out properties.
+    /// Live-edit swatch sync (`tbRGBColor_TextChanged` equivalent) —
+    /// wired to the form's `rgb-text-changed` callback (typed edits and
+    /// programmatic `set_rgb_text` alike).
     pub fn sync_find_pixel_swatch_text(form: &EditFindPixelForm) {
         let text = form.get_rgb_text().to_string();
         if let Some(color) = rgb_swatch(&text) {
@@ -2293,6 +2302,16 @@ pub fn open_edit_find_pixel(
         });
     }
     {
+        // `tbRGBColor_TextChanged`: hand-typed hex refreshes the
+        // swatch live (the len==6 gate lives in `rgb_swatch`).
+        let weak = form.as_weak();
+        form.on_rgb_text_changed(move || {
+            if let Some(f) = weak.upgrade() {
+                PixelSearchDraft::sync_find_pixel_swatch_text(&f);
+            }
+        });
+    }
+    {
         // `EditFindPixelForm_KeyUp` VK113: sample the pixel under the
         // cursor into the RGB field + swatch (colour only, no X/Y).
         let weak = form.as_weak();
@@ -2487,6 +2506,16 @@ pub fn open_edit_if_pixel_found(
                     crate::dialog_shell::report_dialog_failure("open color picker", &e);
                 }
             })
+        });
+    }
+    {
+        // `tbRGBColor_TextChanged`: hand-typed hex refreshes the
+        // swatch live (the len==6 gate lives in `rgb_swatch`).
+        let weak = form.as_weak();
+        form.on_rgb_text_changed(move || {
+            if let Some(f) = weak.upgrade() {
+                PixelSearchDraft::sync_if_pixel_found_swatch_text(&f);
+            }
         });
     }
     {
@@ -2687,6 +2716,16 @@ pub fn open_edit_if_pixel(
                     crate::dialog_shell::report_dialog_failure("open color picker", &e);
                 }
             })
+        });
+    }
+    {
+        // `tbRGBColor_TextChanged`: hand-typed hex refreshes the
+        // swatch live (the len==6 gate lives in `rgb_swatch`).
+        let weak = form.as_weak();
+        form.on_rgb_text_changed(move || {
+            if let Some(f) = weak.upgrade() {
+                IfPixelColorDraft::sync_swatch_text(&f);
+            }
         });
     }
     {
@@ -3942,6 +3981,23 @@ mod tests {
 
         let empty = MockHost::new();
         assert!(sample_cursor_pixel(&empty).is_none());
+    }
+
+    #[test]
+    fn sample_cursor_pixel_unreadable_pixel_is_no_pick_not_magenta() {
+        // Cursor position known but the pixel read fails (capture
+        // denied/failed on the capture-based backends): no pick, so
+        // F2 / the colour picker leave the fields alone instead of
+        // writing the CLR_INVALID magenta FF00FF into the macro.
+        let mut host = MockHost::new();
+        host.set_cursor_pos(7, 8);
+        host.pixel_rgb = None;
+        assert!(sample_cursor_pixel(&host).is_none());
+
+        // A genuinely magenta pixel still picks as FF00FF.
+        host.pixel_rgb = Some(0xFF00FF);
+        let p = sample_cursor_pixel(&host).unwrap();
+        assert_eq!((p.x, p.y, p.color), (7, 8, 0xFF00FF));
     }
 
     // -- eval_condition (btnTest) --------------------------------------------
