@@ -15,8 +15,15 @@
 //! execution is not supported in this build. Nothing here changes the
 //! file format — `.mcr` content still round-trips byte-for-byte.
 //!
-//! Target framework selection: `dotnet --list-runtimes` is probed and
-//! the newest installed runtime wins. If a `Microsoft.WindowsDesktop.App`
+//! Target framework selection: `dotnet --list-runtimes` and
+//! `dotnet --list-sdks` are probed. The newest installed runtime wins,
+//! capped at the newest SDK version — an SDK cannot build a target
+//! newer than itself (`NETSDK1045`), and a runtime-only install
+//! cannot build at all, which is reported as a missing SDK rather
+//! than as a compile error in the user's code. When the cap puts
+//! the target below every installed runtime of that framework, the
+//! run enables `DOTNET_ROLL_FORWARD=LatestMajor` so the newer
+//! runtime executes it. If a `Microsoft.WindowsDesktop.App`
 //! runtime is present the project targets `net<M>.0-windows` with
 //! `UseWindowsForms` so the stock template (`MessageBox.Show`) and user
 //! the desktop UI code compile; otherwise it targets plain `net<M>.0` and
@@ -429,20 +436,60 @@ fn parse_runtime_line(line: &str) -> Option<Runtime> {
     })
 }
 
-/// Pick the target framework from the installed runtimes: newest
-/// `Microsoft.WindowsDesktop.App` (the desktop UI-capable) wins, else newest
-/// `Microsoft.NETCore.App`. Returns `(tfm, use_windows_forms)`.
-fn select_target_framework(runtimes: &[Runtime]) -> Option<(String, bool)> {
+/// Parse one `dotnet --list-sdks` line (`8.0.404 [/usr/share/dotnet/sdk]`)
+/// into `(major, minor)`.
+fn parse_sdk_line(line: &str) -> Option<(u32, u32)> {
+    let version = line.split_whitespace().next()?;
+    let mut nums = version.split('.');
+    let major: u32 = nums.next()?.parse().ok()?;
+    // Minor may carry a preview suffix (`9.0.100-preview.1` splits
+    // cleanly; a hypothetical `9.0-preview` would not parse whole).
+    let minor: u32 = nums.next().unwrap_or("0").split('-').next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// Pick the target framework from the installed runtimes and SDKs:
+/// newest `Microsoft.WindowsDesktop.App` (the desktop UI-capable)
+/// wins, else newest `Microsoft.NETCore.App`, capped at the newest
+/// SDK version (an SDK cannot build a newer target — `NETSDK1045`
+/// — even when a newer runtime is installed by another app).
+/// Returns `(tfm, use_windows_forms, roll_forward)`, where
+/// `roll_forward` says no runtime of the chosen framework matches
+/// the target version exactly, so the run needs
+/// `DOTNET_ROLL_FORWARD=LatestMajor` to execute on the newer
+/// runtime. `None` when no usable runtime is installed; the
+/// caller checks for a missing SDK separately.
+fn select_target_framework(
+    runtimes: &[Runtime],
+    sdks: &[(u32, u32)],
+) -> Option<(String, bool, bool)> {
     let best = |framework: &str| {
         runtimes
             .iter()
             .filter(|r| r.framework == framework)
             .max_by_key(|r| (r.major, r.minor))
     };
-    if let Some(r) = best("Microsoft.WindowsDesktop.App") {
-        return Some((format!("net{}.{}-windows", r.major, r.minor), true));
+    let (framework, use_windows_forms) = if best("Microsoft.WindowsDesktop.App").is_some() {
+        ("Microsoft.WindowsDesktop.App", true)
+    } else {
+        ("Microsoft.NETCore.App", false)
+    };
+    let runtime = best(framework)?;
+    let (mut major, mut minor) = (runtime.major, runtime.minor);
+    if let Some(&(sdk_major, sdk_minor)) = sdks.iter().max() {
+        if (sdk_major, sdk_minor) < (major, minor) {
+            (major, minor) = (sdk_major, sdk_minor);
+        }
     }
-    best("Microsoft.NETCore.App").map(|r| (format!("net{}.{}", r.major, r.minor), false))
+    let roll_forward = !runtimes
+        .iter()
+        .any(|r| r.framework == framework && (r.major, r.minor) == (major, minor));
+    let suffix = if use_windows_forms { "-windows" } else { "" };
+    Some((
+        format!("net{major}.{minor}{suffix}"),
+        use_windows_forms,
+        roll_forward,
+    ))
 }
 
 fn csproj(tfm: &str, use_windows_forms: bool) -> String {
@@ -480,8 +527,19 @@ fn parse_compile_errors(build_output: &str) -> Vec<String> {
                 _ => msg,
             };
             Some(format!("Line {line_no}: {msg}"))
-        } else if line.contains("error") {
-            Some(line.trim().to_string())
+        } else if line.trim_start().starts_with("error ") || line.contains(": error ") {
+            // Location-less MSBuild diagnostic (`error NETSDK1045:
+            // ...`, `MSBUILD : error MSB1009: ...`). Matching the
+            // diagnostic shape instead of the bare substring keeps
+            // log lines that merely mention a path containing
+            // "error" (`/home/terror/...`, `error-logs/`) from
+            // being reported to the user as compile errors.
+            let line = line.trim();
+            let line = match line.rsplit_once(" [") {
+                Some((head, tail)) if tail.ends_with(".csproj]") => head,
+                _ => line,
+            };
+            Some(line.to_string())
         } else {
             None
         };
@@ -496,6 +554,23 @@ fn parse_compile_errors(build_output: &str) -> Vec<String> {
     errors
 }
 
+/// Read the build log for [`parse_compile_errors`]. Lossy, not
+/// `read_to_string`: a localised SDK or a temp path in a legacy
+/// Windows code page can put non-UTF-8 bytes in the log, and one
+/// such byte must not discard every diagnostic (the user would
+/// get a bare "build failed" instead of the `Line N` errors).
+/// Bounded, too: a spewing build must not be read whole into
+/// memory just to report its first errors.
+fn read_build_output(path: &std::path::Path) -> String {
+    use std::io::Read;
+    const CAP: u64 = 4 * 1024 * 1024;
+    let mut buf = Vec::new();
+    if let Ok(file) = File::open(path) {
+        let _ = file.take(CAP).read_to_end(&mut buf);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn fresh_temp_dir() -> std::io::Result<PathBuf> {
@@ -508,6 +583,16 @@ fn fresh_temp_dir() -> std::io::Result<PathBuf> {
             .unwrap_or(0),
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
     ));
+    // The project holds the user's script source. Create it
+    // private (0700) on Unix: the default mode under a typical
+    // umask leaves it world-readable in a shared /tmp for the
+    // whole build+run. (Windows temp dirs are per-user already.)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    }
+    #[cfg(not(unix))]
     std::fs::create_dir(&dir)?;
     Ok(dir)
 }
@@ -561,28 +646,26 @@ fn dotnet_base(cmd: &str) -> Command {
     c
 }
 
-/// Execute one `RUN CSHARP` payload. See the module docs for the design.
-pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome {
-    // Stop may have landed between the engine's command-boundary check
-    // and this command — build/run nothing in that case.
-    if is_stopped() {
-        return RunCSharpOutcome::Stopped;
-    }
-    // 1. Probe runtimes — also proves `dotnet` exists and is runnable.
-    // Spawn + poll (not `output()`): a hung probe must honour playback
-    // stop and the probe timeout instead of wedging the worker thread.
-    // Stdout is drained on a thread while we poll: reading it only
-    // after exit deadlocked a probe that printed more than the
-    // ~64 KiB pipe buffer (broken/wrapper SDK, spewed warnings) —
-    // the child blocked on write, we blocked on wait, and the script
-    // died 30 s later as a bogus "probe timed out". Stored output is
-    // capped (the runtime list is a few short lines); excess is
-    // drained and discarded so the child never blocks.
-    let mut probe = dotnet_base("--list-runtimes");
+/// Run one `dotnet --list-*` probe and return its stdout.
+/// Spawn + poll (not `output()`): a hung probe must honour
+/// playback stop and the probe timeout instead of wedging the
+/// worker thread. Stdout is drained on a thread while we poll:
+/// reading it only after exit deadlocked a probe that printed
+/// more than the ~64 KiB pipe buffer (broken/wrapper SDK,
+/// spewed warnings) — the child blocked on write, we blocked
+/// on wait, and the script died 30 s later as a bogus "probe
+/// timed out". Stored output is capped (the lists are a few
+/// short lines); excess is drained and discarded so the child
+/// never blocks.
+fn probe_dotnet_list(
+    arg: &str,
+    is_stopped: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, RunCSharpOutcome> {
+    let mut probe = dotnet_base(arg);
     probe.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut probe_child = match spawn_dotnet(&mut probe, None) {
         Ok(child) => child,
-        Err(_) => return RunCSharpOutcome::DotnetMissing,
+        Err(_) => return Err(RunCSharpOutcome::DotnetMissing),
     };
     let probe_pid = probe_child.id();
     let (probe_tx, probe_rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -608,29 +691,64 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
     }
     let probe_outcome = wait_child(&mut probe_child, is_stopped, Some(PROBE_TIMEOUT));
     clear_active_child(probe_pid);
-    let probe_stdout = match probe_outcome {
-        WaitOutcome::Stopped => return RunCSharpOutcome::Stopped,
-        WaitOutcome::TimedOut => {
-            return RunCSharpOutcome::Error(
-                "RUN CSHARP: dotnet probe timed out after 30 seconds".to_string(),
-            )
-        }
-        WaitOutcome::Finished(status) if !status.success() => {
-            return RunCSharpOutcome::DotnetMissing
-        }
+    match probe_outcome {
+        WaitOutcome::Stopped => Err(RunCSharpOutcome::Stopped),
+        WaitOutcome::TimedOut => Err(RunCSharpOutcome::Error(
+            "RUN CSHARP: dotnet probe timed out after 30 seconds".to_string(),
+        )),
+        WaitOutcome::Finished(status) if !status.success() => Err(RunCSharpOutcome::DotnetMissing),
         // The child has exited; the drain thread finishes at pipe
         // EOF. Bounded anyway: a grandchild that inherited the pipe
         // and holds it open must not wedge playback here (the tree
         // kill on stop/timeout already covers the other arms).
-        WaitOutcome::Finished(_) => probe_rx
+        WaitOutcome::Finished(_) => Ok(probe_rx
             .recv_timeout(Duration::from_secs(2))
-            .unwrap_or_default(),
+            .unwrap_or_default()),
+    }
+}
+
+/// Execute one `RUN CSHARP` payload. See the module docs for the design.
+pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome {
+    // Stop may have landed between the engine's command-boundary check
+    // and this command — build/run nothing in that case.
+    if is_stopped() {
+        return RunCSharpOutcome::Stopped;
+    }
+    // 1. Probe runtimes and SDKs — also proves `dotnet` exists
+    // and is runnable.
+    let probe_stdout = match probe_dotnet_list("--list-runtimes", is_stopped) {
+        Ok(out) => out,
+        Err(outcome) => return outcome,
     };
     let runtimes: Vec<Runtime> = String::from_utf8_lossy(&probe_stdout)
         .lines()
         .filter_map(parse_runtime_line)
         .collect();
-    let Some((tfm, use_windows_forms)) = select_target_framework(&runtimes) else {
+    if select_target_framework(&runtimes, &[]).is_none() {
+        return RunCSharpOutcome::DotnetMissing;
+    }
+    // A runtime-only install lists runtimes but cannot build the
+    // script. Report the missing SDK plainly instead of letting
+    // `dotnet build` fail and dressing that up as a compile error
+    // in the user's code. A failed SDK probe is treated the same:
+    // the runtime probe already proved the executable runs.
+    let sdks: Vec<(u32, u32)> = match probe_dotnet_list("--list-sdks", is_stopped) {
+        Ok(out) => String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(parse_sdk_line)
+            .collect(),
+        Err(RunCSharpOutcome::Stopped) => return RunCSharpOutcome::Stopped,
+        Err(RunCSharpOutcome::Error(msg)) => return RunCSharpOutcome::Error(msg),
+        Err(_) => Vec::new(),
+    };
+    if sdks.is_empty() {
+        return RunCSharpOutcome::Error(
+            "RUN CSHARP: no .NET SDK found (only the runtime is installed); install a .NET SDK to run C# code"
+                .to_string(),
+        );
+    }
+    let Some((tfm, use_windows_forms, roll_forward)) = select_target_framework(&runtimes, &sdks)
+    else {
         return RunCSharpOutcome::DotnetMissing;
     };
 
@@ -668,8 +786,21 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
         }
     };
     let mut build = dotnet_base("build");
+    // No build servers: MSBuild node-reuse workers and the shared
+    // compiler server are daemons that outlive `dotnet build` by
+    // design — they survive playback stop, keep the throwaway
+    // project locked (temp-dir removal then fails silently), and
+    // linger for minutes after every RUN CSHARP.
+    build.env("MSBUILDDISABLENODEREUSE", "1");
     build
-        .args(["-c", "Release", "--nologo", "-v", "q"])
+        .args([
+            "-c",
+            "Release",
+            "--nologo",
+            "-v",
+            "q",
+            "-p:UseSharedCompilation=false",
+        ])
         .current_dir(&dir)
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_file));
@@ -688,7 +819,7 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
             )
         }
         WaitOutcome::Finished(status) if !status.success() => {
-            let output = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let output = read_build_output(&log_path);
             let mut errors = parse_compile_errors(&output);
             if errors.is_empty() {
                 errors.push(format!(
@@ -705,6 +836,11 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
     // in-process `Main` (Console output visible, the desktop UI windows open).
     let dll = dir.join("bin").join("Release").join(&tfm).join("run.dll");
     let mut run = dotnet_base(&dll.to_string_lossy());
+    if roll_forward {
+        // Target was capped at the SDK version and no runtime of
+        // that version is installed; let the newer runtime run it.
+        run.env("DOTNET_ROLL_FORWARD", "LatestMajor");
+    }
     run.current_dir(&dir);
     let mut child = match spawn_dotnet(&mut run, Some(dir.clone())) {
         Ok(c) => c,
@@ -799,14 +935,26 @@ mod tests {
             },
         ];
         assert_eq!(
-            select_target_framework(&runtimes),
-            Some(("net8.0-windows".to_string(), true))
+            select_target_framework(&runtimes, &[(9, 0)]),
+            Some(("net8.0-windows".to_string(), true, false))
         );
         assert_eq!(
-            select_target_framework(&runtimes[..1]),
-            Some(("net9.0".to_string(), false))
+            select_target_framework(&runtimes[..1], &[(9, 0)]),
+            Some(("net9.0".to_string(), false, false))
         );
-        assert_eq!(select_target_framework(&[]), None);
+        // SDK older than the runtime caps the target and needs
+        // roll-forward to run on the newer runtime.
+        assert_eq!(
+            select_target_framework(&runtimes[..1], &[(8, 0)]),
+            Some(("net8.0".to_string(), false, true))
+        );
+        // SDK newer than the runtime does not raise the target:
+        // nothing installed could run it.
+        assert_eq!(
+            select_target_framework(&runtimes[..1], &[(10, 0)]),
+            Some(("net9.0".to_string(), false, false))
+        );
+        assert_eq!(select_target_framework(&[], &[(8, 0)]), None);
     }
 
     #[test]
@@ -868,6 +1016,54 @@ mod tests {
     }
 
     #[test]
+    fn parse_compile_errors_ignores_error_substring_in_paths() {
+        // A log line that merely mentions a path containing the
+        // substring "error" (a user named `terror`, a folder called
+        // `error-logs`) is not a diagnostic and must not be shown to
+        // the user as a compile error.
+        let out = "  Restored /home/terror/run.csproj (in 120 ms).\n\
+                   Program.cs(3,5): error CS1002: ; expected\n\
+                   Build FAILED.\n";
+        assert_eq!(
+            parse_compile_errors(out),
+            vec!["Line 3: ; expected".to_string()]
+        );
+        // Location-less MSBuild diagnostics are still reported.
+        let out = "error NETSDK1045: The current .NET SDK does not support targeting .NET 9.0.\n";
+        assert_eq!(parse_compile_errors(out).len(), 1);
+    }
+
+    #[test]
+    fn read_build_output_survives_non_utf8_bytes() {
+        // One legacy-code-page byte in the log (localised SDK, temp
+        // path) must not discard the diagnostics around it.
+        let dir = fresh_temp_dir().expect("temp dir");
+        let log = dir.join("build.log");
+        std::fs::write(
+            &log,
+            b"Program.cs(3,5): error CS1002: ; expected \xff\xfe\n",
+        )
+        .unwrap();
+        let output = read_build_output(&log);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(parse_compile_errors(&output).len(), 1);
+        assert!(parse_compile_errors(&output)[0].starts_with("Line 3:"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_temp_dir_is_private_to_the_user() {
+        // The temp project holds the user's script source; on a
+        // shared machine a world-readable /tmp directory lets every
+        // other local user read it while it builds and runs.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fresh_temp_dir().expect("temp dir");
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(mode, 0o700, "temp dir mode {mode:o} is not private");
+    }
+
+    #[test]
     fn csproj_plain_and_winforms_shapes() {
         let plain = csproj("net8.0", false);
         assert!(plain.contains("<TargetFramework>net8.0</TargetFramework>"));
@@ -888,6 +1084,10 @@ mod tests {
     ///   1 MiB of junk (far over the ~64 KiB pipe buffer).
     /// - `grandchild`: running a DLL backgrounds `sleep 30`, records
     ///   its pid in `$STUB_MARKER`, and waits (stop tree-kill test).
+    /// - `sdk-older-than-runtime`: runtime 9.0 but only SDK 8.0 —
+    ///   building `net9.0` fails NETSDK1045 like a real SDK.
+    /// - `no-sdk`: runtime 8.0, no SDK installed at all.
+    /// Build invocations are recorded in `$STUB_MARKER.build`.
     #[cfg(unix)]
     mod stub_tests {
         use super::*;
@@ -897,6 +1097,13 @@ mod tests {
         const STUB: &str = r#"#!/bin/sh
 # Fake dotnet for csharp_runner tests. See module docs in tests.
 case "$1" in
+  --list-sdks)
+    case "$STUB_MODE" in
+      no-sdk) ;;
+      windowsdesktop) echo "9.0.100 [/fake/sdk]" ;;
+      *) echo "8.0.404 [/fake/sdk]" ;;
+    esac
+    ;;
   --list-runtimes)
     case "$STUB_MODE" in
       probe-sleep)
@@ -909,6 +1116,9 @@ case "$1" in
         echo "Microsoft.NETCore.App 9.0.0 [/fake/shared/Microsoft.NETCore.App]"
         echo "Microsoft.WindowsDesktop.App 9.0.0 [/fake/shared/Microsoft.WindowsDesktop.App]"
         ;;
+      sdk-older-than-runtime)
+        echo "Microsoft.NETCore.App 9.0.0 [/fake/shared/Microsoft.NETCore.App]"
+        ;;
       *) echo "Microsoft.NETCore.App 8.0.0 [/fake/shared/Microsoft.NETCore.App]" ;;
     esac
     case "$STUB_MODE" in
@@ -919,6 +1129,8 @@ case "$1" in
     esac
     ;;
   build)
+    tfm=$(sed -n 's/.*<TargetFramework>\([^<]*\)<.*/\1/p' run.csproj)
+    echo "build tfm=$tfm args=$* MSBUILDDISABLENODEREUSE=${MSBUILDDISABLENODEREUSE:-}" >> "$STUB_MARKER.build"
     case "$STUB_MODE" in
       compile-error)
         echo "Program.cs(3,5): error CS1002: ; expected [$PWD/run.csproj]" >&2
@@ -926,9 +1138,17 @@ case "$1" in
         echo "Program.cs(3,5): error CS1002: ; expected [$PWD/run.csproj]" >&2
         exit 1
         ;;
+      sdk-older-than-runtime)
+        case "$tfm" in
+          net9*)
+            echo "error NETSDK1045: The current .NET SDK does not support targeting .NET 9.0. [$PWD/run.csproj]" >&2
+            exit 1
+            ;;
+        esac
+        ;;
     esac
-    mkdir -p bin/Release/net8.0 bin/Release/net9.0-windows
-    touch bin/Release/net8.0/run.dll bin/Release/net9.0-windows/run.dll
+    mkdir -p "bin/Release/$tfm"
+    touch "bin/Release/$tfm/run.dll"
     ;;
   *.dll)
     case "$STUB_MODE" in
@@ -939,7 +1159,7 @@ case "$1" in
         wait
         ;;
     esac
-    echo "ran $1" >> "$STUB_MARKER"
+    echo "ran $1 rollforward=${DOTNET_ROLL_FORWARD:-}" >> "$STUB_MARKER"
     ;;
   *) exit 2 ;;
 esac
@@ -975,6 +1195,10 @@ esac
 
             fn marker_contents(&self) -> String {
                 std::fs::read_to_string(self.dir.join("marker")).unwrap_or_default()
+            }
+
+            fn build_contents(&self) -> String {
+                std::fs::read_to_string(self.dir.join("marker.build")).unwrap_or_default()
             }
         }
 
@@ -1153,6 +1377,67 @@ esac
             let out = run_csharp("class Program { static void Main() {} }", &|| true);
             assert_eq!(out, RunCSharpOutcome::Stopped);
             assert!(stub.marker_contents().is_empty());
+        }
+
+        #[test]
+        fn stub_dotnet_sdk_older_than_runtime_builds_for_sdk_and_rolls_forward() {
+            // A newer runtime installed by another app (9.0) with
+            // only an older SDK (8.0) is a common machine shape.
+            // Targeting the runtime's version makes `dotnet build`
+            // fail NETSDK1045 even though the SDK can build net8.0
+            // and the 9.0 runtime can run it with roll-forward.
+            let stub = StubDotnet::new("sdk-older-than-runtime");
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            assert_eq!(out, RunCSharpOutcome::Executed);
+            assert!(
+                stub.build_contents().contains("tfm=net8.0"),
+                "build did not target the SDK version: {}",
+                stub.build_contents()
+            );
+            assert!(
+                stub.marker_contents().contains("rollforward=LatestMajor"),
+                "run did not enable roll-forward: {}",
+                stub.marker_contents()
+            );
+        }
+
+        #[test]
+        fn stub_dotnet_runtime_without_sdk_reports_missing_sdk() {
+            // Runtime-only install: `dotnet` exists and lists
+            // runtimes, but nothing can build the script. That is
+            // not a compile error in the user's code and must not
+            // be reported as one.
+            let stub = StubDotnet::new("no-sdk");
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            match out {
+                RunCSharpOutcome::Error(msg) => {
+                    assert!(msg.contains("no .NET SDK"), "unclear message: {msg}")
+                }
+                other => panic!("expected missing-SDK error, got {other:?}"),
+            }
+            assert!(stub.build_contents().is_empty(), "build was attempted");
+        }
+
+        #[test]
+        fn stub_dotnet_build_disables_build_servers() {
+            // MSBuild node-reuse and the shared compiler server are
+            // daemons that outlive `dotnet build` by design: they
+            // survive playback stop, keep the throwaway project
+            // locked (temp-dir removal then fails silently), and
+            // linger for minutes after every RUN CSHARP. The build
+            // must opt out of both.
+            let stub = StubDotnet::new("ok");
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            assert_eq!(out, RunCSharpOutcome::Executed);
+            let build = stub.build_contents();
+            assert!(
+                build.contains("UseSharedCompilation=false"),
+                "compiler server not disabled: {build}"
+            );
+            assert!(
+                build.contains("MSBUILDDISABLENODEREUSE=1"),
+                "MSBuild node reuse not disabled: {build}"
+            );
         }
 
         #[test]
