@@ -1717,6 +1717,18 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // position — see the re-apply block below.
         let mut record_strip_pos: Option<(i32, i32)> = None;
         let mut playback_strip_pos: Option<(i32, i32)> = None;
+        // The `PlayRecFormsOnTheRight` value each strip's pinned origin
+        // was computed from. The origin is otherwise computed only on
+        // the show edge, so toggling the setting in Settings while the
+        // finished (non-autoclose) playback strip is still up left the
+        // strip pinned to the old edge indefinitely — the same
+        // stale-cache family as the strip hotkey tips. Keying the
+        // re-pin on the setting VALUE (not on position) means an
+        // unchanged setting never re-pins, so the record strip's grip
+        // drag is never fought; a changed setting re-arms the pin,
+        // which then releases again on position confirmation.
+        let mut record_strip_on_right: Option<bool> = None;
+        let mut playback_strip_on_right: Option<bool> = None;
         // `preferred-width/height` alone opens at min-width under winit —
         // geometry must wait for the realised window. `MainForm_Load`
         // applies StartMaximized or the saved
@@ -2109,6 +2121,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         // set_position before the winit window exists is
                         // dropped and the OS centres the strip instead.
                         record_strip_pos = Some((x, y));
+                        record_strip_on_right = Some(s.play_rec_forms_on_the_right);
                         // The OS window only exists after show() — the
                         // creation-time install_strip_chrome retries all
                         // fired while hidden. Re-arm now that it's real.
@@ -2139,6 +2152,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         // Same deferred-position pattern as the record
                         // strip — see `record_strip_pos` above.
                         playback_strip_pos = Some((x, y));
+                        playback_strip_on_right = Some(s.play_rec_forms_on_the_right);
                         // Same as the record strip: chrome must be
                         // (re)applied after the window is realised.
                         ui::strips::install_strip_chrome(&strip);
@@ -2162,6 +2176,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         strip_shown = false;
                         strip_paused = None;
                         record_strip_pos = None;
+                        record_strip_on_right = None;
                     }
                     if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
                         if strip_hide_ticks == 1 || strip_hide_ticks.is_multiple_of(40) {
@@ -2177,6 +2192,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         playback_strip_shown = false;
                         playback_state_pushed = None;
                         playback_strip_pos = None;
+                        playback_strip_on_right = None;
                     }
                     if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
                         if playback_hide_ticks == 1 || playback_hide_ticks.is_multiple_of(40) {
@@ -2190,6 +2206,36 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // no-op until the winit window is realised. The origin's
                 // units are platform-dependent — `strip_position_pixels`
                 // handles the Windows-physical vs macOS-points distinction.
+                // First, re-pin if `PlayRecFormsOnTheRight` changed under
+                // a visible strip (Settings is reachable while the
+                // finished playback strip stays up): recompute the ctor
+                // origin from the CURRENT setting instead of pinning the
+                // show-edge edge forever. Unchanged setting = no re-pin,
+                // so a record-strip grip drag is never snapped back.
+                if want_record_strip || want_playback_strip {
+                    let on_right = recorder.settings().play_rec_forms_on_the_right;
+                    if want_record_strip
+                        && strip_origin_repin_needed(record_strip_on_right, on_right)
+                    {
+                        let w = recorder.host().primary_screen_width();
+                        let (wa_left, wa_top, _) = ui::strips::working_area_origin_extent(w);
+                        record_strip_pos = Some(ui::strips::record_strip_origin(
+                            wa_left, wa_top, w, on_right,
+                        ));
+                        record_strip_on_right = Some(on_right);
+                    }
+                    if want_playback_strip
+                        && strip_origin_repin_needed(playback_strip_on_right, on_right)
+                    {
+                        let w = recorder.host().primary_screen_width();
+                        let (wa_left, wa_top, wa_w) =
+                            ui::strips::working_area_origin_extent(w);
+                        playback_strip_pos = Some(ui::strips::playback_strip_origin(
+                            wa_left, wa_top, wa_w, on_right,
+                        ));
+                        playback_strip_on_right = Some(on_right);
+                    }
+                }
                 if let (Some((x, y)), Some(strip)) = (
                     record_strip_pos,
                     record_strip_weak.as_ref().and_then(|w| w.upgrade()),
@@ -2561,6 +2607,16 @@ fn playback_strip_push_needed(
             pushed_state != state || pushed_pause_tip != pause_tip || pushed_stop_tip != stop_tip
         }
     }
+}
+
+/// The strip-origin re-pin decision: re-pin when no origin was
+/// applied yet for this showing, or `PlayRecFormsOnTheRight` changed
+/// since the pinned origin was computed (Settings edited under a
+/// visible strip). An unchanged setting never re-pins — that is what
+/// keeps the record strip's grip drag from being snapped back to the
+/// ctor origin on the next tick.
+fn strip_origin_repin_needed(applied_on_right: Option<bool>, on_right: bool) -> bool {
+    applied_on_right != Some(on_right)
 }
 
 /// The `refresh_window` row-rebuild decision (zau): `true` means the
@@ -2997,5 +3053,29 @@ mod tests {
             "Play(Ctrl+P)",
             "Stop(Ctrl+Q)"
         ));
+    }
+
+    // ---- strip origin re-pin decision ------------------------------------
+
+    #[test]
+    fn strip_origin_repin_on_first_apply_and_setting_flip() {
+        // Nothing applied yet for this showing.
+        assert!(strip_origin_repin_needed(None, false));
+        assert!(strip_origin_repin_needed(None, true));
+        // Finished strip still up, user toggles PlayRecFormsOnTheRight
+        // in Settings: the origin must be recomputed for the new edge,
+        // in both directions.
+        assert!(strip_origin_repin_needed(Some(false), true));
+        assert!(strip_origin_repin_needed(Some(true), false));
+    }
+
+    #[test]
+    fn strip_origin_no_repin_when_setting_unchanged() {
+        // Same value as the pinned origin was computed from: never
+        // re-pin. This is what keeps a record-strip grip drag (and a
+        // Settings OK that did not touch the toggle) from snapping
+        // the strip back to the ctor origin.
+        assert!(!strip_origin_repin_needed(Some(false), false));
+        assert!(!strip_origin_repin_needed(Some(true), true));
     }
 }
