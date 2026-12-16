@@ -4512,8 +4512,26 @@ impl PlatformHost for LinuxHost {
         }
     }
     fn window_titles(&self) -> Vec<String> {
-        self.with_x11(|x| x.list_windows().into_iter().map(|(_, t)| t).collect())
-            .unwrap_or_default()
+        match self.with_x11(|x| x.list_windows().into_iter().map(|(_, t)| t).collect()) {
+            Some(titles) => titles,
+            None => {
+                // No X11 enumeration (Wayland-native/headless): the
+                // window-picker combos would silently stay empty
+                // (Refresh included) with no hint titles must be
+                // typed by hand. Queue a GUI warning once per kind,
+                // like `window_exists` does for playback.
+                self.warn_backend(
+                    "window-list-unavailable",
+                    "the window list is unavailable in this session \
+                     (Wayland-native/headless) — window-picker lists \
+                     stay empty, so type the window title by hand; \
+                     enable XWayland or use an X11 session for the \
+                     picker"
+                        .to_string(),
+                );
+                Vec::new()
+            }
+        }
     }
     fn foreground_window_title(&self) -> Option<String> {
         self.with_x11(|x| {
@@ -4783,6 +4801,31 @@ mod tests {
         );
         // Drained + deduped: polling again queues nothing new.
         assert!(!host.window_exists("anything", false));
+        assert!(host.take_backend_warnings().is_empty());
+    }
+
+    #[test]
+    fn window_titles_without_x11_queues_gui_warning_once() {
+        // The window-picker combos (WAIT FOR WINDOW / IF WINDOW /
+        // SWITCH / CLOSE / MOVE) populate from `window_titles`: on
+        // Wayland-native/headless there is no X11 enumeration, so the
+        // combo + Refresh silently stayed empty with no hint the
+        // user must type the title by hand (or use XWayland/X11).
+        // Queue the same once-per-kind GUI warning the playback
+        // path already raises.
+        if std::env::var_os("DISPLAY").is_some() {
+            return; // real X11 desktop: enumeration works
+        }
+        let host = LinuxHost::new();
+        assert!(host.window_titles().is_empty());
+        assert!(host.window_titles().is_empty());
+        let warnings = host.take_backend_warnings();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(
+            warnings[0].contains("window list"),
+            "warnings: {warnings:?}"
+        );
+        assert!(host.window_titles().is_empty());
         assert!(host.take_backend_warnings().is_empty());
     }
 
