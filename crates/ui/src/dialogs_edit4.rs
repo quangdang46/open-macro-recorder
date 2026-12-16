@@ -400,6 +400,14 @@ impl CSharpDraft {
         }
         let csharp_code = multiline_text(self.code.trim());
         reject_last_field_separator(&csharp_code)?;
+        // The code field escapes only line breaks, so a literal
+        // "{#crlf#}" in the source (e.g. in a string) would read
+        // back as a line break on save/reload.
+        if csharp_code.contains("{#crlf#}") {
+            return Err(DialogReject::Message(
+                "This code cannot contain \"{#crlf#}\" — the macro file format uses that spelling to store a line break, so it would change when the macro is saved and reloaded. Please change it.",
+            ));
+        }
         cmd.apply_edit_dialog_fields(&EditDialogFields::RunCSharp(RunCSharpDialogFields {
             csharp_code,
         }));
@@ -3062,6 +3070,13 @@ mod tests {
             code: "class Program { static void Main() { var x = true ? 1:2; } }".into(),
         };
         draft.commit(&cmd).unwrap();
+        // A literal "{#crlf#}" in the source would read back as a
+        // line break, since that spelling stores the code's own
+        // line breaks.
+        let draft = CSharpDraft {
+            code: "class Program { static void Main() { var s = \"{#crlf#}\"; } }".into(),
+        };
+        assert!(matches!(draft.commit(&cmd), Err(DialogReject::Message(_))));
     }
 
     #[test]
@@ -3441,8 +3456,10 @@ mod tests {
         // IF CLIPBOARD (escaped middle field) share TYPE TEXT's
         // unrepresentable shapes: trailing " :" (stripped in a last
         // field, field-shifting in a middle one), literal " :: "
-        // and "{#crlf#}" (unescaped to " : " / a line break).
-        for bad in ["foo :", ":", "a :: b", "x{#crlf#}y"] {
+        // and "{#crlf#}" (unescaped to " : " / a line break), and
+        // the overlapping " : : " (its escape leaves a residual
+        // separator that re-splits, truncating/shifting).
+        for bad in ["foo :", ":", "a :: b", "a : : b", "x{#crlf#}y"] {
             let mb = shared(MessageBoxCommand {
                 message_text: "orig".into(),
             });
@@ -3503,7 +3520,7 @@ mod tests {
         // IF MESSAGE trim (so "foo : " stores the rejected
         // "foo :"); IF CLIPBOARD stores verbatim, trailing space
         // included.
-        for ok in ["a : b", "a ::", ":: b"] {
+        for ok in ["a : b", "a : :: b", "a ::", ":: b"] {
             let mb = shared(MessageBoxCommand {
                 message_text: String::new(),
             });
@@ -3535,7 +3552,7 @@ mod tests {
             not_equals: false,
             compare_type: ClipboardCompareType::Equals,
         });
-        for ok in ["a : b", "foo : ", "a ::", ":: b"] {
+        for ok in ["a : b", "a : :: b", "foo : ", "a ::", ":: b"] {
             IfClipDraft {
                 clipboard_text: ok.into(),
                 ..Default::default()

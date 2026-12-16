@@ -304,28 +304,39 @@ pub(crate) fn reject_last_field_separator(stored: &str) -> Result<(), DialogReje
 /// the common cases (`" : "` writes as `" :: "`, a line break as
 /// `"{#crlf#}"`).
 ///
-/// Three stored shapes still corrupt silently on save/reload:
+/// Some stored shapes still corrupt silently on save/reload:
 /// a trailing `" :"` (in a last field the loader strips one
 /// trailing `" :"` before splitting, so `"foo :"` reloads as
 /// `"foo"` and a lone `":"` drops the whole row; in a middle
 /// field it merges with the following separator into an extra
 /// empty field, shifting every field after it — `escape_text`
 /// needs a trailing space to write `" :: "`), a literal `" :: "`
-/// (the loader's unescape reads it back as `" : "`), and a literal
-/// `"{#crlf#}"` (read back as a line break). No alternative
-/// encoding exists without changing what existing files
-/// containing those spellings mean, so — like the raw-field
-/// checks above — the dialog refuses them up front. Callers pass
-/// the exact value that will be stored.
+/// (the loader's unescape reads it back as `" : "`), a literal
+/// `"{#crlf#}"` (read back as a line break), and the overlapping
+/// `" : : "`: the escape replaces only the first, non-overlapping
+/// `" : "`, leaving a residual separator in the written field
+/// (`"a : : b"` writes `"a :: : b"`), which re-splits on load,
+/// truncating the text and shifting every field after it. No
+/// alternative encoding exists without changing what existing
+/// files containing those spellings mean, so — like the
+/// raw-field checks above — the dialog refuses them up front.
+/// Callers pass the exact value that will be stored.
+///
+/// The separator shapes are decided by simulating the exact
+/// write -> split -> unescape round trip against a sentinel tail
+/// (like [`reject_caption_unrepresentable`]) instead of
+/// substring-matching: `"a : :: b"` contains `" :: "` yet
+/// round-trips (it writes `"a :: :: b"`, whose first `" :: "`
+/// unescapes back), while `"a : : b"` corrupts despite
+/// containing no `" :: "` at all. A value loaded from disk
+/// always passes (it is the unescape of a split field), so this
+/// never traps an unchanged command. The sentinel makes the
+/// field a middle one; the only last-field-only shape, a lone
+/// `":"`, is refused above for every caller.
 pub(crate) fn reject_escaped_field_unrepresentable(stored: &str) -> Result<(), DialogReject> {
     if stored == ":" || stored.ends_with(" :") {
         return Err(DialogReject::Message(
             "This text cannot end with \" :\" — the macro file format would cut it off when the macro is saved and reloaded. Please change it (for example, add a trailing space).",
-        ));
-    }
-    if stored.contains(" :: ") {
-        return Err(DialogReject::Message(
-            "This text cannot contain \" :: \" — the macro file format uses that spelling to store \" : \", so it would change when the macro is saved and reloaded. Please remove one of the colons or the surrounding spaces.",
         ));
     }
     if stored.contains("{#crlf#}") {
@@ -333,7 +344,24 @@ pub(crate) fn reject_escaped_field_unrepresentable(stored: &str) -> Result<(), D
             "This text cannot contain \"{#crlf#}\" — the macro file format uses that spelling to store a line break, so it would change when the macro is saved and reloaded. Please change it.",
         ));
     }
-    Ok(())
+    let escaped = stored
+        .replace('\n', "{#crlf#}")
+        .replace('\r', "")
+        .replace(" : ", " :: ");
+    let line = format!("TEXT : {escaped} : 1");
+    let mut fields = line.split(" : ");
+    let round_trips = matches!(
+        (fields.next(), fields.next(), fields.next(), fields.next()),
+        (Some("TEXT"), Some(field), Some("1"), None)
+            if field.replace("{#crlf#}", "\r\n").replace(" :: ", " : ") == stored
+    );
+    if round_trips {
+        Ok(())
+    } else {
+        Err(DialogReject::Message(
+            "This text cannot contain \" :: \" or \" : : \" — the macro file format uses \" :: \" to store \" : \", so those spellings would change or be cut off when the macro is saved and reloaded. Please remove one of the colons or the surrounding spaces.",
+        ))
+    }
 }
 
 /// Reject a window caption / process name the `.mcr` title escape
