@@ -5953,7 +5953,7 @@ mod tests {
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         // Failing/garbage entries FIRST: none may stop the rest.
         store.all = vec![
-            huge, bad_clock, zero, past, missing, dup_stale, dup_fresh, valid,
+            huge, bad_clock, zero, past.clone(), missing, dup_stale, dup_fresh, valid,
         ];
         store.apply_all(&env);
 
