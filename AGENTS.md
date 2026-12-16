@@ -23,6 +23,9 @@ Guidance for contributors and coding agents working on OpenMacroRecorder.
   workspace-wide cross-checks; build them on demand via
   `cargo build --manifest-path crates/spike/Cargo.toml` (likewise
   `crates/spike-screen`).
+- `packaging/` — macOS `.app` bundle template (`Info.plist.in`, icon
+  builder, assembly test); `scripts/package-macos.sh` assembles
+  `target/OpenMacroRecorder.app` from release binaries.
 - `assets/` — icons and README artwork.
 - `tests/` — macro fixtures used by the engine test suites.
 

@@ -24,7 +24,7 @@ input, logic, screen search, windows, files, and system actions — on Windows,
 macOS, and Linux.
 
 > **Status: active development.** The engine, playback, recording, and most
-> features work today (1,600+ automated tests). The UI is feature-complete in
+> features work today (2,100+ automated tests). The UI is feature-complete in
 > code; final real-desktop verification on Windows/macOS is still in
 > progress. See [Project status](#project-status) for an honest breakdown.
 
@@ -43,11 +43,14 @@ macOS, and Linux.
   - **Find image / find pixel** on screen (with a built-in WMF/EMF/EMF+
     metafile renderer for image matching)
   - Window management: activate, close, move, wait for window
-  - File, registry, process, and system actions
+  - File, process, network (VPN), and system actions
   - `RUN CSHARP` scripts executed through an installed .NET SDK
     (a runtime-only install cannot build them)
   - .NET-flavoured regular expressions (lookaround, backreferences,
     balancing groups, conditionals, …)
+- **Desktop integration** — system tray (including Linux
+  StatusNotifierItem), dark / high-contrast themes that follow the OS,
+  and a whole-window UI scale setting (50–300%)
 - **Visual editor** — command list with drag-and-drop, per-command edit
   dialogs, indent guides, and a macro launcher with per-macro hotkeys
 - **Compile macros to a standalone executable** you can share — the
@@ -155,6 +158,8 @@ crates/
   ui/       Slint frontend: recorder, editor dialogs, launcher, play strip
   ui-*-widgets/  Generated Slint code, split out to bound build memory
   app/      CLI, .mcr association, scheduler, compile-to-EXE + runner
+packaging/  macOS .app bundle template (Info.plist, icon builder)
+scripts/    Packaging helpers (package-macos.sh)
 ```
 
 The engine is UI-independent and fully testable headlessly; the Slint UI is a
