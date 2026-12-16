@@ -149,6 +149,16 @@ cargo build --release -p openrecorder-ui
 scripts/package-macos.sh   # writes target/OpenMacroRecorder.app
 ```
 
+On Linux, assemble an install tree + tarball (recorder + launcher,
+`.desktop` entry, hicolor icons, and the `.mcr` MIME package) from
+the release binaries:
+
+```bash
+cargo build --release -p openrecorder-ui
+scripts/package-linux.sh   # writes target/open-macro-recorder-<version>-linux{,.tar.gz}
+sudo tar -xzf target/open-macro-recorder-*-linux.tar.gz -C /
+```
+
 ## Project layout
 
 ```
@@ -158,8 +168,9 @@ crates/
   ui/       Slint frontend: recorder, editor dialogs, launcher, play strip
   ui-*-widgets/  Generated Slint code, split out to bound build memory
   app/      CLI, .mcr association, scheduler, compile-to-EXE + runner
-packaging/  macOS .app bundle template (Info.plist, icon builder)
-scripts/    Packaging helpers (package-macos.sh)
+packaging/  macOS .app bundle template (Info.plist, icon builder) and
+            Linux desktop/MIME files
+scripts/    Packaging helpers (package-macos.sh, package-linux.sh)
 ```
 
 The engine is UI-independent and fully testable headlessly; the Slint UI is a

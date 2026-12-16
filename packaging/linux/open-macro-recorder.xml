@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-open-macro-recorder">
+    <comment>OpenMacroRecorder macro</comment>
+    <glob pattern="*.mcr"/>
+    <icon name="open-macro-recorder"/>
+  </mime-type>
+</mime-info>
