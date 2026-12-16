@@ -2988,6 +2988,101 @@ mod tests {
         std::fs::remove_dir_all(&tmp).ok();
     }
 
+    /// Recompiling in a directory with a default ACL over an output
+    /// that has no ACL of its own must not let the tmp's inherited
+    /// access ACL ride along: the final chmod writes the ACL mask,
+    /// so the default ACL's named entries would gain effective
+    /// permissions (group execute over a previous 0640) the old
+    /// output never granted. Skips cleanly where the filesystem
+    /// refuses the default-ACL xattr.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compile_acl_default_dir_inherited_acl_not_kept() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        extern "C" {
+            fn setxattr(
+                path: *const std::ffi::c_char,
+                name: *const std::ffi::c_char,
+                value: *const std::ffi::c_void,
+                size: usize,
+                flags: std::ffi::c_int,
+            ) -> std::ffi::c_int;
+            fn removexattr(
+                path: *const std::ffi::c_char,
+                name: *const std::ffi::c_char,
+            ) -> std::ffi::c_int;
+        }
+        let tmp =
+            std::env::temp_dir().join(format!("or_compile_acl_default_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        // Default ACL: user_obj rwx, named user 65534 rwx,
+        // group_obj r-x, mask r--, other --- (kernel encoding).
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (1u16, 7u16, u32::MAX),
+            (2, 7, 65534),
+            (4, 5, u32::MAX),
+            (16, 4, u32::MAX),
+            (32, 0, u32::MAX),
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(perm.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        let ctmp = CString::new(tmp.as_os_str().as_bytes()).unwrap();
+        let cdefault = CString::new("system.posix_acl_default").unwrap();
+        // SAFETY: both C strings and the ACL buffer outlive the call.
+        let rc = unsafe {
+            setxattr(
+                ctmp.as_ptr(),
+                cdefault.as_ptr(),
+                acl.as_ptr() as *const std::ffi::c_void,
+                acl.len(),
+                0,
+            )
+        };
+        if rc != 0 {
+            // Filesystem without POSIX ACL support: nothing to pin.
+            std::fs::remove_dir_all(&tmp).ok();
+            return;
+        }
+        let runner = tmp.join("runner-fake");
+        let mut template = b"\x7fELF\x02\x01\x01\x00FAKE-ELF".to_vec();
+        template.extend_from_slice(RUNNER_TEMPLATE_MARKER);
+        std::fs::write(&runner, &template).unwrap();
+        // Previous output with NO ACL of its own (as if stripped or
+        // moved in): creating it inherits the default ACL, so
+        // remove that again and pin the plain 0640 mode.
+        let out = tmp.join("out.exe");
+        std::fs::write(&out, "stale").unwrap();
+        let cout = CString::new(out.as_os_str().as_bytes()).unwrap();
+        let caccess = CString::new("system.posix_acl_access").unwrap();
+        // SAFETY: both C strings outlive the call.
+        let rc = unsafe { removexattr(cout.as_ptr(), caccess.as_ptr()) };
+        assert_eq!(rc, 0, "could not strip inherited ACL from fixture");
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(eng::posix_acl_access_mask(&out), None);
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        compile_commands(
+            &commands,
+            &out,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            eng::posix_acl_access_mask(&out),
+            None,
+            "inherited default ACL kept on recompile (mask widened by chmod)"
+        );
+        let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o750, "mode {mode:o}, expected 750");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
     /// A previously compiled exe carries the runner marker, so it
     /// used to pass the template check: the new payload was appended
     /// after the old one and the old macro text (typed secrets
