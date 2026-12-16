@@ -2796,6 +2796,63 @@ mod tests {
     }
 
     #[test]
+    fn move_wnd_maximized_load_commit_clamps_extreme_rect_to_dialog_bound() {
+        // Pin the ±100000 dialog bound end to end: a stored rect
+        // past the bound loads verbatim into the draft, but OK
+        // clamps every field to the NumericUpDown ranges even when
+        // Maximize leaves the fields disabled (the .slint spins
+        // carry the same min/max and rewrite the text the same
+        // way). Playback clamps identically, so the applied rect
+        // never changes — only the stored one normalizes.
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "w".into(),
+            treat_as_regex: false,
+            state: 2, // stored maximized
+            rect: Rect::new(200_000, -200_000, 400_000, 0),
+        });
+        let d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.x_text, "200000");
+        assert_eq!(d.width_text, "200000");
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::MoveWindow(ref f)
+                if f.rect == Rect::new(100_000, -100_000, 200_000, 0) && f.state == 2
+        ));
+
+        // A typed number past the decimal parser's range is not a
+        // clamp candidate: Normal rejects it as invalid, Maximize
+        // (fields disabled) keeps the stored component (audit E4).
+        let huge = "9".repeat(30);
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "w".into(),
+            treat_as_regex: false,
+            state: 0,
+            rect: Rect::new(5, 20, 55, 120),
+        });
+        let mut d = MoveWndDraft {
+            window_title_text: "w".into(),
+            window_state: 2, // normal
+            x_text: huge.clone(),
+            y_text: "20".into(),
+            width_text: "50".into(),
+            height_text: "100".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            d.commit(&cmd),
+            Err(DialogReject::InvalidNumber(_))
+        ));
+        d.window_state = 0; // maximize
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::MoveWindow(ref f)
+                if f.rect == Rect::new(5, 20, 55, 120)
+        ));
+    }
+
+    #[test]
     fn move_wnd_get_size_text_truncates_at_45() {
         let long = "a".repeat(60);
         let t = move_wnd_get_size_text(&long);
