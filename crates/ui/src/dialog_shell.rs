@@ -8170,6 +8170,42 @@ mod tests {
         );
     }
 
+    /// Horizontal twin of the root-panel height clamp: the root
+    /// panel is 418px wide, the Insert submenu 403px and leaf
+    /// popups up to 442px, but none of them clamped width to the
+    /// viewport — in a body narrower than the panel (minimum
+    /// window width shrinks, or a future wider item) the flip/
+    /// clamp pinned the left edge to the window edge and the
+    /// shortcut column / submenu arrow ran off-window. Every
+    /// level must clamp its effective width to the viewport
+    /// (rows elide inside it, like the Recent panel) and place
+    /// with the clamped width.
+    #[test]
+    fn context_menu_panels_clamp_width_inside_window() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let ctx = std::fs::read_to_string(ui.join("context_menu.slint")).unwrap();
+        assert!(
+            ctx.contains("private property <length> panel-w: min(root.menu-width, root.width);")
+                && ctx.contains("width: root.panel-w;")
+                && ctx.contains("root.menu-x + root.panel-w > root.width")
+                && ctx.contains("root.menu-x - root.panel-w")
+                && ctx.contains("max(root.width - root.panel-w, 0px)"),
+            "root panel width must clamp to the overlay and flip/clamp with it"
+        );
+        assert!(
+            ctx.matches("property <length> pop-w: min(root.items[root.open-sub].submenu-width * 1px, root.vp-w - 2px);")
+                .count()
+                >= 2
+                && ctx.matches("width: pop-w;").count() >= 2,
+            "Insert submenu and leaf popup widths must clamp to the viewport"
+        );
+        assert!(
+            !ctx.contains("width: root.menu-width;")
+                && !ctx.contains("width: root.items[root.open-sub].submenu-width * 1px;"),
+            "no context-menu panel may size itself unclamped"
+        );
+    }
+
     /// The File > Recent popup width is estimated from the longest
     /// stored path with no cap, so a deep path (>~115 chars at the
     /// 743px minimum window) made the panel wider than the window:
