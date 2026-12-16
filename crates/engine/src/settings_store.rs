@@ -837,6 +837,23 @@ fn parse_settings_lenient(text: &str) -> Settings {
     };
     let mut clean = serde_json::Map::with_capacity(map.len());
     for (key, value) in map {
+        // `UiScalePercent` is this implementation's own accessibility
+        // setting, hand-edited in the store: any JSON number is a
+        // percent the user meant, so clamp/truncate it into
+        // 50..=300 here instead of letting the i32 probe below drop
+        // `150.0` / `3000000000` to the 100 default while an
+        // in-i32 `10000` clamps to 300. Wrong TYPES (string/bool/
+        // null) still drop to the default like every other field.
+        let value = if key == "UiScalePercent" {
+            match value.as_f64() {
+                Some(n) if n.is_finite() => {
+                    serde_json::json!(n.trunc().clamp(50.0, 300.0) as i64)
+                }
+                _ => value,
+            }
+        } else {
+            value
+        };
         let mut probe = serde_json::Map::new();
         probe.insert(key.clone(), value.clone());
         if serde_json::from_value::<Settings>(serde_json::Value::Object(probe)).is_ok() {
@@ -4675,6 +4692,42 @@ mod tests {
         // working-area-dependent) and stays verbatim.
         assert_eq!(doc["WindowLeft"], serde_json::json!(0));
         assert_eq!(doc["WindowTop"], serde_json::json!(i32::MAX));
+    }
+
+    #[test]
+    fn ui_scale_percent_numeric_garbage_clamps_wrong_types_default() {
+        // Any JSON number is a percent the hand-editor meant: float
+        // and beyond-i32 values clamp/truncate into 50..=300 like
+        // the in-i32 10000 -> 300 case, instead of dropping to the
+        // 100 default. Wrong types keep the generic per-field
+        // fallback (string-for-number drops, as pinned for
+        // WindowHeight/"700" in the garbage matrix above), and the
+        // healed integer is what the next save writes.
+        for (raw, want) in [
+            ("150.0", 150),
+            ("150.9", 150),
+            ("49.9", 50),
+            ("3000000000", 300),
+            ("-3000000000", 50),
+            ("1e3", 300),
+            ("\"150\"", 100),
+            ("true", 100),
+            ("null", 100),
+        ] {
+            let path = temp_file("ui-scale-garbage");
+            fs::write(&path, format!("{{\"UiScalePercent\":{raw}}}")).unwrap();
+            let mut ours = load_settings_from(&path);
+            assert_eq!(ours.ui_scale_percent, want, "stored {raw}");
+            ours.pause_on_mouse = true;
+            save_settings_to(&path, &ours).unwrap();
+            let doc: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(
+                doc["UiScalePercent"],
+                serde_json::json!(want),
+                "stored {raw}"
+            );
+        }
     }
 
     #[test]

@@ -30,6 +30,7 @@ pub mod file_assoc;
 mod playback_strip;
 pub(crate) mod runner_prompt;
 pub mod scheduler;
+pub mod ui_scale;
 
 /// Separator between the runner template bytes and the appended payload.
 /// Chosen to be vanishingly unlikely inside a binary or `.mcr` text; the
@@ -1187,6 +1188,14 @@ fn play_payload_impl(
     //. `maybe_new` returns `None` only on
     // `OPENRECORDER_RUN_NO_UI` or when no UI can be created, and the
     // `ui` flag keeps `play_payload_with` (tests) headless.
+    // Whole-window accessibility scale (`UiScalePercent`): the strip
+    // and prompt dialogs are this process's first windows, so export
+    // the factor before creating either — the recorder/launcher do
+    // the same at startup (see `ui_scale`). Without this the runner
+    // strip stayed at native scale while every other window scaled.
+    if ui {
+        ui_scale::apply_ui_scale(&engine.settings());
+    }
     let strip = if ui {
         playback_strip::PlaybackStripUi::maybe_new(
             &engine,
