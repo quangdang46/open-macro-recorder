@@ -105,7 +105,11 @@ evidence from the named platform before it is marked done.
   longer match phantom black pixels between monitors; backends that
   cannot enumerate monitors keep the bounding-box behaviour). Windows
   capture is clamped to the virtual screen and macOS capture is
-  strict exact-rect since 2026-12-16.
+  strict exact-rect since 2026-12-16. FIND IMAGE adversarial
+  near-match tiling cost is bounded by a multi-probe filter since
+  2026-12-16 (match results and scan order unchanged, stop flag
+  polled mid-comparison; test-pending — the `search_bitmap` tests
+  did not run behind the cargo flock queue).
 - **Menus/popups:** Insert/IF submenu panels clamp and scroll inside
   the window, re-hovering the open menu title no longer collapses
   its submenu, and disabled context-menu rows cannot open submenus
@@ -114,8 +118,10 @@ evidence from the named platform before it is marked done.
   test-pending); real-desktop scroll/hover check remains below.
 - **Find:** repeating the same Find query advances to the next match
   with wrap, and an empty query matches nothing, since 2026-12-16.
-  There is no Replace feature (parity); the Find prompt does not
-  prefill the previous query yet.
+  There is no Replace feature (parity). The Find prompt prefills the
+  previous query, selected, since 2026-12-16 (Enter advances, typing
+  replaces; a not-found query is still prefilled, an empty submit
+  keeps it; test-pending).
 - **Playback pause:** stale/duplicate pause after stop or finish is
   dropped since 2026-12-16, so a late PauseOnMouse burst cannot
   resurrect a finished run. Keep-awake during playback (Linux
@@ -178,8 +184,12 @@ evidence from the named platform before it is marked done.
   behaviour in read-only directories or without room for the
   snapshot. Crash/power-loss mid-write can still tear (the streamed
   snapshot survives for manual salvage until the orphan sweep; the
-  loader does not auto-restore). Remaining: orphan tmp in arbitrary
-  user directories is not swept.
+  loader does not auto-restore). Orphan tmp in arbitrary user
+  directories is swept for the exact destination being written again
+  since 2026-12-16 (exact pattern, stale stamp and mtime, foreign
+  pid, once per destination per process; compile output likewise;
+  test-pending). Remaining: orphans whose destination is never
+  written again are not swept.
 - Launcher typed relative macro paths are stored absolute since
   2026-12-16; pre-existing relative entries that resolve under the
   current cwd are migrated on load, unresolvable ones keep their
@@ -187,7 +197,12 @@ evidence from the named platform before it is marked done.
   Dash-leading open targets are absolutized/rejected so
   xdg-open/`open` never see them as options; shebang-less scripts
   run via `/bin/sh` keeping arguments, including under pkexec.
-  Elevated Linux document opens still drop extra arguments.
+  Linux document opens forward extra arguments to the associated
+  application since 2026-12-16, elevated opens included (association
+  resolved before elevation, stale associations declined); when no
+  association resolves faithfully the open falls back to xdg-open
+  and logs that the arguments were dropped (test-pending, real
+  pkexec check above).
 - Scheduler: launchd/cron recurring start dates honoured, cron
   OneTime missed-window handling, and crontab newline glue fixed
   2026-12-15/16. Already-missed OneTime blocks heal at startup
@@ -248,16 +263,20 @@ evidence from the named platform before it is marked done.
   closed 2026-12-16 (save-side sanitize, negative window origin,
   compiled-EXE trailer hotkey sanitize, launcher hotkey `vk`
   garbage sanitized to unbound; test-pending); `-0` sign
-  and >50-digit mantissa numeric edges;
-  FIND IMAGE adversarial near-match tiling cost;
-  Wayland-native and text/URL file drag-and-drop (Windows,
-  Linux/X11 XDND and macOS delivery shipped, the latter two
-  2026-12-17 via the winit event filter, test-pending, real
-  Finder/XDND check outstanding); no real updater (manual
-  check opens the releases page since 2026-12-16); no
-  autosave/crash recovery (parity); Save As not added to Recent
-  (parity); C# stdout
-  inherited and invisible in the GUI.
+  and >50-digit mantissa numeric edges pinned closed 2026-12-16
+  (exact decimal bound check, signed zero preserved but never
+  flipping comparisons, long mantissas judged by value across the
+  numeric/integer/clipboard/up-down parsers; test-pending);
+  file drag-and-drop delivery shipped (Windows, Linux/X11 XDND and
+  macOS, the latter two 2026-12-17 via the winit event filter,
+  test-pending, real Finder/XDND check outstanding) with
+  Wayland-native and text/URL drops still undelivered; no real
+  updater (manual check opens the releases page since 2026-12-16);
+  no autosave/crash recovery (parity); Save As not added to Recent
+  (parity); RUN CSHARP stdout is captured since 2026-12-16 (bounded
+  tail logged when stdout is not a terminal and surfaced in the
+  crash report, instead of inherited and invisible in the GUI;
+  test-pending, real-SDK run above).
 
 ## Hard platform limits (documented, not bugs)
 
