@@ -1083,9 +1083,11 @@ pub fn apply_welcome_draft_to_form(draft: &WelcomeDraft, form: &WelcomeForm) {
 
 /// `lblVersion` — the designer placeholder is `"2.2.2.2"` but the specified
 /// ctor overwrites it with `Assembly.GetExecutingAssembly().GetName()
-/// .Version` = `"0.1.0.0"`, so the
-/// runtime text is the assembly version, not the designer value.
-pub const ABOUT_VERSION_TEXT: &str = "0.1.0.0";
+/// .Version`, so the runtime text is the assembly version, not the
+/// designer value. Derived from the workspace package version (the
+/// same source `--version` prints) with a trailing `.0` build field,
+/// so a version bump cannot leave About showing a stale release.
+pub const ABOUT_VERSION_TEXT: &str = concat!(env!("CARGO_PKG_VERSION"), ".0");
 /// `lblDescription` when `VerifySerialNumber() != OK`.
 pub const ABOUT_UNREGISTERED_TEXT: &str = "UNREGISTERED";
 
@@ -1831,7 +1833,26 @@ mod tests {
             "Registered to: \nJane"
         );
         // C# ctor shows the assembly version, not the designer "2.2.2.2".
-        assert_eq!(ABOUT_VERSION_TEXT, "0.1.0.0");
+        assert_eq!(ABOUT_VERSION_TEXT, concat!(env!("CARGO_PKG_VERSION"), ".0"));
+    }
+
+    #[test]
+    fn exe_version_info_derives_from_package_version() {
+        // The Windows VS_VERSIONINFO fixed fields + strings in both
+        // build scripts must derive from CARGO_PKG_VERSION like
+        // About/`--version` — hard-coded tuples/strings shipped a
+        // fixed version disagreeing with the string version.
+        for src in [
+            include_str!("../build.rs"),
+            include_str!("../../app/build.rs"),
+        ] {
+            assert!(src.contains("CARGO_PKG_VERSION"), "build.rs must derive version");
+            assert!(!src.contains("version_5_9"), "stale fixed version tuple");
+            assert!(
+                !src.contains("\"FileVersion\", \""),
+                "hard-coded FileVersion string"
+            );
+        }
     }
 
     #[test]

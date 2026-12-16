@@ -28,7 +28,19 @@ fn main() {
         // (no VOS_NT high word), and .NET emits the fixed-fileinfo
         // fields plus the StringFileInfo FileVersion/ProductVersion
         // and an "Assembly Version" string.
-        let version_5_9_0_0: u64 = (5u64 << 48) | (9u64 << 32) | (0u64 << 16) | 0u64;
+        // Fixed-fileinfo version derived from the workspace package
+        // version (same source as `--version`/About) with a trailing
+        // `.0` build field — a hard-coded tuple here previously kept
+        // shipping a stale fixed version that disagreed with the
+        // StringFileInfo strings below after a version bump.
+        let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+        let mut parts = pkg_version
+            .split('.')
+            .map(|n| n.parse::<u64>().unwrap_or(0));
+        let version_fixed: u64 = (parts.next().unwrap_or(0) << 48)
+            | (parts.next().unwrap_or(0) << 32)
+            | (parts.next().unwrap_or(0) << 16);
+        let version_text = format!("{pkg_version}.0");
         res.set("Comments", "Macro Recorder")
             .set("CompanyName", "OpenMacroRecorder")
             .set("FileDescription", "MacroRecorder")
@@ -39,15 +51,15 @@ fn main() {
             // emitted (documented residual, docs/internal design notes BJ5).
             .set("OriginalFilename", "MacroRecorder.exe")
             .set("ProductName", "MacroRecorder")
-            .set_version_info(winresource::VersionInfo::FILEVERSION, version_5_9_0_0)
-            .set_version_info(winresource::VersionInfo::PRODUCTVERSION, version_5_9_0_0)
+            .set_version_info(winresource::VersionInfo::FILEVERSION, version_fixed)
+            .set_version_info(winresource::VersionInfo::PRODUCTVERSION, version_fixed)
             .set_version_info(winresource::VersionInfo::FILEFLAGSMASK, 0x3F)
             .set_version_info(winresource::VersionInfo::FILEOS, 0x00000004)
             .set_version_info(winresource::VersionInfo::FILETYPE, 1)
             .set_version_info(winresource::VersionInfo::FILESUBTYPE, 0)
-            .set("FileVersion", "0.1.0.0")
-            .set("ProductVersion", "0.1.0.0")
-            .set("Assembly Version", "0.1.0.0");
+            .set("FileVersion", &version_text)
+            .set("ProductVersion", &version_text)
+            .set("Assembly Version", &version_text);
         // MacroRecorder.exe / MacroLauncher.exe embed a 2583-byte
         // RT_MANIFEST (asInvoker + dpiAware/dpiAwareness) — byte-
         // identical to the reference's app.manifest; the vendored copy at
@@ -91,15 +103,15 @@ fn main() {
             // emitted (documented residual, docs/internal design notes BJ5).
             .set("OriginalFilename", "MacroLauncher.exe")
             .set("ProductName", "MacroRecorder")
-            .set_version_info(winresource::VersionInfo::FILEVERSION, version_5_9_0_0)
-            .set_version_info(winresource::VersionInfo::PRODUCTVERSION, version_5_9_0_0)
+            .set_version_info(winresource::VersionInfo::FILEVERSION, version_fixed)
+            .set_version_info(winresource::VersionInfo::PRODUCTVERSION, version_fixed)
             .set_version_info(winresource::VersionInfo::FILEFLAGSMASK, 0x3F)
             .set_version_info(winresource::VersionInfo::FILEOS, 0x00000004)
             .set_version_info(winresource::VersionInfo::FILETYPE, 1)
             .set_version_info(winresource::VersionInfo::FILESUBTYPE, 0)
-            .set("FileVersion", "0.1.0.0")
-            .set("ProductVersion", "0.1.0.0")
-            .set("Assembly Version", "0.1.0.0");
+            .set("FileVersion", &version_text)
+            .set("ProductVersion", &version_text)
+            .set("Assembly Version", &version_text);
         // Same 2583-byte app.manifest as the recorder (byte-identical
         // in the reference binaries).
         res.set_manifest_file(concat!(env!("CARGO_MANIFEST_DIR"), "/app.manifest"));
