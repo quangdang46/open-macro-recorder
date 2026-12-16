@@ -2562,18 +2562,35 @@ impl AppState {
                 continue;
             }
             // Trim the LEADING edge (indented clipboard text) and the
-            // CRLF/tab tail, but never trailing spaces: they can be the
-            // empty last field of a copied command (`LABEL : `,
-            // `COMMENT : `, `COPY FILE :  : `...). A full trim turns
+            // single CRLF `\r`, but never trailing spaces or tabs:
+            // they can be the empty last field of a copied command
+            // (`LABEL : `, `COMMENT : `, `COPY FILE :  : `...) or
+            // payload text itself (`COMMENT : note\t` — the dialog
+            // trims, but a hand-edited `.mcr` comment can end in a
+            // tab, and copy must round-trip it). A full trim turns
             // `LABEL : ` into `LABEL :`, which the parser rejects —
             // aborting the WHOLE paste, so copying any row with an
             // empty trailing field made paste silently do nothing.
-            let trimmed = line.trim_start().trim_end_matches(['\r', '\t']);
+            let trimmed = line.trim_start();
+            let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
             if trimmed.is_empty() {
                 continue;
             }
             match mcr::parse_command_string_auto(trimmed) {
                 Ok(Some(cmd)) => parsed.push(cmd),
+                Ok(None) | Err(_) if trimmed.ends_with('\t') => {
+                    // External clipboard text (spreadsheet TSV, a
+                    // trailing tab after a bare keyword like `ENDIF\t`)
+                    // still parses via the old tab-trimmed retry; a
+                    // copied row never reaches here because its
+                    // payload tab already parsed above.
+                    let retry = trimmed.trim_end_matches('\t');
+                    match mcr::parse_command_string_auto(retry) {
+                        Ok(Some(cmd)) => parsed.push(cmd),
+                        Ok(None) => {} // C# `return null` -> skip
+                        Err(_) => return MenuOutcome::Handled, // catch-all abort
+                    }
+                }
                 Ok(None) => {}                         // C# `return null` -> skip
                 Err(_) => return MenuOutcome::Handled, // C# catch-all abort
             }
@@ -5026,6 +5043,36 @@ mod tests {
         indented.set_clipboard_text("   \r\n  DELAY : 7  \r\n\t\nCOMMENT : x\r\n");
         indented.paste();
         assert_eq!(indented.collection().to_lines(), "DELAY : 7\nCOMMENT : x\n");
+    }
+
+    #[test]
+    fn paste_roundtrips_copied_comment_with_trailing_tab() {
+        // A hand-edited `.mcr` comment can end in a tab (the edit
+        // dialog trims, the file format does not). Copy serializes it
+        // verbatim; paste used to trim the tab tail, silently
+        // rewriting `COMMENT : note\t` to `COMMENT : note` (and a
+        // tab-only comment to an empty one).
+        let mut state = state_with_commands(&["COMMENT : note\t", "COMMENT : \t"]);
+        state.set_selection(&[0, 1]);
+        state.copy();
+        let mut other = AppState::new();
+        other.set_clipboard_text(state.clipboard_text().to_string());
+        other.paste();
+        assert_eq!(
+            other.collection().to_lines(),
+            "COMMENT : note\t\nCOMMENT : \t\n"
+        );
+        // External clipboard text with a tab after a bare keyword
+        // still pastes (tab-trimmed retry), and a payload tab on the
+        // next line is kept.
+        let mut external = AppState::new();
+        external.set_clipboard_text("ENDIF\t\r\nCOMMENT : keep\t\r\n");
+        external.paste();
+        assert_eq!(names(&external), vec!["END IF", "COMMENT"]);
+        assert_eq!(
+            external.collection().to_lines(),
+            "ENDIF\nCOMMENT : keep\t\n"
+        );
     }
 
     #[test]
