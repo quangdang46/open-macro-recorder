@@ -766,8 +766,12 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             // already set `hidden = true`.)
             guard_ui_action(|| {
                 let Some(win) = weak.upgrade() else { return };
+                // `is_available`, not mere construction: on Linux the
+                // StatusNotifierWatcher can die mid-session, and
+                // hiding to an icon no host displays would strand
+                // the window exactly like a failed tray creation.
                 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-                let have_tray = tray.borrow().as_ref().is_some();
+                let have_tray = tray.borrow().as_ref().is_some_and(|t| t.is_available());
                 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
                 let have_tray = false;
                 match minimize_to_tray_action(state_mt.borrow().dialog_open, have_tray) {
@@ -1116,6 +1120,11 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     // backend at all) hiding at boot would strand the window
     // forever. Same
     // guard as the minimize-to-tray toolbar button.
+    // Availability, not construction: a watcher that died between
+    // tray spawn and here displays no icon to restore from.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    let have_tray = tray.borrow().as_ref().is_some_and(|t| t.is_available());
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     let have_tray = tray.borrow().as_ref().is_some();
     if !minimized || !have_tray {
         // Initial show — a normal Show(), not a ShowMe pulse.
@@ -1188,13 +1197,14 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 // Only where a tray backend exists: without one hiding
                 // the window would leave no restore path. Same strand guard
                 // as the minimize-to-tray toolbar button: if `LauncherTray::new`
-                // failed there is no tray icon to restore from, so leave the
+                // failed — or the Linux watcher died mid-session — there is
+                // no tray icon to restore from, so leave the
                 // window iconic (taskbar/Dock restore still works) instead of
                 // hiding it.
                 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 if !state.borrow().dialog_open
                     && !win.get_hidden()
-                    && tray.borrow().as_ref().is_some()
+                    && tray.borrow().as_ref().is_some_and(|t| t.is_available())
                     && (win.window().is_minimized()
                         || strips::native_window_minimized(win.window()))
                 {
