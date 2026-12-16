@@ -7710,6 +7710,35 @@ mod tests {
             2,
             "dropdown rows must not paint under the scrollbar"
         );
+        // Thumb drag anchors the pointer in bar coords, not
+        // thumb-local mouse-y: the thumb moves with the scroll, so
+        // a local dy subtracts the thumb's own travel and the drag
+        // runs at half speed, never reaching the track end (the
+        // 112-item list could not be dragged to its last rows).
+        // Same fix in the command-list and launcher bars, which
+        // shared the pattern.
+        assert!(
+            base.contains(
+                "root.drag-start-y = root.arrow-h + root.thumb-y\n                        + thumb-ta.mouse-y;"
+            ) && base.contains(
+                "let dy = root.arrow-h + root.thumb-y\n                        + thumb-ta.mouse-y - root.drag-start-y;"
+            ),
+            "combo thumb drag must use bar-coord pointer y"
+        );
+        let dir2 = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let list = std::fs::read_to_string(dir2.join("ui/command_list.slint")).unwrap();
+        assert!(
+            list.contains("root.drag-start-y = root.arrow-h + root.thumb-y")
+                && list.contains("let dy = root.arrow-h + root.thumb-y"),
+            "command-list thumb drag must use bar-coord pointer y"
+        );
+        let launcher =
+            std::fs::read_to_string(dir2.join("ui/launcher_window.slint")).unwrap();
+        assert!(
+            launcher.contains("listview.drag-start-y = listview.arrow-h")
+                && launcher.contains("let dy = listview.arrow-h + listview.thumb-y"),
+            "launcher thumb drag must use bar-coord pointer y"
+        );
     }
 
     /// Combo dropdown flip/clamp audit: the in-window list always

@@ -1048,11 +1048,17 @@ export component CommandList inherits Rectangle {
                     if (!root.scroll-enabled) { return; }
                     if (ev.kind == PointerEventKind.down
                         && ev.button == PointerEventButton.left) {
-                        root.drag-start-y = thumb-ta.mouse-y;
+                        // Pointer y in bar coords (thumb-local
+                        // mouse-y would subtract the moving
+                        // thumb's own travel: half-speed drag
+                        // that cannot reach the track end).
+                        root.drag-start-y = root.arrow-h + root.thumb-y
+                            + thumb-ta.mouse-y;
                         root.drag-start-scroll = -flick.content-y;
                     } else if (ev.kind == PointerEventKind.move
                                && thumb-ta.pressed) {
-                        let dy = thumb-ta.mouse-y - root.drag-start-y;
+                        let dy = root.arrow-h + root.thumb-y
+                            + thumb-ta.mouse-y - root.drag-start-y;
                         if (root.thumb-range > 0px) {
                             let scrolled = root.drag-start-scroll
                                 + dy * root.max-scroll / root.thumb-range;

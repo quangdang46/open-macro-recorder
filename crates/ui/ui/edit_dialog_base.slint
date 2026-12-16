@@ -1238,11 +1238,19 @@ component ComboScrollBar inherits Rectangle {
                 if (!root.enabled) { return; }
                 if (ev.kind == PointerEventKind.down
                         && ev.button == PointerEventButton.left) {
-                    root.drag-start-y = thumb-ta.mouse-y;
+                    // Pointer y in bar coords: thumb-ta.mouse-y is
+                    // thumb-local, and the thumb moves with the
+                    // scroll, so a local dy would subtract the
+                    // thumb's own travel (half-speed drag that
+                    // cannot reach the track end). Anchor to the
+                    // bar: arrow + thumb offset + local y.
+                    root.drag-start-y = root.arrow-h + root.thumb-y
+                        + thumb-ta.mouse-y;
                     root.drag-start-scroll = -root.viewport-y;
                 } else if (ev.kind == PointerEventKind.move
                            && thumb-ta.pressed) {
-                    let dy = thumb-ta.mouse-y - root.drag-start-y;
+                    let dy = root.arrow-h + root.thumb-y
+                        + thumb-ta.mouse-y - root.drag-start-y;
                     if (root.thumb-range > 0px) {
                         let scrolled = root.drag-start-scroll
                             + dy * root.max-scroll / root.thumb-range;
