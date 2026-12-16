@@ -4,8 +4,11 @@
 //! Roslyn) and invokes `Program.Main`. There is no Roslyn equivalent in
 //! Rust, so when a .NET SDK is present this module shells out to it:
 //! a throwaway SDK-style project is built in a temp dir and the produced
-//! DLL is run, with stdio inherited so `Console` output and any GUI the
-//! script opens behave like the in-process specified. Compile errors are
+//! DLL is run, with stdin inherited and stdout/stderr piped through
+//! tee drains (live to our own stdout/stderr, bounded tail kept) so
+//! `Console` output behaves like the in-process specified on a
+//! terminal and is not silently lost in the GUI, which has no
+//! console. Compile errors are
 //! parsed back into the specified `"Line N: msg"` shape and surfaced
 //! through the same `ShowMessage` channel the specified behaviour uses for compile
 //! failures.
@@ -78,8 +81,9 @@ pub enum RunCSharpOutcome {
     /// The script ran but `Main` exited non-zero (or was killed by a
     /// signal, reported as `-1`). The string is the tail of the
     /// script's stderr (the unhandled-exception report, when there
-    /// is one) — in the GUI there is no console, so inherited stderr
-    /// alone would leave the user with a bare exit code.
+    /// is one; the stdout tail when stderr is empty) — in the GUI
+    /// there is no console, so inherited stdio alone would leave
+    /// the user with a bare exit code.
     NonZeroExit(i32, String),
     /// An infrastructure failure (temp dir, spawning, …) with a
     /// human-readable message for the `ShowMessage` channel.
@@ -737,6 +741,91 @@ fn crash_detail(stderr_text: &str) -> String {
     detail.trim().to_string()
 }
 
+/// Which of our own streams a drain thread tees the child's output to.
+#[derive(Clone, Copy)]
+enum Tee {
+    Stdout,
+    Stderr,
+}
+
+/// Drain a piped child stream on a thread: tee every chunk live to
+/// our own stdout/stderr (terminal users see exactly what full
+/// inheritance showed, including partial lines) and keep a bounded
+/// tail for the caller. Draining concurrently is what keeps a
+/// spewing script from deadlocking on the ~64 KiB pipe buffer, and
+/// the tail cap keeps it from growing memory unbounded. The tail
+/// arrives on the returned channel at pipe EOF.
+fn spawn_tee_drain<R: std::io::Read + Send + 'static>(
+    mut reader: R,
+    tee: Tee,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        use std::io::Write;
+        const TAIL_CAP: usize = 64 * 1024;
+        let mut tail: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    match tee {
+                        Tee::Stdout => {
+                            let mut out = std::io::stdout().lock();
+                            let _ = out.write_all(&chunk[..n]);
+                            let _ = out.flush();
+                        }
+                        Tee::Stderr => {
+                            let _ = std::io::stderr().write_all(&chunk[..n]);
+                        }
+                    }
+                    tail.extend_from_slice(&chunk[..n]);
+                    if tail.len() > TAIL_CAP {
+                        let excess = tail.len() - TAIL_CAP;
+                        tail.drain(..excess);
+                    }
+                }
+            }
+        }
+        let _ = tx.send(tail);
+    });
+    rx
+}
+
+/// The log line for a finished script's captured stdout, if any.
+/// On a terminal the tee already showed the output live, so logging
+/// it again would double-print. When stdout is not a terminal —
+/// the GUI (no console; `Console.WriteLine` was simply lost) or a
+/// headless run with stdout redirected — the captured tail goes to
+/// stderr, the engine's log channel (`err_line!`), bounded so a
+/// spewing script cannot flood the log.
+fn stdout_log_message(tail: &[u8], stdout_is_terminal: bool) -> Option<String> {
+    if stdout_is_terminal {
+        return None;
+    }
+    let text = String::from_utf8_lossy(tail);
+    let text = text.trim_end();
+    if text.trim().is_empty() {
+        return None;
+    }
+    const LOG_CAP: usize = 8 * 1024;
+    let mut start = text.len().saturating_sub(LOG_CAP);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    Some(format!(
+        "openrecorder: RUN CSHARP stdout:\n{}",
+        &text[start..]
+    ))
+}
+
+fn log_stdout_tail(tail: &[u8]) {
+    use std::io::IsTerminal;
+    if let Some(msg) = stdout_log_message(tail, std::io::stdout().is_terminal()) {
+        crate::err_line!("{msg}");
+    }
+}
+
 /// Execute one `RUN CSHARP` payload. See the module docs for the design.
 pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome {
     // Stop may have landed between the engine's command-boundary check
@@ -862,8 +951,8 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
         WaitOutcome::Finished(_) => {}
     }
 
-    // 4. Run the built DLL with inherited stdio, like the specified
-    // in-process `Main` (Console output visible, the desktop UI windows open).
+    // 4. Run the built DLL like the specified in-process `Main`
+    // (Console output visible, the desktop UI windows open).
     let dll = dir.join("bin").join("Release").join(&tfm).join("run.dll");
     let mut run = dotnet_base(&dll.to_string_lossy());
     if roll_forward {
@@ -872,58 +961,54 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
         run.env("DOTNET_ROLL_FORWARD", "LatestMajor");
     }
     run.current_dir(&dir);
-    // Stderr is piped (stdout stays inherited): a drain thread tees
-    // it live to our own stderr — terminal users see exactly what
-    // they saw with full inheritance — and keeps a bounded tail so
-    // a crash can report the unhandled exception through
-    // `ShowMessage` instead of a bare exit code (the GUI has no
-    // console; the exception text was simply lost there). The tail
-    // is capped so a spewing script cannot grow memory unbounded.
-    run.stderr(Stdio::piped());
+    // Stdout and stderr are both piped through tee drains: live to
+    // our own streams (terminal users see exactly what full
+    // inheritance showed) with a bounded tail kept. The stderr tail
+    // lets a crash report the unhandled exception through
+    // `ShowMessage` instead of a bare exit code; the stdout tail is
+    // logged after the run when stdout is not a terminal, so
+    // `Console.WriteLine` output is not silently lost in the GUI,
+    // which has no console. Stdin stays inherited.
+    run.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match spawn_dotnet(&mut run, Some(dir.clone())) {
         Ok(c) => c,
         Err(_) => return RunCSharpOutcome::DotnetMissing,
     };
     let run_pid = child.id();
-    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    if let Some(mut stderr) = child.stderr.take() {
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            const TAIL_CAP: usize = 64 * 1024;
-            let mut tail: Vec<u8> = Vec::new();
-            let mut chunk = [0u8; 8192];
-            loop {
-                match stderr.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let _ = std::io::stderr().write_all(&chunk[..n]);
-                        tail.extend_from_slice(&chunk[..n]);
-                        if tail.len() > TAIL_CAP {
-                            let excess = tail.len() - TAIL_CAP;
-                            tail.drain(..excess);
-                        }
-                    }
-                }
-            }
-            let _ = stderr_tx.send(tail);
-        });
-    }
+    let stdout_rx = child.stdout.take().map(|s| spawn_tee_drain(s, Tee::Stdout));
+    let stderr_rx = child.stderr.take().map(|s| spawn_tee_drain(s, Tee::Stderr));
     let run_outcome = wait_child(&mut child, is_stopped, None);
     clear_active_child(run_pid);
+    // Bounded like the probe drain: a grandchild holding a pipe
+    // open must not wedge playback after the script ended. The
+    // stop arm waits only briefly — the tree was just killed, so
+    // EOF is imminent, and stop must stay prompt.
+    let drain_tail = |rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>, wait: Duration| {
+        rx.and_then(|rx| rx.recv_timeout(wait).ok())
+            .unwrap_or_default()
+    };
     match run_outcome {
-        WaitOutcome::Stopped => RunCSharpOutcome::Stopped,
-        WaitOutcome::TimedOut => RunCSharpOutcome::Stopped, // unreachable: no timeout set
-        WaitOutcome::Finished(status) if status.success() => RunCSharpOutcome::Executed,
+        WaitOutcome::Stopped | WaitOutcome::TimedOut => {
+            // TimedOut is unreachable: no timeout set on the run phase.
+            log_stdout_tail(&drain_tail(stdout_rx, Duration::from_millis(500)));
+            RunCSharpOutcome::Stopped
+        }
+        WaitOutcome::Finished(status) if status.success() => {
+            log_stdout_tail(&drain_tail(stdout_rx, Duration::from_secs(2)));
+            RunCSharpOutcome::Executed
+        }
         WaitOutcome::Finished(status) => {
-            // Bounded like the probe drain: a grandchild holding the
-            // pipe open must not wedge playback after the script died.
-            let tail = stderr_rx
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap_or_default();
-            RunCSharpOutcome::NonZeroExit(
-                status.code().unwrap_or(-1),
-                crash_detail(&String::from_utf8_lossy(&tail)),
-            )
+            let stdout_tail = drain_tail(stdout_rx, Duration::from_secs(2));
+            log_stdout_tail(&stdout_tail);
+            let stderr_tail = drain_tail(stderr_rx, Duration::from_secs(2));
+            let mut detail = crash_detail(&String::from_utf8_lossy(&stderr_tail));
+            if detail.is_empty() {
+                // The script printed its diagnostics to stdout and
+                // died without a stderr report — surface that
+                // instead of a bare exit code.
+                detail = crash_detail(&String::from_utf8_lossy(&stdout_tail));
+            }
+            RunCSharpOutcome::NonZeroExit(status.code().unwrap_or(-1), detail)
         }
     }
 }
@@ -971,6 +1056,28 @@ mod tests {
                 None => std::env::remove_var(self.key),
             }
         }
+    }
+
+    #[test]
+    fn stdout_log_message_only_when_not_a_terminal() {
+        // Terminal: the tee already showed it live — no double print.
+        assert_eq!(stdout_log_message(b"hello\n", true), None);
+        // GUI / redirected stdout: captured output reaches the log.
+        assert_eq!(
+            stdout_log_message(b"hello\n", false).as_deref(),
+            Some("openrecorder: RUN CSHARP stdout:\nhello")
+        );
+        // Nothing printed: nothing logged.
+        assert_eq!(stdout_log_message(b"", false), None);
+        assert_eq!(stdout_log_message(b"  \n", false), None);
+        // A spewing script cannot flood the log: bounded tail kept.
+        let spew = vec![b'y'; 64 * 1024];
+        let msg = stdout_log_message(&spew, false).unwrap();
+        assert!(
+            msg.len() < 8 * 1024 + 64,
+            "log message unbounded: {}",
+            msg.len()
+        );
     }
 
     #[test]
@@ -1153,6 +1260,8 @@ mod tests {
     /// - `sleep`: like `ok`, but running a DLL sleeps 30s (stop test).
     /// - `probe-spew`: `--list-runtimes` prints the runtime line plus
     ///   1 MiB of junk (far over the ~64 KiB pipe buffer).
+    /// - `stdout-spew`: running a DLL prints 256 KiB to stdout.
+    /// - `stdout-crash`: running a DLL prints to stdout, exits 3.
     /// - `grandchild`: running a DLL backgrounds `sleep 30`, records
     ///   its pid in `$STUB_MARKER`, and waits (stop tree-kill test).
     /// - `sdk-older-than-runtime`: runtime 9.0 but only SDK 8.0 —
@@ -1233,6 +1342,14 @@ case "$1" in
         echo "Unhandled exception. System.InvalidOperationException: boom from script" >&2
         echo "   at Program.Main() in Program.cs:line 5" >&2
         exit 134
+        ;;
+      stdout-spew)
+        head -c 262144 /dev/zero | tr '\0' 'y'
+        echo
+        ;;
+      stdout-crash)
+        echo "printed before crash"
+        exit 3
         ;;
     esac
     echo "ran $1 rollforward=${DOTNET_ROLL_FORWARD:-}" >> "$STUB_MARKER"
@@ -1335,6 +1452,44 @@ esac
                 debug.contains("InvalidOperationException") && debug.contains("boom from script"),
                 "crash outcome lost the stderr exception: {debug}"
             );
+        }
+
+        #[test]
+        fn stub_dotnet_stdout_spew_over_pipe_buffer_still_executes() {
+            // Script stdout is piped (captured for the GUI log), so
+            // it must be drained concurrently: reading only after
+            // exit would deadlock a spewing script on the ~64 KiB
+            // pipe buffer. 256 KiB of Console output must not stall
+            // or fail the run.
+            let stub = StubDotnet::new("stdout-spew");
+            let start = Instant::now();
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            assert_eq!(out, RunCSharpOutcome::Executed);
+            assert!(stub.marker_contents().contains("run.dll"));
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "spewing script stalled playback: {:?}",
+                start.elapsed()
+            );
+        }
+
+        #[test]
+        fn stub_dotnet_crash_without_stderr_surfaces_stdout() {
+            // A script that prints its diagnostics to stdout and
+            // exits non-zero with no stderr report: the outcome
+            // must carry the stdout tail instead of a bare code
+            // (in the GUI the printed line was previously lost).
+            let _stub = StubDotnet::new("stdout-crash");
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            match out {
+                RunCSharpOutcome::NonZeroExit(3, detail) => {
+                    assert!(
+                        detail.contains("printed before crash"),
+                        "stdout lost from crash detail: {detail}"
+                    );
+                }
+                other => panic!("expected NonZeroExit(3, ..), got {other:?}"),
+            }
         }
 
         #[test]
