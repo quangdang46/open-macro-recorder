@@ -29,10 +29,10 @@
 //   Delete is intentionally NOT bound — the desktop UI KeyPress never sees it.
 //
 // .mcr file drop from the OS file manager is handled at the WINDOW
-// level in Rust (`file_drop.rs`: Windows DragAcceptFiles/WM_DROPFILES
-// subclass, Linux/X11 + macOS via the winit event filter, dirty-gated
-// open; Wayland-native and text/URL drops are documented residuals
-// there). The reference only sets AllowDrop
+// level in Rust (`file_drop.rs`: winit event filter on every
+// platform, plus a Windows DragAcceptFiles/WM_DROPFILES subclass as
+// the elevated-process fallback, dirty-gated open; Wayland-session
+// and text/URL drops are documented residuals there). The reference only sets AllowDrop
 // on the ListView for its internal ItemDrag — there is no form-level
 // file drop anywhere in the reference source, so this is a deliberate
 // usability addition, not parity behaviour.
