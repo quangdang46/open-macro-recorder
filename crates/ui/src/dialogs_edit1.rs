@@ -336,6 +336,47 @@ pub(crate) fn reject_escaped_field_unrepresentable(stored: &str) -> Result<(), D
     Ok(())
 }
 
+/// Reject a window caption / process name the `.mcr` title escape
+/// cannot represent. Titles escape only `" : "` -> `" :: "` on write
+/// and unescape `" :: "` -> `" : "` on load (`{#crlf#}` is literal
+/// here, unlike the text fields above), and every title command
+/// carries fields after the title, so it is always a middle field.
+///
+/// A literal `" :: "` therefore reads back as `" : "` — the reloaded
+/// command matches a different window/process than the one picked —
+/// a trailing `" :"` merges with the following separator (truncating
+/// the title and shifting the flag/tail fields), and the overlapping
+/// `" : : "` re-splits the same way. No alternative encoding exists
+/// without changing what existing files containing those spellings
+/// mean, so the dialog refuses them up front, like the checks above.
+///
+/// The check simulates the exact write -> split -> unescape round
+/// trip against a sentinel tail instead of substring-matching:
+/// some spellings containing `" :: "` do round-trip (`"a : :: b"`
+/// writes `"a :: :: b"`, whose first `" :: "` unescapes back), a
+/// lone `":"` re-splits to itself in a middle field, and `"a : : b"`
+/// corrupts despite containing no `" :: "` at all. A title loaded
+/// from disk always passes (it is the unescape of a split field),
+/// so this never traps an unchanged command. Callers pass the exact
+/// value that will be stored.
+pub(crate) fn reject_caption_unrepresentable(stored: &str) -> Result<(), DialogReject> {
+    let escaped = stored.replace(" : ", " :: ");
+    let line = format!("CAPTION : {escaped} : 1");
+    let mut fields = line.split(" : ");
+    let round_trips = matches!(
+        (fields.next(), fields.next(), fields.next(), fields.next()),
+        (Some("CAPTION"), Some(field), Some("1"), None)
+            if field.replace(" :: ", " : ") == stored
+    );
+    if round_trips {
+        Ok(())
+    } else {
+        Err(DialogReject::Message(
+            "This text cannot be stored exactly — the macro file format uses \" :: \" to store \" : \", so spellings such as \" :: \", \" : : \" or a trailing \" :\" would change when the macro is saved and reloaded. Please remove one of the colons or the surrounding spaces.",
+        ))
+    }
+}
+
 /// Normalize a multiline editor's text to CRLF line endings — the
 /// specified multiline `TextBox.Text` always returns CRLF, whatever
 /// was typed or pasted. Slint returns LF for typed/pasted lines (and
@@ -1339,8 +1380,10 @@ impl WaitForWindowDraft {
             });
         }
         let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
+        let window_caption = single_line_text(&self.window_title_text);
+        reject_caption_unrepresentable(&window_caption)?;
         let fields = WaitForWindowDialogFields {
-            window_caption: single_line_text(&self.window_title_text),
+            window_caption,
             exists: self.wait_index == 0,
             pause_in_milliseconds: timeout,
             treat_as_regex: self.treat_as_regex,
@@ -1408,8 +1451,10 @@ impl WaitForProcessDraft {
             });
         }
         let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
+        let process_name = single_line_text(&self.process_name_text);
+        reject_caption_unrepresentable(&process_name)?;
         let fields = WaitForProcessDialogFields {
-            process_name: single_line_text(&self.process_name_text),
+            process_name,
             exists: self.wait_index == 0,
             pause_in_milliseconds: timeout,
             treat_as_regex: self.treat_as_regex,
@@ -2652,6 +2697,50 @@ mod tests {
         draft.apply(&mut cmd).unwrap();
         assert_eq!(cmd.process_name, "note pad");
         assert!(!cmd.to_line().contains('\r'), "{}", cmd.to_line());
+    }
+
+    #[test]
+    fn wait_caption_rejects_unrepresentable_spellings() {
+        // Titles escape only " : " -> " :: ": a literal " :: " reads
+        // back as " : " (matching a different window/process after
+        // reload), a trailing " :" merges with the tail separator,
+        // and the overlapping " : : " re-splits and shifts the tail.
+        // Both WAIT drafts must refuse those and leave the command
+        // untouched.
+        for bad in ["a :: b", "foo :", "a : : b", "a ::\nb"] {
+            let mut cmd = WaitForWindowCommand::new();
+            cmd.window_caption = "orig".to_string();
+            let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+            draft.window_title_text = bad.to_string();
+            assert!(
+                matches!(draft.apply(&mut cmd), Err(DialogReject::Message(_))),
+                "title {bad:?} must be rejected"
+            );
+            assert_eq!(cmd.window_caption, "orig");
+
+            let mut cmd = WaitForProcessCommand::new();
+            cmd.process_name = "orig".to_string();
+            let mut draft = WaitForProcessDraft::load(&cmd).unwrap();
+            draft.process_name_text = bad.to_string();
+            assert!(
+                matches!(draft.apply(&mut cmd), Err(DialogReject::Message(_))),
+                "process {bad:?} must be rejected"
+            );
+            assert_eq!(cmd.process_name, "orig");
+        }
+        // Representable neighbours stay accepted verbatim: the
+        // separator itself, "::" without both surrounding spaces, a
+        // lone ":" (middle field), "a : :: b" (its escape unescapes
+        // back to itself) and a literal "{#crlf#}" (not special in
+        // titles).
+        for ok in ["a : b", "a ::", ":: b", ":", "a : :: b", "x{#crlf#}y"] {
+            let mut cmd = WaitForWindowCommand::new();
+            cmd.window_caption = "orig".to_string();
+            let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+            draft.window_title_text = ok.to_string();
+            draft.apply(&mut cmd).unwrap();
+            assert_eq!(cmd.window_caption, ok);
+        }
     }
 
     // ----- WaitForUser -----

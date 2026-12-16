@@ -83,7 +83,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
-    multiline_text, notify_reject_focus, process_names_for_dialog,
+    multiline_text, notify_reject_focus, process_names_for_dialog, reject_caption_unrepresentable,
     reject_escaped_field_unrepresentable, reject_field_separator, reject_last_field_separator,
     single_line_text, window_titles_for_dialog, DialogReject, EditDialogHooks, FocusField,
     NotifyRequest,
@@ -707,9 +707,11 @@ impl WindowTitleDraft {
                 focus: "windows",
             });
         }
+        let window_caption = single_line_text(&self.window_title_text);
+        reject_caption_unrepresentable(&window_caption)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::WindowCaption(
             openrecorder_engine::command::WindowCaptionDialogFields {
-                window_caption: single_line_text(&self.window_title_text),
+                window_caption,
                 treat_as_regex: self.treat_as_regex,
             },
         ));
@@ -928,9 +930,11 @@ impl MoveWndDraft {
         if self.window_state == SLINT_STATE_NORMAL && (w == 0 || h == 0) {
             return Err(DialogReject::Message(INVALID_SIZE_MESSAGE));
         }
+        let window_caption = single_line_text(&self.window_title_text);
+        reject_caption_unrepresentable(&window_caption)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::MoveWindow(
             openrecorder_engine::command::MoveWindowDialogFields {
-                window_caption: single_line_text(&self.window_title_text),
+                window_caption,
                 treat_as_regex: self.treat_as_regex,
                 state: dialog_state_to_stored(self.window_state),
                 // Wrapping edges, like the file parser: parsed
@@ -1029,9 +1033,11 @@ impl IfProcessDraft {
                 focus: "processes",
             });
         }
+        let process_name = single_line_text(&self.process_name_text);
+        reject_caption_unrepresentable(&process_name)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::ProcessName(
             openrecorder_engine::command::ProcessNameDialogFields {
-                process_name: single_line_text(&self.process_name_text),
+                process_name,
                 treat_as_regex: self.treat_as_regex,
             },
         ));
@@ -2565,6 +2571,88 @@ mod tests {
                 focus: "windows",
             })
         );
+    }
+
+    #[test]
+    fn caption_drafts_reject_unrepresentable_spellings() {
+        // Every caption/process title escapes only " : " -> " :: "
+        // on write and unescapes on load, so a literal " :: " would
+        // match a different window/process after save/reload, a
+        // trailing " :" merges with the flag separator, and the
+        // overlapping " : : " re-splits and shifts the tail. All
+        // three title drafts refuse those, leaving the command
+        // untouched; representable neighbours stay accepted.
+        for bad in ["a :: b", "foo :", "a : : b"] {
+            let cmd = shared(CloseWindowCommand {
+                window_caption: "orig".into(),
+                treat_as_regex: false,
+            });
+            assert!(
+                matches!(
+                    WindowTitleDraft {
+                        window_title_text: bad.into(),
+                        treat_as_regex: true,
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::Message(_))
+                ),
+                "caption {bad:?} must be rejected"
+            );
+            assert_eq!(
+                lock_command(&cmd).unwrap().to_line(),
+                "CLOSE WINDOW : orig : 0"
+            );
+
+            let cmd = shared(MoveWindowCommand {
+                window_caption: "orig".into(),
+                treat_as_regex: false,
+                state: 0,
+                rect: Rect::new(0, 0, 10, 10),
+            });
+            let mut d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            d.window_title_text = bad.into();
+            assert!(
+                matches!(d.commit(&cmd), Err(DialogReject::Message(_))),
+                "move caption {bad:?} must be rejected"
+            );
+            assert!(lock_command(&cmd).unwrap().to_line().contains(" : orig : "));
+
+            let cmd = shared(IfProcessExistsCommand {
+                process_name: "orig".into(),
+                treat_as_regex: false,
+            });
+            assert!(
+                matches!(
+                    IfProcessDraft {
+                        process_name_text: bad.into(),
+                        treat_as_regex: true,
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::Message(_))
+                ),
+                "process {bad:?} must be rejected"
+            );
+            assert_eq!(
+                lock_command(&cmd).unwrap().to_line(),
+                "IF PROCESS EXISTS : orig : 0"
+            );
+        }
+        for ok in ["a : b", "a ::", ":: b", ":", "a : :: b", "x{#crlf#}y"] {
+            let cmd = shared(SwitchToWindowCommand {
+                window_caption: "orig".into(),
+                treat_as_regex: false,
+            });
+            WindowTitleDraft {
+                window_title_text: ok.into(),
+                treat_as_regex: false,
+            }
+            .commit(&cmd)
+            .unwrap();
+            assert!(matches!(
+                lock_command(&cmd).unwrap().edit_dialog_fields(),
+                Some(EditDialogFields::WindowCaption(ref f)) if f.window_caption == ok
+            ));
+        }
     }
 
     #[test]
