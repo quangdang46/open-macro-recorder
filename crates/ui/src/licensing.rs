@@ -296,9 +296,13 @@ pub enum UpdateCheck {
     /// No UI at all: probe returned false and `ShowLatestVerMsg == false`,
     /// or the early-out gate skipped the check.
     Silent,
-    /// `MessageBox.Show("You are using the latest version!")` — the
-    /// `ShowLatestVerMsg` tail when no new version was found.
-    LatestVersion,
+    /// Manual check with no updater backend: open the releases page
+    /// so the user can compare versions themselves. Deliberate
+    /// divergence from the specified `MessageBox.Show("You are using
+    /// the latest version!")` tail — the probe here never reaches a
+    /// server (`is_new_version_available` is stubbed false), so that
+    /// box claimed a result no check had produced, every time.
+    OpenReleasesPage,
     /// `UpdateFailForm` ("Updates expired") — only when a *licensed*
     /// serial's free-upgrades window expired
     /// (`VerifySerialNumber() == OK && GetSerialExpirationDate() < now`).
@@ -313,8 +317,6 @@ pub enum UpdateCheck {
 pub const UPDATE_PROMPT_MESSAGE: &str =
     "New version of Macro Recorder is available. Would you like to download it?\n\nClick 'cancel' to disable updates forever.";
 pub const UPDATE_PROMPT_TITLE: &str = "Macro Recorder: New version";
-/// `ShowLatestVerMsg` MessageBox text.
-pub const UPDATE_LATEST_VERSION_MESSAGE: &str = "You are using the latest version!";
 
 /// `Updater.UpdateApplication` reduced to its next UI step.
 /// `show_latest_ver_msg` is `Updater.ShowLatestVerMsg` (`CheckUpdates()`
@@ -327,7 +329,7 @@ pub fn check_for_updates_with(
 ) -> UpdateCheck {
     if !new_version_available {
         return if show_latest_ver_msg {
-            UpdateCheck::LatestVersion
+            UpdateCheck::OpenReleasesPage
         } else {
             UpdateCheck::Silent
         };
@@ -342,7 +344,7 @@ pub fn check_for_updates_with(
 }
 
 /// [`check_for_updates_with`] with the stub probe ([`is_new_version_available`]
-/// -> always `false`, so this always yields `LatestVersion`/`Silent`).
+/// -> always `false`, so this always yields `OpenReleasesPage`/`Silent`).
 pub fn check_for_updates(license: &LicenseState, show_latest_ver_msg: bool) -> UpdateCheck {
     check_for_updates_with(license, is_new_version_available(), show_latest_ver_msg)
 }
@@ -564,10 +566,11 @@ mod tests {
     }
 
     #[test]
-    fn check_for_updates_stub_shows_latest_version() {
+    fn check_for_updates_stub_opens_releases_page() {
         let lic = LicenseState::new("", "");
-        // Manual check: ShowLatestVerMsg == true -> "latest version" box.
-        assert_eq!(check_for_updates(&lic, true), UpdateCheck::LatestVersion);
+        // Manual check: no backend probe ran, so the honest outcome is
+        // the releases page — never a "latest version" claim.
+        assert_eq!(check_for_updates(&lic, true), UpdateCheck::OpenReleasesPage);
         // Silent when the flag is off.
         assert_eq!(check_for_updates(&lic, false), UpdateCheck::Silent);
     }
@@ -581,10 +584,10 @@ mod tests {
             check_for_updates_with(&lic, true, true),
             UpdateCheck::NewVersionPrompt
         );
-        // No new version -> LatestVersion regardless of license state.
+        // No new version -> releases page regardless of license state.
         assert_eq!(
             check_for_updates_with(&lic, false, true),
-            UpdateCheck::LatestVersion
+            UpdateCheck::OpenReleasesPage
         );
         assert_eq!(
             check_for_updates_with(&lic, false, false),

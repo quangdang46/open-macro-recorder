@@ -56,9 +56,9 @@
 //!   enumeration implemented in `dialogs_edit4::ras_pbk` (Windows paths are
 //!   exact; other platforms use documented config-root approximations).
 //! - `help.check-updates` has no updater backend (`is_new_version_available`
-//!   is stubbed false); the check resolves `Silent`/`LatestVersion`/
-//!   `NewVersionPrompt` via the licensing stub with the documented
-//!   choice handling.
+//!   is stubbed false); a manual check opens the releases page rather
+//!   than claiming the build is current, and the automatic check
+//!   resolves `Silent` via the licensing stub.
 //! - `file.compile-exe` compiles the live collection via
 //!   [`app::compile_commands`] (trial cap + reminder/build dialogs).
 //! - `tools.restart-admin` is a best-effort OS relaunch; failure is
@@ -3638,15 +3638,12 @@ pub fn run_update_check(ctx: &ShellCtx, show_latest_ver_msg: bool) {
     }
     match licensing::check_for_updates(&LicenseState::load(), show_latest_ver_msg) {
         UpdateCheck::Silent => {}
-        UpdateCheck::LatestVersion => {
-            // `MessageBox.Show("You are using the latest version!")` —
-            // single-arg overload: empty caption, no icon, OK only.
-            native_message_box(
-                "",
-                licensing::UPDATE_LATEST_VERSION_MESSAGE,
-                NativeMessageIcon::None,
-                NativeMessageButtons::Ok,
-            );
+        UpdateCheck::OpenReleasesPage => {
+            // No updater backend exists to ask, so a manual check
+            // opens the releases page (failure reported, like every
+            // other external link) instead of claiming the running
+            // build is the latest.
+            open_url_reported(&**ctx.recorder.host(), dialogs_misc::TRIAL_UPGRADE_URL);
         }
         UpdateCheck::ExpiredLicense => open_update_fail_dialog(ctx),
         UpdateCheck::NewVersionPrompt => {
