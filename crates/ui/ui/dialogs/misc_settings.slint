@@ -833,8 +833,11 @@ export component SettingsForm inherits DialogWindow {
             }
 
             // trackBar1 TransparentTrackBar (119,16,156x45) horizontal,
-            // Min=1 Max=9 Value=1, ticks at every value (TickFrequency=1,
-            // TickStyle.BottomRight).
+            // Min=1 Value=1, ticks at every value (TickFrequency=1,
+            // TickStyle.BottomRight). Maximum is 10, one past the
+            // designer Max=9, so PlaybackSpeed 0 (position 10) is
+            // representable and an untouched Settings OK does not
+            // silently rewrite it to 1.
             WinTrackBar {
                 high-contrast: root.chrome-high-contrast;
                 hc-face: root.chrome-client-hc-face;
@@ -851,7 +854,7 @@ export component SettingsForm inherits DialogWindow {
                 width: 156px;
                 height: 45px;
                 minimum: 1;
-                maximum: 9;
+                maximum: 10;
                 value <=> root.speed-position;
                 enabled: !root.playback-ignore-timeouts;
             }

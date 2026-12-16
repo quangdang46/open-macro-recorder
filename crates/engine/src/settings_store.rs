@@ -2168,9 +2168,12 @@ pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
 /// every DELAY saturates to ~24 days and playback wedges; a negative
 /// `NumberOfPlaybacks` makes Play silently run zero passes; garbage
 /// modifier bits make two visibly identical chords compare unequal in
-/// the Settings duplicate check. In-range values (everything the app
-/// itself writes: speed 1..=9, playbacks 0..=99999, modifier flags
-/// Alt|Control|Shift|Win) pass through untouched.
+/// the Settings duplicate check; a hotkey VK outside the byte range
+/// (e.g. 999999) can never register and renders as a truncated chord
+/// ("Ctrl+"), so it drops to unbound. In-range values (everything the
+/// app itself writes: speed 0..=9, playbacks 0..=99999, modifier
+/// flags Alt|Control|Shift|Win, VK 0..=255 incl. OEM codes) pass
+/// through untouched.
 fn sanitize_loaded_settings(settings: &mut Settings) {
     settings.playback_speed = settings.playback_speed.clamp(0, 9);
     // Same 50..=300 range the Settings spin and `ui_scale_factor`
@@ -2186,6 +2189,24 @@ fn sanitize_loaded_settings(settings: &mut Settings) {
         &mut settings.abort_rec_key_mod,
     ] {
         mods.0 &= 0xF;
+    }
+    // Hotkey VKs are byte codes (0 = unbound). Anything outside
+    // 0..=255 is hand-edited garbage: registration can only fail on
+    // it and the chord label truncates to the modifier prefix
+    // ("Ctrl+"). Drop it to unbound — "(none)", registration skips
+    // it, and the garbage-heal merge rewrites the stored value on
+    // the next save. Modifiers stay: they are masked above and a
+    // later capture overwrites the whole chord anyway.
+    for vk in [
+        &mut settings.abort_play_key,
+        &mut settings.pause_play_key,
+        &mut settings.record_key,
+        &mut settings.step_by_step_play_key,
+        &mut settings.abort_rec_key,
+    ] {
+        if !(0..=255).contains(vk) {
+            *vk = 0;
+        }
     }
     // Window size: `-1` is the unset sentinel and plausible stored
     // sizes pass through, but 0/other negatives would collapse the
@@ -3826,6 +3847,48 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(doc["UiScalePercent"], serde_json::json!(50));
         assert_eq!(doc["PlaybackSpeed"], serde_json::json!(0));
+    }
+
+    #[test]
+    fn garbage_hotkey_vks_load_unbound_and_heal_on_save() {
+        // A hand-edited VK outside the byte range a virtual-key code
+        // can occupy (999999, negative, 256) can never register and
+        // renders as a truncated chord ("Ctrl+"). Load must drop it
+        // to unbound (0 = "(none)", registration skips it) instead
+        // of carrying the garbage into the UI, and the garbage-heal
+        // merge must rewrite it on the next save. In-range VKs —
+        // including OEM codes like 0xE2 — pass through untouched.
+        let path = temp_file("garbage-hotkey-vks");
+        fs::write(
+            &path,
+            br#"{"AbortPlayKey":999999,"PausePlayKey":-1,"RecordKey":256,"StepByStepPlayKey":1000,"AbortRecKey":-999}"#,
+        )
+        .unwrap();
+        let mut ours = load_settings_from(&path);
+        assert_eq!(ours.abort_play_key, 0);
+        assert_eq!(ours.pause_play_key, 0);
+        assert_eq!(ours.record_key, 0);
+        assert_eq!(ours.step_by_step_play_key, 0);
+        assert_eq!(ours.abort_rec_key, 0);
+
+        ours.pause_on_mouse = true;
+        save_settings_to(&path, &ours).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for key in [
+            "AbortPlayKey",
+            "PausePlayKey",
+            "RecordKey",
+            "StepByStepPlayKey",
+            "AbortRecKey",
+        ] {
+            assert_eq!(doc[key], serde_json::json!(0), "{key} in {doc}");
+        }
+
+        fs::write(&path, br#"{"AbortPlayKey":226,"RecordKey":0}"#).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.abort_play_key, 226);
+        assert_eq!(loaded.record_key, 0);
     }
 
     #[test]

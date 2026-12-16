@@ -13,7 +13,8 @@
 //! - `SettingsForm.btnOK_Click` writes every `Settings.*` field after
 //!   [`validate_hotkeys`] passes; `trackBar1.Value` maps to
 //!   `PlaybackSpeed = 10 - Value` (Value 0 -> 9, unreachable with the
-//!   1..=9 slider but kept verbatim).
+//!   slider but kept verbatim; the slider runs 1..=10 so the valid
+//!   stored speed 0 round-trips instead of being rewritten to 1).
 //! - `PromptForm` has a single OK button — there is no Cancel; callers
 //!   that need "value even on dismiss" (`PlaybackForm.PromptInt`)
 //!   read the properties before closing. See [`PromptSpec`].
@@ -85,9 +86,14 @@ impl HotkeyChord {
     }
 }
 
-/// `trackBar1` bounds (TransparentTrackBar Min=1 Max=9).
+/// `trackBar1` bounds. The designer range was Min=1 Max=9
+/// (PlaybackSpeed 9..=1), but PlaybackSpeed 0 is a valid stored
+/// value (the load clamp's floor) the old range could not
+/// represent: opening Settings and clicking OK silently rewrote
+/// it to 1. Max is extended to 10 (= speed 0, one tick slower)
+/// so every in-range speed round-trips.
 pub const SPEED_POSITION_MIN: i32 = 1;
-pub const SPEED_POSITION_MAX: i32 = 9;
+pub const SPEED_POSITION_MAX: i32 = 10;
 /// `tbNumberOfPlaybacks` Maximum.
 pub const MAX_NUMBER_OF_PLAYBACKS: i32 = 99999;
 /// `Settings.UiScalePercent` bounds (whole-window accessibility
@@ -138,7 +144,7 @@ pub struct SettingsDraft {
     pub pause_on_mouse: bool,
     pub dont_restore_position: bool,
     pub playback_ignore_timeouts: bool,
-    /// `trackBar1.Value` (1..=9); maps to `PlaybackSpeed = 10 - value`.
+    /// `trackBar1.Value` (1..=10); maps to `PlaybackSpeed = 10 - value`.
     pub speed_position: i32,
     pub number_of_playbacks: i32,
     /// Verbatim `tbNumberOfPlaybacks` text (U2) — parsed on OK.
@@ -1494,6 +1500,25 @@ mod tests {
         // speed -> lower slider position).
         assert_eq!(speed_position_from_playback_speed(0), SPEED_POSITION_MAX);
         assert_eq!(speed_position_from_playback_speed(12), SPEED_POSITION_MIN);
+    }
+
+    #[test]
+    fn settings_draft_preserves_playback_speed_zero() {
+        // PlaybackSpeed 0 is in range (the load clamp's deliberate
+        // floor, coefficient 1.3^-5), but the trackbar used to stop
+        // at position 9 (= speed 1): merely opening Settings and
+        // clicking OK silently rewrote a stored 0 to 1. The slider
+        // must represent 0 (position 10) so an untouched OK
+        // round-trips it.
+        let mut settings = Settings {
+            playback_speed: 0,
+            ..Settings::default()
+        };
+        let draft = SettingsDraft::from_settings(&settings);
+        assert_eq!(draft.speed_position, 10);
+        draft.commit(&mut settings).unwrap();
+        assert_eq!(settings.playback_speed, 0);
+        assert_eq!(playback_speed_from_position(10), 0);
     }
 
     #[test]
