@@ -7577,9 +7577,8 @@ mod tests {
     /// exposes slider semantics (the WinTrackBar pattern): percent
     /// scrolled as the value, enabled only while content
     /// overflows, increment/decrement = one line scroll with the
-    /// same guards as the arrow buttons. The combo dropdown draws
-    /// no scrollbar at all (Flickable only), so it stays list /
-    /// list-item semantics with item index+count.
+    /// same guards as the arrow buttons. The combo dropdown bar
+    /// has its own guard below.
     #[test]
     fn scrollbars_carry_accessible_slider_semantics() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -7657,6 +7656,52 @@ mod tests {
                 && base.contains("accessible-action-increment => {")
                 && base.contains("accessible-action-decrement => {"),
             "DlgEdit scrollbar needs slider semantics from the field label"
+        );
+    }
+
+    /// Combo dropdown scrollbar audit: a long list (112-item key
+    /// list, window-title/process lists) overflowed the 200px cap
+    /// with no visual scrollbar at all — mouse users got no scroll
+    /// position, no thumb drag, no page/arrow zones, only wheel and
+    /// keyboard. Both dropdown forms (EditableCombo internal and
+    /// the external ComboPopup overlay) now render the shared
+    /// ComboScrollBar while content overflows, rows give up its
+    /// 17px, and it carries the same slider semantics as the other
+    /// hand-rolled bars. Keyboard/wheel behaviour is unchanged
+    /// (Flickable stays full-width underneath the bar).
+    #[test]
+    fn combo_dropdowns_draw_scrollbar_when_overflowing() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let base = std::fs::read_to_string(dir.join("ui/edit_dialog_base.slint")).unwrap();
+
+        // Shared bar: arrows/page/thumb/repeat + slider semantics.
+        assert!(
+            base.contains("component ComboScrollBar inherits Rectangle {")
+                && base.contains("accessible-label: root.field-label + \" scroll position\";")
+                && base.contains("accessible-enabled: root.enabled && root.max-scroll > 0px;")
+                && base.contains("root.sb-arm(-1, self.mouse-y);")
+                && base.contains("root.sb-arm(1, self.mouse-y);")
+                && base.contains("root.sb-arm(-2, root.arrow-h + self.mouse-y);")
+                && base.contains("drag-start-scroll = -root.viewport-y;"),
+            "ComboScrollBar needs arrow/page/thumb handling + slider semantics"
+        );
+        // Both dropdown forms render it only on overflow, bound to
+        // the same viewport the Flickable scrolls.
+        assert_eq!(
+            base.matches("if root.dd-overflow : ComboScrollBar {").count(),
+            2,
+            "internal dropdown and ComboPopup both need the scrollbar"
+        );
+        assert_eq!(
+            base.matches("viewport-y <=> root.dd-viewport-y;").count(),
+            2,
+            "scrollbar must drive the dropdown viewport"
+        );
+        // Rows exclude the bar width in both forms.
+        assert_eq!(
+            base.matches("width: parent.width - root.dd-scroll-w;").count(),
+            2,
+            "dropdown rows must not paint under the scrollbar"
         );
     }
 
