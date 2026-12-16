@@ -3965,7 +3965,7 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
                 if ctx2.state.borrow().dirty() && !confirm_discard_open() {
                     return;
                 }
-                match ctx2.state.borrow_mut().open_file(&path) {
+                match ctx2.state.borrow_mut().open_recent_file(&path) {
                     FileOutcome::Loaded { .. } => post_dialog_after_load(&ctx2),
                     FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                         // Same error surface as the recent-menu open.
@@ -3975,7 +3975,18 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
                             .set_description(format!("Cannot load {path}:\n{e}"))
                             .show();
                     }
-                    FileOutcome::NotFound => {}
+                    // Deleted/moved since recorded: `open_recent_file`
+                    // pruned the stale entry; tell the user instead of
+                    // the Welcome dialog just vanishing.
+                    FileOutcome::NotFound => {
+                        openrecorder_engine::err_line!("openrecorder: cannot load {path}: not found");
+                        message_dialog()
+                            .set_level(rfd::MessageLevel::Error)
+                            .set_description(format!(
+                                "Cannot load {path}:\nFile not found. It may have been moved or deleted."
+                            ))
+                            .show();
+                    }
                 }
             })
         });
