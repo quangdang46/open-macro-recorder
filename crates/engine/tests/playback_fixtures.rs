@@ -958,11 +958,12 @@ fn simple_fixtures_play_to_completion() {
                 );
             }
             // 19 Mouse commands: 18 position the cursor (the
-            // `useCurXY=1` Click skips it), 22 button/wheel injections
-            // (Click/RightClick are down+up pairs).
+            // `useCurXY=1` Click skips it), 23 button/wheel injections
+            // (Click/RightClick are down+up pairs; HorizontalWheel
+            // injects like Wheel).
             "02-mouse.mcr" => {
                 assert_eq!(f.rig.call_count("set_cursor_pos"), 18, "{name}");
-                assert_eq!(f.rig.call_count("send_mouse_button"), 22, "{name}");
+                assert_eq!(f.rig.call_count("send_mouse_button"), 23, "{name}");
                 assert_eq!(
                     progress_count(&f.events),
                     parse(&fixture_text(name)).len(),
