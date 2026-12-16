@@ -472,6 +472,28 @@ mod tests {
     }
 
     #[test]
+    fn register_whitespace_only_serial_is_invalid_not_expired() {
+        let lic = LicenseState::new("", "");
+        // Empty / whitespace-only serial (post-trim) is rejected as
+        // invalid — never the Expired upgrade prompt, and nothing
+        // persists on either path.
+        assert_eq!(lic.register("jane", "").unwrap(), LicenseVerify::Invalid);
+        assert_eq!(
+            lic.register("jane", "  \t\r\n ").unwrap(),
+            LicenseVerify::Invalid
+        );
+        // Padding around a real (bypass) serial is trimmed before
+        // verification, so a pasted serial with surrounding
+        // whitespace reaches the same verdict as the clean one.
+        assert_eq!(
+            lic.register("  jane  ", "  AAAA-BBBB-CCCC-DDDD \n")
+                .unwrap(),
+            LicenseVerify::Expired
+        );
+        assert_eq!(lic.verify_serial(), LicenseVerify::NotRegistered);
+    }
+
+    #[test]
     fn title_suffix_and_window_title() {
         let lic = LicenseState::new("", "");
         assert_eq!(lic.title_suffix(), " (UNLICENSED)");

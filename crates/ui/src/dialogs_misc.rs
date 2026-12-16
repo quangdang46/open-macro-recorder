@@ -1842,6 +1842,11 @@ mod tests {
         // Trial-expired branch.
         let v = trial_view(0, false);
         assert!(v.show_trial_expired && !v.evaluate_enabled);
+        // Negative days (long past the end — the count is not
+        // clamped) take the same expired branch, never a
+        // "You have -5 trial days left." caption.
+        let v = trial_view(-5, false);
+        assert!(v.show_trial_expired && !v.evaluate_enabled && v.trial_note.is_empty());
         // Normal: " You have 40 trial days left."
         let v = trial_view(TRIAL_LENGTH_DAYS, false);
         assert_eq!(v.trial_note, " You have 40 trial days left.");
