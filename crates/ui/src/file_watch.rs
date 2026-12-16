@@ -31,6 +31,11 @@
 //!   already have reloaded or saved over that change, so the prompt
 //!   would be stale (Yes would reload the just-saved content over
 //!   edits made since).
+//! - A backend rescan notice (inotify queue overflow, FSEvents
+//!   MUST_SCAN_SUBDIRS) means events were dropped and an external
+//!   change may have been among them; it queues the same reload
+//!   prompt for the watched file instead of being filtered out with
+//!   the other non-`Modify` kinds.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -98,6 +103,42 @@ pub struct FileWatch {
     watched: PathBuf,
 }
 
+/// Whether a `Changed`/rescan notice for `path` is our own save echo:
+/// a fresh self-write entry exists and the file still holds exactly
+/// those bytes. An external write — even one landing between our
+/// write and this event — changes the bytes and therefore always
+/// prompts.
+fn is_self_write_echo(
+    path: &Path,
+    self_writes: &Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>>,
+) -> bool {
+    let writes = self_writes.lock().unwrap_or_else(|e| e.into_inner());
+    let stored = writes
+        .get(path)
+        .or_else(|| writes.get(&canon(path)))
+        .filter(|(_, at)| at.elapsed() < SELF_WRITE_TTL);
+    match stored {
+        Some((bytes, _)) => std::fs::read(path)
+            .map(|cur| cur == *bytes)
+            .unwrap_or(false),
+        None => false,
+    }
+}
+
+/// Queue a reload prompt for `path`, coalescing duplicates: one
+/// external save routinely raises several `Changed` events
+/// (truncate + write + close), and the shell prompts once per queued
+/// entry — queueing every event repeats the identical "Reload?"
+/// modal, including after the user already answered Yes and
+/// reloaded. A change landing while that prompt is up queues afresh
+/// once the queue has drained.
+fn queue_pending(pending: &Mutex<Vec<PathBuf>>, path: PathBuf) {
+    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+    if !pending.contains(&path) {
+        pending.push(path);
+    }
+}
+
 /// notify watcher body — extracted so `watch` can wrap it in
 /// `catch_unwind` (the callback may run on FSEvents' C-callback
 /// thread). Mirrors `MainForm.InitFileSystemWatcher` subscribing
@@ -143,6 +184,27 @@ fn notify_cb(
             return;
         }
     };
+    // `EnableRaisingEvents = false` around `SaveFile`: events
+    // observed while our write is in flight are dropped.
+    if writing.load(Ordering::SeqCst) {
+        return;
+    }
+    // Rescan notice (inotify queue overflow, FSEvents
+    // MUST_SCAN_SUBDIRS): the backend dropped events, so an external
+    // change to the watched file may have been among them and will
+    // never be delivered. The notice carries no usable path — queue
+    // the reload prompt for the watched file itself rather than
+    // silently keeping a stale document that the next Save would
+    // write over the external version. The watch itself stays valid
+    // after a rescan notice (unlike a backend error), so `dead` is
+    // not set. Our own save echo is still recognised by content, so
+    // an overflow caused by our write alone does not prompt.
+    if event.need_rescan() {
+        if !is_self_write_echo(watched, self_writes) {
+            queue_pending(pending, watched.to_path_buf());
+        }
+        return;
+    }
     if !matches!(
         event.kind,
         EventKind::Modify(
@@ -154,11 +216,6 @@ fn notify_cb(
     ) {
         return;
     }
-    // `EnableRaisingEvents = false` around `SaveFile`: events
-    // observed while our write is in flight are dropped.
-    if writing.load(Ordering::SeqCst) {
-        return;
-    }
     for p in event.paths {
         // Only react to the watched file itself (the watcher
         // covers the whole directory, like FSW's Filter). Match
@@ -167,35 +224,10 @@ fn notify_cb(
         if !event_path_matches(&p, watched) {
             continue;
         }
-        // Drop our own save echo: the file's bytes still equal
-        // what we wrote. An external write — even one landing
-        // between our write and this event — changes the bytes
-        // and therefore always prompts.
-        let is_self_write = {
-            let writes = self_writes.lock().unwrap_or_else(|e| e.into_inner());
-            let stored = writes
-                .get(&p)
-                .or_else(|| writes.get(&canon(&p)))
-                .filter(|(_, at)| at.elapsed() < SELF_WRITE_TTL);
-            match stored {
-                Some((bytes, _)) => std::fs::read(&p).map(|cur| cur == *bytes).unwrap_or(false),
-                None => false,
-            }
-        };
-        if is_self_write {
+        if is_self_write_echo(&p, self_writes) {
             continue;
         }
-        // Coalesce: one external save routinely raises several
-        // `Changed` events (truncate + write + close), and the
-        // shell prompts once per queued entry — queueing every
-        // event repeats the identical "Reload?" modal, including
-        // after the user already answered Yes and reloaded. A
-        // change landing while that prompt is up queues afresh
-        // once the queue has drained.
-        let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-        if !pending.contains(&p) {
-            pending.push(p);
-        }
+        queue_pending(pending, p);
     }
 }
 
@@ -319,6 +351,24 @@ impl FileWatch {
 
     /// Re-arm event delivery after [`FileWatch::begin_self_write`].
     pub fn end_self_write(&self) {
+        // The suppression TTL runs from the END of the write, not
+        // its start: echoes arrive after the write returns, so a
+        // slow save (large macro with embedded images, network
+        // drive) lasting longer than `SELF_WRITE_TTL` would
+        // otherwise see its own echo treated as an external change
+        // and prompt "Reload?" — answering Yes would then reload
+        // the just-saved content over edits made since. Refresh
+        // before clearing `writing`, so an echo landing between the
+        // two stores still sees a fresh entry.
+        let now = std::time::Instant::now();
+        for (_, at) in self
+            .self_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+        {
+            *at = now;
+        }
         self.writing.store(false, Ordering::SeqCst);
     }
 
@@ -808,6 +858,136 @@ mod tests {
             pending.lock().unwrap().is_empty(),
             "same-named file in subdirectory queued a reload prompt"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A rescan notice (inotify Q_OVERFLOW / FSEvents
+    /// MUST_SCAN_SUBDIRS) means the backend dropped events: an
+    /// external change to the watched file may never be delivered,
+    /// so the notice itself must queue the reload prompt — filtering
+    /// it out with the other non-`Modify` kinds left a stale
+    /// document that the next Save silently wrote over the external
+    /// version. It must still coalesce, respect the self-write
+    /// window, and not prompt when the file provably still holds
+    /// exactly our own saved bytes.
+    #[test]
+    fn notify_cb_rescan_queues_reload_prompt() {
+        use notify::event::Flag;
+        let dir = std::env::temp_dir().join(format!("orw-rescan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("macro.mcr");
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+
+        let pending: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let self_writes: Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>> =
+            Mutex::new(HashMap::new());
+        let writing = AtomicBool::new(false);
+        let dead = AtomicBool::new(false);
+        let watched = canon(&file);
+        let fire_rescan = || {
+            let mut ev = notify::Event::new(EventKind::Other);
+            ev.set_flag(Flag::Rescan);
+            notify_cb(Ok(ev), &watched, &pending, &self_writes, &writing, &dead);
+        };
+
+        fire_rescan();
+        assert_eq!(
+            pending.lock().unwrap().as_slice(),
+            [watched.clone()],
+            "rescan notice did not queue a reload prompt"
+        );
+        assert!(
+            !dead.load(Ordering::SeqCst),
+            "rescan notice must not mark the (still valid) watch dead"
+        );
+        // A second notice while the prompt is queued coalesces.
+        fire_rescan();
+        assert_eq!(pending.lock().unwrap().len(), 1);
+
+        // During our own write the notice is dropped like every
+        // other event (`EnableRaisingEvents = false`).
+        pending.lock().unwrap().clear();
+        writing.store(true, Ordering::SeqCst);
+        fire_rescan();
+        writing.store(false, Ordering::SeqCst);
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "rescan during self-write queued a prompt"
+        );
+
+        // After our save, a notice whose overflow was caused by the
+        // save echo alone must not prompt while the file still holds
+        // exactly the saved bytes…
+        let bytes = std::fs::read(&file).unwrap();
+        self_writes
+            .lock()
+            .unwrap()
+            .insert(watched.clone(), (bytes, std::time::Instant::now()));
+        fire_rescan();
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "rescan after own save prompted despite identical bytes"
+        );
+        // …but if the dropped events included an external overwrite,
+        // the bytes differ and the prompt must fire.
+        std::fs::write(&file, "DELAY : 9\n").unwrap();
+        fire_rescan();
+        assert_eq!(
+            pending.lock().unwrap().len(),
+            1,
+            "rescan swallowed an external overwrite"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The self-write suppression TTL must run from the END of the
+    /// write: a save slower than `SELF_WRITE_TTL` (large macro,
+    /// network drive) otherwise sees its own post-write echo treated
+    /// as an external change and prompts "Reload?" over edits made
+    /// since the save. Simulated by backdating the entry between
+    /// begin/end, as a long write would age it.
+    #[test]
+    fn end_self_write_refreshes_suppression_ttl() {
+        let dir = std::env::temp_dir().join(format!("orw-slow-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("macro.mcr");
+        std::fs::write(&file, "DELAY : 2\n").unwrap();
+
+        let w = FileWatch::watch(&file).expect("watcher");
+        let _ = w.take_pending();
+        w.begin_self_write(&file, b"DELAY : 2\n");
+        // Age the entry past the TTL, as a >5s write would.
+        let stale = std::time::Instant::now()
+            .checked_sub(SELF_WRITE_TTL + Duration::from_secs(1))
+            .expect("instant backdated");
+        for (_, at) in w.self_writes.lock().unwrap().values_mut() {
+            *at = stale;
+        }
+        w.end_self_write();
+
+        // The post-write echo, delivered directly for determinism.
+        let ev = notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(canon(&file));
+        notify_cb(
+            Ok(ev),
+            w.watched_path(),
+            &w.pending,
+            &w.self_writes,
+            &w.writing,
+            &w.dead,
+        );
+        assert_eq!(
+            w.pending_len(),
+            0,
+            "echo of a slow save queued a reload prompt"
+        );
+
+        // Sentinel: an external overwrite afterwards still queues,
+        // so the suppression above is not vacuous.
+        std::fs::write(&file, "DELAY : 9\n").unwrap();
+        let pending = wait_pending(&w, Duration::from_secs(5));
+        assert!(!pending.is_empty(), "external overwrite missed");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
