@@ -112,6 +112,22 @@ impl Default for HotkeyEntry {
     }
 }
 
+/// A launcher hotkey VK is a byte code (0 = unbound), same rule the
+/// settings hotkeys and compiled-EXE trailer sanitize to: anything
+/// outside `0..=255` is hand-edited/foreign-store garbage that can
+/// never register (row renders a truncated `"Ctrl+"`, EditHotkey
+/// shows `"None"`/`"?"` yet OK wrote it back, macOS even reported
+/// it registered). Drop it alone to unbound — path/enabled/modifiers
+/// and valid entries (incl. OEM codes and deliberate `vk=0` rows)
+/// survive per-field.
+pub(crate) fn sanitize_hotkey_vk(vk: i32) -> i32 {
+    if (0..=255).contains(&vk) {
+        vk
+    } else {
+        0
+    }
+}
+
 impl HotkeyEntry {
     /// `MacroHotkey.TextRepresentation` -> `Hotkey.GetStringRepresentation`
     /// (NOT `Hotkey.ToString`): no `"(none)"` shortcut, and vk 48-57
@@ -209,7 +225,7 @@ impl LauncherStore {
                                 .into_iter()
                                 .take(MAX_LAUNCHER_ENTRIES)
                                 .map(|(vk, modifier, path, enabled)| HotkeyEntry {
-                                    vk,
+                                    vk: sanitize_hotkey_vk(vk),
                                     modifier: modifier & 0xF,
                                     path: migrated_entry_path(path),
                                     enabled,
@@ -260,7 +276,14 @@ impl LauncherStore {
             &self
                 .entries
                 .iter()
-                .map(|e| (e.vk, e.modifier, e.path.clone(), e.enabled))
+                .map(|e| {
+                    (
+                        sanitize_hotkey_vk(e.vk),
+                        e.modifier & 0xF,
+                        e.path.clone(),
+                        e.enabled,
+                    )
+                })
                 .collect::<Vec<_>>(),
         );
         Ok(())
@@ -316,7 +339,16 @@ impl LauncherStore {
                 openrecorder_engine::StoreShape::Object,
             );
         }
-        let json = serde_json::to_string_pretty(self)
+        // Serialize a sanitized clone (caller untouched), mirroring
+        // the settings save-side sanitize: an in-memory garbage
+        // chord must not let the app itself mint `Key:999999` /
+        // unmasked-modifier keys into the store.
+        let mut sanitized = self.clone();
+        for entry in &mut sanitized.entries {
+            entry.vk = sanitize_hotkey_vk(entry.vk);
+            entry.modifier &= 0xF;
+        }
+        let json = serde_json::to_string_pretty(&sanitized)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         openrecorder_engine::write_json_atomic(path, &json)
     }
@@ -382,9 +414,11 @@ fn parse_store_lenient(text: &str) -> LauncherStore {
                         .into_iter()
                         .filter_map(parse_entry_lenient)
                         // Mask garbage modifier bits (only Alt|Control|
-                        // Shift|Win exist) so chord equality/display
-                        // match what registration actually arms.
+                        // Shift|Win exist) and drop garbage VKs to
+                        // unbound, so chord equality/display match
+                        // what registration actually arms.
                         .map(|mut e| {
+                            e.vk = sanitize_hotkey_vk(e.vk);
                             e.modifier &= 0xF;
                             e.path = migrated_entry_path(e.path);
                             e
@@ -498,8 +532,9 @@ fn parse_entry_lenient(value: serde_json::Value) -> Option<HotkeyEntry> {
 /// through [`parse_store_lenient`] + save: unknown keys (top-level
 /// or per-entry), a non-array `Hotkeys`, non-object elements,
 /// entries past [`MAX_LAUNCHER_ENTRIES`], fields that fall back to
-/// their default instead of coercing, and modifier bits the load
-/// masks away. Value-preserving coercions (`"88"`, `88.0`,
+/// their default instead of coercing, modifier bits the load
+/// masks away, and out-of-byte VKs the load drops to unbound.
+/// Value-preserving coercions (`"88"`, `88.0`,
 /// `Enabled: 0`) and relative-path absolutizing are NOT lossy — the
 /// loaded value is the stored value. Used by
 /// [`LauncherStore::save_to`] to `.bak`-preserve a lossy original
@@ -523,7 +558,13 @@ fn store_value_is_lossy(value: &serde_json::Value) -> bool {
                     };
                     for (field, field_value) in fields {
                         let lossy = match field.as_str() {
-                            "Key" => coerce_i32(field_value).is_none(),
+                            // A coercible-but-out-of-byte VK is dropped
+                            // to unbound on load — lossy like masked
+                            // modifier bits, so the original is
+                            // `.bak`-preserved before save heals it.
+                            "Key" => {
+                                coerce_i32(field_value).is_none_or(|vk| !(0..=255).contains(&vk))
+                            }
                             "Modifier" => {
                                 coerce_i32(field_value).is_none_or(|mods| mods & !0xF != 0)
                             }
@@ -785,6 +826,104 @@ mod tests {
         .unwrap();
         let loaded = LauncherStore::load_from(&path);
         assert_eq!(loaded.entries[0].modifier, 999_999 & 0xF);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn garbage_vk_entries_load_unbound_and_heal_on_save() {
+        // A hand-edited `Key` outside the byte range a virtual-key
+        // code can occupy (negative, 256, 999999, i32 extremes, the
+        // same as a numeric string) can never register, yet
+        // `is_empty` only tests `vk == 0`, so the entry stayed
+        // "bound": the row rendered a truncated chord ("Ctrl+" /
+        // ""), EditHotkey showed "None"/"?" while OK wrote the
+        // garbage back, registration was attempted on a chord no
+        // backend can arm (macOS even reported it registered), and
+        // save-on-close persisted it forever. Mirror the settings
+        // hotkey sanitize: drop the VK alone to unbound (0),
+        // preserving path/enabled/masked modifiers and every valid
+        // entry — including deliberate vk=0 rows (several may
+        // coexist; none registers) and duplicate valid chords
+        // (first-wins registration is the runtime's business).
+        let dir = std::env::temp_dir().join(format!("launcher-test-vk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        let original = r#"{"Hotkeys":[
+            {"Key":-1,"Modifier":2,"Path":"a.mcr","Enabled":true},
+            {"Key":256,"Modifier":0,"Path":"b.mcr","Enabled":false},
+            {"Key":999999,"Modifier":999999,"Path":"c.mcr","Enabled":true},
+            {"Key":2147483647,"Modifier":1,"Path":"d.mcr","Enabled":true},
+            {"Key":-2147483648,"Modifier":1,"Path":"e.mcr","Enabled":true},
+            {"Key":"999999","Modifier":1,"Path":"f.mcr","Enabled":true},
+            {"Key":88,"Modifier":2,"Path":"g.mcr","Enabled":true},
+            {"Key":226,"Modifier":15,"Path":"h.mcr","Enabled":true},
+            {"Key":255,"Modifier":0,"Path":"i.mcr","Enabled":true},
+            {"Key":0,"Modifier":0,"Path":"j.mcr","Enabled":true},
+            {"Key":0,"Modifier":2,"Path":"k.mcr","Enabled":true},
+            {"Key":88,"Modifier":2,"Path":"l.mcr","Enabled":true}
+        ],"StartLauncherMinimized":false}"#;
+        fs::write(&path, original).unwrap();
+        let loaded = LauncherStore::load_from(&path);
+        assert_eq!(loaded.entries.len(), 12);
+        let vks: Vec<i32> = loaded.entries.iter().map(|e| e.vk).collect();
+        assert_eq!(vks, vec![0, 0, 0, 0, 0, 0, 88, 226, 255, 0, 0, 88]);
+        // Per-field: siblings of a garbage VK survive untouched.
+        assert_eq!(loaded.entries[0].path, "a.mcr");
+        assert!(loaded.entries[0].enabled);
+        assert_eq!(loaded.entries[0].modifier, 2);
+        assert!(!loaded.entries[1].enabled);
+        assert_eq!(loaded.entries[2].modifier, 999_999 & 0xF);
+        assert!(loaded.entries[..6].iter().all(|e| e.is_empty()));
+        assert_eq!(loaded.entries[6].hotkey_display(), "Ctrl+X");
+        assert!(!loaded.start_minimized);
+
+        // The sanitized load is lossy, so save-on-close preserves
+        // the garbage original as `.bak` and writes healed values.
+        loaded.save_to(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("launcher.json.bak")).unwrap(),
+            original
+        );
+        let reloaded = LauncherStore::load_from(&path);
+        assert_eq!(reloaded.entries, loaded.entries);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn garbage_vk_never_written_on_save() {
+        // Save-side mirror of the settings sanitize: an in-memory
+        // garbage chord (however it got there) must not let the app
+        // itself mint `Key:999999` / unmasked-modifier garbage into
+        // the store. The caller's store is untouched; valid entries
+        // (incl. Win-bit modifiers and OEM VKs) write verbatim.
+        let dir = std::env::temp_dir().join(format!("launcher-test-vksave-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        let mut store = LauncherStore::default();
+        store.entries.push(HotkeyEntry {
+            vk: 999_999,
+            modifier: -1,
+            path: "a.mcr".into(),
+            enabled: true,
+            registered: false,
+        });
+        store.entries.push(HotkeyEntry {
+            vk: 226,
+            modifier: 15,
+            path: "b.mcr".into(),
+            enabled: true,
+            registered: false,
+        });
+        store.save_to(&path).unwrap();
+        assert_eq!(store.entries[0].vk, 999_999, "caller store untouched");
+        let loaded = LauncherStore::load_from(&path);
+        assert_eq!((loaded.entries[0].vk, loaded.entries[0].modifier), (0, 15));
+        assert_eq!(
+            (loaded.entries[1].vk, loaded.entries[1].modifier),
+            (226, 15)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
