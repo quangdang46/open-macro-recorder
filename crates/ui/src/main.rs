@@ -1974,7 +1974,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // the gesture is never silently swallowed.
                 ui::file_drop::try_install_file_drop(win.window(), &drop_queue);
                 for paths in ui::file_drop::drain_drops(&drop_queue) {
-                    handle_file_drop(paths, &ctx);
+                    handle_file_drop(paths, Vec::new(), &ctx);
                 }
 
                 // macOS Finder open-documents (double-clicked `.mcr`
@@ -1986,12 +1986,14 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // the file the user just double-clicked. The batch
                 // stays queued and retries on later ticks.
                 if ui::open_documents::has_pending_open_documents()
-                    && !ctx.state.borrow().pending_dialog_blocks()
-                    && !ctx.recorder.is_playing()
-                    && !ctx.recorder.is_recording()
+                    && ui::open_documents::should_drain_open_documents(
+                        ctx.state.borrow_mut().pending_dialog_blocks(),
+                        dialog_shell::welcome_dialog_open(),
+                        ctx.recorder.is_playing() || ctx.recorder.is_recording(),
+                    )
                 {
-                    for paths in ui::open_documents::drain_open_documents() {
-                        handle_file_drop(paths, &ctx);
+                    for batch in ui::open_documents::drain_open_documents() {
+                        handle_file_drop(batch.paths, batch.skipped, &ctx);
                     }
                 }
 
@@ -2855,12 +2857,20 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
     }
 }
 
-/// OS file drop onto the main window: open the first dropped `.mcr`
-/// through the same dirty gate and error surfacing as `ShowMe`/File >
-/// Open; every path not opened is named in a notice (see
-/// `file_drop::plan_main_drop`). A drop with no openable `.mcr` never
-/// prompts about unsaved changes and never touches the document.
-fn handle_file_drop(paths: Vec<std::path::PathBuf>, ctx: &ShellCtx) {
+/// OS file drop onto the main window (and macOS Finder
+/// open-documents, which arrives through the same path with
+/// `extra_notices` for entries that never resolved to a path): open
+/// the first dropped `.mcr` through the same dirty gate and error
+/// surfacing as `ShowMe`/File > Open; every path not opened is
+/// named in a notice (see `file_drop::plan_main_drop`) on EVERY
+/// outcome — loaded, declined at the dirty gate, or load error. A
+/// drop with no openable `.mcr` never prompts about unsaved
+/// changes and never touches the document.
+fn handle_file_drop(
+    paths: Vec<std::path::PathBuf>,
+    extra_notices: Vec<String>,
+    ctx: &ShellCtx,
+) {
     let notice = |text: String| {
         dialog_shell::message_dialog()
             .set_title("OpenMacroRecorder")
@@ -2881,7 +2891,8 @@ fn handle_file_drop(paths: Vec<std::path::PathBuf>, ctx: &ShellCtx) {
         );
         return;
     }
-    let plan = ui::file_drop::plan_main_drop(&paths);
+    let mut plan = ui::file_drop::plan_main_drop(&paths);
+    plan.notices.extend(extra_notices);
     let Some(path) = plan.open else {
         if !plan.notices.is_empty() {
             notice(ui::file_drop::notices_text(&plan.notices));
@@ -2892,6 +2903,11 @@ fn handle_file_drop(paths: Vec<std::path::PathBuf>, ctx: &ShellCtx) {
     let path = path.to_str().unwrap_or_default().to_string();
     let proceed = !ctx.state.borrow().dirty() || dialog_shell::confirm_discard_open();
     if !proceed {
+        // The user kept their unsaved document; the other paths in
+        // the batch were still not opened and must be named.
+        if !plan.notices.is_empty() {
+            notice(ui::file_drop::notices_text(&plan.notices));
+        }
         return;
     }
     match ctx.state.borrow_mut().open_file(&path) {
@@ -2904,15 +2920,25 @@ fn handle_file_drop(paths: Vec<std::path::PathBuf>, ctx: &ShellCtx) {
         }
         FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
             openrecorder_engine::err_line!("openrecorder: cannot load {path}: {e}");
+            let mut text = format!("Cannot load {path}:\n{e}");
+            if !plan.notices.is_empty() {
+                text.push('\n');
+                text.push_str(&ui::file_drop::notices_text(&plan.notices));
+            }
             dialog_shell::message_dialog()
                 .set_level(rfd::MessageLevel::Error)
-                .set_description(format!("Cannot load {path}:\n{e}"))
+                .set_description(text)
                 .show();
         }
         // Deleted between the drop and the tick drain — say so
         // instead of the silent `LoadFile` no-op.
         FileOutcome::NotFound => {
-            notice(format!("{path} could not be found and was not opened."));
+            let mut text = format!("{path} could not be found and was not opened.");
+            if !plan.notices.is_empty() {
+                text.push('\n');
+                text.push_str(&ui::file_drop::notices_text(&plan.notices));
+            }
+            notice(text);
         }
     }
 }
