@@ -925,9 +925,19 @@ pub fn is_integer(s: &str) -> bool {
     parse_integer(s).is_some()
 }
 
+/// .NET Framework `Number.IsWhite` — the only whitespace `ParseNumber`
+/// skips around a number: space and `\t`..=`\r`. Unicode whitespace
+/// such as NBSP is junk there (the NaN/Infinity symbol check in
+/// `parse_numeric` is the exception: it goes through `String.Trim()`).
+fn is_dotnet_white(c: char) -> bool {
+    c == ' ' || ('\t'..='\r').contains(&c)
+}
+
 /// `int.TryParse` returning the value — `None` on any parse/range failure.
 pub fn parse_integer(s: &str) -> Option<i64> {
-    let t = s.trim();
+    // `TrailingZeros` compat in `StringToNumber`: NULs after the number
+    // (and after any trailing white) are allowed, nowhere else.
+    let t = s.trim_end_matches('\0').trim_matches(is_dotnet_white);
     let (neg, digits) = if let Some(rest) = t.strip_prefix('-') {
         (true, rest)
     } else if let Some(rest) = t.strip_prefix('+') {
@@ -963,22 +973,59 @@ pub fn is_numeric(s: &str) -> bool {
 
 /// `double.TryParse` returning the value.
 pub fn parse_numeric(s: &str) -> Option<f64> {
-    let t = s.trim();
-    match t.to_ascii_lowercase().as_str() {
-        "nan" => return Some(f64::NAN),
-        "infinity" | "+infinity" => return Some(f64::INFINITY),
-        "-infinity" => return Some(f64::NEG_INFINITY),
-        // `f64::parse` accepts "inf"/"+inf"/"-inf"; .NET's Float style
-        // only accepts the "Infinity" literal — reject the short forms.
-        "inf" | "+inf" | "-inf" => return None,
+    // .NET Framework checks the NaN/Infinity symbols only after the
+    // numeric grammar fails, via `value.Trim().Equals(symbol)` —
+    // Unicode-trimmed but case-SENSITIVE (case-insensitive matching
+    // arrived in .NET Core 3.0), and "+Infinity" is not the positive
+    // symbol. Checking first is equivalent: no symbol spelling can
+    // pass the grammar below.
+    match s.trim() {
+        "NaN" => return Some(f64::NAN),
+        "Infinity" => return Some(f64::INFINITY),
+        "-Infinity" => return Some(f64::NEG_INFINITY),
         _ => {}
     }
-    // `,` is the en-US group separator; .NET accepts it loosely, so strip
-    // all occurrences before the float parse. A `.` BEFORE a `,`
-    // ("1.234,5") is invalid under every culture — the old
-    // strip-everything produced 1.2345, wrong on both en-US (reject) and
-    // de-DE (1234.5).
-    if t.find('.').is_some_and(|d| t[d..].contains(',')) {
+    // `TrailingZeros` compat, as in `parse_integer`.
+    let t = s.trim_end_matches('\0').trim_matches(is_dotnet_white);
+    // `Number.ParseNumber` grammar for Float | AllowThousands: sign,
+    // then digits with at most one '.', where the ',' group separator
+    // is consumed only once a digit has been seen and before the
+    // decimal point (`StateDigits && !StateDecimal`) — so ",500",
+    // "+.5,5" and "1.234,5" are junk while "500,", "1,,000", "1,.5"
+    // and "1,e3" parse. The exponent is sign/digits only, so a ','
+    // there ("1e1,0") is junk too. Anything left over fails.
+    let b = t.as_bytes();
+    let mut i = 0;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    let (mut seen_digit, mut seen_decimal) = (false, false);
+    while i < b.len() {
+        match b[i] {
+            b'0'..=b'9' => seen_digit = true,
+            b'.' if !seen_decimal => seen_decimal = true,
+            b',' if seen_digit && !seen_decimal => {}
+            _ => break,
+        }
+        i += 1;
+    }
+    if !seen_digit {
+        return None;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return None;
+        }
+    }
+    if i != b.len() {
         return None;
     }
     let cleaned: String = t.chars().filter(|&c| c != ',').collect();
@@ -1476,13 +1523,12 @@ mod tests {
         assert_eq!(parse_numeric("1.234,5"), None);
         // ',' BEFORE '.' is en-US-valid grouping ("1,234.5" -> 1234.5).
         assert_eq!(parse_numeric("1,234.5"), Some(1234.5));
-        // Whitespace: .NET TryParse trims leading/trailing whitespace
-        // (NumberStyles.Float includes AllowLeadingWhite/TrailingWhite,
-        // which uses char.IsWhiteSpace — NBSP included); Rust `trim`
-        // agrees on all of these.
+        // Whitespace: AllowLeadingWhite/TrailingWhite in ParseNumber
+        // skip only `IsWhite` (space, \t..=\r) — NBSP padding is junk,
+        // unlike `char.IsWhiteSpace`/`String.Trim()`.
         assert_eq!(parse_numeric("  1.5  "), Some(1.5));
         assert_eq!(parse_numeric("\t-2.5\n"), Some(-2.5));
-        assert_eq!(parse_numeric("\u{A0}1.5\u{A0}"), Some(1.5));
+        assert_eq!(parse_numeric("\u{A0}1.5\u{A0}"), None);
         // Sign/exponent forms accepted by Float style.
         assert_eq!(parse_numeric("+1.5"), Some(1.5));
         assert_eq!(parse_numeric("-1.5e2"), Some(-150.0));
@@ -1501,11 +1547,66 @@ mod tests {
         // underflow to 0.0 is accepted.
         assert_eq!(parse_numeric("1e999"), None);
         assert_eq!(parse_numeric("1e-999"), Some(0.0));
-        // Case-insensitive NaN/Infinity literals (NumberStyles.Float
-        // accepts "NaN"/"Infinity" spellings; this implementation lowercases).
-        assert!(parse_numeric("nan").unwrap().is_nan());
-        assert!(parse_numeric("NAN").unwrap().is_nan()); // NaN != NaN: no assert_eq
-        assert_eq!(parse_numeric("-INFINITY"), Some(f64::NEG_INFINITY));
+        // NaN/Infinity symbols match case-SENSITIVELY in .NET Framework
+        // (`sTrim.Equals(symbol)`); case-insensitive matching is a
+        // .NET Core 3.0+ change.
+        assert_eq!(parse_numeric("nan"), None);
+        assert_eq!(parse_numeric("NAN"), None);
+        assert_eq!(parse_numeric("-INFINITY"), None);
+    }
+
+    /// .NET Framework `Number.ParseNumber` grammar (the `double.TryParse`
+    /// / `int.TryParse` core): the group separator is only consumed once
+    /// a digit has been seen and before the decimal point
+    /// (`StateDigits && !StateDecimal`), the exponent is digits/sign
+    /// only, leading/trailing white is `IsWhite` (0x20, 0x09..=0x0D —
+    /// NOT Unicode whitespace like NBSP), and the NaN/Infinity symbols
+    /// match case-sensitively (`sTrim.Equals(symbol)`).
+    #[test]
+    fn numeric_parse_dotnet_framework_grammar() {
+        // Group separator before any digit: not consumed -> junk.
+        assert_eq!(parse_numeric(",500"), None);
+        assert_eq!(parse_numeric("-,500"), None);
+        assert_eq!(parse_numeric("+.5,5"), None);
+        // Group separator in/after the exponent: exponent is digits only.
+        assert_eq!(parse_numeric("1e1,0"), None);
+        assert_eq!(parse_numeric("1e+,5"), None);
+        assert_eq!(parse_numeric("1,000e1,0"), None);
+        // ...but .NET is loose once a digit precedes it, even with no
+        // digit after: trailing/consecutive separators and one right
+        // before the decimal point or exponent all parse.
+        assert_eq!(parse_numeric("500,"), Some(500.0));
+        assert_eq!(parse_numeric("1,,000"), Some(1000.0));
+        assert_eq!(parse_numeric("1,.5"), Some(1.5));
+        assert_eq!(parse_numeric("1,e3"), Some(1000.0));
+        // IsWhite is ASCII-only: NBSP / em-space padding is junk, for
+        // both the double and the int parse (INCREMENT CLIPBOARD and
+        // clipboard REPEAT counts ride on `parse_integer`).
+        assert_eq!(parse_numeric("\u{A0}1.5\u{A0}"), None);
+        assert_eq!(parse_numeric("\u{2003}1.5"), None);
+        assert_eq!(parse_integer("\u{A0}5\u{A0}"), None);
+        assert_eq!(parse_integer("\u{2003}5"), None);
+        assert_eq!(parse_integer("\t -42 \r\n"), Some(-42));
+        // NaN/Infinity symbols are exact-case; "+Infinity" is not the
+        // positive-infinity symbol either.
+        assert!(parse_numeric("NaN").unwrap().is_nan());
+        assert_eq!(parse_numeric("nan"), None);
+        assert_eq!(parse_numeric("NAN"), None);
+        assert_eq!(parse_numeric("Infinity"), Some(f64::INFINITY));
+        assert_eq!(parse_numeric("-Infinity"), Some(f64::NEG_INFINITY));
+        assert_eq!(parse_numeric("infinity"), None);
+        assert_eq!(parse_numeric("+Infinity"), None);
+        assert_eq!(parse_numeric("-INFINITY"), None);
+        // ...but the symbol check trims with `String.Trim()` (Unicode),
+        // so NBSP padding is fine around a symbol, unlike around digits.
+        assert!(parse_numeric("\u{A0}NaN\u{A0}").unwrap().is_nan());
+        assert_eq!(parse_numeric("\u{A0}-Infinity\u{A0}"), Some(f64::NEG_INFINITY));
+        // `TrailingZeros` compat: NULs after the number are allowed,
+        // NULs anywhere else (or followed by more text) are not.
+        assert_eq!(parse_numeric("1.5\0\0"), Some(1.5));
+        assert_eq!(parse_integer("5 \0"), Some(5));
+        assert_eq!(parse_numeric("1.5\0 "), None);
+        assert_eq!(parse_integer("\0 5"), None);
     }
 
     #[test]
