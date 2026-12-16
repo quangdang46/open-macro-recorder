@@ -1109,7 +1109,31 @@ pub fn apply_welcome_draft_to_form(draft: &WelcomeDraft, form: &WelcomeForm) {
 /// designer value. Derived from the workspace package version (the
 /// same source `--version` prints) with a trailing `.0` build field,
 /// so a version bump cannot leave About showing a stale release.
-pub const ABOUT_VERSION_TEXT: &str = concat!(env!("CARGO_PKG_VERSION"), ".0");
+pub fn about_version_text() -> String {
+    version_text_for(env!("CARGO_PKG_VERSION"))
+}
+
+/// Four-field numeric version text for a Cargo package version:
+/// the numeric core (`major.minor.patch`) plus a trailing `.0`.
+/// Prerelease/build-metadata suffixes (`0.2.0-beta.1`, `1.0.0+build`)
+/// are dropped — appending `.0` verbatim rendered the nonsense
+/// `0.2.0-beta.1.0` in About and disagreed with the VS_VERSIONINFO
+/// fixed fields, whose WORD components also clamp at 65535 here so
+/// an oversized component cannot bleed into its neighbour. The two
+/// `build.rs` copies of this algorithm must stay in step (guarded
+/// by `exe_version_info_derives_from_package_version`).
+pub fn version_text_for(pkg_version: &str) -> String {
+    let core = pkg_version.split(['-', '+']).next().unwrap_or_default();
+    let mut parts = core
+        .split('.')
+        .map(|n| n.parse::<u64>().unwrap_or(0).min(0xFFFF));
+    format!(
+        "{}.{}.{}.0",
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0)
+    )
+}
 /// `lblDescription` when `VerifySerialNumber() != OK`.
 pub const ABOUT_UNREGISTERED_TEXT: &str = "UNREGISTERED";
 
@@ -1125,7 +1149,7 @@ pub fn about_description_text(registered_user: Option<&str>) -> String {
 /// Load the form: version + description
 /// (`"Registered to: \n{user}"` when licensed, else `"UNREGISTERED"`).
 pub fn load_about_form(form: &AboutForm, registered_user: Option<&str>) {
-    form.set_version_text(ABOUT_VERSION_TEXT.into());
+    form.set_version_text(about_version_text().as_str().into());
     form.set_description_text(about_description_text(registered_user).as_str().into());
 }
 
@@ -1892,7 +1916,26 @@ mod tests {
             "Registered to: \nJane"
         );
         // C# ctor shows the assembly version, not the designer "2.2.2.2".
-        assert_eq!(ABOUT_VERSION_TEXT, concat!(env!("CARGO_PKG_VERSION"), ".0"));
+        assert_eq!(
+            about_version_text(),
+            version_text_for(env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    #[test]
+    fn version_text_normalizes_prerelease_and_oversized_components() {
+        assert_eq!(version_text_for("0.1.0"), "0.1.0.0");
+        // A prerelease/build-metadata bump must not render
+        // "0.2.0-beta.1.0" in About or disagree with the
+        // VS_VERSIONINFO fixed fields.
+        assert_eq!(version_text_for("0.2.0-beta.1"), "0.2.0.0");
+        assert_eq!(version_text_for("1.0.0+build5"), "1.0.0.0");
+        // WORD components clamp instead of bleeding into the
+        // neighbouring fixed field (0.65536.0 used to read as 1.0.0).
+        assert_eq!(version_text_for("0.65536.0"), "0.65535.0.0");
+        // Short/garbage input pads with zeros rather than panicking.
+        assert_eq!(version_text_for("2"), "2.0.0.0");
+        assert_eq!(version_text_for(""), "0.0.0.0");
     }
 
     #[test]
@@ -1910,6 +1953,14 @@ mod tests {
             assert!(
                 !src.contains("\"FileVersion\", \""),
                 "hard-coded FileVersion string"
+            );
+            // Same numeric-core normalization as
+            // `version_text_for`: prerelease suffix stripped and
+            // WORD components clamped, so the fixed fields and the
+            // string version cannot disagree after such a bump.
+            assert!(
+                src.contains("split(['-', '+'])") && src.contains("min(0xFFFF)"),
+                "build.rs must normalize the version like version_text_for"
             );
         }
     }

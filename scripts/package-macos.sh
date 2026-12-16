@@ -47,7 +47,12 @@ cp "$bin_dir/openrecorder-launcher" "$app/Contents/MacOS/openrecorder-launcher"
 chmod +x "$app/Contents/MacOS/openrecorder" \
     "$app/Contents/MacOS/openrecorder-launcher"
 
-sed "s/__VERSION__/$version/g" \
+# CFBundleVersion must be a numeric dotted build version, so a
+# prerelease/build-metadata suffix (`0.2.0-beta.1`) is stripped for
+# it; CFBundleShortVersionString keeps the full package version.
+build_version=$(printf '%s' "$version" | sed 's/[-+].*$//')
+sed -e "s/__BUILD_VERSION__/$build_version/g" \
+    -e "s/__VERSION__/$version/g" \
     "$repo_root/packaging/macos/Info.plist.in" > "$app/Contents/Info.plist"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 

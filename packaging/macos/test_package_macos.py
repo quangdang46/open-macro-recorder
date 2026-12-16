@@ -48,7 +48,15 @@ def main() -> int:
         assert plist["CFBundleExecutable"] == "openrecorder"
         assert plist["CFBundlePackageType"] == "APPL"
         assert "__VERSION__" not in plist["CFBundleShortVersionString"]
-        assert plist["CFBundleShortVersionString"] == plist["CFBundleVersion"]
+        assert "__BUILD_VERSION__" not in plist["CFBundleVersion"]
+        # CFBundleVersion is the numeric core of the package version
+        # (prerelease/build-metadata suffix stripped); the short
+        # version keeps the full string.
+        import re
+
+        core = re.split(r"[-+]", plist["CFBundleShortVersionString"])[0]
+        assert plist["CFBundleVersion"] == core
+        assert re.fullmatch(r"\d+(\.\d+)*", plist["CFBundleVersion"])
         doc = plist["CFBundleDocumentTypes"][0]
         assert doc["CFBundleTypeExtensions"] == ["mcr"]
         assert doc["CFBundleTypeRole"] == "Editor"
