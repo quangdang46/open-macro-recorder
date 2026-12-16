@@ -276,7 +276,17 @@ evidence from the named platform before it is marked done.
   (parity); RUN CSHARP stdout is captured since 2026-12-16 (bounded
   tail logged when stdout is not a terminal and surfaced in the
   crash report, instead of inherited and invisible in the GUI;
-  test-pending, real-SDK run above).
+  test-pending, real-SDK run above); DELAY randomize overflow
+  (base + draw wrapping to a near-zero wait) and per-pause
+  fractional-ms drift fixed 2026-12-17 (saturating add, deadline-
+  anchored sleep; test-pending); OPEN FILE `%VAR%` expansion now
+  covers Unicode/`-`/`.`/space names and case-insensitive lookup
+  of defined mixed-case variables since 2026-12-17 (standalone
+  expand tests 7/7, cargo test-pending). Open: COPY FILE
+  write-target literal-parent guard never fires for a spelling
+  like `lit\dir\new.txt` on Unix (parent is the fixture dir), so
+  the path is translated instead of kept literal — found
+  2026-12-17, needs its own slice.
 
 ## Hard platform limits (documented, not bugs)
 
