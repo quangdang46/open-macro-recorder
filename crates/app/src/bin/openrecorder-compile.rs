@@ -27,6 +27,7 @@
 //! check for the 30-command trial cap (bare = licensed); `--force`
 //! skips the overwrite confirmation for an existing `-o` output.
 
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -169,17 +170,50 @@ fn parse_args() -> Result<Parsed> {
         licensed_override: None,
         force: false,
     };
-    let argv: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
+    // `args_os`, not the lossy variant: a non-UTF-8 input/output
+    // path (legal on Unix) used to get U+FFFD baked in, so compile
+    // read a different file than named — or wrote the exe to a
+    // mangled name while reporting success for it.
+    let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
     parse_args_from(&argv, args)
 }
 
-fn parse_args_from(argv: &[String], mut args: Args) -> Result<Parsed> {
+/// Strip an ASCII prefix (`--output=`) from an OS string, keeping
+/// the remainder's bytes verbatim — the value may be a non-UTF-8
+/// path that `to_str` would reject whole.
+fn strip_ascii_prefix_os(value: &OsStr, prefix: &str) -> Option<OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        value
+            .as_bytes()
+            .strip_prefix(prefix.as_bytes())
+            .map(|rest| OsString::from_vec(rest.to_vec()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = value.encode_wide().collect();
+        let prefix_wide: Vec<u16> = prefix.encode_utf16().collect();
+        wide.strip_prefix(prefix_wide.as_slice())
+            .map(OsString::from_wide)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        value
+            .to_str()
+            .and_then(|s| s.strip_prefix(prefix))
+            .map(OsString::from)
+    }
+}
+
+fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
     // `--` ends option scanning (dash-leading input paths).
     let (argv, tail_positional) = match argv.iter().position(|a| a == "--") {
         Some(i) => (argv[..i].to_vec(), argv[i + 1..].to_vec()),
         None => (argv.to_vec(), Vec::new()),
     };
-    let mut positional: Vec<String> = Vec::new();
+    let mut positional: Vec<OsString> = Vec::new();
     let mut i = 0;
     // Option values must not swallow a following flag (`-o --runner x`
     // used to treat `--runner` as the output path). `inline_val`
@@ -191,29 +225,13 @@ fn parse_args_from(argv: &[String], mut args: Args) -> Result<Parsed> {
     // value-taking option — `--output=`/`-o ""` would otherwise compile
     // to a hidden `.exe` in the cwd.
     macro_rules! opt_value {
-        ($inline:expr, $flag:expr) => {{
-            let v = match $inline {
-                Some(v) => v.to_string(),
-                None => {
-                    i += 1;
-                    match argv.get(i) {
-                        Some(v) if !v.starts_with('-') => v.clone(),
-                        _ => bail!("{} requires a value\n{USAGE}", $flag),
-                    }
-                }
-            };
-            if v.is_empty() {
-                bail!("{} requires a non-empty value\n{USAGE}", $flag);
-            }
-            v
-        }};
         ($inline:expr, $flag:expr, numeric) => {{
             let v = match $inline {
                 Some(v) => v.to_string(),
                 None => {
                     i += 1;
-                    match argv.get(i) {
-                        Some(v) if !v.starts_with('-') || v.parse::<i32>().is_ok() => v.clone(),
+                    match argv.get(i).and_then(|v| v.to_str()) {
+                        Some(v) if !v.starts_with('-') || v.parse::<i32>().is_ok() => v.to_string(),
                         _ => bail!("{} requires a value\n{USAGE}", $flag),
                     }
                 }
@@ -224,8 +242,52 @@ fn parse_args_from(argv: &[String], mut args: Args) -> Result<Parsed> {
             v
         }};
     }
+    // Path-valued options (`-o`, `--runner`): the next arg is taken
+    // verbatim as an OS string (non-UTF-8 paths survive); the
+    // `--name=value` forms are handled before the UTF-8 match below.
+    macro_rules! opt_path_value {
+        ($flag:expr) => {{
+            i += 1;
+            let v = match argv.get(i) {
+                Some(v) if v.as_encoded_bytes().first() != Some(&b'-') => v.clone(),
+                _ => bail!("{} requires a value\n{USAGE}", $flag),
+            };
+            if v.is_empty() {
+                bail!("{} requires a non-empty value\n{USAGE}", $flag);
+            }
+            PathBuf::from(v)
+        }};
+    }
     while i < argv.len() {
-        let arg = argv[i].as_str();
+        // `--output=<path>` / `--runner=<path>` first, byte-wise, so
+        // a non-UTF-8 value is not rejected (or mangled) by `to_str`.
+        let mut handled_path_inline = false;
+        for (prefix, slot) in [
+            ("--output=", &mut args.output),
+            ("--runner=", &mut args.runner),
+        ] {
+            if let Some(v) = strip_ascii_prefix_os(&argv[i], prefix) {
+                if v.is_empty() {
+                    bail!(
+                        "{} requires a non-empty value\n{USAGE}",
+                        prefix.trim_end_matches('=')
+                    );
+                }
+                *slot = Some(PathBuf::from(v));
+                handled_path_inline = true;
+                break;
+            }
+        }
+        if handled_path_inline {
+            i += 1;
+            continue;
+        }
+        // A non-UTF-8 arg cannot be a known option — it is a path.
+        let Some(arg) = argv[i].to_str() else {
+            positional.push(argv[i].clone());
+            i += 1;
+            continue;
+        };
         // `--name=value` — only long options split on '='; `-o=x` stays
         // an unknown option.
         let (name, inline_val) = match arg.split_once('=') {
@@ -234,10 +296,10 @@ fn parse_args_from(argv: &[String], mut args: Args) -> Result<Parsed> {
         };
         match name {
             "-o" | "--output" => {
-                args.output = Some(PathBuf::from(opt_value!(inline_val, name)));
+                args.output = Some(opt_path_value!(name));
             }
             "--runner" => {
-                args.runner = Some(PathBuf::from(opt_value!(inline_val, name)));
+                args.runner = Some(opt_path_value!(name));
             }
             "--abortkey" => {
                 args.settings.abort_play_key = parse_key(&opt_value!(inline_val, name, numeric))?;
@@ -288,7 +350,7 @@ fn parse_args_from(argv: &[String], mut args: Args) -> Result<Parsed> {
             }
             "-V" | "--version" => return Ok(Parsed::Version),
             _ if name.starts_with('-') => bail!("unknown option `{arg}`\n{USAGE}"),
-            _ => positional.push(arg.to_string()),
+            _ => positional.push(OsString::from(arg)),
         }
         i += 1;
     }
@@ -296,7 +358,7 @@ fn parse_args_from(argv: &[String], mut args: Args) -> Result<Parsed> {
     if positional.len() != 1 {
         bail!("{USAGE}");
     }
-    args.input = PathBuf::from(&positional[0]);
+    args.input = PathBuf::from(positional[0].clone());
     let output = args
         .output
         .clone()
@@ -471,8 +533,8 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    fn argv(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(|s| s.to_string()).collect()
+    fn argv(parts: &[&str]) -> Vec<OsString> {
+        parts.iter().map(OsString::from).collect()
     }
 
     fn fresh_args() -> Args {
@@ -755,6 +817,33 @@ mod tests {
             resolve_output_path(Path::new("foo.")).unwrap(),
             PathBuf::from("foo..exe")
         );
+    }
+
+    /// Non-UTF-8 paths (legal on Unix) must survive argv parsing
+    /// byte-for-byte: the lossy argv baked U+FFFD into the name, so
+    /// compile read a different input than named — or wrote the exe
+    /// to a mangled output name while reporting success for it.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_survive_argv_parsing() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let input = OsString::from_vec(b"in-\xff.mcr".to_vec());
+        let output = OsString::from_vec(b"out-\xfe.exe".to_vec());
+        // Positional input + `-o <value>` form.
+        let a = args_of(
+            parse_args_from(
+                &[input.clone(), OsString::from("-o"), output.clone()],
+                fresh_args(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(a.input.as_os_str().as_bytes(), b"in-\xff.mcr");
+        assert_eq!(a.output.unwrap().as_os_str().as_bytes(), b"out-\xfe.exe");
+        // `--output=<value>` inline form.
+        let mut inline = OsString::from("--output=");
+        inline.push(&output);
+        let a = args_of(parse_args_from(&[input, inline], fresh_args()).unwrap());
+        assert_eq!(a.output.unwrap().as_os_str().as_bytes(), b"out-\xfe.exe");
     }
 
     #[test]
