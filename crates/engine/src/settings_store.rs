@@ -1179,26 +1179,127 @@ fn ensure_space_for_in_place(path: &Path, old_len: u64, new_len: Option<u64>) ->
 
 /// Largest existing file the in-place writers snapshot into memory
 /// for error rollback (see [`write_bytes_in_place`]). Settings,
-/// macros and the other stores are far below this; a COPY FILE
-/// destination above it relies on the space preflight plus the
-/// growth-first write order alone.
+/// macros and the other stores are far below this. A destination
+/// above it (a large COPY FILE target) streams its snapshot to a
+/// sibling tmp file instead when the directory allows creating one
+/// and the free space covers snapshot plus growth; only when that
+/// is impossible too (read-only directory, rename denied at create
+/// time, near-full disk) does it rely on the space preflight plus
+/// the growth-first write order alone.
 const IN_PLACE_BACKUP_CAP: u64 = 32 * 1024 * 1024;
 
+/// Snapshot of a destination's old content, held while an in-place
+/// overwrite runs so a mid-write failure can roll back. The file
+/// variant's tmp sibling is removed on drop — after a successful
+/// overwrite and after a rollback alike — and its name follows the
+/// atomic writers' `.tmp.<pid>.<counter>.<nanos>` scheme, so a
+/// crash that strands it is reclaimed by the orphan sweep (until
+/// then it is also the manual-salvage copy of the old content; the
+/// loaders do not restore from it automatically).
+enum InPlaceBackup {
+    Memory(Vec<u8>),
+    File { tmp: PathBuf, file: fs::File },
+}
+
+impl Drop for InPlaceBackup {
+    fn drop(&mut self) {
+        if let InPlaceBackup::File { tmp, .. } = self {
+            // Sync the directory after removal so a power loss does
+            // not resurrect a snapshot of superseded (possibly
+            // credential) content as an orphan.
+            if fs::remove_file(tmp).is_ok() {
+                sync_parent_dir(tmp);
+            }
+        }
+    }
+}
+
 /// Best-effort snapshot of the current content of `path` for
-/// rollback. `None` when the file is empty, above
-/// [`IN_PLACE_BACKUP_CAP`], unreadable (a write-only destination
-/// must still be writable in place, as a truncating writer would),
-/// or changed size while being read (the snapshot would not be a
-/// faithful copy of either version).
-fn read_in_place_backup(path: &Path, old_len: u64) -> Option<Vec<u8>> {
-    if old_len == 0 || old_len > IN_PLACE_BACKUP_CAP {
+/// rollback: in memory up to `cap`, streamed to a sibling tmp file
+/// above it. `None` when the file is empty, unreadable (a
+/// write-only destination must still be writable in place, as a
+/// truncating writer would), changed size while being read (the
+/// snapshot would not be a faithful copy of either version), or —
+/// for the streamed form — the directory refuses the tmp sibling
+/// or the known free space cannot hold the snapshot on top of the
+/// `growth` bytes the overwrite itself still needs. Taking the
+/// snapshot never touches the destination, so every failure here
+/// just degrades to the no-snapshot behaviour.
+fn take_in_place_backup(path: &Path, old_len: u64, growth: u64, cap: u64) -> Option<InPlaceBackup> {
+    if old_len == 0 {
         return None;
     }
+    if old_len <= cap {
+        if let Some(bytes) = read_in_place_backup(path, old_len) {
+            return Some(InPlaceBackup::Memory(bytes));
+        }
+    }
+    stream_in_place_backup(path, old_len, growth)
+}
+
+fn read_in_place_backup(path: &Path, old_len: u64) -> Option<Vec<u8>> {
     let mut file = fs::File::open(path).ok()?;
     let mut buf = Vec::new();
     buf.try_reserve_exact(old_len as usize).ok()?;
     file.read_to_end(&mut buf).ok()?;
     (buf.len() as u64 == old_len).then_some(buf)
+}
+
+/// [`take_in_place_backup`]'s streamed form for destinations above
+/// the memory cap. The tmp sibling is created exclusively with the
+/// destination's own mode (unix) so the snapshot never exposes the
+/// old content more widely than the destination itself does — the
+/// JSON-store callers have already tightened that to owner-only.
+fn stream_in_place_backup(path: &Path, old_len: u64, growth: u64) -> Option<InPlaceBackup> {
+    let mut source = fs::File::open(path).ok()?;
+    if source.metadata().map(|md| md.len()).ok()? != old_len {
+        return None;
+    }
+    // The snapshot must not eat the space the growth tail needs:
+    // filling the disk with the backup would manufacture exactly
+    // the mid-write ENOSPC the rollback exists for.
+    if let Some(available) = available_space(path) {
+        if available < old_len.saturating_add(growth) {
+            return None;
+        }
+    }
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(
+        ".tmp.{}.{:x}.{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let tmp = PathBuf::from(tmp);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).read(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = fs::metadata(path)
+            .map(|md| md.permissions().mode() & 0o7777)
+            .unwrap_or(0o600);
+        opts.mode(mode);
+    }
+    let mut file = opts.open(&tmp).ok()?;
+    let copied = io::copy(&mut source.by_ref().take(old_len), &mut file).ok();
+    let faithful =
+        copied == Some(old_len) && source.metadata().map(|md| md.len()).ok() == Some(old_len);
+    if !faithful {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return None;
+    }
+    // Durable before the destination is touched, so the snapshot
+    // survives the crash-mid-write case as a salvage copy; a sync
+    // failure still leaves it usable for in-process rollback.
+    let _ = file.sync_all();
+    sync_parent_dir(&tmp);
+    Some(InPlaceBackup::File { tmp, file })
 }
 
 /// Undo a failed in-place overwrite as far as possible: rewrite the
@@ -1207,13 +1308,22 @@ fn read_in_place_backup(path: &Path, old_len: u64) -> Option<Vec<u8>> {
 /// enough when the failure happened while writing the growth tail
 /// and the old prefix was never touched. Best-effort throughout —
 /// the caller returns the original error either way.
-fn rollback_in_place(file: &mut fs::File, backup: Option<&[u8]>, old_len: u64) {
+fn rollback_in_place(file: &mut fs::File, backup: Option<&mut InPlaceBackup>, old_len: u64) {
+    let had_backup = backup.is_some();
     if let Some(backup) = backup {
         let _ = file.seek(SeekFrom::Start(0));
-        let _ = file.write_all(backup);
+        match backup {
+            InPlaceBackup::Memory(bytes) => {
+                let _ = file.write_all(bytes);
+            }
+            InPlaceBackup::File { file: snapshot, .. } => {
+                let _ = snapshot.seek(SeekFrom::Start(0));
+                let _ = io::copy(&mut snapshot.by_ref().take(old_len), file);
+            }
+        }
     }
     let current_len = file.metadata().map(|md| md.len()).unwrap_or(old_len);
-    if backup.is_some() || current_len > old_len {
+    if had_backup || current_len > old_len {
         let _ = file.set_len(old_len);
     }
     let _ = file.sync_all();
@@ -1236,18 +1346,30 @@ fn rollback_in_place(file: &mut fs::File, backup: Option<&[u8]>, old_len: u64) {
 ///   the old prefix is touched — if the new blocks cannot be had,
 ///   the write fails with the old content still whole and the
 ///   partial tail is truncated back off;
-/// - the old content (up to [`IN_PLACE_BACKUP_CAP`]) is snapshotted
-///   in memory first, and any later failure rewrites it before
-///   returning the error. The restore writes within the allocation
-///   the file already holds, so it can succeed on the full disk
-///   that defeated the growth.
+/// - the old content is snapshotted first (in memory up to
+///   [`IN_PLACE_BACKUP_CAP`], streamed to a sibling tmp file above
+///   it when the directory and free space allow), and any later
+///   failure rewrites it before returning the error. The restore
+///   writes within the allocation the file already holds, so it
+///   can succeed on the full disk that defeated the growth.
+///
+/// Durability of a reported success: the growth tail, the prefix
+/// overwrite and the final length are each `sync_all`-ed before
+/// `Ok` returns, so a power loss after success cannot resurrect
+/// the old content or an empty file. The parent directory is not
+/// synced — the directory entry and inode never change here, so
+/// there is no entry to make durable (unlike the rename path).
 ///
 /// Residual, documented tradeoff: a crash or power loss mid-write
-/// (no chance to roll back), a destination above the snapshot cap
-/// or unreadable, and a rollback that itself fails can still leave
-/// the file torn — only the tmp+rename path, unavailable exactly
-/// in the read-only-directory / rename-denied / hard-link cases
-/// that land here, is crash-atomic.
+/// (no chance to roll back; a streamed snapshot tmp may survive as
+/// a manual-salvage copy until the orphan sweep, but nothing
+/// restores it automatically), a destination no snapshot could be
+/// taken of (unreadable, or above the memory cap in a read-only
+/// directory / without room for the snapshot), and a rollback that
+/// itself fails can still leave the file torn — only the
+/// tmp+rename path, unavailable exactly in the read-only-directory
+/// / rename-denied / hard-link cases that land here, is
+/// crash-atomic.
 fn write_bytes_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_bytes_in_place_with(path, bytes, &mut |file, chunk| file.write_all(chunk))
 }
@@ -1260,12 +1382,25 @@ fn write_bytes_in_place_with(
     bytes: &[u8],
     write_chunk: &mut dyn FnMut(&mut fs::File, &[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
+    write_bytes_in_place_with_cap(path, bytes, write_chunk, IN_PLACE_BACKUP_CAP)
+}
+
+/// [`write_bytes_in_place_with`] with the in-memory snapshot cap
+/// injected, so tests can force the streamed-snapshot path without
+/// a 32 MiB fixture.
+fn write_bytes_in_place_with_cap(
+    path: &Path,
+    bytes: &[u8],
+    write_chunk: &mut dyn FnMut(&mut fs::File, &[u8]) -> io::Result<()>,
+    backup_cap: u64,
+) -> io::Result<()> {
     let old_len = fs::metadata(path).map(|md| md.len()).unwrap_or(0);
     ensure_space_for_in_place(path, old_len, Some(bytes.len() as u64))?;
     let mut file = fs::OpenOptions::new().write(true).open(path)?;
     let old_len = file.metadata().map(|md| md.len()).unwrap_or(old_len);
-    let backup = read_in_place_backup(path, old_len);
     let new_len = bytes.len() as u64;
+    let mut backup =
+        take_in_place_backup(path, old_len, new_len.saturating_sub(old_len), backup_cap);
     let prefix = if new_len > old_len {
         // Growth tail first (see the doc comment): on failure the
         // old prefix is untouched, so truncating the partial tail
@@ -1292,7 +1427,7 @@ fn write_bytes_in_place_with(
         .and_then(|()| file.set_len(new_len))
         .and_then(|()| file.sync_all());
     if let Err(e) = written {
-        rollback_in_place(&mut file, backup.as_deref(), old_len);
+        rollback_in_place(&mut file, backup.as_mut(), old_len);
         return Err(e);
     }
     Ok(())
@@ -1332,6 +1467,18 @@ fn copy_in_place_with(
     new_len: Option<u64>,
     copy_region: &mut dyn FnMut(&mut fs::File, &mut fs::File, u64, u64) -> io::Result<u64>,
 ) -> io::Result<()> {
+    copy_in_place_with_cap(from, to, new_len, copy_region, IN_PLACE_BACKUP_CAP)
+}
+
+/// [`copy_in_place_with`] with the in-memory snapshot cap injected,
+/// like [`write_bytes_in_place_with_cap`].
+fn copy_in_place_with_cap(
+    from: &Path,
+    to: &Path,
+    new_len: Option<u64>,
+    copy_region: &mut dyn FnMut(&mut fs::File, &mut fs::File, u64, u64) -> io::Result<u64>,
+    backup_cap: u64,
+) -> io::Result<()> {
     // Open the source before touching the destination: a missing or
     // unreadable source must leave the destination whole.
     let mut source = fs::File::open(from)?;
@@ -1345,7 +1492,10 @@ fn copy_in_place_with(
     ensure_space_for_in_place(to, old_len, source_len)?;
     let mut file = fs::OpenOptions::new().write(true).open(to)?;
     let old_len = file.metadata().map(|md| md.len()).unwrap_or(old_len);
-    let backup = read_in_place_backup(to, old_len);
+    let growth = source_len
+        .map(|len| len.saturating_sub(old_len))
+        .unwrap_or(0);
+    let mut backup = take_in_place_backup(to, old_len, growth, backup_cap);
     let Some(source_len) = source_len else {
         // Unknown length (non-regular source): plain streaming copy,
         // still snapshot-rolled-back on failure.
@@ -1355,7 +1505,7 @@ fn copy_in_place_with(
             .and_then(|copied| file.set_len(copied).map(|()| copied))
             .and_then(|_| file.sync_all());
         if let Err(e) = copied {
-            rollback_in_place(&mut file, backup.as_deref(), old_len);
+            rollback_in_place(&mut file, backup.as_mut(), old_len);
             return Err(e);
         }
         return Ok(());
@@ -1396,7 +1546,7 @@ fn copy_in_place_with(
         file.sync_all()
     })();
     if let Err(e) = written {
-        rollback_in_place(&mut file, backup.as_deref(), old_len);
+        rollback_in_place(&mut file, backup.as_mut(), old_len);
         return Err(e);
     }
     Ok(())
@@ -5497,6 +5647,77 @@ mod tests {
         fs::write(&src, b"tiny").unwrap();
         copy_in_place(&src, &dst, Some(4)).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"tiny");
+    }
+
+    /// A destination above the in-memory snapshot cap used to have
+    /// no rollback at all: a mid-write failure left the torn prefix
+    /// in place. It now streams the snapshot to a sibling tmp file
+    /// (cap injected small here instead of a 32 MiB fixture), rolls
+    /// back from it, and removes it on both the failure and the
+    /// success path — for the byte writer and the COPY FILE writer.
+    #[test]
+    fn in_place_backup_streams_to_sibling_tmp_over_memory_cap() {
+        let dir = temp_file("in-place-streamed-backup")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let tmp_siblings = |dir: &Path| {
+            fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+                .count()
+        };
+        let old: Vec<u8> = (0..64u8).collect();
+        let new: Vec<u8> = (0..96u8).map(|b| b ^ 0xFF).collect();
+
+        // Byte writer: fail overwriting the prefix (second chunk,
+        // after the growth tail landed) with the cap forced below
+        // the old length so the snapshot must stream to a tmp file.
+        let path = dir.join("big.mcr");
+        fs::write(&path, &old).unwrap();
+        let mut calls = 0;
+        let fail_prefix = &mut |file: &mut fs::File, chunk: &[u8]| {
+            calls += 1;
+            if calls == 1 {
+                return file.write_all(chunk);
+            }
+            file.write_all(&chunk[..chunk.len() / 2])?;
+            Err(io::Error::new(io::ErrorKind::StorageFull, "enospc"))
+        };
+        let err = write_bytes_in_place_with_cap(&path, &new, fail_prefix, 8).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            old,
+            "streamed snapshot rolls back"
+        );
+        assert_eq!(tmp_siblings(&dir), 0, "snapshot tmp removed after rollback");
+
+        // Success over the cap lands exactly and leaves no snapshot.
+        write_bytes_in_place_with_cap(&path, &new, &mut |f, c| f.write_all(c), 8).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), new);
+        assert_eq!(tmp_siblings(&dir), 0, "snapshot tmp removed after success");
+
+        // COPY FILE writer: same streamed rollback.
+        let src = dir.join("src.dat");
+        let dst = dir.join("dst.dat");
+        fs::write(&src, &new).unwrap();
+        fs::write(&dst, &old).unwrap();
+        let fail_prefix =
+            &mut |source: &mut fs::File, file: &mut fs::File, start: u64, end: u64| {
+                if start == 0 {
+                    file.seek(SeekFrom::Start(0))?;
+                    file.write_all(b"TORN-TORN-TORN")?;
+                    return Err(io::Error::new(io::ErrorKind::StorageFull, "enospc"));
+                }
+                copy_file_region(source, file, start, end)
+            };
+        let err =
+            copy_in_place_with_cap(&src, &dst, Some(new.len() as u64), fail_prefix, 8).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read(&dst).unwrap(), old, "streamed snapshot rolls back");
+        assert_eq!(tmp_siblings(&dir), 0, "snapshot tmp removed after rollback");
     }
 
     /// In-place overwrite replaces content exactly (no stale tail
