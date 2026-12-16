@@ -125,9 +125,10 @@ evidence from the named platform before it is marked done.
   design (documented 2026-12-16). macOS Insert/NumLock/OEM_102/media keys inject
   since 2026-12-16 (Apps/Menu and MediaStop have no macOS
   equivalent); real-machine verification still pending.
-- JSON store salvage limits: files over 4 MiB, nesting deeper than
-  512, or two concatenated documents fall back to defaults plus a
-  `.bak` copy. JSONC comments salvage since 2026-12-16.
+- JSON store salvage limits: files over 4 MiB or nesting deeper
+  than 512 fall back to defaults plus a `.bak` copy. JSONC comments
+  and concatenated documents (first complete one wins) salvage since
+  2026-12-16.
 - UTF-32 without BOM `.mcr` rescued by sniffing since 2026-12-16;
   cp1258/SJIS/GBK remain out of scope. FIFO/device macro paths fail
   fast in the engine text reader; the app CLI still reads bytes
