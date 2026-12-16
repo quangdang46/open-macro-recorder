@@ -104,12 +104,12 @@ impl MacroCommand for RepeatCommand {
         // start at 0. `EndRepeatCommand`/`GotoCommand`/`ExitLoopCommand`
         // propagate mutations back to same-`command_index` siblings to
         // emulate the sharing.
-        let iteration = ctx
+        let sibling_iteration = ctx
             .repeaters
             .iter()
             .find(|r| r.command_index == ctx.index)
-            .map(|r| r.iteration)
-            .unwrap_or(0);
+            .map(|r| r.iteration);
+        let iteration = sibling_iteration.unwrap_or(0);
         ctx.repeaters.push(RepeatState {
             command_index: ctx.index,
             repeat_count: self.repeat_count,
@@ -159,11 +159,18 @@ impl MacroCommand for RepeatCommand {
         // this REPEAT, so mirror it across all of them (not just the
         // top, which may not even be this command's entry after a
         // nested push... it always is here, but the specified semantics are
-        // per-command, not per-entry).
-        for r in ctx.repeaters.iter_mut() {
-            if r.command_index == ctx.index {
-                r.repeat_count = self.repeat_count;
+        // per-command, not per-entry). With no sibling (the normal
+        // nested-REPEAT case) only the entry just pushed needs it —
+        // scanning the whole stack per REPEAT is quadratic in the
+        // nesting depth.
+        if sibling_iteration.is_some() {
+            for r in ctx.repeaters.iter_mut() {
+                if r.command_index == ctx.index {
+                    r.repeat_count = self.repeat_count;
+                }
             }
+        } else if let Some(top) = ctx.repeaters.last_mut() {
+            top.repeat_count = self.repeat_count;
         }
         None
     }
