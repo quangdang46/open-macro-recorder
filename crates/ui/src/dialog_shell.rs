@@ -7749,6 +7749,42 @@ mod tests {
         );
     }
 
+    /// The context menu's ROOT panel (488px) must clamp + scroll
+    /// like its Insert submenu: the overlay flip/clamp alone pins
+    /// it at y=0 when the body is shorter than the panel, leaving
+    /// the last rows past the window bottom, unreachable by mouse
+    /// and invisible to keyboard nav. The panel height clamps to
+    /// the overlay, rows scroll in a Flickable, flip/clamp use the
+    /// clamped height, and the hoisted Insert popup tracks the
+    /// scrolled anchor row.
+    #[test]
+    fn context_menu_root_panel_clamps_and_scrolls_inside_window() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let ctx = std::fs::read_to_string(ui.join("context_menu.slint")).unwrap();
+        assert!(
+            ctx.contains("private property <length> panel-h: min(root.menu-height, root.height);")
+                && ctx.contains("height: root.panel-h;")
+                && ctx.contains("content-h: root.menu-height - 2px;"),
+            "ContextMenuPanel height must clamp to the overlay and scroll"
+        );
+        assert!(
+            ctx.contains("root.menu-y + root.panel-h > root.height")
+                && ctx.contains("root.menu-y - root.panel-h")
+                && ctx.contains("max(root.height - root.panel-h, 0px)"),
+            "root panel flip/clamp must use the clamped height"
+        );
+        assert!(
+            ctx.matches("content-height: root.content-h;").count() >= 2,
+            "root panel rows must scroll in a Flickable like the sub panel"
+        );
+        assert!(
+            ctx.matches("1px + root.sub-anchor-y + flick.content-y")
+                .count()
+                >= 2,
+            "Insert popup must track the scrolled root anchor row"
+        );
+    }
+
     /// Re-entering the already-open menu title with the mouse must
     /// not fire `index-changed` — MainWindow's handler resets the
     /// keyboard selection and closes open submenus, so an unguarded
