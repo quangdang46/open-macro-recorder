@@ -1,19 +1,25 @@
 # Remaining work
 
-Paused 2026-12-14, resumed 2026-12-15 (Asia/Saigon) at the maintainer's request. Work from this file;
-nothing here is claimed done until it is verified on the target platform.
+Paused 2026-12-14, resumed 2026-12-15 (Asia/Saigon) at the maintainer's
+request. Work from this file; nothing here is claimed done until it is
+verified on the target platform.
 
-## Snapshot at pause (2026-12-14)
+## Snapshot (2026-12-16)
 
-- Branch `main`, latest feature commit at pause: `73e3331`
-  (hold-to-repeat for spinner and list scrollbars).
-- Most recent verified counts: ui lib 566/0, app lib 153/0,
-  scheduler 66/0, engine lib 865/0 (one known flaky C# stub test passes
-  when run separately).
-- Last overall VM verification (2026-12-13): 1698 passed / 0 failed /
-  9 ignored across engine, app and ui, real binaries built, Xvfb GUI
-  smoke, `windows-gnu` and `aarch64-apple-darwin` cross-checks passed.
-  That is VM evidence only — not a claim that every platform is 100%.
+- Whole-repo user-facing audit batches have been landing continuously
+  since the resume: commands, dialogs/flows, CLI/scheduler/compile,
+  settings, platform backends, accessibility, tray, high-contrast
+  palettes, UI scaling, and packaging (below).
+- Recent verified counts on this VM: engine lib 881 passed (2 known
+  flaky C# stub tests pass when rerun), ui lib 594/0, app lib 158/0,
+  ui binaries 28/0, scheduler 70/0. `cargo check --workspace
+  --all-targets` passes for the host, `x86_64-pc-windows-gnu`, and
+  `aarch64-apple-darwin`. That is VM evidence only — not a claim that
+  every platform is 100%.
+- Several late audit slices merged with regression tests written but
+  their filtered cargo runs still queued behind the single-cargo lock
+  on this VM; treat those areas as code-complete, test-pending until
+  the runs land.
 
 ## Decisions needed from the maintainer
 
@@ -24,6 +30,10 @@ nothing here is claimed done until it is verified on the target platform.
 2. **Culture/locale:** keep the current en-US pin for number/date
    parsing and formatting, or follow the system locale. Needs a
    decision plus reference behaviour to pin the details.
+3. **Trial vs free:** the README says "Free, open-source" while the
+   code has a 40-day trial gate, serial registration, and an
+   unlicensed compile cap. Either remove the trial gate to be truly
+   free, or keep the trial and rewrite the README as trialware.
 
 ## Real-machine verification still outstanding
 
@@ -36,19 +46,29 @@ evidence from the named platform before it is marked done.
   hook recording/playback, global hotkeys, `block_input`, playback
   strip, scheduled tasks actually firing, compile-to-EXE end to end,
   native message-box icons, `RUN CSHARP` with a real .NET SDK,
-  `.mcr` file association and single-instance behaviour,
-  restart-as-admin, tray icon, file-watch event multiplicity,
+  `.mcr` file association (including Program Files double-click and
+  UNC installs) and single-instance behaviour, restart-as-admin
+  (UAC cancel and approve), tray icon, file-watch event multiplicity,
   console handler / stuck BlockInput state, alternate data streams
-  and ACL preservation on save.
+  and ACL preservation on save, StartupApproved autostart state and
+  logon autostart, version-info resources, OS file drag-and-drop,
+  DPI at 125%/200% and mixed-DPI monitors, keep-awake during
+  playback, multi-monitor FIND PIXEL/capture including offset-monitor
+  dead zones, high-contrast flip, horizontal scroll, ghost-chord
+  autorepeat, editor launch from "Edit macro in notepad".
 
 ### macOS (real machine)
 
 - Owner-modal overlay, event tap including sleep/wake re-enable, TCC
-  permission prompts, playback strip keys, launchd scheduling,
-  `.app` association, VPN detection, `OPEN FILE --args`, VK_CLEAR and
-  browser/launch virtual keys, tray, CGEventPost held-state,
-  injection for OEM_102/Insert/Apps/NumLock/media keys, xattr/Finder
-  tags, multiline `IF CLIPBOARD`.
+  permission prompts, playback strip keys, launchd scheduling and
+  autostart, `.app` bundle association and open-documents handling
+  (packaging shipped 2026-12-16, see below), VPN detection,
+  `OPEN FILE --args`, VK_CLEAR and browser/launch virtual keys, tray,
+  CGEventPost held-state, injection for OEM_102/Insert/Apps/NumLock/
+  media keys, xattr/Finder tags, multiline `IF CLIPBOARD`, Increase
+  Contrast, dash-leading `open` targets, admin password prompt,
+  Retina DPI, keep-awake during playback, editor launch, capture on
+  offset multi-monitor layouts.
 
 ### Linux desktop (real GNOME/KDE)
 
@@ -56,102 +76,144 @@ evidence from the named platform before it is marked done.
   global shortcuts and input capture; restore token must not
   re-prompt; `clipboard_enabled` on session restore; KDE MemFd vs
   DmaBuf capture; wlroots degradation; portal permission revoke;
-  multi-monitor offsets; X11 desktop operations; `WAIT FOR CURSOR`
-  theme names; machines with poor font fallback; AltGr/RMENU keysym;
-  pkexec admin path; clipboard-manager interaction; 100k-row GUI
-  scrolling; real screen reader pass; live theme flip on a real
-  desktop; daemon behaviour across DST and suspend.
+  multi-monitor offsets (including overlay pinning and dead zones);
+  X11 desktop operations; `WAIT FOR CURSOR` theme names; machines
+  with poor font fallback; AltGr/RMENU keysym; pkexec admin path
+  (including auth cancel); clipboard-manager interaction; 100k-row
+  GUI scrolling; real screen reader pass; live theme/high-contrast
+  flip on a real desktop; daemon behaviour across DST and suspend;
+  tray watcher death/return; GNOME-disabled autostart entries;
+  UI scale other than 100%; keep-awake inhibit; editor launch;
+  menu placement at minimum window height.
 
 ## Known residuals that are fixable without new hardware
 
+- **Packaging:** macOS `.app` bundle packaging shipped 2026-12-16
+  (`packaging/` template, `scripts/package-macos.sh`, `.mcr`
+  document type, open-documents handler; assembly test passes,
+  real-Mac verification above). Windows installer/manifest and
+  Linux desktop/icon packaging are still open.
+- **Screen search:** offset-monitor dead zones are masked to real
+  monitor rects since 2026-12-16 (FIND PIXEL/IMAGE and IF PIXEL no
+  longer match phantom black pixels between monitors; backends that
+  cannot enumerate monitors keep the bounding-box behaviour). Windows
+  capture is clamped to the virtual screen and macOS capture is
+  strict exact-rect since 2026-12-16.
+- **Menus/popups:** Insert/IF submenu panels clamp and scroll inside
+  the window, re-hovering the open menu title no longer collapses
+  its submenu, and disabled context-menu rows cannot open submenus
+  (all 2026-12-16). The context-menu root panel still has no height
+  clamp/scroll; it fits at the current minimum window height but
+  would overflow if that minimum shrinks.
+- **Find:** repeating the same Find query advances to the next match
+  with wrap, and an empty query matches nothing, since 2026-12-16.
+  There is no Replace feature (parity); the Find prompt does not
+  prefill the previous query yet.
+- **Playback pause:** stale/duplicate pause after stop or finish is
+  dropped since 2026-12-16, so a late PauseOnMouse burst cannot
+  resurrect a finished run. Keep-awake during playback (Linux
+  ScreenSaver/logind, Windows execution state, macOS power
+  assertion) shipped 2026-12-16, real-machine checks above.
+- **Autostart:** probes honour GNOME-disabled entries, long Windows
+  Run values, duplicate desktop keys (last wins), and escaped
+  `Icon=` paths since 2026-12-16; the Windows Run value quotes the
+  exe path. Windows StartupApproved and macOS launchctl disable
+  states are not yet reflected in the probe. A stale entry after
+  the binary moves only self-heals via Settings OK.
+- **Accessibility:** Welcome/Settings/misc surfaces, the launcher
+  toolbar/sort headers (Tab stops, Enter/Delete on the list), and
+  Trial/Register initial focus (Username when Evaluate is disabled)
+  were fixed 2026-12-16. Scrollbars still lack accessible slider
+  semantics; a real screen-reader pass is in the desktop list above.
 - Theme: portal `SettingChanged` instant flip implemented 2026-12-15
-  (fake-portal verified; real GNOME/KDE flip still needs desktop
-  verification). Windows high-contrast captions follow system colors
-  since 2026-12-16 (cross-checked, not yet verified on real
-  Windows). Main client surfaces (main window, command list,
-  launcher, dialog background) follow the system palette since
-  2026-12-16; menus, palette rail, strips and per-form widget/label
-  colours follow the palette since 2026-12-16, image-overlay
-  included. macOS Increase Contrast and Linux GTK/KDE
-  high-contrast themes are detected since 2026-12-16 with a
-  max-contrast neutral palette approximation (no system palette is
-  exposed there); real toggle/theme verification still pending.
-  Text-only font scaling is unsafe with the fixed-pixel layouts
-  (audited 2026-12-16); whole-window scaling shipped instead via
-  the `UiScalePercent` setting (50-300, applies next launch,
-  Settings > General control since 2026-12-16, Xvfb/real-desktop
-  scale verification pending).
+  (fake-portal verified). Windows high-contrast captions and client
+  surfaces follow system colors since 2026-12-16; menus, palette
+  rail, strips, per-form widgets and the image overlay follow the
+  palette. macOS Increase Contrast and Linux GTK/KDE high-contrast
+  themes are detected with a max-contrast neutral palette
+  approximation (no system palette is exposed there).
+  Whole-window scaling ships via the `UiScalePercent` setting
+  (50-300, applies next launch, Settings > General control);
+  Xvfb/real-desktop scale verification pending.
 - Text-field context menu: Delete row, Undo/Paste greying by
   undo-stack/clipboard state, and right-click caret placement are
   blocked on the toolkit exposing delete-selection / can-undo /
   can-paste / byte-offset-for-position (audited 2026-12-15 against
   Slint 1.18.1; enablement matrix pinned by test). Faking Delete via
   cut would clobber the clipboard, and assigning text externally
-  would wipe the undo stack.
+  would wipe the undo stack. Editor Tab leaves the field (toolkit
+  limit).
 - Shift+marquee is additive union like Ctrl (pinned 2026-12-16 as a
   deliberate approximation, not reference-verified; modifier sampled
   at mouse-down only). Launcher marquee shares the same intersect
   bounds since 2026-12-16.
 - Linux tray backend implemented 2026-12-15 (StatusNotifierItem via
-  ksni, watcher-missing fallback preserved); real GNOME/KDE display,
-  click/menu, Passive hiding and shell-restart behaviour still need
-  desktop verification (see Linux checklist above).
-- Mouse-offsets anchor through pause pinned 2026-12-15 (anchor
-  retained, paused movement does not move it); `Recorder::clear()`
-  resets the anchor and remains without a UI caller by design.
+  ksni, watcher-missing fallback preserved, hide-to-tray refused
+  when the watcher is gone since 2026-12-16); real GNOME/KDE
+  display, click/menu, Passive hiding and shell-restart behaviour
+  still need desktop verification.
 - Atomic writes since 2026-12-16: orphan temp files in the config
   directory are swept at startup (stale foreign tmp only),
-  rename-denied saves fall back to in-place writes, and hard-linked
-  compile output is rejected (Unix inode + Windows volume/file-index
-  identity since 2026-12-16, real NTFS run pending). Remaining:
-  orphan tmp in arbitrary user directories is not swept, hard-linked
-  compile output still breaks the link (hard-linked JSON stores write
-  in place since 2026-12-16; atomic writers refuse non-regular
-  destinations instead of destroying the node),
-  and the read-only-directory COPY fallback can still truncate in
+  rename-denied saves fall back to in-place writes, hard-linked
+  JSON stores write in place, atomic writers refuse non-regular
+  destinations, and hard-linked compile output is rejected (Unix
+  inode + Windows volume/file-index identity, real NTFS run
+  pending). Remaining: orphan tmp in arbitrary user directories is
+  not swept, hard-linked compile output still breaks the link, and
+  the read-only-directory COPY fallback can still truncate in
   place on ENOSPC (documented tradeoff).
 - Launcher typed relative macro paths are stored absolute since
-  2026-12-16 (validated against the current cwd, then absolutized
-  lexically; pre-existing relative entries that resolve under the
-  current cwd are migrated on load since 2026-12-16, unresolvable
-  ones keep their spelling). Dash-leading open targets are
-  absolutized/rejected since 2026-12-16 so xdg-open/`open` never
-  see them as options (real macOS `open` behaviour unverified). Linux IME mode keys map to
-  Hangul/Henkan keysyms since 2026-12-16 (VK_PROCESSKEY stays
-  unmapped, synthetic).
-- launchd/cron recurring start date honoured since 2026-12-15
-  (guard at-or-after FirstRun; launchd hourly phase anchored when
-  the interval divides a day). Real launchd/schtasks firing still
-  needs macOS/Windows verification.
+  2026-12-16; pre-existing relative entries that resolve under the
+  current cwd are migrated on load, unresolvable ones keep their
+  spelling. Launcher entries persist only at exit (parity).
+  Dash-leading open targets are absolutized/rejected so
+  xdg-open/`open` never see them as options; shebang-less scripts
+  run via `/bin/sh` keeping arguments, including under pkexec.
+  Elevated Linux document opens still drop extra arguments.
+- Scheduler: launchd/cron recurring start dates honoured, cron
+  OneTime missed-window handling, and crontab newline glue fixed
+  2026-12-15/16. Already-missed OneTime blocks are not healed.
+  Real launchd/schtasks firing still needs macOS/Windows
+  verification.
 - Windows kill-on-close Job Object covers the dotnet child since
   2026-12-16 (cross-checked only); OPEN FILE/URL children detach by
-  design (documented 2026-12-16). macOS Insert/NumLock/OEM_102/media keys inject
-  since 2026-12-16 (Apps/Menu and MediaStop have no macOS
-  equivalent); real-machine verification still pending.
+  design. Restart-as-admin / bind-hotkeys exit only on a helper
+  success verdict since 2026-12-16, so auth cancel no longer makes
+  the app vanish.
 - JSON store salvage limits: files over 4 MiB or nesting deeper
   than 512 fall back to defaults plus a `.bak` copy. JSONC comments
   and concatenated documents (first complete one wins) salvage since
-  2026-12-16.
-- UTF-32 without BOM `.mcr` rescued by sniffing since 2026-12-16;
-  cp1258/SJIS/GBK remain out of scope. FIFO/device macro paths fail
-  fast in the engine text reader; the app CLI still reads bytes
-  directly so `--play /dev/stdin` keeps working (a FIFO there can
-  block by design).
-- Import picker during Replace recording fixed 2026-12-15 (only
-  imported rows join the merge base).
+  2026-12-16. Deleted settings keys are not resurrected on save.
+- `.mcr` format: SET CLIPBOARD separator escaping and the
+  IF PROCESS EXISTS regex flag round-trip since 2026-12-16; other
+  raw trailing/middle text fields can still truncate or shift at
+  the field separator and need a format decision. UTF-32 without
+  BOM is rescued by sniffing; cp1258/SJIS/GBK remain out of scope.
+  FIFO/device macro paths fail fast in the engine text reader; the
+  app CLI still reads bytes directly so `--play /dev/stdin` keeps
+  working (a FIFO there can block by design).
 - Ownership/xattr/ACL preservation verified on Linux tmpfs
   2026-12-16 (incl. setuid/setgid re-apply after write); macOS ACL
-  copy via acl_get_file/acl_set_file is compile-checked only, real
-  Finder tags/quarantine/ACL entries still need a Mac.
-
+  copy is compile-checked only. POSIX ACL mask widening on compile
+  output remains.
 - Release profile audited 2026-12-16: strip-only kept (thin LTO
   shrank the compile tool 15% but grew the runner template, which
   is what compiled macros ship); GUI release size unmeasured on
-  this VM. Runner trimmed 30.46 MB -> 27.58 MB on 2026-12-16 by
-  dropping Slint's software renderer + system-tray from the app
-  crate (no-GL machines now degrade to headless playback); further
-  cuts need splitting the runner from the app lib or a rendering
-  change, both maintainer decisions.
+  this VM. Runner trimmed 30.46 MB -> 27.58 MB by dropping Slint's
+  software renderer + system-tray from the app crate (no-GL
+  machines now degrade to headless playback); further cuts need
+  splitting the runner from the app lib or a rendering change, both
+  maintainer decisions.
+- Smaller open items: MOVE WINDOW ±100000 clamp; settings minors
+  (`WindowWidth:0` garbage key, `PlaybackSpeed=0` clamp); `-0` sign
+  and >50-digit mantissa numeric edges; caption `":: "` ambiguity;
+  FIND IMAGE adversarial near-match tiling cost; file-watch extra
+  prompt on rescan churn; macOS/Linux/text-URL file drag-and-drop
+  (Windows delivery shipped 2026-12-16); no real updater (manual
+  check opens the releases page since 2026-12-16); no
+  autosave/crash recovery (parity); Save As not added to Recent
+  (parity); clipboard read-back false-negative edge; C# stdout
+  inherited and invisible in the GUI.
 
 ## Hard platform limits (documented, not bugs)
 
@@ -166,9 +228,8 @@ evidence from the named platform before it is marked done.
 ## How to resume
 
 1. `git pull`, confirm a clean tree on `main`, and check for open PRs.
-2. Clean `target/` if it has grown again (it was cleaned at pause);
-   never clean while cargo is running, and run only one cargo
-   process at a time.
+2. Clean `target/` if it has grown again; never clean while cargo is
+   running, and run only one cargo process at a time.
 3. Pick the highest-priority open item above: maintainer decision,
    then real-machine verification, then VM-fixable residuals.
 4. Verify with the relevant crate tests plus a real binary/Xvfb smoke
