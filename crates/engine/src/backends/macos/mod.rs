@@ -1143,12 +1143,72 @@ fn run_tool(exe: &str, args: &[&str]) {
 /// needed (`window_ax_state`). A process that hasn't exited by the
 /// deadline is killed and `None` is returned (the specified callers treat a
 /// failed query as "no match"/default anyway).
+///
+/// Piped stdout/stderr are drained on threads from spawn, like the
+/// Linux `run_system_command` arm: collecting via `wait_with_output`
+/// after exit waits for pipe EOF, which a grandchild that inherited
+/// the pipe (an agent `open`/`scutil`/`osascript` spawned) can delay
+/// arbitrarily past both the child's exit and `timeout`, and output
+/// over the ~64 KiB pipe buffer deadlocks the child until the
+/// deadline kills it. After exit we allow a bounded grace for EOF,
+/// then return whatever was drained — the child's own output is
+/// already in the buffer by then; only a grandchild's late bytes
+/// can be cut off.
 fn output_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process::Output> {
     let mut child = cmd.spawn().ok()?;
+    // Stored output is capped (callers read a status or a short AX
+    // reply); draining continues past the cap so the child never
+    // blocks on a full pipe.
+    const CAP: usize = 4 * 1024 * 1024;
+    fn drain<R: std::io::Read + Send + 'static>(
+        pipe: Option<R>,
+    ) -> Option<(Arc<Mutex<Vec<u8>>>, Arc<AtomicBool>)> {
+        pipe.map(|mut pipe| {
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let done = Arc::new(AtomicBool::new(false));
+            let (thread_buf, thread_done) = (Arc::clone(&buf), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut buf = thread_buf.lock().unwrap();
+                            let room = CAP.saturating_sub(buf.len());
+                            buf.extend_from_slice(&chunk[..n.min(room)]);
+                        }
+                    }
+                }
+                thread_done.store(true, Ordering::Relaxed);
+            });
+            (buf, done)
+        })
+    }
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(Some(status)) => {
+                let grace = std::time::Instant::now() + Duration::from_millis(500);
+                while std::time::Instant::now() < grace
+                    && [&stdout, &stderr]
+                        .into_iter()
+                        .flatten()
+                        .any(|(_, done)| !done.load(Ordering::Relaxed))
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let take = |pipe: Option<(Arc<Mutex<Vec<u8>>>, Arc<AtomicBool>)>| {
+                    pipe.map(|(buf, _)| buf.lock().unwrap().clone())
+                        .unwrap_or_default()
+                };
+                return Some(std::process::Output {
+                    status,
+                    stdout: take(stdout),
+                    stderr: take(stderr),
+                });
+            }
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -1417,7 +1477,7 @@ impl PlaybackHost for MacOsPlaybackHost {
 
 #[cfg(test)]
 mod tests {
-    use super::{window_title_matches, MacosHost};
+    use super::{output_with_timeout, window_title_matches, MacosHost};
     use crate::backends::split_arguments;
     use crate::host::PlatformHost;
     use crate::primitives::Rect;
@@ -1463,6 +1523,41 @@ mod tests {
             false
         ));
         assert!(!window_title_matches("Other", "Notepad", false));
+    }
+
+    #[test]
+    fn output_with_timeout_does_not_wait_for_grandchild_stdout() {
+        // Regression: collecting via `wait_with_output` after exit
+        // waits for pipe EOF; a grandchild inheriting stdout keeps
+        // the pipe open after the tool exits, hanging the caller
+        // past the timeout. The child's own output must still land.
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & echo 'true, false'; exit 3"])
+            .stdout(std::process::Stdio::piped());
+        let start = std::time::Instant::now();
+        let out = output_with_timeout(cmd, std::time::Duration::from_secs(10))
+            .expect("child exited, output expected");
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "true, false");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "waited on grandchild stdout: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn output_with_timeout_drains_output_over_pipe_buffer() {
+        // Regression: nothing drained stdout while polling, so a
+        // tool emitting over the ~64 KiB pipe buffer blocked until
+        // the deadline killed it and the query reported failure.
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "yes abcdefghij | head -c 200000"])
+            .stdout(std::process::Stdio::piped());
+        let out = output_with_timeout(cmd, std::time::Duration::from_secs(10))
+            .expect("child exited, output expected");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 200_000);
     }
 
     /// Live smoke test for the direct `CGWindowListCreateImage` capture
