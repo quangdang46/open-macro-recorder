@@ -132,11 +132,6 @@ impl RunnerPlaybackHost {
         self.inner.set_is_stopped_func(func);
     }
 
-    /// Whether a prompt UI channel is attached at all.
-    fn ui_attached(&self) -> bool {
-        self.prompt_tx.is_some()
-    }
-
     /// Send `req`; on a live channel block for the UI's [`PromptReply`].
     /// Returns `None` when no UI can answer — no channel attached, the
     /// receiver dropped, or the reply never arrived — so the caller can
@@ -198,22 +193,20 @@ impl eng::PlaybackHost for RunnerPlaybackHost {
     }
 
     fn show_message_captioned(&self, text: &str, caption: &str) {
-        if !self.ui_attached() {
+        // Via `ask` like confirm/prompt: if the UI received the
+        // request but died without replying (reply sender dropped),
+        // fall back to the headless surface instead of silently
+        // swallowing the message.
+        if self
+            .ask(|reply| RunnerPromptRequest::MessageCaptioned {
+                text: text.to_string(),
+                caption: caption.to_string(),
+                reply,
+            })
+            .is_none()
+        {
             self.inner.show_message_captioned(text, caption);
-            return;
         }
-        let (rtx, rrx) = mpsc::channel();
-        let req = RunnerPromptRequest::MessageCaptioned {
-            text: text.to_string(),
-            caption: caption.to_string(),
-            reply: rtx,
-        };
-        let Some(tx) = &self.prompt_tx else { return };
-        if tx.send(req).is_err() {
-            self.inner.show_message_captioned(text, caption);
-            return;
-        }
-        let _ = rrx.recv();
     }
 
     /// `TopMostMessageBox(..., "Message", OK, icon 64)` — modal OK; the
@@ -221,24 +214,19 @@ impl eng::PlaybackHost for RunnerPlaybackHost {
     /// `MessageBox.Show`. Headless fallback keeps the `Console.WriteLine`
     /// behaviour (`HeadlessHost::show_message_blocking` -> `show_message`).
     fn show_message_blocking(&self, text: &str) {
-        if !self.ui_attached() {
+        // Via `ask` like confirm/prompt: no channel, a dropped
+        // receiver, or a UI that died after receiving but before
+        // replying all fall back to the headless print / terminal
+        // Enter prompt — the message is never silently swallowed.
+        if self
+            .ask(|reply| RunnerPromptRequest::MessageOk {
+                text: text.to_string(),
+                reply,
+            })
+            .is_none()
+        {
             self.inner.show_message_blocking(text);
-            return;
         }
-        // With a channel attached but no UI draining (receiver dropped),
-        // `ask` falls back without printing — mirror the headless print
-        // only when the send itself fails, like `HeadlessHost` would.
-        let (rtx, rrx) = mpsc::channel();
-        let req = RunnerPromptRequest::MessageOk {
-            text: text.to_string(),
-            reply: rtx,
-        };
-        let Some(tx) = &self.prompt_tx else { return };
-        if tx.send(req).is_err() {
-            self.inner.show_message_blocking(text);
-            return;
-        }
-        let _ = rrx.recv();
     }
 
     /// `IF MESSAGE` — `TopMostMessageBox(..., "Question", YesNo, icon
@@ -327,16 +315,40 @@ pub(crate) struct PromptService {
     pending: Rc<RefCell<Vec<PendingPrompt>>>,
 }
 
-/// Physical dialog size in px for a prompt `mode` — must match
-/// `ui/runner_prompt.slint` (`width: 292px; height: root.mode >= 2 ?
-/// 152px : 96px`). The centring in `spawn_dialog` used to hardcode
-/// 292x152 for every mode, so Message/Confirm dialogs (modes 0/1,
-/// 96px tall) sat (152-96)/2 = 28px below centre.
-fn dialog_size_px(mode: i32) -> (i32, i32) {
+/// Height in px for a Message/Confirm dialog showing `text` — the
+/// native `MessageBox` auto-sizes to its (wrapped) text, but the
+/// runner dialog was a fixed 96px box, so any message past ~2 short
+/// lines was clipped unreadable in a compiled exe. Estimate the
+/// wrapped line count at the 268px text width (11px font, ~42 chars
+/// per line — deliberately conservative so the estimate errs tall)
+/// and grow the box, capped at 480px where the body's Flickable
+/// scroll takes over. 96px floor keeps short messages at the
+/// established size.
+fn message_dialog_height_px(text: &str) -> i32 {
+    const CHARS_PER_LINE: usize = 42;
+    const LINE_PX: i32 = 15;
+    // 14px top margin + 12px gap + 23px button + 11px bottom margin.
+    const CHROME_PX: i32 = 60;
+    let lines: usize = text
+        .split('\n')
+        .map(|seg| {
+            let seg = seg.strip_suffix('\r').unwrap_or(seg);
+            seg.chars().count().div_ceil(CHARS_PER_LINE).max(1)
+        })
+        .sum();
+    (CHROME_PX + lines as i32 * LINE_PX).clamp(96, 480)
+}
+
+/// Physical dialog size in px for a prompt `mode` showing `text` —
+/// must match `ui/runner_prompt.slint` (`width: 292px`; prompt modes
+/// `152px`, Message/Confirm the Rust-sized `dialog-height`). The
+/// centring in `spawn_dialog` used to hardcode 292x152 for every
+/// mode, so Message/Confirm dialogs sat below centre.
+fn dialog_size_px(mode: i32, text: &str) -> (i32, i32) {
     if mode >= 2 {
         (292, 152)
     } else {
-        (292, 96)
+        (292, message_dialog_height_px(text))
     }
 }
 
@@ -543,6 +555,7 @@ impl PromptService {
         dlg.set_dialog_title(title.into());
         dlg.set_prompt_text(text.into());
         dlg.set_mode(mode);
+        dlg.set_dialog_height(dialog_size_px(mode, text).1 as f32);
         dlg.set_int_text(int_text.into());
         dlg.set_string_value(string_value.into());
 
@@ -608,7 +621,7 @@ impl PromptService {
         // the strip — approximated by screen centre).
         if let Some((l, t, w, h)) = crate::playback_strip::primary_working_area() {
             let scale = dlg.window().scale_factor();
-            let (dw, dh) = dialog_size_px(mode);
+            let (dw, dh) = dialog_size_px(mode, text);
             let (px, py) = crate::playback_strip::strip_position_pixels_pub(
                 l + (w - dw) / 2,
                 t + (h - dh) / 2,
@@ -911,16 +924,80 @@ mod tests {
 
     #[test]
     fn dialog_size_matches_slint_per_mode() {
-        // Message (0) / Confirm (1): 96px tall.
-        assert_eq!(dialog_size_px(0), (292, 96));
-        assert_eq!(dialog_size_px(1), (292, 96));
-        // Integer (2) / String (3) / Multiline (4): 152px tall.
-        assert_eq!(dialog_size_px(2), (292, 152));
-        assert_eq!(dialog_size_px(3), (292, 152));
-        assert_eq!(dialog_size_px(4), (292, 152));
-        // Out-of-range modes fall through to the message size, like
-        // the `.slint` `mode >= 2` condition's else branch.
-        assert_eq!(dialog_size_px(-1), (292, 96));
-        assert_eq!(dialog_size_px(99), (292, 152));
+        // Message (0) / Confirm (1) with short text: 96px floor.
+        assert_eq!(dialog_size_px(0, "hi"), (292, 96));
+        assert_eq!(dialog_size_px(1, "hi"), (292, 96));
+        // Integer (2) / String (3) / Multiline (4): 152px, text-sized
+        // growth does not apply to the PromptForm geometry.
+        assert_eq!(dialog_size_px(2, "hi"), (292, 152));
+        assert_eq!(dialog_size_px(3, "hi"), (292, 152));
+        assert_eq!(dialog_size_px(4, &"x".repeat(500)), (292, 152));
+        // Out-of-range modes fall through like the `.slint`
+        // `mode >= 2` condition's else branch.
+        assert_eq!(dialog_size_px(-1, "hi"), (292, 96));
+        assert_eq!(dialog_size_px(99, "hi"), (292, 152));
+    }
+
+    /// Regression: a long/multiline MESSAGE BOX or IF MESSAGE was
+    /// clipped to the fixed 96px runner dialog — the native
+    /// MessageBox auto-sizes. Height must grow with wrapped lines
+    /// and cap where the body scrolls instead.
+    #[test]
+    fn message_dialog_height_grows_and_caps() {
+        assert_eq!(message_dialog_height_px(""), 96);
+        assert_eq!(message_dialog_height_px("short"), 96);
+        // 3 explicit lines already outgrow the old fixed box.
+        assert!(message_dialog_height_px("one\ntwo\nthree") > 96);
+        // CRLF line endings count once, not as an extra blank line.
+        assert_eq!(
+            message_dialog_height_px("one\r\ntwo\r\nthree"),
+            message_dialog_height_px("one\ntwo\nthree")
+        );
+        // Long single paragraph wraps taller than a short one.
+        assert!(
+            message_dialog_height_px(&"word ".repeat(60))
+                > message_dialog_height_px(&"word ".repeat(10))
+        );
+        // Cap: the Flickable body scrolls past this.
+        assert_eq!(message_dialog_height_px(&"x\n".repeat(200)), 480);
+        // The slint side must wrap + scroll + take the Rust height.
+        let slint = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/runner_prompt.slint"),
+        )
+        .unwrap();
+        for needle in [
+            "wrap: word-wrap;",
+            "msg-body := Flickable",
+            "height: root.mode >= 2 ? 152px : root.dialog-height;",
+        ] {
+            assert!(slint.contains(needle), "runner_prompt.slint missing {needle}");
+        }
+    }
+
+    /// Regression: if the prompt UI received a MESSAGE BOX but died
+    /// without replying (reply sender dropped), the message was
+    /// silently swallowed — confirm/prompt already fell back to the
+    /// headless surface. The host must return (fallback print /
+    /// terminal prompt), never wedge and never just drop it.
+    #[test]
+    fn message_reply_dropped_falls_back() {
+        for captioned in [false, true] {
+            let (tx, rx) = mpsc::channel::<RunnerPromptRequest>();
+            let host = RunnerPlaybackHost::new(tx);
+            let worker = std::thread::spawn(move || {
+                if captioned {
+                    eng::PlaybackHost::show_message_captioned(&host, "m", "cap");
+                } else {
+                    eng::PlaybackHost::show_message_blocking(&host, "m");
+                }
+            });
+            let req = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("message request never reached the UI side");
+            // Simulate UI death: drop the request (and its reply
+            // sender) without answering.
+            drop(req);
+            worker.join().unwrap();
+        }
     }
 }

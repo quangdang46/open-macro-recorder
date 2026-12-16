@@ -110,6 +110,17 @@ fn terminal_stdin() -> bool {
     std::io::stdin().is_terminal()
 }
 
+/// Whether a blocking MESSAGE BOX must ALSO echo its text to stderr:
+/// the text itself keeps `Console.WriteLine` stdout parity and the
+/// "[Press Enter]" prompt goes to stderr, so with stdin on a terminal
+/// but stdout redirected to a log the user was asked to dismiss a
+/// message they could not see (every other prompt carries its label
+/// on stderr already). Echo only in that split case — both-terminal
+/// would double-print, and non-terminal stdin never blocks.
+fn message_needs_stderr_echo(stdin_terminal: bool, stdout_terminal: bool) -> bool {
+    stdin_terminal && !stdout_terminal
+}
+
 /// Print `prompt` to stderr, flush, and read one line from `stdin`.
 /// Stderr, not stdout: the prompt blocks playback, so it must stay
 /// visible when stdout is redirected to a log (the MESSAGE BOX text
@@ -663,6 +674,9 @@ impl PlaybackHost for HeadlessHost {
     /// keeps the old non-blocking print so automation never wedges.
     fn show_message_blocking(&self, text: &str) {
         self.show_message(text);
+        if message_needs_stderr_echo(terminal_stdin(), std::io::stdout().is_terminal()) {
+            crate::err_line!("{text}");
+        }
         if terminal_stdin() {
             let stdin = std::io::stdin();
             let mut lock = stdin.lock();
@@ -837,6 +851,17 @@ mod tests {
             Some("y"),
             "unwritable prompt must not panic or eat the answer"
         );
+    }
+
+    #[test]
+    fn message_stderr_echo_only_when_stdout_redirected() {
+        // Terminal user, stdout to a log: echo or they dismiss blind.
+        assert!(message_needs_stderr_echo(true, false));
+        // Both on the terminal: the stdout print is already visible.
+        assert!(!message_needs_stderr_echo(true, true));
+        // Automation: never blocks, never echoes.
+        assert!(!message_needs_stderr_echo(false, false));
+        assert!(!message_needs_stderr_echo(false, true));
     }
 
     #[test]
