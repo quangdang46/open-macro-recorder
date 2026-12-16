@@ -1800,6 +1800,24 @@ mod tests {
         assert!(!dir.join("lit\\name.txt").exists());
         assert!(dir.join("lit").join("name.txt").exists());
 
+        // Destination folder missing in both spellings: the copy
+        // must error (the specified `File.Copy` throws
+        // DirectoryNotFound, surfaced via the panic catch-all), not
+        // silently create a literal `gone\\dst.txt` file in the
+        // parent directory and report success.
+        let mut orphan = CopyFileCommand {
+            from_filename: sub.join("src.txt").to_string_lossy().into_owned(),
+            to_filename: format!("{}\\gone\\dst.txt", dir.display()),
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(&mut orphan, &host, &mut pb);
+        }));
+        assert!(result.is_err(), "COPY FILE to a missing folder must error");
+        assert!(
+            !dir.join("gone\\dst.txt").exists(),
+            "no literal backslash file may be created"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

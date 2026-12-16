@@ -2524,6 +2524,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// File-vs-folder/symlink pins: `File.Exists` is false for a
+    /// directory and for a broken symlink, and `Directory.GetFiles`
+    /// returns files only — a wildcard matching only a directory
+    /// (or a dangling link) is false, not an error and not true.
+    #[test]
+    fn file_exists_folder_and_broken_symlink_are_false() {
+        let dir = std::env::temp_dir().join(format!("or-if-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub.txt")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("gone.txt"), dir.join("dangling.txt")).unwrap();
+
+        for filename in [
+            dir.join("sub.txt").display().to_string(),
+            format!("{}\\*.txt", dir.display()),
+            #[cfg(unix)]
+            dir.join("dangling.txt").display().to_string(),
+        ] {
+            let c = IfFileExistsCommand { filename };
+            assert_eq!(c.evaluate_result(), Ok(false), "{}", c.filename);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Unevaluatable IF conditions must take the ELSE branch (with an
     /// error message), never panic into the engine's catch_unwind —
     /// that continues at the NEXT command, i.e. inside the IF body as
