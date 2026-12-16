@@ -509,36 +509,7 @@ pub fn compile_commands(
     // user-facing output path below.
     let effective_output = eng::resolve_symlink_target(output)
         .with_context(|| format!("cannot write {}", output.display()))?;
-    // An existing non-regular destination (FIFO, device, socket)
-    // must not be rename-replaced: the rename would silently destroy
-    // the node and leave a regular file where other processes expect
-    // the special file (same guard the atomic writers apply). A
-    // dangling symlink resolves to a not-yet-existing target and
-    // stays allowed, as does overwriting a regular file.
-    if let Ok(md) = std::fs::metadata(&effective_output) {
-        if !md.is_file() {
-            bail!("output path is not a regular file: {}", output.display());
-        }
-        // A hard-linked output (another name for the same inode,
-        // beyond the input/template links the guards above already
-        // reject by identity) must not be rename-replaced either:
-        // the rename swaps this path to a fresh inode and silently
-        // breaks the link, leaving the other name serving the
-        // stale exe forever. The atomic writers write hard-linked
-        // stores in place, but a compiled exe is large and its
-        // other link may be a running binary — truncating it in
-        // place would lose the crash-atomicity the tmp+rename
-        // exists for. Reject clearly, like the identity guards,
-        // and let the user remove the other link or pick another
-        // output path.
-        if output_is_hard_linked(&effective_output, &md) {
-            bail!(
-                "output path is hard-linked to another file: {} — \
-                 remove the other link or choose a different output path",
-                output.display()
-            );
-        }
-    }
+    ensure_compile_output_replaceable(output, &effective_output)?;
     // Write-then-rename so a crash mid-write can't leave a truncated
     // exe that fails payload extraction (settings_store precedent).
     // The tmp is created `create_new` + owner-only (see
@@ -628,6 +599,17 @@ pub fn compile_commands(
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("cannot write {}", output.display()));
     }
+    // Re-check replaceability immediately before the rename: the
+    // guard above ran before the (potentially large) tmp write, so
+    // a hard link created — or a non-regular node swapped in —
+    // during the write would otherwise be silently broken /
+    // destroyed by the rename below. This narrows the race to the
+    // rename itself; on rejection the tmp is removed and both
+    // names keep the old inode.
+    if let Err(e) = ensure_compile_output_replaceable(output, &effective_output) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     // `std::fs::rename` maps to MoveFileExW(REPLACE_EXISTING|COPY_ALLOWED|
     // WRITE_THROUGH) on Windows — it DOES replace an existing file
     // atomically on the same volume, so no remove-first fallback (which
@@ -672,6 +654,49 @@ fn compile_output_mode(previous: Option<u32>, acl_mask: Option<u32>) -> u32 {
             mode
         }
     }
+}
+
+/// Reject a compile output the final tmp+rename must not replace.
+///
+/// An existing non-regular destination (FIFO, device, socket)
+/// must not be rename-replaced: the rename would silently destroy
+/// the node and leave a regular file where other processes expect
+/// the special file (same guard the atomic writers apply). A
+/// dangling symlink resolves to a not-yet-existing target and
+/// stays allowed, as does overwriting a regular file.
+///
+/// A hard-linked output (another name for the same inode, beyond
+/// the input/template links the identity guards reject) must not
+/// be rename-replaced either: the rename swaps this path to a
+/// fresh inode and silently breaks the link, leaving the other
+/// name serving the stale exe forever. The atomic writers write
+/// hard-linked stores in place, but a compiled exe is large and
+/// its other link may be a running binary — truncating it in
+/// place would lose the crash-atomicity the tmp+rename exists
+/// for. Reject clearly, like the identity guards, and let the
+/// user remove the other link or pick another output path.
+///
+/// `output` is the user-facing path named in errors;
+/// `effective_output` is the symlink-resolved path actually
+/// replaced, so a symlink onto a hard-linked target is rejected
+/// too. A missing destination (or unreadable metadata, where the
+/// rename itself will surface the real error) is allowed. Called
+/// once before writing the tmp and again immediately before the
+/// rename, so a link created during the write is still caught.
+fn ensure_compile_output_replaceable(output: &Path, effective_output: &Path) -> Result<()> {
+    if let Ok(md) = std::fs::metadata(effective_output) {
+        if !md.is_file() {
+            bail!("output path is not a regular file: {}", output.display());
+        }
+        if output_is_hard_linked(effective_output, &md) {
+            bail!(
+                "output path is hard-linked to another file: {} — \
+                 remove the other link or choose a different output path",
+                output.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// True when the existing compile output has another hard link:
@@ -2795,6 +2820,87 @@ mod tests {
             std::fs::metadata(&out).unwrap().ino(),
             std::fs::metadata(&other).unwrap().ino()
         );
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// A symlinked `-o` resolves to its target before the
+    /// hard-link guard, so a symlink onto a hard-linked file is
+    /// rejected the same way — the rename would otherwise break
+    /// the target's link while leaving the symlink pointing at
+    /// the fresh inode.
+    #[cfg(unix)]
+    #[test]
+    fn compile_hardlink_rejects_symlink_to_linked_output() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = std::env::temp_dir().join(format!(
+            "or_compile_hardlink_symlink_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = tmp.join("runner-fake");
+        let mut template = b"\x7fELF\x02\x01\x01\x00FAKE-ELF".to_vec();
+        template.extend_from_slice(RUNNER_TEMPLATE_MARKER);
+        std::fs::write(&runner, &template).unwrap();
+        let target = tmp.join("target.exe");
+        let other = tmp.join("other.exe");
+        std::fs::write(&target, "stale").unwrap();
+        std::fs::hard_link(&target, &other).unwrap();
+        let link = tmp.join("out.exe");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let err = compile_commands(
+            &commands,
+            &link,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("hard-linked"), "unexpected error: {msg}");
+        // Symlink, target and other name all untouched.
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"stale");
+        assert_eq!(std::fs::read(&other).unwrap(), b"stale");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().ino(),
+            std::fs::metadata(&other).unwrap().ino()
+        );
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// The replaceability guard runs again immediately before
+    /// the rename: a hard link created after the first check
+    /// (e.g. during the tmp write) must fail the second check,
+    /// while a missing or single-linked output stays allowed.
+    #[cfg(unix)]
+    #[test]
+    fn compile_hardlink_recheck_catches_link_created_later() {
+        let tmp = std::env::temp_dir().join(format!(
+            "or_compile_hardlink_recheck_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let out = tmp.join("out.exe");
+        // Missing output: allowed (fresh compile).
+        ensure_compile_output_replaceable(&out, &out).unwrap();
+        std::fs::write(&out, "stale").unwrap();
+        // Single-linked existing output: allowed (recompile).
+        ensure_compile_output_replaceable(&out, &out).unwrap();
+        // Link appears after that check: the pre-rename re-check
+        // must reject instead of breaking it.
+        let other = tmp.join("other.exe");
+        std::fs::hard_link(&out, &other).unwrap();
+        let err = ensure_compile_output_replaceable(&out, &out).unwrap_err();
+        assert!(
+            err.to_string().contains("hard-linked"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b"stale");
+        assert_eq!(std::fs::read(&other).unwrap(), b"stale");
         std::fs::remove_dir_all(&tmp).ok();
     }
 
