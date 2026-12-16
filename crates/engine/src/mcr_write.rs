@@ -155,13 +155,35 @@ impl Default for CompiledExeSettings {
     }
 }
 
+/// Trailer hotkey values get the same representable-range treatment
+/// as the settings-store load (`sanitize_loaded_settings`): a VK is
+/// a byte code (0 = unbound), so a hand-crafted `abortkey=999999`
+/// can never register and must not reach the runner as a phantom
+/// chord that silently never fires — it drops to unbound, exactly
+/// like a garbage `AbortPlayKey` in settings.json. Modifier values
+/// mask to the four real flags (Alt|Control|Shift|Win) so chord
+/// equality/display match what registration arms. Everything the
+/// compiler itself writes (VK 0..=255, mods 0..=15) passes through
+/// untouched.
+fn sanitize_trailer_vk(vk: i32) -> i32 {
+    if (0..=255).contains(&vk) {
+        vk
+    } else {
+        0
+    }
+}
+
+fn sanitize_trailer_mods(mods: HotkeyModifiers) -> HotkeyModifiers {
+    HotkeyModifiers(mods.0 & 0xF)
+}
+
 impl From<&Settings> for CompiledExeSettings {
     fn from(s: &Settings) -> Self {
         Self {
-            abort_play_key: s.abort_play_key,
-            abort_play_key_mod: s.abort_play_key_mod,
-            pause_play_key: s.pause_play_key,
-            pause_play_key_mod: s.pause_play_key_mod,
+            abort_play_key: sanitize_trailer_vk(s.abort_play_key),
+            abort_play_key_mod: sanitize_trailer_mods(s.abort_play_key_mod),
+            pause_play_key: sanitize_trailer_vk(s.pause_play_key),
+            pause_play_key_mod: sanitize_trailer_mods(s.pause_play_key_mod),
             hide_play_wnd: s.hide_play_wnd,
             block_input_on_playback: s.block_input_on_playback,
         }
@@ -237,10 +259,10 @@ pub fn parse_compiled_exe_trailer(line: &str) -> Option<CompiledExeSettings> {
             continue;
         };
         match key {
-            "abortkey" => s.abort_play_key = v,
-            "pausekey" => s.pause_play_key = v,
-            "abortkeymod" => s.abort_play_key_mod = HotkeyModifiers(v),
-            "pausekeymod" => s.pause_play_key_mod = HotkeyModifiers(v),
+            "abortkey" => s.abort_play_key = sanitize_trailer_vk(v),
+            "pausekey" => s.pause_play_key = sanitize_trailer_vk(v),
+            "abortkeymod" => s.abort_play_key_mod = sanitize_trailer_mods(HotkeyModifiers(v)),
+            "pausekeymod" => s.pause_play_key_mod = sanitize_trailer_mods(HotkeyModifiers(v)),
             _ => {}
         }
     }
@@ -291,10 +313,14 @@ pub fn apply_compiled_exe_trailer(settings: &mut Settings, line: &str) {
             continue;
         };
         match key {
-            "abortkey" => settings.abort_play_key = v,
-            "pausekey" => settings.pause_play_key = v,
-            "abortkeymod" => settings.abort_play_key_mod = HotkeyModifiers(v),
-            "pausekeymod" => settings.pause_play_key_mod = HotkeyModifiers(v),
+            "abortkey" => settings.abort_play_key = sanitize_trailer_vk(v),
+            "pausekey" => settings.pause_play_key = sanitize_trailer_vk(v),
+            "abortkeymod" => {
+                settings.abort_play_key_mod = sanitize_trailer_mods(HotkeyModifiers(v))
+            }
+            "pausekeymod" => {
+                settings.pause_play_key_mod = sanitize_trailer_mods(HotkeyModifiers(v))
+            }
             _ => {}
         }
     }
@@ -919,5 +945,48 @@ mod poison_tests {
                 if cfg!(windows) { "\r\n" } else { "\n" }
             )
         );
+    }
+
+    #[test]
+    fn trailer_garbage_hotkey_values_sanitize_like_settings_load() {
+        // A hand-crafted trailer bypassed the settings-load
+        // sanitize: `abortkey=999999` reached the runner as a chord
+        // that can never register (abort silently dead), and
+        // garbage modifier bits made the chord compare unequal to
+        // the identical visible chord. Both trailer entry points —
+        // and the writer-side conversion — now apply the same
+        // representable ranges as `sanitize_loaded_settings`,
+        // while in-range values (incl. VK 0 = unbound and OEM
+        // codes) pass through untouched.
+        let line = "abortkey=999999;abortkeymod=999999;pausekey=-1;pausekeymod=-8";
+        let parsed = parse_compiled_exe_trailer(line).unwrap();
+        assert_eq!(parsed.abort_play_key, 0);
+        assert_eq!(parsed.abort_play_key_mod.0, 999_999 & 0xF);
+        assert_eq!(parsed.pause_play_key, 0);
+        assert_eq!(parsed.pause_play_key_mod.0, -8 & 0xF);
+
+        let mut settings = Settings::default();
+        apply_compiled_exe_trailer(&mut settings, line);
+        assert_eq!(settings.abort_play_key, 0);
+        assert_eq!(settings.abort_play_key_mod.0, 999_999 & 0xF);
+        assert_eq!(settings.pause_play_key, 0);
+        assert_eq!(settings.pause_play_key_mod.0, -8 & 0xF);
+
+        let ok = parse_compiled_exe_trailer("abortkey=226;abortkeymod=15;pausekey=0;pausekeymod=0")
+            .unwrap();
+        assert_eq!(ok.abort_play_key, 226);
+        assert_eq!(ok.abort_play_key_mod.0, 15);
+        assert_eq!(ok.pause_play_key, 0);
+        assert_eq!(ok.pause_play_key_mod.0, 0);
+
+        let garbage = Settings {
+            abort_play_key: 1000,
+            pause_play_key_mod: HotkeyModifiers(999_999),
+            ..Settings::default()
+        };
+        let written = CompiledExeSettings::from(&garbage);
+        assert_eq!(written.abort_play_key, 0);
+        assert_eq!(written.pause_play_key_mod.0, 999_999 & 0xF);
+        assert!(written.trailer_line().starts_with("abortkey=0;"));
     }
 }
