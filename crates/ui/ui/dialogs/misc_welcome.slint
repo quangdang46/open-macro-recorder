@@ -351,6 +351,20 @@ export component WelcomeForm inherits DialogWindow {
             y: 0px;
             width: 17px;
             height: parent.height;
+            // Screen-reader scroll position: slider semantics
+            // (no scrollbar role in Slint) — percent of the row
+            // range scrolled, increment/decrement = one row.
+            accessible-role: slider;
+            accessible-label: "Recent macros scroll position";
+            accessible-value: (root.max-scroll-row > 0
+                ? Math.round(root.eff-scroll-row * 100 / root.max-scroll-row)
+                : 0).to-string-unlocalized();
+            accessible-value-minimum: 0;
+            accessible-value-maximum: 100;
+            accessible-value-step: root.max-scroll-row > 0
+                ? 100 / root.max-scroll-row : 0;
+            accessible-action-increment => { root.scroll-by(1); }
+            accessible-action-decrement => { root.scroll-by(-1); }
             background: root.chrome-high-contrast ? root.chrome-client-hc-face : #fefefe;
             Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: root.chrome-high-contrast ? root.chrome-client-hc-border : #a4a4a4; }
 

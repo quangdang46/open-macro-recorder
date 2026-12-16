@@ -770,6 +770,31 @@ export component DlgEdit inherits Rectangle {
             view, view * view / Math.max(probe.height, view));
         property <length> travel: view - 4px - thumb-h;
 
+        // Screen-reader scroll position: slider semantics (no
+        // scrollbar role in Slint) — percent scrolled,
+        // increment/decrement = one wheel notch (3 lines).
+        accessible-role: slider;
+        accessible-label: root.field-label + " scroll position";
+        accessible-value: (self.max-scroll > 0px
+            ? Math.round(self.scroll-y / self.max-scroll * 100) : 0)
+            .to-string-unlocalized();
+        accessible-value-minimum: 0;
+        accessible-value-maximum: 100;
+        accessible-value-step: self.max-scroll > 0px
+            ? 42px / self.max-scroll * 100 : 0;
+        accessible-enabled: root.enabled && self.max-scroll > 0px;
+        accessible-action-increment => {
+            if (root.enabled && self.max-scroll > 0px) {
+                root.scroll-pos = Math.min(self.max-scroll,
+                    self.scroll-y + 42px);
+            }
+        }
+        accessible-action-decrement => {
+            if (root.enabled && self.max-scroll > 0px) {
+                root.scroll-pos = Math.max(0px, self.scroll-y - 42px);
+            }
+        }
+
         thumb := Rectangle {
             x: 1px;
             y: 1px + parent.scroll-y / Math.max(parent.max-scroll, 1px) * parent.travel;

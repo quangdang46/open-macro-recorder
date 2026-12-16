@@ -7568,6 +7568,98 @@ mod tests {
         );
     }
 
+    /// Scrollbar accessible audit (residual of the a11y2 batch):
+    /// the hand-rolled vertical scrollbars (command list, launcher
+    /// hotkey list, Welcome recent list, multiline DlgEdit) were
+    /// plain Rectangles — a screen reader got no scroll position
+    /// and no way to scroll except moving the list selection.
+    /// Slint 1.18 has no scrollbar AccessibleRole, so each bar
+    /// exposes slider semantics (the WinTrackBar pattern): percent
+    /// scrolled as the value, enabled only while content
+    /// overflows, increment/decrement = one line scroll with the
+    /// same guards as the arrow buttons. The combo dropdown draws
+    /// no scrollbar at all (Flickable only), so it stays list /
+    /// list-item semantics with item index+count.
+    #[test]
+    fn scrollbars_carry_accessible_slider_semantics() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap();
+
+        for (rel, label) in [
+            ("ui/command_list.slint", "Commands scroll position"),
+            ("ui/launcher_window.slint", "Hotkeys scroll position"),
+            (
+                "ui/dialogs/misc_welcome.slint",
+                "Recent macros scroll position",
+            ),
+        ] {
+            let src = read(rel);
+            assert!(
+                src.contains("accessible-role: slider;")
+                    && src.contains(&format!("accessible-label: \"{label}\";"))
+                    && src.contains("accessible-value-minimum: 0;")
+                    && src.contains("accessible-value-maximum: 100;")
+                    && src.contains("accessible-action-increment => {")
+                    && src.contains("accessible-action-decrement => {"),
+                "{rel} scrollbar needs slider semantics named {label}"
+            );
+        }
+
+        // Command list / launcher: percent value + line-step actions
+        // guarded by scroll-enabled, mirroring the arrow buttons.
+        let list = read("ui/command_list.slint");
+        assert!(
+            list.contains("accessible-enabled: root.scroll-enabled;")
+                && list.contains("-flick.content-y / root.max-scroll * 100")
+                && list.contains(
+                    "accessible-action-increment => { if (root.scroll-enabled) { \
+                     flick.content-y = max(flick.content-y - root.row-h, -root.max-scroll); } }"
+                )
+                && list.contains(
+                    "accessible-action-decrement => { if (root.scroll-enabled) { \
+                     flick.content-y = min(flick.content-y + root.row-h, 0px); } }"
+                ),
+            "command list scrollbar value/actions must mirror arrow line-scroll"
+        );
+        let launcher = read("ui/launcher_window.slint");
+        assert!(
+            launcher.contains("accessible-enabled: listview.scroll-enabled;")
+                && launcher.contains("-flick.content-y / listview.max-scroll * 100")
+                && launcher.contains(
+                    "accessible-action-increment => { if (listview.scroll-enabled) { \
+                     flick.content-y = max(flick.content-y - listview.row-h, \
+                     -listview.max-scroll); } }"
+                )
+                && launcher.contains(
+                    "accessible-action-decrement => { if (listview.scroll-enabled) { \
+                     flick.content-y = min(flick.content-y + listview.row-h, 0px); } }"
+                ),
+            "launcher scrollbar value/actions must mirror arrow line-scroll"
+        );
+
+        // Welcome: row-based percent + one-row steps via scroll-by.
+        let welcome = read("ui/dialogs/misc_welcome.slint");
+        assert!(
+            welcome.contains("root.eff-scroll-row * 100 / root.max-scroll-row")
+                && welcome.contains("accessible-action-increment => { root.scroll-by(1); }")
+                && welcome.contains("accessible-action-decrement => { root.scroll-by(-1); }"),
+            "Welcome scrollbar must report row percent and step one row"
+        );
+
+        // Multiline DlgEdit scrollbar: percent + wheel-step actions,
+        // named from the field label, enabled only on overflow.
+        let base = read("ui/edit_dialog_base.slint");
+        assert!(
+            base.contains("accessible-role: slider;")
+                && base.contains("accessible-label: root.field-label + \" scroll position\";")
+                && base.contains("self.scroll-y / self.max-scroll * 100")
+                && base.contains("accessible-enabled: root.enabled && self.max-scroll > 0px;")
+                && base.contains("accessible-action-increment => {")
+                && base.contains("accessible-action-decrement => {"),
+            "DlgEdit scrollbar needs slider semantics from the field label"
+        );
+    }
+
     /// Menu checkable audit (residual of the main-surface batch):
     /// toggle rows exposed `accessible-checkable` only while checked,
     /// because the menu model could not distinguish a toggle row from
