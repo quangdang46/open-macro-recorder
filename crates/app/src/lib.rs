@@ -531,6 +531,16 @@ pub fn compile_commands(
     // failure, not the internal tmp name — "cannot write
     // /no/dir/out.exe.tmp.1234.abcd" sends users hunting for a file
     // they never asked for.
+    // Clean up a previous crash's orphan compile tmp for THIS
+    // output in the user's directory (exact app pattern, stale
+    // stamp and mtime, foreign pid — see the engine sweep).
+    eng::sweep_orphan_tmp_files_for(
+        &effective_output,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
     let (tmp, mut tmp_file) = create_compile_tmp(&effective_output)
         .with_context(|| format!("cannot write {}", output.display()))?;
     // Permissions of a previous output, captured before the rename
