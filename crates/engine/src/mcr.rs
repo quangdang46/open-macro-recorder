@@ -551,6 +551,21 @@ pub fn parse_command_string_auto(text: &str) -> Result<Option<SharedCommand>, Pa
 ///   so a mostly-UTF-8 file with one legacy byte loses nothing either
 ///   way. Files this app or the reference writes are UTF-8 and never
 ///   reach the fallback.
+///
+/// Known limit, deliberately not sniffed: a macro saved in a legacy
+/// double-byte or Vietnamese codepage (Shift-JIS, GBK, Windows-1258)
+/// without a BOM also lands in the Windows-1252 fallback, so its ASCII
+/// command structure parses but non-ASCII text fields come out as
+/// per-byte mojibake (pinned by
+/// `legacy_double_byte_encodings_decode_as_cp1252_mojibake`). There is
+/// no certain structural rescue: Shift-JIS byte pairs are also valid
+/// GBK (and vice versa, via halfwidth katakana) decoding to different
+/// characters, and Windows-1258 differs from Windows-1252 in only 18
+/// byte values, most text being byte-identical in both — so a heuristic
+/// would eventually mis-decode a genuine Windows-1252 macro. Doing this
+/// properly needs full mapping tables plus a language-scoring detector
+/// (a new dependency), not a byte-pattern sniff. Re-saving such a file
+/// as UTF-8 from its original editor is the supported path.
 pub fn read_text_csharp(path: &str) -> std::io::Result<String> {
     // A FIFO/device/socket path would block the open/read indefinitely
     // (no writer, a terminal waiting for input) and the GUI open path

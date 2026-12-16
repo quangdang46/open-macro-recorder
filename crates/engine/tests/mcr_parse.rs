@@ -688,6 +688,59 @@ fn legacy_encodings_rescue_text_and_commands() {
     assert_eq!(names(&cmds), vec!["TYPE TEXT", "DELAY"]);
 }
 
+/// Known limit (see `read_text_csharp` docs): a macro saved without a
+/// BOM in Shift-JIS, GBK or Windows-1258 is NOT sniffed — there is no
+/// certain structural test (Shift-JIS pairs are also valid GBK and vice
+/// versa; Windows-1258 differs from Windows-1252 in only 18 bytes), so
+/// it falls into the Windows-1252 fallback. Pin that behaviour: the
+/// ASCII command structure still parses, the non-ASCII text is exact
+/// per-byte mojibake (no error, no U+FFFD), and genuine UTF-8 /
+/// Windows-1252 files are untouched by any future detector change
+/// unless this test is updated deliberately.
+#[test]
+fn legacy_double_byte_encodings_decode_as_cp1252_mojibake() {
+    // Shift-JIS for "TYPE TEXT : <konnichiha sekai>\n".
+    let sjis: &[u8] = b"TYPE TEXT : \x82\xb1\x82\xf1\x82\xc9\x82\xbf\x82\xcd\x90\xa2\x8aE\n";
+    // GBK for "TYPE TEXT : <ni hao shi jie zhong wen ce shi>\n".
+    let gbk: &[u8] =
+        b"TYPE TEXT : \xc4\xe3\xba\xc3\xca\xc0\xbd\xe7\xd6\xd0\xce\xc4\xb2\xe2\xca\xd4\n";
+    // Windows-1258 for "TYPE TEXT : tieng Viet duoc\n" (combining tones).
+    let cp1258: &[u8] = b"TYPE TEXT : ti\xea\xecng Vi\xea\xf2t \xf0\xfd\xf5\xf2c\n";
+    let cases: [(&[u8], &str); 3] = [
+        (
+            sjis,
+            "TYPE TEXT : \u{201a}\u{b1}\u{201a}\u{f1}\u{201a}\u{c9}\u{201a}\u{bf}\
+             \u{201a}\u{cd}\u{90}\u{a2}\u{160}E\n",
+        ),
+        (
+            gbk,
+            "TYPE TEXT : \u{c4}\u{e3}\u{ba}\u{c3}\u{ca}\u{c0}\u{bd}\u{e7}\u{d6}\
+             \u{d0}\u{ce}\u{c4}\u{b2}\u{e2}\u{ca}\u{d4}\n",
+        ),
+        (
+            cp1258,
+            "TYPE TEXT : ti\u{ea}\u{ec}ng Vi\u{ea}\u{f2}t \u{f0}\u{fd}\u{f5}\u{f2}c\n",
+        ),
+    ];
+    for (bytes, expected) in cases {
+        let text = mcr::decode_csharp_bytes(bytes);
+        assert_eq!(text, expected);
+        assert!(!text.contains('\u{fffd}'));
+        // Command structure is ASCII in every legacy codepage, so the
+        // macro still opens with its commands; only the text is wrong.
+        let cmds = mcr::parse_commands(&text).unwrap();
+        assert_eq!(names(&cmds), vec!["TYPE TEXT"]);
+    }
+    // Guards a future detector must not break: valid UTF-8 CJK and
+    // Windows-1252 Western text decode exactly as themselves.
+    let utf8 = "TYPE TEXT : \u{3053}\u{3093}\u{306b}\u{3061}\u{306f}\n";
+    assert_eq!(mcr::decode_csharp_bytes(utf8.as_bytes()), utf8);
+    assert_eq!(
+        mcr::decode_csharp_bytes(b"COMMENT : caf\xe9 r\xe9sum\xe9\n"),
+        "COMMENT : caf\u{e9} r\u{e9}sum\u{e9}\n"
+    );
+}
+
 /// `GetCodeByKey`: `IndexOf("KeyCode") > -1` → `int.Parse(Substring(7))`
 /// throws on malformed input — the whole file parse aborts.
 #[test]
