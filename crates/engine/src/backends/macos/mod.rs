@@ -102,6 +102,73 @@ pub struct MacosHost {
     /// Registered hotkeys, in registration order — `List<Hotkey>`;
     /// first match wins on keyDown.
     hotkeys: Arc<Mutex<Vec<HotkeyEntry>>>,
+    /// Live keep-awake power assertion (see [`KeepAwakeState`]).
+    keep_awake: Mutex<KeepAwakeState>,
+}
+
+/// Refcounted `IOPMAssertion` (`PreventUserIdleDisplaySleep`):
+/// while held, the display does not dim/sleep and the screensaver
+/// does not engage, so a long DELAY/WAIT cannot strand the macro
+/// behind a lock screen. Explicit sleep/shutdown/logoff are not
+/// blocked by an idle assertion.
+#[derive(Default)]
+struct KeepAwakeState {
+    count: u32,
+    assertion: Option<u32>,
+}
+
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    fn IOPMAssertionCreateWithName(
+        assertion_type: core_foundation::string::CFStringRef,
+        assertion_level: u32,
+        assertion_name: core_foundation::string::CFStringRef,
+        assertion_id: *mut u32,
+    ) -> i32;
+    fn IOPMAssertionRelease(assertion_id: u32) -> i32;
+}
+
+impl KeepAwakeState {
+    fn acquire(&mut self) {
+        self.count += 1;
+        if self.count > 1 {
+            return;
+        }
+        use core_foundation::base::TCFType;
+        use core_foundation::string::CFString;
+        let kind = CFString::new("PreventUserIdleDisplaySleep");
+        let name = CFString::new("OpenMacroRecorder macro playback");
+        let mut id: u32 = 0;
+        // SAFETY: both CFStrings outlive the call; `id` is a valid
+        // out-pointer. kIOPMAssertionLevelOn = 255.
+        let rc = unsafe {
+            IOPMAssertionCreateWithName(
+                kind.as_concrete_TypeRef(),
+                255,
+                name.as_concrete_TypeRef(),
+                &mut id,
+            )
+        };
+        if rc == 0 {
+            self.assertion = Some(id);
+        }
+    }
+
+    fn release(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        self.count -= 1;
+        if self.count == 0 {
+            if let Some(id) = self.assertion.take() {
+                // SAFETY: id came from a successful create above and
+                // is released exactly once (taken).
+                unsafe {
+                    IOPMAssertionRelease(id);
+                }
+            }
+        }
+    }
 }
 
 impl MacosHost {
@@ -112,6 +179,7 @@ impl MacosHost {
             hotkey_tap_init: Mutex::new(()),
             hotkey_tap_gen: Arc::new(AtomicU64::new(0)),
             hotkeys: Arc::new(Mutex::new(Vec::new())),
+            keep_awake: Mutex::new(KeepAwakeState::default()),
         }
     }
 
@@ -986,6 +1054,15 @@ impl PlatformHost for MacosHost {
     /// `last_injected_input_ms` (same time base for the grace check).
     fn tick_count(&self) -> i64 {
         tick_ms()
+    }
+
+    fn set_keep_awake(&self, awake: bool) {
+        let mut state = self.keep_awake.lock().unwrap_or_else(|e| e.into_inner());
+        if awake {
+            state.acquire();
+        } else {
+            state.release();
+        }
     }
 
     fn last_injected_input_ms(&self) -> i64 {
