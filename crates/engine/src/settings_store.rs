@@ -1066,8 +1066,49 @@ fn atomic_replace_with_rename(
 /// Owner-only on unix: license.json holds Email+Code — the analogue
 /// of the specified HKCU per-user ACL, applied uniformly to every
 /// JSON store (harmless for settings/recent).
+///
+/// A hard-linked store (unix `nlink > 1`) is written in place, like
+/// [`write_file_atomic`]: the tmp+rename replace swaps the inode, so
+/// the other link would keep serving the stale store forever while
+/// this path moves on. The mode is tightened to owner-only BEFORE
+/// truncating so credential bytes never land in a loose store; if
+/// the in-place write cannot proceed (mode cannot be tightened, the
+/// file is not writable by us) it falls back to the atomic replace,
+/// which at least lands the correct content owner-only. An existing
+/// non-regular file (FIFO/device/directory at the store path) is
+/// refused rather than renamed over — the rename would silently
+/// destroy the node.
 pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
     let effective = resolve_symlink_target(path)?;
+    if let Ok(md) = fs::metadata(&effective) {
+        if !md.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", effective.display()),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if md.nlink() > 1
+                && fs::set_permissions(&effective, fs::Permissions::from_mode(0o600)).is_ok()
+            {
+                let in_place = (|| -> io::Result<()> {
+                    let mut file = fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&effective)?;
+                    file.write_all(json.as_bytes())?;
+                    file.sync_all()
+                })();
+                if in_place.is_ok() {
+                    return in_place;
+                }
+                // Fall through to the atomic replace: correct
+                // owner-only content beats preserving the link.
+            }
+        }
+    }
     atomic_replace(&effective, json.as_bytes(), 0o600, true)
 }
 
@@ -1422,7 +1463,11 @@ fn sync_parent_dir(path: &Path) {
 ///   `StreamWriter` behaviour — instead of failing the save
 ///   outright. Other tmp failures (full disk, quota) still error:
 ///   degrading those to a truncating write would risk the only copy
-///   exactly when the disk cannot take the new content.
+///   exactly when the disk cannot take the new content;
+/// - an existing non-regular file (FIFO/device/directory) is
+///   refused instead of renamed over: the rename would silently
+///   destroy the node, where a truncating writer would have
+///   written through it (or blocked) and left it in place.
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_file_atomic_with(path, bytes, &mut create_tmp_exclusive)
 }
@@ -1443,6 +1488,31 @@ fn create_tmp_exclusive(tmp: &Path, mode: u32) -> io::Result<fs::File> {
     opts.open(tmp)
 }
 
+/// True when both paths resolve to the same existing file — via a
+/// different spelling, a symlink destination pointing back at the
+/// source, or (unix) a hard link. Mirrors the COPY FILE command's
+/// guard, repeated in [`copy_file_atomic`] because the hard-link
+/// in-place fallback in [`write_file_atomic_core`] would otherwise
+/// truncate the shared inode before reading it, emptying both
+/// names.
+fn same_existing_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Copy `from` onto `to` with the same guarantees as
 /// [`write_file_atomic`] — the COPY FILE command's writer. A plain
 /// `fs::copy` truncates the destination before writing, so a full
@@ -1458,9 +1528,18 @@ fn create_tmp_exclusive(tmp: &Path, mode: u32) -> io::Result<fs::File> {
 /// matching `fs::copy`. Symlinked destinations are followed,
 /// read-only destinations error, and the hard-link / read-only-
 /// directory cases fall back to an in-place `fs::copy` exactly like
-/// [`write_file_atomic`]'s in-place fallback.
+/// [`write_file_atomic`]'s in-place fallback. Copying a file onto
+/// itself (same spelling, symlink back to the source, hard link)
+/// is a no-op.
 pub fn copy_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
     let source = fs::File::open(from)?;
+    // Copying a file onto itself (same spelling, symlink back to
+    // the source, or a hard link) is a no-op: the destination
+    // already holds exactly the source bytes, and the in-place
+    // hard-link fallback below would truncate them away.
+    if same_existing_file(from, to) {
+        return Ok(());
+    }
     let source_md = source.metadata().ok();
     #[cfg(unix)]
     let new_file_mode = {
@@ -1549,6 +1628,12 @@ fn write_file_atomic_core(
     let effective = resolve_symlink_target(path)?;
     let existing = fs::metadata(&effective).ok();
     if let Some(md) = &existing {
+        if !md.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", effective.display()),
+            ));
+        }
         if md.permissions().readonly() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -4518,5 +4603,95 @@ mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(fs::read(&target).unwrap(), b"payload");
+    }
+
+    /// A hard-linked JSON store must be written in place: the
+    /// tmp+rename replace swaps the inode, leaving the other link
+    /// serving the stale store forever. The in-place write still
+    /// tightens the mode to owner-only before truncating.
+    #[cfg(unix)]
+    #[test]
+    fn write_json_atomic_hardlink_writes_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_file("atomic-json-hardlink")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let a = dir.join("settings.json");
+        let b = dir.join("settings-link.json");
+        fs::write(&a, "{\"a\":1}").unwrap();
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        write_json_atomic(&a, "{\"a\":2}").unwrap();
+        assert_eq!(fs::read_to_string(&b).unwrap(), "{\"a\":2}");
+        assert_eq!(
+            fs::metadata(&b).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    /// `copy_file_atomic` onto the same inode (same path, symlink
+    /// back to the source, hard link) is a no-op, never a
+    /// truncate-then-read that empties the file. The COPY FILE
+    /// command guards this too; the writer must not rely on it.
+    #[cfg(unix)]
+    #[test]
+    fn copy_file_atomic_same_file_is_noop() {
+        let dir = temp_file("copy-atomic-same").parent().unwrap().to_path_buf();
+        let src = dir.join("src.bin");
+        fs::write(&src, b"payload").unwrap();
+        copy_file_atomic(&src, &src).unwrap();
+        assert_eq!(fs::read(&src).unwrap(), b"payload");
+
+        let hard = dir.join("hard.bin");
+        fs::hard_link(&src, &hard).unwrap();
+        copy_file_atomic(&src, &hard).unwrap();
+        assert_eq!(fs::read(&src).unwrap(), b"payload");
+        assert_eq!(fs::read(&hard).unwrap(), b"payload");
+
+        let link = dir.join("link.bin");
+        std::os::unix::fs::symlink(&src, &link).unwrap();
+        copy_file_atomic(&src, &link).unwrap();
+        assert_eq!(fs::read(&src).unwrap(), b"payload");
+    }
+
+    /// An existing FIFO at the destination must be refused, not
+    /// renamed over: the atomic writers would silently destroy
+    /// the node and leave a regular file in its place.
+    #[cfg(unix)]
+    #[test]
+    fn atomic_writers_refuse_non_regular_destination() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        let dir = temp_file("atomic-non-regular")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let fifo = dir.join("pipe.mcr");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+
+        let err = write_file_atomic(&fifo, b"clobber").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(fs::symlink_metadata(&fifo)
+            .unwrap()
+            .file_type()
+            .is_fifo());
+
+        let src = dir.join("src.bin");
+        fs::write(&src, b"payload").unwrap();
+        let err = copy_file_atomic(&src, &fifo).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(fs::symlink_metadata(&fifo)
+            .unwrap()
+            .file_type()
+            .is_fifo());
+
+        let err = write_json_atomic(&fifo, "{}").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(fs::symlink_metadata(&fifo)
+            .unwrap()
+            .file_type()
+            .is_fifo());
     }
 }
