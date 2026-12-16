@@ -1150,9 +1150,10 @@ pub fn paths_same(a: &Path, b: &Path) -> bool {
     // lexical compare below misses them, so an output hard-linked
     // to the input (or to the runner template) slipped past the
     // overwrite guards and compile silently broke the link.
-    // Identity is (device, inode) on unix; on Windows std exposes
-    // no stable file identity, so hard-linked spellings there are
-    // still only caught when the paths themselves match.
+    // Identity is (device, inode) on unix and (volume serial, file
+    // index) on Windows; when identity can't be read (missing file,
+    // no permission, filesystem without file indices) the lexical
+    // compare below still applies.
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1162,9 +1163,97 @@ pub fn paths_same(a: &Path, b: &Path) -> bool {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        if windows_same_file(a, b) {
+            return true;
+        }
+    }
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(x), Ok(y)) => paths_eq(&x, &y),
         _ => paths_eq(&normalized_symlink_aware(a), &normalized_symlink_aware(b)),
+    }
+}
+
+/// Windows hard-link identity for [`paths_same`]: two paths name the
+/// same file when `GetFileInformationByHandle` reports the same
+/// volume serial number and file index for both. Both handles are
+/// opened before either is closed, so a file index freed and reused
+/// between the two queries can't produce a false match. Any failure
+/// (missing file, access denied, a filesystem that reports a zero
+/// file index such as FAT) yields `false` and the caller falls back
+/// to the lexical comparison — never a panic, never a guess.
+#[cfg(windows)]
+fn windows_same_file(a: &Path, b: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_NORMAL,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+    };
+
+    /// RAII wrapper so every path out of `open_identity` closes the
+    /// handle exactly once.
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from a successful CreateFileW
+            // and is owned solely by this wrapper.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn open_identity(path: &Path) -> Option<(OwnedHandle, u32, u64)> {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // Read-only access with full sharing, so probing identity
+        // never blocks (or is blocked by) a concurrent reader,
+        // writer, or deleter of the file. BACKUP_SEMANTICS lets
+        // directories open too, matching the unix metadata check.
+        // SAFETY: `wide` is NUL-terminated and outlives the call;
+        // the remaining arguments are plain values/null pointers as
+        // CreateFileW documents.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let handle = OwnedHandle(handle);
+        // SAFETY: BY_HANDLE_FILE_INFORMATION is plain data; zeroed
+        // is a valid initial value and the call fills it on success.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `handle` is a live file handle and `info` is a
+        // valid, writable BY_HANDLE_FILE_INFORMATION.
+        if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
+            return None;
+        }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        if index == 0 {
+            // No usable file index on this filesystem: report
+            // "unknown" instead of matching every file on the volume.
+            return None;
+        }
+        Some((handle, info.dwVolumeSerialNumber, index))
+    }
+
+    match (open_identity(a), open_identity(b)) {
+        (Some((_ha, vol_a, idx_a)), Some((_hb, vol_b, idx_b))) => vol_a == vol_b && idx_a == idx_b,
+        _ => false,
     }
 }
 
@@ -1968,6 +2057,50 @@ mod tests {
             "unexpected error: {err:#}"
         );
         assert_eq!(std::fs::read(&runner).unwrap(), fake_runner);
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Windows mirror of the unix hard-link test above: identity
+    /// comes from `GetFileInformationByHandle` (volume serial +
+    /// file index) instead of (device, inode). Cross-checked for
+    /// compilation on Linux; needs a real Windows/NTFS run to
+    /// execute (DOC-20).
+    #[cfg(windows)]
+    #[test]
+    fn compile_rejects_hardlinked_output() {
+        let tmp = std::env::temp_dir().join(format!("or_compile_hardlink_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mcr = tmp.join("in.mcr");
+        std::fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let out_link = tmp.join("out.exe");
+        std::fs::hard_link(&mcr, &out_link).unwrap();
+        assert!(paths_same(&mcr, &out_link));
+        assert!(ensure_output_differs(&mcr, &out_link).is_err());
+
+        // A distinct file and a missing path must not match.
+        let other = tmp.join("other.mcr");
+        std::fs::write(&other, "DELAY : 1\n").unwrap();
+        assert!(!paths_same(&mcr, &other));
+        assert!(ensure_output_differs(&mcr, &other).is_ok());
+        assert!(!paths_same(&mcr, &tmp.join("missing.mcr")));
+
+        let runner = tmp.join("runner-fake");
+        let mut fake_runner = b"\xcf\xfa\xed\xfeFAKE-RUNNER".to_vec();
+        fake_runner.extend_from_slice(RUNNER_TEMPLATE_MARKER);
+        std::fs::write(&runner, &fake_runner).unwrap();
+        let err = compile_macro(
+            &mcr,
+            &out_link,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("identical"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(std::fs::read(&mcr).unwrap(), b"DELAY : 1\n");
         std::fs::remove_dir_all(&tmp).ok();
     }
 
