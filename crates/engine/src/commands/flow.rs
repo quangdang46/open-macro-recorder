@@ -169,9 +169,14 @@ impl MacroCommand for GotoCommand {
             // EXIT LOOP scan) — not any later loop's ENDREPEAT, which
             // would make a target between two loops look "inside" the
             // first one. A REPEAT with no matching ENDREPEAT runs to
-            // the end of the list, so there is no boundary to leave:
-            // keep it (a GOTO back-edge re-entering it shares its
-            // counter, see `RepeatCommand::process`).
+            // the end of the list, so a forward target is still inside
+            // it (a GOTO back-edge re-entering it shares its counter,
+            // see `RepeatCommand::process`) — but a target BEFORE the
+            // REPEAT has left the loop just like the terminated case:
+            // keeping the entry would push another one on every
+            // LABEL/GOTO cycle through the REPEAT, growing the stack
+            // without bound and leaving stale entries for a later
+            // ENDREPEAT to iterate.
             let mut depth = 0usize;
             let mut matching_end = None;
             for i in (repeat.command_index + 1)..ctx.commands.len() {
@@ -187,10 +192,11 @@ impl MacroCommand for GotoCommand {
                     _ => {}
                 }
             }
-            let Some(matching_end) = matching_end else {
-                break;
+            let inside = match matching_end {
+                Some(end) => command_index >= repeat.command_index && command_index <= end,
+                None => command_index >= repeat.command_index,
             };
-            if command_index >= repeat.command_index && command_index <= matching_end {
+            if inside {
                 break;
             }
             // Pop the repeater and reset its counter — the counter
@@ -644,6 +650,113 @@ mod tests {
         );
         assert_eq!(c.process(&mut cx), Some(2));
         assert_eq!(repeaters.len(), 1);
+    }
+
+    #[test]
+    fn goto_before_unterminated_repeat_pops_repeater() {
+        // LABEL@0, REPEAT@1 (no ENDREPEAT anywhere), GOTO@2 -> "top"@0
+        // is BEFORE the REPEAT: the jump leaves the loop, so the entry
+        // must pop like the terminated case. Keeping it pushed a fresh
+        // entry on every LABEL/GOTO cycle through the REPEAT.
+        let commands = vec![
+            cmd(CommandKind::Label),
+            cmd(CommandKind::Repeat),
+            cmd(CommandKind::Other),
+        ];
+        let labels = HashMap::from([("top".to_string(), 0usize)]);
+        let mut repeaters = vec![RepeatState::new(1, 3)];
+        let host = MockHost;
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
+        let settings = Settings::default();
+        let mut c = GotoCommand {
+            label_name: "top".into(),
+        };
+        let mut cx = ctx(
+            2,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(c.process(&mut cx), Some(0));
+        assert!(repeaters.is_empty());
+    }
+
+    #[test]
+    fn goto_forward_inside_unterminated_repeat_keeps_repeater() {
+        // REPEAT@0 (no ENDREPEAT) runs to the end of the list, so a
+        // forward target@2 is still inside its body: keep the entry.
+        let commands = vec![
+            cmd(CommandKind::Repeat),
+            cmd(CommandKind::Other),
+            cmd(CommandKind::Label),
+        ];
+        let labels = HashMap::from([("in".to_string(), 2usize)]);
+        let mut repeaters = vec![RepeatState::new(0, 3)];
+        let host = MockHost;
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
+        let settings = Settings::default();
+        let mut c = GotoCommand {
+            label_name: "in".into(),
+        };
+        let mut cx = ctx(
+            1,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(c.process(&mut cx), Some(2));
+        assert_eq!(repeaters.len(), 1);
+    }
+
+    #[test]
+    fn goto_before_inner_unterminated_repeat_keeps_outer() {
+        // REPEAT A@0, LABEL mid@1, REPEAT B@2, GOTO@3, ENDREPEAT@4 —
+        // the sole ENDREPEAT is B's match, so A is unterminated.
+        // Jumping to "mid"@1 leaves B (target before B) but stays
+        // inside A (target after A, whose body runs to the end):
+        // pop only B.
+        let commands = vec![
+            cmd(CommandKind::Repeat),
+            cmd(CommandKind::Label),
+            cmd(CommandKind::Repeat),
+            cmd(CommandKind::Other),
+            cmd(CommandKind::EndRepeat),
+        ];
+        let labels = HashMap::from([("mid".to_string(), 1usize)]);
+        let mut repeaters = vec![RepeatState::new(0, 3), RepeatState::new(2, 3)];
+        let host = MockHost;
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
+        let settings = Settings::default();
+        let mut c = GotoCommand {
+            label_name: "mid".into(),
+        };
+        let mut cx = ctx(
+            3,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(c.process(&mut cx), Some(1));
+        assert_eq!(repeaters.len(), 1);
+        assert_eq!(repeaters[0].command_index, 0);
     }
 
     #[test]
