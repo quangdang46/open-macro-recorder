@@ -1444,7 +1444,7 @@ fn copy_file_region(
 ) -> io::Result<u64> {
     source.seek(SeekFrom::Start(start))?;
     file.seek(SeekFrom::Start(start))?;
-    io::copy(&mut source.by_ref().take(end - start), file)
+    io::copy(&mut Read::by_ref(source).take(end - start), file)
 }
 
 /// [`write_bytes_in_place`] streaming from `from` (COPY FILE's
