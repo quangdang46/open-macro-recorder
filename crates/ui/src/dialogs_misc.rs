@@ -1908,6 +1908,30 @@ mod tests {
         assert!(v.evaluate_enabled);
     }
 
+    #[test]
+    fn trial_focus_primary_skips_disabled_evaluate() {
+        // `focus-primary` claimed the dialog's initial focus and
+        // unconditionally focused btnEvaluate — disabled on the
+        // Register path (`DisableEvaluateBtn`) and on both expired
+        // captions, leaving the form with no keyboard focus (the
+        // Username/Serial fields needed a click or Tab before
+        // typing). It must branch on `evaluate-enabled` and fall
+        // back to the Username field.
+        let src = include_str!("../ui/dialogs/misc_trial.slint");
+        let focus = src
+            .split("public function focus-primary()")
+            .nth(1)
+            .expect("TrialForm focus-primary");
+        assert!(
+            focus.contains("if (root.evaluate-enabled)"),
+            "focus-primary must not focus a disabled Evaluate"
+        );
+        assert!(
+            focus.contains("username-edit.focus-input()"),
+            "disabled-Evaluate paths focus the Username field"
+        );
+    }
+
     // ---------------- BulkEditTimeouts ------------------------------------
 
     #[test]

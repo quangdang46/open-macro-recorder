@@ -182,7 +182,7 @@ export component TrialForm inherits DialogWindow {
             text: "Username:";
             color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         }
-        DlgEdit {
+        username-edit := DlgEdit {
             high-contrast: root.chrome-high-contrast;
             hc-face: root.chrome-client-hc-face;
             hc-face-text: root.chrome-client-hc-face-text;
@@ -244,9 +244,20 @@ export component TrialForm inherits DialogWindow {
     }
     } // dlg-keys
 
-    /// TrialForm `ActiveControl` = btnEvaluate (TabIndex 0).
+    /// TrialForm `ActiveControl` = btnEvaluate (TabIndex 0) — but
+    /// only while it can take focus. The Register path
+    /// (`DisableEvaluateBtn()`) and the expired captions disable
+    /// Evaluate; focusing a disabled button (with
+    /// `field-focus-claimed` suppressing the scope's own grab) left
+    /// the dialog with no keyboard focus at all, so typing the
+    /// username/serial needed a click or Tab first. Fall back to
+    /// the Username field — the first thing those paths ask for.
     public function focus-primary() {
         dlg-keys.field-focus-claimed = true;
-        btn-evaluate.focus-control();
+        if (root.evaluate-enabled) {
+            btn-evaluate.focus-control();
+        } else {
+            username-edit.focus-input();
+        }
     }
 }
