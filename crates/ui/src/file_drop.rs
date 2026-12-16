@@ -83,7 +83,23 @@ fn reject_reason(path: &Path) -> Option<String> {
             path.display()
         ));
     }
-    None
+    // A `.mcr` that vanished between the OS event and the tick (or a
+    // broken symlink / unreadable parent) must not claim the single
+    // "open" slot and block a later, real macro in the same batch —
+    // name it and let planning continue. Non-regular files (FIFO,
+    // device, socket) are rejected for the same reason and because
+    // reading one could block the UI thread indefinitely.
+    match path.metadata() {
+        Ok(md) if md.is_file() => None,
+        Ok(_) => Some(format!(
+            "{} is not a regular file and was not opened.",
+            path.display()
+        )),
+        Err(_) => Some(format!(
+            "{} could not be found and was not opened.",
+            path.display()
+        )),
+    }
 }
 
 /// Main-window drop plan: open the FIRST openable `.mcr`; every other
@@ -417,6 +433,48 @@ mod tests {
         assert_eq!(plan.open, None);
         assert_eq!(plan.notices.len(), 2);
         assert_eq!(plan_main_drop(&[]), MainDropPlan::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn main_drop_missing_mcr_does_not_block_a_later_real_one() {
+        // Deleted between the OS event and the tick drain: the
+        // missing macro is named and the next one still opens,
+        // instead of the missing path claiming the open slot.
+        let dir = temp_dir("main-missing");
+        let missing = dir.join("gone.mcr");
+        let real = dir.join("real.mcr");
+        fs::write(&real, "COMMENT : x\n").unwrap();
+        let plan = plan_main_drop(&[missing, real.clone()]);
+        assert_eq!(plan.open, Some(real));
+        assert_eq!(plan.notices.len(), 1, "{:?}", plan.notices);
+        assert!(
+            plan.notices[0].contains("could not be found"),
+            "{:?}",
+            plan.notices
+        );
+        // The launcher likewise never adds a path that is not there.
+        let plan = plan_launcher_drop(&[dir.join("gone.mcr")], &[]);
+        assert!(plan.add.is_empty());
+        assert_eq!(plan.notices.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn main_drop_rejects_non_regular_mcr() {
+        // A socket/FIFO named *.mcr must never reach the reader
+        // (reading a FIFO would block the UI thread).
+        let dir = temp_dir("main-socket");
+        let sock = dir.join("pipe.mcr");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let plan = plan_main_drop(&[sock]);
+        assert_eq!(plan.open, None);
+        assert!(
+            plan.notices[0].contains("not a regular file"),
+            "{:?}",
+            plan.notices
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

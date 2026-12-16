@@ -24,37 +24,128 @@
 //! Mac to verify (DOC-20); nothing here claims otherwise.
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
-use crate::file_drop::{new_drop_queue, DropQueue};
+/// One open-documents delivery: the local paths it resolved to, plus
+/// a notice for every entry that did not resolve (non-local URL,
+/// non-UTF-8 name, unresolvable alias). Skipped entries must reach
+/// the user as notices — silently dropping them would read as the
+/// double-click doing nothing.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct OpenDocumentsBatch {
+    pub paths: Vec<PathBuf>,
+    pub skipped: Vec<String>,
+}
 
-/// Batches of paths delivered by the OS "open documents" event,
-/// oldest first. One batch per Apple Event, in event order.
-fn queue() -> &'static DropQueue {
-    static QUEUE: OnceLock<DropQueue> = OnceLock::new();
-    QUEUE.get_or_init(new_drop_queue)
+impl OpenDocumentsBatch {
+    fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.skipped.is_empty()
+    }
+}
+
+/// Bound the queue so repeated Apple Events arriving while a modal
+/// dialog (or the startup Trial gate) defers draining cannot grow
+/// it without limit. Excess batches merge into the last queued one
+/// (order preserved; the drop planner opens the first macro and
+/// names the rest), and paths past the total cap become one
+/// counted notice instead of vanishing.
+const MAX_QUEUED_BATCHES: usize = 16;
+const MAX_QUEUED_PATHS: usize = 256;
+
+/// Batches delivered by the OS "open documents" event, oldest first.
+/// One batch per Apple Event, in event order.
+fn queue() -> &'static Mutex<Vec<OpenDocumentsBatch>> {
+    static QUEUE: OnceLock<Mutex<Vec<OpenDocumentsBatch>>> = OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Append `batch` to `queue` under the caps above. Pure so the
+/// bounding/coalescing rules are unit-testable without the global.
+fn push_batch(queue: &mut Vec<OpenDocumentsBatch>, mut batch: OpenDocumentsBatch) {
+    if batch.is_empty() {
+        return;
+    }
+    let queued_paths: usize = queue.iter().map(|b| b.paths.len()).sum();
+    let room = MAX_QUEUED_PATHS.saturating_sub(queued_paths);
+    if batch.paths.len() > room {
+        let overflow = batch.paths.len() - room;
+        batch.paths.truncate(room);
+        batch
+            .skipped
+            .push(format!("…and {overflow} more document(s) were not opened."));
+    }
+    if queue.len() >= MAX_QUEUED_BATCHES {
+        if let Some(last) = queue.last_mut() {
+            last.paths.extend(batch.paths);
+            last.skipped.extend(batch.skipped);
+            return;
+        }
+    }
+    queue.push(batch);
 }
 
 /// Queue one open-documents batch. Empty batches are dropped so the
 /// tick never plans a no-op open.
-pub fn queue_open_documents(paths: Vec<PathBuf>) {
-    if paths.is_empty() {
-        return;
-    }
+pub fn queue_open_documents(batch: OpenDocumentsBatch) {
     let mut q = queue().lock().unwrap_or_else(|e| e.into_inner());
-    q.push(paths);
+    push_batch(&mut q, batch);
 }
 
 /// True while an open-documents batch is waiting. The shell tick
 /// peeks before draining so a batch arriving under a modal dialog
 /// stays queued (and is retried next tick) instead of being refused.
+/// The startup Welcome dialog also checks this: a Finder open is
+/// already on its way, so Welcome (and its Record/recent choices,
+/// which would race the queued open) must not appear.
 pub fn has_pending_open_documents() -> bool {
     !queue().lock().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
 
 /// Take every queued open-documents batch (oldest first).
-pub fn drain_open_documents() -> Vec<Vec<PathBuf>> {
-    crate::file_drop::drain_drops(queue())
+pub fn drain_open_documents() -> Vec<OpenDocumentsBatch> {
+    let mut q = queue().lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *q)
+}
+
+/// Whether the shell tick may drain queued batches now. A Finder
+/// open is deferred — never refused — while a counted modal dialog
+/// (startup Trial gate, edit dialog), the Welcome dialog (which is
+/// owner-modal at the OS level but not part of the counted modal
+/// set), or playback/recording is live: opening behind Welcome
+/// would let its Record/recent choices overwrite the file the user
+/// just double-clicked, and a dirty-gate prompt under its sheet
+/// could be unreachable.
+pub fn should_drain_open_documents(
+    modal_dialog_blocks: bool,
+    welcome_open: bool,
+    transport_live: bool,
+) -> bool {
+    !modal_dialog_blocks && !welcome_open && !transport_live
+}
+
+/// Classify the URL strings extracted from one open-documents
+/// event. `None` is an entry that did not resolve to a URL at all
+/// (broken alias, non-file descriptor); a URL that is not a local
+/// file path is likewise skipped — both with a notice naming what
+/// was not opened, in event order.
+pub fn classify_open_document_urls(urls: &[Option<String>]) -> OpenDocumentsBatch {
+    let mut batch = OpenDocumentsBatch::default();
+    for url in urls {
+        match url {
+            Some(url) => match file_url_to_path(url) {
+                Some(path) => batch.paths.push(path),
+                None => batch
+                    .skipped
+                    .push(format!("{url} could not be opened as a local file.")),
+            },
+            None => batch.skipped.push(
+                "A document sent by the Finder could not be resolved to a local file \
+                 and was not opened."
+                    .to_string(),
+            ),
+        }
+    }
+    batch
 }
 
 /// Convert a `file:` URL string (as `NSURL.absoluteString` spells it)
@@ -64,12 +155,20 @@ pub fn drain_open_documents() -> Vec<Vec<PathBuf>> {
 /// or an embedded NUL — yields `None` so the caller can skip that
 /// entry instead of opening a mangled path.
 pub fn file_url_to_path(url: &str) -> Option<PathBuf> {
-    let rest = url.strip_prefix("file://")?;
+    // URL schemes and host names are case-insensitive; `NSURL`
+    // normally lower-cases both, but do not depend on it.
+    let rest = url.get(7..).filter(|_| {
+        url.get(..7)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
+    })?;
     // `file:///path` and `file://localhost/path` are the local forms
     // LaunchServices produces; `file://host/path` names another
     // machine and must not be opened as a local path.
-    let path = if let Some(p) = rest.strip_prefix("localhost/") {
-        format!("/{p}")
+    let path = if rest
+        .get(..10)
+        .is_some_and(|host| host.eq_ignore_ascii_case("localhost/"))
+    {
+        format!("/{}", &rest[10..])
     } else if rest.starts_with('/') {
         rest.to_string()
     } else {
@@ -146,47 +245,57 @@ mod macos {
                 // A panic unwinding into AppKit would abort the
                 // process; the worst case here is a dropped open.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let paths = paths_from_event(event);
-                    super::queue_open_documents(paths);
+                    let batch = batch_from_event(event);
+                    super::queue_open_documents(batch);
                 }));
             }
         }
     );
 
-    /// Extract the file paths from a `kAEOpenDocuments` descriptor:
-    /// the direct object is a list of file-URL (or alias) descriptors.
-    /// Entries that do not resolve to a local file URL are skipped;
-    /// the drop planner downstream names anything it does not open.
-    fn paths_from_event(event: &NSAppleEventDescriptor) -> Vec<std::path::PathBuf> {
+    /// Extract the batch from a `kAEOpenDocuments` descriptor: the
+    /// direct object is a list of file-URL (or alias) descriptors.
+    /// Entries that do not resolve to a local file URL become
+    /// skipped notices (see `classify_open_document_urls`) instead
+    /// of vanishing — the drop planner downstream only names paths
+    /// it actually receives.
+    fn batch_from_event(event: &NSAppleEventDescriptor) -> super::OpenDocumentsBatch {
         let Some(direct) = event.paramDescriptorForKeyword(KEY_DIRECT_OBJECT) else {
-            return Vec::new();
+            return super::OpenDocumentsBatch::default();
         };
         // A single document may arrive as a bare descriptor rather
-        // than a one-item list.
-        let items: Vec<Retained<NSAppleEventDescriptor>> = if direct.numberOfItems() > 0 {
-            (1..=direct.numberOfItems())
-                .filter_map(|index| direct.descriptorAtIndex(index))
+        // than a one-item list. A list entry that cannot even be
+        // read back counts as one unresolved document.
+        let count = direct.numberOfItems();
+        let urls: Vec<Option<String>> = if count > 0 {
+            (1..=count)
+                .map(|index| {
+                    direct
+                        .descriptorAtIndex(index)
+                        .and_then(|item| item.fileURLValue())
+                        .and_then(|url| url.absoluteString())
+                        .map(|text| text.to_string())
+                })
                 .collect()
         } else {
-            vec![direct]
+            vec![direct
+                .fileURLValue()
+                .and_then(|url| url.absoluteString())
+                .map(|text| text.to_string())]
         };
-        items
-            .iter()
-            .filter_map(|item| item.fileURLValue())
-            .filter_map(|url| url.absoluteString())
-            .filter_map(|text| super::file_url_to_path(&text.to_string()))
-            .collect()
+        super::classify_open_document_urls(&urls)
     }
 
     pub fn install() {
+        // Apple Events are delivered on the main thread; startup
+        // calls this from there. If somehow not, skip WITHOUT
+        // consuming the Once, so a later call from the main thread
+        // can still register — a consumed Once would drop every
+        // Finder open for the life of the process.
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
         static INSTALL: Once = Once::new();
         INSTALL.call_once(|| {
-            // Apple Events are delivered on the main thread; startup
-            // calls this from there. If somehow not, skip rather
-            // than register a handler AppKit cannot call safely.
-            let Some(mtm) = MainThreadMarker::new() else {
-                return;
-            };
             // The handler must outlive the process: NSAppleEventManager
             // does not retain it. Leak one instance deliberately —
             // it is a few dozen bytes with no Drop, registered once.
@@ -236,6 +345,92 @@ mod tests {
             file_url_to_path("file:///tmp/100%25.mcr"),
             Some(PathBuf::from("/tmp/100%.mcr"))
         );
+    }
+
+    #[test]
+    fn file_url_scheme_and_localhost_are_case_insensitive() {
+        assert_eq!(
+            file_url_to_path("FILE://LOCALHOST/Users/a/macro.mcr"),
+            Some(PathBuf::from("/Users/a/macro.mcr"))
+        );
+        assert_eq!(
+            file_url_to_path("File:///Users/a/macro.mcr"),
+            Some(PathBuf::from("/Users/a/macro.mcr"))
+        );
+        // A host that merely starts with "localhost" is not local.
+        assert_eq!(file_url_to_path("file://localhost.evil/x.mcr"), None);
+    }
+
+    #[test]
+    fn classify_names_every_unresolved_entry() {
+        let batch = classify_open_document_urls(&[
+            Some("file:///tmp/a.mcr".to_string()),
+            Some("file://otherhost/share/b.mcr".to_string()),
+            None,
+            Some("file:///tmp/invalid%ff.mcr".to_string()),
+        ]);
+        assert_eq!(batch.paths, vec![PathBuf::from("/tmp/a.mcr")]);
+        assert_eq!(batch.skipped.len(), 3, "{:?}", batch.skipped);
+        assert!(
+            batch.skipped[0].contains("otherhost"),
+            "{:?}",
+            batch.skipped
+        );
+        assert!(batch.skipped[1].contains("could not be resolved"));
+        assert!(
+            batch.skipped[2].contains("invalid%ff"),
+            "{:?}",
+            batch.skipped
+        );
+    }
+
+    #[test]
+    fn drain_is_deferred_by_modal_welcome_or_transport() {
+        assert!(should_drain_open_documents(false, false, false));
+        assert!(!should_drain_open_documents(true, false, false));
+        // Welcome is not in the counted modal set — it must defer
+        // on its own or the Finder file opens behind it.
+        assert!(!should_drain_open_documents(false, true, false));
+        assert!(!should_drain_open_documents(false, false, true));
+    }
+
+    #[test]
+    fn queue_caps_merge_batches_and_count_overflow_paths() {
+        let mut queue = Vec::new();
+        for i in 0..MAX_QUEUED_BATCHES + 2 {
+            push_batch(
+                &mut queue,
+                OpenDocumentsBatch {
+                    paths: vec![PathBuf::from(format!("/tmp/{i}.mcr"))],
+                    skipped: Vec::new(),
+                },
+            );
+        }
+        assert_eq!(queue.len(), MAX_QUEUED_BATCHES);
+        // The two excess batches merged into the last, in order.
+        let last = queue.last().unwrap();
+        assert_eq!(last.paths.len(), 3);
+        assert_eq!(last.paths[2], PathBuf::from("/tmp/17.mcr"));
+
+        let mut queue = Vec::new();
+        push_batch(
+            &mut queue,
+            OpenDocumentsBatch {
+                paths: (0..MAX_QUEUED_PATHS + 3)
+                    .map(|i| PathBuf::from(format!("/tmp/{i}.mcr")))
+                    .collect(),
+                skipped: Vec::new(),
+            },
+        );
+        assert_eq!(queue[0].paths.len(), MAX_QUEUED_PATHS);
+        assert!(
+            queue[0].skipped[0].contains("3 more"),
+            "{:?}",
+            queue[0].skipped
+        );
+        // Empty batches never queue.
+        push_batch(&mut queue, OpenDocumentsBatch::default());
+        assert_eq!(queue.len(), 1);
     }
 
     #[test]

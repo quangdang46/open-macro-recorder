@@ -3978,6 +3978,13 @@ fn finish_welcome(ctx: &ShellCtx, form: &WelcomeForm) {
 pub fn maybe_show_welcome(ctx: &ShellCtx) {
     // `MainForm_Shown`: `!DisableStartupScreen && listCommands.Items
     // .IsListEmpty()` — a `.mcr` loaded at startup suppresses Welcome.
+    // A Finder open-documents batch already queued (double-clicked
+    // while the Trial gate was up) suppresses it too: the collection
+    // is only empty because that file has not drained yet, and
+    // Welcome's Record/recent choices would race the queued open.
+    if crate::open_documents::has_pending_open_documents() {
+        return;
+    }
     {
         let state = ctx.state.borrow();
         if state.settings().disable_startup_screen || !state.collection().is_empty() {
