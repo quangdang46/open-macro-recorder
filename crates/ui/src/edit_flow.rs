@@ -3106,6 +3106,35 @@ impl AppState {
         }
     }
 
+    /// Open a path picked from the recent list (File menu / Welcome).
+    /// Unlike the programmatic `open_file` callers (argv, second-instance
+    /// forward, file-watch), a user pick whose file was deleted or moved
+    /// must not be a silent dead click: prune the stale entry (persisted)
+    /// so it stops occupying one of the five slots, and let the caller
+    /// surface `NotFound` as an error. Only a genuinely missing file
+    /// prunes — a directory or permission error keeps the entry (the
+    /// file may come back, e.g. an unmounted drive). Deliberate
+    /// divergence from the specified silent `File.Exists` no-op.
+    pub fn open_recent_file(&mut self, path: &str) -> FileOutcome {
+        let outcome = self.open_file(path);
+        if matches!(outcome, FileOutcome::NotFound)
+            && matches!(
+                std::fs::metadata(resolve_path(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        {
+            self.recent_files.retain(|f| f != path);
+            if self.persist_recent {
+                if let Err(e) = settings_store::save_recent_files(&self.recent_files) {
+                    openrecorder_engine::err_line!(
+                        "openrecorder: cannot persist recent files: {e}"
+                    );
+                }
+            }
+        }
+        outcome
+    }
+
     /// "Clear recent items" — wipes RecentFile1..5 (the whole list).
     pub fn clear_recent_files(&mut self) {
         self.recent_files.clear();
@@ -3736,18 +3765,24 @@ impl AppState {
         }
         // `file.open-recent:<path>` carries its payload in the id.
         if let Some(path) = action.strip_prefix("file.open-recent:") {
-            return match self.open_file(path) {
+            return match self.open_recent_file(path) {
                 FileOutcome::Loaded { .. } => MenuOutcome::Handled,
                 // `LoadFile` lets read/parse exceptions escape as an
                 // unhandled crash; this implementation surfaces the same error
-                // dialog the file-open path uses.
+                // dialog the file-open path uses. A missing file (deleted/
+                // moved since it was recorded) is reported too — and its
+                // stale entry pruned by `open_recent_file` — instead of
+                // the specified silent no-op dead click.
                 FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                     MenuOutcome::FileOpenFailed {
                         path: path.to_string(),
                         error: e,
                     }
                 }
-                FileOutcome::NotFound => MenuOutcome::Handled,
+                FileOutcome::NotFound => MenuOutcome::FileOpenFailed {
+                    path: path.to_string(),
+                    error: "File not found. It may have been moved or deleted.".to_string(),
+                },
             };
         }
         match action {
@@ -5571,6 +5606,22 @@ mod tests {
         assert_eq!(state.recent_files(), &["c", "b", "a"]);
         state.clear_recent_files();
         assert!(state.recent_files().is_empty());
+    }
+
+    #[test]
+    fn open_recent_missing_file_notifies_and_prunes_entry() {
+        let mut state = AppState::new();
+        state.record_recent("/nonexistent/dir/gone.mcr");
+        state.record_recent("/nonexistent/dir/other.mcr");
+        // Picking a recent entry whose file was deleted/moved must not
+        // be a silent dead click: surface the failure and drop the
+        // stale entry so it stops occupying one of the five slots.
+        let outcome = state.menu_action("file.open-recent:/nonexistent/dir/gone.mcr");
+        assert!(
+            matches!(outcome, MenuOutcome::FileOpenFailed { .. }),
+            "missing recent file must notify, got {outcome:?}"
+        );
+        assert_eq!(state.recent_files(), &["/nonexistent/dir/other.mcr"]);
     }
 
     // ---------- play ----------
