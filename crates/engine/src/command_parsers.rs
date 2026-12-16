@@ -42,6 +42,14 @@ fn fields<'a>(matched: MatchedLine<'a>) -> Result<(&'a str, Vec<&'a str>), Strin
     }
 }
 
+/// Tail of a single-text-field line (`fields[1..]`) re-joined with the
+/// `" : "` separator the line was split on, so authored text containing
+/// the separator round-trips. Missing tail keeps the `array[1]` error.
+fn joined_tail(fields: &[&str]) -> Result<String, String> {
+    field(fields, 1)?;
+    Ok(fields[1..].join(" : "))
+}
+
 /// `KeyboardCommand.GetCodeByKey`: `key.IndexOf("KeyCode") > -1` →
 /// `int.Parse(key.Substring(7))` — contains-check anywhere, unconditional
 /// 7-char skip, `int.Parse` allows surrounding whitespace and throws on
@@ -293,11 +301,19 @@ impl CommandParser for InputParser {
                 "TYPE TEXT" => mcr::shared_command(TypeTextCommand {
                     text: crate::unescape_text(field(&fields, 1)?),
                 }),
+                // `TYPE DATE : <format>` / `TYPE ENVIRONMENT : <name>`
+                // are single-text-field commands whose `to_line` emits
+                // the text raw, so a format like `HH : mm` (or a Unix
+                // env name containing the separator) split into extra
+                // fields and everything past `fields[1]` was silently
+                // dropped on reload. Re-join the tail: files without
+                // the separator parse exactly as before, and authored
+                // text now round-trips instead of truncating.
                 "TYPE DATE" => mcr::shared_command(TypeDateCommand {
-                    format_string: field(&fields, 1)?.to_string(),
+                    format_string: joined_tail(&fields)?,
                 }),
                 "TYPE ENVIRONMENT" => mcr::shared_command(TypeEnvironmentCommand {
-                    var_name: field(&fields, 1)?.to_string(),
+                    var_name: joined_tail(&fields)?,
                 }),
                 // `SET CLIPBOARD : <text> : <promptFlag> : <promptText>` —
                 // parse runs the FULL `Unescape` chain (`{#crlf#}` ->
@@ -714,5 +730,30 @@ mod tests {
         // U+212A KELVIN SIGN compares equal to 'K' — the contains hits
         // and Substring(7) lands exactly on the digit.
         assert_eq!(key_code_strict("\u{212A}eyCode5"), Ok(5));
+    }
+
+    #[test]
+    fn type_date_and_environment_separator_text_round_trips() {
+        // Single-text-field commands emit their text raw in `to_line`,
+        // so authored text containing the `" : "` field separator
+        // (a `HH : mm` date format, a Unix env name with the
+        // separator) must survive save/reload instead of truncating
+        // at `fields[1]`. Plain lines parse exactly as before.
+        let round_trip = |line: &str| -> String {
+            let cmds =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        };
+        for line in [
+            "TYPE DATE : HH : mm : ss",
+            "TYPE DATE : yyyy-MM-dd",
+            "TYPE ENVIRONMENT : MY : VAR",
+            "TYPE ENVIRONMENT : PATH",
+            "TYPE ENVIRONMENT : ",
+        ] {
+            assert_eq!(round_trip(line), line, "`{line}`");
+        }
     }
 }
