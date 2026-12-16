@@ -7,26 +7,20 @@ members = [
     "crates/ui-edit34-widgets",
     "crates/ui-main-widgets",
     "crates/ui-misc-widgets",
-    "crates/spike",
-    "crates/spike-screen",
     "crates/app",
 ]
 # The spike crates are experiments, not shipped product. They pull in
 # Slint's renderer-skia, whose skia-bindings build script needs a
 # prebuilt skia download (404 for x86_64-pc-windows-gnu) or a full VC
-# installation — so a plain `cargo check --all-targets` cross-check
-# fails in their build script even though every product
-# crate compiles clean. Keep them as members (build on demand with
-# `-p openrecorder-spike` / `-p openrecorder-spike-screen`) but out of
-# the default set so workspace builds/checks cover the product only.
-default-members = [
-    "crates/engine",
-    "crates/ui",
-    "crates/ui-edit-widgets",
-    "crates/ui-edit34-widgets",
-    "crates/ui-main-widgets",
-    "crates/ui-misc-widgets",
-    "crates/app",
+# installation — so any workspace-wide cross-check that includes them
+# fails in their build script even though every product crate compiles
+# clean. They are therefore excluded from the workspace entirely (each
+# carries its own [workspace] table); build them on demand via
+# `cargo build --manifest-path crates/spike/Cargo.toml` (likewise
+# crates/spike-screen). Workspace builds/checks cover the product only.
+exclude = [
+    "crates/spike",
+    "crates/spike-screen",
 ]
 
 [workspace.package]
