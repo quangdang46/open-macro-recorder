@@ -3977,9 +3977,7 @@ mod tests {
         let m = entry(Frequency::OneTime);
         let cmd = cron_command(&m, "/usr/local/bin/openrecorder", "x");
         assert!(
-            cmd.contains(
-                "[ \"$now\" -ge 209906101430 ] && [ \"$now\" -le 209906111430 ]"
-            ),
+            cmd.contains("[ \"$now\" -ge 209906101430 ] && [ \"$now\" -le 209906111430 ]"),
             "{cmd}"
         );
         assert!(cmd.contains("elif [ \"$now\" -gt 209906111430 ]"), "{cmd}");
@@ -4050,10 +4048,7 @@ mod tests {
         // Missed by two days (the annual-invocation shape): delete
         // the block, do NOT run the macro, keep unrelated lines.
         let text = fire(now - Duration::days(2));
-        assert!(
-            !ran_file.exists(),
-            "macro must not run a year late: {text}"
-        );
+        assert!(!ran_file.exists(), "macro must not run a year late: {text}");
         assert!(!text.contains("openrecorder-begin"), "{text}");
         assert!(text.contains("# unrelated"), "{text}");
 
@@ -4572,6 +4567,79 @@ mod tests {
         assert_eq!(rec.calls().len(), 1, "past-window pick must heal");
         store.apply_all(&env);
         assert_eq!(rec.calls().len(), 1, "heal must happen once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Combined pin for the startup heal's selectivity: in ONE
+    /// `apply_all`, an already-missed OneTime block is removed (and
+    /// tombstoned) while a future OneTime and a long-running
+    /// recurring entry — both with current markers — are left
+    /// completely untouched: no delete, no re-install, markers
+    /// unchanged. The recurring entry's first run being long past is
+    /// normal and must never be mistaken for an expired OneTime.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_linux_heal_touches_only_the_missed_onetime() {
+        let dir = tmpdir("onetime_heal_selective_linux");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str| {
+            let p = dir.join(name);
+            fs::write(&p, "DELAY : 1\n").unwrap();
+            p.to_string_lossy().into_owned()
+        };
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        let mut missed = entry(Frequency::OneTime);
+        missed.file = make("missed.mcr");
+        missed.first_run = "2020-01-01T00:00:00".into();
+        store.record_cron_marker(&missed, &env, None); // legacy block
+
+        let mut future = entry(Frequency::OneTime); // pick 2099-06-10 14:30
+        future.file = make("future.mcr");
+        let future_boundary = NaiveDate::from_ymd_opt(2099, 6, 10)
+            .unwrap()
+            .and_hms_opt(14, 30, 0)
+            .unwrap();
+        store.record_cron_marker(&future, &env, Some(future_boundary));
+
+        let mut daily = entry(Frequency::Daily);
+        daily.file = make("daily.mcr");
+        daily.first_run = "2020-01-01T00:00:00".into(); // long-running
+        store.record_cron_marker(&daily, &env, None);
+
+        store.all = vec![missed.clone(), future.clone(), daily.clone()];
+        store.apply_all(&env);
+
+        let calls = rec.calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "only the missed block is touched: {calls:?}"
+        );
+        assert_eq!(calls[0].1, cron_remove_script(&missed));
+
+        let markers = store.load_applied_markers();
+        assert!(
+            markers[&task_name(&missed)].contains("onetime-expired:202001011430"),
+            "missed entry tombstoned: {markers:?}"
+        );
+        assert!(
+            markers[&task_name(&future)].contains("onetime-boundary:209906101430"),
+            "future OneTime marker kept: {markers:?}"
+        );
+        assert!(
+            !markers[&task_name(&daily)].contains("onetime-"),
+            "recurring marker kept bare: {markers:?}"
+        );
+
+        // Later starts: still nothing — no re-delete, no re-arm, and
+        // the future/recurring registrations stay as they are.
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 1, "heal stays selective and one-shot");
         let _ = fs::remove_dir_all(&dir);
     }
 
