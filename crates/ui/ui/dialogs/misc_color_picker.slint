@@ -154,6 +154,10 @@ export component ColorPickerForm inherits DialogWindow {
         y: 29px;
         width: 260px;
         height: 60px;
+        accessible-role: text;
+        accessible-label: "Color under mouse";
+        accessible-value: "X " + root.cursor-x + ", Y " + root.cursor-y;
+        accessible-description: "Press F2 when done";
         background: root.sampled-color;
         border-width: 1px;
         border-color: root.chrome-high-contrast ? root.chrome-client-hc-border : #7f7f7f;

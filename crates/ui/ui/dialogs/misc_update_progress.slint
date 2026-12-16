@@ -67,6 +67,8 @@ export component UpdateProgressForm inherits DialogWindow {
     Text {
         x: 73px;
         y: 41px;
+        accessible-role: progress-indicator;
+        accessible-label: root.status-text;
         text: root.status-text;
         color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }

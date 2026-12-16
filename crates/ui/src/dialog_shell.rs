@@ -7124,6 +7124,78 @@ mod tests {
         );
     }
 
+    /// Welcome/Settings/misc accessible audit (residual of the
+    /// main-surface batch): the Welcome Record button and recent
+    /// list are custom Rectangle/TouchArea controls (not
+    /// DlgButton/ListBox widgets), the Settings tab strip had no
+    /// tab semantics, GroupBoxPanel exposed no group name, and the
+    /// color-picker / update-progress / region-overlay readouts
+    /// were unnamed. A screen reader could neither name nor
+    /// operate any of them; actions mirror click semantics with
+    /// the same enabled guards.
+    #[test]
+    fn welcome_settings_and_misc_surfaces_carry_accessible_semantics() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap();
+
+        let welcome = read("ui/dialogs/misc_welcome.slint");
+        assert!(
+            welcome.contains("accessible-role: button;")
+                && welcome.contains("accessible-label: \"Record a new macro\";")
+                && welcome.contains("accessible-action-default => { root.record(); }"),
+            "Welcome Record button needs a named accessible action"
+        );
+        assert!(
+            welcome.contains("accessible-role: list;")
+                && welcome.contains("accessible-label: \"Recent macros\";")
+                && welcome.contains("accessible-role: list-item;")
+                && welcome.contains("accessible-item-selected: i == root.sel-index;")
+                && welcome.contains("accessible-enabled: root.has-recent;")
+                && welcome.contains("if (root.has-recent) { root.recent-picked(item); }"),
+            "Welcome recent list needs list/list-item semantics guarded by has-recent"
+        );
+
+        let settings = read("ui/dialogs/misc_settings.slint");
+        assert!(
+            settings.contains("accessible-role: tab-list;")
+                && settings.contains("accessible-role: tab;")
+                && settings.contains("accessible-label: root.title;")
+                && settings.contains("accessible-item-selected: root.selected;")
+                && settings.contains("accessible-action-default => { root.activate(); }")
+                && settings.matches("tab-index:").count() == 5,
+            "Settings tab strip needs tab-list/tab semantics with index + selected state"
+        );
+
+        let base = read("ui/edit_dialog_base.slint");
+        assert!(
+            base.contains("accessible-role: groupbox;")
+                && base.contains("accessible-label: root.title;"),
+            "GroupBoxPanel must expose its caption as the group name"
+        );
+
+        let color = read("ui/dialogs/misc_color_picker.slint");
+        assert!(
+            color.contains("accessible-label: \"Color under mouse\";")
+                && color.contains("accessible-description: \"Press F2 when done\";"),
+            "color picker readout needs a name and the F2 instruction"
+        );
+
+        let progress = read("ui/dialogs/misc_update_progress.slint");
+        assert!(
+            progress.contains("accessible-role: progress-indicator;")
+                && progress.contains("accessible-label: root.status-text;"),
+            "update status needs a progress-indicator role"
+        );
+
+        let overlay = read("ui/dialogs/misc_image_overlay.slint");
+        assert!(
+            overlay.contains(
+                "accessible-description: \"Drag to select a region. Press Escape to cancel.\";"
+            ),
+            "region overlay must announce the Escape cancel path"
+        );
+    }
+
     /// Menu checkable audit (residual of the main-surface batch):
     /// toggle rows exposed `accessible-checkable` only while checked,
     /// because the menu model could not distinguish a toggle row from
