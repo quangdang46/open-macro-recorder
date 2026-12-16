@@ -21393,7 +21393,7 @@ fn search_bitmap_masked(
     }
     let mut probe_pos: Vec<(usize, usize)> = Vec::new();
     let mut probes: Vec<(usize, [u8; 3])> = Vec::new();
-    let mut add_probe = |x: usize,
+    let add_probe = |x: usize,
                          y: usize,
                          probe_pos: &mut Vec<(usize, usize)>,
                          probes: &mut Vec<(usize, [u8; 3])>| {

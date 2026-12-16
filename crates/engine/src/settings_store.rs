@@ -2824,7 +2824,7 @@ pub fn load_recent_files_from(path: &Path) -> Vec<String> {
     // entire list (`unwrap_or_default` -> empty). Keep the string
     // elements instead — the same blast-radius fix as
     // `parse_settings_lenient` (w10-settings-lenient-siblings-ftx).
-    let mut files: Vec<String> = parse_store_value(&text)
+    let files: Vec<String> = parse_store_value(&text)
         .and_then(|v| v.as_array().cloned())
         .map(|arr| {
             arr.into_iter()
