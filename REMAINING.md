@@ -95,8 +95,11 @@ evidence from the named platform before it is marked done.
   shipped (`packaging/linux/` .desktop + mime package,
   `scripts/package-linux.sh` staging tree + tarball;
   `test_package_linux.py` passes 2026-12-16, real GNOME/KDE check
-  above). Windows manifest is embedded; only a Windows installer
-  is still open.
+  above). Windows manifest is embedded and a per-user NSIS
+  installer shipped 2026-12-16 (`packaging/windows/installer.nsi`,
+  `scripts/package-windows.sh --installer`; assembly test passes
+  on this VM, real-Windows install/upgrade/uninstall and code
+  signing still outstanding above).
 - **Screen search:** offset-monitor dead zones are masked to real
   monitor rects since 2026-12-16 (FIND PIXEL/IMAGE and IF PIXEL no
   longer match phantom black pixels between monitors; backends that
@@ -163,11 +166,14 @@ evidence from the named platform before it is marked done.
   rename-denied saves fall back to in-place writes, hard-linked
   JSON stores write in place, atomic writers refuse non-regular
   destinations, and hard-linked compile output is rejected (Unix
-  inode + Windows volume/file-index identity, real NTFS run
-  pending). Remaining: orphan tmp in arbitrary user directories is
-  not swept, hard-linked compile output still breaks the link, and
-  the read-only-directory COPY fallback can still truncate in
-  place on ENOSPC (documented tradeoff).
+  inode + Windows volume/file-index identity, re-checked right
+  before rename since 2026-12-16, real NTFS run pending). The
+  in-place fallback (read-only directory, rename denied,
+  hard-linked store) writes growth first and rolls back from a
+  snapshot on mid-write failure since 2026-12-16 (test-pending);
+  crash mid-write and destinations over the snapshot cap can
+  still tear. Remaining: orphan tmp in arbitrary user
+  directories is not swept.
 - Launcher typed relative macro paths are stored absolute since
   2026-12-16; pre-existing relative entries that resolve under the
   current cwd are migrated on load, unresolvable ones keep their
