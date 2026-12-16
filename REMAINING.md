@@ -102,9 +102,9 @@ evidence from the named platform before it is marked done.
 - **Menus/popups:** Insert/IF submenu panels clamp and scroll inside
   the window, re-hovering the open menu title no longer collapses
   its submenu, and disabled context-menu rows cannot open submenus
-  (all 2026-12-16). The context-menu root panel still has no height
-  clamp/scroll; it fits at the current minimum window height but
-  would overflow if that minimum shrinks.
+  (all 2026-12-16). The context-menu root panel height clamp/scroll
+  was already in place (audited 2026-12-16, pin tests added,
+  test-pending); real-desktop scroll/hover check remains below.
 - **Find:** repeating the same Find query advances to the next match
   with wrap, and an empty query matches nothing, since 2026-12-16.
   There is no Replace feature (parity); the Find prompt does not
@@ -204,10 +204,12 @@ evidence from the named platform before it is marked done.
   machines now degrade to headless playback); further cuts need
   splitting the runner from the app lib or a rendering change, both
   maintainer decisions.
-- Smaller open items: MOVE WINDOW ±100000 clamp; settings minors
+- Smaller open items: MOVE WINDOW ±100000 clamp audited closed
+  2026-12-16 (already consistent across parse/playback/dialog/
+  backends; pin tests added, test-pending); settings minors
   closed 2026-12-16 (save-side sanitize, negative window origin,
-  compiled-EXE trailer hotkey sanitize; test-pending; launcher
-  hotkey `vk` garbage in the ui crate remains); `-0` sign
+  compiled-EXE trailer hotkey sanitize, launcher hotkey `vk`
+  garbage sanitized to unbound; test-pending); `-0` sign
   and >50-digit mantissa numeric edges; caption `":: "` ambiguity;
   FIND IMAGE adversarial near-match tiling cost; file-watch extra
   prompt on rescan churn; macOS/Linux/text-URL file drag-and-drop
