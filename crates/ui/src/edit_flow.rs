@@ -17,7 +17,7 @@
 //!   deletes the commands; undo of a delete re-parses and re-inserts them.
 //!   Undo/redo recompute `dirty` against the last saved/loaded content
 //!   (the C# asymmetry — undo-of-add never marking dirty — silently
-//!   dropped the prompt when undoing past a save).
+//!   dropped the prompt when undoing past a save; deliberate deviation).
 //! - Insert opens the per-type editor immediately: Cancel removes the row
 //!   and restores the previous dirty flag; OK selects the new row and logs
 //!   an `AddCommands` undo entry. Plain edit never logs undo.
@@ -750,8 +750,16 @@ pub struct AppState {
     /// marquee (selection-rectangle) drag from the empty client area:
     /// Ctrl-marquee unions against it and Escape restores it. Taken on
     /// the empty-area mouse-down, BEFORE the plain-click sentinel
-    /// clears the selection.
-    marquee_snapshot: Option<(Vec<usize>, Option<usize>, Option<usize>)>,
+    /// clears the selection. Rows are held by `Arc` identity, not
+    /// index: the document can be replaced under the drag (file-watch
+    /// reload, record merge via the global hotkey), and restoring
+    /// stale indices would select — and let Delete/Move act on —
+    /// innocent rows of the new document.
+    marquee_snapshot: Option<(
+        Vec<SharedCommand>,
+        Option<SharedCommand>,
+        Option<SharedCommand>,
+    )>,
     undo: UndoEngine,
     file_path: Option<String>,
     /// Whether the window title was explicitly set — C# starts at the
@@ -1146,7 +1154,11 @@ impl AppState {
         if mods & 2 != 0 {
             // Shift (and Ctrl+Shift — Shift wins over Ctrl, comctl32):
             // extend from the anchor through the target.
-            let anchor = self.selection_anchor.unwrap_or(target) as i64;
+            // Anchor can be gone while focus survives (insert-Cancel
+            // clears it, deleting the anchor row drops it): extend
+            // from the focused row like comctl32, not collapse onto
+            // the target.
+            let anchor = self.selection_anchor.or(self.current).unwrap_or(target) as i64;
             let (lo, hi) = (anchor.min(target as i64), anchor.max(target as i64));
             self.selection = (lo..=hi).map(|i| i as usize).collect();
             self.current = Some(target);
@@ -1196,7 +1208,7 @@ impl AppState {
         if mods & 2 != 0 {
             // Shift+Space: extend the range from the anchor through
             // the focused row (same semantics as Shift+arrow).
-            let anchor = self.selection_anchor.unwrap_or(cur) as i64;
+            let anchor = self.selection_anchor.or(self.current).unwrap_or(cur) as i64;
             let (lo, hi) = (anchor.min(cur as i64), anchor.max(cur as i64));
             self.selection = (lo..=hi).map(|i| i as usize).collect();
             return;
@@ -1458,7 +1470,7 @@ impl AppState {
     /// payload: prefer the logged index, else the first contiguous
     /// exact match; no match (rows edited/moved apart since) is a
     /// no-op like the shrunk-list case, never a wrong-row delete.
-    fn remove_payload_rows(&mut self, action: &UndoAction) {
+    fn remove_payload_rows(&mut self, action: &UndoAction) -> bool {
         // Identity first: the exact rows this action added/restored,
         // wherever they now sit and however they were edited since.
         // None resolving (document replaced under the entry) is a
@@ -1473,7 +1485,7 @@ impl AppState {
             indices.sort_unstable();
             indices.dedup();
             if indices.is_empty() {
-                return;
+                return false;
             }
             let removed: Vec<SharedCommand> = indices
                 .iter()
@@ -1483,7 +1495,7 @@ impl AppState {
             self.collection.remove_indices(&indices);
             self.remap_after_remove_indices(&indices);
             indent_redraw_from(&self.collection, indices[0]);
-            return;
+            return true;
         }
         let payload: Vec<&str> = action
             .commands_str
@@ -1492,7 +1504,7 @@ impl AppState {
             .collect();
         let count = payload.len();
         if count == 0 || count > self.collection.len() {
-            return;
+            return false;
         }
         let matches_at = |at: usize| {
             at + count <= self.collection.len()
@@ -1507,7 +1519,7 @@ impl AppState {
         } else if let Some(at) = (0..=self.collection.len() - count).find(|&at| matches_at(at)) {
             at
         } else {
-            return;
+            return false;
         };
         // `DeleteAt` removes the items, then
         // `RedrawListViewIndent(index)` — the stored indents
@@ -1519,6 +1531,7 @@ impl AppState {
         self.collection.remove_range(at, at + count);
         self.remap_after_remove(at, count);
         indent_redraw_from(&self.collection, at);
+        true
     }
 
     /// Port of `UndoEngine.Undo` + `MainForm.UndoBulkAdd`/`UndoDeleteAt`.
@@ -1530,9 +1543,17 @@ impl AppState {
         match action.kind {
             // Undo of an add = UndoDeleteAt: remove the added commands.
             // `DeleteAt` no-ops unless `length <= Items.Count - index`
-            // (a shrunk list is left untouched, not truncated).
+            // (a shrunk list is left untouched, not truncated). The
+            // specified does NOT mark dirty here, but after a save the
+            // removal makes the document differ from the file while
+            // `_dirty` stays clear — closing then discards the undo
+            // with no prompt. Mark dirty when rows actually left;
+            // `refresh_dirty_after_undo_redo` then recomputes the
+            // exact flag against the saved content.
             UndoActionKind::AddCommands => {
-                self.remove_payload_rows(&action);
+                if self.remove_payload_rows(&action) {
+                    self.dirty = true;
+                }
             }
             // Undo of a delete = UndoBulkAdd: re-parse + insert at index.
             UndoActionKind::DeleteCommands => {
@@ -1587,7 +1608,13 @@ impl AppState {
         };
         match action.kind {
             UndoActionKind::DeleteCommands => {
-                self.remove_payload_rows(&action);
+                // Same saved-state hazard as undo-of-add: delete ->
+                // undo -> save -> redo removes the restored rows from
+                // a clean document; without dirty the deletion is
+                // silently lost on close.
+                if self.remove_payload_rows(&action) {
+                    self.dirty = true;
+                }
             }
             UndoActionKind::AddCommands => {
                 let cmds = Self::deserialize_commands(&action.commands_str);
@@ -2178,7 +2205,9 @@ impl AppState {
             self.current = None;
             return;
         }
-        let anchor = self.selection_anchor.unwrap_or(index);
+        // Same anchor-gone-but-focused case as `navigate_key`:
+        // Shift+click ranges from the focused row.
+        let anchor = self.selection_anchor.or(self.current).unwrap_or(index);
         let (selection, new_anchor) = click_selection(
             &self.selection,
             index,
@@ -2224,7 +2253,16 @@ impl AppState {
             self.marquee_snapshot = None;
             return;
         }
-        self.marquee_snapshot = Some((self.selection.clone(), self.selection_anchor, self.current));
+        let rows: Vec<SharedCommand> = self
+            .selection
+            .iter()
+            .filter_map(|&i| self.collection.get(i).cloned())
+            .collect();
+        let anchor = self
+            .selection_anchor
+            .and_then(|i| self.collection.get(i).cloned());
+        let current = self.current.and_then(|i| self.collection.get(i).cloned());
+        self.marquee_snapshot = Some((rows, anchor, current));
     }
 
     /// Marquee rectangle now intersects rows `first..=last`
@@ -2237,16 +2275,27 @@ impl AppState {
         if self.pending_dialog_blocks() || self.transport_live {
             return;
         }
-        let Some((base, base_anchor, base_current)) = self.marquee_snapshot.clone() else {
+        let Some((base_rows, base_anchor, base_current)) = self.marquee_snapshot.clone() else {
             return;
         };
+        // Resolve the snapshot rows against the CURRENT document —
+        // rows that left it (reload/merge under the drag) drop out
+        // instead of resurrecting as stale indices.
+        let base: Vec<usize> = base_rows
+            .iter()
+            .filter_map(|cmd| self.collection.position_of(cmd))
+            .collect();
         self.selection = marquee_selection(&base, first, last, additive, self.collection.len());
         if first >= 0 && (first as usize) < self.collection.len() {
             self.current = Some(first as usize);
             self.selection_anchor = Some(first as usize);
         } else if additive {
-            self.current = base_current;
-            self.selection_anchor = base_anchor;
+            self.current = base_current
+                .as_ref()
+                .and_then(|cmd| self.collection.position_of(cmd));
+            self.selection_anchor = base_anchor
+                .as_ref()
+                .and_then(|cmd| self.collection.position_of(cmd));
         } else {
             self.current = None;
             self.selection_anchor = None;
@@ -2261,10 +2310,20 @@ impl AppState {
     /// Escape / pointer-cancel mid-marquee — restore the pre-drag
     /// selection state (comctl32 cancels the rectangle).
     pub fn on_marquee_cancelled(&mut self) {
-        if let Some((selection, anchor, current)) = self.marquee_snapshot.take() {
+        if let Some((rows, anchor, current)) = self.marquee_snapshot.take() {
+            let mut selection: Vec<usize> = rows
+                .iter()
+                .filter_map(|cmd| self.collection.position_of(cmd))
+                .collect();
+            selection.sort_unstable();
+            selection.dedup();
             self.selection = selection;
-            self.selection_anchor = anchor;
-            self.current = current;
+            self.selection_anchor = anchor
+                .as_ref()
+                .and_then(|cmd| self.collection.position_of(cmd));
+            self.current = current
+                .as_ref()
+                .and_then(|cmd| self.collection.position_of(cmd));
         }
     }
 
@@ -5720,6 +5779,85 @@ mod tests {
         assert!(state.dirty());
         assert!(state.redo());
         assert!(!state.dirty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_of_add_and_redo_of_delete_after_save_mark_dirty() {
+        // Saved-state data loss: insert -> save -> undo removes the
+        // saved row from a CLEAN document. `UndoDeleteAt` leaving
+        // `_dirty` clear meant closing discarded the undo with no
+        // "Changes are not saved!" prompt. Same mirrored hazard:
+        // delete -> undo -> save -> redo.
+        let dir = std::env::temp_dir().join(format!("orr-ef-ud-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mcr");
+        let path_str = path.to_str().unwrap().to_string();
+
+        let mut state = AppState::new();
+        let _ = state.insert_command("ELSE"); // non-editable: logged
+        state.save_file(&path_str).unwrap();
+        assert!(!state.dirty());
+        assert!(state.undo()); // removes the saved ELSE
+        assert!(state.collection().is_empty());
+        assert!(state.dirty(), "undo past the saved state must dirty");
+
+        // Redo re-adds, save again, then delete/undo/save/redo.
+        assert!(state.redo());
+        state.save_file(&path_str).unwrap();
+        assert!(!state.dirty());
+        state.set_selection(&[0]);
+        state.delete_selected(false);
+        assert!(state.undo()); // ELSE restored
+        state.save_file(&path_str).unwrap();
+        assert!(!state.dirty());
+        assert!(state.redo()); // deletes the saved ELSE again
+        assert!(state.collection().is_empty());
+        assert!(state.dirty(), "redo past the saved state must dirty");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shift_arrow_after_insert_cancel_extends_from_current() {
+        // Insert-Cancel clears the selection anchor but keeps
+        // focus/selection on the pre-insert row. Shift+Down must
+        // extend from that focused row, not collapse the selection
+        // onto the target row alone.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.on_selection_changed(1, false, false);
+        assert_eq!(state.selection(), &[1]);
+        let _ = state.insert_command("DelayCommand"); // pending row at 2
+        let _ = state.cancel_dialog();
+        assert_eq!(state.current_index(), Some(1));
+        assert_eq!(state.selection(), &[1]);
+        state.navigate_key(1, 2, 3.0, 0); // Shift+Down
+        assert_eq!(state.selection(), &[1, 2]);
+        assert_eq!(state.current_index(), Some(2));
+    }
+
+    #[test]
+    fn marquee_escape_after_document_replaced_restores_nothing_stale() {
+        // The document can be replaced under a marquee drag
+        // (file-watch reload / forwarded open are ungated). Escape
+        // must not restore the pre-drag selection indices into the
+        // new document — index 2 does not even exist there, and a
+        // later Delete/Move would act on an innocent row.
+        let dir = std::env::temp_dir().join(format!("orr-ef-mq-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("other.mcr");
+        fs::write(&other, "DELAY : 7\nDELAY : 8\n").unwrap();
+
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.on_selection_changed(2, false, false);
+        state.on_marquee_started();
+        state.on_selection_changed(usize::MAX, false, false); // sentinel
+        assert!(matches!(
+            state.open_file(other.to_str().unwrap()),
+            FileOutcome::Loaded { .. }
+        ));
+        state.on_marquee_cancelled();
+        assert!(state.selection().is_empty());
+        assert_eq!(state.current_index(), None);
         let _ = fs::remove_dir_all(&dir);
     }
 
