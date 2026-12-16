@@ -104,8 +104,10 @@ evidence from the named platform before it is marked done.
   rename-denied saves fall back to in-place writes, and hard-linked
   compile output is rejected (Unix inode + Windows volume/file-index
   identity since 2026-12-16, real NTFS run pending). Remaining:
-  orphan tmp in arbitrary user directories is not swept, hardlink
-  store/compile atomicity breaks the link,
+  orphan tmp in arbitrary user directories is not swept, hard-linked
+  compile output still breaks the link (hard-linked JSON stores write
+  in place since 2026-12-16; atomic writers refuse non-regular
+  destinations instead of destroying the node),
   and the read-only-directory COPY fallback can still truncate in
   place on ENOSPC (documented tradeoff).
 - Launcher typed relative macro paths are stored absolute since
