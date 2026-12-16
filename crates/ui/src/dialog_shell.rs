@@ -7453,6 +7453,52 @@ mod tests {
         );
     }
 
+    /// Launcher keyboard-only audit (residual of the main-surface
+    /// batch): the launcher has no menu bar, so its toolbar
+    /// (New/Delete/Play/Settings/Minimize), the click-to-sort
+    /// column headers and the double-click EditHotkeyForm were
+    /// mouse/accessible-action only — a keyboard-only user could
+    /// navigate and Space-toggle rows but never create, delete,
+    /// play, edit or sort. Toolbar buttons and sort headers must
+    /// be Tab stops (WinKeyScope, like DlgButton: Space/Enter
+    /// activate, focus rectangle, enabled guard), and the list
+    /// must bind Enter to edit and Delete to delete-request
+    /// (both already selection-based and empty-guarded in Rust).
+    #[test]
+    fn launcher_toolbar_and_list_are_keyboard_operable() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let launcher = std::fs::read_to_string(dir.join("ui/launcher_window.slint")).unwrap();
+        assert!(
+            launcher.contains("import { WinFocusRect, WinKeyScope }"),
+            "launcher must reuse the dialog keyboard-focus primitives"
+        );
+        // Toolbar button: Tab stop with Space/Enter activation.
+        assert!(
+            launcher.contains("kb-scope := WinKeyScope {")
+                && launcher.contains("enter-activates: true;")
+                && launcher.contains("space-pressed => { if (root.enabled) { root.clicked(); } }"),
+            "LauncherToolButton must be a keyboard Tab stop"
+        );
+        // Both sort headers: Tab stops activating their sort.
+        for col in [0, 1] {
+            assert!(
+                launcher.contains(&format!(
+                    "space-pressed => {{ root.sort-requested({col}); }}"
+                )),
+                "sort header {col} must be keyboard-activatable"
+            );
+        }
+        // List Enter/Delete mirror double-click / Delete button.
+        assert!(
+            launcher.contains(
+                "KeyBinding { keys: @keys(Return); activated => { root.edit-requested(-1); } }"
+            ) && launcher.contains(
+                "KeyBinding { keys: @keys(Delete); activated => { root.delete-request(); } }"
+            ),
+            "launcher list needs Enter=edit and Delete=delete bindings"
+        );
+    }
+
     /// Welcome/Settings/misc accessible audit (residual of the
     /// main-surface batch): the Welcome Record button and recent
     /// list are custom Rectangle/TouchArea controls (not
