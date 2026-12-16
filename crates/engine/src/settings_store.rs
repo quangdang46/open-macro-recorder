@@ -4304,7 +4304,9 @@ mod tests {
     #[test]
     fn missing_window_origin_keys_keep_unset_sentinel() {
         // Absent keys keep -1 (the centred `GetValue` default path);
-        // other negatives pass through raw for the apply-time clamp.
+        // other negatives normalize to 0 at load — apply-identical to
+        // the specified getters clamping every stored <0 to 0, and it
+        // lets the garbage-heal merge rewrite the stored value.
         let path = temp_file("win-origin-missing");
         fs::write(&path, br#"{"PlaybackSpeed":7}"#).unwrap();
         let loaded = load_settings_from(&path);
@@ -4314,8 +4316,8 @@ mod tests {
         let path = temp_file("win-origin-neg5");
         fs::write(&path, br#"{"WindowTop":-5,"WindowLeft":-2}"#).unwrap();
         let loaded = load_settings_from(&path);
-        assert_eq!(loaded.window_top, -5);
-        assert_eq!(loaded.window_left, -2);
+        assert_eq!(loaded.window_top, 0);
+        assert_eq!(loaded.window_left, 0);
     }
 
     #[test]

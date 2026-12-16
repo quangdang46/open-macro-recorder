@@ -964,8 +964,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             slint.matches("accessible-label: root.prompt-text;").count(),
-            3,
-            "int/string/multiline prompt fields must be named by prompt-text"
+            4,
+            "int/string/multiline prompt fields and the message body must be named by prompt-text"
         );
         for needle in [
             "accessible-role: button;",
