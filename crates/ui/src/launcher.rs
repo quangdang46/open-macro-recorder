@@ -295,7 +295,27 @@ impl LauncherStore {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        openrecorder_engine::preserve_corrupt_store(path, openrecorder_engine::StoreShape::Object);
+        // A syntactically valid store can still load LOSSY (dropped
+        // non-object elements, defaulted garbage fields, unknown
+        // keys, entries past the load cap): the save-on-close then
+        // used to destroy that content with no trace, since the
+        // corrupt-store guard saw a valid document. Preserve the
+        // original as `.bak` whenever the file on disk would not
+        // round-trip through the lenient load; a clean file (the
+        // normal case, including legitimate in-app deletions)
+        // preserves nothing.
+        let lossy_on_disk = openrecorder_engine::read_store_text(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .is_some_and(|v| store_value_is_lossy(&v));
+        if lossy_on_disk {
+            openrecorder_engine::preserve_store_backup(path);
+        } else {
+            openrecorder_engine::preserve_corrupt_store(
+                path,
+                openrecorder_engine::StoreShape::Object,
+            );
+        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         openrecorder_engine::write_json_atomic(path, &json)
@@ -336,8 +356,11 @@ fn migrated_entry_path(path: String) -> String {
 /// never affects its siblings; mirror that blast radius here:
 ///   * top level must be a JSON object, else pure defaults (same as the
 ///     old corrupt-file fallback);
-///   * `Hotkeys` must be an array — each ELEMENT is probe-parsed as a
-///     `HotkeyEntry` and malformed elements are dropped individually;
+///   * `Hotkeys` must be an array — each ELEMENT is parsed
+///     field-by-field ([`parse_entry_lenient`]): a wrong-typed field
+///     falls back to its own default and only a non-object element
+///     is dropped, so one garbage field no longer deletes the whole
+///     binding (path included) on the next save-on-close;
 ///   * `StartLauncherMinimized` survives a damaged `Hotkeys` array and
 ///     vice versa;
 ///   * unknown keys are ignored, exactly as serde did.
@@ -357,7 +380,7 @@ fn parse_store_lenient(text: &str) -> LauncherStore {
                     // hang MAX_LAUNCHER_ENTRIES exists to prevent.
                     let mut entries: Vec<HotkeyEntry> = arr
                         .into_iter()
-                        .filter_map(|v| serde_json::from_value::<HotkeyEntry>(v).ok())
+                        .filter_map(parse_entry_lenient)
                         // Mask garbage modifier bits (only Alt|Control|
                         // Shift|Win exist) so chord equality/display
                         // match what registration actually arms.
@@ -381,7 +404,7 @@ fn parse_store_lenient(text: &str) -> LauncherStore {
                 // same as serde's per-field `#[serde(default)]`.
             }
             "StartLauncherMinimized" => {
-                if let Some(b) = value.as_bool() {
+                if let Some(b) = coerce_bool(&value) {
                     store.start_minimized = b;
                 }
             }
@@ -389,6 +412,140 @@ fn parse_store_lenient(text: &str) -> LauncherStore {
         }
     }
     store
+}
+
+/// Unambiguous integer coercion for a hand-edited store field: a JSON
+/// integer in `i32` range, an integral JSON float (`88.0` — what some
+/// editors/sync tools emit), or a decimal string (`"88"`). Anything
+/// else is garbage and yields `None` (the field default applies).
+fn coerce_i32(value: &serde_json::Value) -> Option<i32> {
+    if let Some(n) = value.as_i64() {
+        return i32::try_from(n).ok();
+    }
+    if let Some(n) = value.as_u64() {
+        return i32::try_from(n).ok();
+    }
+    if let Some(f) = value.as_f64() {
+        return (f.fract() == 0.0 && f >= i32::MIN as f64 && f <= i32::MAX as f64)
+            .then_some(f as i32);
+    }
+    value.as_str()?.trim().parse::<i32>().ok()
+}
+
+/// Unambiguous boolean coercion: a JSON bool, a registry-DWORD-style
+/// integer (`0`/`1` — `Hotkey{n}enabled` is a DWORD in the specified
+/// store, so hand-edits copy that spelling; dropping it to the
+/// `enabled: true` default would silently ARM a disabled hotkey), or
+/// a `"true"`/`"false"` string (`Convert.ToBoolean` spellings).
+fn coerce_bool(value: &serde_json::Value) -> Option<bool> {
+    if let Some(b) = value.as_bool() {
+        return Some(b);
+    }
+    if let Some(n) = value.as_i64() {
+        return Some(n != 0);
+    }
+    if let Some(n) = value.as_u64() {
+        return Some(n != 0);
+    }
+    match value.as_str()?.trim() {
+        s if s.eq_ignore_ascii_case("true") => Some(true),
+        s if s.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    }
+}
+
+/// One `Hotkeys[]` element, field-by-field: each known field is
+/// coerced independently and a garbage field falls back to its
+/// `HotkeyEntry::default` value while its siblings survive — the
+/// registry reads `Hotkey{n}key/modifier/path/enabled` as four
+/// independent values, so one bad value never took the other three
+/// with it. Only a non-object element (no fields to salvage) is
+/// dropped. Unknown keys are ignored, exactly as serde did.
+fn parse_entry_lenient(value: serde_json::Value) -> Option<HotkeyEntry> {
+    let serde_json::Value::Object(map) = value else {
+        return None;
+    };
+    let mut entry = HotkeyEntry::default();
+    for (key, value) in &map {
+        match key.as_str() {
+            "Key" => {
+                if let Some(vk) = coerce_i32(value) {
+                    entry.vk = vk;
+                }
+            }
+            "Modifier" => {
+                if let Some(mods) = coerce_i32(value) {
+                    entry.modifier = mods;
+                }
+            }
+            "Path" => {
+                if let Some(path) = value.as_str() {
+                    entry.path = path.to_string();
+                }
+            }
+            "Enabled" => {
+                if let Some(enabled) = coerce_bool(value) {
+                    entry.enabled = enabled;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(entry)
+}
+
+/// Whether a strict-parsed store document would lose content going
+/// through [`parse_store_lenient`] + save: unknown keys (top-level
+/// or per-entry), a non-array `Hotkeys`, non-object elements,
+/// entries past [`MAX_LAUNCHER_ENTRIES`], fields that fall back to
+/// their default instead of coercing, and modifier bits the load
+/// masks away. Value-preserving coercions (`"88"`, `88.0`,
+/// `Enabled: 0`) and relative-path absolutizing are NOT lossy — the
+/// loaded value is the stored value. Used by
+/// [`LauncherStore::save_to`] to `.bak`-preserve a lossy original
+/// before the save-on-close overwrites it.
+fn store_value_is_lossy(value: &serde_json::Value) -> bool {
+    let serde_json::Value::Object(map) = value else {
+        return false; // non-object: preserve_corrupt_store's case
+    };
+    for (key, value) in map {
+        match key.as_str() {
+            "Hotkeys" => {
+                let serde_json::Value::Array(arr) = value else {
+                    return true;
+                };
+                if arr.len() > MAX_LAUNCHER_ENTRIES {
+                    return true;
+                }
+                for element in arr {
+                    let serde_json::Value::Object(fields) = element else {
+                        return true;
+                    };
+                    for (field, field_value) in fields {
+                        let lossy = match field.as_str() {
+                            "Key" => coerce_i32(field_value).is_none(),
+                            "Modifier" => {
+                                coerce_i32(field_value).is_none_or(|mods| mods & !0xF != 0)
+                            }
+                            "Path" => !field_value.is_string(),
+                            "Enabled" => coerce_bool(field_value).is_none(),
+                            _ => true,
+                        };
+                        if lossy {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "StartLauncherMinimized" => {
+                if coerce_bool(value).is_none() {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
 }
 
 /// `MainForm_Load`/`MainForm_Shown`: `Settings.StartMinimized &&
@@ -719,16 +876,25 @@ mod tests {
         )
         .unwrap();
         let store = LauncherStore::load_from(&path);
-        assert_eq!(store.entries.len(), 2);
+        // The garbage-Key entry survives field-by-field (vk falls
+        // back to empty, its path is kept for re-binding); only the
+        // non-object element is dropped.
+        assert_eq!(store.entries.len(), 3);
         assert_eq!(store.entries[0].vk, 88);
         assert_eq!(store.entries[0].modifier, 2);
-        assert_eq!(store.entries[1].vk, 89);
-        assert!(store.entries[1].enabled); // serde field default
+        assert_eq!(store.entries[1].vk, 0);
+        assert_eq!(store.entries[1].path, "bad.mcr");
+        assert_eq!(store.entries[2].vk, 89);
+        assert!(store.entries[2].enabled); // serde field default
         assert!(!store.start_minimized);
 
         // Damage confined to `Hotkeys` must not reset
         // `StartLauncherMinimized`, and vice versa.
-        fs::write(&path, r#"{"Hotkeys": "oops", "StartLauncherMinimized": true}"#).unwrap();
+        fs::write(
+            &path,
+            r#"{"Hotkeys": "oops", "StartLauncherMinimized": true}"#,
+        )
+        .unwrap();
         let store = LauncherStore::load_from(&path);
         assert!(store.entries.is_empty());
         assert!(store.start_minimized);
@@ -740,6 +906,167 @@ mod tests {
         // Non-object top level still yields pure defaults.
         fs::write(&path, r#"["Hotkeys"]"#).unwrap();
         assert_eq!(LauncherStore::load_from(&path), LauncherStore::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn garbage_fields_salvage_per_field_with_coercions() {
+        // One wrong-typed field must not delete the whole binding:
+        // unambiguous spellings coerce (registry-DWORD `Enabled: 0`
+        // stays DISABLED instead of falling back to the enabled
+        // default and arming the hotkey), uncoercible fields fall
+        // back alone while chord/path siblings survive.
+        let dir = std::env::temp_dir().join(format!("launcher-fields-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        fs::write(
+            &path,
+            r#"{"Hotkeys":[
+                {"Key":"88","Modifier":2.0,"Path":"a.mcr","Enabled":0},
+                {"Key":89,"Modifier":"oops","Path":"b.mcr","Enabled":"false"},
+                {"Key":90,"Modifier":1,"Path":123,"Enabled":true},
+                {"Key":99999999999999999999,"Modifier":null,"Path":"d.mcr","Enabled":"yes"}
+            ],"StartLauncherMinimized":0}"#,
+        )
+        .unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert_eq!(store.entries.len(), 4);
+        assert_eq!(
+            (
+                store.entries[0].vk,
+                store.entries[0].modifier,
+                store.entries[0].enabled
+            ),
+            (88, 2, false)
+        );
+        assert_eq!(
+            (
+                store.entries[1].vk,
+                store.entries[1].modifier,
+                store.entries[1].enabled
+            ),
+            (89, 0, false)
+        );
+        assert_eq!(store.entries[1].path, "b.mcr");
+        assert_eq!(
+            (store.entries[2].vk, store.entries[2].path.as_str()),
+            (90, "")
+        );
+        assert_eq!(
+            (
+                store.entries[3].vk,
+                store.entries[3].modifier,
+                store.entries[3].enabled
+            ),
+            (0, 0, true)
+        );
+        assert_eq!(store.entries[3].path, "d.mcr");
+        assert!(!store.start_minimized);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lossy_valid_store_is_bak_preserved_on_save() {
+        // Valid JSON whose load drops/defaults content (unknown keys,
+        // a non-object element, a garbage field) used to be silently
+        // overwritten by the save-on-close — the corrupt-store guard
+        // saw a valid document. The original must land in `.bak`;
+        // a clean store (including one just rewritten) preserves
+        // nothing new.
+        let dir = std::env::temp_dir().join(format!("launcher-lossy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        let original = r#"{"Hotkeys":[
+            {"Key":88,"Modifier":2,"Path":"a.mcr","Enabled":true,"FutureField":1},
+            42,
+            {"Key":"oops","Path":"b.mcr"}
+        ],"StartLauncherMinimized":false,"FutureTop":true}"#;
+        fs::write(&path, original).unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert_eq!(store.entries.len(), 2);
+        store.save_to(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("launcher.json.bak")).unwrap(),
+            original
+        );
+        // The rewritten file is clean: saving again keeps the same
+        // .bak (the garbage original), it is not replaced.
+        LauncherStore::load_from(&path).save_to(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("launcher.json.bak")).unwrap(),
+            original
+        );
+
+        // A clean store never creates a .bak — legitimate deletions
+        // included.
+        let clean = dir.join("clean.json");
+        store.save_to(&clean).unwrap();
+        LauncherStore::default().save_to(&clean).unwrap();
+        assert!(!dir.join("clean.json.bak").exists());
+
+        // Value-preserving coercions are not lossy either.
+        let coerced = dir.join("coerced.json");
+        fs::write(
+            &coerced,
+            r#"{"Hotkeys":[{"Key":"88","Modifier":2,"Path":"a.mcr","Enabled":0}],"StartLauncherMinimized":0}"#,
+        )
+        .unwrap();
+        LauncherStore::load_from(&coerced)
+            .save_to(&coerced)
+            .unwrap();
+        assert!(!dir.join("coerced.json.bak").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn over_cap_store_is_bak_preserved_on_save() {
+        // Load truncates past MAX_LAUNCHER_ENTRIES; without a .bak
+        // the save-on-close permanently deleted the tail entries
+        // from a perfectly valid file.
+        let dir = std::env::temp_dir().join(format!("launcher-overcap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        let mut json = String::from("{\"Hotkeys\":[");
+        for i in 0..=MAX_LAUNCHER_ENTRIES {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!(
+                "{{\"Key\":65,\"Modifier\":0,\"Path\":\"m{i}.mcr\",\"Enabled\":true}}"
+            ));
+        }
+        json.push_str("]}");
+        fs::write(&path, &json).unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert_eq!(store.entries.len(), MAX_LAUNCHER_ENTRIES);
+        store.save_to(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("launcher.json.bak")).unwrap(),
+            json
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_utf8_path_bytes_keep_entry_and_siblings() {
+        // A legacy-codepage byte inside one Path (0xE9 = é in
+        // Windows-1252) must not reset the store: the entry and its
+        // siblings load, the byte decodes as the ANSI char.
+        let dir = std::env::temp_dir().join(format!("launcher-nonutf8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        let mut bytes = br#"{"Hotkeys":[{"Key":88,"Modifier":2,"Path":"caf"#.to_vec();
+        bytes.push(0xE9);
+        bytes.extend_from_slice(br#".mcr","Enabled":true},{"Key":89,"Path":"b.mcr"}]}"#);
+        fs::write(&path, &bytes).unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert_eq!(store.entries.len(), 2);
+        assert_eq!(store.entries[0].path, "café.mcr");
+        assert_eq!(store.entries[1].path, "b.mcr");
         let _ = fs::remove_dir_all(&dir);
     }
 
