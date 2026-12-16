@@ -299,6 +299,10 @@ impl MacroCommandsCollection {
     /// live on `CommandContext`, not on commands). LABEL registration is
     /// intentionally skipped — faithful to the specified.
     pub fn insert_at(&mut self, index: usize, command: SharedCommand) {
+        // Clamp like `insert_range_at`: a stale index past the end
+        // (rows removed under a pending insert) appends instead of
+        // panicking in `Vec::insert`.
+        let index = index.min(self.commands.len());
         self.commands.insert(index, command);
         for i in self.label_commands.values_mut() {
             if *i >= index {
@@ -358,21 +362,61 @@ impl MacroCommandsCollection {
             pos += 1;
             keep
         });
-        self.label_commands.retain(|_, i| {
+        let mut dropped_labels = Vec::new();
+        self.label_commands.retain(|name, i| {
             if removed.binary_search(i).is_ok() {
+                dropped_labels.push(name.clone());
                 return false;
             }
             *i -= removed.partition_point(|&r| r < *i);
             true
         });
+        self.promote_shadow_labels(dropped_labels);
+    }
+
+    /// After registered LABEL rows are removed, a remaining LABEL row
+    /// with the same name (a duplicate that lost the first-wins race
+    /// in `add`, so it was never registered) becomes the GOTO target
+    /// instead of the name vanishing from the map while a LABEL row
+    /// for it still exists. One pass over the survivors, however many
+    /// names were dropped. Labels inserted via `insert_at` under a
+    /// DIFFERENT name stay unregistered, as before.
+    fn promote_shadow_labels(&mut self, dropped: Vec<String>) {
+        if dropped.is_empty() {
+            return;
+        }
+        let mut wanted: std::collections::HashSet<&str> =
+            dropped.iter().map(String::as_str).collect();
+        for (index, command) in self.commands.iter().enumerate() {
+            if wanted.is_empty() {
+                break;
+            }
+            let name = command
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .label_name()
+                .map(str::to_string);
+            if let Some(name) = name {
+                if wanted.remove(name.as_str()) {
+                    self.label_commands.insert(name, index);
+                }
+            }
+        }
     }
 
     /// `CollectionBase.RemoveAt` equivalent, keeping the label map in sync
     /// (the specified leaves stale `LabelCommands` entries — see module docs).
     pub fn remove_at(&mut self, index: usize) {
+        // Out-of-range is a no-op, matching `remove_indices` /
+        // `remove_range` — a stale index must not panic the caller.
+        if index >= self.commands.len() {
+            return;
+        }
         self.commands.remove(index);
-        self.label_commands.retain(|_, i| {
+        let mut dropped_labels = Vec::new();
+        self.label_commands.retain(|name, i| {
             if *i == index {
+                dropped_labels.push(name.clone());
                 return false;
             }
             if *i > index {
@@ -380,6 +424,7 @@ impl MacroCommandsCollection {
             }
             true
         });
+        self.promote_shadow_labels(dropped_labels);
     }
 
     /// Remove `start..end`, keeping the label map in sync.
@@ -390,8 +435,10 @@ impl MacroCommandsCollection {
         }
         let removed = end - start;
         self.commands.drain(start..end);
-        self.label_commands.retain(|_, i| {
+        let mut dropped_labels = Vec::new();
+        self.label_commands.retain(|name, i| {
             if *i >= start && *i < end {
+                dropped_labels.push(name.clone());
                 return false;
             }
             if *i >= end {
@@ -399,6 +446,7 @@ impl MacroCommandsCollection {
             }
             true
         });
+        self.promote_shadow_labels(dropped_labels);
     }
 
     /// `Clear` equivalent. Also resets the label map and import counters —
@@ -483,7 +531,7 @@ impl MacroCommandsCollection {
     pub fn take(&self, cursor_index: usize) -> Vec<SharedCommand> {
         self.commands
             .iter()
-            .take(cursor_index + 1)
+            .take(cursor_index.saturating_add(1))
             .cloned()
             .collect()
     }
@@ -868,6 +916,60 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert!(c.label_commands().is_empty());
         assert_eq!(c.label_index("b"), None);
+    }
+
+    #[test]
+    fn removing_first_duplicate_label_promotes_the_shadow() {
+        // The second LABEL "dup" lost the first-wins race in `add` and
+        // was never registered; removing the registered first one must
+        // not leave GOTO with no target while a LABEL row remains.
+        for remove in ["at", "range", "indices"] {
+            let mut c = MacroCommandsCollection::new();
+            c.add(label("dup")); // 0, registered
+            c.add(stub()); // 1
+            c.add(label("dup")); // 2, shadow
+            c.add(stub()); // 3
+            assert_eq!(c.label_index("dup"), Some(0), "{remove}");
+            match remove {
+                "at" => c.remove_at(0),
+                "range" => c.remove_range(0, 1),
+                _ => c.remove_indices(&[0]),
+            }
+            assert_eq!(c.label_index("dup"), Some(1), "{remove}");
+            // Removing the promoted shadow too drops the name for good.
+            c.remove_at(1);
+            assert_eq!(c.label_index("dup"), None, "{remove}");
+        }
+        // An inserted LABEL under a different name stays unregistered
+        // even when an unrelated registered label is removed.
+        let mut c = MacroCommandsCollection::new();
+        c.add(label("a"));
+        c.insert_at(1, label("inserted"));
+        c.remove_at(0);
+        assert_eq!(c.label_index("a"), None);
+        assert_eq!(c.label_index("inserted"), None);
+    }
+
+    #[test]
+    fn out_of_range_indices_do_not_panic() {
+        let mut c = MacroCommandsCollection::new();
+        c.remove_at(0); // empty: no-op
+        c.add(label("a"));
+        c.add(stub());
+        // Stale insert index past the end appends (insert_range_at parity).
+        c.insert_at(99, stub());
+        assert_eq!(c.len(), 3);
+        assert_eq!(c.label_index("a"), Some(0));
+        // Stale remove index is a no-op, labels untouched.
+        c.remove_at(99);
+        c.remove_at(usize::MAX);
+        assert_eq!(c.len(), 3);
+        assert_eq!(c.label_index("a"), Some(0));
+        // Play slices at the extreme index clamp instead of overflowing.
+        assert_eq!(c.take(usize::MAX).len(), 3);
+        assert_eq!(c.skip(usize::MAX).len(), 0);
+        assert_eq!(c.at_cursor(usize::MAX).len(), 0);
+        assert_eq!(c.select(&[usize::MAX]).len(), 0);
     }
 
     #[test]
