@@ -47,7 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::backends::windows_pure as pure;
-use crate::host::{InputWatch, PlatformHost, ScreenCaptureRgb24};
+use crate::host::{InputWatch, PlatformHost, ScreenCapture, ScreenCaptureRgb24};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
 /// The real Windows backend. Stateless apart from the hotkey manager and
@@ -467,6 +467,9 @@ impl PlatformHost for WindowsHost {
     }
     fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
         screen::capture_screen_rgb24(rect)
+    }
+    fn capture_screen_rgb24_located(&self, rect: Rect) -> Option<ScreenCapture> {
+        screen::capture_screen_rgb24_located(rect)
     }
     fn get_pixel_rgb(&self, x: i32, y: i32) -> Option<u32> {
         screen::get_pixel_rgb(x, y)
