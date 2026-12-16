@@ -6,7 +6,7 @@
 //!
 //! - `.mcr` default value = `"OpenMacroRecorder"` (prog id)
 //! - `OpenMacroRecorder\DefaultIcon` default = `<exe path>,0`
-//! - `OpenMacroRecorder\shell\open\command` default = `<exe path> "%1"`
+//! - `OpenMacroRecorder\shell\open\command` default = `"<exe path>" "%1"`
 //!
 //! internal design notes E2: Windows gets the identical HKCU writes (interop with
 //! an installed specified is one-way but harmless — last writer wins, same
@@ -35,6 +35,13 @@ pub const MCR_EXTENSION: &str = ".mcr";
 /// formatted into registry values.
 fn registry_exe_path(exe: &Path) -> String {
     let s = exe.display().to_string();
+    // Verbatim UNC (`\\?\UNC\server\share\app.exe`) must become the
+    // canonical `\\server\share\app.exe`; stripping only `\\?\`
+    // would leave a relative-looking `UNC\server\...` that resolves
+    // against the shell's cwd and breaks the association.
+    if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
+        return format!("\\\\{rest}");
+    }
     s.strip_prefix("\\\\?\\").map(str::to_string).unwrap_or(s)
 }
 
@@ -44,11 +51,15 @@ pub fn icon_value(exe: &Path) -> String {
     format!("{},0", registry_exe_path(exe))
 }
 
-/// `shell\open\command` value: `location + " \"%1\""` — verbatim C#,
-/// including the *unquoted* exe path (a C# quirk: paths with spaces break
-/// the association; preserved for fidelity).
+/// `shell\open\command` value: `"<exe path>" "%1"`. Deliberate
+/// divergence from the reference's unquoted `location + " \"%1\""`:
+/// the default install dir (`C:\\Program Files\\...`) contains a
+/// space, so the unquoted form makes the shell try to run
+/// `C:\\Program` and double-clicking a `.mcr` fails outright.
+/// Quoting the exe is the standard shell-open form and also keeps a
+/// crafted sibling `Program.exe` from being picked up instead.
 pub fn open_command_value(exe: &Path) -> String {
-    format!("{} \"%1\"", registry_exe_path(exe))
+    format!("\"{}\" \"%1\"", registry_exe_path(exe))
 }
 
 /// Register `.mcr` -> `exe`. On Windows this performs the same HKCU writes
@@ -207,6 +218,17 @@ pub fn mime_package_text() -> String {
 #[cfg(target_os = "linux")]
 pub fn merge_mimeapps(existing: &str) -> String {
     let line = format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}");
+    // A hand-edited or sync-spliced mimeapps.list can carry our key
+    // more than once (duplicate lines, or duplicate
+    // `[Default Applications]` sections). GLib's keyfile parser keeps
+    // the LAST value, so replacing only the first occurrence left a
+    // stale handler winning. Replace the first, drop the rest.
+    let is_our_key = |raw: &str| {
+        raw.trim()
+            .split_once('=')
+            .map(|(key, _)| key.trim() == MCR_MIME_TYPE)
+            .unwrap_or(false)
+    };
     let mut out: Vec<String> = Vec::new();
     let mut in_default_section = false;
     let mut inserted = false;
@@ -221,14 +243,12 @@ pub fn merge_mimeapps(existing: &str) -> String {
             out.push(raw.to_string());
             continue;
         }
-        if in_default_section && !inserted {
-            if let Some((key, _)) = trimmed.split_once('=') {
-                if key.trim() == MCR_MIME_TYPE {
-                    out.push(line.clone());
-                    inserted = true;
-                    continue;
-                }
+        if in_default_section && is_our_key(raw) {
+            if !inserted {
+                out.push(line.clone());
+                inserted = true;
             }
+            continue;
         }
         out.push(raw.to_string());
     }
@@ -374,20 +394,19 @@ mod tests {
             icon_value(exe),
             "C:\\Program Files\\OpenRecorder\\openrecorder.exe,0"
         );
-        // `location + " \"%1\""` — exe path is NOT quoted (quirk kept).
+        // Exe path quoted: the unquoted reference form breaks under
+        // `C:\\Program Files` (shell runs `C:\\Program`).
         assert_eq!(
             open_command_value(exe),
-            "C:\\Program Files\\OpenRecorder\\openrecorder.exe \"%1\""
+            "\"C:\\Program Files\\OpenRecorder\\openrecorder.exe\" \"%1\""
         );
     }
 
     /// `std::env::current_exe()` on Windows can return a verbatim `\\?\`
     /// path; `Assembly.GetExecutingAssembly().Location` never does, so
     /// this implementation strips the prefix before writing registry values
-    /// (internal notes AC17). NOTE: `\\?\UNC\server\share` also starts with
-    /// the prefix and strips to `UNC\server\share` (not the canonical
-    /// `\\server\share`) — acceptable because `current_exe` does not
-    /// produce verbatim UNC paths for normal installs.
+    /// (internal notes AC17). Verbatim UNC (`\\?\UNC\server\share`)
+    /// canonicalises to `\\server\share`.
     #[test]
     fn registry_values_strip_verbatim_prefix() {
         let exe = Path::new("\\\\?\\C:\\Program Files\\OpenRecorder\\openrecorder.exe");
@@ -397,7 +416,14 @@ mod tests {
         );
         assert_eq!(
             open_command_value(exe),
-            "C:\\Program Files\\OpenRecorder\\openrecorder.exe \"%1\""
+            "\"C:\\Program Files\\OpenRecorder\\openrecorder.exe\" \"%1\""
+        );
+        // Verbatim UNC becomes canonical UNC, not `UNC\\server\\...`.
+        let unc = Path::new("\\\\?\\UNC\\server\\share\\openrecorder.exe");
+        assert_eq!(icon_value(unc), "\\\\server\\share\\openrecorder.exe,0");
+        assert_eq!(
+            open_command_value(unc),
+            "\"\\\\server\\share\\openrecorder.exe\" \"%1\""
         );
         // A path that merely CONTAINS `\\?\` is not stripped — only the
         // leading prefix is.
@@ -548,6 +574,24 @@ mod tests {
             assert!(merged.contains("text/plain=gedit.desktop\n"));
             assert!(!merged.contains("OldApp.desktop"));
             // Idempotent: merging again changes nothing.
+            assert_eq!(merge_mimeapps(&merged), merged);
+        }
+
+        #[test]
+        fn mimeapps_merge_drops_duplicate_stale_entries() {
+            // Duplicate lines / duplicate sections: GLib keeps the
+            // last value, so every stale copy must go, leaving one.
+            let existing = format!(
+                "[Default Applications]\n{MCR_MIME_TYPE}=OldApp.desktop\n\
+                 [Default Applications]\n{MCR_MIME_TYPE}=OlderApp.desktop\n\
+                 text/plain=gedit.desktop\n"
+            );
+            let merged = merge_mimeapps(&existing);
+            assert_eq!(merged.matches(MCR_MIME_TYPE).count(), 1, "{merged}");
+            assert!(merged.contains(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\n")));
+            assert!(!merged.contains("OldApp.desktop"));
+            assert!(!merged.contains("OlderApp.desktop"));
+            assert!(merged.contains("text/plain=gedit.desktop\n"));
             assert_eq!(merge_mimeapps(&merged), merged);
         }
 
