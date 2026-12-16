@@ -28,6 +28,23 @@
 //! `request_exit` remain the contract; tray events and second-instance
 //! `ShowMe` requests converge on the same host commands.
 //!
+//! Explorer restart (Windows): when `explorer.exe` restarts, every
+//! notification-area icon is dropped and the shell broadcasts the
+//! registered `TaskbarCreated` message; an app that does not
+//! re-add its icon on that message loses the tray slot — and, for
+//! this launcher hidden to the tray, its restore path — until
+//! restart. `tray-icon` 0.26 handles this itself: its hidden
+//! window registers for `TaskbarCreated` (allowed through UIPI so
+//! an elevated launcher still hears it), and on receipt re-adds
+//! the icon with the stored tooltip/icon and the current
+//! visibility state, so an icon hidden while the window is shown
+//! stays hidden and a shown icon returns. No host code is needed,
+//! but the workspace `tray-icon` pin must not drop below the
+//! verified 0.26 line without re-checking this (guarded by
+//! `tray_icon_pin_keeps_explorer_restart_readd` below). Real
+//! Explorer-restart behaviour still needs a real Windows machine
+//! to verify (DOC-20).
+//!
 //! Platform coverage: Windows/macOS use `tray-icon`; Linux uses a
 //! StatusNotifierItem backend via `ksni` (the same crate build
 //! i-slint-core already pulls into the lockfile). [`LauncherTray`]
@@ -792,6 +809,31 @@ mod tests {
         // tray-sized 48px frame must be selected instead.
         let (_rgba, w, h) = embedded_icon_rgba().expect("embedded tray icon decodes");
         assert_eq!((w, h), (TRAY_ICON_TARGET_PX, TRAY_ICON_TARGET_PX));
+    }
+
+    #[test]
+    fn tray_icon_pin_keeps_explorer_restart_readd() {
+        // Windows Explorer restart drops every tray icon and
+        // broadcasts `TaskbarCreated`; tray-icon 0.26 re-adds the
+        // icon (with current visibility) on that message, which is
+        // the launcher's only restore path while hidden to the
+        // tray. Guard the workspace pin against a downgrade below
+        // the verified line; a deliberate bump past it should
+        // re-verify the re-add behaviour and update this floor.
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+        let text = std::fs::read_to_string(manifest).unwrap();
+        let pin = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("tray-icon = \""))
+            .and_then(|rest| rest.split('"').next())
+            .expect("workspace Cargo.toml pins tray-icon");
+        let mut parts = pin.split('.');
+        let major: u32 = parts.next().unwrap().parse().unwrap();
+        let minor: u32 = parts.next().unwrap_or("0").parse().unwrap();
+        assert!(
+            (major, minor) >= (0, 26),
+            "tray-icon pin {pin} is below the verified 0.26 explorer-restart line"
+        );
     }
 
     #[test]

@@ -458,6 +458,14 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     #[cfg(target_os = "macos")]
     set_dock_icon();
 
+    // Dock-click restore while hidden to the tray: winit's delegate
+    // does not implement `applicationShouldHandleReopen:`, so install
+    // ours on its class (see `dock_reopen`). The delegate class only
+    // exists once the event loop is created, so this early call may
+    // be a no-op — the tick retries until it lands.
+    #[cfg(target_os = "macos")]
+    let _ = openrecorder_ui::dock_reopen::install_dock_reopen_handler();
+
     // macOS TCC prompts — the launcher needs the same grants as the
     // recorder (global hotkeys + playback injection are CGEventTap work).
     #[cfg(target_os = "macos")]
@@ -1167,6 +1175,19 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                         playback_strip_weak.as_ref().and_then(|w| w.upgrade())
                     {
                         apply_strip_hc!(&strip, theme);
+                    }
+                }
+
+                // macOS Dock click while hidden to the tray: retry
+                // installing the reopen handler until winit's
+                // delegate class exists, then drain queued requests
+                // into the same restore as the tray "Show" item.
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = openrecorder_ui::dock_reopen::install_dock_reopen_handler();
+                    if openrecorder_ui::dock_reopen::take_pending_dock_reopen() {
+                        let dialog_open = state.borrow().dialog_open;
+                        show_window(&win, &tray, false, dialog_open);
                     }
                 }
 
