@@ -10,7 +10,10 @@
 
 use std::path::Path;
 
-use crate::command::{escape_text, CommandContext, CommandKind, MacroCommand, SharedCommand};
+use crate::command::{
+    escape_text, parse_integer, parse_unsigned_integer, CommandContext, CommandKind, MacroCommand,
+    SharedCommand,
+};
 use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{Rect, ShutdownType};
 use crate::screen_match::{
@@ -981,26 +984,23 @@ pub(crate) fn field<'a>(fields: &[&'a str], i: usize) -> Result<&'a str, String>
         .ok_or_else(|| format!("array[{i}] out of range"))
 }
 
-/// `int.Parse`/`uint.Parse` equivalent — C# allows surrounding whitespace
-/// and a sign; anything else is a parse error.
+/// `int.Parse`/`uint.Parse` equivalent — the shared .NET
+/// `NumberStyles.Integer` grammar in [`parse_integer`] /
+/// [`parse_unsigned_integer`]: IsWhite-only padding (NBSP/em-space
+/// padding is junk, unlike Rust `trim()`), trailing-NUL compat, a
+/// sign, and leading zeros judged by value however long the run.
+/// Anything else (including `NaN`/`Infinity`/`1e999` spellings in an
+/// integer field) is a parse error, never a silent 0.
 pub(crate) fn parse_int(s: &str) -> Result<i32, String> {
-    s.trim()
-        .parse::<i32>()
-        .map_err(|_| format!("int.Parse(`{s}`)"))
+    parse_integer(s)
+        .map(|v| v as i32)
+        .ok_or_else(|| format!("int.Parse(`{s}`)"))
 }
 
 pub(crate) fn parse_uint(s: &str) -> Result<u32, String> {
-    let t = s.trim();
     // .NET `uint.Parse` uses NumberStyles.Integer (AllowLeadingSign):
     // "-0"/"-00" parse to 0 — only a NONZERO negative overflows.
-    // Rust's `u32` parse rejects '-' outright, so handle the
-    // signed-zero spellings explicitly; "+0" already parses.
-    if let Some(rest) = t.strip_prefix('-') {
-        if !rest.is_empty() && rest.bytes().all(|b| b == b'0') {
-            return Ok(0);
-        }
-    }
-    t.parse::<u32>().map_err(|_| format!("uint.Parse(`{s}`)"))
+    parse_unsigned_integer(s).ok_or_else(|| format!("uint.Parse(`{s}`)"))
 }
 
 /// `array[n] == "1"` flag read — missing or non-"1" is false, matching the
@@ -2198,5 +2198,46 @@ mod tests {
         assert!(parse_uint("-01").is_err());
         assert!(parse_uint("-").is_err());
         assert!(parse_uint("abc").is_err());
+        // Signed zero however long the zero run; a long nonzero
+        // run past u32::MAX is an overflow error, never a wrap.
+        assert_eq!(parse_uint(&format!("-{}", "0".repeat(60))).unwrap(), 0);
+        assert_eq!(parse_uint("4294967295").unwrap(), u32::MAX);
+        assert!(parse_uint("4294967296").is_err());
+        assert!(parse_uint(&"9".repeat(60)).is_err());
+    }
+
+    #[test]
+    fn parse_int_uint_use_dotnet_integer_grammar() {
+        // Regression: these used Rust `trim()` + `parse::<i32>()`,
+        // which accepts Unicode-whitespace padding .NET
+        // `int.Parse` rejects (IsWhite is space + \t..=\r only)
+        // and rejects the trailing NULs .NET's TrailingZeros
+        // compat accepts — so a hand-edited .mcr field padded
+        // with NBSP loaded here but failed in the original, and
+        // a NUL-terminated field silently dropped its command
+        // here while loading fine there. Same grammar as the
+        // clipboard `parse_integer` path.
+        assert_eq!(parse_int(" 5 ").unwrap(), 5);
+        assert_eq!(parse_int("\t-42\r\n").unwrap(), -42);
+        assert_eq!(parse_int("-0").unwrap(), 0);
+        assert_eq!(parse_int("5\0\0").unwrap(), 5);
+        assert_eq!(parse_int("5 \0").unwrap(), 5);
+        assert!(parse_int("\u{A0}5\u{A0}").is_err());
+        assert!(parse_int("\u{2003}5").is_err());
+        assert!(parse_int("5\0 ").is_err());
+        assert_eq!(parse_uint("5\0").unwrap(), 5);
+        assert!(parse_uint("\u{A0}5").is_err());
+        // >50-digit fields judge by value: long zero runs parse,
+        // long nonzero runs overflow as errors (not panics, not
+        // silent truncation to 0).
+        assert_eq!(parse_int(&format!("{}41", "0".repeat(60))).unwrap(), 41);
+        assert!(parse_int(&"9".repeat(60)).is_err());
+        assert!(parse_int(&format!("-{}", "9".repeat(60))).is_err());
+        // Double spellings in an integer field are parse errors,
+        // never a silent 0.
+        for bad in ["NaN", "Infinity", "-Infinity", "1e999", "1e-999", "1.5"] {
+            assert!(parse_int(bad).is_err(), "input {bad:?}");
+            assert!(parse_uint(bad).is_err(), "input {bad:?}");
+        }
     }
 }

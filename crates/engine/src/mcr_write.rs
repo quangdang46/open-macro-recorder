@@ -34,7 +34,7 @@
 use std::io;
 use std::path::Path;
 
-use crate::command::SharedCommand;
+use crate::command::{parse_integer, SharedCommand};
 use crate::primitives::{culture_starts_with, HotkeyModifiers};
 use crate::settings::Settings;
 
@@ -231,8 +231,9 @@ pub fn parse_compiled_exe_trailer(line: &str) -> Option<CompiledExeSettings> {
             }
             _ => {}
         }
-        // int.TryParse semantics: surrounding whitespace allowed.
-        let Ok(v) = value.trim().parse::<i32>() else {
+        // int.TryParse semantics: the shared .NET integer grammar
+        // (IsWhite-only padding, trailing-NUL compat).
+        let Some(v) = parse_integer(value).map(|v| v as i32) else {
             continue;
         };
         match key {
@@ -286,7 +287,7 @@ pub fn apply_compiled_exe_trailer(settings: &mut Settings, line: &str) {
             }
             _ => {}
         }
-        let Ok(v) = value.trim().parse::<i32>() else {
+        let Some(v) = parse_integer(value).map(|v| v as i32) else {
             continue;
         };
         match key {
@@ -556,6 +557,12 @@ mod tests {
                                              // Value containing '=' fails int.TryParse like the specified.
         let s = parse_compiled_exe_trailer("abortkey=1=2").unwrap();
         assert_eq!(s.abort_play_key, Settings::default().abort_play_key);
+        // int.TryParse grammar: NBSP padding fails (key skipped,
+        // default kept) while a trailing NUL parses — Rust
+        // `trim()` + `parse::<i32>()` inverted both.
+        let s = parse_compiled_exe_trailer("abortkey=\u{A0}65;pausekey=80\0").unwrap();
+        assert_eq!(s.abort_play_key, Settings::default().abort_play_key);
+        assert_eq!(s.pause_play_key, 80);
     }
 
     #[test]

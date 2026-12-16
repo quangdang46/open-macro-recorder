@@ -963,6 +963,33 @@ pub fn parse_integer(s: &str) -> Option<i64> {
     Some(v)
 }
 
+/// `uint.TryParse` returning the value — same `NumberStyles.Integer`
+/// grammar as [`parse_integer`] (IsWhite-only padding, trailing-NUL
+/// compat, leading zeros by value), with the `u32` range: a signed
+/// zero (`"-0"`, however long the zero run) is 0, any nonzero
+/// negative or a value past `u32::MAX` fails.
+pub fn parse_unsigned_integer(s: &str) -> Option<u32> {
+    let t = s.trim_end_matches('\0').trim_matches(is_dotnet_white);
+    let (neg, digits) = if let Some(rest) = t.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = t.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, t)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(0);
+    }
+    if neg {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 /// Port of `Ext.IsNumeric` — .NET `double.TryParse`
 /// (`NumberStyles.Float | AllowThousands` on the en-US-like invariant
 /// culture): whitespace, sign, decimal point, exponent and `,` group
@@ -1675,6 +1702,26 @@ mod tests {
         assert_eq!(parse_integer(&format!("-{}", "0".repeat(200))), Some(0));
         assert_eq!(parse_integer(&"9".repeat(200)), None);
         assert_eq!(parse_integer(&format!("-{}", "9".repeat(200))), None);
+
+        // Unsigned parse shares the grammar with the u32 range:
+        // signed zero (any zero-run length) is 0, u32::MAX itself
+        // parses even zero-padded past 50 digits, one past it and
+        // any nonzero negative fail.
+        assert_eq!(parse_unsigned_integer("-0"), Some(0));
+        assert_eq!(
+            parse_unsigned_integer(&format!("-{}", "0".repeat(200))),
+            Some(0)
+        );
+        assert_eq!(parse_unsigned_integer("4294967295"), Some(u32::MAX));
+        assert_eq!(
+            parse_unsigned_integer(&format!("{}4294967295", "0".repeat(60))),
+            Some(u32::MAX)
+        );
+        assert_eq!(parse_unsigned_integer("4294967296"), None);
+        assert_eq!(parse_unsigned_integer("-1"), None);
+        assert_eq!(parse_unsigned_integer(&"9".repeat(200)), None);
+        assert_eq!(parse_unsigned_integer("\u{A0}5"), None);
+        assert_eq!(parse_unsigned_integer("5\0"), Some(5));
     }
 
     #[test]
