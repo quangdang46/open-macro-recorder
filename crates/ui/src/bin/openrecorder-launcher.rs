@@ -292,6 +292,14 @@ fn main_inner() -> ExitCode {
         None => {}
     }
 
+    // Self-heal a stale autostart entry (binary moved since the
+    // user enabled AutoStart) before the instance check, so even a
+    // launch that forwards ShowMe to a still-running old copy
+    // repoints logon autostart at this exe. No-op unless autostart
+    // is on, not disabled outside the app, and its target is gone
+    // (see `heal_stale_auto_start_registration`).
+    launcher_dialogs::heal_stale_auto_start_registration();
+
     // Snapshot the OS dark-mode flag before any appearance override —
     // caption chrome follows the system appearance.
     openrecorder_ui::strips::init_chrome_dark();
