@@ -17,6 +17,17 @@ verified on the target platform.
   head for both `x86_64-pc-windows-gnu` and `aarch64-apple-darwin`
   (2026-12-17). That is VM evidence only — not a claim that every
   platform is 100%.
+- All 27 unmerged audit/verify branches were reconciled against
+  main on 2026-12-17: every hunk is superseded or obsolete on main
+  (safe to delete; do not merge). The dirty audit-caption worktree
+  was likewise superseded; the dirty audit-single-instance tests
+  exposed two real bugs, fixed the same day: the single-instance
+  port scope now canonicalises the config dir (alternate spellings
+  forwarded to a dead port and lost the opened file; the
+  raw-spelling port is still tried for the upgrade window), and
+  file-watch prompts queue under the parent-canonicalised spelling
+  so one external change cannot prompt twice. Regression tests
+  pass (engine 1/1, ui file_watch 2/2).
 - The merged-slice verify queue has drained on this VM: the full
   engine/app/ui suites above cover the regression tests that landed
   test-pending behind the single-cargo lock. Individual
