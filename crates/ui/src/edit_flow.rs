@@ -15,7 +15,9 @@
 //! - Undo is fine-grained add/delete tracking via serialized `.mcr` text
 //!, NOT whole-document snapshots. Undo of an add
 //!   deletes the commands; undo of a delete re-parses and re-inserts them.
-//!   Undo of a delete marks dirty; undo of an add does NOT (C# asymmetry).
+//!   Undo/redo recompute `dirty` against the last saved/loaded content
+//!   (the C# asymmetry — undo-of-add never marking dirty — silently
+//!   dropped the prompt when undoing past a save).
 //! - Insert opens the per-type editor immediately: Cancel removes the row
 //!   and restores the previous dirty flag; OK selects the new row and logs
 //!   an `AddCommands` undo entry. Plain edit never logs undo.
@@ -762,6 +764,14 @@ pub struct AppState {
     /// it permanently.
     title_license_suffix: bool,
     dirty: bool,
+    /// Canonical serialization of the document as last loaded/saved
+    /// (empty for a fresh document). Undo/redo compare against it so
+    /// `dirty` tracks whether the content actually differs from disk:
+    /// undoing back to the saved state is clean, undoing PAST a save
+    /// (removing rows the file now contains) is dirty — the C#
+    /// `DeleteAt`-never-dirties asymmetry lost that prompt and the
+    /// change with it.
+    saved_text: String,
     /// `InitFileSystemWatcher` — armed on the last real `.mcr` path;
     /// `New` leaves it running (C# quirk).
     file_watch: Option<crate::file_watch::FileWatch>,
@@ -891,6 +901,7 @@ impl AppState {
             title_set: false,
             title_license_suffix: true,
             dirty: false,
+            saved_text: String::new(),
             file_watch: None,
             clipboard_text: String::new(),
             clipboard_host: None,
@@ -1461,13 +1472,11 @@ impl AppState {
         match action.kind {
             // Undo of an add = UndoDeleteAt: remove the added commands.
             // `DeleteAt` no-ops unless `length <= Items.Count - index`
-            // (a shrunk list is left untouched, not truncated) and does
-            // NOT mark dirty.
+            // (a shrunk list is left untouched, not truncated).
             UndoActionKind::AddCommands => {
                 self.remove_payload_rows(&action);
             }
             // Undo of a delete = UndoBulkAdd: re-parse + insert at index.
-            // C# sets _dirty = true.
             UndoActionKind::DeleteCommands => {
                 let cmds = Self::deserialize_commands(&action.commands_str);
                 let at = action.index.min(self.collection.len());
@@ -1483,7 +1492,6 @@ impl AppState {
                 // undoing that entry leaves the restored row behind
                 // and its redo duplicates it.
                 self.undo.repoint_dead_rows(action_pos, &cmds);
-                self.dirty = true;
                 // `BulkAddCommands` builds fresh `ListViewItem`s for the
                 // restored rows — they are NOT selected — while surviving
                 // selection/focus at or past the insert point shift by
@@ -1497,7 +1505,21 @@ impl AppState {
                 }
             }
         }
+        self.refresh_dirty_after_undo_redo();
         true
+    }
+
+    /// Recompute `dirty` after an undo/redo from the actual content
+    /// vs the last loaded/saved snapshot (see `saved_text`). A pending
+    /// insert/edit dialog keeps the flag set: its row is not part of
+    /// the saved document yet, and Cancel must not find a clean flag
+    /// over a document that no longer matches disk.
+    fn refresh_dirty_after_undo_redo(&mut self) {
+        if self.pending_dialog.is_some() {
+            self.dirty = true;
+            return;
+        }
+        self.dirty = Self::serialize_commands(self.collection.commands()) != self.saved_text;
     }
 
     /// Port of `UndoEngine.Redo` — inverse of [`AppState::undo`].
@@ -1520,7 +1542,6 @@ impl AppState {
                 // later Delete entry for these rows must follow the
                 // re-added objects, not the dead originals.
                 self.undo.repoint_dead_rows(action_pos, &cmds);
-                self.dirty = true;
                 // Re-added items were never selected in C# — only the
                 // surviving rows' selection/focus shift past the insert.
                 self.remap_after_insert(at, n);
@@ -1530,6 +1551,7 @@ impl AppState {
                 }
             }
         }
+        self.refresh_dirty_after_undo_redo();
         true
     }
 
@@ -2709,6 +2731,7 @@ impl AppState {
         self.title_set = true;
         self.title_license_suffix = false;
         self.dirty = false;
+        self.saved_text = String::new();
         self.undo.reset();
         self.clear_list_view_state();
         self.pending_dialog = None;
@@ -2850,6 +2873,7 @@ impl AppState {
                 }
             }
             self.dirty = false;
+            self.saved_text = Self::serialize_commands(self.collection.commands());
             self.undo.reset();
             // `Items.Clear()` + `BulkAddCommands(.., 0)` — every
             // `ListViewItem` is fresh; the next book access rebuilds
@@ -2986,6 +3010,7 @@ impl AppState {
         self.file_path = Some(absolutize_path(path));
         self.title_set = true;
         self.dirty = false;
+        self.saved_text = Self::serialize_commands(self.collection.commands());
         Ok(())
     }
 
@@ -5275,7 +5300,7 @@ mod tests {
     }
 
     #[test]
-    fn undo_of_delete_marks_dirty_but_undo_of_add_does_not() {
+    fn undo_redo_dirty_tracks_saved_content() {
         let dir = std::env::temp_dir().join(format!("orr-ef-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.mcr");
@@ -5287,16 +5312,58 @@ mod tests {
         ));
         assert!(!state.dirty());
 
-        // Delete -> undo re-inserts -> dirty = true (C# UndoBulkAdd).
+        // Delete -> undo restores exactly the saved content -> clean
+        // again (no spurious "Changes are not saved!" prompt).
         state.set_selection(&[0]);
         state.delete_selected(false);
-        state.undo();
         assert!(state.dirty());
+        state.undo();
+        assert!(!state.dirty());
 
-        // Redo deletes again — C# UndoDeleteAt does not touch _dirty.
-        let dirty_after_undo = state.dirty();
+        // Redo deletes again -> content differs from disk -> dirty.
         state.redo();
-        assert_eq!(state.dirty(), dirty_after_undo);
+        assert!(state.dirty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_past_a_save_marks_dirty_and_redo_back_is_clean() {
+        // Regression: insert -> save -> undo removed the saved row
+        // while `dirty` stayed false (C# DeleteAt asymmetry), so
+        // closing discarded the change with no prompt. Same for
+        // delete -> save -> undo restoring a row the file lacks.
+        let dir = std::env::temp_dir().join(format!("orr-ef-undo-save-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mcr");
+        let path_str = path.to_str().unwrap().to_string();
+        fs::write(&path, "DELAY : 5\n").unwrap();
+        let mut state = AppState::new();
+        assert!(matches!(
+            state.open_file(&path_str),
+            FileOutcome::Loaded { .. }
+        ));
+
+        // Paste a row, save it, then undo past the save.
+        state.set_clipboard_text("DELAY : 9\n");
+        let _ = state.paste();
+        assert!(state.dirty());
+        state.save_file(&path_str).unwrap();
+        assert!(!state.dirty());
+        assert!(state.undo());
+        assert!(state.dirty(), "undo past save must prompt on close");
+        assert!(state.redo());
+        assert!(!state.dirty(), "redo back to saved content is clean");
+
+        // Delete a row, save, then undo restores it -> dirty; redo
+        // deletes it again -> back to the saved content, clean.
+        state.set_selection(&[0]);
+        state.delete_selected(false);
+        state.save_file(&path_str).unwrap();
+        assert!(!state.dirty());
+        assert!(state.undo());
+        assert!(state.dirty());
+        assert!(state.redo());
+        assert!(!state.dirty());
         let _ = fs::remove_dir_all(&dir);
     }
 
