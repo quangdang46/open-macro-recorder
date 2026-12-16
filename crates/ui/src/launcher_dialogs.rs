@@ -407,6 +407,18 @@ pub fn commit_settings(runtime: &LauncherRuntime, draft: &LauncherSettingsDraft)
 // same Run key on Windows, a `~/Library/LaunchAgents` plist on macOS
 // (documented substitution — no login-items API is wired). Both take
 // effect at next logon, like the Run key.
+//
+// Deliberate divergence from the reference probe (same class as the
+// Linux `Hidden`/`X-GNOME-Autostart-enabled` handling below): the
+// reference only checks that the Run value exists. Turning the entry
+// off in Task Manager's Startup tab leaves the Run value in place
+// and records the disable under `Explorer\StartupApproved\Run`, and
+// `launchctl disable` likewise leaves the LaunchAgent plist in
+// place — probing mere existence showed the checkbox checked for an
+// entry that no longer autostarts. The probes below therefore also
+// read that disabled state, and re-checking the box clears it
+// (writing the Run value / plist alone would not re-enable an entry
+// the OS was told to keep off).
 
 /// Run-key command line for the launcher exe. Quoted: an install
 /// under `C:\Program Files\...` (the default) otherwise makes the
@@ -432,21 +444,148 @@ fn run_value_present(rc: u32, data: &[u8]) -> bool {
     rc == ERROR_MORE_DATA || (rc == 0 && data.iter().any(|&b| b != 0))
 }
 
-/// `AutoStart` apply errors propagate to [`commit_settings`], which
-/// reports them to the user (U6) instead of log-and-continue.
-#[cfg(windows)]
-fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
-    use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_CREATE_SUB_KEY, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+/// Run-value name on Windows and launchd `Label` on macOS.
+#[cfg(any(windows, target_os = "macos", test))]
+const AUTOSTART_LABEL: &str = "OpenMacroRecorder Hotkey Launcher";
+
+/// Whether a `StartupApproved\Run` binary value marks the entry
+/// disabled. Task Manager writes 12 bytes: first byte `0x02` =
+/// enabled, `0x03` = disabled (the remaining bytes then hold the
+/// disable time); in general an odd first byte is disabled and an
+/// even one enabled. No value at all means never toggled = enabled,
+/// which the caller handles by only calling this on present data.
+#[cfg(any(windows, test))]
+fn startup_approved_disabled(data: &[u8]) -> bool {
+    data.first().is_some_and(|b| b & 1 == 1)
+}
+
+/// Whether `launchctl print-disabled gui/<uid>` output carries a
+/// disabled override for `label`. The output lists every explicit
+/// override, enabled ones included (`"label" => enabled`, older
+/// releases `=> false`; disabled is `=> disabled`, older `=> true`),
+/// so the whole trimmed line must match — a bare label grep would
+/// also hit the enabled record `launchctl enable` leaves behind.
+#[cfg(any(target_os = "macos", test))]
+fn launchd_override_disabled(text: &str, label: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        line == format!("\"{label}\" => disabled") || line == format!("\"{label}\" => true")
+    })
+}
+
+/// Whether a LaunchAgent plist carries `<key>Disabled</key>` with a
+/// true value (launchd then refuses to load it even without a
+/// `launchctl disable` override). Our own plist never writes the
+/// key; this covers a hand-edited one.
+#[cfg(any(target_os = "macos", test))]
+fn launch_agent_plist_disabled(text: &str) -> bool {
+    let Some(rest) = text.split("<key>Disabled</key>").nth(1) else {
+        return false;
     };
+    let rest = rest.trim_start();
+    rest.starts_with("<true/>") || rest.starts_with("<true />")
+}
 
-    const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-    const VALUE_NAME: &str = "OpenMacroRecorder Hotkey Launcher";
+#[cfg(windows)]
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
-    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-    let sub_key = wide(RUN_KEY);
-    let value_name = wide(VALUE_NAME);
+/// Where Task Manager's Startup tab records an entry turned off
+/// there (the Run value itself stays).
+#[cfg(windows)]
+const STARTUP_APPROVED_RUN_KEY: &str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+
+#[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Raw bytes of an HKCU value, `None` when the key/value is absent
+/// or unreadable.
+#[cfg(windows)]
+fn reg_query_value(sub_key: &str, value_name: &str) -> Option<Vec<u8>> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+    };
+    let sub_key = wide(sub_key);
+    let value_name = wide(value_name);
+    let mut hk: HKEY = std::ptr::null_mut();
+    // SAFETY: standard registry calls; buffers are NUL-terminated UTF-16.
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            sub_key.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hk,
+        )
+    };
+    if rc != 0 || hk.is_null() {
+        return None;
+    }
+    let result = (|| {
+        let mut len = 0u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hk,
+                value_name.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let mut rc = unsafe {
+            RegQueryValueExW(
+                hk,
+                value_name.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        // ERROR_MORE_DATA: the value grew between the sizing call
+        // and the read (or is simply long) — `len` now holds the
+        // required size, so resize and retry once instead of
+        // reporting a present value as absent.
+        if rc == 234 {
+            buf.resize(len as usize, 0);
+            rc = unsafe {
+                RegQueryValueExW(
+                    hk,
+                    value_name.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr(),
+                    &mut len,
+                )
+            };
+        }
+        (rc == 0).then(|| {
+            buf.truncate(len as usize);
+            buf
+        })
+    })();
+    unsafe {
+        RegCloseKey(hk);
+    }
+    result
+}
+
+/// Set an HKCU value, creating the key if needed.
+#[cfg(windows)]
+fn reg_set_value(sub_key: &str, value_name: &str, ty: u32, data: &[u8]) -> io::Result<()> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_CREATE_SUB_KEY,
+        KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
+    };
+    let sub_key = wide(sub_key);
+    let value_name = wide(value_name);
     let mut hk: HKEY = std::ptr::null_mut();
     let mut disp: u32 = 0;
     // SAFETY: standard registry calls; buffers are NUL-terminated UTF-16.
@@ -466,37 +605,130 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
     if rc != 0 || hk.is_null() {
         return Err(io::Error::from_raw_os_error(rc as i32));
     }
-    let result = (|| -> io::Result<()> {
-        if enabled {
-            let exe = std::env::current_exe()?;
-            let data = wide(&windows_run_value(&exe.to_string_lossy()));
-            let rc = unsafe {
-                RegSetValueExW(
-                    hk,
-                    value_name.as_ptr(),
-                    0,
-                    REG_SZ,
-                    data.as_ptr() as *const u8,
-                    (data.len() * 2) as u32,
-                )
-            };
-            if rc != 0 {
-                return Err(io::Error::from_raw_os_error(rc as i32));
-            }
-        } else {
-            let rc = unsafe { RegDeleteValueW(hk, value_name.as_ptr()) };
-            // C# swallows delete failures (value may not exist) — ERROR_FILE_NOT_FOUND
-            // (2) and ERROR_PATH_NOT_FOUND (3) are both benign.
-            if rc != 0 && rc != 2 && rc != 3 {
-                return Err(io::Error::from_raw_os_error(rc as i32));
-            }
-        }
-        Ok(())
-    })();
+    let rc = unsafe {
+        RegSetValueExW(
+            hk,
+            value_name.as_ptr(),
+            0,
+            ty,
+            data.as_ptr(),
+            data.len() as u32,
+        )
+    };
     unsafe {
         RegCloseKey(hk);
     }
-    result
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    Ok(())
+}
+
+/// `AutoStart` apply errors propagate to [`commit_settings`], which
+/// reports them to the user (U6) instead of log-and-continue.
+#[cfg(windows)]
+fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_BINARY, REG_SZ,
+    };
+    if enabled {
+        let exe = std::env::current_exe()?;
+        let data = wide(&windows_run_value(&exe.to_string_lossy()));
+        let bytes: Vec<u8> = data.iter().flat_map(|u| u.to_le_bytes()).collect();
+        reg_set_value(RUN_KEY, AUTOSTART_LABEL, REG_SZ, &bytes)?;
+        // An entry turned off in Task Manager stays off until its
+        // StartupApproved record flips back — writing the Run value
+        // alone would leave the checkbox checked but nothing
+        // autostarting. Only touch the record when it actually
+        // disables the entry, so a fresh registration leaves no
+        // StartupApproved footprint.
+        if reg_query_value(STARTUP_APPROVED_RUN_KEY, AUTOSTART_LABEL)
+            .is_some_and(|data| startup_approved_disabled(&data))
+        {
+            // The 12-byte enabled record Task Manager itself writes.
+            let mut approved = [0u8; 12];
+            approved[0] = 0x02;
+            reg_set_value(
+                STARTUP_APPROVED_RUN_KEY,
+                AUTOSTART_LABEL,
+                REG_BINARY,
+                &approved,
+            )?;
+        }
+        return Ok(());
+    }
+    // Deleting the Run value is enough: a leftover StartupApproved
+    // record is inert without it, and the enable path above clears
+    // a disabling one if the box is checked again.
+    let sub_key = wide(RUN_KEY);
+    let value_name = wide(AUTOSTART_LABEL);
+    let mut hk: HKEY = std::ptr::null_mut();
+    // SAFETY: standard registry calls; buffers are NUL-terminated UTF-16.
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            sub_key.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hk,
+        )
+    };
+    if rc != 0 || hk.is_null() {
+        // No Run key at all — already unregistered (the reference
+        // swallows delete failures the same way).
+        return Ok(());
+    }
+    let rc = unsafe { RegDeleteValueW(hk, value_name.as_ptr()) };
+    unsafe {
+        RegCloseKey(hk);
+    }
+    // ERROR_FILE_NOT_FOUND (2) and ERROR_PATH_NOT_FOUND (3) are benign.
+    if rc != 0 && rc != 2 && rc != 3 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+const LAUNCH_AGENT_PLIST_FILE: &str = "com.openmacrorecorder.hotkeylauncher.plist";
+
+#[cfg(target_os = "macos")]
+fn launch_agent_plist_path() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|b| {
+        b.home_dir()
+            .join("Library/LaunchAgents")
+            .join(LAUNCH_AGENT_PLIST_FILE)
+    })
+}
+
+/// `gui/<uid>` launchd domain target for this user.
+#[cfg(target_os = "macos")]
+fn launchd_gui_domain() -> String {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    // SAFETY: getuid has no failure mode and no preconditions.
+    format!("gui/{}", unsafe { getuid() })
+}
+
+/// Whether launchd holds a persistent disabled override for our
+/// label (`launchctl disable`, kept outside the plist). `None`
+/// when `launchctl print-disabled` itself fails — unknown, never
+/// read as disabled.
+#[cfg(target_os = "macos")]
+fn launchd_disabled_override() -> Option<bool> {
+    let out = std::process::Command::new("/bin/launchctl")
+        .args(["print-disabled", &launchd_gui_domain()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(launchd_override_disabled(
+        &String::from_utf8_lossy(&out.stdout),
+        AUTOSTART_LABEL,
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -504,8 +736,11 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
     let dir = directories::BaseDirs::new()
         .map(|b| b.home_dir().join("Library/LaunchAgents"))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home dir"))?;
-    let plist = dir.join("com.openmacrorecorder.hotkeylauncher.plist");
+    let plist = dir.join(LAUNCH_AGENT_PLIST_FILE);
     if !enabled {
+        // Removing the plist is enough: a leftover disabled
+        // override is inert without it, and the enable path below
+        // clears it if the box is checked again.
         return match std::fs::remove_file(&plist) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -529,7 +764,7 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
          <plist version=\"1.0\"><dict>\n\
-         \x20 <key>Label</key><string>OpenMacroRecorder Hotkey Launcher</string>\n\
+         \x20 <key>Label</key><string>{AUTOSTART_LABEL}</string>\n\
          \x20 <key>ProgramArguments</key><array>\n\
          \x20   <string>{escaped}</string>\n\
          \x20 </array>\n\
@@ -537,7 +772,36 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
          </dict></plist>\n"
     );
     // Atomic replace: a torn plist silently disables autostart.
-    openrecorder_engine::write_file_atomic(&plist, body.as_bytes())
+    openrecorder_engine::write_file_atomic(&plist, body.as_bytes())?;
+    // A `launchctl disable` override survives rewriting the plist
+    // and launchd would still refuse to load it at login — clear it
+    // when the user explicitly checks the box. Only when a disabled
+    // override actually exists, so a fresh registration leaves no
+    // explicit enabled record behind; when the override state is
+    // unknown, try anyway but don't fail the save over it (the
+    // plist alone autostarts whenever no override exists).
+    let target = format!("{}/{AUTOSTART_LABEL}", launchd_gui_domain());
+    match launchd_disabled_override() {
+        Some(true) => {
+            let status = std::process::Command::new("/bin/launchctl")
+                .args(["enable", &target])
+                .status()?;
+            if !status.success() {
+                return Err(io::Error::other(format!(
+                    "launchctl enable {target} failed ({status}); \
+                     the LaunchAgent plist was written but launchd \
+                     still holds a disabled override for it"
+                )));
+            }
+        }
+        None => {
+            let _ = std::process::Command::new("/bin/launchctl")
+                .args(["enable", &target])
+                .status();
+        }
+        Some(false) => {}
+    }
+    Ok(())
 }
 
 /// XDG autostart entry file name under `$XDG_CONFIG_HOME/autostart`
@@ -697,62 +961,46 @@ fn apply_auto_start_platform(_enabled: bool) -> io::Result<()> {
 
 /// `Settings` static ctor: `_autoStart = RunKey.GetValue(
 /// "OpenMacroRecorder Hotkey Launcher", "") != ""` — the checkbox reflects
-/// the actual OS registration, probed once. `None` on platforms with
-/// no equivalent so callers can fall back to the JSON store.
+/// the actual OS registration, probed once (plus the disabled-state
+/// divergence in the section comment above). `None` on platforms
+/// with no equivalent so callers can fall back to the JSON store.
 #[cfg(windows)]
 fn auto_start_probe() -> Option<bool> {
-    use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
-    };
-    const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-    const VALUE_NAME: &str = "OpenMacroRecorder Hotkey Launcher";
-    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-    let sub_key = wide(RUN_KEY);
-    let value_name = wide(VALUE_NAME);
-    let mut hk: HKEY = std::ptr::null_mut();
-    // SAFETY: standard registry calls; buffers are NUL-terminated UTF-16.
-    let rc = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            sub_key.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut hk,
-        )
-    };
-    if rc != 0 || hk.is_null() {
+    // GetValue(name, "") != "" — missing value or empty string
+    // (just the UTF-16 NUL) -> not registered; a long value still
+    // counts (`reg_query_value` sizes/retries on ERROR_MORE_DATA,
+    // `run_value_present` keeps the bare-NUL/empty rule).
+    let registered =
+        reg_query_value(RUN_KEY, AUTOSTART_LABEL).is_some_and(|data| run_value_present(0, &data));
+    if !registered {
         return Some(false);
     }
-    let mut buf = [0u8; 1024];
-    let mut len = buf.len() as u32;
-    let mut ty = 0u32;
-    let rc = unsafe {
-        RegQueryValueExW(
-            hk,
-            value_name.as_ptr(),
-            std::ptr::null(),
-            &mut ty,
-            buf.as_mut_ptr(),
-            &mut len,
-        )
-    };
-    unsafe {
-        RegCloseKey(hk);
-    }
-    // GetValue(name, "") != "" — missing value or empty string -> false.
-    // On ERROR_MORE_DATA `len` is the required size and `buf` holds a
-    // truncated prefix; `run_value_present` treats it as registered.
-    let filled = (len as usize).min(buf.len());
-    Some(run_value_present(rc, &buf[..filled]))
+    // Turned off in Task Manager's Startup tab: the Run value stays
+    // but Explorer will not run it (see the section comment).
+    let disabled = reg_query_value(STARTUP_APPROVED_RUN_KEY, AUTOSTART_LABEL)
+        .is_some_and(|data| startup_approved_disabled(&data));
+    Some(!disabled)
 }
 
 #[cfg(target_os = "macos")]
 fn auto_start_probe() -> Option<bool> {
-    let plist = directories::BaseDirs::new().map(|b| {
-        b.home_dir()
-            .join("Library/LaunchAgents/com.openmacrorecorder.hotkeylauncher.plist")
-    })?;
-    Some(plist.exists())
+    let plist = launch_agent_plist_path()?;
+    match std::fs::read_to_string(&plist) {
+        Ok(text) => {
+            if launch_agent_plist_disabled(&text) {
+                return Some(false);
+            }
+        }
+        // Missing plist: not registered. Unreadable-but-present:
+        // don't claim disabled (OK would then delete a live entry
+        // the user never unchecked), same as the Linux probe.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return Some(true),
+    }
+    // `launchctl disable` keeps the plist and records the override
+    // outside it; unknown override state (print-disabled failed)
+    // is not read as disabled.
+    Some(launchd_disabled_override() != Some(true))
 }
 
 /// Whether an XDG autostart entry's text actually autostarts.
@@ -1320,6 +1568,71 @@ mod tests {
             autostart_entry_enabled(&text),
             "injected Hidden=true must stay inside the Icon value"
         );
+    }
+
+    /// Turning the entry off in Task Manager's Startup tab leaves
+    /// the Run value and writes a StartupApproved record whose
+    /// first byte is odd (0x03 + disable time); even (0x02) is
+    /// enabled. The probe must report the disabled record, or the
+    /// checkbox lies checked for an entry Explorer won't run.
+    #[test]
+    fn windows_startup_approved_disabled_byte() {
+        assert!(!startup_approved_disabled(&[]));
+        assert!(!startup_approved_disabled(&[0x02; 12]));
+        assert!(!startup_approved_disabled(&[0x04, 0, 0, 0]));
+        assert!(!startup_approved_disabled(&[0x06, 0, 0, 0]));
+        assert!(startup_approved_disabled(&[0x03, 0, 0, 0, 1, 2, 3, 4]));
+        assert!(startup_approved_disabled(&[0x01]));
+        assert!(startup_approved_disabled(&[0x07, 0, 0, 0]));
+    }
+
+    /// `launchctl disable` keeps the plist and records the override
+    /// outside it; `print-disabled` lists enabled overrides too, so
+    /// only an exact disabled line for our label counts.
+    #[test]
+    fn macos_launchd_override_disabled_line() {
+        let label = AUTOSTART_LABEL;
+        let disabled = format!(
+            "disabled services = {{\n\t\"com.example.other\" => enabled\n\t\"{label}\" => disabled\n}}\n"
+        );
+        assert!(launchd_override_disabled(&disabled, label));
+        // Older releases print true/false instead of disabled/enabled.
+        assert!(launchd_override_disabled(
+            &format!("\t\"{label}\" => true\n"),
+            label
+        ));
+        assert!(!launchd_override_disabled(
+            &format!("\t\"{label}\" => enabled\n"),
+            label
+        ));
+        assert!(!launchd_override_disabled(
+            &format!("\t\"{label}\" => false\n"),
+            label
+        ));
+        // No record: follows the plist (enabled). A different
+        // label's disabled record must not count, nor a prefix.
+        assert!(!launchd_override_disabled(
+            "disabled services = {\n}\n",
+            label
+        ));
+        assert!(!launchd_override_disabled(
+            &format!("\t\"{label} 2\" => disabled\n"),
+            label
+        ));
+    }
+
+    /// A hand-edited plist with `<key>Disabled</key><true/>` never
+    /// loads, override or not; our own plist has no such key.
+    #[test]
+    fn macos_launch_agent_plist_disabled_key() {
+        assert!(launch_agent_plist_disabled(
+            "<dict><key>Disabled</key><true/></dict>"
+        ));
+        assert!(launch_agent_plist_disabled(
+            "<key>Disabled</key>\n  <true />"
+        ));
+        assert!(!launch_agent_plist_disabled("<key>Disabled</key><false/>"));
+        assert!(!launch_agent_plist_disabled("<key>RunAtLoad</key><true/>"));
     }
 
     /// w10-settings-lenient-siblings-ftx: a wrong-typed field drops only
