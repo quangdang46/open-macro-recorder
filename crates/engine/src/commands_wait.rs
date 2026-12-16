@@ -1522,4 +1522,304 @@ mod tests {
             "WAIT FOR PROCESS : chrome.exe : appear : 0 : 0"
         );
     }
+
+    // ---- WAIT/DELAY boundary audit pins (2026-12-16) ----
+
+    #[test]
+    fn wait_for_user_nonpositive_key_never_registers_resume_chord() {
+        // `key <= 0` can never register (`Hotkey.Empty` throws in
+        // `GetCanRegister`), so the wait is skipped entirely — but the
+        // abort chord is still registered (and deferred-unregistered)
+        // exactly like the resume-register-failure path.
+        for key in [0, -5] {
+            let mut f = Fixture::new();
+            let mut cmd = WaitForUserCommand::new();
+            cmd.wait_for_anything = false;
+            cmd.key = key;
+            let start = Instant::now();
+            cmd.process(&mut f.ctx());
+            assert!(
+                start.elapsed() < Duration::from_millis(200),
+                "key {key} must skip the wait"
+            );
+            let registered = f.host.registered.lock().unwrap();
+            assert_eq!(registered.len(), 1, "key {key}: abort chord only");
+            assert_eq!(
+                registered[0],
+                (f.settings.abort_play_key, f.settings.abort_play_key_mod)
+            );
+            drop(registered);
+            let pending = crate::command::take_wait_user_pending_unregisters();
+            assert_eq!(pending.len(), 1, "key {key}: abort unregister only");
+            assert_eq!(f.playback.stop_calls.get(), 0);
+            assert_eq!(f.playback.resume_wait_calls.get(), 1);
+        }
+    }
+
+    #[test]
+    fn wait_commands_exit_immediately_when_playback_stopped() {
+        // Stop must break every unbounded (timeout == 0) wait, not just
+        // WAIT FOR WINDOW: cursor, process, and both WAIT FOR USER
+        // modes. None of these may sit out a poll slice first.
+        let mut f = Fixture::new();
+        f.host.wait_cursor_remaining.store(100, Ordering::SeqCst);
+        f.playback.stopped.set(true);
+        let start = Instant::now();
+        WaitForCursorCommand::new().process(&mut f.ctx());
+        assert!(start.elapsed() < Duration::from_millis(200), "cursor");
+
+        let mut f = Fixture::new();
+        f.host.process_exists_result = true; // disappear never satisfied
+        f.playback.stopped.set(true);
+        let mut cmd = WaitForProcessCommand::new();
+        cmd.process_name = "chrome.exe".to_string();
+        cmd.exists = false;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        assert!(start.elapsed() < Duration::from_millis(200), "process");
+
+        // Any-input mode with no input ever arriving.
+        let mut f = Fixture::new();
+        *f.host.poll_events.lock().unwrap() = vec![(60_000, PollEvent::KeyDown(0x41))];
+        f.playback.stopped.set(true);
+        let mut cmd = WaitForUserCommand::new();
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        assert!(start.elapsed() < Duration::from_millis(200), "user/any");
+        assert_eq!(f.playback.resume_wait_calls.get(), 1);
+
+        // Hotkey mode: chords register, the loop is skipped, and both
+        // unregisters are still deferred (no chord left armed).
+        let mut f = Fixture::new();
+        f.playback.stopped.set(true);
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        assert!(start.elapsed() < Duration::from_millis(200), "user/hotkey");
+        assert_eq!(f.host.registered.lock().unwrap().len(), 2);
+        assert_eq!(
+            crate::command::take_wait_user_pending_unregisters().len(),
+            2
+        );
+        assert_eq!(f.playback.stop_calls.get(), 0);
+    }
+
+    #[test]
+    fn wait_disappear_already_satisfied_returns_without_sleeping() {
+        // The mirror of the appear fast path: a disappear wait whose
+        // target is already gone must not burn a 500 ms poll slice.
+        let mut f = Fixture::new();
+        f.host.window_exists_result = false;
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "Ghost".to_string();
+        cmd.exists = false;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 1);
+
+        let mut f = Fixture::new();
+        f.host.process_exists_result = false;
+        let mut cmd = WaitForProcessCommand::new();
+        cmd.process_name = "ghost.exe".to_string();
+        cmd.exists = false;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert_eq!(*f.host.last_process_name.lock().unwrap(), "ghost.exe");
+    }
+
+    #[test]
+    fn wait_extreme_timeouts_neither_overflow_nor_hang() {
+        // Programmatic extremes (the parser/dialog keep timeouts inside
+        // i32 / 0..=1_000_000): i64::MIN behaves like any negative
+        // timeout (immediate exit, existence never polled), i64::MAX
+        // must not overflow the slice arithmetic before the stop check.
+        let mut f = Fixture::new();
+        f.host.window_exists_result = false;
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.pause_in_milliseconds = i64::MIN;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 0);
+
+        let mut f = Fixture::new();
+        f.host.process_exists_result = false;
+        let mut cmd = WaitForProcessCommand::new();
+        cmd.process_name = "ghost.exe".to_string();
+        cmd.pause_in_milliseconds = -1;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert!(f.host.last_process_name.lock().unwrap().is_empty());
+
+        let mut f = Fixture::new();
+        f.host.window_exists_result = false;
+        f.playback.stopped.set(true);
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.pause_in_milliseconds = i64::MAX;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        assert!(start.elapsed() < Duration::from_millis(200));
+
+        let mut f = Fixture::new();
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false;
+        cmd.pause_in_milliseconds = i64::MIN;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert_eq!(
+            crate::command::take_wait_user_pending_unregisters().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn wait_edit_dialog_fields_round_trip_and_mode_guard() {
+        use crate::command::{
+            EditDialogFields, WaitForProcessDialogFields, WaitForUserDialogFields,
+            WaitForWindowDialogFields,
+        };
+
+        // WAIT FOR USER: saving in any-input mode must NOT overwrite the
+        // stored resume chord (the dialog only writes Key/Modifiers in
+        // hotkey mode); switching to hotkey mode replaces it.
+        let mut cmd = WaitForUserCommand::new();
+        cmd.apply_edit_dialog_fields(&EditDialogFields::WaitForUser(WaitForUserDialogFields {
+            wait_for_anything: true,
+            key: 65,
+            modifiers: HotkeyModifiers::SHIFT,
+            pause_in_milliseconds: 250,
+        }));
+        assert!(cmd.wait_for_anything);
+        assert_eq!(cmd.key, 88);
+        assert_eq!(
+            cmd.modifiers,
+            HotkeyModifiers::ALT | HotkeyModifiers::CONTROL
+        );
+        assert_eq!(cmd.pause_in_milliseconds, 250);
+        cmd.apply_edit_dialog_fields(&EditDialogFields::WaitForUser(WaitForUserDialogFields {
+            wait_for_anything: false,
+            key: 65,
+            modifiers: HotkeyModifiers::SHIFT,
+            pause_in_milliseconds: 0,
+        }));
+        assert!(!cmd.wait_for_anything);
+        assert_eq!(cmd.key, 65);
+        assert_eq!(cmd.modifiers, HotkeyModifiers::SHIFT);
+        assert_eq!(cmd.describe()[1], "Shift+A");
+
+        // Window/process: every field round-trips through the dialog
+        // accessors, and a foreign variant is ignored.
+        let mut win = WaitForWindowCommand::new();
+        win.apply_edit_dialog_fields(&EditDialogFields::WaitForWindow(
+            WaitForWindowDialogFields {
+                window_caption: "a : b".to_string(),
+                exists: false,
+                pause_in_milliseconds: 1000,
+                treat_as_regex: true,
+            },
+        ));
+        assert_eq!(win.to_line(), "WAIT FOR : a :: b : disappear : 1000 : 1");
+        win.apply_edit_dialog_fields(&EditDialogFields::WaitForProcess(
+            WaitForProcessDialogFields {
+                process_name: "x.exe".to_string(),
+                exists: true,
+                pause_in_milliseconds: 0,
+                treat_as_regex: false,
+            },
+        ));
+        assert_eq!(win.window_caption, "a : b", "foreign variant ignored");
+
+        let mut proc = WaitForProcessCommand::new();
+        proc.apply_edit_dialog_fields(&EditDialogFields::WaitForProcess(
+            WaitForProcessDialogFields {
+                process_name: "a : b.exe".to_string(),
+                exists: false,
+                pause_in_milliseconds: 500,
+                treat_as_regex: true,
+            },
+        ));
+        assert_eq!(
+            proc.to_line(),
+            "WAIT FOR PROCESS : a :: b.exe : disappear : 500 : 1"
+        );
+    }
+
+    #[test]
+    fn wait_and_delay_parse_serialize_boundaries() {
+        // Parse -> serialize pins for the whole WAIT/DELAY family,
+        // including the abs'd timeouts, the sequential-try tail (a bad
+        // or overflowing ms discards the regex flag too, without a
+        // parse error), and DELAY's randomize-field rules.
+        let round_trip = |line: &str| -> String {
+            let cmds =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        };
+        for (line, expected) in [
+            ("WAIT FOR CURSOR", "WAIT FOR CURSOR"),
+            (
+                "WAIT FOR : a :: b : disappear : -5000 : 1",
+                "WAIT FOR : a :: b : disappear : 5000 : 1",
+            ),
+            (
+                "WAIT FOR : t : appear : 2147483647 : 1",
+                "WAIT FOR : t : appear : 2147483647 : 1",
+            ),
+            // int.Parse overflow inside the try: ms AND regex default.
+            (
+                "WAIT FOR : t : appear : 2147483648 : 1",
+                "WAIT FOR : t : appear : 0 : 0",
+            ),
+            // Math.Abs(int.MinValue) throws inside the same try.
+            (
+                "WAIT FOR PROCESS : a :: b.exe : appear : -2147483648 : 1",
+                "WAIT FOR PROCESS : a :: b.exe : appear : 0 : 0",
+            ),
+            // Any-input mode: key/modifier fields are not even parsed,
+            // so garbage there keeps the 88 / Alt|Ctrl defaults; the
+            // timeout is abs'd.
+            (
+                "WAIT FOR USER : garbage : fields : 1 : -250",
+                "WAIT FOR USER : 88 : 3 : 1 : 250",
+            ),
+            (
+                "WAIT FOR USER : 0 : 0 : 0 : 0",
+                "WAIT FOR USER : 0 : 0 : 0 : 0",
+            ),
+            // The anything flag is the exact string "1".
+            (
+                "WAIT FOR USER : 88 : 3 : 2 : 100",
+                "WAIT FOR USER : 88 : 3 : 0 : 100",
+            ),
+            ("DELAY : 0", "DELAY : 0"),
+            ("DELAY : -50", "DELAY : -50"),
+            // Randomize off: the stored randMs is dropped on serialize
+            // (pinned loss, matches the reference).
+            ("DELAY : 5 : 0 : 999", "DELAY : 5"),
+            ("DELAY : 5 : 1 : -100", "DELAY : 5 : 1 : -100"),
+            (
+                "DELAY : 2147483647 : 1 : 2147483647",
+                "DELAY : 2147483647 : 1 : 2147483647",
+            ),
+        ] {
+            assert_eq!(round_trip(line), expected, "`{line}`");
+        }
+        // Outside-try failures are real parse errors: WAIT FOR USER's
+        // Math.Abs(int.MinValue) timeout, DELAY int overflow, and a
+        // DELAY randomize flag without its randMs field.
+        for line in [
+            "WAIT FOR USER : 88 : 3 : 0 : -2147483648",
+            "DELAY : 2147483648",
+            "DELAY : 5 : 1",
+        ] {
+            assert!(crate::mcr::parse_commands(line).is_err(), "`{line}`");
+        }
+    }
 }
