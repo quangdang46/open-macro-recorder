@@ -111,31 +111,40 @@ fn parse_bool_flag(value: &str, flag: &str) -> Result<bool> {
 
 /// Ask before replacing an existing `-o` output — the UI compile path
 /// has `confirm_save_overwrite` (`dialog_shell.rs`); the CLI used to
-/// replace silently. Returns `Ok(true)` when the compile may proceed.
+/// replace silently. Returns `true` when the compile may proceed.
 /// `--force` skips the prompt; a non-interactive stdin (EOF) or
 /// anything but `y`/`yes` declines. `stdin`/`stderr` are injected so
 /// tests can drive the prompt without a terminal.
+///
+/// A prompt that cannot be delivered (stderr is a broken pipe or a
+/// full disk — `2>/dev/full`, a closed log pipe under cron) declines
+/// instead of erroring or blocking on an answer to a question nobody
+/// saw; `--force` is the explicit escape. A stdin read error declines
+/// the same way EOF does, rather than surfacing as a raw I/O error.
 fn confirm_overwrite<R: BufRead, W: Write>(
     output: &Path,
     force: bool,
     stdin: &mut R,
     stderr: &mut W,
-) -> Result<bool> {
+) -> bool {
     if force || !output.exists() {
-        return Ok(true);
+        return true;
     }
-    writeln!(
+    if writeln!(
         stderr,
         "output {} already exists — overwrite? [y/N] ",
         output.display()
-    )?;
-    stderr.flush()?;
+    )
+    .and_then(|()| stderr.flush())
+    .is_err()
+    {
+        return false;
+    }
     let mut line = String::new();
-    stdin.read_line(&mut line)?;
-    Ok(matches!(
-        line.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
+    match stdin.read_line(&mut line) {
+        Ok(_) => matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+        Err(_) => false,
+    }
 }
 
 /// `parse_args_from` outcome: either a `--help` request (print `USAGE`,
@@ -432,7 +441,7 @@ fn run() -> Result<()> {
         args.force,
         &mut io::stdin().lock(),
         &mut io::stderr(),
-    )? {
+    ) {
         bail!(
             "aborted: {} already exists (pass --force to overwrite)",
             output.display()
@@ -601,13 +610,13 @@ mod tests {
 
         // Fresh output: no prompt, proceeds.
         let mut err = Vec::new();
-        assert!(confirm_overwrite(&fresh, false, &mut Cursor::new(b""), &mut err).unwrap());
+        assert!(confirm_overwrite(&fresh, false, &mut Cursor::new(b""), &mut err));
         assert!(err.is_empty());
 
         // Existing + "y" -> proceeds; prompt went to stderr.
         let mut err = Vec::new();
         assert!(
-            confirm_overwrite(&existing, false, &mut Cursor::new(b"y\n"), &mut err).unwrap()
+            confirm_overwrite(&existing, false, &mut Cursor::new(b"y\n"), &mut err)
         );
         assert!(String::from_utf8_lossy(&err).contains("already exists"));
 
@@ -617,26 +626,62 @@ mod tests {
             false,
             &mut Cursor::new(b"YES\n"),
             &mut Vec::new()
-        )
-        .unwrap());
+        ));
         assert!(!confirm_overwrite(
             &existing,
             false,
             &mut Cursor::new(b"n\n"),
             &mut Vec::new()
-        )
-        .unwrap());
+        ));
         assert!(!confirm_overwrite(
             &existing,
             false,
             &mut Cursor::new(b""),
             &mut Vec::new()
-        )
-        .unwrap());
+        ));
         // `--force` skips the prompt entirely, even for existing output.
         let mut err = Vec::new();
-        assert!(confirm_overwrite(&existing, true, &mut Cursor::new(b""), &mut err).unwrap());
+        assert!(confirm_overwrite(&existing, true, &mut Cursor::new(b""), &mut err));
         assert!(err.is_empty());
+
+        // Undeliverable prompt (broken/full stderr): decline rather
+        // than error or block waiting for an unseen answer — even
+        // though stdin would have said yes.
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+            }
+        }
+        assert!(!confirm_overwrite(
+            &existing,
+            false,
+            &mut Cursor::new(b"y\n"),
+            &mut FailingWriter
+        ));
+
+        // Stdin read error declines like EOF, not a raw I/O error.
+        struct FailingReader;
+        impl io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::Other, "unreadable"))
+            }
+        }
+        impl BufRead for FailingReader {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                Err(io::Error::new(io::ErrorKind::Other, "unreadable"))
+            }
+            fn consume(&mut self, _amt: usize) {}
+        }
+        assert!(!confirm_overwrite(
+            &existing,
+            false,
+            &mut FailingReader,
+            &mut Vec::new()
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
