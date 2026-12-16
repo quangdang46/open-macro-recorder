@@ -1286,7 +1286,7 @@ fn stream_in_place_backup(path: &Path, old_len: u64, growth: u64) -> Option<InPl
         opts.mode(mode);
     }
     let mut file = opts.open(&tmp).ok()?;
-    let copied = io::copy(&mut source.by_ref().take(old_len), &mut file).ok();
+    let copied = io::copy(&mut Read::by_ref(&mut source).take(old_len), &mut file).ok();
     let faithful =
         copied == Some(old_len) && source.metadata().map(|md| md.len()).ok() == Some(old_len);
     if !faithful {
@@ -1318,7 +1318,7 @@ fn rollback_in_place(file: &mut fs::File, backup: Option<&mut InPlaceBackup>, ol
             }
             InPlaceBackup::File { file: snapshot, .. } => {
                 let _ = snapshot.seek(SeekFrom::Start(0));
-                let _ = io::copy(&mut snapshot.by_ref().take(old_len), file);
+                let _ = io::copy(&mut Read::by_ref(snapshot).take(old_len), file);
             }
         }
     }
