@@ -7802,7 +7802,9 @@ mod tests {
     /// window bottom and its last rows were unreachable by mouse
     /// and invisible to keyboard nav. The drop panel already
     /// clamps + scrolls (DOC-14b); the mid/sub panels must do the
-    /// same and leaf popups must clamp their y inside the parent.
+    /// same and leaf popups must clamp height + y inside the parent
+    /// and scroll (a body shorter than the 374px IF leaf otherwise
+    /// leaves its last rows past the window bottom).
     #[test]
     fn insert_submenu_popups_clamp_and_scroll_inside_window() {
         let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
@@ -7814,14 +7816,15 @@ mod tests {
             "MenuMidPanel height must clamp to the drop panel and scroll"
         );
         assert!(
-            strip
-                .matches(
-                    "y: max(1px, min(1px + root.sub-anchor-y + flick.content-y, \
-                     root.height - 1px - root.items[root.open-sub].sub-h * 1px));"
-                )
+            strip.contains(
+                "y: max(1px, min(1px + root.sub-anchor-y + flick.content-y, \
+                 root.height - 1px - min(root.items[root.open-sub].sub-h * 1px, root.height - 2px)));"
+            ) && strip
+                .matches("height: min(root.items[root.open-sub].sub-h * 1px, root.height - 2px);")
                 .count()
-                >= 2,
-            "MenuLeafPanel y must clamp inside the mid panel"
+                >= 2
+                && strip.matches("content-height: root.content-h;").count() >= 3,
+            "MenuLeafPanel must clamp height to the mid panel and scroll its rows"
         );
         let ctx = std::fs::read_to_string(ui.join("context_menu.slint")).unwrap();
         assert!(
@@ -7835,9 +7838,11 @@ mod tests {
         assert!(
             ctx.contains(
                 "y: max(1px, min(1px + root.sub-anchor-y + flick.content-y, \
-                 root.height - 1px - root.items[root.open-sub].submenu-height * 1px));"
-            ),
-            "ContextMenuLeafPanel y must clamp inside the sub panel"
+                 root.height - 1px - min(root.items[root.open-sub].submenu-height * 1px, root.height - 2px)));"
+            ) && ctx.contains(
+                "height: min(root.items[root.open-sub].submenu-height * 1px, root.height - 2px);"
+            ) && ctx.matches("content-height: root.content-h;").count() >= 3,
+            "ContextMenuLeafPanel must clamp height to the sub panel and scroll its rows"
         );
     }
 
