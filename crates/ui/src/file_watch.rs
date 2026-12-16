@@ -886,8 +886,7 @@ mod tests {
         let dead = AtomicBool::new(false);
         let watched = canon(&file);
         let fire_rescan = || {
-            let mut ev = notify::Event::new(EventKind::Other);
-            ev.set_flag(Flag::Rescan);
+            let ev = notify::Event::new(EventKind::Other).set_flag(Flag::Rescan);
             notify_cb(Ok(ev), &watched, &pending, &self_writes, &writing, &dead);
         };
 
