@@ -925,13 +925,41 @@ const ORPHAN_TMP_MIN_AGE_NANOS: u128 = 3_600_000_000_000;
 /// Remove orphaned atomic-write tmp files from `dir`: names matching
 /// the exact `<name>.tmp.<pid>.<counter-hex>.<nanos>` scheme the
 /// atomic writers create, stamped more than
-/// [`ORPHAN_TMP_MIN_AGE_NANOS`] before `now_nanos`, and not created
-/// by this process. Anything else — fresh tmp files a concurrent
-/// writer may still rename, this process's own, unrelated user
-/// files that merely contain `.tmp.` — is left alone. Best-effort:
-/// unreadable entries and failed removals are skipped. Returns how
-/// many files were removed.
+/// [`ORPHAN_TMP_MIN_AGE_NANOS`] before `now_nanos`, not created by
+/// this process, and not modified within the same window. The mtime
+/// condition matters for the streaming writers (COPY FILE, compile):
+/// a copy that legitimately runs for over an hour carries an old
+/// name stamp but a fresh mtime, and must not be swept from under
+/// its writer. Anything else — fresh tmp files a concurrent writer
+/// may still rename, this process's own, unrelated user files that
+/// merely contain `.tmp.` — is left alone. Best-effort: unreadable
+/// entries and failed removals are skipped. Returns how many files
+/// were removed.
 pub fn sweep_orphan_tmp_files(dir: &Path, now_nanos: u128) -> usize {
+    sweep_orphan_tmp_files_filtered(dir, None, now_nanos)
+}
+
+/// [`sweep_orphan_tmp_files`] narrowed to orphans of one destination
+/// file: only `<file-name>.tmp.<pid>.<counter-hex>.<nanos>` siblings
+/// of `path` are candidates. This is the form safe to run in
+/// arbitrary user directories (macro save, COPY FILE destination,
+/// compile output), where sweeping every stale tmp-shaped name
+/// would reach files this save has no business touching; orphans of
+/// the very file being written again are unambiguously this app's.
+pub fn sweep_orphan_tmp_files_for(path: &Path, now_nanos: u128) -> usize {
+    let (Some(dir), Some(base)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return 0;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    sweep_orphan_tmp_files_filtered(dir, Some(base), now_nanos)
+}
+
+fn sweep_orphan_tmp_files_filtered(dir: &Path, only_base: Option<&str>, now_nanos: u128) -> usize {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
@@ -950,6 +978,11 @@ pub fn sweep_orphan_tmp_files(dir: &Path, now_nanos: u128) -> usize {
         if !base.ends_with(".tmp") || base.len() <= ".tmp".len() {
             continue;
         }
+        if let Some(only) = only_base {
+            if &base[..base.len() - ".tmp".len()] != only {
+                continue;
+            }
+        }
         let (Ok(pid), Ok(nanos)) = (pid.parse::<u32>(), nanos.parse::<u128>()) else {
             continue;
         };
@@ -959,11 +992,49 @@ pub fn sweep_orphan_tmp_files(dir: &Path, now_nanos: u128) -> usize {
         if pid == own_pid || now_nanos.saturating_sub(nanos) <= ORPHAN_TMP_MIN_AGE_NANOS {
             continue;
         }
-        if entry.file_type().is_ok_and(|t| t.is_file()) && fs::remove_file(entry.path()).is_ok() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        // A writer still streaming into its tmp keeps the mtime
+        // fresh however old the name stamp is; an unreadable or
+        // future mtime is not proof of orphanhood either.
+        let mtime_stale = entry
+            .metadata()
+            .and_then(|md| md.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_some_and(|d| {
+                now_nanos.saturating_sub(d.as_nanos()) > ORPHAN_TMP_MIN_AGE_NANOS
+                    && d.as_nanos() <= now_nanos
+            });
+        if mtime_stale && fs::remove_file(entry.path()).is_ok() {
             removed += 1;
         }
     }
     removed
+}
+
+/// Opportunistic same-target orphan sweep before an atomic write to
+/// `path`, at most once per destination per process: a crash orphan
+/// predates this process, so the first write to that file is the
+/// one that can clean it up, and a macro COPY FILE loop or repeated
+/// saves must not rescan a large user directory every time. Our own
+/// failures remove their tmp inline, so nothing new orphans within
+/// the process lifetime short of a kill.
+fn sweep_orphan_tmp_for_once(path: &Path) {
+    static SWEPT: Mutex<Option<std::collections::HashSet<PathBuf>>> = Mutex::new(None);
+    {
+        let mut swept = SWEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let swept = swept.get_or_insert_with(Default::default);
+        if !swept.insert(path.to_path_buf()) {
+            return;
+        }
+    }
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    sweep_orphan_tmp_files_for(path, now_nanos);
 }
 
 /// Run the orphan-tmp sweep over the config dir once per process.
@@ -996,6 +1067,125 @@ fn rename_denied_in_place_ok(path: &Path) -> bool {
     md.file_type().is_file() && !md.permissions().readonly()
 }
 
+/// Free bytes available to this process on the filesystem holding
+/// `path` (its parent directory), or `None` when the platform query
+/// fails — callers treat unknown as "proceed", preserving the old
+/// behaviour rather than failing saves on a stat error.
+fn available_space(path: &Path) -> Option<u64> {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c_dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        // SAFETY: statvfs writes into the zeroed struct; c_dir is a
+        // valid NUL-terminated path for the call's duration.
+        unsafe {
+            let mut vfs: libc::statvfs = std::mem::zeroed();
+            if libc::statvfs(c_dir.as_ptr(), &mut vfs) != 0 {
+                return None;
+            }
+            Some((vfs.f_bavail as u64).saturating_mul(vfs.f_frsize as u64))
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        // kernel32 GetDiskFreeSpaceExW; the windows crate feature
+        // for it is not enabled in this crate, so declare it like
+        // the macOS ACL calls below.
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                directory: *const u16,
+                free_available: *mut u64,
+                total: *mut u64,
+                total_free: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut free_available: u64 = 0;
+        // SAFETY: wide is NUL-terminated; the out-pointers are valid
+        // for the call, the two we do not need are null.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free_available)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// Refuse an in-place (truncating) fallback write BEFORE it destroys
+/// the existing file when the filesystem plainly cannot hold the
+/// growth: overwriting `old_len` bytes with `new_len` needs roughly
+/// `new_len - old_len` additional free bytes, and discovering
+/// ENOSPC halfway through leaves a torn file where the intact
+/// original was. Unknown free space or unknown new length proceeds
+/// (best-effort guard, not a reservation — another writer can still
+/// fill the disk between the check and the write).
+fn check_space_for_in_place(
+    available: Option<u64>,
+    old_len: u64,
+    new_len: Option<u64>,
+) -> io::Result<()> {
+    let (Some(available), Some(new_len)) = (available, new_len) else {
+        return Ok(());
+    };
+    if new_len.saturating_sub(old_len) > available {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "not enough free space to rewrite the file in place;              the existing file was left unchanged",
+        ));
+    }
+    Ok(())
+}
+
+/// [`check_space_for_in_place`] against the live filesystem.
+fn ensure_space_for_in_place(path: &Path, old_len: u64, new_len: Option<u64>) -> io::Result<()> {
+    check_space_for_in_place(available_space(path), old_len, new_len)
+}
+
+/// Overwrite `path` in place with `bytes` without truncating first:
+/// write over the old content, then `set_len` to the exact size and
+/// sync. Truncate-then-write (the old `fs::write` fallback) frees
+/// the old blocks and reallocates, so ENOSPC could strike even when
+/// the new content is smaller; overwriting reuses the existing
+/// allocation, and the space preflight covers the growth case.
+/// Permissions/inode/xattrs are preserved by construction.
+fn write_bytes_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let old_len = fs::metadata(path).map(|md| md.len()).unwrap_or(0);
+    ensure_space_for_in_place(path, old_len, Some(bytes.len() as u64))?;
+    let mut file = fs::OpenOptions::new().write(true).open(path)?;
+    file.write_all(bytes)?;
+    file.set_len(bytes.len() as u64)?;
+    file.sync_all()
+}
+
+/// [`write_bytes_in_place`] streaming from `from` (COPY FILE's
+/// in-place fallback). Unlike `fs::copy` this does NOT stamp the
+/// source's permissions onto the destination — a private 0600
+/// destination must not widen to the source's 0644 just because the
+/// tmp+rename path was unavailable.
+fn copy_in_place(from: &Path, to: &Path, new_len: Option<u64>) -> io::Result<()> {
+    let old_len = fs::metadata(to).map(|md| md.len()).unwrap_or(0);
+    ensure_space_for_in_place(to, old_len, new_len)?;
+    let mut source = fs::File::open(from)?;
+    let mut file = fs::OpenOptions::new().write(true).open(to)?;
+    let copied = io::copy(&mut source, &mut file)?;
+    file.set_len(copied)?;
+    file.sync_all()
+}
+
 /// Replace `path` itself (never following a symlink AT `path`) with
 /// `bytes` via a UNIQUE sibling tmp file + rename — a crash
 /// mid-write leaves the previous file intact instead of a torn one.
@@ -1018,6 +1208,7 @@ fn atomic_replace_with_rename(
     preserve_attrs: bool,
     rename_tmp: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
+    sweep_orphan_tmp_for_once(path);
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(format!(
@@ -1069,9 +1260,18 @@ fn atomic_replace_with_rename(
             // rewrite it in place rather than failing the save.
             // Symlinks never fall back — an in-place write would
             // clobber the link target (planted `.bak` symlink).
-            // Tighten to the replacement mode BEFORE truncating so
+            // Tighten to the replacement mode BEFORE overwriting so
             // a loose pre-existing store does not keep exposing the
-            // new bytes.
+            // new bytes. Space preflight first, while the tmp still
+            // exists: if the growth cannot fit, fail with the old
+            // store intact instead of tearing it on ENOSPC.
+            let old_len = fs::metadata(path).map(|md| md.len()).unwrap_or(0);
+            if let Err(e) =
+                ensure_space_for_in_place(path, old_len, Some(bytes.len() as u64))
+            {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
             let _ = fs::remove_file(&tmp);
             #[cfg(unix)]
             {
@@ -1080,12 +1280,7 @@ fn atomic_replace_with_rename(
             }
             #[cfg(not(unix))]
             let _ = mode;
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(path)?;
-            file.write_all(bytes)?;
-            file.sync_all()
+            write_bytes_in_place(path, bytes)
         }
         Err(e) => {
             let _ = fs::remove_file(&tmp);
@@ -1133,14 +1328,11 @@ pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
             if md.nlink() > 1
                 && fs::set_permissions(&effective, fs::Permissions::from_mode(0o600)).is_ok()
             {
-                let in_place = (|| -> io::Result<()> {
-                    let mut file = fs::OpenOptions::new()
-                        .write(true)
-                        .truncate(true)
-                        .open(&effective)?;
-                    file.write_all(json.as_bytes())?;
-                    file.sync_all()
-                })();
+                // Space preflight inside write_bytes_in_place: on
+                // known-insufficient space it errors before touching
+                // the store, and the atomic replace below then fails
+                // cleanly (or lands) with the old store intact.
+                let in_place = write_bytes_in_place(&effective, json.as_bytes());
                 if in_place.is_ok() {
                     return in_place;
                 }
@@ -1503,7 +1695,11 @@ fn sync_parent_dir(path: &Path) {
 ///   `StreamWriter` behaviour — instead of failing the save
 ///   outright. Other tmp failures (full disk, quota) still error:
 ///   degrading those to a truncating write would risk the only copy
-///   exactly when the disk cannot take the new content;
+///   exactly when the disk cannot take the new content. The in-place
+///   fallback itself overwrites without truncating first and
+///   refuses up front when the free space cannot hold the growth,
+///   so a known-full disk leaves the old file intact instead of
+///   tearing it on ENOSPC;
 /// - an existing non-regular file (FIFO/device/directory) is
 ///   refused instead of renamed over: the rename would silently
 ///   destroy the node, where a truncating writer would have
@@ -1567,8 +1763,10 @@ fn same_existing_file(a: &Path, b: &Path) -> bool {
 /// writer); a fresh destination gets the source's permissions,
 /// matching `fs::copy`. Symlinked destinations are followed,
 /// read-only destinations error, and the hard-link / read-only-
-/// directory cases fall back to an in-place `fs::copy` exactly like
-/// [`write_file_atomic`]'s in-place fallback. Copying a file onto
+/// directory cases fall back in place exactly like
+/// [`write_file_atomic`]'s in-place fallback (space-preflighted
+/// overwrite, destination permissions kept — not `fs::copy`, which
+/// would stamp the source's mode onto the destination). Copying a file onto
 /// itself (same spelling, symlink back to the source, hard link)
 /// is a no-op.
 pub fn copy_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
@@ -1593,10 +1791,12 @@ pub fn copy_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
     let new_file_mode = 0o666;
     let fresh_permissions = source_md.as_ref().map(|md| md.permissions());
     let mut source = Some(source);
+    let new_len = source_md.as_ref().map(|md| md.len());
     write_file_atomic_core(
         to,
         new_file_mode,
         fresh_permissions.as_ref(),
+        new_len,
         &mut create_tmp_exclusive,
         &mut |file| {
             let mut src = source
@@ -1605,7 +1805,7 @@ pub fn copy_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
             io::copy(&mut src, file)?;
             Ok(())
         },
-        &mut |effective| fs::copy(from, effective).map(|_| ()),
+        &mut |effective| copy_in_place(from, effective, new_len),
         &mut |tmp, effective| fs::rename(tmp, effective),
     )
 }
@@ -1640,9 +1840,10 @@ fn write_file_atomic_with_rename(
         path,
         0o666,
         None,
+        Some(bytes.len() as u64),
         create_tmp,
         &mut |file| file.write_all(bytes),
-        &mut |effective| fs::write(effective, bytes),
+        &mut |effective| write_bytes_in_place(effective, bytes),
         rename_tmp,
     )
 }
@@ -1660,12 +1861,17 @@ fn write_file_atomic_core(
     path: &Path,
     new_file_mode: u32,
     fresh_permissions: Option<&fs::Permissions>,
+    new_len: Option<u64>,
     create_tmp: &mut dyn FnMut(&Path, u32) -> io::Result<fs::File>,
     write_content: &mut dyn FnMut(&mut fs::File) -> io::Result<()>,
     write_in_place: &mut dyn FnMut(&Path) -> io::Result<()>,
     rename_tmp: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let effective = resolve_symlink_target(path)?;
+    // Clean up a previous crash's orphan tmp for THIS destination
+    // in the user's directory (the config-dir startup sweep never
+    // sees it), once per destination per process.
+    sweep_orphan_tmp_for_once(&effective);
     let existing = fs::metadata(&effective).ok();
     if let Some(md) = &existing {
         if !md.is_file() {
@@ -1785,6 +1991,14 @@ fn write_file_atomic_core(
             // in place, exactly like the read-only-directory tmp
             // creation denial. Other rename failures (cross-device,
             // full disk) must not degrade to a truncating write.
+            // Space preflight while the synced tmp still exists: if
+            // the growth cannot fit, fail with the old file intact
+            // instead of tearing it on ENOSPC mid-overwrite.
+            let old_len = existing.as_ref().map(|md| md.len()).unwrap_or(0);
+            if let Err(e) = ensure_space_for_in_place(&effective, old_len, new_len) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
             let _ = fs::remove_file(&tmp);
             write_in_place(&effective)
         }
@@ -4583,12 +4797,130 @@ mod tests {
         for p in [&stale, &fresh, &own, &user, &plain] {
             fs::write(p, "x").unwrap();
         }
+        // The sweep also requires a stale mtime (a still-streaming
+        // writer keeps it fresh); age the stale candidate's mtime
+        // to match its name stamp.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(
+                std::time::UNIX_EPOCH
+                    + std::time::Duration::from_nanos((now_nanos - 2 * hour) as u64),
+            )
+            .unwrap();
         let removed = sweep_orphan_tmp_files(&dir, now_nanos);
         assert_eq!(removed, 1);
         assert!(!stale.exists());
         for p in [&fresh, &own, &user, &plain] {
             assert!(p.exists(), "{} must survive the sweep", p.display());
         }
+    }
+
+    /// Orphans in arbitrary user directories (macro save, COPY FILE,
+    /// compile output) are swept only for the destination being
+    /// written again: a stale foreign tmp of the same file goes,
+    /// while a stale tmp of a DIFFERENT file, a same-file tmp whose
+    /// mtime is still fresh (a writer streaming for over an hour),
+    /// and unrelated user files stay. The next atomic write to the
+    /// destination performs the sweep opportunistically.
+    #[test]
+    fn sweep_orphan_tmp_files_for_only_same_destination() {
+        let dir = temp_file("orphan-sweep-for").parent().unwrap().to_path_buf();
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let hour: u128 = 3_600_000_000_000;
+        let age_mtime = |path: &Path, nanos_ago: u128| {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(
+                    std::time::UNIX_EPOCH
+                        + std::time::Duration::from_nanos((now_nanos - nanos_ago) as u64),
+                )
+                .unwrap();
+        };
+        let dest = dir.join("macro.mcr");
+        fs::write(&dest, "old").unwrap();
+        let orphan = dir.join(format!("macro.mcr.tmp.4242.1a.{}", now_nanos - 2 * hour));
+        let streaming = dir.join(format!("macro.mcr.tmp.4242.1b.{}", now_nanos - 2 * hour));
+        let other = dir.join(format!("other.mcr.tmp.4242.1c.{}", now_nanos - 2 * hour));
+        let user = dir.join("macro.mcr.tmp.notes");
+        for p in [&orphan, &streaming, &other, &user] {
+            fs::write(p, "x").unwrap();
+        }
+        age_mtime(&orphan, 2 * hour);
+        age_mtime(&other, 2 * hour);
+        // `streaming` keeps its fresh mtime despite the old stamp.
+        assert_eq!(sweep_orphan_tmp_files_for(&dest, now_nanos), 1);
+        assert!(!orphan.exists());
+        for p in [&streaming, &other, &user, &dest] {
+            assert!(p.exists(), "{} must survive the sweep", p.display());
+        }
+
+        // The atomic write itself sweeps a same-destination orphan
+        // left in the user's directory by a crashed earlier save.
+        let orphan2 = dir.join(format!("macro.mcr.tmp.4242.1d.{}", now_nanos - 2 * hour));
+        fs::write(&orphan2, "x").unwrap();
+        age_mtime(&orphan2, 2 * hour);
+        write_file_atomic(&dest, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "new");
+        assert!(!orphan2.exists(), "write must sweep its own orphan");
+        assert!(other.exists(), "other file's tmp is not ours to sweep");
+    }
+
+    /// The in-place fallback must refuse BEFORE touching the file
+    /// when the growth plainly cannot fit (ENOSPC would otherwise
+    /// tear the only copy), and proceed when it fits, when the new
+    /// content shrinks, or when free space is unknown.
+    #[test]
+    fn check_space_for_in_place_refuses_unfittable_growth() {
+        let err = check_space_for_in_place(Some(10), 100, Some(1_000)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        check_space_for_in_place(Some(900), 100, Some(1_000)).unwrap();
+        check_space_for_in_place(Some(0), 100, Some(50)).unwrap();
+        check_space_for_in_place(None, 100, Some(u64::MAX)).unwrap();
+        check_space_for_in_place(Some(0), 100, None).unwrap();
+    }
+
+    /// In-place overwrite replaces content exactly (no stale tail
+    /// when shrinking) and the COPY fallback keeps the destination's
+    /// permissions instead of stamping the source's over them.
+    #[cfg(unix)]
+    #[test]
+    fn in_place_fallback_overwrites_exactly_and_keeps_dest_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_file("in-place-fallback")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let path = dir.join("macro.mcr");
+        fs::write(&path, "much longer old content").unwrap();
+        write_bytes_in_place(&path, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+
+        // Hard-linked destination forces copy_file_atomic in place;
+        // fs::copy there would widen the private destination to the
+        // source's mode.
+        let src = dir.join("src.dat");
+        let dst = dir.join("dst.dat");
+        let dst_link = dir.join("dst-link.dat");
+        fs::write(&src, "payload").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&dst, "secret").unwrap();
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::hard_link(&dst, &dst_link).unwrap();
+        copy_file_atomic(&src, &dst).unwrap();
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "payload");
+        assert_eq!(fs::read_to_string(&dst_link).unwrap(), "payload");
+        assert_eq!(
+            fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "in-place copy must not widen destination permissions"
+        );
     }
 
     /// The tmp sibling must be CREATED with the existing file's
@@ -4749,6 +5081,7 @@ mod tests {
         let err = write_file_atomic_core(
             &path,
             0o666,
+            None,
             None,
             &mut create_tmp_exclusive,
             &mut |file| {
