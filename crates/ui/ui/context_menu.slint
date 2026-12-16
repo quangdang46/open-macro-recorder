@@ -546,7 +546,12 @@ export component ContextMenuSubPanel inherits Rectangle {
         // fits, else clamped inside the body overlapping the
         // parent (F5 — in-window overlays cannot paint past
         // the window edge like separate popup windows).
-        property <length> pop-w: root.items[root.open-sub].submenu-width * 1px;
+        // Width clamped to the viewport like the menu strip's
+        // Recent panel: a body narrower than the popup otherwise
+        // pins its left edge to the window edge with the shortcut
+        // column and arrow clipped off-window; rows elide inside
+        // the clamped width instead.
+        property <length> pop-w: min(root.items[root.open-sub].submenu-width * 1px, root.vp-w - 2px);
         property <length> pop-x: root.abs-left + root.width - 1px
                 + pop-w <= root.vp-w ? root.width - 1px
             : root.abs-left + 1px - pop-w >= 0px ? 1px - pop-w
@@ -557,8 +562,9 @@ export component ContextMenuSubPanel inherits Rectangle {
         // the window bottom and its last rows are unreachable.
         y: max(1px, min(1px + root.sub-anchor-y + flick.content-y, root.height - 1px - min(root.items[root.open-sub].submenu-height * 1px, root.height - 2px)));
         // the desktop UI auto-sizes each dropdown to its widest item —
-        // the designer `Size.Width` carried on `submenu-width`.
-        width: root.items[root.open-sub].submenu-width * 1px;
+        // the designer `Size.Width` carried on `submenu-width`
+        // (clamped to the viewport via `pop-w` above).
+        width: pop-w;
         height: min(root.items[root.open-sub].submenu-height * 1px, root.height - 2px);
         content-h: root.items[root.open-sub].submenu-height * 1px - 2px;
         items: root.items[root.open-sub].children;
@@ -857,7 +863,10 @@ export component ContextMenuPanel inherits Rectangle {
             hc-highlight-text: root.hc-highlight-text;
             hc-gray-text: root.hc-gray-text;
             hc-border: root.hc-border;
-        property <length> pop-w: root.items[root.open-sub].submenu-width * 1px;
+        // Width clamped to the viewport (see the leaf popup in
+        // ContextMenuSubPanel): the 403px Insert panel in a
+        // narrower body would otherwise clip off the right edge.
+        property <length> pop-w: min(root.items[root.open-sub].submenu-width * 1px, root.vp-w - 2px);
         property <length> pop-x: root.x + root.width - 1px + pop-w
                 <= root.vp-w ? root.width - 1px
             : root.x + 1px - pop-w >= 0px ? 1px - pop-w
@@ -867,7 +876,7 @@ export component ContextMenuPanel inherits Rectangle {
         // y): the Insert submenu anchored mid-panel otherwise runs
         // past the window bottom; height clamps and rows scroll.
         y: max(-root.y + 1px, min(1px + root.sub-anchor-y + flick.content-y, root.vp-h - root.y - min(root.items[root.open-sub].submenu-height * 1px, root.vp-h - 2px) - 1px));
-        width: root.items[root.open-sub].submenu-width * 1px;
+        width: pop-w;
         height: min(root.items[root.open-sub].submenu-height * 1px, root.vp-h - 2px);
         content-h: root.items[root.open-sub].submenu-height * 1px - 2px;
         items: root.items[root.open-sub].children;
@@ -929,8 +938,15 @@ export component ContextMenu inherits Rectangle {
 
     // ContextMenuStrip flips the menu to the other side of the cursor
     // when it would overflow the window, then clamps inside it.
-    private property <length> px: root.menu-x + root.menu-width > root.width
-        ? root.menu-x - root.menu-width : root.menu-x;
+    // Root panel width clamped to the overlay, the horizontal
+    // twin of `panel-h` below: the 418px panel in a narrower
+    // body would otherwise pin at x=0 with its right edge
+    // (shortcut column, submenu arrow) off-window; rows elide
+    // inside the clamped width. Flip/clamp use the clamped
+    // width so the panel still hugs the cursor side when it fits.
+    private property <length> panel-w: min(root.menu-width, root.width);
+    private property <length> px: root.menu-x + root.panel-w > root.width
+        ? root.menu-x - root.panel-w : root.menu-x;
     // Root panel height clamped to the overlay — a body shorter
     // than the 488px panel scrolls its rows (see ContextMenuPanel
     // `content-h`) instead of overflowing the window bottom. Flip
@@ -974,9 +990,9 @@ export component ContextMenu inherits Rectangle {
         hc-highlight-text: root.hc-highlight-text;
         hc-gray-text: root.hc-gray-text;
         hc-border: root.hc-border;
-        x: max(0px, min(root.px, max(root.width - root.menu-width, 0px)));
+        x: max(0px, min(root.px, max(root.width - root.panel-w, 0px)));
         y: max(0px, min(root.py, max(root.height - root.panel-h, 0px)));
-        width: root.menu-width;
+        width: root.panel-w;
         height: root.panel-h;
         content-h: root.menu-height - 2px;
         items: root.items;
