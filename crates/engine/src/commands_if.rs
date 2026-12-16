@@ -297,21 +297,28 @@ impl MacroCommand for IfClipboardCommand {
     }
 }
 
-/// Log why an IF WINDOW EXISTS regex can never match. The backend
+/// Log why a window-title regex can never match. The backend
 /// predicate itself stays silent-false for both cases (the specified
 /// `catch { match = false }`), but a typo'd pattern otherwise looks
 /// exactly like "window not open" forever — IF WINDOW IN FOCUS and
 /// IF PROCESS EXISTS already report their invalid patterns, so this
 /// one at least leaves a log line. Branch behaviour is unchanged.
-fn log_unmatchable_window_regex(window_name: &str) {
+/// Returns whether the pattern is unmatchable (for tests). Callers
+/// that poll (WAIT FOR WINDOW) must call this ONCE before the loop,
+/// not per poll.
+pub(crate) fn log_unmatchable_window_regex(window_name: &str, command: &str) -> bool {
     if let Some(what) = crate::dotnet_regex::unsupported_dotnet_syntax(window_name) {
         crate::err_line!(
-            "openrecorder: IF WINDOW EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
+            "openrecorder: {command} pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
         );
+        true
     } else if let UserRegex::Invalid(e) = compile_user_regex(window_name, true) {
         crate::err_line!(
-            "openrecorder: IF WINDOW EXISTS pattern is not a valid regular expression ({e}); treating as no match"
+            "openrecorder: {command} pattern is not a valid regular expression ({e}); treating as no match"
         );
+        true
+    } else {
+        false
     }
 }
 
@@ -329,7 +336,7 @@ impl MacroCommand for IfWindowExistsCommand {
         // no-match from every backend; this only adds the log line —
         // the silent `false` stops being silent.
         if self.treat_as_regex {
-            log_unmatchable_window_regex(&self.window_name);
+            log_unmatchable_window_regex(&self.window_name, "IF WINDOW EXISTS");
         }
         let ok = ctx
             .host
@@ -1195,7 +1202,7 @@ impl IfWindowExistsCommand {
     /// `Host.WindowExists(name, regex)`.
     pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
         if self.treat_as_regex {
-            log_unmatchable_window_regex(&self.window_name);
+            log_unmatchable_window_regex(&self.window_name, "IF WINDOW EXISTS");
         }
         host.window_exists(&self.window_name, self.treat_as_regex)
     }
