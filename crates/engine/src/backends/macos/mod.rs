@@ -605,7 +605,19 @@ impl PlatformHost for MacosHost {
     /// NOT `rect.left`/`rect.top`, and FIND IMAGE / IF IMAGE cursor
     /// math must use the true origin (internal notes BH1(a) residual).
     fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
-        self.capture_screen_rgb24_located(rect).map(|cap| cap.image)
+        // Strict variant (Linux semantics): a rect that had to be
+        // clamped to the monitor union would shift/shrink the
+        // buffer, which this method's exact-rect contract forbids —
+        // return `None` and let origin-aware callers use the
+        // located variant. Returning the clamped image here handed
+        // strict callers a smaller buffer than the rect they asked
+        // for, with no origin to map it back.
+        let cap = self.capture_screen_rgb24_located(rect)?;
+        (cap.origin_x == rect.left
+            && cap.origin_y == rect.top
+            && cap.image.width == rect.width()
+            && cap.image.height == rect.height())
+        .then_some(cap.image)
     }
 
     fn capture_screen_rgb24_located(&self, rect: Rect) -> Option<ScreenCapture> {

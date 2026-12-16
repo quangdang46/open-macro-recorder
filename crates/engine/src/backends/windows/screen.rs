@@ -26,14 +26,13 @@
 //! per-monitor coordinate space with `GetCursorPos`/`SetCursorPos`.
 
 #[cfg(windows)]
-use crate::host::ScreenCaptureRgb24;
+use crate::host::{ScreenCapture, ScreenCaptureRgb24};
 #[cfg(windows)]
 use crate::primitives::Rect;
 
 #[cfg(windows)]
 use crate::backends::screen_iface::{
-    bgr24_dib_to_rgb24, bgr24_stride, capture_rect_within_limits, normalize_rect,
-    switch_color_format_bgr_rgb,
+    bgr24_dib_to_rgb24, bgr24_stride, clamped_capture_rect, switch_color_format_bgr_rgb,
 };
 #[cfg(windows)]
 use crate::backends::windows_pure::{dib_getdibits_fully_read, virtual_bounds_from_metrics};
@@ -204,38 +203,50 @@ mod win {
 /// with 4-byte-aligned stride, which [`bgr24_dib_to_rgb24`] unpacks.
 ///
 /// Returns `None` for empty/inverted rects, allocation failure, or any GDI
-/// error — the specified `catch { return null; }` equivalent. Like the specified behaviour,
-/// out-of-bounds edges are clipped by `BitBlt`, not pre-clamped.
+/// error — the specified `catch { return null; }` equivalent.
+///
+/// Strict variant: a rect that had to be clamped to the virtual
+/// screen would shift the buffer origin, which this method's
+/// contract forbids — return `None` and let origin-aware callers
+/// use [`capture_screen_rgb24_located`] (the Linux backend's
+/// semantics). The reference left out-of-bounds edges to `BitBlt`
+/// clipping, which leaves the off-screen strip's pixels undefined
+/// (in practice black): a FIND IMAGE region straddling a screen
+/// edge could match a dark needle partly off-screen, and a fully
+/// off-screen capture could report invented black pixels instead
+/// of failing. Clamping first (like Linux/macOS) removes both.
 ///
 /// UNVERIFIED on real Windows hardware (bead open-recorder-rs-jun /
-/// the Windows smoke checklist §10):
-/// - Whether `BitBlt(SRCCOPY)` from `GetDC(NULL)` composites identically
-///   to the reference's `Graphics.CopyFromScreen` for the cursor sprite,
-///   layered/transparent windows and hardware-accelerated surfaces
-///   (expected: yes — `CopyFromScreen` lowers to the same `BitBlt`, and
-///   neither captures the cursor layer).
-/// - Whether `BitBlt` returns NONZERO for a source rect fully outside
-///   the virtual screen: a "successful" empty-intersection blit would
-///   leave the fresh compatible bitmap's pixels undefined (the specified
-///   `new Bitmap` + `CopyFromScreen` path has the same exposure —
-///   internal notes BH1(b)); a failed blit returns `None` here, which is
-///   what routes `get_pixel_color`'s fallback to the `0x00FF00FF`
-///   `CLR_INVALID`-swapped sentinel.
+/// the Windows smoke checklist §10): whether `BitBlt(SRCCOPY)` from
+/// `GetDC(NULL)` composites identically to the reference's
+/// `Graphics.CopyFromScreen` for the cursor sprite,
+/// layered/transparent windows and hardware-accelerated surfaces
+/// (expected: yes — `CopyFromScreen` lowers to the same `BitBlt`,
+/// and neither captures the cursor layer).
 #[cfg(windows)]
 pub fn capture_screen_rgb24(rect: Rect) -> Option<ScreenCaptureRgb24> {
-    // Guard BEFORE normalize_rect: an inverted SEARCH AREA/REGION must
-    // yield NO capture — cross-platform design `WindowsBackend.CaptureRegion` returns
-    // null for `w <= 0 || h <= 0`, and normalizing first would silently
-    // resurrect it into a real capture. The same check also enforces
-    // MAX_CAPTURE_PIXELS so a crafted huge region can't drive the GDI
-    // bitmap / `vec![0u8; stride*h]` / `w*h*3` allocations into an
-    // uncatchable alloc abort (the specified threw OutOfMemoryException into
-    // the command error path instead).
-    if !capture_rect_within_limits(rect) {
-        return None;
-    }
-    // Well-formed by the guard above; normalize is a defensive no-op.
-    let rect = normalize_rect(rect);
+    let cap = capture_screen_rgb24_located(rect)?;
+    (cap.origin_x == rect.left
+        && cap.origin_y == rect.top
+        && cap.image.width == rect.width()
+        && cap.image.height == rect.height())
+    .then_some(cap.image)
+}
+
+/// Origin-aware variant: the rect is clamped to the virtual screen
+/// and the clamped top-left is reported as the capture origin,
+/// never silently shifted. `None` for inverted/empty rects, rects
+/// with no on-screen intersection, or any GDI error.
+#[cfg(windows)]
+pub fn capture_screen_rgb24_located(rect: Rect) -> Option<ScreenCapture> {
+    // Inverted SEARCH AREA/REGION must yield NO capture (the
+    // reference returns null for `w <= 0 || h <= 0`); the clamp
+    // also enforces MAX_CAPTURE_PIXELS on the on-screen part so a
+    // crafted huge region can't drive the GDI bitmap /
+    // `vec![0u8; stride*h]` / `w*h*3` allocations into an
+    // uncatchable alloc abort (the specified threw
+    // OutOfMemoryException into the command error path instead).
+    let rect = clamped_capture_rect(rect, virtual_screen_bounds())?;
     let (w, h) = (rect.width(), rect.height());
 
     // Safety: all calls below are plain Win32 GDI; every handle is checked
@@ -327,7 +338,11 @@ pub fn capture_screen_rgb24(rect: Rect) -> Option<ScreenCaptureRgb24> {
             win::DeleteDC(mem_dc);
         }
         win::ReleaseDC(std::ptr::null_mut(), screen_dc);
-        result
+        result.map(|image| ScreenCapture {
+            origin_x: rect.left,
+            origin_y: rect.top,
+            image,
+        })
     }
 }
 
@@ -344,12 +359,10 @@ pub fn capture_screen_rgb24(rect: Rect) -> Option<ScreenCaptureRgb24> {
 /// function therefore always returns `Some`; `None` is reserved for the
 /// trait contract (non-Windows/mock backends may still decline).
 ///
-/// UNVERIFIED on real Windows hardware (bead open-recorder-rs-jun /
-/// the Windows smoke checklist §10.2): whether the `get_pixel_color` 1×1
-/// capture fallback sees `0x000000` (a BitBlt that "succeeds" on a
-/// fully-clipped rect leaves the destination bitmap undefined/zeroed)
-/// or `0x00FF00FF` (BitBlt fails → `None` → the `CLR_INVALID`-swapped
-/// sentinel) for off-screen coordinates.
+/// The `get_pixel_color` 1×1 capture fallback is unreachable here
+/// (this always returns `Some`); were it reached, the virtual-screen
+/// clamp in [`capture_screen_rgb24_located`] makes an off-screen
+/// probe `None` → the same `0x00FF00FF` sentinel, never black.
 #[cfg(windows)]
 pub fn get_pixel_rgb(x: i32, y: i32) -> Option<u32> {
     unsafe {

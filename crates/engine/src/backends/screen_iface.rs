@@ -85,7 +85,6 @@ pub fn normalize_rect(rect: Rect) -> Rect {
 /// cursor-derived rects without worrying about off-screen edges. Unlike the
 /// C# (which relies on `BitBlt` clipping), an empty intersection returns
 /// `None` here so the caller skips the capture entirely.
-#[allow(dead_code)]
 pub fn clamp_rect_to_screen(rect: Rect, screen: Rect) -> Option<Rect> {
     let r = Rect::new(
         rect.left.max(screen.left),
@@ -98,6 +97,26 @@ pub fn clamp_rect_to_screen(rect: Rect, screen: Rect) -> Option<Rect> {
     } else {
         None
     }
+}
+
+/// The rect a capture may actually read: `rect` intersected with the
+/// searchable `screen` bounds, or `None` when nothing of it is on
+/// screen. Inverted/empty rects are rejected BEFORE clamping (an
+/// inverted SEARCH AREA must yield no capture, not a resurrected
+/// one), and the pixel ceiling applies to the CLAMPED rect — a huge
+/// region mostly off-screen still captures its on-screen part, like
+/// the Linux root clamp / macOS monitor-union clamp. Capturing the
+/// unclamped rect instead (the old Windows `BitBlt` path) leaves the
+/// off-screen strip's pixels undefined — in practice black — so a
+/// FIND IMAGE region straddling a screen edge could match a dark
+/// needle partly off-screen and move the cursor there, and a fully
+/// off-screen capture could report invented black pixels.
+pub fn clamped_capture_rect(rect: Rect, screen: Rect) -> Option<Rect> {
+    if rect.width() <= 0 || rect.height() <= 0 {
+        return None;
+    }
+    let clamped = clamp_rect_to_screen(rect, screen)?;
+    capture_rect_within_limits(clamped).then_some(clamped)
 }
 
 /// Port of `Extensions.SwitchColorFormatBGRRGB`:
@@ -238,6 +257,51 @@ mod tests {
         assert_eq!(
             clamp_rect_to_screen(Rect::new(-2000, 0, -1900, 10), screen),
             Some(Rect::new(-1920, 0, -1900, 10))
+        );
+    }
+
+    #[test]
+    fn clamped_capture_rect_never_reads_off_screen() {
+        // Virtual screen with a left-side secondary: (-1920,0)..(640,1080).
+        let screen = Rect::new(-1920, 0, 640, 1080);
+        // Fully on-screen: unchanged (strict capture stays exact).
+        assert_eq!(
+            clamped_capture_rect(Rect::new(-100, 10, 50, 60), screen),
+            Some(Rect::new(-100, 10, 50, 60))
+        );
+        // Straddling edges: only the on-screen part is read, so no
+        // undefined/black off-screen strip enters the buffer.
+        assert_eq!(
+            clamped_capture_rect(Rect::new(600, 1000, 900, 1200), screen),
+            Some(Rect::new(600, 1000, 640, 1080))
+        );
+        assert_eq!(
+            clamped_capture_rect(Rect::new(-2000, -50, -1900, 50), screen),
+            Some(Rect::new(-1920, 0, -1900, 50))
+        );
+        // Fully off-screen: no capture at all (never invented pixels).
+        assert_eq!(
+            clamped_capture_rect(Rect::new(1000, 0, 1100, 50), screen),
+            None
+        );
+        assert_eq!(
+            clamped_capture_rect(Rect::new(-3000, 0, -2000, 50), screen),
+            None
+        );
+        // Inverted/empty: rejected before clamping, not resurrected.
+        assert_eq!(
+            clamped_capture_rect(Rect::new(50, 60, 10, 20), screen),
+            None
+        );
+        assert_eq!(
+            clamped_capture_rect(Rect::new(10, 20, 10, 60), screen),
+            None
+        );
+        // Huge region covering the screen: the ceiling applies to
+        // the clamped rect, so the on-screen part still captures.
+        assert_eq!(
+            clamped_capture_rect(Rect::new(-100_000, -100_000, 100_000, 100_000), screen),
+            Some(screen)
         );
     }
 }
