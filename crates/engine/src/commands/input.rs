@@ -2242,6 +2242,102 @@ mod tests {
     }
 
     #[test]
+    fn type_environment_value_verbatim_and_reread_each_run() {
+        // No expansion layer exists anywhere in the macro text
+        // fields: the env VALUE is pasted byte-for-byte — newlines,
+        // quotes, a nested `%HOME%` spelling and `%%` stay literal —
+        // and the variable is re-read on every run, so a value that
+        // changes mid-playback is picked up by the next command.
+        let guard = EnvVar::set(
+            "OPENREC_TEST_VERBATIM",
+            "dòng 1\n\"quoted\" %HOME% %% {brace}",
+        );
+        let commands = Vec::new();
+        let settings = Settings::default();
+        let mut playback = mock_playback();
+        let mut e = TypeEnvironmentCommand {
+            var_name: "OPENREC_TEST_VERBATIM".to_string(),
+        };
+        let host = mock_host();
+        run(&mut e, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(
+            host.clipboard.lock().unwrap().as_deref(),
+            Some("dòng 1\n\"quoted\" %HOME% %% {brace}")
+        );
+
+        std::env::set_var("OPENREC_TEST_VERBATIM", "changed");
+        let host2 = mock_host();
+        run(&mut e, 0, &commands, &host2, &mut playback, &settings);
+        assert_eq!(host2.clipboard.lock().unwrap().as_deref(), Some("changed"));
+        drop(guard);
+    }
+
+    #[test]
+    fn type_text_percent_var_spelling_stays_literal() {
+        // Consistency pin: `%VAR%` in a plain text field is NOT
+        // expanded even when the variable exists — TYPE ENVIRONMENT
+        // is the only env-reading command.
+        let _guard = EnvVar::set("OPENREC_TEST_LITERAL", "expanded");
+        let commands = Vec::new();
+        let host = mock_host();
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let mut t = TypeTextCommand {
+            text: "%OPENREC_TEST_LITERAL% %%".to_string(),
+        };
+        run(&mut t, 0, &commands, &host, &mut playback, &settings);
+        assert!(
+            host.events
+                .lock()
+                .unwrap()
+                .contains(&"clip:set:%OPENREC_TEST_LITERAL% %%".to_string()),
+            "events {:?}",
+            host.events.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn type_environment_name_edges_read_as_unset() {
+        // Names .NET `GetEnvironmentVariable` answers with null —
+        // containing `=` or NUL (which would panic `var_os`), or the
+        // `%NAME%` spelling users may type expecting expansion —
+        // paste the empty string instead of panicking or expanding.
+        // A Unicode name resolves exactly as authored.
+        let _unicode = EnvVar::set("OPENREC_TIẾNG", "unicode-name");
+        let commands = Vec::new();
+        let settings = Settings::default();
+        let mut playback = mock_playback();
+        for (name, expected) in [
+            ("OPENREC=A", ""),
+            ("OPENREC\0A", ""),
+            ("%OPENREC_TIẾNG%", ""),
+            ("OPENREC_TIẾNG", "unicode-name"),
+        ] {
+            let host = mock_host();
+            let mut e = TypeEnvironmentCommand {
+                var_name: name.to_string(),
+            };
+            run(&mut e, 0, &commands, &host, &mut playback, &settings);
+            assert_eq!(
+                host.clipboard.lock().unwrap().as_deref(),
+                Some(expected),
+                "name {name:?}"
+            );
+        }
+        // Case sensitivity follows the OS env block, like .NET:
+        // exact on Unix (Windows folds case in the OS itself).
+        #[cfg(unix)]
+        {
+            let host = mock_host();
+            let mut e = TypeEnvironmentCommand {
+                var_name: "openrec_tiếng".to_string(),
+            };
+            run(&mut e, 0, &commands, &host, &mut playback, &settings);
+            assert_eq!(host.clipboard.lock().unwrap().as_deref(), Some(""));
+        }
+    }
+
+    #[test]
     fn set_clipboard_prompt_and_plain() {
         let commands = Vec::new();
         let settings = Settings::default();
