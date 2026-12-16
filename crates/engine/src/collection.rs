@@ -28,15 +28,16 @@ pub const DUP_LABEL_WARNING: &str = "Warning!\nMultiple LABELS with the same nam
 /// Parses an `.mcr` file into commands — the Rust counterpart of
 /// `MacroCommand.ReadCommandsFromFile` + `PlayMacroCommand.GetCommandsCollection`.
 ///
-/// Implementations must mirror the specified leniency: a missing/unreadable file or
-/// unparseable lines yield fewer (or zero) commands, never an error — the
-/// C# returns an empty list for `!File.Exists` and `CreateFromCommandString`
-/// returning null skips the line.
+/// Implementations must mirror the specified leniency: a missing/unreadable
+/// file yields zero commands, never an error — the C# returns an empty
+/// list for `!File.Exists`. A file that exists but contains a malformed
+/// line also yields zero commands: `ReadCommandsFromFile` throws on the
+/// first bad line and the whole child contributes nothing.
 ///
 /// Production wiring passes `|text| mcr::parse_commands(text)
-/// .unwrap_or_default()` — strict parse, one bad line empties the whole
-/// file (documented divergence; `parse_commands_lossy` exists for
-/// callers that want the valid prefix).
+/// .unwrap_or_default()` — strict all-or-nothing parse, one bad line
+/// empties the whole file (`parse_commands_lossy` exists for callers
+/// that want the valid prefix instead).
 pub trait MacroFileParser: Send + Sync {
     fn parse_file(&self, path: &str) -> Vec<SharedCommand>;
 }
@@ -798,6 +799,123 @@ mod tests {
         assert_eq!(to_line_of(&c, 4), "LABEL : in-a#ext2");
         assert_eq!(c.label_index("in-b#ext2"), Some(3));
         assert_eq!(c.label_index("in-a#ext2"), Some(4));
+    }
+
+    #[test]
+    fn self_referential_play_macro_terminates() {
+        // A macro that plays ITSELF: the top-level commands are not on
+        // the import stack, so the child inlines once; the child's own
+        // PLAY MACRO row is kept but not re-inlined (cycle guard)
+        // instead of recursing until stack overflow.
+        let mut c = MacroCommandsCollection::new();
+        c.set_parser(parser(&[("a.mcr", vec![play("a.mcr"), label("in-a")])]));
+        c.add(play("a.mcr"));
+        c.add(stub());
+
+        // 0 PLAY a, 1 PLAY a (kept, cycle), 2 LABEL in-a#ext1, 3 STUB.
+        assert_eq!(c.len(), 4);
+        assert_eq!(to_line_of(&c, 2), "LABEL : in-a#ext1");
+        assert_eq!(c.label_index("in-a#ext1"), Some(2));
+        assert_eq!(c.imported_commands_counter(), 2);
+    }
+
+    #[test]
+    fn diamond_play_macro_inlines_shared_child_twice() {
+        // A -> B -> D and A -> C -> D is NOT a cycle: D is off the
+        // import stack by the time C inlines it, so both copies play,
+        // each with its own `#ext<N>` label namespace. The parser
+        // builds fresh commands per call like the production file
+        // parser (a shared Arc would accumulate both suffixes).
+        struct DiamondParser;
+        impl MacroFileParser for DiamondParser {
+            fn parse_file(&self, path: &str) -> Vec<SharedCommand> {
+                match path {
+                    "b.mcr" => vec![play("d.mcr"), label("b")],
+                    "c.mcr" => vec![play("d.mcr"), label("c")],
+                    "d.mcr" => vec![label("d")],
+                    _ => Vec::new(),
+                }
+            }
+        }
+        let mut c = MacroCommandsCollection::new();
+        c.set_parser(DiamondParser);
+        c.add(play("b.mcr"));
+        c.add(play("c.mcr"));
+
+        // 0 PLAY b, 1 PLAY d, 2 LABEL d#ext2, 3 LABEL b#ext2,
+        // 4 PLAY c, 5 PLAY d, 6 LABEL d#ext4, 7 LABEL c#ext4 — the
+        // nested PLAY MACRO bumps the shared counter mid-file, so the
+        // sibling LABEL after it shares the child's suffix (C# quirk).
+        assert_eq!(c.len(), 8);
+        assert_eq!(c.label_index("d#ext2"), Some(2));
+        assert_eq!(c.label_index("b#ext2"), Some(3));
+        assert_eq!(c.label_index("d#ext4"), Some(6));
+        assert_eq!(c.label_index("c#ext4"), Some(7));
+        assert_eq!(c.imported_commands_counter(), 6);
+    }
+
+    #[test]
+    fn deep_play_macro_chain_stops_at_depth_cap() {
+        // A 150-deep include chain (no cycle, no branching): the
+        // depth cap stops inlining at PLAY_MACRO_MAX_DEPTH instead of
+        // recursing unboundedly; PLAY MACRO rows past the cap are
+        // kept, their files are not inlined.
+        let mut files: Vec<(String, Vec<SharedCommand>)> = Vec::new();
+        for i in 0..150 {
+            files.push((
+                format!("l{i}.mcr"),
+                vec![play(&format!("l{}.mcr", i + 1)), label(&format!("l{i}"))],
+            ));
+        }
+        let mut c = MacroCommandsCollection::new();
+        c.set_parser(parser(
+            &files
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.clone()))
+                .collect::<Vec<_>>(),
+        ));
+        c.add(play("l0.mcr"));
+
+        // PLAY l0..l100 (101 rows; l100 sits at the depth cap and is
+        // not expanded), then LABEL l99..l0 in reverse (100 rows).
+        // Every LABEL is suffixed after its nested PLAY MACRO subtree
+        // bumped the counter to the cap, so all carry #ext100.
+        assert_eq!(c.len(), 201);
+        assert_eq!(c.imported_commands_counter(), 200);
+        assert_eq!(to_line_of(&c, 100), "PLAY MACRO : l100.mcr");
+        assert_eq!(c.label_index("l99#ext100"), Some(101));
+        assert_eq!(c.label_index("l0#ext100"), Some(200));
+    }
+
+    #[test]
+    fn empty_and_corrupt_child_files_inline_nothing() {
+        // Through the production parser wiring (`playback_collection`):
+        // an empty child and a child with one malformed line both
+        // inline nothing — the strict parse drops the WHOLE corrupt
+        // child, including its valid first line — but each PLAY MACRO
+        // still bumps the `#ext` counter, so the next good child's
+        // labels start at #ext3.
+        let dir = std::env::temp_dir().join(format!("or-coll-playmacro-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("empty.mcr"), "").unwrap();
+        std::fs::write(dir.join("corrupt.mcr"), "LABEL : lost\nDELAY : notanint\n").unwrap();
+        std::fs::write(dir.join("good.mcr"), "LABEL : inner\n").unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+
+        let c = playback_collection(vec![
+            play(&path("empty.mcr")),
+            play(&path("corrupt.mcr")),
+            play(&path("good.mcr")),
+        ]);
+
+        // 0/1/2 PLAY MACRO rows kept, 3 LABEL inner#ext3 — the corrupt
+        // child's LABEL never appears in any suffix namespace.
+        assert_eq!(c.len(), 4);
+        assert_eq!(c.label_index("inner#ext3"), Some(3));
+        assert_eq!(c.label_index("lost#ext2"), None);
+        assert_eq!(c.imported_commands_counter(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
