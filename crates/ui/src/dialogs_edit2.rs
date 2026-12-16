@@ -932,7 +932,13 @@ impl MoveWndDraft {
                 window_caption: single_line_text(&self.window_title_text),
                 treat_as_regex: self.treat_as_regex,
                 state: dialog_state_to_stored(self.window_state),
-                rect: Rect::new(x, y, x + w, y + h),
+                // Wrapping edges, like the file parser: parsed
+                // fields are clamped (±100000 / 0..=100000) so this
+                // cannot overflow, but the non-Normal garbage
+                // fallback above can hand back a stored rect at i32
+                // extremes, where plain `x + w` panicked in debug
+                // builds instead of keeping the stored rect.
+                rect: Rect::new(x, y, x.wrapping_add(w), y.wrapping_add(h)),
             },
         ));
         Ok(())
@@ -2620,7 +2626,7 @@ mod tests {
         (MoveWndDraft {
             window_title_text: "w".into(),
             window_state: 2,
-            x_text: "-5".into(),       // negative position kept
+            x_text: "-100001".into(),  // clamps to -100000
             y_text: "999999".into(),   // clamps to 100000
             width_text: "10.9".into(), // truncates to 10
             height_text: "20".into(),
@@ -2631,7 +2637,54 @@ mod tests {
         assert!(matches!(
             fields(&cmd),
             EditDialogFields::MoveWindow(ref f)
-                if f.rect == Rect::new(-5, 100000, 5, 100020)
+                if f.rect == Rect::new(-100000, 100000, -99990, 100020)
+        ));
+    }
+
+    #[test]
+    fn move_wnd_extreme_stored_rect_clamps_or_survives() {
+        // A hand-edited file can store i32 extremes. Normal OK
+        // clamps every field to the dialog ranges (±100000
+        // position, 0..=100000 size); Maximize with unparseable
+        // (disabled) fields keeps the stored rect verbatim without
+        // overflowing the edge arithmetic.
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "w".into(),
+            treat_as_regex: false,
+            state: 0,
+            // Width wraps to 1, height is 50000.
+            rect: Rect::new(i32::MAX, i32::MIN, i32::MIN, i32::MIN + 50_000),
+        });
+        let d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.x_text, i32::MAX.to_string());
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::MoveWindow(ref f)
+                if f.rect == Rect::new(100_000, -100_000, 100_001, -50_000)
+        ));
+
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "w".into(),
+            treat_as_regex: false,
+            state: 2, // stored maximized
+            rect: Rect::new(i32::MAX, i32::MAX, i32::MIN, i32::MIN),
+        });
+        (MoveWndDraft {
+            window_title_text: "w".into(),
+            window_state: 0, // maximize radio
+            x_text: "abc".into(),
+            y_text: "".into(),
+            width_text: "x".into(),
+            height_text: "y".into(),
+            ..Default::default()
+        })
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::MoveWindow(ref f)
+                if f.rect == Rect::new(i32::MAX, i32::MAX, i32::MIN, i32::MIN)
         ));
     }
 

@@ -397,6 +397,21 @@ impl LinuxHost {
             .push(msg);
     }
 
+    /// CLOSE/SWITCH/MOVE WINDOW have no Wayland-native route (no
+    /// portal for other clients' windows): without X11 they used
+    /// to no-op silently, so playback looked successful while the
+    /// window never moved. Warn once, like `window_exists` does
+    /// for the lookup leg.
+    fn warn_window_ops_unavailable(&self) {
+        self.warn_backend(
+            "window-ops-unavailable",
+            "window operations (CLOSE/SWITCH/MOVE WINDOW) are unavailable \
+             in this session (Wayland-native/headless) — those commands \
+             are no-ops; enable XWayland or use an X11 session"
+                .to_string(),
+        );
+    }
+
     fn stamp_injected(&self) {
         self.last_injected_ms
             .store(self.inner.tick_count(), Ordering::SeqCst);
@@ -1633,21 +1648,30 @@ fn moveresize_data(rect: Rect) -> [u32; 5] {
         | (1 << 12); // source: application
     [
         flags,
-        rect.left as u32,
-        rect.top as u32,
+        // x/y are signed INT32 in the EWMH payload, but the WM
+        // forwards them to ConfigureWindow's INT16 fields — clamp
+        // like the bare-X path instead of letting the WM truncate
+        // (the dialog allows ±100000, well past the INT16 range).
+        clamp_x11_coord(rect.left) as u32,
+        clamp_x11_coord(rect.top) as u32,
         clamp_x11_size(rect.width()),
         clamp_x11_size(rect.height()),
     ]
 }
 
 /// Expand a client rect by `_NET_FRAME_EXTENTS`
-/// `[left, right, top, bottom]`.
+/// `[left, right, top, bottom]`. The extents come from a window
+/// property any client can set, so they can be up to u32::MAX:
+/// saturate instead of wrapping (a plain `as i32` cast turned
+/// values past i32::MAX negative and shrank the rect, and the
+/// edge arithmetic could overflow).
 fn apply_frame_extents(rect: Rect, extents: [u32; 4]) -> Rect {
+    let extent = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
     Rect::new(
-        rect.left - extents[0] as i32,
-        rect.top - extents[2] as i32,
-        rect.right + extents[1] as i32,
-        rect.bottom + extents[3] as i32,
+        rect.left.saturating_sub(extent(extents[0])),
+        rect.top.saturating_sub(extent(extents[2])),
+        rect.right.saturating_add(extent(extents[1])),
+        rect.bottom.saturating_add(extent(extents[3])),
     )
 }
 
@@ -4748,18 +4772,28 @@ impl PlatformHost for LinuxHost {
         )
     }
     fn close_window_by_title(&self, title: &str, treat_as_regex: bool) {
-        self.with_x11(|x| {
-            if let Some(w) = x.find_window(title, treat_as_regex) {
-                x.close_window(w);
-            }
-        });
+        if self
+            .with_x11(|x| {
+                if let Some(w) = x.find_window(title, treat_as_regex) {
+                    x.close_window(w);
+                }
+            })
+            .is_none()
+        {
+            self.warn_window_ops_unavailable();
+        }
     }
     fn switch_to_window_by_title(&self, title: &str, treat_as_regex: bool) {
-        self.with_x11(|x| {
-            if let Some(w) = x.find_window(title, treat_as_regex) {
-                x.switch_to_window(w);
-            }
-        });
+        if self
+            .with_x11(|x| {
+                if let Some(w) = x.find_window(title, treat_as_regex) {
+                    x.switch_to_window(w);
+                }
+            })
+            .is_none()
+        {
+            self.warn_window_ops_unavailable();
+        }
     }
     fn set_window_rect_by_title(
         &self,
@@ -4772,16 +4806,21 @@ impl PlatformHost for LinuxHost {
         // (`SetWindowStateWindowByCaption` then
         // `ResizeWindowByCaption`): the state change can alter
         // stacking, so the rect leg re-finds its window.
-        self.with_x11(|x| {
-            if let Some(w) = x.find_window(title, treat_as_regex) {
-                x.set_window_state(w, state);
-            }
-            if let Some(r) = rect {
+        if self
+            .with_x11(|x| {
                 if let Some(w) = x.find_window(title, treat_as_regex) {
-                    x.move_resize(w, r);
+                    x.set_window_state(w, state);
                 }
-            }
-        });
+                if let Some(r) = rect {
+                    if let Some(w) = x.find_window(title, treat_as_regex) {
+                        x.move_resize(w, r);
+                    }
+                }
+            })
+            .is_none()
+        {
+            self.warn_window_ops_unavailable();
+        }
     }
     fn window_info_by_title(&self, caption: &str) -> Option<(i32, Rect)> {
         self.with_x11(|x| {
@@ -5775,6 +5814,17 @@ mod tests {
             moveresize_data(Rect::new(0, 0, 2_000_000_000, 70_000))[3..],
             [65_535, 65_535]
         );
+        // x/y clamp to the INT16 wire range too (the dialog's
+        // ±100000 already exceeds it; the EWMH payload used to
+        // carry them raw for the WM to truncate).
+        assert_eq!(
+            moveresize_data(Rect::new(100_000, -100_000, 100_100, -99_900))[1..3],
+            [32_767, (-32_768i32) as u32]
+        );
+        assert_eq!(
+            moveresize_data(Rect::new(i32::MAX, i32::MIN, i32::MAX, i32::MIN))[1..],
+            [32_767, (-32_768i32) as u32, 1, 1]
+        );
         assert_eq!(clamp_x11_coord(70_000), 32_767);
         assert_eq!(clamp_x11_coord(-70_000), -32_768);
         assert_eq!(clamp_x11_coord(-50), -50);
@@ -5793,6 +5843,12 @@ mod tests {
         assert_eq!(
             apply_frame_extents(Rect::new(0, 0, 10, 10), [0, 0, 0, 0]),
             Rect::new(0, 0, 10, 10)
+        );
+        // Hostile property values saturate instead of wrapping
+        // negative / overflowing the edge arithmetic.
+        assert_eq!(
+            apply_frame_extents(Rect::new(0, 0, 10, 10), [u32::MAX; 4]),
+            Rect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX)
         );
     }
 
@@ -6409,6 +6465,18 @@ mod tests {
             host.close_window_by_title("anything", false);
             host.switch_to_window_by_title("anything", false);
             host.set_window_rect_by_title("anything", false, 0, Some(Rect::new(0, 0, 10, 10)));
+            // Window ops without X11 warn (once) instead of silently
+            // pretending the window moved.
+            let warnings = host.backend_warnings.lock().unwrap();
+            assert_eq!(
+                warnings
+                    .iter()
+                    .filter(|w| w.contains("window operations"))
+                    .count(),
+                1,
+                "warnings: {warnings:?}"
+            );
+            drop(warnings);
             host.send_key(0x41, KeyboardEventType::KeyPress);
             host.send_mouse_button(MouseEventCodes::Click, 0);
             host.set_cursor_pos(10, 10);
