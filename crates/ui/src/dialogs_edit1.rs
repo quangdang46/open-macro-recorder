@@ -279,6 +279,25 @@ pub(crate) fn reject_field_separator(stored: &str) -> Result<(), DialogReject> {
     Ok(())
 }
 
+/// [`reject_field_separator`] for a raw field that is the LAST field
+/// of its command line, plus the lone-`":"` case: a stored `":"`
+/// serializes to a line ending in `" : :"`, the loader's trailing
+/// `" :"` strip leaves a bare keyword with a dangling colon
+/// (`DELETE FILE :`), and the row silently vanishes on save/reload.
+/// A lone `":"` in a MIDDLE field re-splits to itself
+/// (`COPY FILE : : : x`), so middle-field callers keep the plain
+/// check and stay able to store it. LABEL also uses this variant:
+/// it is a prefix field and could carry `":"`, but no GOTO (a raw
+/// last field) could ever reference such a label.
+pub(crate) fn reject_last_field_separator(stored: &str) -> Result<(), DialogReject> {
+    if stored == ":" {
+        return Err(DialogReject::Message(
+            "This text cannot be just \":\" — the macro file format would drop the whole command when the macro is saved and reloaded. Please change it.",
+        ));
+    }
+    reject_field_separator(stored)
+}
+
 /// Normalize a multiline editor's text to CRLF line endings — the
 /// specified multiline `TextBox.Text` always returns CRLF, whatever
 /// was typed or pasted. Slint returns LF for typed/pasted lines (and

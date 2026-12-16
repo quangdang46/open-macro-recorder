@@ -90,7 +90,8 @@ use slint::ComponentHandle;
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
     arm_prevent_form_close, multiline_text, notify_reject_focus, reject_field_separator,
-    single_line_text, DialogOutcome, DialogReject, EditDialogHooks, FocusField, NotifyRequest,
+    reject_last_field_separator, single_line_text, DialogOutcome, DialogReject, EditDialogHooks,
+    FocusField, NotifyRequest,
 };
 use crate::dialogs_edit2::{
     lock_command, notify_reject, string_model, INVALID_PATH_MESSAGE, INVALID_TEXT_MESSAGE,
@@ -397,7 +398,7 @@ impl CSharpDraft {
             });
         }
         let csharp_code = multiline_text(self.code.trim());
-        reject_field_separator(&csharp_code)?;
+        reject_last_field_separator(&csharp_code)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::RunCSharp(RunCSharpDialogFields {
             csharp_code,
         }));
@@ -459,7 +460,7 @@ impl GotoDraft {
             });
         }
         let label_name = single_line_text(&self.label_name);
-        reject_field_separator(&label_name)?;
+        reject_last_field_separator(&label_name)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::Goto(GotoDialogFields { label_name }));
         Ok(())
     }
@@ -845,7 +846,7 @@ impl LabelDraft {
         // separator, but no GOTO could ever reference such a label
         // (its target is a raw split field) — reject here too so
         // the pair stays matchable after save/reload.
-        reject_field_separator(name)?;
+        reject_last_field_separator(name)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::Label(LabelDialogFields {
             label_name: name.to_string(),
         }));
@@ -972,7 +973,7 @@ impl PlayMacroDraft {
             });
         }
         let filename = single_line_text(&self.path);
-        reject_field_separator(&filename)?;
+        reject_last_field_separator(&filename)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlayMacro(PlayMacroDialogFields {
             filename,
         }));
@@ -1319,7 +1320,7 @@ impl RasDraft {
             return Err(DialogReject::Message("Enter a connection name please"));
         }
         let connection_name = single_line_text(&self.connection_name);
-        reject_field_separator(&connection_name)?;
+        reject_last_field_separator(&connection_name)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::Ras(RasDialogFields { connection_name }));
         Ok(())
     }
@@ -1574,7 +1575,7 @@ impl UrlDraft {
             });
         }
         let url = single_line_text(&self.url);
-        reject_field_separator(&url)?;
+        reject_last_field_separator(&url)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::Url(UrlDialogFields { url }));
         Ok(())
     }
@@ -3054,6 +3055,65 @@ mod tests {
             code: "class Program { static void Main() { var x = true ? 1:2; } }".into(),
         };
         draft.commit(&cmd).unwrap();
+    }
+
+    #[test]
+    fn raw_trailing_fields_reject_lone_colon() {
+        // A raw LAST field of exactly ":" serializes to a line ending
+        // in " : :" — the loader strips one trailing " :" before
+        // splitting, leaving e.g. `GOTO :`, which matches no command:
+        // the row silently vanishes on save/reload. LABEL is a
+        // prefix field and could carry ":", but no GOTO could ever
+        // reference it, so it is rejected for the same pair-matching
+        // reason as the separator. A lone ":" in a MIDDLE field
+        // (REPEAT prompt text) round-trips and stays accepted.
+        let cmd = shared(GotoCommand {
+            label_name: "orig".into(),
+        });
+        let draft = GotoDraft {
+            label_name: ":".into(),
+            label_index: -1,
+        };
+        assert!(matches!(draft.commit(&cmd), Err(DialogReject::Message(_))));
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), "GOTO : orig");
+
+        let cmd = shared(LabelCommand {
+            label_name: "orig".into(),
+        });
+        assert!(LabelDraft {
+            label_name: ":".into(),
+        }
+        .commit(&cmd)
+        .is_err());
+
+        let cmd = shared(PlayMacroCommand {
+            filename: "orig.mcr".into(),
+        });
+        assert!(PlayMacroDraft { path: ":".into() }.commit(&cmd).is_err());
+
+        let cmd = shared(RasCommand {
+            connection_name: "orig".into(),
+        });
+        assert!(RasDraft {
+            connection_name: ":".into(),
+            connection_index: -1,
+        }
+        .commit(&cmd)
+        .is_err());
+
+        // REPEAT prompt text is a raw middle field: ":" re-splits
+        // back to itself, flags intact.
+        let cmd = shared(RepeatCommand::new());
+        let draft = RepeatDraft {
+            repeat_mode: 1,
+            prompt_text: ":".into(),
+            ..Default::default()
+        };
+        draft.commit(&cmd).unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
     }
 
     #[test]

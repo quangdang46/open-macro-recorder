@@ -205,3 +205,41 @@ fn raw_field_separator_loss_is_format_inherent() {
         "REPEAT : 0 : 1 : 0 : How many : 0 : 1"
     );
 }
+
+/// Lone-":" raw values and the paste/import paths.
+///
+/// Paste (`OnPaste`) and ImportMacro/open both feed text through the
+/// same parser as file load, so no in-memory command can carry a raw
+/// " : " the dialogs would reject: the separator truncates/shifts at
+/// parse time (visible in the row immediately), and serialize ->
+/// re-parse is then stable. The one value parse can never produce
+/// but a dialog could store is a raw LAST field of exactly ":" —
+/// its line ends in " : :", the trailing-" :" strip leaves a bare
+/// keyword with a dangling colon, and the row vanishes. The dialogs
+/// reject that; a lone ":" in a MIDDLE field re-splits to itself.
+#[test]
+fn lone_colon_raw_field_and_paste_import_parse_stability() {
+    // Trailing lone ":" vanishes at parse (unknown line, skipped).
+    for line in ["DELETE FILE : :", "GOTO : :", "TYPE DATE : :"] {
+        let cmds = mcr::parse_commands(line).unwrap();
+        assert_eq!(cmds.len(), 0, "{line:?} must parse to no command");
+    }
+    // Middle lone ":" round-trips verbatim.
+    let reloaded = roundtrip("COPY FILE : : : c.txt");
+    assert_eq!(reloaded.lock().unwrap().to_line(), "COPY FILE : : : c.txt");
+    let reloaded = roundtrip("OPEN FILE : : : : : 0");
+    assert_eq!(reloaded.lock().unwrap().to_line(), "OPEN FILE : : : : : 0");
+    // Paste/import text with a raw separator truncates at parse;
+    // what lands in the collection then survives save/reload
+    // unchanged (no second, silent loss).
+    let cmd = parse_one("DELETE FILE : a : b.txt");
+    assert_eq!(cmd.lock().unwrap().to_line(), "DELETE FILE : a");
+    let reloaded = roundtrip("DELETE FILE : a : b.txt");
+    assert_eq!(reloaded.lock().unwrap().to_line(), "DELETE FILE : a");
+    // LABEL/COMMENT are prefix fields: separator and lone colon
+    // both survive parse -> serialize -> re-parse.
+    let reloaded = roundtrip("LABEL : a : b");
+    assert_eq!(reloaded.lock().unwrap().to_line(), "LABEL : a : b");
+    let reloaded = roundtrip("LABEL : :");
+    assert_eq!(reloaded.lock().unwrap().to_line(), "LABEL : :");
+}
