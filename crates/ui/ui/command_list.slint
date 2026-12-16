@@ -125,7 +125,11 @@ export component CommandList inherits Rectangle {
     // empty-area mouse-down BEFORE the plain-click sentinel clears
     // the selection (Rust snapshots it); `marquee-changed` reports
     // the intersected row range (-1/-1 = none) and whether Ctrl/Shift
-    // was held at mouse-down.
+    // is held right now — the additive mode tracks the live modifier
+    // state during the drag, not just mouse-down, so pressing Ctrl
+    // mid-drag unions with the snapshot and releasing it mid-drag
+    // goes back to plain replace (re-reported even when the row
+    // range itself did not change).
     callback marquee-started();
     callback marquee-changed(int, int, bool);
     callback marquee-finished();
@@ -307,12 +311,13 @@ export component CommandList inherits Rectangle {
     private property <length> marquee-h: 0px;
     private property <int> marquee-last-first: -2;
     private property <int> marquee-last-last: -2;
+    private property <bool> marquee-last-additive: false;
 
     // Recompute the marquee rectangle + intersected row range from
     // the press point and the live pointer (list-ta coords). Called
     // on pointer move and from the edge auto-scroll timer (rows move
-    // under a stationary pointer). Reports only on range change so
-    // Rust doesn't refresh per mouse-move pixel.
+    // under a stationary pointer). Reports only on range or
+    // additive-mode change so Rust doesn't refresh per pixel.
     function update-marquee() {
         let x0 = min(root.press-x, list-ta.mouse-x);
         let x1 = max(root.press-x, list-ta.mouse-x);
@@ -335,9 +340,11 @@ export component CommandList inherits Rectangle {
             : max(min(ceil(cy1 / root.row-h) - 1, root.rows.length - 1), 0);
         let f = last < first ? -1 : first;
         let l = last < first ? -1 : last;
-        if (f != root.marquee-last-first || l != root.marquee-last-last) {
+        if (f != root.marquee-last-first || l != root.marquee-last-last
+                || root.marquee-additive != root.marquee-last-additive) {
             root.marquee-last-first = f;
             root.marquee-last-last = l;
+            root.marquee-last-additive = root.marquee-additive;
             root.marquee-changed(f, l, root.marquee-additive);
         }
     }
@@ -653,6 +660,7 @@ export component CommandList inherits Rectangle {
                             ev.modifiers.control || ev.modifiers.shift;
                         root.marquee-last-first = -2;
                         root.marquee-last-last = -2;
+                        root.marquee-last-additive = root.marquee-additive;
                         root.marquee-started();
                         if (!ev.modifiers.control && !ev.modifiers.shift) {
                             root.selection-changed(-1, false, false);
@@ -767,6 +775,11 @@ export component CommandList inherits Rectangle {
                 // Marquee drag from the empty client area. Same 4px
                 // drag threshold as ItemDrag before the rectangle
                 // appears (below it the press is still a plain click).
+                // Pointer move events carry the live modifier state,
+                // so the additive mode follows Ctrl/Shift pressed or
+                // released mid-drag instead of freezing at mouse-down.
+                root.marquee-additive =
+                    ev.modifiers.control || ev.modifiers.shift;
                 if (!root.marquee-active) {
                     let dx = list-ta.mouse-x - root.press-x;
                     let dy = list-ta.mouse-y - root.press-y;
@@ -1272,9 +1285,27 @@ export component CommandList inherits Rectangle {
         // wins over key-pressed), so named keys fall through to the
         // KeyBindings above/below.
         key-pressed(event) => {
+            // Modifier pressed while the marquee pointer is stationary:
+            // no move event fires, so re-sample the additive mode here
+            // (update-marquee re-reports only if it actually changed).
+            if (root.marquee-active) {
+                root.marquee-additive =
+                    event.modifiers.control || event.modifiers.shift;
+                root.update-marquee();
+            }
             if (!root.menu-modal && !event.modifiers.control && !event.modifiers.alt
                 && !event.modifiers.meta && root.type-ahead(event.text)) {
                 return accept;
+            }
+            reject
+        }
+        key-released(event) => {
+            // Modifier released mid-marquee with a stationary pointer —
+            // same live re-sample as key-pressed above.
+            if (root.marquee-active) {
+                root.marquee-additive =
+                    event.modifiers.control || event.modifiers.shift;
+                root.update-marquee();
             }
             reject
         }
