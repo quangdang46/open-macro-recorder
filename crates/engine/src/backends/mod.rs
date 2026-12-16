@@ -255,6 +255,47 @@ pub(crate) fn macos_open_file_argv(path: &str, arguments: &str) -> Vec<String> {
     argv
 }
 
+/// Shell command for an elevated macOS `OPEN FILE`, run through
+/// AppleScript `do shell script … with administrator privileges`
+/// (the macOS analogue of the Windows `runas` verb / Linux
+/// `pkexec`; the flag used to be ignored on macOS, so the target
+/// silently ran unprivileged). Every token is single-quoted, so
+/// spaces, `$`, backticks, quotes and newlines in the path or
+/// arguments reach the target verbatim instead of being
+/// reinterpreted by the shell. A direct executable is
+/// backgrounded with its output discarded — `do shell script`
+/// otherwise waits for it to exit, hanging playback on a
+/// long-running program; a document/app goes through
+/// `/usr/bin/open` in the foreground so a missing target or a
+/// declined password prompt still surfaces as an error. Pure and
+/// compiled everywhere so it is unit-testable off-macOS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn macos_admin_shell_command(
+    path: &str,
+    arguments: &str,
+    direct_executable: bool,
+) -> String {
+    fn quote(token: &str) -> String {
+        format!("'{}'", token.replace('\'', "'\\''"))
+    }
+    if direct_executable {
+        let mut cmd = quote(path);
+        for arg in split_arguments(arguments) {
+            cmd.push(' ');
+            cmd.push_str(&quote(&arg));
+        }
+        cmd.push_str(" >/dev/null 2>&1 &");
+        cmd
+    } else {
+        let mut cmd = quote("/usr/bin/open");
+        for token in macos_open_file_argv(path, arguments) {
+            cmd.push(' ');
+            cmd.push_str(&quote(&token));
+        }
+        cmd
+    }
+}
+
 /// Argv for macOS `RASCONNECT` (`scutil --nc start <name>`): the
 /// connection name is one verbatim positional argument, spaces and
 /// all. Pure and compiled everywhere so it is unit-testable
@@ -316,6 +357,29 @@ mod tests {
         assert_eq!(
             macos_open_file_argv("/tmp/notes.txt", "   "),
             vec!["/tmp/notes.txt"]
+        );
+    }
+
+    /// Regression: macOS `run_as_admin` was ignored, so an OPEN
+    /// FILE the user marked administrator silently ran
+    /// unprivileged. The elevated shell command must quote every
+    /// token (a path/argument with spaces, quotes or `$` must not
+    /// be reinterpreted by the shell), background a direct
+    /// executable (else `do shell script` hangs playback until it
+    /// exits), and keep documents on `/usr/bin/open --args`.
+    #[test]
+    fn macos_admin_shell_command_quotes_and_backgrounds() {
+        assert_eq!(
+            macos_admin_shell_command("/opt/my app/tool", "--flag \"a b\" $HOME \"it's\"", true),
+            "'/opt/my app/tool' '--flag' 'a b' '$HOME' 'it'\\''s' >/dev/null 2>&1 &"
+        );
+        assert_eq!(
+            macos_admin_shell_command("/tmp/it's notes.txt", "--flag", false),
+            "'/usr/bin/open' '/tmp/it'\\''s notes.txt' '--args' '--flag'"
+        );
+        assert_eq!(
+            macos_admin_shell_command("/Applications/Foo.app", "", false),
+            "'/usr/bin/open' '/Applications/Foo.app'"
         );
     }
 
