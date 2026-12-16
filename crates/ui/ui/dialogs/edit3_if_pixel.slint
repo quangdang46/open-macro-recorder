@@ -68,6 +68,10 @@ export component EditIfPixelForm inherits EditDialogBase {
     // C# KeyUp fires on RELEASE — latch the press so the pick fires once
     // per F2 tap (no auto-repeat), same pattern as ColorPickerForm.
     in-out property <bool> f2-down: false;
+    // tbRGBColor_TextChanged: hand-typed hex refreshes the swatch live
+    // (Rust wires this to the sync_*_swatch_text helper).
+    callback rgb-text-changed();
+    changed rgb-text => { root.rgb-text-changed(); }
 
     // label1 "Coordinates:" @12,85
     dlg-keys := DialogKeyScope {
