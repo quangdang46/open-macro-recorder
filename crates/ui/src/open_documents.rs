@@ -219,7 +219,7 @@ mod macos {
 
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
-    use objc2::{define_class, sel, MainThreadMarker, MainThreadOnly};
+    use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
     use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSObject};
 
     // Carbon Apple Event constants (AEDataModel.h / AEEvents.h):
@@ -299,7 +299,10 @@ mod macos {
             // The handler must outlive the process: NSAppleEventManager
             // does not retain it. Leak one instance deliberately —
             // it is a few dozen bytes with no Drop, registered once.
-            let handler: Retained<OpenDocumentsHandler> = OpenDocumentsHandler::new(mtm);
+            // define_class! types have no `new`; allocate, set the
+            // (empty) ivars, then call NSObject's `init`.
+            let handler: Retained<OpenDocumentsHandler> =
+                unsafe { msg_send![super(OpenDocumentsHandler::alloc(mtm).set_ivars(())), init] };
             let handler_ptr = Retained::into_raw(handler);
             let manager = NSAppleEventManager::sharedAppleEventManager();
             // SAFETY: `handler_ptr` is a live OpenDocumentsHandler
