@@ -34,6 +34,7 @@
 //     emits `edit-requested`/`settings-requested`.
 
 import { DialogWindow } from "dialog_window.slint";
+import { WinFocusRect, WinKeyScope } from "edit_dialog_base.slint";
 
 // ToolStripButton lookalike: 16px icon + text, hover/pressed states.
 // (the desktop UI ToolStripButton renders image-left/text-right on a flat
@@ -51,14 +52,24 @@ component LauncherToolButton inherits Rectangle {
     in property <bool> enabled: true;
     callback clicked();
 
-    accessible-role: button;
-    accessible-label: root.text;
-    accessible-enabled: root.enabled;
-    accessible-action-default => { if (root.enabled) { root.clicked(); } }
-
     background: !root.enabled ? transparent
         : (root.high-contrast ? ((ta.pressed || ta.has-hover) ? root.hc-highlight : transparent)
         : (ta.pressed ? #c8c8c8 : (ta.has-hover ? #e5e5e5 : transparent)));
+
+    // Keyboard: the launcher has no menu bar, so the toolbar must
+    // be reachable without a mouse — Tab stop like DlgButton
+    // (Space/Enter activate, dotted focus rectangle, disabled
+    // buttons skipped and inert).
+    kb-scope := WinKeyScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        accessible-role: button;
+        accessible-label: root.text;
+        accessible-enabled: root.enabled;
+        accessible-action-default => { if (root.enabled) { root.clicked(); } }
+        enter-activates: true;
+        space-pressed => { if (root.enabled) { root.clicked(); } }
 
     Image {
         visible: root.enabled;
@@ -93,8 +104,21 @@ component LauncherToolButton inherits Rectangle {
         width: 100%;
         height: 100%;
         enabled: root.enabled;
+        // Controls take keyboard focus on mouse-down.
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                kb-scope.focus();
+            }
+        }
         clicked => { root.clicked(); }
     }
+
+    fr := WinFocusRect {
+        visible: parent.has-focus;
+        line-color: root.high-contrast ? root.hc-face-text : #000000;
+        inset: 1px;
+    }
+    } // kb-scope
 }
 
 export struct LauncherRow {
@@ -589,34 +613,59 @@ export component LauncherWindow inherits DialogWindow {
                 // any-button down focuses the list first (the header is
                 // part of the ListView; right/middle presses sort
                 // nothing but still take focus).
-                TouchArea {
+                // Keyboard: headers are Tab stops too (Space/Enter
+                // sort like a click); mouse-down still focuses the
+                // list, as the header is part of the ListView.
+                sort0-kb := WinKeyScope {
                     x: 0px;
                     width: listview.col0-w;
                     height: parent.height;
-                    pointer-event(ev) => {
-                        if (ev.kind == PointerEventKind.down) {
-                            list-fs.focus();
-                        }
-                    }
-                    clicked => { root.sort-requested(0); }
                     accessible-role: button;
                     accessible-label: "Sort by Hotkey";
                     accessible-action-default => { root.sort-requested(0); }
+                    enter-activates: true;
+                    space-pressed => { root.sort-requested(0); }
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down) {
+                                list-fs.focus();
+                            }
+                        }
+                        clicked => { root.sort-requested(0); }
+                    }
+                    WinFocusRect {
+                        visible: parent.has-focus;
+                        line-color: root.chrome-high-contrast ? root.chrome-client-hc-window-text : #000000;
+                        inset: 1px;
+                    }
                 }
-                TouchArea {
+                sort1-kb := WinKeyScope {
                     x: listview.col0-w;
                     width: listview.col1-w;
                     height: parent.height;
-                    // any-button down focuses (see column 0 header).
-                    pointer-event(ev) => {
-                        if (ev.kind == PointerEventKind.down) {
-                            list-fs.focus();
-                        }
-                    }
-                    clicked => { root.sort-requested(1); }
                     accessible-role: button;
                     accessible-label: "Sort by Macro";
                     accessible-action-default => { root.sort-requested(1); }
+                    enter-activates: true;
+                    space-pressed => { root.sort-requested(1); }
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        // any-button down focuses (see column 0 header).
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down) {
+                                list-fs.focus();
+                            }
+                        }
+                        clicked => { root.sort-requested(1); }
+                    }
+                    WinFocusRect {
+                        visible: parent.has-focus;
+                        line-color: root.chrome-high-contrast ? root.chrome-client-hc-window-text : #000000;
+                        inset: 1px;
+                    }
                 }
             }
 
@@ -1247,6 +1296,12 @@ export component LauncherWindow inherits DialogWindow {
                 KeyBinding { keys: @keys(Control+Shift+End); activated => { root.key-navigate(5, 3); } }
                 // ListView CheckBoxes=true: Space toggles the focused item.
                 KeyBinding { keys: @keys(Space); activated => { root.key-toggle(); } }
+                // Keyboard equivalents of double-click (edit) and the
+                // Delete toolbar button: both callbacks are already
+                // selection-based and empty-guarded in Rust (the
+                // delete path shows its confirm dialog there).
+                KeyBinding { keys: @keys(Return); activated => { root.edit-requested(-1); } }
+                KeyBinding { keys: @keys(Delete); activated => { root.delete-request(); } }
 
                 // Type-ahead: forward text to Rust, which accepts only
                 // printable chars (special keys arrive as PUA/control
