@@ -1576,6 +1576,16 @@ impl Inner {
                     // down too — `register_main_hotkeys` only restores
                     // the three idle hotkeys.
                     self.unregister_recording_hotkeys();
+                    // The RECORD pause chord armed above must also come
+                    // down before `RegisterHotKeys`, exactly like the
+                    // finish path: when PLAY and RECORD share a chord
+                    // (hand-edited store; idle first-wins gives it to
+                    // PLAY), leaving the pause registration armed makes
+                    // the rollback's PLAY registration fail against it
+                    // — spurious PLAY warning, and the chord silently
+                    // dispatches RECORD until the next settings cycle.
+                    self.host.unregister_hotkey(s.record_key, s.record_key_mod);
+                    self.disarm_chord(s.record_key, s.record_key_mod);
                     // Restore the idle hotkey set the unregister above
                     // removed (the session never started).
                     self.register_main_hotkeys();
@@ -3904,6 +3914,51 @@ mod tests {
         // armed a second entry (the mock dedupes (vk, mods) anyway).
         assert!(host.press_registered_hotkey(chord_vk));
         assert!(host.press_registered_hotkey(chord_vk));
+    }
+
+    #[test]
+    fn tap_failure_rollback_restores_play_over_record_chord_collision() {
+        // PLAY and RECORD share one chord: idle first-wins gives it to
+        // PLAY. Recording re-arms the chord as the pause hotkey (abort
+        // first, then RECORD), so a tap-install failure must drop that
+        // recording registration before `RegisterHotKeys` — otherwise
+        // the rollback's PLAY registration fails against the squatted
+        // chord (spurious PLAY warning) and the chord silently becomes
+        // RECORD until the next settings cycle.
+        let mut settings = Settings::default();
+        settings.record_key = settings.pause_play_key;
+        settings.record_key_mod = settings.pause_play_key_mod;
+        settings.hide_recording_confirmation = true;
+        let chord_vk = settings.pause_play_key;
+        let (app, host) = test_app();
+        app.set_settings(settings);
+        app.with_collection_mut(|c| c.add(delay_cmd(300)));
+        // Drain the idle collision warning (RECORD loses to PLAY).
+        assert!(app
+            .take_hotkey_warning()
+            .is_some_and(|w| w.contains("RECORD")));
+        let _ = app.take_ui_requests();
+
+        app.fail_next_record_tap_start();
+        assert_eq!(
+            app.record_start_replace(),
+            RecordStartOutcome::Failed,
+            "tap failure must fail the record start"
+        );
+        assert!(!app.is_recording());
+        // Rollback restores the idle outcome: PLAY holds the chord,
+        // RECORD is the one that fails + warns.
+        assert!(
+            app.take_hotkey_warning()
+                .is_some_and(|w| w.contains("RECORD")),
+            "rollback must warn RECORD (idle first-wins), not PLAY"
+        );
+        assert!(host.press_registered_hotkey(chord_vk));
+        assert!(
+            wait_for(|| app.is_playing()),
+            "shared chord must dispatch PLAY after rollback, not RECORD"
+        );
+        assert!(!app.is_recording());
     }
 
     #[test]
