@@ -1343,7 +1343,7 @@ impl Drop for InPlaceBackup {
             // Sync the directory after removal so a power loss does
             // not resurrect a snapshot of superseded (possibly
             // credential) content as an orphan.
-            if fs::remove_file(tmp).is_ok() {
+            if fs::remove_file(&*tmp).is_ok() {
                 sync_parent_dir(tmp);
             }
         }

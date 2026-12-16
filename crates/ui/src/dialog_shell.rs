@@ -8248,7 +8248,10 @@ mod tests {
             strip.contains(
                 "property <length> pop-w: min(root.recent-width, root.vp-w - 2px);"
             ) && strip.contains("width: pop-w;")
-                && !strip.contains("width: root.recent-width;"),
+                // Anchored to line start + indent: the plumbing line
+                // `recent-width: root.recent-width;` contains the
+                // unanchored substring and is not a width assignment.
+                && !strip.contains("\n        width: root.recent-width;"),
             "MenuRecentPanel width must clamp to the viewport"
         );
     }
