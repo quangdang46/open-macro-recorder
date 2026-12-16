@@ -35,7 +35,15 @@
 //!   MUST_SCAN_SUBDIRS) means events were dropped and an external
 //!   change may have been among them; it queues the same reload
 //!   prompt for the watched file instead of being filtered out with
-//!   the other non-`Modify` kinds.
+//!   the other non-`Modify` kinds. A rescan carries no evidence the
+//!   watched file itself changed (the overflow can come from sibling
+//!   files), so it is suppressed whenever the file still holds
+//!   exactly the last known (loaded/saved/declined) bytes, however
+//!   long ago they were noted — otherwise rescan churn in a busy
+//!   directory re-prompts for unchanged content every time the
+//!   self-write TTL lapses, including right after the user answered
+//!   the previous prompt. A real `Changed` event for byte-identical
+//!   content still prompts once the TTL lapses, as before.
 //! - Renaming/deleting the watched file's parent directory strands
 //!   the OS watch on the old inode; the parent-gone event marks the
 //!   watcher dead (and `sync_file_watch` also compares the parent
@@ -126,19 +134,24 @@ fn dir_id(path: &Path) -> Option<(u64, u64)> {
 }
 
 /// Whether a `Changed`/rescan notice for `path` is our own save echo:
-/// a fresh self-write entry exists and the file still holds exactly
-/// those bytes. An external write — even one landing between our
-/// write and this event — changes the bytes and therefore always
-/// prompts.
+/// a self-write entry exists and the file still holds exactly those
+/// bytes. An external write — even one landing between our write and
+/// this event — changes the bytes and therefore always prompts.
+/// `respect_ttl` is set for real `Changed` events (an external
+/// byte-identical rewrite long after our save must still prompt);
+/// rescan notices pass `false`, since they carry no evidence the
+/// watched file changed at all and byte-identical known content
+/// leaves nothing to reload.
 fn is_self_write_echo(
     path: &Path,
     self_writes: &Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>>,
+    respect_ttl: bool,
 ) -> bool {
     let writes = self_writes.lock().unwrap_or_else(|e| e.into_inner());
     let stored = writes
         .get(path)
         .or_else(|| writes.get(&canon(path)))
-        .filter(|(_, at)| at.elapsed() < SELF_WRITE_TTL);
+        .filter(|(_, at)| !respect_ttl || at.elapsed() < SELF_WRITE_TTL);
     match stored {
         Some((bytes, _)) => std::fs::read(path)
             .map(|cur| cur == *bytes)
@@ -250,10 +263,12 @@ fn notify_cb(
     // silently keeping a stale document that the next Save would
     // write over the external version. The watch itself stays valid
     // after a rescan notice (unlike a backend error), so `dead` is
-    // not set. Our own save echo is still recognised by content, so
-    // an overflow caused by our write alone does not prompt.
+    // not set. Known content is recognised by bytes with no TTL, so
+    // neither an overflow caused by our write alone nor rescan churn
+    // from sibling files long after the last load/save/decline
+    // prompts for content that provably has not changed.
     if event.need_rescan() {
-        if !is_self_write_echo(watched, self_writes) {
+        if !is_self_write_echo(watched, self_writes, false) {
             queue_pending(pending, watched.to_path_buf());
         }
         return;
@@ -277,7 +292,7 @@ fn notify_cb(
         if !event_path_matches(&p, watched) {
             continue;
         }
-        if is_self_write_echo(&p, self_writes) {
+        if is_self_write_echo(&p, self_writes, true) {
             continue;
         }
         queue_pending(pending, p);
@@ -433,12 +448,26 @@ impl FileWatch {
     /// after the prompt was answered — does not prompt a second
     /// time. Same content-keyed, TTL-bounded suppression as a
     /// self-write echo: a genuinely new overwrite has different
-    /// bytes and still queues.
+    /// bytes and still queues. A duplicate that already queued
+    /// while the prompt was up (rescan churn, repeat notifications)
+    /// is dropped too, but only while the file still holds exactly
+    /// `content` — a newer overwrite queued during the prompt has
+    /// different bytes on disk and must still prompt.
     pub fn note_known_content(&self, path: &Path, content: &[u8]) {
+        let key = canon(path);
         self.self_writes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(canon(path), (content.to_vec(), std::time::Instant::now()));
+            .insert(key.clone(), (content.to_vec(), std::time::Instant::now()));
+        if std::fs::read(path)
+            .map(|cur| cur == content)
+            .unwrap_or(false)
+        {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|p| p != &key && canon(p) != key);
+        }
     }
 
     /// Drain queued change events (called from the shell tick).
@@ -1025,6 +1054,127 @@ mod tests {
             pending.lock().unwrap().len(),
             1,
             "rescan swallowed an external overwrite"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rescan churn long after the last load/save/decline: the
+    /// known-content entry has aged past `SELF_WRITE_TTL`, but the
+    /// file still holds exactly those bytes, so repeated rescan
+    /// notices (overflow from sibling files in a busy directory)
+    /// must not re-prompt for unchanged content — answering each
+    /// prompt only re-notes the same bytes for another TTL window,
+    /// so the prompts would repeat indefinitely. A real `Changed`
+    /// event for the same byte-identical content still prompts
+    /// (TTL semantics unchanged), and a rescan after a genuine
+    /// external overwrite still queues.
+    #[test]
+    fn notify_cb_rescan_churn_after_ttl_does_not_reprompt_known_content() {
+        use notify::event::Flag;
+        let dir = std::env::temp_dir().join(format!("orw-rescan-churn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("macro.mcr");
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+
+        let pending: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let self_writes: Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>> =
+            Mutex::new(HashMap::new());
+        let writing = AtomicBool::new(false);
+        let dead = AtomicBool::new(false);
+        let watched = canon(&file);
+        let stale = std::time::Instant::now()
+            .checked_sub(SELF_WRITE_TTL + Duration::from_secs(60))
+            .expect("instant backdated");
+        self_writes
+            .lock()
+            .unwrap()
+            .insert(watched.clone(), (b"DELAY : 1\n".to_vec(), stale));
+
+        for _ in 0..3 {
+            let ev = notify::Event::new(EventKind::Other).set_flag(Flag::Rescan);
+            notify_cb(Ok(ev), &watched, &pending, &self_writes, &writing, &dead);
+        }
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "rescan churn re-prompted for unchanged known content"
+        );
+
+        // A real Changed event past the TTL still prompts, even for
+        // byte-identical content.
+        let ev = notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(watched.clone());
+        notify_cb(Ok(ev), &watched, &pending, &self_writes, &writing, &dead);
+        assert_eq!(
+            pending.lock().unwrap().len(),
+            1,
+            "Changed past TTL no longer prompts"
+        );
+        pending.lock().unwrap().clear();
+
+        // A rescan after a genuine external overwrite still queues:
+        // the dropped events may have included that change.
+        std::fs::write(&file, "DELAY : 9\n").unwrap();
+        let ev = notify::Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        notify_cb(Ok(ev), &watched, &pending, &self_writes, &writing, &dead);
+        assert_eq!(
+            pending.lock().unwrap().len(),
+            1,
+            "rescan after external overwrite was swallowed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A duplicate notice that queues while the reload prompt is
+    /// already up (rescan churn / repeat notifications during the
+    /// modal) must not prompt again after the user declines: noting
+    /// the declined bytes drops the queued duplicate while the file
+    /// still holds exactly those bytes. If a newer overwrite landed
+    /// during the prompt, the queued entry survives and prompts for
+    /// the new content.
+    #[test]
+    fn note_known_content_drops_duplicate_queued_during_prompt() {
+        use notify::event::Flag;
+        let dir = std::env::temp_dir().join(format!("orw-known-queued-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("macro.mcr");
+        std::fs::write(&file, "DELAY : 2\n").unwrap();
+
+        let w = FileWatch::watch(&file).expect("watcher");
+        let _ = w.take_pending();
+        let fire_rescan = |w: &FileWatch| {
+            let ev = notify::Event::new(EventKind::Other).set_flag(Flag::Rescan);
+            notify_cb(
+                Ok(ev),
+                w.watched_path(),
+                &w.pending,
+                &w.self_writes,
+                &w.writing,
+                &w.dead,
+            );
+        };
+
+        // Prompt for DELAY 2 is up (queue drained); churn queues a
+        // duplicate behind it. Declining drops that duplicate.
+        fire_rescan(&w);
+        assert_eq!(w.pending_len(), 1, "duplicate did not queue");
+        w.note_known_content(&file, b"DELAY : 2\n");
+        assert_eq!(
+            w.pending_len(),
+            0,
+            "queued duplicate survived the decline and would re-prompt"
+        );
+
+        // Newer overwrite during the prompt: noting the older
+        // declined bytes must not swallow its queued prompt.
+        std::fs::write(&file, "DELAY : 9\n").unwrap();
+        fire_rescan(&w);
+        assert_eq!(w.pending_len(), 1, "newer change did not queue");
+        w.note_known_content(&file, b"DELAY : 2\n");
+        assert_eq!(
+            w.pending_len(),
+            1,
+            "declining older bytes swallowed a newer overwrite's prompt"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
