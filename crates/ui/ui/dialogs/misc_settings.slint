@@ -30,6 +30,14 @@ component SettingsTabHeader inherits Rectangle {
     in property <color> hc-border: #ffffff;
     in property <string> title: "";
     in property <bool> selected: false;
+    in property <int> tab-index: 0;
+    accessible-role: tab;
+    accessible-label: root.title;
+    accessible-item-index: root.tab-index;
+    accessible-item-count: 4;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    accessible-action-default => { root.activate(); }
     // Set while the TabControl scope has keyboard focus — the desktop UI draws
     // the focus rectangle around the selected tab header.
     in property <bool> kb-focused: false;
@@ -264,6 +272,10 @@ export component SettingsForm inherits DialogWindow {
     // the selected tab (no wraparound). The scope wraps the header strip
     // so Tab lands here once, not once per header.
     tab-scope := FocusScope {
+        accessible-role: tab-list;
+        accessible-label: "Settings";
+        accessible-item-count: 4;
+        accessible-orientation: Orientation.horizontal;
         x: 13px;
         y: 13px;
         // Covers the header strip row; the scope itself is invisible.
@@ -297,6 +309,7 @@ export component SettingsForm inherits DialogWindow {
                 hc-gray-text: root.chrome-client-hc-gray-text;
                 hc-border: root.chrome-client-hc-border;
                 title: "General";
+                tab-index: 0;
                 selected: root.current-tab == 0;
                 kb-focused: tab-scope.has-focus;
                 activate => { root.current-tab = 0; }
@@ -312,6 +325,7 @@ export component SettingsForm inherits DialogWindow {
                 hc-gray-text: root.chrome-client-hc-gray-text;
                 hc-border: root.chrome-client-hc-border;
                 title: "Recording settings";
+                tab-index: 1;
                 selected: root.current-tab == 1;
                 kb-focused: tab-scope.has-focus;
                 activate => { root.current-tab = 1; }
@@ -327,6 +341,7 @@ export component SettingsForm inherits DialogWindow {
                 hc-gray-text: root.chrome-client-hc-gray-text;
                 hc-border: root.chrome-client-hc-border;
                 title: "Playback settings";
+                tab-index: 2;
                 selected: root.current-tab == 2;
                 kb-focused: tab-scope.has-focus;
                 activate => { root.current-tab = 2; }
@@ -342,6 +357,7 @@ export component SettingsForm inherits DialogWindow {
                 hc-gray-text: root.chrome-client-hc-gray-text;
                 hc-border: root.chrome-client-hc-border;
                 title: "Keyboard shortcuts (hotkeys)";
+                tab-index: 3;
                 selected: root.current-tab == 3;
                 kb-focused: tab-scope.has-focus;
                 activate => { root.current-tab = 3; }

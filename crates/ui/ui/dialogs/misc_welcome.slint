@@ -164,6 +164,9 @@ export component WelcomeForm inherits DialogWindow {
         rec-kb := WinKeyScope {
             width: 100%;
             height: 100%;
+            accessible-role: button;
+            accessible-label: "Record a new macro";
+            accessible-action-default => { root.record(); }
             enter-activates: true;
             space-pressed => { root.record(); }
 
@@ -238,6 +241,10 @@ export component WelcomeForm inherits DialogWindow {
             width: 100%;
             height: 100%;
             enabled: root.has-recent;
+            accessible-role: list;
+            accessible-label: "Recent macros";
+            accessible-item-count: root.shown-files.length;
+            accessible-enabled: root.has-recent;
 
             capture-key-pressed(event) => {
                 if (event.text == Key.DownArrow) {
@@ -313,6 +320,16 @@ export component WelcomeForm inherits DialogWindow {
             }
             item-touch := TouchArea {
                 enabled: root.has-recent;
+                accessible-role: list-item;
+                accessible-label: item;
+                accessible-item-index: i;
+                accessible-item-count: root.shown-files.length;
+                accessible-item-selectable: true;
+                accessible-item-selected: i == root.sel-index;
+                accessible-enabled: root.has-recent;
+                accessible-action-default => {
+                    if (root.has-recent) { root.recent-picked(item); }
+                }
                 pointer-event(ev) => {
                     if (ev.kind == PointerEventKind.down) {
                         list-kb.focus();

@@ -35,6 +35,9 @@ export component GroupBoxPanel inherits Rectangle {
     in property <color> hc-gray-text: #808080;
     in property <color> hc-border: #ffffff;
     in property <string> title: "";
+    accessible-role: groupbox;
+    accessible-label: root.title;
+    accessible-enabled: root.enabled;
     /// the desktop UI `GroupBox.Enabled`: disabling keeps the frame/border
     /// identical but draws the caption text in GrayText.
     in property <bool> enabled: true;

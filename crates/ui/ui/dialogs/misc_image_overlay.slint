@@ -135,6 +135,9 @@ export component ImageOverlayForm inherits Window {
     key-scope := FocusScope {
         width: 100%;
         height: 100%;
+        accessible-role: text;
+        accessible-label: "Select a region with your mouse";
+        accessible-description: "Drag to select a region. Press Escape to cancel.";
         // No focus item = Esc delivered to nobody (Slint does not
         // auto-focus on show); grab it like DialogKeyScope does.
         focus-timer := Timer {
