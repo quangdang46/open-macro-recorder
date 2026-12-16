@@ -297,6 +297,24 @@ impl MacroCommand for IfClipboardCommand {
     }
 }
 
+/// Log why an IF WINDOW EXISTS regex can never match. The backend
+/// predicate itself stays silent-false for both cases (the specified
+/// `catch { match = false }`), but a typo'd pattern otherwise looks
+/// exactly like "window not open" forever — IF WINDOW IN FOCUS and
+/// IF PROCESS EXISTS already report their invalid patterns, so this
+/// one at least leaves a log line. Branch behaviour is unchanged.
+fn log_unmatchable_window_regex(window_name: &str) {
+    if let Some(what) = crate::dotnet_regex::unsupported_dotnet_syntax(window_name) {
+        crate::err_line!(
+            "openrecorder: IF WINDOW EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
+        );
+    } else if let UserRegex::Invalid(e) = compile_user_regex(window_name, true) {
+        crate::err_line!(
+            "openrecorder: IF WINDOW EXISTS pattern is not a valid regular expression ({e}); treating as no match"
+        );
+    }
+}
+
 // ---------- IF WINDOW EXISTS ----------
 
 /// `IfWindowExistsCommand`.
@@ -307,15 +325,11 @@ pub struct IfWindowExistsCommand {
 
 impl MacroCommand for IfWindowExistsCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        // .NET-only syntax (AC20) is valid C# but unevaluatable here;
-        // every backend already returns no-match for it, so this only
-        // adds the log line — the silent `false` stops being silent.
+        // .NET-only syntax (AC20) and invalid patterns both return
+        // no-match from every backend; this only adds the log line —
+        // the silent `false` stops being silent.
         if self.treat_as_regex {
-            if let Some(what) = crate::dotnet_regex::unsupported_dotnet_syntax(&self.window_name) {
-                crate::err_line!(
-                    "openrecorder: IF WINDOW EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
-                );
-            }
+            log_unmatchable_window_regex(&self.window_name);
         }
         let ok = ctx
             .host
@@ -1181,11 +1195,7 @@ impl IfWindowExistsCommand {
     /// `Host.WindowExists(name, regex)`.
     pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
         if self.treat_as_regex {
-            if let Some(what) = crate::dotnet_regex::unsupported_dotnet_syntax(&self.window_name) {
-                crate::err_line!(
-                    "openrecorder: IF WINDOW EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
-                );
-            }
+            log_unmatchable_window_regex(&self.window_name);
         }
         host.window_exists(&self.window_name, self.treat_as_regex)
     }
@@ -2064,6 +2074,42 @@ mod tests {
         // None, not escape to the UI thread. (The deliberate panic prints
         // its message via the default hook; it is caught, not fatal.)
         assert_eq!(cmd.eval_condition_checked(&PanickingHost), None);
+    }
+
+    #[test]
+    fn if_window_exists_invalid_regex_takes_else_branch() {
+        // A pattern invalid in .NET too: every backend reports
+        // no-match (the specified `catch { match = false }`), so
+        // playback takes the ELSE branch and the Test button reports
+        // Some(false) — never a panic into the IF body. The process
+        // path now also logs the invalid pattern (previously silent,
+        // unlike IF WINDOW IN FOCUS / IF PROCESS EXISTS).
+        let commands = if_layout(); // [IF, ELSE, ENDIF]; else = Some(1)
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let host = MockHost {
+            window_exists: false,
+            ..Default::default()
+        };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            confirm: false,
+        };
+        let settings = Settings::default();
+        let mut c = IfWindowExistsCommand {
+            window_name: "[".into(),
+            treat_as_regex: true,
+        };
+        assert_eq!(c.eval_condition_checked(&host), Some(false));
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
     }
 
     #[test]

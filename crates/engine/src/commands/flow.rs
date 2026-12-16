@@ -883,6 +883,58 @@ mod tests {
     }
 
     #[test]
+    fn double_else_skips_to_endif_from_either_else() {
+        // Malformed IF with two ELSEs: 0 IF, 1 ELSE, 2 ELSE, 3 ENDIF.
+        // A false IF lands on the first ELSE (index 1); running into
+        // the second ELSE skips to the ENDIF. A true IF hits the
+        // first ELSE, whose skip must pass the second ELSE (not stop
+        // on it) and land on the ENDIF.
+        let commands = vec![
+            cmd(CommandKind::If),
+            cmd(CommandKind::Else),
+            cmd(CommandKind::Else),
+            cmd(CommandKind::EndIf),
+        ];
+        let labels = HashMap::new();
+        let host = MockHost;
+        let settings = Settings::default();
+        for index in [1usize, 2] {
+            let mut repeaters = Vec::new();
+            let mut playback = MockPlayback {
+                stopped: AtomicBool::new(false),
+                paused: AtomicBool::new(false),
+            };
+            let mut c = ElseCommand;
+            let mut cx = ctx(
+                index,
+                &commands,
+                &labels,
+                &mut repeaters,
+                &host,
+                &mut playback,
+                &settings,
+            );
+            assert_eq!(c.process(&mut cx), Some(3), "ELSE at {index}");
+        }
+        // And the false-IF scan stops at the FIRST else.
+        let mut repeaters = Vec::new();
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
+        let cx = ctx(
+            0,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(skip_to_else_or_endif(&cx), 1);
+    }
+
+    #[test]
     fn endrepeat_iterates_then_pops() {
         let commands = vec![
             cmd(CommandKind::Repeat),
