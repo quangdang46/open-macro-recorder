@@ -36,7 +36,19 @@ fn main() {
         // InternalName/OriginalFilename are the EXE names
         // ("ExeTemplate.exe"), NOT managed ".dll" names — verified
         // against the extracted RT_VERSION blob.
-        let version_5_9_0_0: u64 = (5u64 << 48) | (9u64 << 32) | (0u64 << 16) | 0u64;
+        // Fixed-fileinfo version derived from the workspace package
+        // version (same source as `--version`/About) with a trailing
+        // `.0` build field — a hard-coded tuple here previously kept
+        // shipping a stale fixed version that disagreed with the
+        // StringFileInfo strings below after a version bump.
+        let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+        let mut parts = pkg_version
+            .split('.')
+            .map(|n| n.parse::<u64>().unwrap_or(0));
+        let version_fixed: u64 = (parts.next().unwrap_or(0) << 48)
+            | (parts.next().unwrap_or(0) << 32)
+            | (parts.next().unwrap_or(0) << 16);
+        let version_text = format!("{pkg_version}.0");
         res.set("Comments", "Macro Recorder")
             .set("CompanyName", "OpenMacroRecorder")
             .set("FileDescription", "MacroRecorder")
@@ -47,8 +59,8 @@ fn main() {
             // emitted (documented residual, docs/internal design notes BJ5).
             .set("OriginalFilename", "ExeTemplate.exe")
             .set("ProductName", "MacroRecorder")
-            .set_version_info(winresource::VersionInfo::FILEVERSION, version_5_9_0_0)
-            .set_version_info(winresource::VersionInfo::PRODUCTVERSION, version_5_9_0_0)
+            .set_version_info(winresource::VersionInfo::FILEVERSION, version_fixed)
+            .set_version_info(winresource::VersionInfo::PRODUCTVERSION, version_fixed)
             .set_version_info(winresource::VersionInfo::FILEFLAGSMASK, 0x3F)
             // Reference dwFileOS = 0x00000004 (VOS__WINDOWS32 only — the
             // .NET apphost does NOT set the VOS_NT high word).
@@ -58,9 +70,9 @@ fn main() {
             // .NET emits both the fixed-fileinfo fields AND the
             // StringFileInfo "FileVersion"/"ProductVersion" strings,
             // plus an "Assembly Version" string from AssemblyInfo.
-            .set("FileVersion", "0.1.0.0")
-            .set("ProductVersion", "0.1.0.0")
-            .set("Assembly Version", "0.1.0.0");
+            .set("FileVersion", &version_text)
+            .set("ProductVersion", &version_text)
+            .set("Assembly Version", &version_text);
         // extp.etl ships the 490-byte .NET SDK DEFAULT apphost manifest
         // (asInvoker, uiAccess=false, no dpiAware) as RT_MANIFEST id 1 —
         // embed the byte-verbatim extraction so compiled exes match.
