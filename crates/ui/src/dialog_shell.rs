@@ -7622,7 +7622,10 @@ mod tests {
         let list = read("ui/command_list.slint");
         assert!(
             list.contains("accessible-enabled: root.scroll-enabled;")
-                && list.contains("-flick.content-y / root.max-scroll * 100")
+                && list.contains(
+                    "Math.round(min(max(-flick.content-y, 0px), root.max-scroll)"
+                )
+                && list.contains("/ root.max-scroll * 100) : 0)")
                 && list.contains(
                     "accessible-action-increment => { if (root.scroll-enabled) { \
                      flick.content-y = max(flick.content-y - root.row-h, -root.max-scroll); } }"
@@ -7636,7 +7639,12 @@ mod tests {
         let launcher = read("ui/launcher_window.slint");
         assert!(
             launcher.contains("accessible-enabled: listview.scroll-enabled;")
-                && launcher.contains("-flick.content-y / listview.max-scroll * 100")
+                && launcher.contains(
+                    "Math.round(min(max(-flick.content-y, 0px),"
+                )
+                && launcher.contains(
+                    "listview.max-scroll) / listview.max-scroll * 100)"
+                )
                 && launcher.contains(
                     "accessible-action-increment => { if (listview.scroll-enabled) { \
                      flick.content-y = max(flick.content-y - listview.row-h, \

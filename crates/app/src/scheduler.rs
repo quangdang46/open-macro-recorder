@@ -2719,6 +2719,30 @@ mod tests {
                 .push((program.to_string(), args.to_string()));
         }
 
+        /// Record argv calls the way tests assert on them: a
+        /// `sh -c <script>` call records the bare script (the
+        /// crontab install/remove assertions compare against
+        /// `cron_*_script` verbatim); anything else keeps the
+        /// trait default's naive quoting (`/create /tn "name"`).
+        fn run_argv(&self, program: &str, args: &[String]) {
+            if args.len() == 2 && args[0] == "-c" {
+                self.run(program, &args[1]);
+                return;
+            }
+            let quoted = args
+                .iter()
+                .map(|a| {
+                    if a.contains(char::is_whitespace) || a.contains('"') {
+                        format!("\"{}\"", a.replace('"', "\\\""))
+                    } else {
+                        a.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            self.run(program, &quoted);
+        }
+
         /// `Rec` simulates a successful spawn: report `Some(true)` so
         /// status-gated backends (schtasks/crontab) take the `Applied`
         /// path. Status-less/failed runners are `StatusRec`.
@@ -2753,9 +2777,12 @@ mod tests {
             self.rec.run(program, args);
         }
 
+        fn run_argv(&self, program: &str, args: &[String]) {
+            self.rec.run_argv(program, args);
+        }
+
         fn try_run_argv(&self, program: &str, args: &[String]) -> Option<bool> {
-            // Record the call exactly like the default `run_argv`
-            // path (naive quoting -> `run`), then report the status.
+            // Record the call exactly like `Rec`, then report the status.
             self.run_argv(program, args);
             self.status
         }
@@ -3499,6 +3526,10 @@ mod tests {
     impl CommandRunner for FailRec {
         fn run(&self, program: &str, args: &str) {
             self.rec.run(program, args);
+        }
+
+        fn run_argv(&self, program: &str, args: &[String]) {
+            self.rec.run_argv(program, args);
         }
 
         fn try_run_argv(&self, program: &str, args: &[String]) -> Option<bool> {
