@@ -141,6 +141,11 @@ pub enum TranslatedPattern {
     /// The pattern uses .NET-only syntax neither engine can evaluate.
     /// The `&'static str` names the construct for the log line.
     UnsupportedDotNet(&'static str),
+    /// Invalid in .NET too, in a way the translator can tell apart
+    /// but `fancy-regex` would silently evaluate (a conditional with
+    /// a second top-level `|`, a relative group condition). The
+    /// `&'static str` names the construct for the panic message.
+    Invalid(&'static str),
 }
 
 /// Result of compiling a user-supplied .NET regex pattern.
@@ -407,6 +412,9 @@ fn translate_dotnet_pattern_depth(pattern: &str, depth: usize) -> TranslatedPatt
                                 }
                                 Conditional::Unsupported(what) => {
                                     return TranslatedPattern::UnsupportedDotNet(what);
+                                }
+                                Conditional::Invalid(what) => {
+                                    return TranslatedPattern::Invalid(what);
                                 }
                             }
                         }
@@ -813,7 +821,7 @@ fn translate_fragment(text: &str, depth: usize) -> Result<String, &'static str> 
         // pattern to the balancing evaluator before any conditional
         // translation happens.
         TranslatedPattern::Balancing(_) => Err("balancing group"),
-        TranslatedPattern::UnsupportedDotNet(what) => Err(what),
+        TranslatedPattern::UnsupportedDotNet(what) | TranslatedPattern::Invalid(what) => Err(what),
     }
 }
 
@@ -826,6 +834,29 @@ enum Conditional {
     PassThrough { end: usize },
     /// Valid .NET syntax neither engine can evaluate.
     Unsupported(&'static str),
+    /// Invalid in .NET too (see [`TranslatedPattern::Invalid`]).
+    Invalid(&'static str),
+}
+
+/// True when the group-reference conditional at `start` (condition
+/// starting at `cond_start`) has a second top-level `|` in its body:
+/// exactly one branch separator is valid in .NET, while
+/// `fancy-regex` folds extra alternatives into the no-branch. An
+/// unterminated conditional reports `false` and passes through so
+/// the engine rejects it as invalid, like .NET throws.
+fn conditional_has_extra_pipe(chars: &[char], start: usize, cond_start: usize) -> bool {
+    let Some(cond_close) = chars[cond_start..].iter().position(|&c| c == ')') else {
+        return false;
+    };
+    let body_start = cond_start + cond_close + 1;
+    let Some(group_end) = find_group_end(chars, start) else {
+        return false;
+    };
+    let body_end = group_end - 1;
+    match find_top_level_pipe(chars, body_start, body_end) {
+        Some(pipe) => find_top_level_pipe(chars, pipe + 1, body_end).is_some(),
+        None => false,
+    }
 }
 
 /// Translate a conditional starting at `chars[start] == '('`
@@ -858,10 +889,20 @@ fn translate_conditional(chars: &[char], start: usize, depth: usize) -> Conditio
         return Conditional::PassThrough { end: k };
     }
     match chars[k] {
-        // Group-number condition: native to fancy-regex.
-        '0'..='9' | '+' | '-' => Conditional::PassThrough { end: k },
-        // Named condition, both fancy-regex spellings: native.
-        '<' | '\'' => Conditional::PassThrough { end: k },
+        // Relative group condition (`(?(-1)…)`): `fancy-regex`
+        // evaluates it, .NET has no such construct and throws.
+        '+' | '-' => Conditional::Invalid("conditional"),
+        // Group-number / named condition: native to fancy-regex,
+        // except that a second top-level `|` is invalid in .NET
+        // while `fancy-regex` folds the extra alternative into the
+        // no-branch.
+        '0'..='9' | '<' | '\'' => {
+            if conditional_has_extra_pipe(chars, start, k) {
+                Conditional::Invalid("conditional")
+            } else {
+                Conditional::PassThrough { end: k }
+            }
+        }
         '?' => {
             // Lookaround condition? The lookaround itself opens at
             // `k - 1` — that `(` is the third character of the `(?(`.
@@ -909,7 +950,14 @@ fn translate_conditional(chars: &[char], start: usize, depth: usize) -> Conditio
             };
             let body_end = cond_close - 1;
             let (yes, no) = match find_top_level_pipe(chars, cond_end, body_end) {
-                Some(pipe) => (&chars[cond_end..pipe], &chars[pipe + 1..body_end]),
+                Some(pipe) => {
+                    // A second top-level `|` is invalid in .NET, not
+                    // a wider no-branch.
+                    if find_top_level_pipe(chars, pipe + 1, body_end).is_some() {
+                        return Conditional::Invalid("conditional");
+                    }
+                    (&chars[cond_end..pipe], &chars[pipe + 1..body_end])
+                }
                 None => (&chars[cond_end..body_end], &chars[0..0]),
             };
             let yes_text: String = yes.iter().collect();
@@ -948,13 +996,15 @@ fn translate_conditional(chars: &[char], start: usize, depth: usize) -> Conditio
                 return Conditional::PassThrough { end: k };
             }
             let name: String = chars[k..j].iter().collect();
-            if valid_group_name(&name) {
+            if !valid_group_name(&name) {
+                Conditional::Unsupported("conditional")
+            } else if conditional_has_extra_pipe(chars, start, k) {
+                Conditional::Invalid("conditional")
+            } else {
                 Conditional::Translated {
                     replacement: format!("(?(<{name}>)"),
                     end: j + 1,
                 }
-            } else {
-                Conditional::Unsupported("conditional")
             }
         }
     }
@@ -978,7 +1028,9 @@ pub fn unsupported_dotnet_syntax(pattern: &str) -> Option<&'static str> {
                 _ => None,
             }
         }
-        TranslatedPattern::Ready(_) | TranslatedPattern::Fancy(_) => None,
+        TranslatedPattern::Ready(_)
+        | TranslatedPattern::Fancy(_)
+        | TranslatedPattern::Invalid(_) => None,
     }
 }
 
@@ -1454,6 +1506,7 @@ pub fn fancy_is_match(re: &fancy_regex::Regex, text: &str) -> bool {
 pub fn compile_user_regex(pattern: &str, case_insensitive: bool) -> UserRegex {
     match translate_dotnet_pattern(pattern) {
         TranslatedPattern::UnsupportedDotNet(what) => UserRegex::UnsupportedDotNet(what),
+        TranslatedPattern::Invalid(what) => UserRegex::Invalid(what.to_string()),
         TranslatedPattern::Ready(translated) => {
             match RegexBuilder::new(&translated)
                 .case_insensitive(case_insensitive)
@@ -1500,6 +1553,9 @@ mod tests {
             TranslatedPattern::Balancing(_) => {
                 panic!("{pattern:?} unexpectedly routes to the balancing evaluator")
             }
+            TranslatedPattern::Invalid(what) => {
+                panic!("{pattern:?} unexpectedly invalid: {what}")
+            }
         }
     }
 
@@ -1512,6 +1568,9 @@ mod tests {
             }
             TranslatedPattern::Balancing(_) => {
                 panic!("{pattern:?} unexpectedly routes to the balancing evaluator")
+            }
+            TranslatedPattern::Invalid(what) => {
+                panic!("{pattern:?} unexpectedly invalid: {what}")
             }
         }
     }
@@ -1541,6 +1600,9 @@ mod tests {
             }
             TranslatedPattern::Balancing(_) => {
                 panic!("{pattern:?} unexpectedly routes to the balancing evaluator")
+            }
+            TranslatedPattern::Invalid(what) => {
+                panic!("{pattern:?} unexpectedly invalid: {what}")
             }
         }
     }
@@ -1676,6 +1738,70 @@ mod tests {
             r"^(?(?=(?<w>a))a[a-z-[b]]\k<w>|(?<2>c)\2)$",
             "cc"
         ));
+    }
+
+    #[test]
+    fn capturing_lookaround_conditional_backtracks_into_assertion() {
+        fn eval_matches(pattern: &str, text: &str) -> bool {
+            match compile_user_regex(pattern, true) {
+                UserRegex::Balancing(re) => re.is_match(text),
+                other => panic!("{pattern:?} unexpectedly compiled as {}", describe(&other)),
+            }
+        }
+        // .NET lookaround is not atomic: when the yes-branch fails
+        // with the assertion's first (greedy) capture, the engine
+        // backtracks into the assertion for a shorter capture
+        // instead of giving up — the same semantics the fancy-regex
+        // rewrite gives non-capturing conditions. Here `w` must
+        // shrink from "aaa" to "aa" for `a\k<w>` to fit "aaa".
+        let pat = r"^(?(?=(?<w>a+))a\k<w>|b)$";
+        assert!(eval_matches(pat, "aaa"));
+        assert!(eval_matches(pat, "aaaa"));
+        assert!(eval_matches(pat, "b"));
+        assert!(!eval_matches(pat, "aab"));
+        // Backtracking into the assertion never falls through to
+        // the no-branch: the assertion can match, so only the
+        // yes-branch is ever tried, even though "aaa" alone would
+        // satisfy the no-branch.
+        assert!(!eval_matches(r"^(?(?=(?<w>a+))a\k<w>b|aaa)$", "aaa"));
+        // Capturing lookbehind condition: the assertion's capture
+        // must shrink from "aaa" to "aa" for `b\k<w>` to fit. (The
+        // no-branch needs the assertion to fail outright, hence
+        // `a*` and a bare "c": after any `a` the lookbehind can
+        // match, so only the yes-branch is ever tried.)
+        let pat = r"^a*(?(?<=(?<w>a+))b\k<w>|c)$";
+        assert!(eval_matches(pat, "aaabaa"));
+        assert!(eval_matches(pat, "c"));
+        assert!(!eval_matches(pat, "aaab"));
+        assert!(!eval_matches(pat, "aac"));
+        // A conditional has exactly one top-level `|` in .NET; a
+        // second one is invalid there, not a wider no-branch.
+        assert!(matches!(
+            compile_user_regex(r"(?n)(a)?(?(1)b|c|d)", true),
+            UserRegex::Invalid(_)
+        ));
+        assert!(matches!(
+            compile_user_regex(r"(?(?=a)b|c|d)", true),
+            UserRegex::Invalid(_)
+        ));
+        // Same for a group conditional on the fancy-regex path
+        // (which would otherwise fold the extra alternative into
+        // the no-branch), and for relative group conditions
+        // (`(?(-1)…)`), which .NET does not have at all.
+        assert!(matches!(
+            compile_user_regex(r"(a)?(?(1)b|c|d)", true),
+            UserRegex::Invalid(_)
+        ));
+        assert!(matches!(
+            compile_user_regex(r"(a)?(?(-1)b|c)", true),
+            UserRegex::Invalid(_)
+        ));
+        // A long literal sequence is not deep nesting: it must
+        // match instead of tripping the evaluator's recursion-depth
+        // bound (and must not grow the call stack per character).
+        let long = format!("(?n)^{}$", "a".repeat(9_000));
+        assert!(eval_matches(&long, &"a".repeat(9_000)));
+        assert!(!eval_matches(&long, &"a".repeat(8_999)));
     }
 
     #[test]

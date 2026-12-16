@@ -359,10 +359,20 @@ impl Matcher<'_> {
         }
     }
 
-    fn run(&self, node: &Node, pos: usize, state: State, k: &Cont) -> bool {
+    /// Count one evaluation step; `false` when the step budget is
+    /// exhausted (the match then aborts as no-match).
+    fn tick(&self) -> bool {
         let steps = self.steps.get() + 1;
         self.steps.set(steps);
-        if steps > STEP_LIMIT || self.depth.get() > DEPTH_LIMIT {
+        if steps > STEP_LIMIT {
+            self.aborted.set(true);
+            return false;
+        }
+        true
+    }
+
+    fn run(&self, node: &Node, pos: usize, state: State, k: &Cont) -> bool {
+        if !self.tick() || self.depth.get() > DEPTH_LIMIT {
             self.aborted.set(true);
             return false;
         }
@@ -372,9 +382,69 @@ impl Matcher<'_> {
         result
     }
 
-    fn run_seq(&self, nodes: &[Node], idx: usize, pos: usize, state: State, k: &Cont) -> bool {
-        if idx == nodes.len() {
-            return k(self, pos, state);
+    fn anchor_ok(&self, anchor: Anchor, pos: usize) -> bool {
+        let len = self.text.len();
+        match anchor {
+            Anchor::StartText => pos == 0,
+            Anchor::EndText => pos == len,
+            Anchor::EndTextOrFinalNewline => {
+                pos == len || (pos + 1 == len && self.text[pos] == '\n')
+            }
+            Anchor::LineStart => pos == 0 || self.text[pos - 1] == '\n',
+            Anchor::LineEnd => pos == len || self.text[pos] == '\n',
+        }
+    }
+
+    fn run_seq(
+        &self,
+        nodes: &[Node],
+        mut idx: usize,
+        mut pos: usize,
+        state: State,
+        k: &Cont,
+    ) -> bool {
+        // Deterministic single-step nodes (literal, class, anchor,
+        // boundary) have exactly one way to match and change no
+        // captures, so a run of them iterates instead of recursing
+        // once per node: a long literal sequence is not deep nesting
+        // and must neither trip the depth bound nor grow the call
+        // stack per character. Each still counts as a step.
+        loop {
+            if idx == nodes.len() {
+                return k(self, pos, state);
+            }
+            let next = match &nodes[idx] {
+                Node::Empty => Some(Some(pos)),
+                Node::Char(c, case_i) => Some(
+                    (pos < self.text.len() && char_eq(*c, self.text[pos], *case_i))
+                        .then_some(pos + 1),
+                ),
+                Node::Any { dotall } => Some(
+                    (pos < self.text.len() && (*dotall || self.text[pos] != '\n'))
+                        .then_some(pos + 1),
+                ),
+                Node::Class(class) => Some(
+                    (pos < self.text.len() && class.matches(self.text[pos])).then_some(pos + 1),
+                ),
+                Node::Anchor(anchor) => Some(self.anchor_ok(*anchor, pos).then_some(pos)),
+                Node::WordBoundary(want) => {
+                    let before = pos > 0 && is_word_char(self.text[pos - 1]);
+                    let after = pos < self.text.len() && is_word_char(self.text[pos]);
+                    Some(((before != after) == *want).then_some(pos))
+                }
+                _ => None,
+            };
+            match next {
+                Some(Some(p)) => {
+                    if !self.tick() {
+                        return false;
+                    }
+                    pos = p;
+                    idx += 1;
+                }
+                Some(None) => return false,
+                None => break,
+            }
         }
         self.run(&nodes[idx], pos, state, &|m, p, s| {
             m.run_seq(nodes, idx + 1, p, s, k)
@@ -504,19 +574,7 @@ impl Matcher<'_> {
             Node::Class(class) => {
                 pos < self.text.len() && class.matches(self.text[pos]) && k(self, pos + 1, state)
             }
-            Node::Anchor(anchor) => {
-                let len = self.text.len();
-                let ok = match anchor {
-                    Anchor::StartText => pos == 0,
-                    Anchor::EndText => pos == len,
-                    Anchor::EndTextOrFinalNewline => {
-                        pos == len || (pos + 1 == len && self.text[pos] == '\n')
-                    }
-                    Anchor::LineStart => pos == 0 || self.text[pos - 1] == '\n',
-                    Anchor::LineEnd => pos == len || self.text[pos] == '\n',
-                };
-                ok && k(self, pos, state)
-            }
+            Node::Anchor(anchor) => self.anchor_ok(*anchor, pos) && k(self, pos, state),
             Node::WordBoundary(want) => {
                 let before = pos > 0 && is_word_char(self.text[pos - 1]);
                 let after = pos < self.text.len() && is_word_char(self.text[pos]);
@@ -609,36 +667,59 @@ impl Matcher<'_> {
                         self.run(yes, pos, state, k)
                     }
                 }
-                Cond::Look(kind, inner) => {
-                    // The assertion is evaluated once (first match);
-                    // a failing yes-branch never falls through to the
-                    // no-branch. Captures made by a positive assertion
-                    // persist into the yes-branch.
-                    let asserted = match kind {
-                        LookKind::AheadPos => {
-                            self.first_match(inner, pos, state.clone()).map(|(_, s)| s)
-                        }
-                        LookKind::AheadNeg => {
-                            if self.first_match(inner, pos, state.clone()).is_none() {
-                                Some(state.clone())
-                            } else {
-                                None
-                            }
-                        }
-                        LookKind::BehindPos => self.first_match_ending_at(inner, pos, &state),
-                        LookKind::BehindNeg => {
-                            if self.first_match_ending_at(inner, pos, &state).is_none() {
-                                Some(state.clone())
-                            } else {
-                                None
-                            }
-                        }
-                    };
-                    match asserted {
-                        Some(s2) => self.run(yes, pos, s2, k),
-                        None => self.run(no, pos, state, k),
+                Cond::Look(kind, inner) => match kind {
+                    // .NET lookaround is not atomic: a failing
+                    // yes-branch backtracks into a positive assertion
+                    // for its next way of matching (e.g. a shorter
+                    // capture), exactly as a plain positive lookaround
+                    // backtracks into its assertion. But once the
+                    // assertion has matched in any way, only the
+                    // yes-branch is ever tried — never the no-branch.
+                    // Captures made by the assertion persist into the
+                    // yes-branch.
+                    LookKind::AheadPos => {
+                        let matched = Cell::new(false);
+                        let ok = self.run(inner, pos, state.clone(), &|m, _, s2| {
+                            matched.set(true);
+                            m.run(yes, pos, s2, k)
+                        });
+                        ok || (!matched.get() && !self.aborted.get() && self.run(no, pos, state, k))
                     }
-                }
+                    LookKind::BehindPos => {
+                        let matched = Cell::new(false);
+                        for start in 0..=pos {
+                            if self.run(inner, start, state.clone(), &|m, p2, s2| {
+                                p2 == pos && {
+                                    matched.set(true);
+                                    m.run(yes, pos, s2, k)
+                                }
+                            }) {
+                                return true;
+                            }
+                            if self.aborted.get() {
+                                return false;
+                            }
+                        }
+                        !matched.get() && self.run(no, pos, state, k)
+                    }
+                    // A negative assertion succeeds exactly when the
+                    // inner pattern cannot match; there is nothing to
+                    // backtrack into, and its captures do not persist.
+                    LookKind::AheadNeg => {
+                        if self.first_match(inner, pos, state.clone()).is_none() {
+                            self.run(yes, pos, state, k)
+                        } else {
+                            self.run(no, pos, state, k)
+                        }
+                    }
+                    LookKind::BehindNeg => {
+                        if self.first_match_ending_at(inner, pos, &state).is_none() {
+                            self.run(yes, pos, state, k)
+                        } else {
+                            self.run(no, pos, state, k)
+                        }
+                    }
+                },
             },
         }
     }
@@ -1338,9 +1419,13 @@ impl Parser {
         };
         let mut branch_flags = *flags;
         let yes = self.parse_seq(&mut branch_flags)?;
+        // Exactly one top-level `|` separates the branches in .NET;
+        // a second one (`(?(1)a|b|c)`) is invalid there, not a wider
+        // no-branch, so the no-branch is a sequence and the `expect`
+        // below rejects the extra separator.
         let no = if self.peek() == Some('|') {
             self.pos += 1;
-            self.parse_alt(&mut branch_flags)?
+            self.parse_seq(&mut branch_flags)?
         } else {
             Node::Empty
         };
