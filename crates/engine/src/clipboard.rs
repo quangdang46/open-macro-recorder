@@ -630,6 +630,12 @@ mod tests {
         // Negative values work too.
         assert!(increment_clipboard(-50, &host));
         assert_eq!(host.text.lock().unwrap().clone(), "-8");
+
+        // A long zero-padded counter (spreadsheet/serial style) is a
+        // valid .NET int — it must increment, not silently no-op.
+        let host = MockHost::new(false).with_text("00000000000000000000041");
+        assert!(increment_clipboard(1, &host));
+        assert_eq!(host.text.lock().unwrap().clone(), "42");
     }
 
     #[test]

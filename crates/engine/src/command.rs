@@ -938,6 +938,13 @@ pub fn parse_integer(s: &str) -> Option<i64> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
+    // .NET accepts any number of leading zeros ("000...041" is 41);
+    // parsing the raw digit run into i64 would overflow on a long
+    // zero-padded clipboard counter and wrongly reject it.
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(0);
+    }
     let v: i64 = digits.parse().ok()?;
     let v = if neg { -v } else { v };
     if v < i32::MIN as i64 || v > i32::MAX as i64 {
@@ -1427,6 +1434,12 @@ mod tests {
         assert!(!is_integer("3000000000"));
         assert!(!is_integer("5.0"));
         assert_eq!(parse_integer(" 5 "), Some(5));
+        // Leading zeros never overflow in .NET, however long the run:
+        // a zero-padded clipboard counter still parses.
+        assert_eq!(parse_integer("00000000000000000000041"), Some(41));
+        assert_eq!(parse_integer("-00000000000000000002147483648"), Some(-2147483648));
+        assert_eq!(parse_integer("00000000000000000000000"), Some(0));
+        assert_eq!(parse_integer("0003000000000"), None);
         // double.TryParse (Float | AllowThousands): separators + whitespace.
         assert!(is_numeric("1,000"));
         assert!(is_numeric(" 5 "));
