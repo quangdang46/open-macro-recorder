@@ -860,6 +860,11 @@ pub struct AppState {
     /// that row is still the sole selection advances to the next
     /// match (wrapping); any other state searches from the start.
     last_find: Option<(String, usize, usize)>,
+    /// Last non-empty Find query, kept even when it matched nothing,
+    /// so reopening the Find prompt prefills it (Enter then repeats
+    /// the search / advances to the next match instead of forcing a
+    /// retype). An empty submitted query leaves it untouched.
+    find_query: String,
 }
 
 impl Default for AppState {
@@ -930,6 +935,7 @@ impl AppState {
             transport_live: false,
             modal_dialogs_open: 0,
             last_find: None,
+            find_query: String::new(),
         }
     }
 
@@ -2656,6 +2662,8 @@ impl AppState {
             self.last_find = None;
             return None;
         }
+        // Remember for prefill even if nothing matches below.
+        self.find_query = text.to_string();
         let all = self.collection.to_lines();
         // Case-insensitive search that returns a byte offset into `all`
         // itself — `to_lowercase()` can change byte length (e.g. 'İ'),
@@ -2712,6 +2720,12 @@ impl AppState {
         self.selection = vec![idx];
         self.last_find = Some((text.to_string(), pos, idx));
         Some(idx)
+    }
+
+    /// Query to prefill the Find prompt with ("" before the first
+    /// non-empty Find).
+    pub fn find_query(&self) -> &str {
+        &self.find_query
     }
 
     /// `BulkEditDelays` apply step — the dialog already ran; `mode`/`value`
@@ -5154,6 +5168,21 @@ mod tests {
         assert_eq!(state.find("needle"), Some(2));
         state.set_selection(&[1]);
         assert_eq!(state.find("needle"), Some(0));
+    }
+
+    #[test]
+    fn find_query_remembered_for_prefill() {
+        let mut state = state_with_commands(&["COMMENT : needle"]);
+        // Nothing to prefill before the first Find.
+        assert_eq!(state.find_query(), "");
+        assert_eq!(state.find("needle"), Some(0));
+        assert_eq!(state.find_query(), "needle");
+        // A not-found query is still the one to prefill (fix a typo
+        // instead of retyping), and an empty submit keeps it.
+        assert_eq!(state.find("absent"), None);
+        assert_eq!(state.find_query(), "absent");
+        assert_eq!(state.find(""), None);
+        assert_eq!(state.find_query(), "absent");
     }
 
     #[test]

@@ -66,6 +66,9 @@ export component PromptForm inherits DialogWindow {
     in-out property <int> int-value: 1;
     in-out property <string> int-value-text: "1";
     in-out property <string> string-value: "";
+    // Find prefill: select the whole prefilled query on focus so
+    // typing replaces it and Enter repeats the search.
+    in-out property <bool> select-all-on-focus: false;
 
     callback ok();
     // Caption X — C# has AcceptButton=btnOK but NO CancelButton, so the
@@ -169,6 +172,9 @@ export component PromptForm inherits DialogWindow {
             int-edit.focus-input();
         } else {
             text-edit.focus-input();
+            if (root.select-all-on-focus) {
+                text-edit.select-all-input();
+            }
         }
     }
 }

@@ -537,6 +537,10 @@ pub struct PromptSpec {
     /// empty for specs that never went through a form.
     pub int_text: String,
     pub string_value: String,
+    /// Select the whole string value when the prompt takes focus
+    /// (Find prefill: typing replaces, Enter repeats the search).
+    /// Other prompts keep the plain caret-at-focus behaviour.
+    pub select_all_on_focus: bool,
 }
 
 impl PromptSpec {
@@ -552,6 +556,7 @@ impl PromptSpec {
             int_value: PROMPT_DEFAULT_INT,
             int_text: String::new(),
             string_value: String::new(),
+            select_all_on_focus: false,
         }
     }
 
@@ -559,11 +564,15 @@ impl PromptSpec {
 
     /// `MainForm.FindCommand` — string mode; the only caller that sets
     /// `promptForm.Text = "Find command"` after `PromptText`.
-    pub fn for_find() -> Self {
+    /// `query` is the previous Find query, prefilled and selected so
+    /// Enter repeats/advances and typing starts a fresh query.
+    pub fn for_find(query: &str) -> Self {
         Self {
             mode: PromptMode::String,
             prompt_text: "Enter label, filename, window-title, coordinates, anything".to_string(),
             window_title: "Find command".to_string(),
+            string_value: query.to_string(),
+            select_all_on_focus: true,
             ..Self::new(PromptMode::String)
         }
     }
@@ -660,6 +669,7 @@ pub fn prompt_spec_from_form(form: &PromptForm) -> PromptSpec {
         .unwrap_or_else(|| form.get_int_value()),
         int_text: form.get_int_value_text().to_string(),
         string_value: form.get_string_value().to_string(),
+        select_all_on_focus: form.get_select_all_on_focus(),
     }
 }
 
@@ -675,6 +685,7 @@ pub fn apply_prompt_spec_to_form(spec: &PromptSpec, form: &PromptForm) {
     form.set_int_value(spec.int_value);
     form.set_int_value_text(spec.int_value.to_string().into());
     form.set_string_value(spec.string_value.as_str().into());
+    form.set_select_all_on_focus(spec.select_all_on_focus);
 }
 
 // ===========================================================================
@@ -1616,8 +1627,13 @@ mod tests {
 
     #[test]
     fn prompt_specs_match_call_sites() {
-        let find = PromptSpec::for_find();
+        let find = PromptSpec::for_find("needle");
         assert_eq!(find.mode, PromptMode::String);
+        // Previous query is prefilled and selected on focus; other
+        // prompts neither prefill nor select-all.
+        assert_eq!(find.string_value, "needle");
+        assert!(find.select_all_on_focus);
+        assert!(!PromptSpec::for_playback_string("msg", false).select_all_on_focus);
         assert_eq!(
             find.prompt_text,
             "Enter label, filename, window-title, coordinates, anything"
