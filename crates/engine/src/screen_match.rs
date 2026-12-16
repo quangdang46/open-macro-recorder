@@ -21134,11 +21134,29 @@ pub fn find_pixel(
     None
 }
 
-/// Port of `FindImageCommand.SearchBitmap`: naive template match scanning
-/// top-left to bottom-right. Per-channel tolerance is `1 + similarity`
-/// (similarity 0-100 -> tol 1-101). Returns the match rect in haystack
-/// coordinates (top-left origin), `None` when there is no match or the
-/// needle is larger than the haystack.
+/// Port of `FindImageCommand.SearchBitmap`: template match scanning
+/// top-left to bottom-right, first match wins. Per-channel tolerance
+/// is `1 + similarity` (similarity 0-100 -> tol 1-101). Returns the
+/// match rect in haystack coordinates (top-left origin), `None` when
+/// there is no match or the needle is larger than the haystack.
+///
+/// The specified scan compares the needle from its first pixel at
+/// every position, which degenerates on the common case — a needle
+/// that is mostly one background colour (a UI snippet) searched over
+/// a screen of that same colour: nearly every position matches
+/// thousands of needle pixels before failing, so a 200x200 needle on
+/// a 1080p solid background takes billions of comparisons and the
+/// per-row stop check cannot interrupt it for minutes. This port
+/// first tests one PROBE pixel — the needle pixel whose colour is
+/// farthest (Chebyshev, the tolerance metric) from the needle's
+/// first pixel — and only runs the full comparison where the probe
+/// matches within tolerance. The probe is a necessary condition for
+/// a full match, positions are still visited in scan order, and the
+/// full comparison is unchanged, so the result (including which
+/// match is first) is identical; only the wasted work is gone. A
+/// haystack adversarially tiled with near-matches can still force
+/// full comparisons at many positions, so the stop flag is also
+/// polled every 1024 positions instead of only per row.
 pub fn search_bitmap(
     needle: &impl Rgb24Data,
     haystack: &impl Rgb24Data,
@@ -21163,6 +21181,29 @@ pub fn search_bitmap(
     let tol = similarity.wrapping_add(1);
     let (sw_u, bw_u) = (sw as usize, bw as usize);
 
+    // Probe pixel: farthest colour from the needle's first pixel
+    // (see the doc comment). `(px, py)` is its needle offset and
+    // `probe` its RGB. A uniform needle probes its first pixel,
+    // which is still a valid necessary condition.
+    let (mut probe_x, mut probe_y, mut probe_dist) = (0usize, 0usize, -1i32);
+    for j in 0..sh as usize {
+        for i in 0..sw_u {
+            let o = (j * sw_u + i) * 3;
+            let dist = (small[o] as i32 - small[0] as i32)
+                .abs()
+                .max((small[o + 1] as i32 - small[1] as i32).abs())
+                .max((small[o + 2] as i32 - small[2] as i32).abs());
+            if dist > probe_dist {
+                probe_dist = dist;
+                probe_x = i;
+                probe_y = j;
+            }
+        }
+    }
+    let probe_o = (probe_y * sw_u + probe_x) * 3;
+    let probe = [small[probe_o], small[probe_o + 1], small[probe_o + 2]];
+
+    let mut positions_since_stop_check = 0u32;
     for y in 0..=(bh - sh) {
         // `FindImageCommand.SearchBitmap` checks `playbackForm.IsStopped`
         // once per screen row and breaks — a huge scan stays abortable.
@@ -21170,6 +21211,22 @@ pub fn search_bitmap(
             return None;
         }
         for x in 0..=(bw - sw) {
+            positions_since_stop_check += 1;
+            if positions_since_stop_check >= 1024 {
+                positions_since_stop_check = 0;
+                if playback.is_some_and(|p| p.is_stopped()) {
+                    return None;
+                }
+            }
+            // Probe first: one comparison rejects almost every
+            // position on a uniform background.
+            let p_base = ((y as usize + probe_y) * bw_u + x as usize + probe_x) * 3;
+            if (probe[0] as i32 - big[p_base] as i32).abs() > tol
+                || (probe[1] as i32 - big[p_base + 1] as i32).abs() > tol
+                || (probe[2] as i32 - big[p_base + 2] as i32).abs() > tol
+            {
+                continue;
+            }
             let mut match_found = true;
             'rows: for j in 0..sh as usize {
                 let s_base = j * sw_u * 3;
@@ -21552,6 +21609,57 @@ mod tests {
         assert_eq!(
             search_bitmap(&needle, &h, 0, None),
             Some(Rect::new(3, 0, 4, 1))
+        );
+    }
+
+    #[test]
+    fn search_bitmap_uniform_background_probe() {
+        // Regression: a mostly-uniform needle over a uniform screen
+        // used to compare nearly the whole needle at nearly every
+        // position (200x200 needle, 800x600 haystack: ~10^10 channel
+        // comparisons, minutes of uninterruptible scan). The probe
+        // pixel (the lone black pixel, farthest from the white first
+        // pixel) rejects each position in one comparison, so this
+        // completes instantly; the match itself is unchanged.
+        let mut needle = img(200, 200, vec![255; 200 * 200 * 3]);
+        let last = (199 * 200 + 199) * 3;
+        needle.rgb24[last] = 0;
+        needle.rgb24[last + 1] = 0;
+        needle.rgb24[last + 2] = 0;
+        let mut hay = img(800, 600, vec![255; 800 * 600 * 3]);
+        // The single black haystack pixel pins the match top-left to
+        // (500 - 199, 400 - 199).
+        let i = (400 * 800 + 500) * 3;
+        hay.rgb24[i] = 0;
+        hay.rgb24[i + 1] = 0;
+        hay.rgb24[i + 2] = 0;
+        assert_eq!(
+            search_bitmap(&needle, &hay, 0, None),
+            Some(Rect::new(301, 201, 501, 401))
+        );
+        // No black pixel at all: no match, still fast.
+        let hay = img(800, 600, vec![255; 800 * 600 * 3]);
+        assert_eq!(search_bitmap(&needle, &hay, 0, None), None);
+    }
+
+    #[test]
+    fn search_bitmap_probe_respects_tolerance() {
+        // The probe is the distinctive last pixel; a haystack pixel
+        // within tolerance of it must still reach the full compare
+        // (and match), one outside must not.
+        let needle = img(3, 1, vec![255, 255, 255, 255, 255, 255, 100, 255, 255]);
+        let mut hay = img(4, 1, vec![255; 4 * 3]);
+        hay.rgb24[9] = 101; // probe diff 1 == tol at similarity 0
+        assert_eq!(
+            search_bitmap(&needle, &hay, 0, None),
+            Some(Rect::new(1, 0, 4, 1))
+        );
+        hay.rgb24[9] = 102; // diff 2 > tol 1
+        assert_eq!(search_bitmap(&needle, &hay, 0, None), None);
+        // ...but similarity 50 (tol 51) covers it.
+        assert_eq!(
+            search_bitmap(&needle, &hay, 50, None),
+            Some(Rect::new(1, 0, 4, 1))
         );
     }
 
