@@ -48,6 +48,7 @@ use core_graphics::window::{
 };
 use xcap::Monitor;
 
+use crate::backends::pixel_rgb_from_located_capture;
 use crate::command::{fold_case_simple, like, window_exists_in_titles};
 use crate::host::{InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
@@ -699,17 +700,21 @@ impl PlatformHost for MacosHost {
         })
     }
 
-    /// 1x1 region capture -> 0xRRGGBB (`GetPixelRgb`).
+    /// 1x1 region capture -> 0xRRGGBB (`GetPixelRgb`). The located
+    /// capture's origin must be the requested point: the capture
+    /// clamps to the monitor union, so a point just outside it
+    /// would otherwise read the nearest edge pixel's colour
+    /// instead of reporting unreadable (the Linux arm's check).
     fn get_pixel_rgb(&self, x: i32, y: i32) -> Option<u32> {
         // `x + 1`/`y + 1` overflow-panics in debug builds on i32::MAX
         // coords from crafted .mcr files — wrap like the specified unchecked math.
-        let cap =
-            self.capture_screen_rgb24(Rect::new(x, y, x.wrapping_add(1), y.wrapping_add(1)))?;
-        let b = cap.rgb24;
-        if b.len() < 3 {
-            return None;
-        }
-        Some(((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32)
+        let cap = self.capture_screen_rgb24_located(Rect::new(
+            x,
+            y,
+            x.wrapping_add(1),
+            y.wrapping_add(1),
+        ))?;
+        pixel_rgb_from_located_capture(&cap, x, y)
     }
 
     // ---- windows (`CGWindowListCopyWindowInfo` via `window_list`) ----

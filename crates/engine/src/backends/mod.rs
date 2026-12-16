@@ -77,7 +77,7 @@ pub use mock::{MockHost, RecordedCall};
 #[cfg(windows)]
 pub use windows::{InputHook, RecordedInput, WinInputRecorder, WindowsHost};
 
-use crate::host::{PlatformHost, PlaybackHost};
+use crate::host::{PlatformHost, PlaybackHost, ScreenCapture};
 
 /// Factory for the platform backend used by the recorder UI and `--play`.
 ///
@@ -327,6 +327,26 @@ pub(crate) fn macos_scutil_status_word(stdout: &str) -> Option<&str> {
     stdout.lines().map(str::trim).find(|l| !l.is_empty())
 }
 
+/// Pixel colour from a located 1x1 capture, only when the capture
+/// actually covers `(x, y)`. Capture backends clamp the requested
+/// rect to the monitor union, so a point just outside the union
+/// yields a 1x1 buffer of the NEAREST edge pixel with a shifted
+/// origin — reading it unconditionally (the old macOS arm) reports
+/// the neighbouring pixel's colour as if the requested point had
+/// been read, e.g. the color picker silently picking the edge
+/// colour for a cursor in a dead zone between offset monitors.
+/// `None` routes callers to their unreadable-pixel sentinel, like
+/// the Linux arm's located-origin check. Pure and compiled
+/// everywhere so it is unit-testable off-macOS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn pixel_rgb_from_located_capture(cap: &ScreenCapture, x: i32, y: i32) -> Option<u32> {
+    if cap.origin_x != x || cap.origin_y != y || cap.image.rgb24.len() < 3 {
+        return None;
+    }
+    let b = &cap.image.rgb24;
+    Some((u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,6 +359,46 @@ mod tests {
     fn playback_host_is_not_stopped_by_default() {
         let host = create_playback_host();
         assert!(!host.is_stopped());
+    }
+
+    /// Regression: macOS `get_pixel_rgb` read the clamped 1x1
+    /// capture unconditionally, so a point just outside the
+    /// monitor union (dead zone between offset monitors, past an
+    /// edge) returned the nearest edge pixel's colour instead of
+    /// unreadable. Only a capture whose origin is the requested
+    /// point may be read.
+    #[test]
+    fn pixel_rgb_from_located_capture_rejects_clamped_origin() {
+        use crate::host::ScreenCaptureRgb24;
+        let cap = |origin_x, origin_y, rgb24| ScreenCapture {
+            origin_x,
+            origin_y,
+            image: ScreenCaptureRgb24 {
+                width: 1,
+                height: 1,
+                rgb24,
+            },
+        };
+        // Exact cover: the pixel is read.
+        assert_eq!(
+            pixel_rgb_from_located_capture(&cap(10, 20, vec![0x12, 0x34, 0x56]), 10, 20),
+            Some(0x123456)
+        );
+        // Clamped origin (requested point outside the union, buffer
+        // holds the edge pixel): unreadable, not the neighbour.
+        assert_eq!(
+            pixel_rgb_from_located_capture(&cap(10, 20, vec![0x12, 0x34, 0x56]), 9, 20),
+            None
+        );
+        assert_eq!(
+            pixel_rgb_from_located_capture(&cap(10, 20, vec![0x12, 0x34, 0x56]), 10, 21),
+            None
+        );
+        // Short buffer never reads.
+        assert_eq!(
+            pixel_rgb_from_located_capture(&cap(10, 20, vec![0x12, 0x34]), 10, 20),
+            None
+        );
     }
 
     #[test]
