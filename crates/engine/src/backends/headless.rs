@@ -473,6 +473,16 @@ fn open_file_launch(plan: &OpenFilePlan, arguments: &str, run_as_admin: bool) ->
             let mut argv: Vec<OsString> = Vec::new();
             if run_as_admin {
                 argv.push(OsString::from("pkexec"));
+                // `pkexec` execs the program itself, so the
+                // unprivileged arm's ENOEXEC -> `/bin/sh` retry can
+                // never happen inside it: a shebang-less script
+                // died there with only the reaper's log line. Route
+                // it through `/bin/sh` up front, arguments intact
+                // (the auth dialog then names `/bin/sh`, with the
+                // script in the command line it displays).
+                if needs_shell_interpreter(program) {
+                    argv.push(OsString::from("/bin/sh"));
+                }
             }
             argv.push(program.clone().into_os_string());
             argv.extend(
@@ -501,6 +511,28 @@ fn open_file_launch(plan: &OpenFilePlan, arguments: &str, run_as_admin: bool) ->
             }
         }
     }
+}
+
+/// Whether an executable file can only run via a shell: no `#!`
+/// line and no binary format the kernel (or a `binfmt_misc`
+/// handler) would accept, so a direct `execve` is ENOEXEC. Only
+/// the elevated arm needs this up front — it cannot retry after
+/// `pkexec` fails. A file with a NUL byte in its head is treated
+/// as a binary and left for the kernel/`binfmt_misc`; an
+/// unreadable or missing file is left alone too (the launch
+/// reports that failure itself).
+#[cfg(target_os = "linux")]
+fn needs_shell_interpreter(program: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(program) else {
+        return false;
+    };
+    let mut head = [0u8; 8192];
+    let Ok(n) = file.read(&mut head) else {
+        return false;
+    };
+    let head = &head[..n];
+    !head.starts_with(b"#!") && !head.contains(&0)
 }
 
 /// Argv for the ENOEXEC fallback: `/bin/sh <program> <args…>`, so
@@ -1323,6 +1355,67 @@ mod tests {
                 OsString::from("/home/u/notes.txt"),
             ])
         );
+    }
+
+    /// Regression: an elevated shebang-less script was handed to
+    /// `pkexec` verbatim and died ENOEXEC inside it (the
+    /// unprivileged arm's `/bin/sh` retry cannot happen there),
+    /// so the macro silently never ran it. It now routes through
+    /// `/bin/sh` with arguments intact; shebang scripts and
+    /// binaries still exec directly under `pkexec`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_open_file_admin_shebangless_script_runs_via_sh() {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-open-admin-enoexec-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            OpenFilePlan::Direct(p)
+        };
+
+        let script = write("no-shebang", b"echo \"$1\"\n");
+        let script_path = match &script {
+            OpenFilePlan::Direct(p) => p.clone().into_os_string(),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            open_file_launch(&script, "alpha \"beta gamma\"", true),
+            OpenFileLaunch::Elevated(vec![
+                OsString::from("pkexec"),
+                OsString::from("/bin/sh"),
+                script_path,
+                OsString::from("alpha"),
+                OsString::from("beta gamma"),
+            ])
+        );
+        // Unprivileged arm unchanged: direct spawn, ENOEXEC retry
+        // at spawn time.
+        assert!(matches!(
+            open_file_launch(&script, "", false),
+            OpenFileLaunch::Direct(_)
+        ));
+
+        for (name, bytes) in [
+            ("with-shebang", &b"#!/bin/sh\necho hi\n"[..]),
+            ("binary", &b"\x7fELF\x02\x01\x01\0"[..]),
+        ] {
+            let plan = write(name, bytes);
+            let argv = match open_file_launch(&plan, "", true) {
+                OpenFileLaunch::Elevated(argv) => argv,
+                other => panic!("expected Elevated, got {other:?}"),
+            };
+            assert_eq!(argv.len(), 2, "{name}: no /bin/sh wrapper: {argv:?}");
+            assert_eq!(argv[0], OsString::from("pkexec"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A launcher that fails immediately surfaces the failure, and

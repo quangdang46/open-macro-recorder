@@ -904,22 +904,34 @@ impl PlatformHost for MacosHost {
         }
     }
 
-    /// `OpenFile`: `open <file> <args>` (`run_as_admin` ignored). The
-    /// C# concatenated args into a shell string; .NET splits it quote-aware.
+    /// `OpenFile`: `open <file> <args>`; `run_as_admin` elevates
+    /// through the administrator password prompt (see
+    /// `open_file_checked`). The C# concatenated args into a shell
+    /// string; .NET splits it quote-aware.
     fn open_file(&self, path: &str, arguments: &str, run_as_admin: bool) {
-        let _ = self.open_file_checked(path, arguments, run_as_admin);
+        // Like the Linux arm: playback swallows launch failure
+        // (specified `try { } catch { }`), but keep it in the log
+        // — a declined administrator prompt must not pass as a
+        // successful elevated launch.
+        if let Err(e) = self.open_file_checked(path, arguments, run_as_admin) {
+            crate::err_line!("openrecorder: warning: could not open {path}: {e}");
+        }
     }
 
     /// UI Test launch / edit-in-editor error surface, like
     /// `open_url_checked`: `open` exiting nonzero (missing file, no
     /// associated app) is a launch failure, not silent success.
+    /// `run_as_admin` runs the target through AppleScript
+    /// `do shell script … with administrator privileges` — the
+    /// macOS analogue of the Windows `runas` verb / Linux
+    /// `pkexec`; it used to be ignored, silently launching
+    /// unprivileged. A declined password prompt is an `Err` here.
     fn open_file_checked(
         &self,
         path: &str,
         arguments: &str,
-        _run_as_admin: bool,
+        run_as_admin: bool,
     ) -> Result<(), String> {
-        let mut cmd = Command::new("/usr/bin/open");
         // Windows-authored `sub\file` spelling resolves to the real
         // file first (see `macro_path`); `open` would otherwise look
         // for a literal backslash-named file.
@@ -929,6 +941,62 @@ impl PlatformHost for MacosHost {
         // never parses it as an option; see `launcher_file_target`.
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let target = crate::backends::launcher_file_target(&resolved, &cwd);
+        if run_as_admin {
+            use std::os::unix::fs::PermissionsExt;
+            // `do shell script` does not inherit this process's
+            // working directory, so a relative target that exists
+            // here would resolve against the shell's cwd instead.
+            // Absolutise it; a missing/scheme target passes through
+            // and fails (or dispatches) as before.
+            let target = {
+                let p = std::path::Path::new(&target);
+                if p.is_relative() && cwd.join(p).exists() {
+                    cwd.join(p).to_string_lossy().into_owned()
+                } else {
+                    target
+                }
+            };
+            // A regular executable runs directly (backgrounded by
+            // the shell command); a document, folder or `.app`
+            // bundle goes through `/usr/bin/open` so LaunchServices
+            // picks the associated app, elevated.
+            let direct_executable = std::fs::metadata(&target)
+                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false);
+            let shell_command =
+                crate::backends::macos_admin_shell_command(&target, arguments, direct_executable);
+            // The shell command travels as an `osascript` argv
+            // item, never interpolated into the AppleScript source,
+            // so no AppleScript-level quoting can break out of it.
+            let mut cmd = Command::new("/usr/bin/osascript");
+            cmd.args([
+                "-e",
+                "on run argv",
+                "-e",
+                "do shell script (item 1 of argv) with administrator privileges",
+                "-e",
+                "end run",
+                "--",
+                &shell_command,
+            ]);
+            // The password prompt waits for the user, like the
+            // Windows UAC prompt blocks `ShellExecuteW`: the 5 s
+            // launcher bound would kill it mid-typing. Ten minutes
+            // still bounds a prompt nobody answers.
+            return match output_with_timeout(cmd, Duration::from_secs(600)) {
+                Some(out) if out.status.success() => Ok(()),
+                Some(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let detail = stderr.lines().map(str::trim).find(|l| !l.is_empty());
+                    match detail {
+                        Some(detail) => Err(format!("elevated launch failed: {detail}")),
+                        None => Err(format!("elevated launch failed ({})", out.status)),
+                    }
+                }
+                None => Err("elevated launch did not finish".to_string()),
+            };
+        }
+        let mut cmd = Command::new("/usr/bin/open");
         // Arguments go after `--args` so they reach the opened
         // application's argv; appended bare, `open` would treat
         // each as another file to open (see `macos_open_file_argv`).
