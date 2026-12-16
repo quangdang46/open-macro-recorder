@@ -89,7 +89,8 @@ use slint::ComponentHandle;
 
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
-    arm_prevent_form_close, multiline_text, notify_reject_focus, reject_field_separator,
+    arm_prevent_form_close, multiline_text, notify_reject_focus,
+    reject_escaped_field_unrepresentable, reject_field_separator,
     reject_last_field_separator, single_line_text, DialogOutcome, DialogReject, EditDialogHooks,
     FocusField, NotifyRequest,
 };
@@ -548,8 +549,10 @@ impl IfClipDraft {
                 focus: "clip",
             });
         }
+        let compared_text = multiline_text(&self.clipboard_text);
+        reject_escaped_field_unrepresentable(&compared_text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfClip(IfClipDialogFields {
-            compared_text: multiline_text(&self.clipboard_text),
+            compared_text,
             not_equals: self.not_equal,
             contains: self.compare_mode == 1,
             compare_type: clip_compare_type(self.compare_mode),
@@ -756,8 +759,10 @@ impl IfMessageDraft {
                 focus: "message",
             });
         }
+        let message_text = multiline_text(text);
+        reject_escaped_field_unrepresentable(&message_text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfMessage(IfMessageDialogFields {
-            message_text: multiline_text(text),
+            message_text,
         }));
         Ok(())
     }
@@ -906,8 +911,10 @@ impl MessageBoxDraft {
                 focus: "message",
             });
         }
+        let message_text = multiline_text(text);
+        reject_escaped_field_unrepresentable(&message_text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::MessageBox(MessageBoxDialogFields {
-            message_text: multiline_text(text),
+            message_text,
         }));
         Ok(())
     }
@@ -3426,6 +3433,120 @@ mod tests {
                 focus: "clip",
             })
         );
+    }
+
+    #[test]
+    fn escaped_fields_reject_unrepresentable_spellings() {
+        // MESSAGE BOX / IF MESSAGE (escaped last fields) and
+        // IF CLIPBOARD (escaped middle field) share TYPE TEXT's
+        // unrepresentable shapes: trailing " :" (stripped in a last
+        // field, field-shifting in a middle one), literal " :: "
+        // and "{#crlf#}" (unescaped to " : " / a line break).
+        for bad in ["foo :", ":", "a :: b", "x{#crlf#}y"] {
+            let mb = shared(MessageBoxCommand {
+                message_text: "orig".into(),
+            });
+            assert!(
+                matches!(
+                    MessageBoxDraft {
+                        message_text: bad.into(),
+                    }
+                    .commit(&mb),
+                    Err(DialogReject::Message(_))
+                ),
+                "MESSAGE BOX {bad:?} must be rejected"
+            );
+            assert!(matches!(
+                fields(&mb),
+                EditDialogFields::MessageBox(ref f) if f.message_text == "orig"
+            ));
+            let im = shared(IfMessageCommand {
+                message_text: "orig".into(),
+            });
+            assert!(
+                matches!(
+                    IfMessageDraft {
+                        message_text: bad.into(),
+                    }
+                    .commit(&im),
+                    Err(DialogReject::Message(_))
+                ),
+                "IF MESSAGE {bad:?} must be rejected"
+            );
+            assert!(matches!(
+                fields(&im),
+                EditDialogFields::IfMessage(ref f) if f.message_text == "orig"
+            ));
+            let ic = shared(IfClipboardCommand {
+                compared_text: "orig".into(),
+                contains: false,
+                not_equals: false,
+                compare_type: ClipboardCompareType::Equals,
+            });
+            assert!(
+                matches!(
+                    IfClipDraft {
+                        clipboard_text: bad.into(),
+                        ..Default::default()
+                    }
+                    .commit(&ic),
+                    Err(DialogReject::Message(_))
+                ),
+                "IF CLIPBOARD {bad:?} must be rejected"
+            );
+            assert!(matches!(
+                fields(&ic),
+                EditDialogFields::IfClip(ref f) if f.compared_text == "orig"
+            ));
+        }
+        // Representable neighbours stay accepted. MESSAGE BOX /
+        // IF MESSAGE trim (so "foo : " stores the rejected
+        // "foo :"); IF CLIPBOARD stores verbatim, trailing space
+        // included.
+        for ok in ["a : b", "a ::", ":: b"] {
+            let mb = shared(MessageBoxCommand {
+                message_text: String::new(),
+            });
+            MessageBoxDraft {
+                message_text: ok.into(),
+            }
+            .commit(&mb)
+            .unwrap();
+            assert!(matches!(
+                fields(&mb),
+                EditDialogFields::MessageBox(ref f) if f.message_text == ok
+            ));
+            let im = shared(IfMessageCommand {
+                message_text: String::new(),
+            });
+            IfMessageDraft {
+                message_text: ok.into(),
+            }
+            .commit(&im)
+            .unwrap();
+            assert!(matches!(
+                fields(&im),
+                EditDialogFields::IfMessage(ref f) if f.message_text == ok
+            ));
+        }
+        let ic = shared(IfClipboardCommand {
+            compared_text: String::new(),
+            contains: false,
+            not_equals: false,
+            compare_type: ClipboardCompareType::Equals,
+        });
+        for ok in ["a : b", "foo : ", "a ::", ":: b"] {
+            IfClipDraft {
+                clipboard_text: ok.into(),
+                ..Default::default()
+            }
+            .commit(&ic)
+            .unwrap();
+            assert!(matches!(
+                fields(&ic),
+                EditDialogFields::IfClip(ref f) if f.compared_text == ok
+            ));
+        }
     }
 
     #[test]
