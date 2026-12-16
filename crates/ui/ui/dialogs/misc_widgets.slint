@@ -160,13 +160,29 @@ export component WinSpinInt inherits Rectangle {
         field := TextInput {
             accessible-role: spinbox;
             accessible-label: root.field-label;
-            accessible-value: root.text;
+            // Typed garbage/empty text stays verbatim in `text`
+            // (rejected on OK), but a spinbox's RangeValue must
+            // stay numeric: report the last valid clamped `value`
+            // until the text parses again.
+            accessible-value: root.text.is-float() ? root.text
+                : root.value.to-string-unlocalized();
             accessible-value-minimum: root.min-value;
             accessible-value-maximum: root.max-value;
             accessible-value-step: 1;
             accessible-enabled: root.enabled;
             accessible-action-increment => { if (root.enabled) { root.value += 1; } }
             accessible-action-decrement => { if (root.enabled) { root.value -= 1; } }
+            // UIA RangeValue.SetValue / AccessKit SetValue, like
+            // WinTrackBar below: clamp BEFORE rounding/assigning
+            // to the int `value` so a huge AT-supplied number
+            // cannot overflow the float->int conversion; the
+            // `changed value` clamp then mirrors it into `text`.
+            accessible-action-set-value(v) => {
+                if (root.enabled && v.is-float()) {
+                    root.value = Math.round(min(max(v.to-float(),
+                        root.min-value), root.max-value));
+                }
+            }
             // Native edit keys (see DlgEdit): context menu plus the
             // classic Alt+Backspace / Ctrl+Insert / Shift+Insert /
             // Shift+Delete shortcuts.

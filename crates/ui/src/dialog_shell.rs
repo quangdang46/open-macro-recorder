@@ -7753,6 +7753,56 @@ mod tests {
         );
     }
 
+    /// Spinbox a11y completeness audit (residual of the
+    /// scrollbar-a11y batch): WinSpinInt — the only spinbox /
+    /// up-down control; all 49 usages wire field-label and
+    /// min/max — advertised role/value/minimum/maximum/step and
+    /// increment/decrement but no `accessible-action-set-value`,
+    /// so an AT client could step by 1 but not set the value
+    /// directly (UIA RangeValue.SetValue / AccessKit SetValue),
+    /// unlike WinTrackBar and Slint's own SpinBox. Its
+    /// accessible-value was also the verbatim typed text, so
+    /// garbage/empty input (kept verbatim, rejected on OK)
+    /// reported a non-numeric RangeValue. Now set-value is
+    /// enabled-guarded, float-checked and clamped to
+    /// [min-value, max-value] before rounding into the int
+    /// value (a huge AT number must not overflow the
+    /// conversion), and the reported value falls back to the
+    /// last valid clamped value while the text does not parse.
+    #[test]
+    fn spinbox_accepts_set_value_and_reports_numeric_value() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let widgets =
+            std::fs::read_to_string(dir.join("ui/dialogs/misc_widgets.slint")).unwrap();
+        // WinSpinInt is the first component in the file; scope the
+        // pins to it so WinTrackBar's set-value cannot satisfy them.
+        let spin = widgets
+            .split("export component WinCheckBox")
+            .next()
+            .unwrap();
+        for needle in [
+            "accessible-role: spinbox;",
+            "accessible-value-minimum: root.min-value;",
+            "accessible-value-maximum: root.max-value;",
+            "accessible-value-step: 1;",
+            "accessible-enabled: root.enabled;",
+            "accessible-action-increment => { if (root.enabled)",
+            "accessible-action-decrement => { if (root.enabled)",
+            "accessible-action-set-value(v) => {",
+            "if (root.enabled && v.is-float()) {",
+            "root.value = Math.round(min(max(v.to-float(),",
+            "root.min-value), root.max-value));",
+            "accessible-value: root.text.is-float() ? root.text",
+            ": root.value.to-string-unlocalized();",
+        ] {
+            assert!(spin.contains(needle), "WinSpinInt missing: {needle}");
+        }
+        assert!(
+            !spin.contains("accessible-value: root.text;"),
+            "WinSpinInt must not report verbatim (possibly garbage) text"
+        );
+    }
+
     /// Combo dropdown scrollbar audit: a long list (112-item key
     /// list, window-title/process lists) overflowed the 200px cap
     /// with no visual scrollbar at all — mouse users got no scroll
