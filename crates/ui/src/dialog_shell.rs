@@ -4433,8 +4433,11 @@ fn show_prompt_form(
 fn open_find_prompt(ctx: &ShellCtx) {
     let ctx = ctx.clone();
     let modal_ctx = Some(ctx.clone());
+    // Prefill the previous query (selected): Enter advances to the
+    // next match, typing replaces it with a fresh query.
+    let query = ctx.state.borrow().find_query().to_string();
     show_prompt_form(
-        &dialogs_misc::PromptSpec::for_find(),
+        &dialogs_misc::PromptSpec::for_find(&query),
         false,
         false,
         modal_ctx,
