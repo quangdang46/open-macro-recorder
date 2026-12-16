@@ -22,9 +22,12 @@
 //! or backreferences (the `fancy-regex` conditional rewrite would
 //! duplicate that assertion and renumber its captures),
 //! character-class subtraction, an explicitly numbered group
-//! definition (neither regex engine evaluates those two), or a
+//! definition (neither regex engine evaluates those two), a
 //! multi-digit digit escape (`fancy-regex` reads every digit as a
-//! backreference number, not .NET's octal-ambiguity rules); every
+//! backreference number, not .NET's octal-ambiguity rules), or
+//! another construct only this evaluator implements (`(?n)`
+//! explicit capture, `\Z`, `\e`, `\cX`, bare `\0`, a capture name
+//! defined twice — see `dotnet_regex`); every
 //! other pattern keeps the existing `regex`/`fancy-regex` routing
 //! bit-for-bit. The evaluator covers the
 //! constructs that plausibly surround a balancing group — literals,
@@ -662,7 +665,20 @@ struct Parser {
     /// definition-collecting first pass.
     defined_numbers: Option<HashSet<usize>>,
     case_insensitive: bool,
+    /// Current group / class-subtraction nesting depth, bounded by
+    /// [`MAX_PARSE_DEPTH`] so a pathological pattern reports
+    /// invalid instead of overflowing the stack in the recursive
+    /// parser (and in dropping the resulting node tree).
+    depth: usize,
 }
+
+/// Deepest group / class-subtraction nesting the parser accepts.
+/// Far past any real title pattern, and matched to the `regex`
+/// crate's own nest limit (250) so the recursive parser, evaluator
+/// and node-tree drop all stay well inside a default 2 MiB thread
+/// stack; past it the pattern is invalid here rather than a
+/// stack-overflow abort of the whole playback.
+const MAX_PARSE_DEPTH: usize = 250;
 
 /// A parsed pattern plus the group definitions it collected.
 struct Parsed {
@@ -736,6 +752,7 @@ impl Parser {
             refs: Vec::new(),
             defined_numbers,
             case_insensitive,
+            depth: 0,
         }
     }
 
@@ -1042,6 +1059,17 @@ impl Parser {
     }
 
     fn parse_group(&mut self, flags: &mut Flags) -> Result<Node, BalancingError> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            self.depth -= 1;
+            return Err(invalid("group nesting too deep"));
+        }
+        let result = self.parse_group_inner(flags);
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_group_inner(&mut self, flags: &mut Flags) -> Result<Node, BalancingError> {
         // Cursor is just past '('.
         if self.peek() != Some('?') {
             if flags.n {
@@ -1565,6 +1593,17 @@ impl Parser {
     /// element, so anything but the outer `]` after the excluded
     /// group is invalid, as in .NET.
     fn parse_class_node(&mut self, flags: &Flags) -> Result<ClassNode, BalancingError> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            self.depth -= 1;
+            return Err(invalid("character class nesting too deep"));
+        }
+        let result = self.parse_class_node_inner(flags);
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_class_node_inner(&mut self, flags: &Flags) -> Result<ClassNode, BalancingError> {
         let negated = if self.peek() == Some('^') {
             self.pos += 1;
             true

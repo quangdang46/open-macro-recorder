@@ -76,7 +76,21 @@
 //!    literal digit in place, keeping the pattern's existing
 //!    `regex` / `fancy-regex` routing; patterns routed to the
 //!    evaluator for another construct get the same semantics from
-//!    its class parser.
+//!    its class parser. The same routing covers the remaining
+//!    valid .NET constructs neither engine evaluates faithfully:
+//!    the explicit-capture option (`(?n)`, `(?flags-n:…)` — both
+//!    engines reject the `n` flag), the end anchor `\Z` (rejected
+//!    by `regex`, and `fancy-regex`'s `\n*$` lookahead also matches
+//!    before two trailing newlines, where .NET allows only one
+//!    final `\n`), the character escapes `\e`, `\cX` and a bare
+//!    `\0` (rejected by `regex`; `fancy-regex` reads `\0` as a
+//!    backreference to group 0), `\e` / `\cX` inside a character
+//!    class, and a capture name defined more than once
+//!    (`(?<w>a)|(?<w>b)` — .NET gives both definitions one group
+//!    number and a capture stack, both engines reject the
+//!    duplicate name). The evaluator implements all of these, so
+//!    such patterns route there whole instead of taking the
+//!    invalid-pattern path.
 //! 4. **Detect** the constructs no engine here can evaluate —
 //!    unparseable conditional forms and the evaluator's own bounded
 //!    subset limits — and report them as
@@ -118,7 +132,9 @@ pub enum TranslatedPattern {
     /// The specified behaviour pattern, untranslated: it contains a balancing
     /// group, a lookaround condition whose assertion captures,
     /// character-class subtraction, an explicitly numbered group
-    /// definition, or a multi-digit digit escape, so the whole
+    /// definition, a multi-digit digit escape, or another construct
+    /// only the evaluator implements (`(?n)`, `\Z`, `\e`, `\cX`,
+    /// bare `\0`, a duplicated capture name), so the whole
     /// pattern is evaluated by
     /// [`crate::balancing_regex`] instead of either regex engine.
     Balancing(String),
@@ -171,9 +187,13 @@ pub enum UserRegex {
 /// * Balancing groups (either spelling), lookaround conditions
 ///   whose assertion captures or backreferences, character-class
 ///   subtraction (`[a-z-[b]]`), explicitly numbered group
-///   definitions (`(?<2>…)`, `(?'2'…)`), and multi-digit digit
+///   definitions (`(?<2>…)`, `(?'2'…)`), multi-digit digit
 ///   escapes (`\16`, `\80`, `\040` — .NET's octal-ambiguity rules,
-///   which `fancy-regex` does not implement) route the whole pattern,
+///   which `fancy-regex` does not implement), and the other
+///   evaluator-only constructs (`(?n)` explicit capture, `\Z`,
+///   `\e`, `\cX`, bare `\0`, `\e`/`\cX` in a class, a capture
+///   name defined twice — see
+///   [`contains_evaluator_only_construct`]) route the whole pattern,
 ///   untranslated, to [`TranslatedPattern::Balancing`] — the
 ///   caller must not compile it with either regex engine. `\G` translates to
 ///   `\A`: exact for every call site here (all single-shot `is_match`
@@ -197,10 +217,19 @@ pub enum UserRegex {
 /// same way. Patterns with none of the routed constructs keep their
 /// existing `regex` / `fancy-regex` routing bit-for-bit.
 pub fn translate_dotnet_pattern(pattern: &str) -> TranslatedPattern {
+    translate_dotnet_pattern_depth(pattern, 0)
+}
+
+/// [`translate_dotnet_pattern`] with the lookaround-conditional
+/// nesting depth, so a pattern nesting conditionals tens of
+/// thousands deep reports unsupported instead of overflowing the
+/// stack in the recursive fragment translation.
+fn translate_dotnet_pattern_depth(pattern: &str, depth: usize) -> TranslatedPattern {
     if contains_balancing_group(pattern)
         || contains_capturing_lookaround_conditional(pattern)
         || contains_class_subtraction_or_numbered_group(pattern)
         || contains_multi_digit_digit_escape(pattern)
+        || contains_evaluator_only_construct(pattern)
     {
         return TranslatedPattern::Balancing(pattern.to_string());
     }
@@ -363,7 +392,7 @@ pub fn translate_dotnet_pattern(pattern: &str) -> TranslatedPattern {
                         }
                         '(' => {
                             // Conditional — see `translate_conditional`.
-                            match translate_conditional(&chars, i) {
+                            match translate_conditional(&chars, i, depth) {
                                 Conditional::Translated { replacement, end } => {
                                     needs_fancy = true;
                                     out.push_str(&replacement);
@@ -776,8 +805,8 @@ fn lookaround_condition_has_captures(inner: &[char]) -> bool {
 /// condition's inside) as a standalone pattern. `Ok` is the translated
 /// text (plain or fancy — the caller is fancy either way); `Err` names
 /// the unsupported construct, which poisons the whole conditional.
-fn translate_fragment(text: &str) -> Result<String, &'static str> {
-    match translate_dotnet_pattern(text) {
+fn translate_fragment(text: &str, depth: usize) -> Result<String, &'static str> {
+    match translate_dotnet_pattern_depth(text, depth) {
         TranslatedPattern::Ready(t) | TranslatedPattern::Fancy(t) => Ok(t),
         // Unreachable in practice: a balancing group, class
         // subtraction or numbered group anywhere routes the whole
@@ -823,7 +852,7 @@ enum Conditional {
 ///   [`Conditional::Unsupported`], except an unterminated conditional,
 ///   which passes through so the engine rejects it as invalid — .NET
 ///   throws for it too.
-fn translate_conditional(chars: &[char], start: usize) -> Conditional {
+fn translate_conditional(chars: &[char], start: usize, depth: usize) -> Conditional {
     let k = start + 3;
     if k >= chars.len() {
         return Conditional::PassThrough { end: k };
@@ -851,6 +880,13 @@ fn translate_conditional(chars: &[char], start: usize) -> Conditional {
                     // nothing faithful to evaluate.
                     return Conditional::Unsupported("conditional");
                 };
+            if depth >= 250 {
+                // Pathological nesting: the recursive fragment
+                // translation would overflow the stack long before
+                // either engine saw the pattern. Report unsupported
+                // (logged false branch), never crash playback.
+                return Conditional::Unsupported("conditional");
+            }
             let Some(cond_end) = find_group_end(chars, k - 1) else {
                 // Unterminated: pass through so the engine rejects it
                 // as invalid, like .NET throws.
@@ -865,7 +901,7 @@ fn translate_conditional(chars: &[char], start: usize) -> Conditional {
                 return Conditional::Unsupported("conditional with captures in lookaround");
             }
             let inner_text: String = inner.iter().collect();
-            let Ok(inner_t) = translate_fragment(&inner_text) else {
+            let Ok(inner_t) = translate_fragment(&inner_text, depth + 1) else {
                 return Conditional::Unsupported("conditional");
             };
             let Some(cond_close) = find_group_end(chars, start) else {
@@ -878,10 +914,10 @@ fn translate_conditional(chars: &[char], start: usize) -> Conditional {
             };
             let yes_text: String = yes.iter().collect();
             let no_text: String = no.iter().collect();
-            let Ok(yes_t) = translate_fragment(&yes_text) else {
+            let Ok(yes_t) = translate_fragment(&yes_text, depth + 1) else {
                 return Conditional::Unsupported("conditional");
             };
-            let Ok(no_t) = translate_fragment(&no_text) else {
+            let Ok(no_t) = translate_fragment(&no_text, depth + 1) else {
                 return Conditional::Unsupported("conditional");
             };
             let (positive, negative) = if opener_len == 3 {
@@ -1163,6 +1199,141 @@ fn contains_multi_digit_digit_escape(pattern: &str) -> bool {
                     Some(rel) => i += 3 + rel + 1,
                     None => return false,
                 }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// True when the pattern contains a valid .NET construct only the
+/// balancing evaluator implements, ignoring escapes, character
+/// classes (except where noted) and `(?#…)` comments:
+///
+/// * the explicit-capture option `n` in a flag directive or scoped
+///   group (`(?n)`, `(?-n)`, `(?in:…)`, `(?i-n:…)`) — neither
+///   engine accepts the `n` flag, so such a pattern used to take
+///   the invalid-pattern path (panic / TRUE branch in IF WINDOW IN
+///   FOCUS, silent false in IF WINDOW EXISTS);
+/// * `\Z` outside a class — `regex` rejects it, and the
+///   `fancy-regex` spelling matches before any number of trailing
+///   newlines where .NET allows at most one final `\n`;
+/// * `\e`, `\cX` and a bare `\0` outside a class, and `\e` / `\cX`
+///   inside one — `regex` rejects all of them and `fancy-regex`
+///   reads `\0` as a backreference to group 0 (a multi-digit
+///   `\0…` already routes via
+///   [`contains_multi_digit_digit_escape`]; `[\0]` keeps the
+///   translator's in-place rewrite);
+/// * a capture name defined more than once (`(?<w>a)|(?<w>b)`,
+///   either spelling, `(?P<w>…)` included for consistency with
+///   the existing routing) — .NET assigns both definitions one
+///   group number with a capture stack, both engines reject the
+///   duplicate. A conditional reference (`(?(<w>)…)`) or a
+///   backreference (`\k<w>`) is not a definition and does not
+///   count.
+///
+/// Lookalikes inside a class, after a backslash, or in a comment
+/// do not route: `[(?n)]`, `\\Z` and `(?#\Z)` keep their existing
+/// routing bit-for-bit.
+fn contains_evaluator_only_construct(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    let mut in_class = false;
+    // `]` right after `[` or `[^` is a literal, not the class close.
+    let mut class_first = false;
+    let mut defined_names: Vec<String> = Vec::new();
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            if i + 1 < chars.len() {
+                let n = chars[i + 1];
+                if in_class {
+                    if n == 'e' || n == 'c' {
+                        return true;
+                    }
+                    class_first = false;
+                } else if matches!(n, 'Z' | 'e' | 'c' | '0') {
+                    return true;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if c == ']' && !class_first {
+                in_class = false;
+            }
+            if c != '^' || !class_first {
+                class_first = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '[' => {
+                in_class = true;
+                class_first = true;
+                i += 1;
+            }
+            '(' if i + 1 < chars.len() && chars[i + 1] == '?' => {
+                if i + 2 < chars.len() && chars[i + 2] == '#' {
+                    match chars[i + 3..].iter().position(|&x| x == ')') {
+                        Some(rel) => i += 3 + rel + 1,
+                        None => return false,
+                    }
+                    continue;
+                }
+                // Flag directive / scoped group carrying `n`:
+                // `(?[imnsx-]*[):]` with an `n` among the flags.
+                // Anything else after `(?` (a name, a conditional,
+                // an invalid flag letter) is not this construct.
+                let mut j = i + 2;
+                while j < chars.len() && matches!(chars[j], 'i' | 'm' | 'n' | 's' | 'x' | '-') {
+                    j += 1;
+                }
+                if j > i + 2
+                    && j < chars.len()
+                    && (chars[j] == ')' || chars[j] == ':')
+                    && chars[i + 2..j].contains(&'n')
+                {
+                    return true;
+                }
+                // Capture-name definition, for the duplicate check.
+                // Lookbehind `(?<=` / `(?<!` is not a definition.
+                let spec = if i + 2 < chars.len()
+                    && chars[i + 2] == '<'
+                    && !(i + 3 < chars.len() && (chars[i + 3] == '=' || chars[i + 3] == '!'))
+                {
+                    Some((i + 3, '>'))
+                } else if i + 2 < chars.len() && chars[i + 2] == '\'' {
+                    Some((i + 3, '\''))
+                } else if i + 3 < chars.len() && chars[i + 2] == 'P' && chars[i + 3] == '<' {
+                    Some((i + 4, '>'))
+                } else {
+                    None
+                };
+                if let Some((start, end_char)) = spec {
+                    let mut j = start;
+                    while j < chars.len() && chars[j] != end_char {
+                        j += 1;
+                    }
+                    if j < chars.len() {
+                        let name: String = chars[start..j].iter().collect();
+                        // Numeric specs are explicitly numbered
+                        // groups and hyphenated specs are balancing
+                        // groups; both already route elsewhere.
+                        if !name.is_empty()
+                            && !name.contains('-')
+                            && !name.chars().all(|c| c.is_ascii_digit())
+                        {
+                            if defined_names.contains(&name) {
+                                return true;
+                            }
+                            defined_names.push(name);
+                        }
+                    }
+                }
+                i += 2;
             }
             _ => i += 1,
         }
@@ -2116,6 +2287,148 @@ mod tests {
         assert!(fancy_matches("^x(?(?=y)yz)$", "x"));
         assert!(fancy_matches("^x(?(?=y)yz)$", "xyz"));
         assert!(!fancy_matches("^x(?(?=y)yz)$", "xz"));
+    }
+
+    fn balancing_matches(pattern: &str, text: &str) -> bool {
+        match compile_user_regex(pattern, true) {
+            UserRegex::Balancing(re) => re.is_match(text),
+            other => panic!("{pattern:?} unexpectedly compiled as {}", describe(&other)),
+        }
+    }
+
+    #[test]
+    fn evaluator_only_constructs_route_to_the_balancing_evaluator() {
+        // Valid .NET neither engine evaluates faithfully; before
+        // this routing they took the invalid-pattern path.
+        for pat in [
+            "(?n)(a)",
+            "(?-n)(a)",
+            "(?in:a)",
+            "(?i-n:a)",
+            r"^abc\Z",
+            r"a\eb",
+            r"a\cAb",
+            r"a\0b",
+            r"[\e]",
+            r"[\cA-\cZ]",
+            "(?<w>a)|(?<w>b)",
+            "(?'w'a)|(?<w>b)",
+            "(?P<w>a)|(?P<w>b)",
+        ] {
+            assert!(
+                matches!(
+                    translate_dotnet_pattern(pat),
+                    TranslatedPattern::Balancing(_)
+                ),
+                "{pat:?} should route to the balancing evaluator"
+            );
+            assert_eq!(unsupported_dotnet_syntax(pat), None, "{pat:?}");
+        }
+        // Lookalikes keep their existing routing bit-for-bit: in a
+        // class, after a backslash, in a comment, a single name
+        // definition, and a conditional/backreference use of a name
+        // are not evaluator-only constructs.
+        assert_eq!(ready("[(?n)]"), "[(?n)]");
+        assert_eq!(ready(r"\\Z"), r"\\Z");
+        assert_eq!(ready(r"[\\e]"), r"[\\e]");
+        // A comment ends at the first `)` (.NET too), so the
+        // lookalikes inside it never route.
+        assert_eq!(ready(r"(?#\Z)x"), "x");
+        assert_eq!(ready(r"(?#(?n)x"), "x");
+        assert_eq!(ready("(?i)abc"), "(?i)abc");
+        assert_eq!(fancy(r"(?<w>a)\k<w>"), r"(?P<w>a)\k<w>");
+        assert_eq!(fancy("(?<w>a)?(?(<w>)b|c)"), "(?P<w>a)?(?(<w>)b|c)");
+    }
+
+    #[test]
+    fn compile_user_regex_explicit_capture_matches_like_dotnet() {
+        // (?n): unnamed groups do not capture, named groups still
+        // do, and numbering follows .NET (unnamed first, then
+        // named) once (?-n) restores capturing.
+        assert!(balancing_matches(r"^(?n)(a)(?<w>b)\k<w>$", "abb"));
+        assert!(!balancing_matches(r"^(?n)(a)(?<w>b)\k<w>$", "aba"));
+        assert!(balancing_matches(r"^(?n)(a)(?<w>b)(?-n)(c)\1$", "abcc"));
+        assert!(!balancing_matches(r"^(?n)(a)(?<w>b)(?-n)(c)\1$", "abcb"));
+        assert!(balancing_matches(r"^(?n:(a))(?<w>b)\k<w>$", "abb"));
+        // With (?n) in force there is no group 1 to reference:
+        // invalid in .NET too, not a silent match.
+        assert!(matches!(
+            compile_user_regex(r"(?n)(a)\1", true),
+            UserRegex::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn compile_user_regex_evaluator_only_escapes_match_like_dotnet() {
+        // \Z: end of text, or before a single final newline only.
+        assert!(balancing_matches(r"^abc\Z", "abc"));
+        assert!(balancing_matches(r"^abc\Z", "abc\n"));
+        assert!(!balancing_matches(r"^abc\Z", "abc\n\n"));
+        assert!(!balancing_matches(r"^abc\Z", "abcd"));
+        // \e is ESC, \cA is U+0001, bare \0 is the null character,
+        // in and out of a character class.
+        assert!(balancing_matches(r"^a\eb$", "a\u{1b}b"));
+        assert!(!balancing_matches(r"^a\eb$", "aeb"));
+        assert!(balancing_matches(r"^[\e]$", "\u{1b}"));
+        assert!(balancing_matches(r"^a\cAb$", "a\u{1}b"));
+        assert!(balancing_matches(r"^[\cA-\cZ]$", "\u{1a}"));
+        assert!(!balancing_matches(r"^[\cA-\cZ]$", "\u{1b}"));
+        assert!(!balancing_matches(r"^[\cA-\cZ]$", "a"));
+        assert!(balancing_matches(r"^a\0b$", "a\0b"));
+        assert!(!balancing_matches(r"^a\0b$", "ab"));
+    }
+
+    #[test]
+    fn compile_user_regex_duplicate_capture_names_match_like_dotnet() {
+        // Both definitions share one group number / capture stack,
+        // so the backreference reads whichever alternative matched.
+        assert!(balancing_matches(r"^(?:(?<w>a)|(?<w>b))\k<w>$", "aa"));
+        assert!(balancing_matches(r"^(?:(?<w>a)|(?<w>b))\k<w>$", "bb"));
+        assert!(!balancing_matches(r"^(?:(?<w>a)|(?<w>b))\k<w>$", "ab"));
+        assert!(!balancing_matches(r"^(?:(?<w>a)|(?<w>b))\k<w>$", "ba"));
+        // A repeated group pushes every capture; the conditional
+        // sees the shared stack.
+        assert!(balancing_matches(
+            r"^(?:(?<w>a)|(?<w>b))+(?(w)c|d)$",
+            "abac"
+        ));
+        assert!(!balancing_matches(
+            r"^(?:(?<w>a)|(?<w>b))+(?(w)c|d)$",
+            "abad"
+        ));
+    }
+
+    #[test]
+    fn catastrophic_patterns_abort_instead_of_hanging() {
+        // Nested quantifiers over a near-miss: both backtracking
+        // engines hit their step budget and report no-match rather
+        // than hanging playback (.NET would keep backtracking).
+        let text = format!("{}b", "a".repeat(24));
+        assert!(!balancing_matches(r"(?n)^(a+)+$", &text));
+        assert!(!fancy_matches(r"^(a+)+\1$", &text));
+        // The same shape on a matching text still matches.
+        assert!(balancing_matches(r"(?n)^(a+)+$", &"a".repeat(24)));
+    }
+
+    #[test]
+    fn pathological_nesting_is_invalid_or_unsupported_not_a_crash() {
+        // Deeply nested groups in an evaluator-routed pattern:
+        // invalid past the parser's depth bound, matching below it.
+        let deep = format!("(?n){}a{}", "(".repeat(10_000), ")".repeat(10_000));
+        assert!(matches!(
+            compile_user_regex(&deep, true),
+            UserRegex::Invalid(_)
+        ));
+        let nested = format!("(?n){}a{}", "(".repeat(100), ")".repeat(100));
+        assert!(balancing_matches(&nested, "a"));
+        // Deeply nested lookaround conditionals in the translator's
+        // recursive fragment rewrite: unsupported, never a stack
+        // overflow.
+        let conditional = format!("{}x{}", "(?(?=x)".repeat(1_000), "|y)".repeat(1_000));
+        assert!(matches!(
+            compile_user_regex(&conditional, true),
+            UserRegex::UnsupportedDotNet(_)
+        ));
     }
 
     fn describe(outcome: &UserRegex) -> &'static str {
