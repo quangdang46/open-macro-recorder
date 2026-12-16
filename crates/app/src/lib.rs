@@ -519,6 +519,25 @@ pub fn compile_commands(
         if !md.is_file() {
             bail!("output path is not a regular file: {}", output.display());
         }
+        // A hard-linked output (another name for the same inode,
+        // beyond the input/template links the guards above already
+        // reject by identity) must not be rename-replaced either:
+        // the rename swaps this path to a fresh inode and silently
+        // breaks the link, leaving the other name serving the
+        // stale exe forever. The atomic writers write hard-linked
+        // stores in place, but a compiled exe is large and its
+        // other link may be a running binary — truncating it in
+        // place would lose the crash-atomicity the tmp+rename
+        // exists for. Reject clearly, like the identity guards,
+        // and let the user remove the other link or pick another
+        // output path.
+        if output_is_hard_linked(&effective_output, &md) {
+            bail!(
+                "output path is hard-linked to another file: {} — \
+                 remove the other link or choose a different output path",
+                output.display()
+            );
+        }
     }
     // Write-then-rename so a crash mid-write can't leave a truncated
     // exe that fails payload extraction (settings_store precedent).
@@ -553,6 +572,10 @@ pub fn compile_commands(
             .ok()
             .map(|md| md.permissions().mode() & 0o777)
     };
+    // POSIX ACL mask of a previous output, captured with its mode:
+    // the chmod below must not widen it (see `compile_output_mode`).
+    #[cfg(unix)]
+    let previous_acl_mask = eng::posix_acl_access_mask(&effective_output);
     let write_result = (|| -> std::io::Result<()> {
         use std::io::Write;
         tmp_file.write_all(&exe)?;
@@ -574,14 +597,15 @@ pub fn compile_commands(
         // silently make it world-readable. Execute bits are added
         // where read was granted, plus owner read+execute (the
         // runner reads its own image); setuid/setgid/sticky are
-        // never carried over.
+        // never carried over. On a previous output with a POSIX
+        // ACL the group bits are the ACL mask, so the added group
+        // execute bit would widen every named entry's effective
+        // permissions — `compile_output_mode` caps the group bits
+        // at the previous mask instead.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = match previous_mode {
-                Some(prev) => prev | ((prev & 0o444) >> 2) | 0o500,
-                None => 0o755,
-            };
+            let mode = compile_output_mode(previous_mode, previous_acl_mask);
             tmp_file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
         Ok(())
@@ -606,6 +630,60 @@ pub fn compile_commands(
         compiled_commands: compiled.len(),
         truncated,
     })
+}
+
+/// Final unix mode for a compiled output. A fresh output gets
+/// 0755; a previous output keeps its permission classes with
+/// execute added where read was granted, plus owner read+execute
+/// (the runner reads its own image).
+///
+/// `acl_mask` is the previous output's POSIX ACL mask, when it has
+/// one. There the group permission bits ARE the mask: the chmod
+/// this mode feeds would rewrite the mask entry, so adding the
+/// group execute bit (previous 0640 with a named-user `rwx` entry
+/// masked down to `r--`) silently widened that entry's effective
+/// permissions to `r-x`. Cap the group bits at the previous mask
+/// so no named entry — and not the owning group either — gains
+/// effective permissions the previous file did not grant. The
+/// owner/other classes keep the usual execute-where-read rule;
+/// their ACL entries are the mode bits themselves.
+#[cfg(unix)]
+fn compile_output_mode(previous: Option<u32>, acl_mask: Option<u32>) -> u32 {
+    match previous {
+        None => 0o755,
+        Some(prev) => {
+            let mut mode = prev | ((prev & 0o444) >> 2) | 0o500;
+            if let Some(mask) = acl_mask {
+                mode = (mode & !0o070) | ((prev >> 3) & 0o7 & mask) << 3;
+            }
+            mode
+        }
+    }
+}
+
+/// True when the existing compile output has another hard link:
+/// unix `nlink > 1`, Windows `nNumberOfLinks > 1` from
+/// `GetFileInformationByHandle`. Unknown link counts (a Windows
+/// filesystem that cannot report them) answer `false` — the
+/// identity guards in [`paths_same`] still apply, and guessing
+/// would reject ordinary compiles.
+fn output_is_hard_linked(path: &Path, md: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        md.nlink() > 1
+    }
+    #[cfg(windows)]
+    {
+        let _ = md;
+        windows_link_count(path).is_some_and(|links| links > 1)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, md);
+        false
+    }
 }
 
 /// Create the compile tmp sibling exclusively: unique name (pid +
@@ -1233,73 +1311,90 @@ pub fn paths_same(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Windows hard-link identity for [`paths_same`]: two paths name the
-/// same file when `GetFileInformationByHandle` reports the same
-/// volume serial number and file index for both. Both handles are
-/// opened before either is closed, so a file index freed and reused
-/// between the two queries can't produce a false match. Any failure
-/// (missing file, access denied, a filesystem that reports a zero
-/// file index such as FAT) yields `false` and the caller falls back
-/// to the lexical comparison — never a panic, never a guess.
+/// RAII wrapper so every path out of [`windows_open_identity`]
+/// closes the handle exactly once.
 #[cfg(windows)]
-fn windows_same_file(a: &Path, b: &Path) -> bool {
+struct WindowsOwnedHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for WindowsOwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from a successful CreateFileW
+        // and is owned solely by this wrapper.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+/// Open `path` and read its `BY_HANDLE_FILE_INFORMATION`. The
+/// handle stays open in the returned wrapper: identity callers
+/// hold both files open at once so a file index freed and reused
+/// between the two queries can't produce a false match. Any
+/// failure (missing file, access denied) yields `None` — never a
+/// panic, never a guess.
+#[cfg(windows)]
+fn windows_open_identity(
+    path: &Path,
+) -> Option<(
+    WindowsOwnedHandle,
+    windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
+)> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_NORMAL,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         OPEN_EXISTING,
     };
 
-    /// RAII wrapper so every path out of `open_identity` closes the
-    /// handle exactly once.
-    struct OwnedHandle(HANDLE);
-    impl Drop for OwnedHandle {
-        fn drop(&mut self) {
-            // SAFETY: the handle came from a successful CreateFileW
-            // and is owned solely by this wrapper.
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // Read-only access with full sharing, so probing identity
+    // never blocks (or is blocked by) a concurrent reader,
+    // writer, or deleter of the file. BACKUP_SEMANTICS lets
+    // directories open too, matching the unix metadata check.
+    // SAFETY: `wide` is NUL-terminated and outlives the call;
+    // the remaining arguments are plain values/null pointers as
+    // CreateFileW documents.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
     }
+    let handle = WindowsOwnedHandle(handle);
+    // SAFETY: BY_HANDLE_FILE_INFORMATION is plain data; zeroed
+    // is a valid initial value and the call fills it on success.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is a live file handle and `info` is a
+    // valid, writable BY_HANDLE_FILE_INFORMATION.
+    if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
+        return None;
+    }
+    Some((handle, info))
+}
 
-    fn open_identity(path: &Path) -> Option<(OwnedHandle, u32, u64)> {
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // Read-only access with full sharing, so probing identity
-        // never blocks (or is blocked by) a concurrent reader,
-        // writer, or deleter of the file. BACKUP_SEMANTICS lets
-        // directories open too, matching the unix metadata check.
-        // SAFETY: `wide` is NUL-terminated and outlives the call;
-        // the remaining arguments are plain values/null pointers as
-        // CreateFileW documents.
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let handle = OwnedHandle(handle);
-        // SAFETY: BY_HANDLE_FILE_INFORMATION is plain data; zeroed
-        // is a valid initial value and the call fills it on success.
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: `handle` is a live file handle and `info` is a
-        // valid, writable BY_HANDLE_FILE_INFORMATION.
-        if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
-            return None;
-        }
+/// Windows hard-link identity for [`paths_same`]: two paths name
+/// the same file when `GetFileInformationByHandle` reports the
+/// same volume serial number and file index for both. A
+/// filesystem that reports a zero file index (such as FAT) yields
+/// `false` and the caller falls back to the lexical comparison.
+#[cfg(windows)]
+fn windows_same_file(a: &Path, b: &Path) -> bool {
+    fn identity(path: &Path) -> Option<(WindowsOwnedHandle, u32, u64)> {
+        let (handle, info) = windows_open_identity(path)?;
         let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
         if index == 0 {
             // No usable file index on this filesystem: report
@@ -1309,10 +1404,20 @@ fn windows_same_file(a: &Path, b: &Path) -> bool {
         Some((handle, info.dwVolumeSerialNumber, index))
     }
 
-    match (open_identity(a), open_identity(b)) {
+    match (identity(a), identity(b)) {
         (Some((_ha, vol_a, idx_a)), Some((_hb, vol_b, idx_b))) => vol_a == vol_b && idx_a == idx_b,
         _ => false,
     }
+}
+
+/// Number of hard links to `path` on Windows
+/// (`nNumberOfLinks`), or `None` when it cannot be read. A zero
+/// count is how filesystems without link tracking report, so it
+/// is treated as unknown rather than "no links".
+#[cfg(windows)]
+fn windows_link_count(path: &Path) -> Option<u32> {
+    let (_handle, info) = windows_open_identity(path)?;
+    (info.nNumberOfLinks > 0).then_some(info.nNumberOfLinks)
 }
 
 /// PathBuf equality with the platform's filesystem case rules: exact
@@ -2508,6 +2613,155 @@ mod tests {
             let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, after, "mode {before:o} widened to {mode:o}");
         }
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Pure mode computation behind the ACL-mask cap: with a mask,
+    /// the group bits never gain the execute bit the no-ACL rule
+    /// adds, so named ACL entries keep their effective permissions.
+    #[cfg(unix)]
+    #[test]
+    fn compile_acl_hardlink_mode_caps_group_at_mask() {
+        // No previous output / no ACL: the long-standing rule.
+        assert_eq!(compile_output_mode(None, None), 0o755);
+        assert_eq!(compile_output_mode(Some(0o600), None), 0o700);
+        assert_eq!(compile_output_mode(Some(0o640), None), 0o750);
+        assert_eq!(compile_output_mode(Some(0o444), None), 0o555);
+        // Mask r-- on a 0640/0644 output: group stays r-- (the
+        // chmod writes the mask), owner/other still gain execute
+        // where they had read.
+        assert_eq!(compile_output_mode(Some(0o640), Some(0o4)), 0o740);
+        assert_eq!(compile_output_mode(Some(0o644), Some(0o4)), 0o745);
+        // Mask ---: named entries were fully masked out and stay
+        // that way; a mask already granting execute keeps it.
+        assert_eq!(compile_output_mode(Some(0o600), Some(0o0)), 0o700);
+        assert_eq!(compile_output_mode(Some(0o750), Some(0o5)), 0o750);
+        // A mask narrower than the group bits (defensive; the
+        // kernel keeps them equal) still caps.
+        assert_eq!(compile_output_mode(Some(0o670), Some(0o4)), 0o740);
+    }
+
+    /// An output hard-linked to an unrelated file: the tmp+rename
+    /// replace would silently break the link and leave the other
+    /// name on the stale exe. Reject before writing anything,
+    /// like the input/template identity guards.
+    #[cfg(unix)]
+    #[test]
+    fn compile_acl_hardlink_rejects_linked_output() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp =
+            std::env::temp_dir().join(format!("or_compile_acl_hardlink_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = tmp.join("runner-fake");
+        let mut template = b"\x7fELF\x02\x01\x01\x00FAKE-ELF".to_vec();
+        template.extend_from_slice(RUNNER_TEMPLATE_MARKER);
+        std::fs::write(&runner, &template).unwrap();
+        let out = tmp.join("out.exe");
+        let other = tmp.join("other.exe");
+        std::fs::write(&out, "stale").unwrap();
+        std::fs::hard_link(&out, &other).unwrap();
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let err = compile_commands(
+            &commands,
+            &out,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("hard-linked"), "unexpected error: {msg}");
+        // Both names untouched and still the same inode.
+        assert_eq!(std::fs::read(&out).unwrap(), b"stale");
+        assert_eq!(std::fs::read(&other).unwrap(), b"stale");
+        assert_eq!(
+            std::fs::metadata(&out).unwrap().ino(),
+            std::fs::metadata(&other).unwrap().ino()
+        );
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Recompiling over an output with a POSIX ACL must not widen
+    /// the ACL mask: previous 0640, named user `rwx` masked to
+    /// `r--`; the old mode rule chmodded 0750, and since the group
+    /// bits are the mask that raised the named user's effective
+    /// permissions to `r-x`. Skips cleanly where the filesystem
+    /// refuses the ACL xattr (no setfacl needed — the kernel
+    /// encoding is written directly).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compile_acl_hardlink_mask_not_widened() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        extern "C" {
+            fn setxattr(
+                path: *const std::ffi::c_char,
+                name: *const std::ffi::c_char,
+                value: *const std::ffi::c_void,
+                size: usize,
+                flags: std::ffi::c_int,
+            ) -> std::ffi::c_int;
+        }
+        let tmp = std::env::temp_dir().join(format!("or_compile_acl_mask_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = tmp.join("runner-fake");
+        let mut template = b"\x7fELF\x02\x01\x01\x00FAKE-ELF".to_vec();
+        template.extend_from_slice(RUNNER_TEMPLATE_MARKER);
+        std::fs::write(&runner, &template).unwrap();
+        let out = tmp.join("out.exe");
+        std::fs::write(&out, "stale").unwrap();
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o640)).unwrap();
+        // user_obj rw-, named user 65534 rwx, group_obj r--,
+        // mask r--, other --- (kernel system.posix_acl_access
+        // encoding: version word + tag/perm/id entries).
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (1u16, 6u16, u32::MAX),
+            (2, 7, 65534),
+            (4, 4, u32::MAX),
+            (16, 4, u32::MAX),
+            (32, 0, u32::MAX),
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(perm.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        let cout = CString::new(out.as_os_str().as_bytes()).unwrap();
+        let cname = CString::new("system.posix_acl_access").unwrap();
+        // SAFETY: both C strings and the ACL buffer outlive the call.
+        let rc = unsafe {
+            setxattr(
+                cout.as_ptr(),
+                cname.as_ptr(),
+                acl.as_ptr() as *const std::ffi::c_void,
+                acl.len(),
+                0,
+            )
+        };
+        if rc != 0 {
+            // Filesystem without POSIX ACL support: nothing to pin
+            // here (the pure mode test above still covers the cap).
+            std::fs::remove_dir_all(&tmp).ok();
+            return;
+        }
+        assert_eq!(eng::posix_acl_access_mask(&out), Some(0o4));
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        compile_commands(
+            &commands,
+            &out,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            eng::posix_acl_access_mask(&out),
+            Some(0o4),
+            "ACL mask widened on recompile"
+        );
+        let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o740, "mode {mode:o}, expected 740");
         std::fs::remove_dir_all(&tmp).ok();
     }
 
