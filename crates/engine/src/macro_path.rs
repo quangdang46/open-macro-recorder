@@ -83,9 +83,20 @@ fn resolve(path: &str, for_write: bool) -> Cow<'_, str> {
         // translates even when the translated parent is missing, so
         // the copy fails with DirectoryNotFound like the specified
         // `File.Copy` instead of creating a literal backslash file.
-        let literal_parent_is_backslash_dir = Path::new(path)
-            .parent()
-            .is_some_and(|parent| parent.to_string_lossy().contains('\\') && parent.is_dir());
+        // `Path::parent` cannot find that folder: on Unix the whole
+        // `lit\dir\new.txt` tail is one component, so the parent is
+        // the fixture directory. Scan every prefix ending at a
+        // separator instead — a prefix that really is a directory
+        // and whose final `/`-component contains a backslash is
+        // the literal folder (`lit\dir`, `a\b\c`, `/x/lit\dir`).
+        let literal_parent_is_backslash_dir = path.char_indices().any(|(at, ch)| {
+            if ch != '\\' && ch != '/' {
+                return false;
+            }
+            let prefix = &path[..at];
+            let final_component = prefix.rsplit('/').next().unwrap_or(prefix);
+            final_component.contains('\\') && Path::new(prefix).is_dir()
+        });
         return if literal_parent_is_backslash_dir {
             Cow::Borrowed(path)
         } else {
@@ -386,6 +397,21 @@ mod tests {
         std::fs::create_dir_all(dir.join("lit\\dir")).unwrap();
         let literal = format!("{}/lit\\dir\\new.txt", dir.display());
         assert_eq!(resolve_for_write(&literal), literal);
+        // A deeper literal folder name (`a\b\c`) wins the same way,
+        // and so does a literal ancestor above the final segment.
+        std::fs::create_dir_all(dir.join("a\\b\\c")).unwrap();
+        let deep = format!("{}/a\\b\\c\\new.txt", dir.display());
+        assert_eq!(resolve_for_write(&deep), deep);
+        let under_literal = format!("{}/lit\\dir\\sub\\new.txt", dir.display());
+        assert_eq!(resolve_for_write(&under_literal), under_literal);
+        // A backslash prefix that is a plain file, not a directory,
+        // does not trigger the guard: the target still translates.
+        std::fs::write(dir.join("plain\\file"), b"x").unwrap();
+        let not_dir = format!("{}/plain\\file\\new.txt", dir.display());
+        assert_eq!(
+            resolve_for_write(&not_dir),
+            format!("{}/plain/file/new.txt", dir.display())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
