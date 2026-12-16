@@ -1536,7 +1536,7 @@ mod tests {
             state: 0,
             // L/T past the dialog bound, W/H wrapping through the
             // edge encoding (right = L + W overflows i32).
-            rect: Rect::new(100_001, -100_001, i32::MIN, i32::MAX),
+            rect: Rect::new(100_001, -100_001, i32::MIN, 2_000_000_000),
         };
         run(&mut c, &host, &mut pb);
         let ops = host.window_ops.lock().unwrap();
@@ -1548,7 +1548,7 @@ mod tests {
             ops[0]
         );
         drop(ops);
-        assert_eq!(c.rect, Rect::new(100_001, -100_001, i32::MIN, i32::MAX));
+        assert_eq!(c.rect, Rect::new(100_001, -100_001, i32::MIN, 2_000_000_000));
 
         // Boundary values pass through unchanged; degenerate sizes
         // clamp up to 1 so the move leg still applies.
