@@ -855,6 +855,11 @@ pub struct AppState {
     /// [`AppState::pending_dialog_blocks`] folds this into the single
     /// dispatch guard alongside `pending_dialog`.
     modal_dialogs_open: u32,
+    /// Last successful Find: (query, match byte offset in the `.mcr`
+    /// serialization, selected row). Repeating the same query while
+    /// that row is still the sole selection advances to the next
+    /// match (wrapping); any other state searches from the start.
+    last_find: Option<(String, usize, usize)>,
 }
 
 impl Default for AppState {
@@ -924,6 +929,7 @@ impl AppState {
             type_at: std::time::Instant::now() - std::time::Duration::from_secs(60),
             transport_live: false,
             modal_dialogs_open: 0,
+            last_find: None,
         }
     }
 
@@ -2636,8 +2642,18 @@ impl AppState {
     /// touches `FocusedItem`, so the focused row (`current`) and the
     /// shift-select anchor survive unchanged. Returns the selected index
     /// (app should EnsureVisible).
+    ///
+    /// Repeating the same query while the previous match row is still
+    /// the sole selection advances to the next match, wrapping to the
+    /// first after the last — otherwise every match past the first is
+    /// unreachable from Find. An empty query matches nothing (the C#
+    /// `IndexOf("") == 0` quirk jumped the selection to row 0).
     pub fn find(&mut self, text: &str) -> Option<usize> {
         if self.pending_dialog_blocks() {
+            return None;
+        }
+        if text.is_empty() {
+            self.last_find = None;
             return None;
         }
         let all = self.collection.to_lines();
@@ -2646,26 +2662,55 @@ impl AppState {
         // so an offset into the lowercased haystack is NOT safe to slice
         // `all` with (`IndexOf` is UTF-16-based and can't panic).
         let needle: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
-        let pos = if needle.is_empty() {
-            Some(0)
-        } else {
-            all.char_indices()
-                .find(|(i, _)| {
-                    all[*i..]
-                        .chars()
-                        .flat_map(|c| c.to_lowercase())
-                        .take(needle.len())
-                        .eq(needle.iter().copied())
-                })
-                .map(|(i, _)| i)
-        }?;
+        let matches_at = |i: usize| {
+            all[i..]
+                .chars()
+                .flat_map(|c| c.to_lowercase())
+                .take(needle.len())
+                .eq(needle.iter().copied())
+        };
+        // Continue past the previous match only for an unchanged
+        // repeat; a stale offset (document edited since) just makes
+        // the wrap search below cover the whole text anyway.
+        let start = match &self.last_find {
+            Some((query, pos, row))
+                if query == text
+                    && self.selection == [*row]
+                    && *pos < all.len()
+                    && all.is_char_boundary(*pos) =>
+            {
+                // Next char boundary after the previous match start,
+                // so overlapping matches are still reachable.
+                pos + all[*pos..].chars().next().map_or(1, char::len_utf8)
+            }
+            _ => 0,
+        };
+        let pos = all
+            .char_indices()
+            .map(|(i, _)| i)
+            .filter(|&i| i >= start)
+            .find(|&i| matches_at(i))
+            .or_else(|| {
+                // Wrap: matches starting before `start` (their text may
+                // still extend past it).
+                all.char_indices()
+                    .map(|(i, _)| i)
+                    .filter(|&i| i < start)
+                    .find(|&i| matches_at(i))
+            });
+        let Some(pos) = pos else {
+            self.last_find = None;
+            return None;
+        };
         // C#: Substring(0, pos+1).Split('\n').Length - 1 == newlines before
         // the match.
         let idx = all[..pos].bytes().filter(|&b| b == b'\n').count();
         if idx >= self.collection.len() {
+            self.last_find = None;
             return None;
         }
         self.selection = vec![idx];
+        self.last_find = Some((text.to_string(), pos, idx));
         Some(idx)
     }
 
@@ -5082,6 +5127,41 @@ mod tests {
         assert_eq!(idx, Some(1));
         assert_eq!(state.selection(), &[1]);
         assert_eq!(state.find("absent"), None);
+        // Not-found leaves the selection alone.
+        assert_eq!(state.selection(), &[1]);
+    }
+
+    #[test]
+    fn find_repeat_advances_and_wraps_case_insensitively() {
+        let mut state = state_with_commands(&[
+            "COMMENT : Needle one",
+            "DELAY : 5",
+            "COMMENT : another NEEDLE",
+            "COMMENT : needle needle",
+        ]);
+        // First find: first match, any case.
+        assert_eq!(state.find("needle"), Some(0));
+        // Repeats advance; two matches on the last row are visited in
+        // turn, then the search wraps to the first match.
+        assert_eq!(state.find("needle"), Some(2));
+        assert_eq!(state.find("needle"), Some(3));
+        assert_eq!(state.find("needle"), Some(3));
+        assert_eq!(state.find("needle"), Some(0));
+        // A different query restarts from the top.
+        assert_eq!(state.find("another"), Some(2));
+        assert_eq!(state.find("needle"), Some(0));
+        // Moving the selection by hand restarts the same query too.
+        assert_eq!(state.find("needle"), Some(2));
+        state.set_selection(&[1]);
+        assert_eq!(state.find("needle"), Some(0));
+    }
+
+    #[test]
+    fn find_empty_query_selects_nothing() {
+        let mut state = state_with_commands(&["DELAY : 100", "COMMENT : needle"]);
+        state.set_selection(&[1]);
+        assert_eq!(state.find(""), None);
+        assert_eq!(state.selection(), &[1]);
     }
 
     #[test]
