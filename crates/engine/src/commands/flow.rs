@@ -177,24 +177,35 @@ impl MacroCommand for GotoCommand {
             // LABEL/GOTO cycle through the REPEAT, growing the stack
             // without bound and leaving stale entries for a later
             // ENDREPEAT to iterate.
-            let mut depth = 0usize;
-            let mut matching_end = None;
-            for i in (repeat.command_index + 1)..ctx.commands.len() {
-                match ctx.command_kind(i) {
-                    Some(CommandKind::Repeat) => depth += 1,
-                    Some(CommandKind::EndRepeat) => {
-                        if depth == 0 {
-                            matching_end = Some(i);
-                            break;
+            //
+            // The scan only has to run up to the target, never past
+            // it: a target before the REPEAT is outside with no scan
+            // at all, and for a forward target the matching ENDREPEAT
+            // is either strictly before it (outside) or at/after it
+            // or absent (inside) — scanning on to the ENDREPEAT would
+            // lock every command in between for nothing. That made a
+            // GOTO in a tight loop over a large REPEAT body (the
+            // common LABEL-above-the-loop pattern) pay a full
+            // body-length lock-and-probe pass per jump.
+            let inside = if command_index < repeat.command_index {
+                false
+            } else {
+                let mut depth = 0usize;
+                let mut inside = true;
+                for i in (repeat.command_index + 1)..command_index {
+                    match ctx.command_kind(i) {
+                        Some(CommandKind::Repeat) => depth += 1,
+                        Some(CommandKind::EndRepeat) => {
+                            if depth == 0 {
+                                inside = false;
+                                break;
+                            }
+                            depth -= 1;
                         }
-                        depth -= 1;
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
-            let inside = match matching_end {
-                Some(end) => command_index >= repeat.command_index && command_index <= end,
-                None => command_index >= repeat.command_index,
+                inside
             };
             if inside {
                 break;
@@ -460,7 +471,7 @@ mod tests {
     use crate::host::{PlatformHost, PlaybackHost};
     use crate::settings::Settings;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     struct Stub {
@@ -506,6 +517,36 @@ mod tests {
 
     fn cmd(kind: CommandKind) -> SharedCommand {
         Arc::new(Mutex::new(Stub { kind }))
+    }
+
+    /// Stub whose `kind()` counts probes — pins how far a flow scan
+    /// walks (each probe locks the command in production).
+    struct CountingStub {
+        kind: CommandKind,
+        probes: Arc<AtomicUsize>,
+    }
+
+    impl MacroCommand for CountingStub {
+        fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
+            None
+        }
+        fn command_name(&self) -> &'static str {
+            "STUB"
+        }
+        fn to_line(&self) -> String {
+            "STUB".to_string()
+        }
+        fn kind(&self) -> CommandKind {
+            self.probes.fetch_add(1, Ordering::Relaxed);
+            self.kind
+        }
+    }
+
+    fn counting_cmd(kind: CommandKind, probes: &Arc<AtomicUsize>) -> SharedCommand {
+        Arc::new(Mutex::new(CountingStub {
+            kind,
+            probes: probes.clone(),
+        }))
     }
 
     fn ctx<'a>(
@@ -757,6 +798,76 @@ mod tests {
         assert_eq!(c.process(&mut cx), Some(1));
         assert_eq!(repeaters.len(), 1);
         assert_eq!(repeaters[0].command_index, 0);
+    }
+
+    #[test]
+    fn goto_repeat_boundary_scan_stops_at_target() {
+        // The boundary scan must not walk past the GOTO target: a
+        // target before the REPEAT needs no scan, and a target just
+        // inside it must not probe the rest of the body up to the
+        // ENDREPEAT (each probe locks a command; a tight GOTO loop
+        // over a large body paid that per jump).
+        let host = MockHost;
+        let settings = Settings::default();
+
+        // LABEL top@0, REPEAT@1, 64 body rows, ENDREPEAT, GOTO@67:
+        // jumping back above the loop pops it without probing the body.
+        let probes = Arc::new(AtomicUsize::new(0));
+        let mut commands = vec![cmd(CommandKind::Label), cmd(CommandKind::Repeat)];
+        commands.extend((0..64).map(|_| counting_cmd(CommandKind::Other, &probes)));
+        commands.push(cmd(CommandKind::EndRepeat));
+        commands.push(cmd(CommandKind::Other));
+        let labels = HashMap::from([("top".to_string(), 0usize)]);
+        let mut repeaters = vec![RepeatState::new(1, 3)];
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
+        let mut c = GotoCommand {
+            label_name: "top".into(),
+        };
+        let mut cx = ctx(
+            67,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(c.process(&mut cx), Some(0));
+        assert!(repeaters.is_empty());
+        assert_eq!(probes.load(Ordering::Relaxed), 0);
+
+        // REPEAT@0, LABEL in@1, 64 body rows, ENDREPEAT, GOTO@67:
+        // jumping to just inside the loop keeps the repeater, again
+        // without probing the body past the target.
+        let probes = Arc::new(AtomicUsize::new(0));
+        let mut commands = vec![cmd(CommandKind::Repeat), cmd(CommandKind::Label)];
+        commands.extend((0..64).map(|_| counting_cmd(CommandKind::Other, &probes)));
+        commands.push(cmd(CommandKind::EndRepeat));
+        commands.push(cmd(CommandKind::Other));
+        let labels = HashMap::from([("in".to_string(), 1usize)]);
+        let mut repeaters = vec![RepeatState::new(0, 3)];
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
+        let mut c = GotoCommand {
+            label_name: "in".into(),
+        };
+        let mut cx = ctx(
+            67,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(c.process(&mut cx), Some(1));
+        assert_eq!(repeaters.len(), 1);
+        assert_eq!(probes.load(Ordering::Relaxed), 0);
     }
 
     #[test]
