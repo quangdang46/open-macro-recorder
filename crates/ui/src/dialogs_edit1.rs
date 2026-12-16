@@ -1337,13 +1337,19 @@ impl WaitForUserDraft {
 
     /// `SaveCommand`: timeout and `WaitForAnything` always write;
     /// `Key`/`Modifiers` only in hotkey mode (the engine accessor repeats
-    /// the guard).
+    /// the guard). Hotkey mode with an empty chord (Backspace/Delete in
+    /// the capture control clears it to vk 0) rejects: playback cannot
+    /// register vk 0 and silently skips the wait entirely, so saving it
+    /// would store a command that does nothing while looking armed.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         if !matches!(
             cmd.edit_dialog_fields(),
             Some(EditDialogFields::WaitForUser(_))
         ) {
             return Err(DialogReject::WrongCommand);
+        }
+        if self.wait_index != 0 && self.hotkey_vk <= 0 {
+            return Err(DialogReject::Message("Enter a hotkey please"));
         }
         let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
         let fields = WaitForUserDialogFields {
@@ -2459,6 +2465,29 @@ mod tests {
         assert!(!cmd.wait_for_anything);
         assert_eq!(cmd.key, 66);
         assert_eq!(cmd.modifiers.0, 6);
+    }
+
+    #[test]
+    fn wait_user_hotkey_mode_rejects_empty_chord() {
+        // Clearing the capture control (Backspace/Delete) leaves
+        // vk 0; saving hotkey mode with it stored a resume key
+        // playback can never register, so the wait silently
+        // skipped. Reject and leave the command untouched.
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false;
+        cmd.key = 65;
+        let mut draft = WaitForUserDraft::load(&cmd).unwrap();
+        draft.hotkey_vk = 0;
+        assert!(draft.apply(&mut cmd).is_err());
+        assert_eq!(cmd.key, 65);
+        assert!(!cmd.wait_for_anything);
+
+        // "Any activity" mode does not need a chord: the cleared
+        // control must not wedge OK there.
+        draft.wait_index = 0;
+        draft.apply(&mut cmd).unwrap();
+        assert!(cmd.wait_for_anything);
+        assert_eq!(cmd.key, 65);
     }
 
     // ----- non-editable -----
