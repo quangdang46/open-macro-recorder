@@ -21256,16 +21256,37 @@ pub fn find_pixel(
 /// thousands of needle pixels before failing, so a 200x200 needle on
 /// a 1080p solid background takes billions of comparisons and the
 /// per-row stop check cannot interrupt it for minutes. This port
-/// first tests one PROBE pixel — the needle pixel whose colour is
+/// first tests a small set of PROBE pixels and only runs the full
+/// comparison where every probe matches within tolerance: the pixel
 /// farthest (Chebyshev, the tolerance metric) from the needle's
-/// first pixel — and only runs the full comparison where the probe
-/// matches within tolerance. The probe is a necessary condition for
-/// a full match, positions are still visited in scan order, and the
-/// full comparison is unchanged, so the result (including which
-/// match is first) is identical; only the wasted work is gone. A
-/// haystack adversarially tiled with near-matches can still force
-/// full comparisons at many positions, so the stop flag is also
-/// polled every 1024 positions instead of only per row.
+/// first pixel, the per-channel min/max extreme pixels, then greedy
+/// maximin-colour pixels until every needle colour is within
+/// tolerance of a probe colour (capped at 16 probes). One probe was
+/// not enough: a near-uniform needle whose first pixel is a
+/// mid-tone, whose farthest pixel is white, and whose only
+/// out-of-tolerance pixels against a white screen sit in its last
+/// row passes that single probe at every position and still scans
+/// almost the whole needle each time (measured: 160x160 needle on a
+/// 640x480 solid screen, ~4x10^9 pixel comparisons, ~30s in a
+/// release build). The channel extremes reject any solid haystack
+/// that cannot match in at most a few comparisons per position —
+/// a solid colour matches iff it is within tolerance of every
+/// channel extreme — and the maximin probes cover the needle's
+/// colour space at tolerance resolution for near-solid screens.
+/// For large needles over many positions the full comparison also
+/// visits pixels most-deviant-from-the-needle-mean first (counting
+/// sort by deviation bucket), so a mismatch on an atypical pixel
+/// fails before the uniform bulk is scanned. Every probe is a
+/// necessary condition for a full match, positions are still
+/// visited in scan order, and the full comparison still checks
+/// every needle pixel (in permuted order), so the result —
+/// including which match is first — is identical; only the wasted
+/// work is gone. A haystack adversarially tiled to match every
+/// probe and every atypical pixel while failing on a typical pixel
+/// can still force long comparisons at many positions, so the stop
+/// flag is polled every 1024 positions and every 16384 pixel
+/// comparisons inside a comparison, bounding abort latency even
+/// then.
 pub fn search_bitmap(
     needle: &impl Rgb24Data,
     haystack: &impl Rgb24Data,
@@ -21332,27 +21353,145 @@ fn search_bitmap_masked(
     let tol = similarity.wrapping_add(1);
     let (sw_u, bw_u) = (sw as usize, bw as usize);
 
-    // Probe pixel: farthest colour from the needle's first pixel
-    // (see the doc comment). `(px, py)` is its needle offset and
-    // `probe` its RGB. A uniform needle probes its first pixel,
-    // which is still a valid necessary condition.
-    let (mut probe_x, mut probe_y, mut probe_dist) = (0usize, 0usize, -1i32);
-    for j in 0..sh as usize {
+    let sh_u = sh as usize;
+    let area = sw_u * sh_u;
+    let positions = (bw - sw + 1) as usize * (bh - sh + 1) as usize;
+
+    // Probe set (see the doc comment on `search_bitmap`). One pass
+    // collects the pixel farthest from the first pixel, the
+    // per-channel min/max extremes and the channel sums (the mean
+    // drives the comparison order below). Probes are stored as
+    // (haystack byte delta from the candidate top-left, RGB) and
+    // deduplicated by needle position.
+    let mut farthest = (0usize, 0usize, -1i32);
+    let mut extreme = [(0usize, 0usize); 6]; // min R, max R, min G, max G, min B, max B
+    let mut extreme_val = [u8::MAX, 0, u8::MAX, 0, u8::MAX, 0];
+    let mut sums = [0i64; 3];
+    for j in 0..sh_u {
         for i in 0..sw_u {
             let o = (j * sw_u + i) * 3;
-            let dist = (small[o] as i32 - small[0] as i32)
+            let px = [small[o], small[o + 1], small[o + 2]];
+            for c in 0..3 {
+                sums[c] += px[c] as i64;
+                if px[c] < extreme_val[2 * c] {
+                    extreme_val[2 * c] = px[c];
+                    extreme[2 * c] = (i, j);
+                }
+                if px[c] > extreme_val[2 * c + 1] {
+                    extreme_val[2 * c + 1] = px[c];
+                    extreme[2 * c + 1] = (i, j);
+                }
+            }
+            let dist = (px[0] as i32 - small[0] as i32)
                 .abs()
-                .max((small[o + 1] as i32 - small[1] as i32).abs())
-                .max((small[o + 2] as i32 - small[2] as i32).abs());
-            if dist > probe_dist {
-                probe_dist = dist;
-                probe_x = i;
-                probe_y = j;
+                .max((px[1] as i32 - small[1] as i32).abs())
+                .max((px[2] as i32 - small[2] as i32).abs());
+            if dist > farthest.2 {
+                farthest = (i, j, dist);
             }
         }
     }
-    let probe_o = (probe_y * sw_u + probe_x) * 3;
-    let probe = [small[probe_o], small[probe_o + 1], small[probe_o + 2]];
+    let mut probe_pos: Vec<(usize, usize)> = Vec::new();
+    let mut probes: Vec<(usize, [u8; 3])> = Vec::new();
+    let mut add_probe = |x: usize,
+                         y: usize,
+                         probe_pos: &mut Vec<(usize, usize)>,
+                         probes: &mut Vec<(usize, [u8; 3])>| {
+        if !probe_pos.contains(&(x, y)) {
+            probe_pos.push((x, y));
+            let o = (y * sw_u + x) * 3;
+            probes.push(((y * bw_u + x) * 3, [small[o], small[o + 1], small[o + 2]]));
+        }
+    };
+    add_probe(farthest.0, farthest.1, &mut probe_pos, &mut probes);
+    for (x, y) in extreme {
+        add_probe(x, y, &mut probe_pos, &mut probes);
+    }
+    add_probe(0, 0, &mut probe_pos, &mut probes);
+    // Greedy maximin-colour probes: repeatedly add the needle pixel
+    // whose colour is farthest (Chebyshev) from every probe colour
+    // so far, until every needle colour is within tolerance of a
+    // probe colour. The cap keeps probe selection at a handful of
+    // needle scans; a huge needle gets only the initial set (its
+    // candidate positions are few on a screen-sized haystack).
+    let max_probes = if area > 500_000 { probes.len() } else { 16 };
+    while probes.len() < max_probes {
+        let mut best = (0usize, 0usize, 0i32);
+        for j in 0..sh_u {
+            for i in 0..sw_u {
+                let o = (j * sw_u + i) * 3;
+                let mut min_dist = i32::MAX;
+                for (_, probe) in &probes {
+                    let dist = (small[o] as i32 - probe[0] as i32)
+                        .abs()
+                        .max((small[o + 1] as i32 - probe[1] as i32).abs())
+                        .max((small[o + 2] as i32 - probe[2] as i32).abs());
+                    min_dist = min_dist.min(dist);
+                    if min_dist <= best.2 {
+                        break;
+                    }
+                }
+                if min_dist > best.2 {
+                    best = (i, j, min_dist);
+                }
+            }
+        }
+        // Covered at tolerance resolution (or exactly, when tol < 0
+        // and no pixel can ever match): more probes cannot reject
+        // a position the current set lets through on colour alone.
+        if best.2 <= tol || best.2 == 0 {
+            break;
+        }
+        add_probe(best.0, best.1, &mut probe_pos, &mut probes);
+    }
+
+    // Comparison order for large searches: needle pixels sorted by
+    // descending Chebyshev deviation from the needle mean colour
+    // (counting sort, 256 buckets, stable within a bucket), stored
+    // as (needle byte offset, haystack byte delta). Checking
+    // atypical pixels first fails a near-match on its distinctive
+    // pixels instead of after scanning the uniform bulk. Small
+    // searches keep the plain row-major comparison — building the
+    // order would cost more than it can save there.
+    let max_hay_delta = ((sh_u - 1) * bw_u + (sw_u - 1)) * 3;
+    let order: Option<Vec<[u32; 2]>> = if area >= 4096
+        && positions >= 4096
+        && area <= u32::MAX as usize / 3
+        && max_hay_delta <= u32::MAX as usize
+    {
+        let mean = [
+            (sums[0] / area as i64) as i32,
+            (sums[1] / area as i64) as i32,
+            (sums[2] / area as i64) as i32,
+        ];
+        let deviation = |o: usize| -> usize {
+            (small[o] as i32 - mean[0])
+                .abs()
+                .max((small[o + 1] as i32 - mean[1]).abs())
+                .max((small[o + 2] as i32 - mean[2]).abs()) as usize
+        };
+        let mut cursor = [0usize; 256];
+        for p in 0..area {
+            cursor[deviation(p * 3)] += 1;
+        }
+        // Bucket start offsets, highest deviation first.
+        let mut start = 0usize;
+        for bucket in cursor.iter_mut().rev() {
+            let count = *bucket;
+            *bucket = start;
+            start += count;
+        }
+        let mut order = vec![[0u32; 2]; area];
+        for p in 0..area {
+            let bucket = deviation(p * 3);
+            let (i, j) = (p % sw_u, p / sw_u);
+            order[cursor[bucket]] = [(p * 3) as u32, ((j * bw_u + i) * 3) as u32];
+            cursor[bucket] += 1;
+        }
+        Some(order)
+    } else {
+        None
+    };
 
     let mut positions_since_stop_check = 0u32;
     for y in 0..=(bh - sh) {
@@ -21369,26 +21508,60 @@ fn search_bitmap_masked(
                     return None;
                 }
             }
-            // Probe first: one comparison rejects almost every
-            // position on a uniform background.
-            let p_base = ((y as usize + probe_y) * bw_u + x as usize + probe_x) * 3;
-            if (probe[0] as i32 - big[p_base] as i32).abs() > tol
-                || (probe[1] as i32 - big[p_base + 1] as i32).abs() > tol
-                || (probe[2] as i32 - big[p_base + 2] as i32).abs() > tol
-            {
+            let base = (y as usize * bw_u + x as usize) * 3;
+            // Probes first: a few comparisons reject almost every
+            // position on a uniform or near-uniform background.
+            let mut probes_pass = true;
+            for (delta, probe) in &probes {
+                let p_base = base + delta;
+                if (probe[0] as i32 - big[p_base] as i32).abs() > tol
+                    || (probe[1] as i32 - big[p_base + 1] as i32).abs() > tol
+                    || (probe[2] as i32 - big[p_base + 2] as i32).abs() > tol
+                {
+                    probes_pass = false;
+                    break;
+                }
+            }
+            if !probes_pass {
                 continue;
             }
             let mut match_found = true;
-            'rows: for j in 0..sh as usize {
-                let s_base = j * sw_u * 3;
-                let b_base = ((y as usize + j) * bw_u + x as usize) * 3;
-                for i in (0..sw_u * 3).step_by(3) {
-                    let dr = (small[s_base + i] as i32 - big[b_base + i] as i32).abs();
-                    let dg = (small[s_base + i + 1] as i32 - big[b_base + i + 1] as i32).abs();
-                    let db = (small[s_base + i + 2] as i32 - big[b_base + i + 2] as i32).abs();
-                    if dr > tol || dg > tol || db > tol {
+            if let Some(order) = &order {
+                for (n, [s_off, b_delta]) in order.iter().enumerate() {
+                    // Bound abort latency inside one long comparison
+                    // (adversarial near-match tiling), not just
+                    // between positions.
+                    if n & 0x3FFF == 0x3FFF && playback.is_some_and(|p| p.is_stopped()) {
+                        return None;
+                    }
+                    let (s, b) = (*s_off as usize, base + *b_delta as usize);
+                    if (small[s] as i32 - big[b] as i32).abs() > tol
+                        || (small[s + 1] as i32 - big[b + 1] as i32).abs() > tol
+                        || (small[s + 2] as i32 - big[b + 2] as i32).abs() > tol
+                    {
                         match_found = false;
-                        break 'rows;
+                        break;
+                    }
+                }
+            } else {
+                // Poll the stop flag roughly every 16384 pixel
+                // comparisons, as in the ordered path.
+                let poll_every_rows = (16384 / sw_u).max(1);
+                'rows: for j in 0..sh_u {
+                    if j > 0 && j % poll_every_rows == 0 && playback.is_some_and(|p| p.is_stopped())
+                    {
+                        return None;
+                    }
+                    let s_base = j * sw_u * 3;
+                    let b_base = base + j * bw_u * 3;
+                    for i in (0..sw_u * 3).step_by(3) {
+                        let dr = (small[s_base + i] as i32 - big[b_base + i] as i32).abs();
+                        let dg = (small[s_base + i + 1] as i32 - big[b_base + i + 1] as i32).abs();
+                        let db = (small[s_base + i + 2] as i32 - big[b_base + i + 2] as i32).abs();
+                        if dr > tol || dg > tol || db > tol {
+                            match_found = false;
+                            break 'rows;
+                        }
                     }
                 }
             }
@@ -21413,7 +21586,6 @@ fn search_bitmap_masked(
     }
     None
 }
-
 /// Port of `ScreenCapture.CaptureWithCursorPark`: when the cursor is inside
 /// `region` it is parked out of the way (left edge -100, or right edge +100
 /// when that would go off-screen; vertically it stays at `region.top` unless
@@ -21898,6 +22070,201 @@ mod tests {
             search_bitmap(&needle, &hay, 50, None),
             Some(Rect::new(1, 0, 4, 1))
         );
+    }
+
+    #[test]
+    fn search_bitmap_adversarial_near_uniform_background() {
+        // Regression for the near-match tiling cost: a near-uniform
+        // needle (254 grey, one white pixel early, only its last row
+        // 253) over a solid white screen at similarity 0 (tol 1).
+        // The old single probe was the white pixel — it passes at
+        // every position, 254 passes too, and only the last row
+        // fails, so every one of the ~154k positions scanned almost
+        // the whole 160x160 needle (~4x10^9 pixel comparisons, ~30s
+        // in a release build, minutes in debug). The per-channel
+        // extreme probes (253) reject every position immediately.
+        // The generous bound only trips if the quadratic scan
+        // returns; the fixed search finishes in milliseconds.
+        let mut needle = img(160, 160, vec![254; 160 * 160 * 3]);
+        needle.rgb24[3] = 255;
+        needle.rgb24[4] = 255;
+        needle.rgb24[5] = 255;
+        for i in 0..160 {
+            let o = (159 * 160 + i) * 3;
+            needle.rgb24[o] = 253;
+            needle.rgb24[o + 1] = 253;
+            needle.rgb24[o + 2] = 253;
+        }
+        let hay = img(640, 480, vec![255; 640 * 480 * 3]);
+        let started = std::time::Instant::now();
+        assert_eq!(search_bitmap(&needle, &hay, 0, None), None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "near-uniform adversarial search regressed: {:?}",
+            started.elapsed()
+        );
+        // Same needle, screen within tolerance of every pixel
+        // (254: diffs 0/1/1) — the first position matches, probes
+        // and comparison order must not skip it.
+        let hay = img(640, 480, vec![254; 640 * 480 * 3]);
+        assert_eq!(
+            search_bitmap(&needle, &hay, 0, None),
+            Some(Rect::new(0, 0, 160, 160))
+        );
+    }
+
+    #[test]
+    fn search_bitmap_near_match_tiling_finds_true_copy() {
+        // Haystack tiled with near-copies of the needle, each
+        // corrupted in its last pixel, plus one exact copy: the
+        // corrupted tiles must be rejected and the exact copy found
+        // in scan order; with no exact copy there is no match.
+        let (sw, sh) = (64i32, 64i32);
+        let mut needle = img(sw, sh, vec![0; (sw * sh * 3) as usize]);
+        for y in 0..sh {
+            for x in 0..sw {
+                for c in 0..3 {
+                    let v = ((x as u32).wrapping_mul(2654435761)
+                        ^ (y as u32).wrapping_mul(40503)
+                        ^ (c as u32).wrapping_mul(97))
+                        >> 13;
+                    needle.rgb24[((y * sw + x) * 3 + c) as usize] = (v % 200) as u8;
+                }
+            }
+        }
+        let (bw, bh) = (256i32, 192i32);
+        let mut hay = img(bw, bh, vec![0; (bw * bh * 3) as usize]);
+        for ty in 0..bh / sh {
+            for tx in 0..bw / sw {
+                for y in 0..sh {
+                    for x in 0..sw {
+                        for c in 0..3 {
+                            hay.rgb24[(((ty * sh + y) * bw + tx * sw + x) * 3 + c) as usize] =
+                                needle.rgb24[((y * sw + x) * 3 + c) as usize];
+                        }
+                    }
+                }
+                // Corrupt each tile's last pixel well past tol 1.
+                let o = (((ty * sh + sh - 1) * bw + tx * sw + sw - 1) * 3) as usize;
+                hay.rgb24[o] = hay.rgb24[o].wrapping_add(100);
+            }
+        }
+        assert_eq!(search_bitmap(&needle, &hay, 0, None), None);
+        // Restore one tile exactly (at (128, 64)); earlier corrupted
+        // tiles in scan order must not shadow it.
+        let o = (((64 + sh - 1) * bw + 128 + sw - 1) * 3) as usize;
+        hay.rgb24[o] = needle.rgb24[((sh * sw - 1) * 3) as usize];
+        assert_eq!(
+            search_bitmap(&needle, &hay, 0, None),
+            Some(Rect::new(128, 64, 192, 128))
+        );
+    }
+
+    #[test]
+    fn search_bitmap_matches_naive_scan_on_random_images() {
+        // Equivalence: probes + permuted comparison order must
+        // return exactly what the naive row-major scan returns,
+        // including which match is first. Needle/haystack sizes
+        // cross the large-search threshold so the ordered path is
+        // exercised; colours come from a small near-tolerance
+        // palette so near-matches are common.
+        fn naive(needle: &Rgb24Image, hay: &Rgb24Image, similarity: i32) -> Option<Rect> {
+            let tol = similarity + 1;
+            for y in 0..=(hay.height - needle.height) {
+                for x in 0..=(hay.width - needle.width) {
+                    let mut ok = true;
+                    'rows: for j in 0..needle.height {
+                        for i in 0..needle.width {
+                            for c in 0..3 {
+                                let s = needle.rgb24[((j * needle.width + i) * 3 + c) as usize];
+                                let b = hay.rgb24[(((y + j) * hay.width + x + i) * 3 + c) as usize];
+                                if (s as i32 - b as i32).abs() > tol {
+                                    ok = false;
+                                    break 'rows;
+                                }
+                            }
+                        }
+                    }
+                    if ok {
+                        return Some(Rect::new(x, y, x + needle.width, y + needle.height));
+                    }
+                }
+            }
+            None
+        }
+        let palette = [100u8, 101, 102, 103, 150, 200];
+        for seed in 0..24u64 {
+            let mut state = seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(1);
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let (sw, sh, bw, bh) = (70i32, 65i32, 140i32, 130i32);
+            let mut needle = img(sw, sh, vec![0; (sw * sh * 3) as usize]);
+            for v in needle.rgb24.iter_mut() {
+                *v = palette[(next() % palette.len() as u64) as usize];
+            }
+            let mut hay = img(bw, bh, vec![0; (bw * bh * 3) as usize]);
+            for v in hay.rgb24.iter_mut() {
+                *v = palette[(next() % palette.len() as u64) as usize];
+            }
+            if seed % 2 == 0 {
+                // Plant an exact copy, then corrupt a few haystack
+                // pixels (possibly inside it).
+                let (px, py) = ((next() % 60) as i32, (next() % 55) as i32);
+                for j in 0..sh {
+                    for i in 0..sw {
+                        for c in 0..3 {
+                            hay.rgb24[(((py + j) * bw + px + i) * 3 + c) as usize] =
+                                needle.rgb24[((j * sw + i) * 3 + c) as usize];
+                        }
+                    }
+                }
+                for _ in 0..8 {
+                    let o = (next() % hay.rgb24.len() as u64) as usize;
+                    hay.rgb24[o] = palette[(next() % palette.len() as u64) as usize];
+                }
+            }
+            let similarity = [0, 1, 2, 50][(seed % 4) as usize];
+            assert_eq!(
+                search_bitmap(&needle, &hay, similarity, None),
+                naive(&needle, &hay, similarity),
+                "seed {seed} similarity {similarity}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_bitmap_stop_flag_aborts_inside_long_comparison() {
+        // A single candidate position whose comparison runs long:
+        // the stop flag flipping mid-comparison must abort the
+        // search instead of waiting for the next position/row
+        // check. The stub reports stopped from its second poll on
+        // (the first is the per-row check).
+        struct StopAfterFirstPoll(std::sync::atomic::AtomicUsize);
+        impl crate::host::PlaybackHost for StopAfterFirstPoll {
+            fn is_stopped(&self) -> bool {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1
+            }
+            fn pause_playback(&mut self) {}
+            fn resume_playback(&mut self) {}
+            fn stop_playback(&mut self) {}
+            fn pause_play_wait_for_user(&mut self) {}
+            fn resume_play_wait_for_user(&mut self) {}
+        }
+        // 200x200 needle, haystack barely larger so the ordered
+        // comparison path runs (>= 4096 positions) and the exact
+        // match sits at the first position.
+        let needle = img(200, 200, vec![120; 200 * 200 * 3]);
+        let hay = img(264, 264, vec![120; 264 * 264 * 3]);
+        assert_eq!(
+            search_bitmap(&needle, &hay, 0, None),
+            Some(Rect::new(0, 0, 200, 200))
+        );
+        let host = StopAfterFirstPoll(std::sync::atomic::AtomicUsize::new(0));
+        assert_eq!(search_bitmap(&needle, &hay, 0, Some(&host)), None);
     }
 
     #[test]
