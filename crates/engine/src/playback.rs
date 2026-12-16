@@ -501,6 +501,18 @@ struct Shared {
     /// pay it again before the next screen command. Reset by
     /// `start_inner` alongside the counters.
     first_screen_pause_done: AtomicBool,
+    /// The `StopPlayback` input/cursor cleanup already ran for this
+    /// run. `stop()` runs it immediately (abort must release the
+    /// block/modifiers/held input NOW, not at the worker's next
+    /// boundary) and `finish_tail()` runs it again when the worker
+    /// finally exits — the second pass must not restore the cursor
+    /// again (the user has taken control back during a long
+    /// in-flight command), re-release the fixed modifiers (they may
+    /// be physically held by then) or re-release the input block
+    /// (another engine may have taken it). Only the held-input
+    /// drain repeats, for inputs the in-flight command injected
+    /// after the first pass. Reset by `start_inner` per run.
+    input_cleanup_done: AtomicBool,
     last_cmd_played: AtomicIsize,
     dont_restore_mouse_position: AtomicBool,
 
@@ -687,7 +699,15 @@ impl Shared {
     /// while a mouse button is still held (stop/finish mid-drag)
     /// warps the drag to the restore point, so the button release
     /// drops/selects there instead of where the drag actually is.
+    ///
+    /// Single-shot per run (see `input_cleanup_done`): whichever of
+    /// stop/finish/interrupt lands first does the full pass; later
+    /// passes only drain held input injected after it.
     fn cleanup_input_and_cursor(&self) {
+        if self.input_cleanup_done.swap(true, Ordering::SeqCst) {
+            self.release_held_input();
+            return;
+        }
         let dont_restore = self
             .settings_lock()
             .dont_restore_mouse_position_after_playback
@@ -881,6 +901,7 @@ impl Shared {
             this.count_playbacks.store(0, Ordering::SeqCst);
             this.first_screen_pause_done
                 .store(false, Ordering::SeqCst);
+            this.input_cleanup_done.store(false, Ordering::SeqCst);
             this.is_paused.store(false, Ordering::SeqCst);
             this.is_stopped.store(false, Ordering::SeqCst);
             this.finished.store(false, Ordering::SeqCst);
@@ -1502,7 +1523,8 @@ impl Shared {
         // `ProcessCommandChain` ends with `StopPlayback()` on NORMAL
         // completion too — cursor restore, modifier KeyUps and
         // BlockInput(false) are not abort-only. (On the abort path
-        // `stop()` already ran them; repeating is idempotent.)
+        // `stop()` already ran them; the single-shot guard makes
+        // this pass drain only held input injected since.)
         self.cleanup_input_and_cursor();
         // The run is over: let the machine idle-sleep/lock again.
         // Released BEFORE the `Finished` emit below so a restart
@@ -2263,6 +2285,7 @@ impl PlaybackEngine {
             curr_cmd_number: AtomicUsize::new(0),
             count_playbacks: AtomicI64::new(0),
             first_screen_pause_done: AtomicBool::new(false),
+            input_cleanup_done: AtomicBool::new(false),
             last_cmd_played: AtomicIsize::new(0),
             dont_restore_mouse_position: AtomicBool::new(false),
             orig_mouse_pos: Mutex::new(None),
@@ -3586,6 +3609,61 @@ mod tests {
                 "send_key:161:KeyUp",
                 "send_key:164:KeyUp"
             ]
+        );
+    }
+
+    #[test]
+    fn double_stop_and_finish_cleanup_input_once() {
+        // Abort runs the StopPlayback cleanup immediately, then the
+        // worker's `finish_tail` ran it AGAIN: a second cursor
+        // restore (yanking the cursor back after the user had
+        // already taken control during a long in-flight command),
+        // a second round of fixed modifier KeyUps (releasing
+        // modifiers the user was physically holding by then) and a
+        // second `block_input(false)`. A repeated `stop()` was
+        // already dropped by the `is_stopped` swap; the
+        // stop→finish pair must be single-shot too.
+        let mut s = settings();
+        s.block_input_on_playback = true;
+        let f = fixture(s, vec![delay(60000), kb(65)]);
+        f.host.set_cursor((100, 200));
+        f.engine.start();
+        std::thread::sleep(Duration::from_millis(120));
+        f.engine.stop();
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        assert_eq!(finished_events(&f.events).len(), 1);
+        assert_eq!(
+            f.host
+                .calls("")
+                .iter()
+                .filter(|c| *c == "set_cursor_pos:100:200")
+                .count(),
+            1,
+            "cursor restored more than once: {:?}",
+            f.host.calls("set_cursor_pos:")
+        );
+        for vk in [162, 161, 164] {
+            assert_eq!(
+                f.host
+                    .calls("")
+                    .iter()
+                    .filter(|c| *c == &format!("send_key:{vk}:KeyUp"))
+                    .count(),
+                1,
+                "modifier {vk} released more than once: {:?}",
+                send_keys(&f.host)
+            );
+        }
+        assert_eq!(
+            f.host
+                .calls("")
+                .iter()
+                .filter(|c| *c == "block_input:false")
+                .count(),
+            1,
+            "input block released more than once: {:?}",
+            f.host.calls("block_input:")
         );
     }
 
