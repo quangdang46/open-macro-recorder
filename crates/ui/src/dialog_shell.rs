@@ -7749,6 +7749,22 @@ mod tests {
         );
     }
 
+    /// Re-entering the already-open menu title with the mouse must
+    /// not fire `index-changed` — MainWindow's handler resets the
+    /// keyboard selection and closes open submenus, so an unguarded
+    /// hover switch collapsed Insert > submenu (and cleared the
+    /// highlight) whenever the pointer crossed back over the open
+    /// title. Only hovering a DIFFERENT title switches menus.
+    #[test]
+    fn menu_title_rehover_does_not_reset_open_menu() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let strip = std::fs::read_to_string(ui.join("menu_strip.slint")).unwrap();
+        assert!(
+            strip.contains("if (root.open-index >= 0 && root.open-index != i) {"),
+            "title hover must only switch when a different menu is open"
+        );
+    }
+
     #[test]
     fn right_click_context_menu_and_any_button_focus_parity() {
         let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");

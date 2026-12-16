@@ -1297,13 +1297,17 @@ export component MenuStrip inherits Rectangle {
                 // instead of a stale `sel-top`. With a dropdown open
                 // `index-changed` resets `sel-top` anyway (the open
                 // title is lit via `open-index`), so only the
-                // menu-bar level needs the write.
+                // menu-bar level needs the write. Re-entering the
+                // ALREADY-open title must not switch: `index-changed`
+                // resets the keyboard selection and closes open
+                // submenus, so crossing back over the open title
+                // collapsed Insert > submenu and cleared the highlight.
                 changed has-hover => {
                     if (ta.has-hover) {
                         if (root.menu-kb && root.open-index < 0) {
                             root.sel-top = i;
                         }
-                        if (root.open-index >= 0) {
+                        if (root.open-index >= 0 && root.open-index != i) {
                             root.open-index = i;
                             root.open-x = btn.x;
                             root.index-changed(i);
