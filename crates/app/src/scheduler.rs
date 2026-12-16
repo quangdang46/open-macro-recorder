@@ -2297,7 +2297,7 @@ mod tests {
 
         /// `Rec` simulates a successful spawn: report `Some(true)` so
         /// status-gated backends (schtasks/crontab) take the `Applied`
-        /// path. Status-less/failed runners are [`StatusRec`].
+        /// path. Status-less/failed runners are `StatusRec`.
         fn try_run_argv(&self, program: &str, args: &[String]) -> Option<bool> {
             self.run_argv(program, args);
             Some(true)
@@ -2307,6 +2307,7 @@ mod tests {
     /// Runner that records calls like [`Rec`] AND reports a scripted
     /// exit status from [`CommandRunner::try_run_argv`] — the b2q
     /// schtasks / APP-3 crontab failure-channel tests.
+    #[cfg(any(windows, target_os = "linux"))]
     #[derive(Clone, Default)]
     struct StatusRec {
         rec: Rec,
@@ -2315,12 +2316,14 @@ mod tests {
         status: Option<bool>,
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     impl StatusRec {
         fn calls(&self) -> Vec<(String, String)> {
             self.rec.calls()
         }
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     impl CommandRunner for StatusRec {
         fn run(&self, program: &str, args: &str) {
             self.rec.run(program, args);

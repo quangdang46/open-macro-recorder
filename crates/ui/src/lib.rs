@@ -2,19 +2,15 @@
 // `SLINT_INCLUDE_GENERATED` once per `compile()` call and only the last one
 // wins, so with several `.slint` entry points it would silently drop the
 // others. Include each generated file explicitly instead.
-// (That note now applies inside each generated-only crate; see
-// crates/ui-main-widgets/src/lib.rs for the name-collision wrappers.)
+// (That note now applies inside each generated-only crate.)
 
 // All Slint-generated code lives in generated-only crates (BUILD-1
 // split): main window group in openrecorder-ui-main-widgets, Edit*Form
 // dialogs in openrecorder-ui-edit-widgets + -edit34-widgets, misc
 // dialogs + launcher in
 // openrecorder-ui-misc-widgets. Re-exported here so `crate::MainWindow`,
-// `crate::palette_widget`, `crate::EditMouseForm`, `crate::WelcomeForm`
-// etc. resolve as they did when the generated files were include!d at
-// this crate root. The name-collision module wrappers
-// (palette_widget/menus_widget/command_list_widget/context_menu_widget)
-// live in openrecorder-ui-main-widgets; see its lib.rs.
+// `crate::EditMouseForm`, `crate::WelcomeForm` etc. resolve as they
+// did when the generated files were include!d at this crate root.
 pub use openrecorder_ui_edit34_widgets::*;
 pub use openrecorder_ui_edit_widgets::*;
 pub use openrecorder_ui_main_widgets::*;

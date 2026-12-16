@@ -14,7 +14,11 @@ fn main() {
     // edit1_keyboard.slint imports the HotkeyControl widget.
     println!("cargo:rerun-if-changed=../ui/src/hotkey_control.slint");
     println!("cargo:rerun-if-changed=../ui/ui/edit_dialog_base.slint");
-    slint_build::compile("../ui/ui/edit_dialog_base.slint").unwrap();
+    // edit_dialog_base.slint is not compiled standalone: its exported
+    // non-Window widgets only exist for .slint imports (every dialog
+    // entry below imports it), no Rust code uses the standalone
+    // generated module, and compiling it only produced slint-build
+    // "exported component doesn't inherit Window" warnings.
     println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit1_mouse.slint");
     slint_build::compile("../ui/ui/dialogs/edit1_mouse.slint").unwrap();
     println!("cargo:rerun-if-changed=../ui/ui/dialogs/edit1_keyboard.slint");

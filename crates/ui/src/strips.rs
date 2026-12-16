@@ -43,6 +43,7 @@ pub struct CaptionColors {
 }
 
 /// Win32 `COLORREF` (0x00BBGGRR) to an RGB triple.
+#[cfg(any(windows, test))]
 fn colorref_rgb(colorref: u32) -> [u8; 3] {
     [
         (colorref & 0xff) as u8,
@@ -57,6 +58,7 @@ impl CaptionColors {
     /// border for its bottom edge, highlight pair for
     /// caption-button hover (including close — high-contrast
     /// themes do not keep the red close hover).
+    #[cfg(any(windows, test))]
     fn from_sys_colors(
         active_caption: u32,
         caption_text: u32,
@@ -151,6 +153,7 @@ impl ClientColors {
     /// Map Win32 `COLORREF` system colours onto the client
     /// palette, in field order: button face/text, window
     /// background/text, highlight pair, gray text, window frame.
+    #[cfg(any(windows, test))]
     fn from_sys_colors(sys: [u32; 8]) -> Self {
         Self {
             face: colorref_rgb(sys[0]),
@@ -236,6 +239,7 @@ impl ChromeDarkState {
     /// `SettingChanged` watcher calls this when the desktop reports
     /// an appearance change, so a flip recolours the caption at
     /// once instead of up to `CHROME_DARK_REFRESH_INTERVAL` later.
+    #[cfg(any(target_os = "linux", test))]
     fn invalidate(&mut self) {
         self.last_check = None;
     }
