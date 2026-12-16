@@ -316,16 +316,33 @@ pub(crate) fn parse_updown_decimal(text: &str) -> Option<f64> {
     // (79228162514264337593543950335 ≈ 7.9e28) and WinForms keeps the
     // old Value; reject like other invalid text instead of letting
     // f64 infinity (or a finite-but-huge value) silently clamp to the
-    // field Maximum on commit.
-    const DECIMAL_MAX: f64 = 7.922_816_251_426_434e28;
-    let magnitude: f64 = t
-        .chars()
-        .filter(|&c| c != ',')
-        .collect::<String>()
-        .parse()
-        .ok()?;
+    // field Maximum on commit. The bound is checked on the digit
+    // string, not the f64: one f64 ulp at 7.9e28 is ~1.8e13, so an
+    // f64 comparison accepted MaxValue+1 (and far beyond) as equal
+    // to MaxValue. A long mantissa is fine either way — leading
+    // zeros, a zero fraction past MaxValue, or a tiny fraction with
+    // hundreds of digits never overflow by length alone.
+    const DECIMAL_MAX_DIGITS: &str = "79228162514264337593543950335";
+    let cleaned: String = t.chars().filter(|&c| c != ',').collect();
+    let (int_part, frac_part) = match cleaned.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (cleaned.as_str(), ""),
+    };
+    let int_digits = int_part.trim_start_matches('0');
+    let over_max = match int_digits.len().cmp(&DECIMAL_MAX_DIGITS.len()) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => {
+            int_digits > DECIMAL_MAX_DIGITS
+                || (int_digits == DECIMAL_MAX_DIGITS && frac_part.bytes().any(|b| b != b'0'))
+        }
+    };
+    if over_max {
+        return None;
+    }
+    let magnitude: f64 = cleaned.parse().ok()?;
     let v = if neg { -magnitude } else { magnitude };
-    (v.is_finite() && v.abs() <= DECIMAL_MAX).then_some(v)
+    v.is_finite().then_some(v)
 }
 
 /// the desktop UI NumericUpDown can never hold invalid text; the free-text
@@ -2138,6 +2155,63 @@ mod tests {
         let mut draft = MouseDraft::load(&cmd).unwrap();
         draft.x_text = "9".repeat(400);
         assert_eq!(draft.apply(&mut cmd), Err(DialogReject::InvalidNumber("X")));
+    }
+
+    #[test]
+    fn updown_negative_zero_and_long_mantissa_edges() {
+        // "-0" keeps its sign in the parsed value (like a signed
+        // zero decimal) but truncates/clamps to plain 0 — no field
+        // can store a negative zero, and "-0.5" truncates toward
+        // zero, not down to -1.
+        for text in ["-0", "0-", "-0.0", "-0.000"] {
+            let v = parse_updown_decimal(text).unwrap();
+            assert_eq!(v, 0.0, "input {text:?}");
+            assert!(v.is_sign_negative(), "input {text:?}");
+            assert_eq!(parse_clamped(text, -100, 100, "X"), Ok(0));
+        }
+        assert_eq!(parse_clamped("-0.5", -100, 100, "X"), Ok(0));
+        assert_eq!(parse_clamped("-1.5", -100, 100, "X"), Ok(-1));
+
+        // The decimal.MaxValue bound is exact, not f64-rounded:
+        // MaxValue+1 used to parse (same f64) and silently clamp
+        // to the field Maximum instead of rejecting.
+        assert!(parse_updown_decimal("79228162514264337593543950335").is_some());
+        assert_eq!(parse_updown_decimal("79228162514264337593543950336"), None);
+        assert_eq!(parse_updown_decimal("-79228162514264337593543950336"), None);
+        // Leading zeros / group separators don't change the bound,
+        // and a zero fraction of any length stays at MaxValue,
+        // while any nonzero fraction digit past it overflows.
+        assert!(parse_updown_decimal("00079228162514264337593543950335").is_some());
+        assert!(parse_updown_decimal(
+            "79,228,162,514,264,337,593,543,950,335.000000000000000000000000000000"
+        )
+        .is_some());
+        assert_eq!(
+            parse_updown_decimal("79228162514264337593543950335.000000000000000000000000000001"),
+            None
+        );
+
+        // Mantissas far past 50 digits: no panic, no overflow by
+        // length alone, and the truncated field value is exact.
+        assert_eq!(parse_clamped(&"0".repeat(200), -100, 100, "X"), Ok(0));
+        assert_eq!(
+            parse_clamped(&format!("-{}", "0".repeat(200)), -100, 100, "X"),
+            Ok(0)
+        );
+        assert_eq!(
+            parse_clamped(&format!("123.{}", "0".repeat(200)), -1000, 1000, "X"),
+            Ok(123)
+        );
+        assert_eq!(
+            parse_clamped(&format!("0.{}1", "0".repeat(200)), -100, 100, "X"),
+            Ok(0)
+        );
+        assert_eq!(
+            parse_clamped(&format!("-0.{}1", "0".repeat(200)), -100, 100, "X"),
+            Ok(0)
+        );
+        // A long integer mantissa past MaxValue still rejects.
+        assert_eq!(parse_updown_decimal(&"1".repeat(60)), None);
     }
 
     #[test]

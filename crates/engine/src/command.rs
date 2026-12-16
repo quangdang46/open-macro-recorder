@@ -1616,6 +1616,68 @@ mod tests {
     }
 
     #[test]
+    fn numeric_negative_zero_and_long_mantissa_edges() {
+        // "-0" is a signed zero: the sign survives the parse (and
+        // an underflowing negative), while every comparison still
+        // treats it as equal to +0 — so a GreaterThan condition
+        // can never flip on the sign of a zero.
+        for text in ["-0", "-0.0", "-0e10", "-1e-999"] {
+            let v = parse_numeric(text).unwrap();
+            assert_eq!(v, 0.0, "input {text:?}");
+            assert!(v.is_sign_negative(), "input {text:?}");
+            assert!(!(v > 0.0) && !(0.0 > v), "input {text:?}");
+        }
+        assert!(parse_numeric("0").unwrap().is_sign_positive());
+        // A zero mantissa never overflows, however large the
+        // exponent (even with a hundred exponent digits); a
+        // nonzero mantissa at that exponent is the overflow case
+        // `double.TryParse` reports as failure.
+        assert_eq!(parse_numeric("0e999"), Some(0.0));
+        assert_eq!(parse_numeric(&format!("0e{}", "9".repeat(100))), Some(0.0));
+        assert_eq!(parse_numeric(&format!("1e{}", "9".repeat(100))), None);
+        assert_eq!(parse_numeric(&format!("-1e{}", "9".repeat(100))), None);
+        assert_eq!(parse_numeric(&format!("1e-{}", "9".repeat(100))), Some(0.0));
+        // Signed NaN spellings are not the NaN symbol.
+        assert_eq!(parse_numeric("-NaN"), None);
+        assert_eq!(parse_numeric("+NaN"), None);
+
+        // Mantissas far past 50 digits round to the nearest f64
+        // (ties to even) instead of truncating: the exact halfway
+        // value between 1.0 and the next f64 stays 1.0, a hair
+        // below it stays 1.0, and a hair above it — decided only
+        // by a digit past position 50 — rounds up one ulp.
+        let halfway = "1.00000000000000011102230246251565404236316680908203125";
+        assert_eq!(parse_numeric(halfway), Some(1.0));
+        assert_eq!(
+            parse_numeric("1.00000000000000011102230246251565404236316680908203124"),
+            Some(1.0)
+        );
+        assert_eq!(
+            parse_numeric(&format!("{halfway}00000000000000000001")),
+            Some(1.0 + f64::EPSILON)
+        );
+        // Long mantissas with a compensating exponent, and pure
+        // zero runs, parse by value — not by length.
+        assert_eq!(
+            parse_numeric(&format!("1{}e-60", "0".repeat(60))),
+            Some(1.0)
+        );
+        assert_eq!(parse_numeric(&"0".repeat(400)), Some(0.0));
+        assert!(parse_numeric(&format!("-{}", "0".repeat(400)))
+            .unwrap()
+            .is_sign_negative());
+        assert_eq!(parse_numeric(&"9".repeat(400)), None);
+        assert_eq!(parse_numeric(&format!("0.{}1", "0".repeat(400))), Some(0.0));
+
+        // Integer parse: signed zero and long zero runs are 0,
+        // a long nonzero run is a range failure, never a panic.
+        assert_eq!(parse_integer("-0"), Some(0));
+        assert_eq!(parse_integer(&format!("-{}", "0".repeat(200))), Some(0));
+        assert_eq!(parse_integer(&"9".repeat(200)), None);
+        assert_eq!(parse_integer(&format!("-{}", "9".repeat(200))), None);
+    }
+
+    #[test]
     fn vk_tables_roundtrip() {
         assert_eq!(key_name_by_vk(8), "Back");
         assert_eq!(key_name_by_vk(48), "D0");

@@ -725,6 +725,12 @@ mod tests {
         assert!(!clipboard_value_matches(Some("2"), "2.5", GreaterThan));
         assert!(!clipboard_value_matches(Some("abc"), "1", GreaterThan));
         assert!(!clipboard_value_matches(Some("10"), "abc", GreaterThan));
+        // Signed zero compares equal to zero either way round;
+        // Equals stays textual, so "-0" is not "0" there.
+        assert!(!clipboard_value_matches(Some("-0"), "0", GreaterThan));
+        assert!(!clipboard_value_matches(Some("0"), "-0", GreaterThan));
+        assert!(!clipboard_value_matches(Some("-0"), "0", Equals));
+        assert!(clipboard_value_matches(Some("-0"), "-0", Equals));
     }
 
     #[test]
