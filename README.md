@@ -161,11 +161,14 @@ sudo tar -xzf target/open-macro-recorder-*-linux.tar.gz -C /
 
 On Windows, assemble a portable folder + zip (all four executables,
 which must stay together; the `.mcr` association registers itself
-under HKCU on first launch):
+under HKCU on first launch), or add `--installer` for an NSIS
+installer (per-user, no administrator rights; Start Menu shortcut,
+`.mcr` association, uninstaller; needs `makensis` on PATH):
 
 ```bash
 cargo build --release
 scripts/package-windows.sh # writes target/open-macro-recorder-<version>-windows{,.zip}
+scripts/package-windows.sh --installer # also writes ...-windows-setup.exe
 ```
 
 ## Project layout
@@ -178,7 +181,8 @@ crates/
   ui-*-widgets/  Generated Slint code, split out to bound build memory
   app/      CLI, .mcr association, scheduler, compile-to-EXE + runner
 packaging/  macOS .app bundle template (Info.plist, icon builder),
-            Linux desktop/MIME files, Windows assembly test
+            Linux desktop/MIME files, Windows NSIS installer +
+            assembly test
 scripts/    Packaging helpers (package-macos.sh, package-linux.sh,
             package-windows.sh)
 ```

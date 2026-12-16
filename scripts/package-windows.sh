@@ -1,13 +1,21 @@
 #!/bin/sh
 # Assemble a portable Windows release folder + zip from built
-# release binaries.
+# release binaries, and optionally an NSIS installer.
 #
-# Usage: scripts/package-windows.sh [bin-dir] [out-dir]
+# Usage: scripts/package-windows.sh [--installer] [bin-dir] [out-dir]
 #   bin-dir  directory holding the four .exe files (default:
 #            target/release; for a cross build pass e.g.
 #            target/x86_64-pc-windows-gnu/release)
 #   out-dir  directory the staging folder and zip are written into
 #            (default: target)
+#   --installer
+#            also build <out-dir>/open-macro-recorder-<version>-
+#            windows-setup.exe from packaging/windows/installer.nsi
+#            with makensis (NSIS; runs on Linux/macOS/Windows --
+#            set MAKENSIS to override the binary). Per-user install
+#            (no admin), Start Menu shortcut, .mcr association,
+#            uninstaller; silent install/upgrade via /S, custom
+#            folder via /D=<dir> as the last argument.
 #
 # Writes:
 #   <out-dir>/open-macro-recorder-<version>-windows/     staging folder
@@ -30,10 +38,17 @@
 # no installer either: the app registers it under HKCU on launch
 # (crates/app/src/file_assoc.rs).
 #
-# Out of scope here, needs a real Windows machine: an Inno/NSIS/MSIX
-# installer, code signing / SmartScreen reputation, and verifying
-# the association, DPI behaviour and long paths end to end.
+# Still needs a real Windows machine: verifying install/upgrade/
+# uninstall and the association, DPI behaviour and long paths end
+# to end, plus code signing / SmartScreen reputation (the installer
+# is unsigned until a certificate exists).
 set -eu
+
+want_installer=0
+if [ "${1:-}" = "--installer" ]; then
+    want_installer=1
+    shift
+fi
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 bin_dir=${1:-"$repo_root/target/release"}
@@ -108,3 +123,39 @@ PYEOF
 
 echo "package-windows: wrote $stage and $zip_file (version $version)"
 echo "package-windows: unzip anywhere and run openrecorder.exe (keep the four exes together)"
+
+if [ "$want_installer" -eq 1 ]; then
+    makensis=${MAKENSIS:-makensis}
+    if ! command -v "$makensis" >/dev/null 2>&1; then
+        echo "package-windows: --installer needs makensis (NSIS) on PATH" >&2
+        echo "  (Debian/Ubuntu: apt install nsis; or set MAKENSIS=/path/to/makensis)" >&2
+        exit 1
+    fi
+    # VIProductVersion needs four numeric components, each <= 65535
+    # (same clamping crates/ui/build.rs applies to the exe version
+    # resource); strip any -prerelease/+build suffix and pad.
+    vi_version=$(printf '%s' "$version" | sed 's/[-+].*$//' | awk -F. '{
+        for (i = 1; i <= 4; i++) {
+            v = ($i == "" ? 0 : $i); if (v > 65535) v = 65535
+            printf "%s%s", (i > 1 ? "." : ""), v
+        }
+    }')
+    estimated_size_kb=$(python3 - "$stage" <<'PYEOF'
+import os
+import sys
+
+total = sum(os.path.getsize(os.path.join(sys.argv[1], name))
+            for name in os.listdir(sys.argv[1]))
+print(total // 1024 + 1)
+PYEOF
+)
+    stage_abs=$(CDPATH= cd -- "$stage" && pwd)
+    out_abs=$(CDPATH= cd -- "$out_dir" && pwd)
+    setup_file="$out_abs/open-macro-recorder-$version-windows-setup.exe"
+    "$makensis" -DVERSION="$version" -DVI_VERSION="$vi_version" \
+        -DSTAGE_DIR="$stage_abs" -DOUT_FILE="$setup_file" \
+        -DESTIMATED_SIZE_KB="$estimated_size_kb" \
+        -DICON_FILE="$repo_root/assets/recorder/app.ico" \
+        "$repo_root/packaging/windows/installer.nsi"
+    echo "package-windows: wrote $setup_file (version $version, unsigned)"
+fi

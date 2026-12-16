@@ -25,14 +25,16 @@ Guidance for contributors and coding agents working on OpenMacroRecorder.
   `crates/spike-screen`).
 - `packaging/` — macOS `.app` bundle template (`Info.plist.in`, icon
   builder, assembly test), Linux desktop/MIME files (assembly
-  test) and the Windows assembly test; `scripts/package-macos.sh`
+  test) and the Windows NSIS installer (assembly test);
+  `scripts/package-macos.sh`
   assembles `target/OpenMacroRecorder.app`,
   `scripts/package-linux.sh` a `usr/` staging tree + tarball, and
   `scripts/package-windows.sh` a portable folder + zip of the four
-  `.exe` files, all from release binaries. The GUI exes embed
+  `.exe` files (plus, with `--installer`, a per-user NSIS installer
+  from `packaging/windows/installer.nsi`, assembled with
+  `makensis`), all from release binaries. The GUI exes embed
   `crates/ui/app.manifest` (PerMonitorV2, longPathAware,
-  supportedOS) via `crates/ui/build.rs`; there is no Windows
-  installer yet.
+  supportedOS) via `crates/ui/build.rs`.
 - `assets/` — icons and README artwork.
 - `tests/` — macro fixtures used by the engine test suites.
 
