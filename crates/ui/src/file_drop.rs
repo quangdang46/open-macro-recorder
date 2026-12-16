@@ -18,33 +18,78 @@
 //!   non-UTF-8 name). Nothing dropped is ever silently swallowed, and
 //!   a drop with no openable `.mcr` never touches the document — the
 //!   dirty-document prompt only runs when a file will actually open.
-//! - Windows delivery: `DragAcceptFiles` + a `WM_DROPFILES` window-proc
-//!   subclass on the Slint/winit window, queueing path batches for the
-//!   shell tick to drain (same marshalling shape as second-instance
-//!   `ShowMe`). The message filter is opened for the drop messages so
-//!   drops still land when the app runs elevated and Explorer does not
-//!   (UIPI would otherwise swallow them silently — exactly the
-//!   restart-as-admin case this app supports).
-//! - Linux/X11 + macOS delivery: winit 0.30 already implements the OS
-//!   side (XDND with `text/uri-list` parsing on X11,
-//!   `NSDraggingDestination` + `registerForDraggedTypes` on macOS) and
-//!   emits one `WindowEvent::DroppedFile` per path, but the Slint 1.18
-//!   winit backend discards those events in its dispatch match. The
-//!   `unstable-winit-030` `on_winit_window_event` filter runs before
-//!   that match, so non-Windows builds queue each dropped path from
-//!   the filter instead. Windows keeps `WM_DROPFILES` only — arming
-//!   the filter there too would deliver every drop twice (winit has
-//!   its own Windows drop handler).
+//! - Delivery on every platform goes through the winit event filter:
+//!   winit 0.30 already implements the OS side (XDND with
+//!   `text/uri-list` parsing on X11, `NSDraggingDestination` +
+//!   `registerForDraggedTypes` on macOS, an OLE `IDropTarget` taking
+//!   `CF_HDROP` on Windows) and emits one `WindowEvent::DroppedFile`
+//!   per path, but the Slint 1.18 winit backend discards those events
+//!   in its dispatch match. The `unstable-winit-030`
+//!   `on_winit_window_event` filter runs before that match, so each
+//!   dropped path is queued from the filter instead.
+//! - Windows additionally arms `DragAcceptFiles` + a `WM_DROPFILES`
+//!   window-proc subclass, queueing path batches for the shell tick
+//!   to drain (same marshalling shape as second-instance `ShowMe`),
+//!   with the message filter opened for the drop messages. That path
+//!   is NOT redundant: winit registers its OLE `IDropTarget` by
+//!   default, and an OLE target takes precedence over
+//!   `WM_DROPFILES` for a same-integrity-level drag, so Explorer
+//!   drops arrive as winit `DroppedFile` events and never as
+//!   `WM_DROPFILES` (the earlier `WM_DROPFILES`-only wiring therefore
+//!   delivered nothing for an ordinary drop). The subclass remains
+//!   for the elevated case — OLE drag-and-drop does not cross
+//!   integrity levels, while `WM_DROPFILES` can once the message
+//!   filter is opened (exactly the restart-as-admin case this app
+//!   supports). If a shell ever delivers one gesture through both
+//!   routes, [`drain_drops`] de-duplicates identical paths within
+//!   the coalesced batch, so nothing opens or is noticed twice.
 //!
-//! Residuals (documented, not faked): Wayland-native sessions get no
-//! delivery — winit 0.30.13's Wayland backend has no data-device
-//! drag-and-drop at all (it never emits `DroppedFile`), so a drop
-//! there still does nothing; XWayland windows go through XDND above.
-//! Text/URL drops (including into text fields) are likewise not
-//! delivered anywhere: winit's events carry files only, and Windows
-//! would need an OLE `IDropTarget` rather than `WM_DROPFILES`. The
-//! planning logic is platform-independent so those deliveries can
-//! plug into the same queue when they land.
+//! Residuals (documented, not faked; audited against the pinned
+//! winit 0.30.13 / Slint 1.18.1 sources 2026-12-17):
+//! - Wayland sessions get no file-drop delivery at all — winit
+//!   0.30.13's Wayland backend has no `wl_data_device`
+//!   drag-and-drop (it never emits `DroppedFile`), and winit picks
+//!   the Wayland backend whenever `WAYLAND_DISPLAY` is set, so this
+//!   covers ordinary Wayland+XWayland desktops too, not only
+//!   XWayland-less ones; only a window actually running on the X11
+//!   backend (real X11 session, or `WAYLAND_DISPLAY` unset so the
+//!   window lands on XWayland) receives XDND drops. A hand-rolled
+//!   `wl_data_device` client on winit's connection was judged out
+//!   of scope for a small slice: seat/offer/action negotiation plus
+//!   pipe reads dispatched from the shell tick, with no compositor
+//!   here to verify against, risks breaking Wayland input for
+//!   every user to gain one gesture. Instead
+//!   [`try_install_file_drop`] detects a Wayland window handle and
+//!   logs the limitation once (with the XWayland workaround), so
+//!   the dead gesture is discoverable rather than silent. No UI
+//!   affordance promises otherwise: there is no drop-zone element
+//!   or "drop here" text anywhere, `HoveredFile` drives no
+//!   highlight, and the compositor shows a no-drop cursor because
+//!   no data device is offered.
+//! - Text/URL drops (including into text fields) are not delivered
+//!   anywhere, and no small slice can add them: winit's
+//!   `WindowEvent` carries files only (no text/URL variant), and
+//!   each platform's registration is winit-owned and file-only —
+//!   X11 XDND accepts only `text/uri-list` (anything else is
+//!   answered `XdndStatus` Rejected, so the cursor honestly shows
+//!   no-drop), macOS registers only the legacy filenames pasteboard
+//!   type, and the Windows OLE target queries only `CF_HDROP`
+//!   (text drags get `DROPEFFECT_NONE`). Delivering text would mean
+//!   replacing the toolkit's drop target/delegate per platform
+//!   (own OLE `IDropTarget`, swizzled `NSDraggingDestination`, own
+//!   XDND selection handling winit does not expose) plus a product
+//!   decision about what a window-level text/URL drop should do —
+//!   there is no defined action to plug a parser into, so no
+//!   `text/uri-list` parser is shipped as dead code. The planning
+//!   logic is platform-independent so those deliveries can plug
+//!   into the same queue when they land.
+//! - One X11 caveat inside winit's own `text/uri-list` parsing: a
+//!   list containing a non-`file://` URI, a `file://host/` URI, a
+//!   `#` comment line, or a path that no longer exists fails the
+//!   whole parse, yet winit still answers the drop Accepted — so
+//!   that mixed drop is silently swallowed with a copy cursor and
+//!   no event reaches this module to notice. Pure local-file drops
+//!   (the file-manager case) are unaffected.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -68,7 +113,6 @@ const MAX_QUEUED_BATCHES: usize = 16;
 /// one `DroppedFile` event per path, no end-of-gesture signal).
 /// Bounded by total queued paths, not batch count, so a large
 /// multi-file drop is not truncated at `MAX_QUEUED_BATCHES` files.
-#[cfg(not(windows))]
 fn queue_dropped_path(queue: &DropQueue, path: PathBuf) {
     let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
     if q.iter().map(Vec::len).sum::<usize>() < MAX_PATHS_PER_DROP {
@@ -84,10 +128,23 @@ fn queue_dropped_path(queue: &DropQueue, path: PathBuf) {
 /// safer main-window semantics if that ever raced: the first macro
 /// opens and the rest are named in a notice, instead of a second
 /// batch silently opening over the first.
+///
+/// Identical paths are de-duplicated (first occurrence wins, order
+/// preserved): on Windows one gesture can in principle arrive
+/// through both the winit OLE target and the `WM_DROPFILES`
+/// subclass, and the same file listed twice in one gesture is one
+/// dropped file, not two — without this the duplicate would draw a
+/// spurious "only the first dropped macro opens" / "already in the
+/// launcher" notice for a file that was in fact acted on.
 pub fn drain_drops(queue: &DropQueue) -> Vec<Vec<PathBuf>> {
     let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
     let batches = std::mem::take(&mut *q);
-    let paths: Vec<PathBuf> = batches.into_iter().flatten().collect();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for path in batches.into_iter().flatten() {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
     if paths.is_empty() {
         Vec::new()
     } else {
@@ -245,34 +302,85 @@ pub fn notices_text(notices: &[String]) -> String {
 /// window does not exist yet, so the shell tick can retry like the
 /// strip chrome. Idempotent: the tick may call this every frame.
 pub fn try_install_file_drop(window: &slint::Window, queue: &DropQueue) -> bool {
+    // The winit filter is armed on Windows too: winit's OLE
+    // `IDropTarget` pre-empts `WM_DROPFILES` for a
+    // same-integrity-level drag, so without the filter an ordinary
+    // Explorer drop would be delivered to winit and discarded by
+    // Slint (see the module docs). The `WM_DROPFILES` subclass
+    // below stays as the elevated-process fallback, and
+    // `drain_drops` de-duplicates if both ever fire.
+    let filter_armed = arm_winit_filter(window, queue);
     #[cfg(windows)]
     {
+        let _ = filter_armed;
         win::try_install(window, queue)
     }
     #[cfg(not(windows))]
     {
-        use slint::winit_030::{EventResult, WinitWindowAccessor};
-        if !window.has_winit_window() {
-            // Native window not created yet (or a non-winit backend,
-            // which has no drop delivery — retrying each tick is a
-            // cheap flag check and self-heals if the window appears).
-            return false;
+        filter_armed
+    }
+}
+
+/// Arm the winit event filter that queues `DroppedFile` paths.
+/// Returns `false` while the native window does not exist yet.
+fn arm_winit_filter(window: &slint::Window, queue: &DropQueue) -> bool {
+    use slint::winit_030::{EventResult, WinitWindowAccessor};
+    if !window.has_winit_window() {
+        // Native window not created yet (or a non-winit backend,
+        // which has no drop delivery — retrying each tick is a
+        // cheap flag check and self-heals if the window appears).
+        return false;
+    }
+    warn_once_if_drop_undeliverable(window);
+    // The backend has ONE event-filter slot per window; this
+    // module owns it (nothing else in the app registers one).
+    // Re-registering every tick replaces the filter with an
+    // equivalent stateless closure over the same queue, which is
+    // harmless and also re-arms after window recreation. Every
+    // event propagates: Slint ignores `DroppedFile` itself, and
+    // swallowing anything else would break input handling.
+    let queue = queue.clone();
+    window.on_winit_window_event(move |_window, event| {
+        if let Some(path) = dropped_path_from_event(event) {
+            queue_dropped_path(&queue, path);
         }
-        // The backend has ONE event-filter slot per window; this
-        // module owns it (nothing else in the app registers one).
-        // Re-registering every tick replaces the filter with an
-        // equivalent stateless closure over the same queue, which is
-        // harmless and also re-arms after window recreation. Every
-        // event propagates: Slint ignores `DroppedFile` itself, and
-        // swallowing anything else would break input handling.
-        let queue = queue.clone();
-        window.on_winit_window_event(move |_window, event| {
-            if let Some(path) = dropped_path_from_event(event) {
-                queue_dropped_path(&queue, path);
-            }
-            EventResult::Propagate
-        });
-        true
+        EventResult::Propagate
+    });
+    true
+}
+
+/// Why OS file drops can never reach `handle`, if the window kind
+/// rules delivery out entirely. Only Wayland qualifies: winit
+/// 0.30.13's Wayland backend implements no `wl_data_device`
+/// drag-and-drop, so no `DroppedFile` event is ever emitted there
+/// (see the module docs). Every other handle kind either delivers
+/// through winit or is not a desktop window this module arms.
+fn drop_undeliverable_reason(handle: raw_window_handle::RawWindowHandle) -> Option<&'static str> {
+    match handle {
+        raw_window_handle::RawWindowHandle::Wayland(_) => Some(
+            "openrecorder: warning: file drag-and-drop is unavailable in this \
+             Wayland session (the windowing toolkit implements no Wayland \
+             data-device drag-and-drop); open macros through the file dialog \
+             instead, or launch with WAYLAND_DISPLAY unset to run on XWayland, \
+             where file drops work",
+        ),
+        _ => None,
+    }
+}
+
+/// Log [`drop_undeliverable_reason`] once per process, so a drop
+/// gesture that can never land is discoverable in the log instead
+/// of a silent no-op. The filter is still armed (harmless, and it
+/// self-heals if the window is recreated on a delivering backend).
+fn warn_once_if_drop_undeliverable(window: &slint::Window) {
+    use raw_window_handle::HasWindowHandle;
+    let handle = window.window_handle();
+    let Ok(rwh) = handle.window_handle() else {
+        return;
+    };
+    if let Some(reason) = drop_undeliverable_reason(rwh.as_raw()) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| openrecorder_engine::err_line!("{reason}"));
     }
 }
 
@@ -280,7 +388,6 @@ pub fn try_install_file_drop(window: &slint::Window, queue: &DropQueue) -> bool 
 /// `HoveredFile`/`HoveredFileCancelled` deliberately map to `None`:
 /// there is no hover affordance to drive, and acting before the drop
 /// lands would open files the user may still drag away.
-#[cfg(not(windows))]
 fn dropped_path_from_event(event: &slint::winit_030::winit::event::WindowEvent) -> Option<PathBuf> {
     use slint::winit_030::winit::event::WindowEvent;
     match event {
@@ -621,7 +728,6 @@ mod tests {
         assert!(drain_drops(&queue).is_empty());
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn winit_drop_events_queue_only_dropped_files() {
         use slint::winit_030::winit::event::WindowEvent;
@@ -640,7 +746,6 @@ mod tests {
         assert_eq!(dropped_path_from_event(&WindowEvent::CloseRequested), None);
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn queued_drop_paths_are_bounded_by_total_not_batches() {
         // A drop larger than the Windows batch bound still queues in
@@ -653,5 +758,47 @@ mod tests {
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].len(), MAX_PATHS_PER_DROP);
         assert_eq!(drained[0][0], PathBuf::from("f0.mcr"));
+    }
+
+    #[test]
+    fn drain_deduplicates_double_delivered_paths() {
+        // One Windows gesture arriving through both the winit OLE
+        // target (per-path batches) and the `WM_DROPFILES` subclass
+        // (one batch) must plan as one drop of each file, in
+        // first-seen order — not as duplicates drawing spurious
+        // "only the first" / "already in the launcher" notices.
+        let queue = new_drop_queue();
+        queue_dropped_path(&queue, PathBuf::from("a.mcr"));
+        queue_dropped_path(&queue, PathBuf::from("b.mcr"));
+        queue
+            .lock()
+            .unwrap()
+            .push(vec![PathBuf::from("a.mcr"), PathBuf::from("b.mcr")]);
+        assert_eq!(
+            drain_drops(&queue),
+            vec![vec![PathBuf::from("a.mcr"), PathBuf::from("b.mcr")]]
+        );
+    }
+
+    #[test]
+    fn only_wayland_windows_are_drop_undeliverable() {
+        // Pins the audited toolkit limit: winit 0.30.13's Wayland
+        // backend has no data-device drag-and-drop, so a Wayland
+        // window can never receive a file drop and must warn once;
+        // X11 (XDND) and AppKit (NSDraggingDestination) windows
+        // deliver through the winit filter and must not warn.
+        use raw_window_handle::{
+            AppKitWindowHandle, RawWindowHandle, WaylandWindowHandle, XcbWindowHandle,
+        };
+        use std::num::NonZeroU32;
+        use std::ptr::NonNull;
+        let wayland = RawWindowHandle::Wayland(WaylandWindowHandle::new(NonNull::dangling()));
+        let reason = drop_undeliverable_reason(wayland).expect("Wayland must warn");
+        assert!(reason.contains("Wayland"), "{reason}");
+        assert!(reason.contains("WAYLAND_DISPLAY"), "{reason}");
+        let xcb = RawWindowHandle::Xcb(XcbWindowHandle::new(NonZeroU32::new(1).unwrap()));
+        assert_eq!(drop_undeliverable_reason(xcb), None);
+        let appkit = RawWindowHandle::AppKit(AppKitWindowHandle::new(NonNull::dangling()));
+        assert_eq!(drop_undeliverable_reason(appkit), None);
     }
 }
