@@ -484,6 +484,21 @@ pub fn compile_commands(
             runner_template.display()
         );
     }
+    // A previously compiled exe also carries the marker — using it as
+    // the template would append the new payload after the old one.
+    // Extraction finds the new (rightmost) payload, so the result
+    // would even run, but the OLD macro text (which can contain
+    // typed secrets) stays embedded in every exe compiled from it,
+    // and each generation grows by a payload. Reject it: the
+    // template must be the bare runner.
+    if extract_embedded_payload(&template).is_some() {
+        bail!(
+            "runner template {} is already a compiled macro (it carries \
+             an embedded payload) — pass the bare `openrecorder-run` \
+             executable instead",
+            runner_template.display()
+        );
+    }
 
     let exe = append_payload(&template, payload.as_bytes());
     // A symlinked `-o` stays a symlink: the exe lands on the
@@ -494,6 +509,17 @@ pub fn compile_commands(
     // user-facing output path below.
     let effective_output = eng::resolve_symlink_target(output)
         .with_context(|| format!("cannot write {}", output.display()))?;
+    // An existing non-regular destination (FIFO, device, socket)
+    // must not be rename-replaced: the rename would silently destroy
+    // the node and leave a regular file where other processes expect
+    // the special file (same guard the atomic writers apply). A
+    // dangling symlink resolves to a not-yet-existing target and
+    // stays allowed, as does overwriting a regular file.
+    if let Ok(md) = std::fs::metadata(&effective_output) {
+        if !md.is_file() {
+            bail!("output path is not a regular file: {}", output.display());
+        }
+    }
     // Write-then-rename so a crash mid-write can't leave a truncated
     // exe that fails payload extraction (settings_store precedent).
     // The tmp is created `create_new` + owner-only (see
@@ -2470,6 +2496,77 @@ mod tests {
             let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, after, "mode {before:o} widened to {mode:o}");
         }
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// A previously compiled exe carries the runner marker, so it
+    /// used to pass the template check: the new payload was appended
+    /// after the old one and the old macro text (typed secrets
+    /// included) stayed embedded in the distributed exe. The
+    /// template must be the bare runner.
+    #[test]
+    fn compile_rejects_already_compiled_template() {
+        let tmp = std::env::temp_dir().join(format!("or_compile_tpl2_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut bare = b"\x7fELF\x02\x01\x01\x00FAKE-ELF".to_vec();
+        bare.extend_from_slice(RUNNER_TEMPLATE_MARKER);
+        let compiled = append_payload(&bare, b"TYPE TEXT : hunter2\n");
+        let runner = tmp.join("already-compiled.exe");
+        std::fs::write(&runner, &compiled).unwrap();
+        let out = tmp.join("out.exe");
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let err = compile_commands(
+            &commands,
+            &out,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("already a compiled macro"),
+            "unexpected error {msg}"
+        );
+        assert!(!out.exists(), "output must not be written");
+        assert_eq!(std::fs::read(&runner).unwrap(), compiled);
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// `-o` naming a FIFO/device must fail cleanly instead of the
+    /// final rename silently destroying the node (the atomic
+    /// writers refuse non-regular destinations for the same reason).
+    #[cfg(unix)]
+    #[test]
+    fn compile_rejects_non_regular_output() {
+        use std::os::unix::fs::FileTypeExt;
+        let tmp = std::env::temp_dir().join(format!("or_compile_fifo_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = tmp.join("runner-fake");
+        let mut template = b"\x7fELF\x02\x01\x01\x00FAKE-ELF".to_vec();
+        template.extend_from_slice(RUNNER_TEMPLATE_MARKER);
+        std::fs::write(&runner, &template).unwrap();
+        let out = tmp.join("out.exe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let err = compile_commands(
+            &commands,
+            &out,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("not a regular file"), "unexpected error {msg}");
+        assert!(
+            std::fs::metadata(&out).unwrap().file_type().is_fifo(),
+            "FIFO node must survive the rejected compile"
+        );
         std::fs::remove_dir_all(&tmp).ok();
     }
 }
