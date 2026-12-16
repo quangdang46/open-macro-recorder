@@ -13,9 +13,9 @@ verified on the target platform.
 - Verified counts on this VM (2026-12-17, full suites on local main):
   engine lib 1001/0 (15 ignored) plus all engine integration suites
   green, ui lib 693/0, ui binaries 29/0, app 193/0 lib + 20/0 bins.
-  Earlier `cargo check --workspace --all-targets` passes for the host,
-  `x86_64-pc-windows-gnu`, and `aarch64-apple-darwin` predate the
-  latest merges. That is VM evidence only — not a claim that every
+  `cargo check --workspace --all-targets --offline` passes on this
+  head for both `x86_64-pc-windows-gnu` and `aarch64-apple-darwin`
+  (2026-12-17). That is VM evidence only — not a claim that every
   platform is 100%.
 - The merged-slice verify queue has drained on this VM: the full
   engine/app/ui suites above cover the regression tests that landed
