@@ -67,6 +67,11 @@ pub struct CliArgs {
     pub autoclose_flag: bool,
     /// `/sched` present (exact match).
     pub scheduler_flag: bool,
+    /// `/restart-admin` present (exact match) — internal handoff flag
+    /// the elevated relaunch passes so the new instance waits for the
+    /// original to release the single-instance lock instead of
+    /// forwarding to it and exiting (see `restart_elevated`).
+    pub restart_admin_flag: bool,
     /// All raw arguments, unmodified (post-argv[0]).
     pub raw: Vec<String>,
 }
@@ -220,6 +225,7 @@ where
         autoplay_flag: raw.iter().any(|a| a == "/a"),
         autoclose_flag: raw.iter().any(|a| a == "/c"),
         scheduler_flag: raw.iter().any(|a| a == "/sched"),
+        restart_admin_flag: raw.iter().any(|a| a == "/restart-admin"),
         raw,
     }
 }
@@ -581,6 +587,14 @@ mod tests {
         // Switches work without a file arg too (/sched alone opens scheduler).
         let a = parse_cli_args(["/sched"]);
         assert!(a.scheduler_flag && a.file.is_none());
+        // Internal elevated-relaunch handoff flag: exact match, and
+        // it must not be mistaken for the macro file.
+        let a = parse_cli_args(["x.mcr", "/restart-admin"]);
+        assert!(a.restart_admin_flag && a.file.as_deref() == Some("x.mcr"));
+        let a = parse_cli_args(["/restart-admin"]);
+        assert!(a.restart_admin_flag && a.file.is_none());
+        let a = parse_cli_args(["x.mcr"]);
+        assert!(!a.restart_admin_flag);
         // Embedded in another arg does not count (Contains is whole-string).
         let a = parse_cli_args(["x.mcr", "/auto"]);
         assert!(!a.autoplay_flag);

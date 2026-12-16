@@ -518,8 +518,22 @@ fn main_inner() -> ExitCode {
         autoclose: cli.autoclose_flag,
         scheduler: cli.scheduler_flag,
     };
-    let guard = match eng::SingleInstanceGuard::try_acquire(eng::InstanceKind::Recorder) {
-        Ok(g) => Some(g),
+    // `/restart-admin` handoff: the original instance only exits
+    // once the elevation helper reports success, which is AFTER this
+    // elevated instance was created — without a retry this instance
+    // would forward to the original (which is about to quit) and
+    // exit, leaving neither running. Wait for the lock instead.
+    let restart_deadline = cli
+        .restart_admin_flag
+        .then(|| std::time::Instant::now() + std::time::Duration::from_secs(10));
+    let guard = loop {
+        match eng::SingleInstanceGuard::try_acquire(eng::InstanceKind::Recorder) {
+        Ok(g) => break Some(g),
+        Err(eng::AcquireError::AlreadyRunning)
+            if restart_deadline.is_some_and(|d| std::time::Instant::now() < d) =>
+        {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         Err(eng::AcquireError::AlreadyRunning) => {
             if let Err(e) = eng::forward_to_instance(eng::InstanceKind::Recorder, &request) {
                 openrecorder_engine::err_line!(
@@ -539,7 +553,8 @@ fn main_inner() -> ExitCode {
             if eng::forward_to_instance(eng::InstanceKind::Recorder, &request).is_ok() {
                 return ExitCode::SUCCESS;
             }
-            None
+            break None;
+        }
         }
     };
     // Held for the process lifetime — dropping releases the lock.
