@@ -363,18 +363,59 @@ fn overlay_logical_to_engine(v: f32, scale_factor: f32, physical: bool) -> i32 {
     }
 }
 
-/// `region-selected(x, y, w, h)` floats (window px == screen px, overlay
-/// anchored at the origin) -> engine `Rect` edges. The .slint already
-/// normalizes drag direction with min/abs like the specified MouseMove logic.
+/// `region-selected(x, y, w, h)` floats (window-relative logical
+/// units) -> engine `Rect` edges. The .slint already normalizes
+/// drag direction with min/abs like the specified MouseMove logic.
 /// `scale_factor` is the overlay window's DPI scale (see
 /// [`overlay_screen_logical`]).
 pub fn overlay_rect(x: f32, y: f32, w: f32, h: f32, scale_factor: f32, physical: bool) -> Rect {
+    overlay_rect_at(x, y, w, h, scale_factor, physical, (0, 0))
+}
+
+/// [`overlay_rect`] with the overlay window's top-left in engine
+/// coords added back. Drag coords are window-relative (the global
+/// cursor sample has the window position subtracted in
+/// `overlay_cursor_logical`, and the Slint fallback is
+/// window-relative by construction), so a window that is NOT at
+/// the engine origin — primary display offset right of / below a
+/// secondary on Linux X11, or a failed origin pin — must shift
+/// the rect by its own position or the capture lands one monitor
+/// off.
+pub fn overlay_rect_at(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale_factor: f32,
+    physical: bool,
+    origin: (i32, i32),
+) -> Rect {
     Rect::new(
-        overlay_logical_to_engine(x, scale_factor, physical),
-        overlay_logical_to_engine(y, scale_factor, physical),
-        overlay_logical_to_engine(x + w, scale_factor, physical),
-        overlay_logical_to_engine(y + h, scale_factor, physical),
+        overlay_logical_to_engine(x, scale_factor, physical).saturating_add(origin.0),
+        overlay_logical_to_engine(y, scale_factor, physical).saturating_add(origin.1),
+        overlay_logical_to_engine(x + w, scale_factor, physical).saturating_add(origin.0),
+        overlay_logical_to_engine(y + h, scale_factor, physical).saturating_add(origin.1),
     )
+}
+
+/// Overlay window top-left (`Window::position`, physical px) in
+/// engine coords — the `origin` for [`overlay_rect_at`].
+/// Physical-px hosts share the unit; logical hosts (macOS points,
+/// Wayland portal) convert back by the scale factor.
+fn overlay_window_origin_engine(
+    pos: slint::PhysicalPosition,
+    scale_factor: f32,
+    physical: bool,
+) -> (i32, i32) {
+    if physical {
+        (pos.x, pos.y)
+    } else {
+        let sf = scale_factor.max(f32::EPSILON);
+        (
+            (pos.x as f32 / sf).round() as i32,
+            (pos.y as f32 / sf).round() as i32,
+        )
+    }
 }
 
 /// `SelectorUtils.CaptureImage`: overlay rect -> cursor-parked capture ->
@@ -1617,6 +1658,10 @@ fn open_color_picker(
     // therefore also fires with the all-zero default on `closed`,
     // replicating the specified cancel-clobbers-fields bug.
     let on_pick = Rc::new(on_pick);
+    // First exit wins: an F2 confirm followed by a native close
+    // (or the reverse) must write back exactly once — the second
+    // path would clobber the pick with the all-zero default.
+    let finished = Rc::new(Cell::new(false));
     {
         let weak = picker.as_weak();
         let host = host.clone();
@@ -1641,8 +1686,12 @@ fn open_color_picker(
         let set_main_hidden = set_main_hidden.clone();
         let set_dialog_hidden = set_dialog_hidden.clone();
         let on_pick = on_pick.clone();
+        let finished = finished.clone();
         picker.on_confirm(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if finished.replace(true) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -1688,8 +1737,12 @@ fn open_color_picker(
         let set_main_hidden = set_main_hidden.clone();
         let set_dialog_hidden = set_dialog_hidden.clone();
         let on_pick = on_pick.clone();
+        let finished = finished.clone();
         picker.on_closed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if finished.replace(true) {
+                    return;
+                }
                 if let Some(set) = &set_main_hidden {
                     set(false);
                 }
@@ -1812,23 +1865,27 @@ fn finish_overlay_selection(
     });
 }
 
-/// Pin the overlay window to the screen origin — C#
-/// `WindowState=Maximized` covers the whole primary display, and the
-/// rubber-band coords are window-relative, so the window MUST start at
-/// (0,0) for them to equal screen coords. `Window::set_position` before
-/// the winit window exists is dropped (the OS centres the window
-/// instead — same constraint the strip origins in `main.rs` work
-/// around), so (0,0) is re-applied on a short retry chain. Idempotent:
-/// the overlay has no move affordance, so re-pinning can't fight the
-/// user.
-fn overlay_pin_to_origin(overlay: &ImageOverlayForm) {
-    overlay
-        .window()
-        .set_position(slint::PhysicalPosition::new(0, 0));
-    overlay_pin_to_origin_retry(overlay.as_weak(), 0);
+/// Pin the overlay window to the PRIMARY display's top-left — C#
+/// `WindowState=Maximized` covers the whole primary display. The
+/// primary origin is (0,0) on Windows/macOS but can be offset on
+/// Linux X11 (root origin = monitor-union top-left; a secondary
+/// left of / above the primary shifts it), where pinning (0,0)
+/// covered the secondary monitor and left the primary uncovered.
+/// `Window::set_position` before the winit window exists is
+/// dropped (the OS centres the window instead — same constraint
+/// the strip origins in `main.rs` work around), so the position
+/// is re-applied on a short retry chain. Idempotent: the overlay
+/// has no move affordance, so re-pinning can't fight the user.
+fn overlay_pin_to_origin(overlay: &ImageOverlayForm, pos: slint::PhysicalPosition) {
+    overlay.window().set_position(pos);
+    overlay_pin_to_origin_retry(overlay.as_weak(), pos, 0);
 }
 
-fn overlay_pin_to_origin_retry(weak: slint::Weak<ImageOverlayForm>, attempt: u8) {
+fn overlay_pin_to_origin_retry(
+    weak: slint::Weak<ImageOverlayForm>,
+    pos: slint::PhysicalPosition,
+    attempt: u8,
+) {
     const MAX_ATTEMPTS: u8 = 20;
     const RETRY: Duration = Duration::from_millis(50);
     if attempt >= MAX_ATTEMPTS {
@@ -1837,8 +1894,14 @@ fn overlay_pin_to_origin_retry(weak: slint::Weak<ImageOverlayForm>, attempt: u8)
     slint::Timer::single_shot(RETRY, move || {
         crate::dialog_shell::guard_dialog_action(|| {
             if let Some(f) = weak.upgrade() {
-                f.window().set_position(slint::PhysicalPosition::new(0, 0));
-                overlay_pin_to_origin_retry(weak, attempt + 1);
+                // Stop once hidden: the retry chain must not keep
+                // repositioning a closed overlay (or fight a later
+                // show of the same component).
+                if !f.window().is_visible() {
+                    return;
+                }
+                f.window().set_position(pos);
+                overlay_pin_to_origin_retry(weak, pos, attempt + 1);
             }
         })
     });
@@ -1987,20 +2050,42 @@ fn open_region_overlay(
     overlay_set_screen(&overlay, &**host);
     let overlay_physical = host.screen_coords_physical();
     let on_region: Rc<dyn Fn(Rect)> = Rc::new(on_region);
+    // First exit wins: Escape/native-close during a drag reports
+    // EMPTY, and the mouse-up that follows (or a second Escape)
+    // must not report a second rect over the cancel — the capture
+    // tail and parent restore run exactly once.
+    let finished = Rc::new(Cell::new(false));
     {
         let weak = overlay.as_weak();
         let on_region = on_region.clone();
         let set_main_hidden = set_main_hidden.clone();
         let set_dialog_hidden = set_dialog_hidden.clone();
+        let finished = finished.clone();
         overlay.on_region_selected(move |x, y, w, h| {
             crate::dialog_shell::guard_dialog_action(|| {
-                // Read the scale factor while the window is still up —
-                // logical drag coords must map back to engine px.
-                let sf = weak
+                if finished.replace(true) {
+                    return;
+                }
+                // Read scale factor + window position while the
+                // window is still up — window-relative logical
+                // drag coords must map back to absolute engine px
+                // (the window sits at the primary origin, which is
+                // not always the engine origin).
+                let (sf, origin) = weak
                     .upgrade()
-                    .map(|f| f.window().scale_factor())
-                    .unwrap_or(1.0);
-                let rect = overlay_rect(x, y, w, h, sf, overlay_physical);
+                    .map(|f| {
+                        let sf = f.window().scale_factor();
+                        (
+                            sf,
+                            overlay_window_origin_engine(
+                                f.window().position(),
+                                sf,
+                                overlay_physical,
+                            ),
+                        )
+                    })
+                    .unwrap_or((1.0, (0, 0)));
+                let rect = overlay_rect_at(x, y, w, h, sf, overlay_physical, origin);
                 // `MouseUp` -> `Close()`: the overlay is gone BEFORE
                 // `ShowDialog` returns and the capture runs — hide first so
                 // the screenshot can't see it, then defer the capture tail.
@@ -2054,8 +2139,12 @@ fn open_region_overlay(
         let on_region = on_region.clone();
         let set_main_hidden = set_main_hidden.clone();
         let set_dialog_hidden = set_dialog_hidden.clone();
+        let finished = finished.clone();
         overlay.on_cancelled(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if finished.replace(true) {
+                    return;
+                }
                 // Same close ordering as the selection path — C# Escape
                 // runs `Close()` and `ShowDialog` returns `(0,0,0,0)`.
                 if let Some(f) = weak.upgrade() {
@@ -2096,9 +2185,20 @@ fn open_region_overlay(
     // pre-show `scale_factor()` can still be the 1.0 default, which
     // would mis-size the overlay at >100% DPI on Windows.
     overlay_set_screen(&overlay, &**host);
-    // `WindowState=Maximized` — pin the window to the origin so
-    // window-relative mouse coords equal screen coords.
-    overlay_pin_to_origin(&overlay);
+    // `WindowState=Maximized` — pin the window to the PRIMARY
+    // display's top-left (engine coords -> physical px: direct on
+    // physical-px hosts, scaled on logical hosts).
+    let (ox, oy) = host.primary_screen_origin();
+    let pin = if overlay_physical {
+        slint::PhysicalPosition::new(ox, oy)
+    } else {
+        let sf = overlay.window().scale_factor();
+        slint::PhysicalPosition::new(
+            (ox as f32 * sf).round() as i32,
+            (oy as f32 * sf).round() as i32,
+        )
+    };
+    overlay_pin_to_origin(&overlay, pin);
     // `ImageOverlayForm` is `ShowDialog` — modal raise while keeping
     // its borderless fullscreen look and taskbar entry.
     crate::strips::install_raised_dialog_chrome(&overlay);
@@ -3801,6 +3901,33 @@ mod tests {
         assert_eq!(r, Rect::new(10, 20, 40, 60));
         assert_eq!(overlay_screen_logical(3840, 2.0, true), 1920.0);
         assert_eq!(overlay_screen_logical(1920, 2.0, false), 1920.0);
+    }
+
+    #[test]
+    fn overlay_rect_at_adds_window_origin() {
+        // Primary right of a secondary on Linux X11: overlay pinned
+        // at (1920, 0), drag coords window-relative — the reported
+        // rect must land on the primary, not the secondary.
+        let origin = overlay_window_origin_engine(slint::PhysicalPosition::new(1920, 0), 1.0, true);
+        assert_eq!(origin, (1920, 0));
+        let r = overlay_rect_at(10.0, 20.0, 30.0, 40.0, 1.0, true, origin);
+        assert_eq!(r, Rect::new(1930, 20, 1960, 60));
+        // Physical host at 150% DPI: logical drag scales up, the
+        // physical window origin adds verbatim.
+        let r = overlay_rect_at(10.0, 20.0, 30.0, 40.0, 1.5, true, (1920, 100));
+        assert_eq!(r, Rect::new(1935, 130, 1980, 190));
+        // Logical host (macOS points): physical window position
+        // converts back to points before adding.
+        let origin =
+            overlay_window_origin_engine(slint::PhysicalPosition::new(3840, 200), 2.0, false);
+        assert_eq!(origin, (1920, 100));
+        let r = overlay_rect_at(10.0, 20.0, 30.0, 40.0, 2.0, false, origin);
+        assert_eq!(r, Rect::new(1930, 120, 1960, 160));
+        // Origin (0,0) is exactly the old overlay_rect behaviour.
+        assert_eq!(
+            overlay_rect_at(10.0, 20.0, 30.0, 40.0, 2.0, true, (0, 0)),
+            overlay_rect(10.0, 20.0, 30.0, 40.0, 2.0, true)
+        );
     }
 
     // -- cursor pixel / colour picker ----------------------------------------

@@ -150,6 +150,9 @@ export component ImageOverlayForm inherits Window {
         }
         key-pressed(event) => {
             if (event.text == Key.Escape) {
+                // Cancel mid-drag: clear the drag so the mouse-up
+                // that follows can't also report a selection.
+                root.dragging = false;
                 root.cancelled();
                 return accept;
             }

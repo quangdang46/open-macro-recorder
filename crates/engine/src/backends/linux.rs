@@ -969,20 +969,22 @@ impl X11Capture {
         (w > 0 && h > 0).then_some((w, h))
     }
 
-    /// Primary monitor size via RandR (`GetOutputPrimary` -> its
-    /// CRTC), falling back to the first active CRTC, then the root.
-    /// `Screen.PrimaryScreen.Bounds` semantics for UI placement /
-    /// overlay sizing — distinct from the root union above.
-    fn primary_size(&self) -> Option<(i32, i32)> {
+    /// Primary + active CRTC rects `(x, y, w, h)` via RandR
+    /// (`GetOutputPrimary` -> its CRTC, plus every active CRTC).
+    /// Shared by [`Self::primary_size`] / [`Self::primary_origin`]
+    /// so size and origin always describe the same monitor.
+    fn primary_crtc_rects(
+        &self,
+    ) -> Option<(Option<(i32, i32, i32, i32)>, Vec<(i32, i32, i32, i32)>)> {
         use x11rb::protocol::randr::ConnectionExt as _;
         let root = self.root()?;
-        let crtc_size = |crtc: u32| -> Option<(i32, i32)> {
+        let crtc_rect = |crtc: u32| -> Option<(i32, i32, i32, i32)> {
             if crtc == 0 {
                 return None;
             }
             let info = self.conn.randr_get_crtc_info(crtc, 0).ok()?.reply().ok()?;
             let (w, h) = (i32::from(info.width), i32::from(info.height));
-            (w > 0 && h > 0).then_some((w, h))
+            (w > 0 && h > 0).then_some((i32::from(info.x), i32::from(info.y), w, h))
         };
         let primary = self
             .conn
@@ -998,15 +1000,40 @@ impl X11Capture {
                     .reply()
                     .ok()
             })
-            .and_then(|info| crtc_size(info.crtc));
-        let active: Vec<(i32, i32)> = self
+            .and_then(|info| crtc_rect(info.crtc));
+        let active: Vec<(i32, i32, i32, i32)> = self
             .conn
             .randr_get_screen_resources_current(root)
             .ok()
             .and_then(|c| c.reply().ok())
-            .map(|res| res.crtcs.iter().filter_map(|c| crtc_size(*c)).collect())
+            .map(|res| res.crtcs.iter().filter_map(|c| crtc_rect(*c)).collect())
             .unwrap_or_default();
-        Some(primary_size_from(primary, &active, self.root_size()?))
+        Some((primary, active))
+    }
+
+    /// Primary monitor size via RandR (`GetOutputPrimary` -> its
+    /// CRTC), falling back to the first active CRTC, then the root.
+    /// `Screen.PrimaryScreen.Bounds` semantics for UI placement /
+    /// overlay sizing — distinct from the root union above.
+    fn primary_size(&self) -> Option<(i32, i32)> {
+        let (primary, active) = self.primary_crtc_rects()?;
+        let sizes: Vec<(i32, i32)> = active.iter().map(|&(_, _, w, h)| (w, h)).collect();
+        Some(primary_size_from(
+            primary.map(|(_, _, w, h)| (w, h)),
+            &sizes,
+            self.root_size()?,
+        ))
+    }
+
+    /// Primary monitor top-left in root coords — non-zero when a
+    /// secondary sits left of / above the primary (the root origin
+    /// is the union top-left). Same CRTC selection as
+    /// [`Self::primary_size`]; (0,0) when RandR has nothing.
+    fn primary_origin(&self) -> (i32, i32) {
+        match self.primary_crtc_rects() {
+            Some((primary, active)) => primary_origin_from(primary, &active),
+            None => (0, 0),
+        }
     }
 
     fn capture(&self, rect: Rect) -> Option<ScreenCapture> {
@@ -1638,6 +1665,20 @@ fn primary_size_from(
         .filter(|(w, h)| *w > 0 && *h > 0)
         .or_else(|| active.iter().copied().find(|(w, h)| *w > 0 && *h > 0))
         .unwrap_or(root)
+}
+
+/// Primary-monitor origin selection, mirroring [`primary_size_from`]:
+/// the RandR primary CRTC's `(x, y)` wins, else the first active
+/// CRTC's, else the root origin. Rects are `(x, y, w, h)`.
+fn primary_origin_from(
+    primary: Option<(i32, i32, i32, i32)>,
+    active: &[(i32, i32, i32, i32)],
+) -> (i32, i32) {
+    primary
+        .filter(|&(_, _, w, h)| w > 0 && h > 0)
+        .or_else(|| active.iter().copied().find(|&(_, _, w, h)| w > 0 && h > 0))
+        .map(|(x, y, _, _)| (x, y))
+        .unwrap_or((0, 0))
 }
 
 /// Union rect of the granted portal streams (logical compositor
@@ -4531,6 +4572,23 @@ impl PlatformHost for LinuxHost {
     fn primary_screen_height(&self) -> i32 {
         self.primary_screen_size().1
     }
+    fn primary_screen_origin(&self) -> (i32, i32) {
+        if portal_enabled() {
+            // First granted stream's compositor position (the same
+            // stream `primary_screen_size` measures); window
+            // placement itself is compositor-controlled on Wayland.
+            return self
+                .portal_if_established(|p| {
+                    p.streams()
+                        .iter()
+                        .find(|s| s.has_geometry && s.width > 0 && s.height > 0)
+                        .map(|s| (s.x, s.y))
+                })
+                .flatten()
+                .unwrap_or((0, 0));
+        }
+        self.with_x11(|x| x.primary_origin()).unwrap_or((0, 0))
+    }
     /// Strict variant: a rect that had to be clamped to the root
     /// window would shift the buffer origin, which this method's
     /// contract forbids — return `None` and let origin-aware
@@ -5574,6 +5632,31 @@ mod tests {
         assert_eq!(
             primary_size_from(Some((0, 0)), &[(0, 1080)], (1280, 800)),
             (1280, 800)
+        );
+    }
+
+    #[test]
+    fn primary_origin_prefers_primary_crtc_then_active_then_root() {
+        // Secondary left of the primary: root union starts at the
+        // secondary, the primary CRTC sits at x=1920. Pinning a
+        // fullscreen overlay to (0,0) would cover the secondary.
+        assert_eq!(
+            primary_origin_from(
+                Some((1920, 0, 1920, 1080)),
+                &[(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]
+            ),
+            (1920, 0)
+        );
+        // No RandR primary: first active CRTC (mirrors size choice).
+        assert_eq!(
+            primary_origin_from(None, &[(0, 1080, 1920, 1080), (0, 0, 1920, 1080)]),
+            (0, 1080)
+        );
+        assert_eq!(primary_origin_from(None, &[]), (0, 0));
+        // Degenerate primary rect falls through like the size path.
+        assert_eq!(
+            primary_origin_from(Some((1920, 0, 0, 1080)), &[(0, 0, 1920, 1080)]),
+            (0, 0)
         );
     }
 

@@ -248,6 +248,17 @@ pub trait PlatformHost: Send + Sync {
     fn primary_screen_height(&self) -> i32 {
         self.screen_height()
     }
+    /// `Screen.PrimaryScreen.Bounds` top-left in global screen
+    /// coords. (0,0) on Windows/macOS (the primary display anchors
+    /// the coordinate space) and headless; on Linux X11 the root
+    /// origin is the monitor-union top-left, so a primary display
+    /// right of / below a secondary sits at a non-zero offset.
+    /// Fullscreen-overlay placement must pin to THIS origin, not
+    /// (0,0), or the sheet covers the secondary monitor while the
+    /// primary stays uncovered.
+    fn primary_screen_origin(&self) -> (i32, i32) {
+        (0, 0)
+    }
     /// Whether engine screen coordinates / screen metrics are PHYSICAL
     /// pixels (Windows per-monitor-aware, Linux X11 root geometry) as
     /// opposed to logical units (macOS points, Wayland portal logical
