@@ -134,6 +134,19 @@ pub fn truncate_error_text(s: &str) -> String {
     format!("{head}… ({total} chars total)")
 }
 
+/// Largest macro file [`read_text_csharp`] will load. A `.mcr` is
+/// text (embedded images are base64 lines), so even a macro carrying
+/// many screenshots stays far below this; past it the whole-file read
+/// plus decode copies are an OOM-abort risk rather than a macro.
+pub const MAX_MACRO_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Most commands one parse will produce. Bounds the allocation a
+/// many-line file (or pasted text) can force — each command is a
+/// heap-allocated shared slot — while staying far above any recorded
+/// or hand-written macro. PLAY MACRO inlining has its own, tighter
+/// budget in the collection.
+pub const MAX_PARSED_COMMANDS: usize = 1_000_000;
+
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -586,7 +599,34 @@ pub fn read_text_csharp(path: &str) -> std::io::Result<String> {
             }
         }
     }
-    let bytes = std::fs::read(path)?;
+    read_text_csharp_capped(path, MAX_MACRO_FILE_BYTES)
+}
+
+/// [`read_text_csharp`] with an explicit byte cap (the seam its tests
+/// use, so they need no huge file). The size is checked from metadata
+/// before reading and again on the bytes actually read, so a file
+/// that grows between the two still fails with a clear error instead
+/// of being loaded whole.
+fn read_text_csharp_capped(path: &str, cap: u64) -> std::io::Result<String> {
+    let too_large = |len: u64| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("macro file is too large: {path} ({len} bytes, limit {cap} bytes)"),
+        )
+    };
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.is_file() && meta.len() > cap {
+            return Err(too_large(meta.len()));
+        }
+    }
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(too_large(bytes.len() as u64));
+    }
     Ok(decode_stream_reader(&bytes))
 }
 
@@ -882,6 +922,17 @@ pub fn parse_commands_detailed_with(
     text: &str,
     factories: &[Box<dyn CommandParser>],
 ) -> Result<Vec<ParsedCommand>, ParseError> {
+    parse_commands_detailed_capped(text, factories, MAX_PARSED_COMMANDS)
+}
+
+/// [`parse_commands_detailed_with`] with an explicit command cap (the
+/// seam its tests use). Past the cap the parse fails at the offending
+/// line instead of allocating commands without bound.
+fn parse_commands_detailed_capped(
+    text: &str,
+    factories: &[Box<dyn CommandParser>],
+    cap: usize,
+) -> Result<Vec<ParsedCommand>, ParseError> {
     let mut out = Vec::new();
     for (i, line) in csharp_lines(text).into_iter().enumerate() {
         let ctx = LineCtx {
@@ -893,6 +944,12 @@ pub fn parse_commands_detailed_with(
             continue;
         }
         out.extend(parse_raw_line(line, factories, &ctx)?);
+        if out.len() > cap {
+            return Err(ParseError::new(
+                &ctx,
+                format!("macro has more than {cap} commands"),
+            ));
+        }
     }
     Ok(out)
 }
@@ -922,6 +979,13 @@ pub fn parse_commands_lossy(text: &str) -> Vec<SharedCommand> {
         match parse_raw_line(line, &factories, &ctx) {
             Ok(cmds) => out.extend(cmds.into_iter().map(|p| p.command)),
             Err(_) => break,
+        }
+        // Same bound as the strict parse, applied as truncation: a
+        // PLAY MACRO child is parsed whole before the collection's
+        // inlining budget ever sees it.
+        if out.len() >= MAX_PARSED_COMMANDS {
+            out.truncate(MAX_PARSED_COMMANDS);
+            break;
         }
     }
     out
@@ -955,6 +1019,17 @@ pub fn parse_multiline_with(
     text: &str,
     factories: &[Box<dyn CommandParser>],
 ) -> Result<Vec<ParsedCommand>, ParseError> {
+    parse_multiline_capped(text, factories, MAX_PARSED_COMMANDS)
+}
+
+/// [`parse_multiline_with`] with an explicit command cap (the seam
+/// its tests use) — pasted/imported text gets the same bound as a
+/// file parse.
+fn parse_multiline_capped(
+    text: &str,
+    factories: &[Box<dyn CommandParser>],
+    cap: usize,
+) -> Result<Vec<ParsedCommand>, ParseError> {
     let mut out = Vec::new();
     for (i, segment) in text.split('\n').enumerate() {
         // `ReadCommandsFromMultilineString`: `IsNullOrWhiteSpace`
@@ -970,6 +1045,12 @@ pub fn parse_multiline_with(
         };
         if let Some(parsed) = command_from_string(segment, factories, &ctx)? {
             out.push(parsed);
+            if out.len() > cap {
+                return Err(ParseError::new(
+                    &ctx,
+                    format!("macro has more than {cap} commands"),
+                ));
+            }
         }
     }
     Ok(out)
@@ -1534,5 +1615,44 @@ mod tests {
         // DELAY:500, Mouse, Keyboard, TYPE TEXT -> 4 commands; trailer -> null.
         assert_eq!(cmds.len(), 4);
         assert!(!dump(&log).iter().any(|e| e.contains("abortkey")));
+    }
+
+    #[test]
+    fn parse_command_cap_fails_at_offending_line() {
+        // A many-line file must fail with a clear error at the line
+        // that crosses the cap instead of allocating commands
+        // without bound (small cap via the seam, no huge input).
+        let log = new_log();
+        let f = std_factories(&log);
+        let text = "ENDIF\nENDIF\nENDIF\nENDIF\n";
+        assert_eq!(
+            parse_commands_detailed_capped(text, &f, 4).unwrap().len(),
+            4
+        );
+        let err = expect_err(parse_commands_detailed_capped(text, &f, 3));
+        assert_eq!(err.line, 4);
+        assert!(err.message.contains("more than 3 commands"), "{err}");
+        let err = expect_err(parse_multiline_capped(text, &f, 3));
+        assert_eq!(err.line, 4);
+        assert!(err.message.contains("more than 3 commands"), "{err}");
+    }
+
+    #[test]
+    fn read_macro_file_cap_rejects_oversized_file() {
+        let path = std::env::temp_dir().join(format!(
+            "omr-mcr-cap-{}-{}.mcr",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, "ENDIF\n".repeat(20)).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let err = read_text_csharp_capped(&path_str, 10).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("too large"), "{err}");
+        assert!(read_text_csharp_capped(&path_str, 1_000).is_ok());
+        let _ = std::fs::remove_file(&path);
     }
 }
