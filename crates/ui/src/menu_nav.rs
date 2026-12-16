@@ -727,7 +727,8 @@ pub fn type_ahead(st: &MenuNavState, needle: &str, ctx: &NavCtx) -> MenuNavState
                     .to_lowercase()
                     .starts_with(needle)
             {
-                open_dropdown(&mut s, ctx, s.sel_top);
+                let top = s.sel_top;
+                open_dropdown(&mut s, ctx, top);
                 return s;
             }
             for off in 1..=n {
