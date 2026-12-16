@@ -168,3 +168,40 @@ fn delay_dormant_randomize_tail_dropped_on_save_like_csharp() {
     let reloaded = roundtrip("DELAY : 5 : 1 : 999");
     assert_eq!(delay_fields(&reloaded), (5, true, 999));
 }
+
+/// Raw-field separator loss is format-inherent and deliberately NOT
+/// escaped: raw fields store `" :: "` literally (fixtures
+/// 35-escapes-raw-fields / 57-raw-fields-more), so adding
+/// escape/unescape would change the meaning of existing files (a
+/// file named `a :: b.txt` would load as `a : b.txt`), and joining
+/// trailing fields on parse would break extra-fields-ignored
+/// (fixtures 27/36). The edit dialogs reject `" : "` in these
+/// fields instead; hand-edited lines keep the documented
+/// truncation/shift below.
+#[test]
+fn raw_field_separator_loss_is_format_inherent() {
+    // Literal " :: " survives verbatim in raw fields.
+    let cmd = parse_one("DELETE FILE : a :: b.txt");
+    assert_eq!(cmd.lock().unwrap().to_line(), "DELETE FILE : a :: b.txt");
+    let cmd = parse_one("TYPE DATE : a :: b");
+    assert_eq!(plain_text(&cmd), "a :: b");
+    // Extra trailing fields are ignored, not joined into the value.
+    let cmd = parse_one("TYPE DATE : MM/dd/yyyy : extra-field-ignored");
+    assert_eq!(plain_text(&cmd), "MM/dd/yyyy");
+    let cmd = parse_one("GOTO : target : extra1 : extra2");
+    assert_eq!(cmd.lock().unwrap().to_line(), "GOTO : target");
+    // A raw trailing value containing " : " truncates at the
+    // separator — the loss the dialogs now prevent creating.
+    let cmd = parse_one("OPEN WEBSITE : https://example.com/?q=a : b");
+    assert_eq!(
+        cmd.lock().unwrap().to_line(),
+        "OPEN WEBSITE : https://example.com/?q=a"
+    );
+    // A raw middle value containing " : " shifts the tail fields:
+    // REPEAT prompt text eats the random flag/upper limit slots.
+    let cmd = parse_one("REPEAT : 5 : 1 : 0 : How many : times? : 1 : 9");
+    assert_eq!(
+        cmd.lock().unwrap().to_line(),
+        "REPEAT : 0 : 1 : 0 : How many : 0 : 1"
+    );
+}

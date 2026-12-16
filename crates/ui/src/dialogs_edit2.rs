@@ -83,9 +83,9 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
-    multiline_text, notify_reject_focus, process_names_for_dialog, single_line_text,
-    window_titles_for_dialog,
-    DialogReject, EditDialogHooks, FocusField, NotifyRequest,
+    multiline_text, notify_reject_focus, process_names_for_dialog, reject_field_separator,
+    single_line_text, window_titles_for_dialog, DialogReject, EditDialogHooks, FocusField,
+    NotifyRequest,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
 /// (same C# base form).
@@ -376,9 +376,12 @@ impl FileOpenDraft {
         } else {
             single_line_text(&self.parameters_text)
         };
+        let filename = single_line_text(&self.path_text);
+        reject_field_separator(&filename)?;
+        reject_field_separator(&arguments)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::FileOpen(
             openrecorder_engine::command::FileOpenDialogFields {
-                filename: single_line_text(&self.path_text),
+                filename,
                 arguments,
                 run_as_administrator: self.run_as_admin,
             },
@@ -486,10 +489,14 @@ impl CopyFileDraft {
                 focus: "to",
             });
         }
+        let from_filename = single_line_text(&self.from_text);
+        let to_filename = single_line_text(&self.to_text);
+        reject_field_separator(&from_filename)?;
+        reject_field_separator(&to_filename)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::CopyFile(
             openrecorder_engine::command::CopyFileDialogFields {
-                from_filename: single_line_text(&self.from_text),
-                to_filename: single_line_text(&self.to_text),
+                from_filename,
+                to_filename,
             },
         ));
         Ok(())
@@ -545,10 +552,10 @@ impl DelFileDraft {
                 focus: "path",
             });
         }
+        let filename = single_line_text(&self.path_text);
+        reject_field_separator(&filename)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::FilePath(
-            openrecorder_engine::command::FilePathDialogFields {
-                filename: single_line_text(&self.path_text),
-            },
+            openrecorder_engine::command::FilePathDialogFields { filename },
         ));
         Ok(())
     }
@@ -601,10 +608,10 @@ impl IfFileExistsDraft {
                 focus: "path",
             });
         }
+        let filename = single_line_text(&self.path_text);
+        reject_field_separator(&filename)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::FilePath(
-            openrecorder_engine::command::FilePathDialogFields {
-                filename: single_line_text(&self.path_text),
-            },
+            openrecorder_engine::command::FilePathDialogFields { filename },
         ));
         Ok(())
     }
@@ -1109,11 +1116,15 @@ impl SetClipDraft {
                 focus: "clip",
             });
         }
+        // The clip text itself is escaped on write, but the prompt
+        // text after it is a raw trailing field.
+        let prompt_text = single_line_text(&self.prompt_text).trim().to_string();
+        reject_field_separator(&prompt_text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::SetClipboard(
             openrecorder_engine::command::SetClipboardDialogFields {
                 text: multiline_text(self.clip_text.trim()),
                 prompt_for_value: self.prompt_for_value,
-                prompt_text: single_line_text(&self.prompt_text).trim().to_string(),
+                prompt_text,
             },
         ));
         Ok(())
@@ -1294,10 +1305,10 @@ impl TypeDateDraft {
                 focus: "format",
             });
         }
+        let text = single_line_text(&self.format_text).trim().to_string();
+        reject_field_separator(&text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
-            openrecorder_engine::command::PlainTextDialogFields {
-                text: single_line_text(&self.format_text).trim().to_string(),
-            },
+            openrecorder_engine::command::PlainTextDialogFields { text },
         ));
         Ok(())
     }
@@ -1356,10 +1367,10 @@ impl TypeEnvirDraft {
                 focus: "var",
             });
         }
+        let text = single_line_text(&self.var_name_text);
+        reject_field_separator(&text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
-            openrecorder_engine::command::PlainTextDialogFields {
-                text: single_line_text(&self.var_name_text),
-            },
+            openrecorder_engine::command::PlainTextDialogFields { text },
         ));
         Ok(())
     }
@@ -2116,6 +2127,112 @@ mod tests {
             fields(&cmd),
             EditDialogFields::FileOpen(ref f) if f.filename == "orig"
         ));
+    }
+
+    #[test]
+    fn raw_fields_reject_field_separator() {
+        // Raw `.mcr` fields store " :: " literally, so a typed
+        // " : " would re-split on save/reload and truncate/shift.
+        // Every batch-2 raw-field draft rejects it and leaves the
+        // command untouched; literal " :: " stays accepted.
+        let cmd = shared(FileOpenCommand {
+            filename: "orig".into(),
+            arguments: String::new(),
+            run_as_administrator: false,
+        });
+        for draft in [
+            FileOpenDraft {
+                path_text: "a : b.exe".into(),
+                ..Default::default()
+            },
+            FileOpenDraft {
+                path_text: "app.exe".into(),
+                parameters_text: "--opt : value".into(),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(draft.commit(&cmd), Err(DialogReject::Message(_))));
+        }
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::FileOpen(ref f) if f.filename == "orig"
+        ));
+        let ok = FileOpenDraft {
+            path_text: "a :: b.exe".into(),
+            parameters_text: "arg :: val".into(),
+            ..Default::default()
+        };
+        ok.commit(&cmd).unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "OPEN FILE : a :: b.exe : arg :: val : 0"
+        );
+
+        let cmd = shared(CopyFileCommand {
+            from_filename: "a".into(),
+            to_filename: "b".into(),
+        });
+        let draft = CopyFileDraft {
+            from_text: "a : b.txt".into(),
+            to_text: "c.txt".into(),
+        };
+        assert!(draft.commit(&cmd).is_err());
+        let draft = CopyFileDraft {
+            from_text: "a.txt".into(),
+            to_text: "c : d.txt".into(),
+        };
+        assert!(draft.commit(&cmd).is_err());
+
+        let cmd = shared(DeleteFileCommand {
+            filename: "orig".into(),
+        });
+        let draft = DelFileDraft {
+            path_text: "a : b.txt".into(),
+        };
+        assert!(draft.commit(&cmd).is_err());
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::FilePath(ref f) if f.filename == "orig"
+        ));
+        // IF FILE EXISTS shares the FilePath payload and the check.
+        let draft = IfFileExistsDraft {
+            path_text: "a : b.txt".into(),
+        };
+        assert!(draft.commit(&cmd).is_err());
+
+        // SET CLIPBOARD text is escaped, but its prompt text is raw.
+        let cmd = shared(SetClipboardCommand::new("orig"));
+        let draft = SetClipDraft {
+            clip_text: "a : b".into(),
+            prompt_for_value: true,
+            prompt_text: "Enter : value".into(),
+        };
+        assert!(draft.commit(&cmd).is_err());
+        let draft = SetClipDraft {
+            prompt_text: "Enter value:".into(),
+            ..draft
+        };
+        draft.commit(&cmd).unwrap();
+
+        let cmd = shared(TypeDateCommand {
+            format_string: "yyyy".into(),
+        });
+        let draft = TypeDateDraft {
+            format_text: "HH : mm".into(),
+        };
+        assert!(draft.commit(&cmd).is_err());
+        let draft = TypeDateDraft {
+            format_text: "HH':'mm".into(),
+        };
+        draft.commit(&cmd).unwrap();
+
+        let cmd = shared(TypeEnvironmentCommand {
+            var_name: "PATH".into(),
+        });
+        let draft = TypeEnvirDraft {
+            var_name_text: "A : B".into(),
+        };
+        assert!(draft.commit(&cmd).is_err());
     }
 
     #[test]
