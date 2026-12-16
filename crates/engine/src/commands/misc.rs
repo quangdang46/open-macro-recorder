@@ -542,12 +542,32 @@ impl MoveWindowCommand {
     }
 }
 
+/// Playback clamp for the MOVE WINDOW rect, matching the edit
+/// dialog's field ranges (position ±100000, size 0..=100000 with
+/// zero rejected for the Normal state). The dialog cannot produce
+/// anything wider, but a hand-edited file can carry i32 extremes:
+/// unclamped, those reach the platform calls raw — X11 truncates
+/// coordinates/sizes to its 16-bit wire fields (a width of
+/// 2_000_000_000 landed as 37888), and a negative or zero size
+/// makes the resize leg fail or collapse the window instead of
+/// moving it. The stored rect is untouched, so the file still
+/// round-trips verbatim; only the applied rect is clamped. Size
+/// clamps to 1..=100000 (the dialog's non-zero rule), position to
+/// ±100000 (far beyond any virtual-screen extent).
+fn clamp_move_window_rect(rect: Rect) -> Rect {
+    let left = rect.left.clamp(-100_000, 100_000);
+    let top = rect.top.clamp(-100_000, 100_000);
+    let width = rect.width().clamp(1, 100_000);
+    let height = rect.height().clamp(1, 100_000);
+    Rect::new(left, top, left + width, top + height)
+}
+
 impl MacroCommand for MoveWindowCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         // Specified: ShowWindow(state) always; the rect is applied
         // (ResizeWindowByCaption) only when State == Normal (0).
         let rect = if self.state == 0 {
-            Some(self.rect)
+            Some(clamp_move_window_rect(self.rect))
         } else {
             None
         };
@@ -1499,6 +1519,51 @@ mod tests {
         run(&mut c, &host, &mut pb);
         assert!(host.window_ops.lock().unwrap()[1].contains("state=2"));
         assert!(host.window_ops.lock().unwrap()[1].contains("rect=None"));
+    }
+
+    #[test]
+    fn move_window_playback_clamps_extreme_rect() {
+        // The edit dialog limits position to ±100000 and size to
+        // 0..=100000 (non-zero for Normal), but a hand-edited file
+        // can carry i32 extremes. Playback clamps the applied rect
+        // to the dialog ranges; the stored rect (and therefore the
+        // serialized line) stays verbatim.
+        let host = MockHost::new(100, 100);
+        let mut pb = playback();
+        let mut c = MoveWindowCommand {
+            window_caption: "W".into(),
+            treat_as_regex: false,
+            state: 0,
+            // L/T past the dialog bound, W/H wrapping through the
+            // edge encoding (right = L + W overflows i32).
+            rect: Rect::new(100_001, -100_001, i32::MIN, i32::MAX),
+        };
+        run(&mut c, &host, &mut pb);
+        let ops = host.window_ops.lock().unwrap();
+        assert!(
+            ops[0].contains(
+                "rect=Some(Rect { left: 100000, top: -100000, right: 200000, bottom: 0 })"
+            ),
+            "extreme rect must clamp to ±100000 pos / 100000 size: {}",
+            ops[0]
+        );
+        drop(ops);
+        assert_eq!(c.rect, Rect::new(100_001, -100_001, i32::MIN, i32::MAX));
+
+        // Boundary values pass through unchanged; degenerate sizes
+        // clamp up to 1 so the move leg still applies.
+        assert_eq!(
+            clamp_move_window_rect(Rect::new(-100_000, 100_000, 0, 200_000)),
+            Rect::new(-100_000, 100_000, 0, 200_000)
+        );
+        assert_eq!(
+            clamp_move_window_rect(Rect::new(i32::MIN, i32::MAX, i32::MIN, i32::MAX)),
+            Rect::new(-100_000, 100_000, -99_999, 100_001)
+        );
+        assert_eq!(
+            clamp_move_window_rect(Rect::new(10, 20, 5, 20)),
+            Rect::new(10, 20, 11, 21)
+        );
     }
 
     // ---------- process behaviour ----------
