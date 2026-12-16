@@ -460,6 +460,11 @@ impl PlatformHost for WindowsHost {
     fn screen_height(&self) -> i32 {
         screen::screen_height()
     }
+    /// Search bounds = whole virtual screen (all monitors), not
+    /// just the primary — see `screen::virtual_screen_bounds`.
+    fn screen_bounds(&self) -> Rect {
+        screen::virtual_screen_bounds()
+    }
     fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
         screen::capture_screen_rgb24(rect)
     }

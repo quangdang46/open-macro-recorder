@@ -36,7 +36,7 @@ use crate::backends::screen_iface::{
     switch_color_format_bgr_rgb,
 };
 #[cfg(windows)]
-use crate::backends::windows_pure::dib_getdibits_fully_read;
+use crate::backends::windows_pure::{dib_getdibits_fully_read, virtual_bounds_from_metrics};
 
 // ---------------------------------------------------------------------------
 // Pure / metric helpers (compiled on every platform so `cargo check` stays
@@ -48,12 +48,16 @@ use crate::backends::windows_pure::dib_getdibits_fully_read;
 mod metrics {
     pub const CXSCREEN: i32 = 0; // SM_CXSCREEN
     pub const CYSCREEN: i32 = 1; // SM_CYSCREEN
+    pub const XVIRTUALSCREEN: i32 = 76; // SM_XVIRTUALSCREEN
+    pub const YVIRTUALSCREEN: i32 = 77; // SM_YVIRTUALSCREEN
+    pub const CXVIRTUALSCREEN: i32 = 78; // SM_CXVIRTUALSCREEN
+    pub const CYVIRTUALSCREEN: i32 = 79; // SM_CYVIRTUALSCREEN
 }
 
 /// Primary-monitor width — implementation of `Host.ScreenWidth =
 /// GetSystemMetrics(SM_CXSCREEN)`. Note this is the
-/// *primary* monitor only, matching the specified exactly; multi-monitor whole-
-/// screen searches are bounded by it just like the specified behaviour.
+/// *primary* monitor only, matching the specified exactly; screen
+/// SEARCHES use [`virtual_screen_bounds`] instead (see there).
 #[cfg(windows)]
 pub fn screen_width() -> i32 {
     // SAFETY: GetSystemMetrics has no preconditions and cannot fail.
@@ -65,6 +69,32 @@ pub fn screen_width() -> i32 {
 pub fn screen_height() -> i32 {
     // SAFETY: GetSystemMetrics has no preconditions and cannot fail.
     unsafe { win::GetSystemMetrics(metrics::CYSCREEN) }
+}
+
+/// Whole virtual screen (all monitors, possibly negative origin) —
+/// the bounds screen searches may cover. The specified behaviour
+/// bounded FIND PIXEL / IF PIXEL FOUND / FIND IMAGE to the primary
+/// monitor, so a pixel on a secondary display never matched even
+/// with an explicit search rect or foreground-window-only on that
+/// display (the clamp discarded it). macOS/Linux already search
+/// the monitor union; Windows now does the same via
+/// `SM_*VIRTUALSCREEN`. `BitBlt` from `GetDC(NULL)` already
+/// operates in virtual-screen coordinates, so capture needs no
+/// change. Falls back to the primary rect when the virtual
+/// metrics report an empty size (single-monitor drivers always
+/// report the primary as the virtual screen, so this is only a
+/// guard).
+#[cfg(windows)]
+pub fn virtual_screen_bounds() -> Rect {
+    // SAFETY: GetSystemMetrics has no preconditions and cannot fail.
+    unsafe {
+        let x = win::GetSystemMetrics(metrics::XVIRTUALSCREEN);
+        let y = win::GetSystemMetrics(metrics::YVIRTUALSCREEN);
+        let w = win::GetSystemMetrics(metrics::CXVIRTUALSCREEN);
+        let h = win::GetSystemMetrics(metrics::CYVIRTUALSCREEN);
+        let (l, t, r, b) = virtual_bounds_from_metrics(x, y, w, h, screen_width(), screen_height());
+        Rect::new(l, t, r, b)
+    }
 }
 
 // ---------------------------------------------------------------------------
