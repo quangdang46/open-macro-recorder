@@ -1002,9 +1002,9 @@ pub const PLAYBACK_STRIP_HEIGHT: i32 = 31;
 /// (`FormBorderStyle.None`) so `Width == ClientSize.Width == 547`, and
 /// `Left = WorkingArea.Width - Width` uses that stale 547 — the strip's
 /// right edge lands `547 - toolStrip.Width` px LEFT of the working-area
-/// edge for short statuses (quirk kept). The 547 is logical px — on
-/// Windows it is DPI-scaled by [`designer_width_px`] before the
-/// subtraction (`AutoScaleMode.Font`).
+/// edge for short statuses (quirk kept). The 547 is logical px — it
+/// is scaled by [`designer_width_px`] before the subtraction whenever
+/// the working-area basis is physical px (`AutoScaleMode.Font`).
 pub const PLAYBACK_STRIP_DESIGNER_WIDTH: i32 = 547;
 /// RecordForm: `ClientSize 268x30`, then `Width = toolStrip1.Width` (~249 —
 /// reference_recordform.png measures the autosized strip at 249px) and
@@ -1023,34 +1023,28 @@ pub const RECORD_STRIP_HEIGHT: i32 = 31;
 pub const RECORD_STRIP_DESIGNER_WIDTH: i32 = 268;
 
 /// The designer `ClientSize.Width` constants are LOGICAL px (96-DPI
-/// units) for forms with `AutoScaleMode.Font` — the desktop UI expands them
-/// by the system DPI before `Left = wa.Width - Width`. On Windows the
-/// working-area metrics `strip_origin` receives are PHYSICAL px
-/// (PER_MONITOR_AWARE `SPI_GETWORKAREA` / `GetSystemMetrics`), so
-/// the designer width must be scaled to share units — subtracting the
-/// raw designer width would park the strip's right edge
-/// `width * (dpi/96 - 1)` px too far right at >100% scaling. Only the
-/// PLAYBACK strip uses this: RecordForm's `AutoScaleMode.None`
-/// leaves `Width` unscaled, so its 268 is
-/// subtracted raw in [`record_strip_origin`]. No-op off Windows:
-/// macOS working-area values are already points (== the designer's
-/// logical px).
-#[cfg(windows)]
-fn designer_width_px(width: i32) -> i32 {
-    // `GetDpiForSystem` needs the `Win32_UI_HiDpi` windows-sys feature
-    // this crate doesn't enable — declare the user32 import directly.
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetDpiForSystem() -> u32;
+/// units). The Slint strip renders at `logical * scale_factor`
+/// PHYSICAL px on every platform, so when the width basis the origin
+/// subtracts from is PHYSICAL px (Windows PER_MONITOR_AWARE
+/// `SPI_GETWORKAREA`/`SM_CXSCREEN`, Linux X11 root/`_NET_WORKAREA`)
+/// the designer width must be scaled by the STRIP WINDOW's own scale
+/// factor to share units — subtracting the raw designer width parks
+/// the strip's right edge `width * (sf - 1)` px too far right, off
+/// the working area entirely at 200% (audit 2026-12-16: the old code
+/// scaled only on Windows, via `GetDpiForSystem`, which also missed
+/// mixed-DPI secondaries and the `UiScalePercent` override; Linux
+/// X11 at >100% and any `UiScalePercent` >100% overflowed). When the
+/// basis is logical (macOS points, Wayland portal geometry) the
+/// designer width already shares its units at native scale and passes
+/// through. Callers must pass the strip's CURRENT scale factor and
+/// recompute while pinning: pre-show `scale_factor()` can still be
+/// the 1.0 default.
+pub fn designer_width_px(width: i32, scale_factor: f32, basis_physical: bool) -> i32 {
+    if basis_physical {
+        (width as f32 * scale_factor.max(f32::EPSILON)).round() as i32
+    } else {
+        width
     }
-    // SAFETY: parameterless user32 getter; cannot fail.
-    let dpi = unsafe { GetDpiForSystem() };
-    (width as f32 * dpi as f32 / 96.0) as i32
-}
-
-#[cfg(not(windows))]
-fn designer_width_px(width: i32) -> i32 {
-    width
 }
 
 // ---------- PlaybackForm progress / count math ----------
@@ -1224,12 +1218,14 @@ pub fn playback_strip_origin(
     wa_top: i32,
     wa_width: i32,
     on_the_right: bool,
+    scale_factor: f32,
+    basis_physical: bool,
 ) -> (i32, i32) {
     strip_origin(
         wa_top,
         wa_left,
         wa_width,
-        designer_width_px(PLAYBACK_STRIP_DESIGNER_WIDTH),
+        designer_width_px(PLAYBACK_STRIP_DESIGNER_WIDTH, scale_factor, basis_physical),
         on_the_right,
     )
 }
@@ -1337,23 +1333,23 @@ pub fn record_strip_origin(
     wa_top: i32,
     screen_bounds_width: i32,
     on_the_right: bool,
+    scale_factor: f32,
+    basis_physical: bool,
 ) -> (i32, i32) {
     strip_origin(
         wa_top,
         wa_left,
         screen_bounds_width,
         // The ctor reads `Width` before Load resizes the form to ~249.
-        // RAW 268 — RecordForm's `AutoScaleMode.None`
-        // means the desktop UI never DPI-scales `Width`, so C# subtracts 268
-        // device px even at >100% system DPI. `screen_bounds_width` is
-        // already physical px on Windows (PER_MONITOR_AWARE
-        // `SM_CXSCREEN`), matching the unscaled device-px `Width`.
-        // Residual divergence: the Slint strip still renders 249 logical
-        // px * scale_factor physically, wider than C#'s fixed 249 device
-        // px at >100% DPI, so its right edge overshoots where C#'s lands
-        // ~19px left of `Bounds.Width` — same class of gap as the
-        // playback strip's scaled width.
-        RECORD_STRIP_DESIGNER_WIDTH,
+        // C#'s RecordForm is `AutoScaleMode.None`, so it subtracts a raw
+        // 268 DEVICE px and renders 249 device px at any DPI. Our strip
+        // renders 249 LOGICAL px * scale_factor, so subtracting the raw
+        // 268 from a physical basis pushed its right edge off-screen at
+        // >100% scaling (the old documented residual). Scaling the 268
+        // by the same factor keeps the ~19-logical-px quirk inset
+        // proportional and the strip on screen; at sf=1 this is exactly
+        // the C# placement.
+        designer_width_px(RECORD_STRIP_DESIGNER_WIDTH, scale_factor, basis_physical),
         on_the_right,
     )
 }
@@ -3204,16 +3200,37 @@ mod tests {
     #[test]
     fn playback_origin_left_and_right() {
         // wa: left=0, top=0, width=1920; not on right -> (0,0)
-        assert_eq!(playback_strip_origin(0, 0, 1920, false), (0, 0));
-        // on right -> 1920 - designer_width_px(547) = 1373 at 96 DPI
-        // (ctor sees the borderless designer ClientSize.Width,
-        // WorkingArea.Width basis). Expected is computed through the
-        // same scaler so the test holds on >100%-DPI Windows hosts.
-        let expect_x = 1920 - designer_width_px(PLAYBACK_STRIP_DESIGNER_WIDTH);
-        assert_eq!(playback_strip_origin(0, 0, 1920, true), (expect_x, 0));
+        assert_eq!(playback_strip_origin(0, 0, 1920, false, 1.0, true), (0, 0));
+        // on right -> 1920 - 547 = 1373 at 96 DPI (ctor sees the
+        // borderless designer ClientSize.Width, WorkingArea.Width
+        // basis).
+        assert_eq!(
+            playback_strip_origin(0, 0, 1920, true, 1.0, true),
+            (1373, 0)
+        );
+        // HiDPI physical basis (200% X11/Windows, 3840px working area):
+        // the designer width scales with the strip or its right edge
+        // lands 547px past the working area. Fractional 150% rounds.
+        assert_eq!(
+            playback_strip_origin(0, 0, 3840, true, 2.0, true),
+            (3840 - 1094, 0)
+        );
+        assert_eq!(
+            playback_strip_origin(0, 0, 2880, true, 1.5, true),
+            (2880 - 821, 0)
+        );
+        // Logical basis (macOS points / Wayland): no scaling, the
+        // designer width already shares the basis units.
+        assert_eq!(
+            playback_strip_origin(0, 0, 1920, true, 2.0, false),
+            (1373, 0)
+        );
         // non-zero working-area origin is preserved on the left side
         // (wa_left=30, wa_top=40 -> x=30, y=40)
-        assert_eq!(playback_strip_origin(30, 40, 1880, false), (30, 40));
+        assert_eq!(
+            playback_strip_origin(30, 40, 1880, false, 2.0, true),
+            (30, 40)
+        );
     }
 
     #[test]
@@ -3223,8 +3240,23 @@ mod tests {
         // subtracts the DESIGNER width (268) — Load later shrinks the form
         // to the ~249px toolStrip width, so the right edge lands ~19px
         // LEFT of the screen edge.
-        assert_eq!(record_strip_origin(0, 0, 1920, true), (1920 - 268, 0));
-        assert_eq!(record_strip_origin(0, 0, 1920, false), (0, 0));
+        assert_eq!(
+            record_strip_origin(0, 0, 1920, true, 1.0, true),
+            (1920 - 268, 0)
+        );
+        assert_eq!(record_strip_origin(0, 0, 1920, false, 1.0, true), (0, 0));
+        // HiDPI physical basis: 268 scales with the rendered strip
+        // (249 logical * sf) so the ~19px quirk inset stays
+        // proportional instead of the right edge overflowing.
+        assert_eq!(
+            record_strip_origin(0, 0, 3840, true, 2.0, true),
+            (3840 - 536, 0)
+        );
+        // Logical basis passes through unscaled.
+        assert_eq!(
+            record_strip_origin(0, 0, 1920, true, 2.0, false),
+            (1920 - 268, 0)
+        );
     }
 
     // ---- tooltips ----

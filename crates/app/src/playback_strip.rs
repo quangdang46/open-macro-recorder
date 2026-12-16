@@ -321,42 +321,35 @@ fn working_area_origin_extent(screen_w: i32) -> (i32, i32, i32) {
 
 /// PlaybackForm ctor: `Top = wa.Top`, `Left = wa.Left`, or
 /// `Left = wa.Width - Width` (the SCALED designer width — the form's
-/// `AutoScaleMode.Font` expands `ClientSize.Width` by system DPI before
+/// `AutoScaleMode.Font` expands `ClientSize.Width` by DPI before
 /// `Left` is computed) when `Settings.PlayRecFormsOnTheRight`.
-/// Port of `playback_strip_origin` + `designer_width_px`.
+/// Port of `playback_strip_origin` + `designer_width_px` (strips.rs):
+/// the designer width is LOGICAL px and the strip renders at
+/// `logical * scale_factor` physical px, so on a physical-px basis
+/// (Windows PER_MONITOR_AWARE, Linux X11) it scales by the strip
+/// window's OWN scale factor — the old Windows-only
+/// `GetDpiForSystem` scaling missed Linux X11 HiDPI, mixed-DPI
+/// secondaries and `UiScalePercent`, overflowing the right edge.
+/// Logical bases (macOS points, Wayland portal) pass through.
 fn playback_strip_origin(
     wa_left: i32,
     wa_top: i32,
     wa_width: i32,
     on_the_right: bool,
+    scale_factor: f32,
+    basis_physical: bool,
 ) -> (i32, i32) {
+    let designer = if basis_physical {
+        (PLAYBACK_STRIP_DESIGNER_WIDTH as f32 * scale_factor.max(f32::EPSILON)).round() as i32
+    } else {
+        PLAYBACK_STRIP_DESIGNER_WIDTH
+    };
     let x = if on_the_right {
-        wa_width - designer_width_px(PLAYBACK_STRIP_DESIGNER_WIDTH)
+        wa_width - designer
     } else {
         wa_left
     };
     (x, wa_top)
-}
-
-/// The designer width is LOGICAL px for `AutoScaleMode.Font` forms;
-/// `SPI_GETWORKAREA` returns physical px under PER_MONITOR_AWARE, so the
-/// width must be DPI-scaled to share units (strips.rs `designer_width_px`).
-#[cfg(windows)]
-fn designer_width_px(width: i32) -> i32 {
-    // `GetDpiForSystem` needs the `Win32_UI_HiDpi` windows-sys feature —
-    // declare the user32 import directly (same trick as strips.rs).
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetDpiForSystem() -> u32;
-    }
-    // SAFETY: parameterless user32 getter; cannot fail.
-    let dpi = unsafe { GetDpiForSystem() };
-    (width as f32 * dpi as f32 / 96.0) as i32
-}
-
-#[cfg(not(windows))]
-fn designer_width_px(width: i32) -> i32 {
-    width
 }
 
 /// Convert a strip origin to physical pixels for `Window::set_position`.
@@ -573,9 +566,12 @@ fn make_strip_window_non_key(window: &objc2_app_kit::NSWindow) {
 /// component access stays on that thread.
 pub(crate) struct PlaybackStripUi {
     strip: PlaybackStrip,
-    /// `(logical x, y)` ctor origin — re-applied every tick because
-    /// `set_position` before the winit window is realised is dropped.
-    origin: (i32, i32),
+    /// Ctor placement inputs `(screen_w, on_the_right, basis_physical)`
+    /// — the origin is recomputed with the strip's current scale
+    /// factor on every apply (pre-show `scale_factor()` can still be
+    /// the 1.0 default, and `set_position` before the winit window is
+    /// realised is dropped, so the tick re-applies it).
+    placement: (i32, bool, bool),
     /// `tbtnPlayPause`/`tbtnAbort` tooltip suffix — the specified
     /// `AutoToolTip` shows `button.Text`, which `PlaybackForm_Load`
     /// mutates to `"<verb>(<hotkey>)"`; only the verb mutates afterwards
@@ -600,6 +596,7 @@ impl PlaybackStripUi {
         engine: &Arc<PlaybackEngine>,
         settings: &Settings,
         screen_w: i32,
+        basis_physical: bool,
     ) -> Option<Self> {
         if std::env::var_os(NO_UI_ENV).is_some() {
             return None;
@@ -627,12 +624,10 @@ impl PlaybackStripUi {
         // PlaybackForm ctor placement: WorkingArea top/left, or
         // `WorkingArea.Width - Width` (scaled designer width) when
         // `PlayRecFormsOnTheRight`.
-        let (wa_left, wa_top, wa_w) = working_area_origin_extent(screen_w);
-        let origin = playback_strip_origin(
-            wa_left,
-            wa_top,
-            wa_w,
+        let placement = (
+            screen_w,
             settings.play_rec_forms_on_the_right,
+            basis_physical,
         );
 
         // Callbacks — `tbtnPlayPause` -> PauseResumePlayback,
@@ -888,9 +883,15 @@ fn push_state(strip: &PlaybackStrip, s: &StripState, pause_tip_suffix: &str) {
 
 /// `Window::set_position` in physical pixels — re-applied while shown
 /// because pre-realisation calls are dropped.
-fn apply_origin(strip: &PlaybackStrip, origin: (i32, i32)) {
-    let (px, py) = strip_position_pixels_pub(origin.0, origin.1, strip.window().scale_factor());
-    strip.window().set_position(slint::PhysicalPosition::new(px, py));
+fn apply_origin(strip: &PlaybackStrip, placement: (i32, bool, bool)) {
+    let (screen_w, on_the_right, basis_physical) = placement;
+    let (wa_left, wa_top, wa_w) = working_area_origin_extent(screen_w);
+    let sf = strip.window().scale_factor();
+    let origin = playback_strip_origin(wa_left, wa_top, wa_w, on_the_right, sf, basis_physical);
+    let (px, py) = strip_position_pixels_pub(origin.0, origin.1, sf);
+    strip
+        .window()
+        .set_position(slint::PhysicalPosition::new(px, py));
 }
 
 #[cfg(test)]
@@ -1234,6 +1235,28 @@ mod tests {
     }
 
     #[test]
+    fn playback_origin_scales_designer_width_on_physical_basis() {
+        // 96 DPI: exact C# placement.
+        assert_eq!(
+            playback_strip_origin(0, 0, 1920, true, 1.0, true),
+            (1373, 0)
+        );
+        assert_eq!(playback_strip_origin(0, 0, 1920, false, 2.0, true), (0, 0));
+        // 200% physical basis (Windows/Linux X11): designer width
+        // scales with the rendered strip or the right edge overflows
+        // the working area by 547px.
+        assert_eq!(
+            playback_strip_origin(0, 0, 3840, true, 2.0, true),
+            (3840 - 1094, 0)
+        );
+        // Logical basis (macOS points / Wayland): unscaled.
+        assert_eq!(
+            playback_strip_origin(0, 0, 1920, true, 2.0, false),
+            (1373, 0)
+        );
+    }
+
+    #[test]
     fn maybe_new_returns_none_when_no_ui_env() {
         // `OPENRECORDER_RUN_NO_UI` forces the headless path without
         // touching Slint — deterministic on any machine, display or not.
@@ -1242,7 +1265,7 @@ mod tests {
         let _guard = EnvVar::set(NO_UI_ENV, "1");
         let engine = engine();
         assert!(
-            PlaybackStripUi::maybe_new(&engine, &Settings::default(), 1920).is_none(),
+            PlaybackStripUi::maybe_new(&engine, &Settings::default(), 1920, true).is_none(),
             "OPENRECORDER_RUN_NO_UI must suppress the strip"
         );
     }

@@ -979,6 +979,13 @@ impl LauncherRuntime {
         self.inner.host.primary_screen_width()
     }
 
+    /// Whether `screen_width` / working-area metrics are physical px
+    /// (Windows, Linux X11) vs logical units (macOS points, Wayland
+    /// portal) — strip designer-width scaling keys off this.
+    pub fn screen_coords_physical(&self) -> bool {
+        self.inner.host.screen_coords_physical()
+    }
+
     /// Row id (store index or [`GHOST_ROW_ID_BASE`] ghost id) currently
     /// playing — `None` when nothing plays. Negative sentinels
     /// (`usize::MAX` replay index, -1) map to `None`.

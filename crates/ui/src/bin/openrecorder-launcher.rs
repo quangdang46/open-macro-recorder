@@ -1339,6 +1339,8 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                                     wa_top,
                                     wa_w,
                                     st.runtime.play_rec_forms_on_the_right(),
+                                    strip.window().scale_factor(),
+                                    st.runtime.screen_coords_physical(),
                                 );
                                 playback_strip_pos = Some((x, y));
                                 let _ = strip.show();
@@ -1349,10 +1351,25 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     if want {
                         // Re-apply the strip origin — see `record_strip_pos`
                         // in main.rs for why this runs every tick.
-                        if let (Some((x, y)), Some(strip)) = (
+                        if let (Some(_), Some(strip)) = (
                             playback_strip_pos,
                             playback_strip_weak.as_ref().and_then(|w| w.upgrade()),
                         ) {
+                            // Recompute with the current scale factor —
+                            // the show-edge origin may carry the
+                            // pre-realisation 1.0 default (HiDPI
+                            // right-edge overflow; see main.rs).
+                            let w = st.runtime.screen_width();
+                            let (wa_left, wa_top, wa_w) = strips::working_area_origin_extent(w);
+                            let (x, y) = strips::playback_strip_origin(
+                                wa_left,
+                                wa_top,
+                                wa_w,
+                                st.runtime.play_rec_forms_on_the_right(),
+                                strip.window().scale_factor(),
+                                st.runtime.screen_coords_physical(),
+                            );
+                            playback_strip_pos = Some((x, y));
                             let (px, py) =
                                 strips::strip_position_pixels(x, y, strip.window().scale_factor());
                             strip

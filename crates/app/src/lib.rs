@@ -986,6 +986,7 @@ fn play_payload_impl(
     // `Screen.PrimaryScreen` extent fallback for the strip's ctor
     // placement — read before the host moves into the engine.
     let screen_w = platform_host.primary_screen_width();
+    let screen_physical = platform_host.screen_coords_physical();
 
     // `host.IsStoppedFunc = () => engine.IsStopped`: the playback proxy
     // already ORs the engine stop flag, so a constant-false predicate gives
@@ -1040,6 +1041,7 @@ fn play_payload_impl(
             &engine,
             &engine.settings(),
             screen_w,
+            screen_physical,
         )
     } else {
         None
