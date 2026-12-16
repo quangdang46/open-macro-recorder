@@ -611,6 +611,26 @@ pub fn recorded_mouse_dispatch(msg: u32) -> RecordedMouseDispatch {
     }
 }
 
+/// Pure core of `windows/screen.rs::virtual_screen_bounds`: virtual-screen origin +
+/// size to `(left, top, right, bottom)` edges, falling back to the
+/// primary rect `(0, 0, primary_w, primary_h)` on an empty virtual
+/// size. Compiled on every platform so the geometry is unit-tested
+/// off-Windows.
+pub(crate) fn virtual_bounds_from_metrics(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    primary_w: i32,
+    primary_h: i32,
+) -> (i32, i32, i32, i32) {
+    if w > 0 && h > 0 {
+        (x, y, x.saturating_add(w), y.saturating_add(h))
+    } else {
+        (0, 0, primary_w, primary_h)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1269,5 +1289,26 @@ mod tests {
         // capture in practice (guarded upstream), but the predicate is
         // an exact equality like the specified `lines != h` check.
         assert!(dib_getdibits_fully_read(0, 0));
+    }
+
+    #[test]
+    fn virtual_bounds_cover_secondary_monitors() {
+        // Secondary 1920x1080 left of a 2560x1440 primary: virtual
+        // origin is negative and the union extends past the primary
+        // on both axes — FIND PIXEL's clamp must keep those pixels.
+        assert_eq!(
+            virtual_bounds_from_metrics(-1920, -200, 4480, 1640, 2560, 1440),
+            (-1920, -200, 2560, 1440)
+        );
+        // Single monitor: virtual == primary.
+        assert_eq!(
+            virtual_bounds_from_metrics(0, 0, 1920, 1080, 1920, 1080),
+            (0, 0, 1920, 1080)
+        );
+        // Empty virtual metrics fall back to the primary rect.
+        assert_eq!(
+            virtual_bounds_from_metrics(0, 0, 0, 0, 1920, 1080),
+            (0, 0, 1920, 1080)
+        );
     }
 }
