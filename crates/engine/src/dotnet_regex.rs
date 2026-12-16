@@ -2331,7 +2331,10 @@ mod tests {
         assert_eq!(ready("[(?n)]"), "[(?n)]");
         assert_eq!(ready(r"\\Z"), r"\\Z");
         assert_eq!(ready(r"[\\e]"), r"[\\e]");
-        assert_eq!(ready(r"(?#\Z(?n))x"), "x");
+        // A comment ends at the first `)` (.NET too), so the
+        // lookalikes inside it never route.
+        assert_eq!(ready(r"(?#\Z)x"), "x");
+        assert_eq!(ready(r"(?#(?n)x"), "x");
         assert_eq!(ready("(?i)abc"), "(?i)abc");
         assert_eq!(fancy(r"(?<w>a)\k<w>"), r"(?P<w>a)\k<w>");
         assert_eq!(fancy("(?<w>a)?(?(<w>)b|c)"), "(?P<w>a)?(?(<w>)b|c)");
@@ -2368,7 +2371,8 @@ mod tests {
         assert!(!balancing_matches(r"^a\eb$", "aeb"));
         assert!(balancing_matches(r"^[\e]$", "\u{1b}"));
         assert!(balancing_matches(r"^a\cAb$", "a\u{1}b"));
-        assert!(balancing_matches(r"^[\cA-\cZ]$", "\u{1b}"));
+        assert!(balancing_matches(r"^[\cA-\cZ]$", "\u{1a}"));
+        assert!(!balancing_matches(r"^[\cA-\cZ]$", "\u{1b}"));
         assert!(!balancing_matches(r"^[\cA-\cZ]$", "a"));
         assert!(balancing_matches(r"^a\0b$", "a\0b"));
         assert!(!balancing_matches(r"^a\0b$", "ab"));
