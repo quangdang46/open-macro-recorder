@@ -10,11 +10,16 @@
 //!
 //! internal design notes E2: Windows gets the identical HKCU writes (interop with
 //! an installed specified is one-way but harmless — last writer wins, same
-//! as running the specified behaviour). macOS association requires a bundled `.app`
-//! (`Info.plist` `CFBundleDocumentTypes` / LaunchServices
-//! `LSSetDefaultRoleHandlerForContentType`) and is deferred to the
-//! bundling bead — [`register_mcr_association`] is a documented no-op
-//! there. Linux writes the freedesktop equivalents instead (APP-1):
+//! as running the specified behaviour). macOS association is declared
+//! by the bundled `.app` instead (`packaging/macos/Info.plist.in`
+//! `CFBundleDocumentTypes` + exported UTI, assembled by
+//! `scripts/package-macos.sh`; the delivered `kAEOpenDocuments`
+//! event is handled in `crates/ui/src/open_documents.rs`), so there
+//! is nothing to write at runtime and [`register_mcr_association`]
+//! is a documented no-op there — it deliberately does not force
+//! itself as the default handler via
+//! `LSSetDefaultRoleHandlerForContentType`. Linux writes the
+//! freedesktop equivalents instead (APP-1):
 //! a shared-mime-info package for `*.mcr`, a `.desktop` entry whose
 //! `Exec` opens the file with this exe, and a `mimeapps.list` default
 //! handler entry; `update-mime-database` / `update-desktop-database`
@@ -92,7 +97,8 @@ fn register_impl(exe: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// macOS: association is bundle-deferred (E2) — nothing to write.
+/// macOS: association is declared by the `.app` bundle's Info.plist
+/// (see module docs) — nothing to write at runtime.
 #[cfg(target_os = "macos")]
 fn register_impl(_exe: &Path) -> io::Result<()> {
     Ok(())

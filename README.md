@@ -57,8 +57,9 @@ macOS, and Linux.
   macOS launchd, and Linux crontab backends)
 - **`.mcr` macro files** — open, edit, and save macros in the plain-text
   `.mcr` format, including `.mcr` file association on Windows and Linux
-  (double-click opens the macro in the editor; macOS association needs
-  a bundled `.app` and is not wired up yet)
+  (double-click opens the macro in the editor; on macOS the bundled
+  `.app` declares the `.mcr` document type — see
+  `scripts/package-macos.sh` — pending verification on a real Mac)
 - **Cross-platform backends** — Windows (Win32 low-level hooks), macOS
   (event taps), and Linux/X11 (XInput2 recording, EWMH window control,
   screen capture); on Wayland-native sessions input injection goes
@@ -135,6 +136,14 @@ Run the tests:
 
 ```bash
 cargo test -p openrecorder-engine -p openrecorder-app
+```
+
+On macOS, assemble the `.app` bundle (recorder + launcher, icon, and
+the `.mcr` document type) from the release binaries:
+
+```bash
+cargo build --release -p openrecorder-ui
+scripts/package-macos.sh   # writes target/OpenMacroRecorder.app
 ```
 
 ## Project layout

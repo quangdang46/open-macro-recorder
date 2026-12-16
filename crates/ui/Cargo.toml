@@ -53,7 +53,10 @@ block2 = "0.6"
 # (strips.rs detect_high_contrast_colors).
 objc2-app-kit = { workspace = true, features = ["NSWorkspace", "NSAccessibility"] }
 objc2.workspace = true
-objc2-foundation = "0.3"
+# objc2-core-services feature: AEEventClass/AEEventID/AEKeyword types
+# for the NSAppleEventManager open-documents handler
+# (open_documents.rs). Already in the lockfile via objc2-app-kit.
+objc2-foundation = { version = "0.3", features = ["objc2-core-services"] }
 
 [[bin]]
 name = "openrecorder"
