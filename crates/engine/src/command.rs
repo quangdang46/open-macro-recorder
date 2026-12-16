@@ -1078,6 +1078,27 @@ pub fn unescape_text(s: &str) -> String {
     s.replace("{#crlf#}", "\r\n").replace(" :: ", " : ")
 }
 
+/// Total pause for `milliseconds` plus a random draw from
+/// `0..randomize_ms` (upper bound exclusive, so `randomize_ms == 1`
+/// always adds 0). The draw is never negative, so the total must never
+/// drop below the base: saturate at `i32::MAX` instead of wrapping —
+/// a wrapping add turned e.g. `DELAY : 2147483647 : 1 : 2147483647`
+/// into a negative/small total that returned immediately instead of
+/// waiting (stop still interrupts within one <=50 ms slice).
+fn randomized_pause_ms(milliseconds: i32, randomize_ms: i32) -> i32 {
+    if randomize_ms == 0 {
+        return milliseconds;
+    }
+    // A negative `randomize_ms` errors — the engine's `catch_unwind`
+    // surfaces it as "Error executing command 'DELAY': …", so name
+    // the offending value instead of leaking the rand crate's
+    // internal "cannot sample empty range".
+    if randomize_ms < 0 {
+        panic!("randomize milliseconds must not be negative ({randomize_ms})");
+    }
+    milliseconds.saturating_add(rand::rng().random_range(0..randomize_ms))
+}
+
 /// Port of `MacroCommand.PauseExecution`: adds `rand(0..rand_ms)` when
 /// `rand_ms != 0`, returns immediately when the total is <= 2ms, otherwise
 /// sleeps in <=50ms slices checking the playback stop flag. Runs on the
@@ -1097,35 +1118,26 @@ pub fn unescape_text(s: &str) -> String {
 /// any human-perceptible threshold. No pump is implemented because there
 /// is no UI-thread message queue on this thread to service.
 pub fn pause_execution(milliseconds: i32, randomize_ms: i32, playback: Option<&dyn PlaybackHost>) {
-    let mut ms = milliseconds;
-    if randomize_ms != 0 {
-        // `milliseconds += random.Next(randomizeMilliseconds)` is
-        // unchecked int math — `wrapping_add` matches release-build
-        // wrap instead of a debug-build panic. A negative
-        // `randomize_ms` errors like the specified
-        // `ArgumentOutOfRangeException` — the engine's `catch_unwind`
-        // surfaces it as "Error executing command 'DELAY': …", so name
-        // the offending value instead of leaking the rand crate's
-        // internal "cannot sample empty range".
-        if randomize_ms < 0 {
-            panic!("randomize milliseconds must not be negative ({randomize_ms})");
-        }
-        ms = ms.wrapping_add(rand::rng().random_range(0..randomize_ms));
-    }
+    let ms = randomized_pause_ms(milliseconds, randomize_ms);
     if ms <= 2 {
         return;
     }
     let stopped = |p: Option<&dyn PlaybackHost>| p.is_some_and(|p| p.is_stopped());
+    // Anchor to a `Duration` deadline and sleep the exact remaining
+    // time (capped at 50 ms for stop latency). Computing the remainder
+    // from whole elapsed milliseconds truncated the fractional part,
+    // adding up to ~1 ms of overshoot to every pause — drift that
+    // accumulates across the DELAYs of a REPEAT loop.
+    let target = Duration::from_millis(ms as u64);
     let start = Instant::now();
-    while start.elapsed().as_millis() < ms as u128 {
+    while let Some(remaining) = target.checked_sub(start.elapsed()) {
+        if remaining.is_zero() {
+            break;
+        }
         if stopped(playback) {
             return;
         }
-        let remaining = ms as i128 - start.elapsed().as_millis() as i128;
-        let slice = remaining.min(50);
-        if slice > 0 {
-            std::thread::sleep(Duration::from_millis(slice as u64));
-        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
         if stopped(playback) {
             return;
         }
@@ -1826,6 +1838,34 @@ mod tests {
             message.contains("randomize"),
             "error must name the randomize value, got: {message}"
         );
+    }
+
+    #[test]
+    fn randomized_pause_ms_range_and_overflow() {
+        // No randomize: base passes through untouched, incl. 0/negative
+        // (pause_execution then returns immediately at <= 2 ms).
+        assert_eq!(randomized_pause_ms(0, 0), 0);
+        assert_eq!(randomized_pause_ms(-100, 0), -100);
+        // Upper bound exclusive: a span of 1 can only draw 0.
+        assert_eq!(randomized_pause_ms(100, 1), 100);
+        for _ in 0..200 {
+            let total = randomized_pause_ms(100, 50);
+            assert!((100..150).contains(&total), "total {total} out of range");
+        }
+        // Overflow saturates instead of wrapping: the random draw is
+        // never negative, so a huge base + huge span must stay huge —
+        // wrapping made the total negative/small and the delay
+        // returned immediately. Deterministic: any draw >= 0
+        // saturates i32::MAX to itself.
+        assert_eq!(randomized_pause_ms(i32::MAX, i32::MAX), i32::MAX);
+        assert_eq!(randomized_pause_ms(i32::MAX, 1), i32::MAX);
+        // A stopped host still interrupts the saturated total at once.
+        let host = MockPlayback {
+            stopped: AtomicBool::new(true),
+        };
+        let start = Instant::now();
+        pause_execution(i32::MAX, i32::MAX, Some(&host));
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 
     #[test]
