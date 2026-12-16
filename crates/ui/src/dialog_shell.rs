@@ -1022,33 +1022,109 @@ fn open_url_reported(host: &dyn eng::PlatformHost, url: &str) {
     });
 }
 
-/// Open a file in its associated app (edit-in-editor) and report
-/// failure instead of swallowing it — the `open_url_or_report`
-/// counterpart for `Process.Start(file)`, whose unchecked
-/// `open_file` discarded the shell's failure on every platform, so
-/// a missing file / no association silently did nothing.
-fn open_file_or_report(
-    host: &dyn eng::PlatformHost,
+/// Text-editor commands for "Edit macro in notepad", best first.
+///
+/// Deliberate divergence from `Process.Start(file)`: this app
+/// registers itself as the default `.mcr` handler on every start
+/// (Windows ProgID / Linux mimeapps), so opening the file through
+/// the shell association just relaunches/refocuses the recorder —
+/// the menu promised a text editor and silently delivered the app
+/// itself. Spawn a real editor instead: Notepad on Windows,
+/// TextEdit on macOS, `$VISUAL`/`$EDITOR` then common GUI editors
+/// on other Unix. No `xdg-open` fallback for the same reason.
+fn text_editor_candidates(
     path: &str,
-    report: impl FnOnce(String),
-) -> bool {
-    match host.open_file_checked(path, "", false) {
-        Ok(()) => true,
-        Err(e) => {
-            report(format!("Could not open {path}: {e}"));
-            false
+    visual: Option<&str>,
+    editor: Option<&str>,
+) -> Vec<(String, Vec<String>)> {
+    #[cfg(windows)]
+    {
+        let _ = (visual, editor);
+        vec![("notepad.exe".into(), vec![path.to_string()])]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (visual, editor);
+        vec![(
+            "open".into(),
+            vec!["-a".into(), "TextEdit".into(), path.to_string()],
+        )]
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        // A dash-leading relative path would read as an editor flag.
+        let arg = if path.starts_with('-') {
+            format!("./{path}")
+        } else {
+            path.to_string()
+        };
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for env in [visual, editor].into_iter().flatten() {
+            // Simple whitespace split (`code --wait`); no shell quoting.
+            let mut parts = env.split_whitespace();
+            if let Some(program) = parts.next() {
+                let mut args: Vec<String> = parts.map(str::to_string).collect();
+                args.push(arg.clone());
+                out.push((program.to_string(), args));
+            }
         }
+        for program in [
+            "gnome-text-editor",
+            "gedit",
+            "kate",
+            "xed",
+            "mousepad",
+            "pluma",
+            "leafpad",
+        ] {
+            out.push((program.into(), vec![arg.clone()]));
+        }
+        out
     }
 }
 
-fn open_file_reported(host: &dyn eng::PlatformHost, path: &str) {
-    open_file_or_report(host, path, |msg| {
-        message_dialog()
-            .set_title("Error")
-            .set_description(msg)
-            .set_level(rfd::MessageLevel::Warning)
-            .show();
-    });
+/// Try each editor candidate in order; report only when none
+/// spawns, naming the path — never fail silently, never fall back
+/// to the `.mcr` association (which is this app).
+fn edit_in_text_editor_or_report(
+    path: &str,
+    mut spawn: impl FnMut(&str, &[String]) -> std::io::Result<()>,
+    report: impl FnOnce(String),
+) -> bool {
+    let visual = std::env::var("VISUAL").ok();
+    let editor = std::env::var("EDITOR").ok();
+    let candidates = text_editor_candidates(path, visual.as_deref(), editor.as_deref());
+    let mut last_err = None;
+    for (program, args) in &candidates {
+        match spawn(program, args) {
+            Ok(()) => return true,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    report(format!(
+        "Could not open {path} in a text editor: {}",
+        last_err.map_or_else(|| "no editor found".to_string(), |e| e.to_string())
+    ));
+    false
+}
+
+fn edit_in_text_editor_reported(path: &str) {
+    edit_in_text_editor_or_report(
+        path,
+        |program, args| {
+            std::process::Command::new(program)
+                .args(args)
+                .spawn()
+                .map(|_| ())
+        },
+        |msg| {
+            message_dialog()
+                .set_title("Error")
+                .set_description(msg)
+                .set_level(rfd::MessageLevel::Warning)
+                .show();
+        },
+    );
 }
 
 /// A dialog that fails to create/show must not be a dead click or a
@@ -5112,10 +5188,11 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
         },
         MenuOutcome::OpenUrl(url) => open_url_reported(&**ctx.recorder.host(), &url),
         MenuOutcome::OpenExternal(path) => {
-            // `edit.in-notepad` — `Process.Start(file)` opens the
-            // associated editor; report a failed launch (missing
-            // file, no association) instead of failing silently.
-            open_file_reported(&**ctx.recorder.host(), &path);
+            // `edit.in-notepad` — spawn a real text editor (the
+            // `.mcr` association points back at this app, so the
+            // shell-open path would just refocus the recorder);
+            // report a failed launch instead of failing silently.
+            edit_in_text_editor_reported(&path);
         }
         MenuOutcome::RestartAsAdmin => restart_as_admin(ctx),
         MenuOutcome::LaunchHotkeyLauncher => launch_hotkey_launcher(ctx),
@@ -6137,29 +6214,78 @@ mod tests {
         assert!(reported.is_empty());
     }
 
-    /// Edit-in-editor audit: `edit.in-notepad` used unchecked
-    /// `open_file`, so a missing file / no association made the
-    /// menu click silently do nothing. Failure must report (naming
-    /// the path); success must not.
+    /// Print/export audit: there is no print/export feature, and
+    /// the one text-out flow, `edit.in-notepad`, opened the file
+    /// through the shell association — which this app registers to
+    /// itself on every start, so the menu just refocused the
+    /// recorder instead of opening an editor. It must spawn a real
+    /// text editor (never `xdg-open`/association), try candidates
+    /// in order, and report (naming the path) only if none spawns.
     #[test]
-    fn open_file_failure_is_reported_not_silent() {
-        use openrecorder_engine::backends::MockHost;
-        let mut host = MockHost::new();
-        host.open_file_checked_result = Some(Err("no handler".into()));
+    fn edit_in_notepad_spawns_text_editor_not_association() {
+        let candidates = text_editor_candidates("/tmp/macro.mcr", Some("code --wait"), None);
+        assert!(!candidates.is_empty());
+        for (program, args) in &candidates {
+            assert_ne!(program, "xdg-open", "association points at this app");
+            assert!(
+                args.iter().any(|a| a == "/tmp/macro.mcr"),
+                "{program} {args:?} must carry the macro path"
+            );
+        }
+        #[cfg(windows)]
+        assert_eq!(candidates[0].0, "notepad.exe");
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            candidates[0],
+            (
+                "open".to_string(),
+                vec![
+                    "-a".to_string(),
+                    "TextEdit".to_string(),
+                    "/tmp/macro.mcr".to_string()
+                ]
+            )
+        );
+        #[cfg(not(any(windows, target_os = "macos")))]
+        assert_eq!(
+            candidates[0],
+            (
+                "code".to_string(),
+                vec!["--wait".to_string(), "/tmp/macro.mcr".to_string()]
+            ),
+            "$VISUAL wins and splits on whitespace"
+        );
+
+        // First candidate missing, a later one spawns: success, no
+        // report. (Windows/macOS have a single candidate, so there
+        // the first spawn succeeds.)
+        let fail_first = candidates.len() > 1;
+        let mut attempts = 0;
         let mut reported = Vec::new();
-        assert!(!open_file_or_report(&host, "/tmp/macro.mcr", |msg| {
-            reported.push(msg)
-        }));
+        assert!(edit_in_text_editor_or_report(
+            "/tmp/macro.mcr",
+            |_, _| {
+                attempts += 1;
+                if fail_first && attempts == 1 {
+                    Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+                } else {
+                    Ok(())
+                }
+            },
+            |msg| reported.push(msg),
+        ));
+        assert_eq!(attempts, if fail_first { 2 } else { 1 });
+        assert!(reported.is_empty());
+
+        // Nothing spawns: one report naming the path.
+        let mut reported = Vec::new();
+        assert!(!edit_in_text_editor_or_report(
+            "/tmp/macro.mcr",
+            |_, _| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            |msg| reported.push(msg),
+        ));
         assert_eq!(reported.len(), 1);
         assert!(reported[0].contains("/tmp/macro.mcr"), "{reported:?}");
-        assert!(reported[0].contains("no handler"), "{reported:?}");
-
-        let host = MockHost::new();
-        let mut reported = Vec::new();
-        assert!(open_file_or_report(&host, "/tmp/macro.mcr", |msg| {
-            reported.push(msg)
-        }));
-        assert!(reported.is_empty());
     }
 
     /// U8: UpdateFail OK is single-shot — the second claim (repeat
