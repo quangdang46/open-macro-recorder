@@ -149,7 +149,10 @@ evidence from the named platform before it is marked done.
   approximation (no system palette is exposed there).
   Whole-window scaling ships via the `UiScalePercent` setting
   (50-300, applies next launch, Settings > General control);
-  Xvfb/real-desktop scale verification pending.
+  Xvfb/real-desktop scale verification pending. Since 2026-12-17
+  (test-pending) the compiled runner's strip/prompts scale too,
+  a garbage `SLINT_SCALE_FACTOR` no longer vetoes the setting,
+  and float/huge stored values clamp instead of resetting to 100.
 - Text-field context menu: Delete row, Undo/Paste greying by
   undo-stack/clipboard state, and right-click caret placement are
   blocked on the toolkit exposing delete-selection / can-undo /
@@ -189,7 +192,12 @@ evidence from the named platform before it is marked done.
   since 2026-12-16 (exact pattern, stale stamp and mtime, foreign
   pid, once per destination per process; compile output likewise;
   test-pending). Remaining: orphans whose destination is never
-  written again are not swept.
+  written again are not swept, and the loader does not auto-restore
+  a streamed snapshot (audited 2026-12-17: destination state after a
+  crash cannot be proven torn vs completed vs later-edited without a
+  durable journal; snapshots now use a distinct `.snap.` suffix for
+  manual salvage and the sweep keeps orphans whose writer pid is
+  still alive, test-pending).
 - Launcher typed relative macro paths are stored absolute since
   2026-12-16; pre-existing relative entries that resolve under the
   current cwd are migrated on load, unresolvable ones keep their
@@ -268,9 +276,15 @@ evidence from the named platform before it is marked done.
   flipping comparisons, long mantissas judged by value across the
   numeric/integer/clipboard/up-down parsers; test-pending);
   file drag-and-drop delivery shipped (Windows, Linux/X11 XDND and
-  macOS, the latter two 2026-12-17 via the winit event filter,
-  test-pending, real Finder/XDND check outstanding) with
-  Wayland-native and text/URL drops still undelivered; no real
+  macOS via the winit event filter, test-pending, real
+  Explorer/Finder/XDND check outstanding; the Windows filter was
+  armed 2026-12-17 after audit showed winit's OLE target starved
+  the `WM_DROPFILES` subclass) with Wayland-native and text/URL
+  drops still undelivered (toolkit-blocked, audited 2026-12-17:
+  winit's Wayland backend has no data-device DnD and its
+  registrations are file-only on every platform; a Wayland session
+  now warns once with the XWayland workaround instead of silently
+  swallowing drops); no real
   updater (manual check opens the releases page since 2026-12-16);
   no autosave/crash recovery (parity); Save As not added to Recent
   (parity); RUN CSHARP stdout is captured since 2026-12-16 (bounded
