@@ -8168,6 +8168,29 @@ mod tests {
                 && ctx.contains("y: max(0px, min(root.py, max(root.height - root.panel-h, 0px)));"),
             "root panel must stay inside the overlay and scroll its key selection into view"
         );
+        // The scroll only engages if each panel's Flickable
+        // viewport is the clamped panel height (parent - borders)
+        // while its content keeps the full row height; sizing the
+        // viewport to the content would silently un-clamp every
+        // panel. Likewise no panel may size itself straight from
+        // the unclamped menu/submenu height, and the hoisted
+        // Insert popup's y must clamp against the overlay bottom
+        // (vp-h), not just track its anchor row.
+        assert!(
+            ctx.matches("flick := Flickable {").count() >= 3
+                && ctx.matches("height: parent.height - 2px;").count() >= 3
+                && ctx.matches("        height: root.content-h;").count() >= 3
+                && !ctx.contains("height: root.menu-height;")
+                && !ctx.contains("height: root.items[root.open-sub].submenu-height * 1px;"),
+            "every context-menu panel must scroll full-height content in a clamped viewport"
+        );
+        assert!(
+            ctx.contains(
+                "y: max(-root.y + 1px, min(1px + root.sub-anchor-y + flick.content-y, \
+                 root.vp-h - root.y - min(root.items[root.open-sub].submenu-height * 1px, root.vp-h - 2px) - 1px));"
+            ),
+            "Insert popup y must clamp inside the overlay when its anchor sits low"
+        );
     }
 
     /// Horizontal twin of the root-panel height clamp: the root
