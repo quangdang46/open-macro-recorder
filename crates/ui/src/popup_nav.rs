@@ -192,7 +192,8 @@ fn page(rows: &[PopupRow], from: i32, dir: i32) -> i32 {
 }
 
 /// Index of the next selectable row whose `text` starts with `needle`
-/// (already lowercase), searching AFTER `from` and wrapping — the desktop UI
+/// (already lowercase), searching AFTER `from` and wrapping (an extended
+/// multi-char needle stays on `from` while it still matches) — the desktop UI
 /// dropdown incremental search cycles. `from` may be -1 (searches from
 /// the top). -1 when none.
 fn type_match(rows: &[PopupRow], needle: &str, from: i32) -> i32 {
@@ -204,6 +205,18 @@ fn type_match(rows: &[PopupRow], needle: &str, from: i32) -> i32 {
     // an out-of-range index would make `rem_euclid` start the search at
     // an arbitrary row. Same guard as `vertical`: search from the top.
     let from = if from < -1 || from >= n { -1 } else { from };
+    // Extending the buffer ("s" -> "sa") must stay on the row the
+    // shorter prefix already landed on while it still matches —
+    // searching after it on every keystroke ping-pongs between
+    // same-prefix rows (Save / Save as...) and never settles. A
+    // fresh or same-char-restarted buffer (one char) still cycles
+    // to the next match. Same rule as the command list type-ahead.
+    if needle.chars().count() > 1 && from >= 0 {
+        let r = &rows[from as usize];
+        if r.selectable && r.text.to_lowercase().starts_with(needle) {
+            return from;
+        }
+    }
     for off in 1..=n {
         let i = (from + off).rem_euclid(n);
         let r = &rows[i as usize];
@@ -509,6 +522,22 @@ mod tests {
         assert_eq!(type_ahead(&n, "zzz"), 0);
         // From -1 the search starts at the top.
         assert_eq!(type_ahead(&nav(Surface::Palette, &rows, -1, false), "t"), 2);
+    }
+
+    #[test]
+    fn type_ahead_extending_prefix_stays_on_match() {
+        // Same extend-prefix rule as the command list / menu strip:
+        // "s" -> "sa" stays on Save instead of ping-ponging to
+        // "Save as..."; a fresh single char still cycles.
+        let rows = vec![
+            row(true, false, -1, "a", "Save"),
+            row(true, false, -1, "b", "Save as..."),
+            row(true, false, -1, "c", "Select all"),
+        ];
+        let hl = type_ahead(&nav(Surface::Caret, &rows, -1, false), "s");
+        assert_eq!(hl, 0);
+        assert_eq!(type_ahead(&nav(Surface::Caret, &rows, hl, false), "sa"), 0);
+        assert_eq!(type_ahead(&nav(Surface::Caret, &rows, hl, false), "s"), 1);
     }
 
     #[test]

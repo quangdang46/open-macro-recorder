@@ -2788,7 +2788,11 @@ impl AppState {
     /// unreachable from Find. An empty query matches nothing (the C#
     /// `IndexOf("") == 0` quirk jumped the selection to row 0).
     pub fn find(&mut self, text: &str) -> Option<usize> {
-        if self.pending_dialog_blocks() {
+        // The prompt's OK callback bypasses menu dispatch, so guard
+        // here like `type_ahead`: a dialog pending, or transport
+        // started while the prompt was up (global hotkey), leaves
+        // the owner disabled/hidden — selection must not move.
+        if self.pending_dialog_blocks() || self.transport_live {
             return None;
         }
         if text.is_empty() {
@@ -5512,6 +5516,42 @@ mod tests {
         state.set_selection(&[1]);
         assert_eq!(state.find(""), None);
         assert_eq!(state.selection(), &[1]);
+    }
+
+    #[test]
+    fn find_empty_case_and_literal_query() {
+        // Empty query selects nothing; matching is case-insensitive
+        // and literal (regex metachars are plain text); a miss leaves
+        // selection and dirty untouched.
+        let mut state =
+            state_with_commands(&["COMMENT : a+b [x]", "COMMENT : Needle", "DELAY : 5"]);
+        let dirty = state.dirty();
+        assert_eq!(state.find(""), None);
+        assert_eq!(state.find("NEEDLE"), Some(1));
+        assert_eq!(state.find("a+b [x]"), Some(0));
+        assert_eq!(state.find("a.*b"), None);
+        assert_eq!(state.selection(), &[0]);
+        assert_eq!(state.dirty(), dirty);
+        // Empty document: even the empty query selects nothing.
+        let mut empty = AppState::new();
+        assert_eq!(empty.find(""), None);
+        assert_eq!(empty.find("x"), None);
+    }
+
+    #[test]
+    fn find_noop_while_transport_live() {
+        // The Find prompt's OK callback bypasses menu dispatch, so
+        // `find` must guard itself like `type_ahead`: if playback /
+        // recording started while the prompt was up (global hotkey),
+        // the owner is hidden+disabled for the whole transport and
+        // the selection must not move underneath it.
+        let mut state = state_with_commands(&["DELAY : 100", "COMMENT : needle here"]);
+        state.set_selection(&[0]);
+        state.set_transport_live(true);
+        assert_eq!(state.find("needle"), None);
+        assert_eq!(state.selection(), &[0]);
+        state.set_transport_live(false);
+        assert_eq!(state.find("needle"), Some(1));
     }
 
     #[test]
