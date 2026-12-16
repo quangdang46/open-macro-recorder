@@ -408,6 +408,16 @@ pub fn commit_settings(runtime: &LauncherRuntime, draft: &LauncherSettingsDraft)
 // (documented substitution — no login-items API is wired). Both take
 // effect at next logon, like the Run key.
 
+/// Run-key command line for the launcher exe. Quoted: an install
+/// under `C:\Program Files\...` (the default) otherwise makes the
+/// shell try to run `C:\Program` at logon and autostart silently
+/// never happens. Divergence from the unquoted specified value,
+/// same fix as the `.mcr` association open command.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_run_value(exe: &str) -> String {
+    format!("\"{exe}\"")
+}
+
 /// `AutoStart` apply errors propagate to [`commit_settings`], which
 /// reports them to the user (U6) instead of log-and-continue.
 #[cfg(windows)]
@@ -445,7 +455,7 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
     let result = (|| -> io::Result<()> {
         if enabled {
             let exe = std::env::current_exe()?;
-            let data = wide(&exe.to_string_lossy());
+            let data = wide(&windows_run_value(&exe.to_string_lossy()));
             let rc = unsafe {
                 RegSetValueExW(
                     hk,
@@ -853,6 +863,16 @@ mod tests {
             enabled: true,
             registered: false,
         }
+    }
+
+    #[test]
+    fn windows_run_value_quotes_exe_path() {
+        // Unquoted, a Program Files install makes the shell run
+        // `C:\Program` at logon — autostart silently never happens.
+        assert_eq!(
+            windows_run_value(r"C:\Program Files\OpenMacroRecorder\launcher.exe"),
+            r#""C:\Program Files\OpenMacroRecorder\launcher.exe""#
+        );
     }
 
     #[test]
