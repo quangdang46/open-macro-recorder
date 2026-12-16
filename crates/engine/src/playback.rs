@@ -495,6 +495,12 @@ struct Shared {
     has_started: AtomicBool,
     curr_cmd_number: AtomicUsize,
     count_playbacks: AtomicI64,
+    /// The 300 ms pause before the FIRST screen command of a playback
+    /// has been paid. Lives here (not worker-local) so pause/resume —
+    /// which spawns a fresh worker for the same playback — does not
+    /// pay it again before the next screen command. Reset by
+    /// `start_inner` alongside the counters.
+    first_screen_pause_done: AtomicBool,
     last_cmd_played: AtomicIsize,
     dont_restore_mouse_position: AtomicBool,
 
@@ -862,6 +868,8 @@ impl Shared {
             this.repeaters_lock().clear();
             this.curr_cmd_number.store(0, Ordering::SeqCst);
             this.count_playbacks.store(0, Ordering::SeqCst);
+            this.first_screen_pause_done
+                .store(false, Ordering::SeqCst);
             this.is_paused.store(false, Ordering::SeqCst);
             this.is_stopped.store(false, Ordering::SeqCst);
             this.finished.store(false, Ordering::SeqCst);
@@ -1827,7 +1835,6 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
 
     let mut curr = this.curr_cmd_number.load(Ordering::SeqCst);
     let mut count = this.count_playbacks.load(Ordering::SeqCst);
-    let mut first_screen_cmd = true;
 
     loop {
         // while ((_countPlaybacks < N || N == 0) && !IsStopped)
@@ -1897,7 +1904,7 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
             // FIRST screen command of the whole playback is preceded by
             // PauseExecution(300) — C# passes no playback host, so the delay
             // itself does NOT check the stop flag.
-            if first_screen_cmd {
+            if !this.first_screen_pause_done.load(Ordering::SeqCst) {
                 // C# checks concrete command types here — `screen_search()`
                 // is the trait-level equivalent (the IF screen commands all
                 // report kind()==If for flow bookkeeping).
@@ -1907,7 +1914,8 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
                     .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()).screen_search())
                     .unwrap_or(false);
                 if is_screen {
-                    first_screen_cmd = false;
+                    this.first_screen_pause_done
+                        .store(true, Ordering::SeqCst);
                     pause_execution(300, 0, None);
                     // `ProcessCommand(evt)` re-checks `!IsStopped`
                     // after `Application.DoEvents()` immediately before
@@ -2183,6 +2191,7 @@ impl PlaybackEngine {
             has_started: AtomicBool::new(false),
             curr_cmd_number: AtomicUsize::new(0),
             count_playbacks: AtomicI64::new(0),
+            first_screen_pause_done: AtomicBool::new(false),
             last_cmd_played: AtomicIsize::new(0),
             dont_restore_mouse_position: AtomicBool::new(false),
             orig_mouse_pos: Mutex::new(None),
@@ -3540,6 +3549,40 @@ mod tests {
                 "send_key:65:KeyUp",
                 "send_key:64:KeyUp",
             ]
+        );
+    }
+
+    #[test]
+    fn resume_does_not_repause_before_next_screen_command() {
+        // The 300 ms pre-screen-command pause belongs to the FIRST
+        // screen command of the whole playback. Pause/resume spawns a
+        // fresh worker for the SAME playback (curr/repeaters/count all
+        // persist), so the screen command after the resume must not
+        // pay the 300 ms again.
+        let f = fixture(
+            settings(),
+            vec![
+                sc(FindImageCommand::default()),
+                sc(PausePlaybackCommand),
+                sc(FindImageCommand::default()),
+                kb(65),
+            ],
+        );
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_paused() && !f.engine.worker_alive(),
+            3000
+        ));
+        let resumed = std::time::Instant::now();
+        f.engine.resume();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert!(
+            resumed.elapsed() < Duration::from_millis(280),
+            "resume re-paid the first-screen-command pause: {:?}",
+            resumed.elapsed()
         );
     }
 
