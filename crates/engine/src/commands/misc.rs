@@ -1566,6 +1566,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn move_window_extreme_line_parses_verbatim_and_overflow_field_errors() {
+        // Pin: the ±100000 clamp is playback-only. A hand-edited line
+        // at the i32 extremes (L/T/W/H all wrapping through the edge
+        // encoding) parses and serializes back verbatim — clamping
+        // the stored rect would silently rewrite the user's file on
+        // the next save.
+        let line = "MOVE WINDOW : W : 0 : 0 : -2147483648 : 2147483647 : 2147483647 : -2147483648";
+        assert_eq!(parse_to_line(line).as_deref(), Some(line));
+        // A field past i32 is a parse error (C# int.Parse
+        // OverflowException aborts the read), never a wrapped or
+        // clamped coordinate.
+        let factories: Vec<Box<dyn CommandParser>> = vec![Box::new(MiscCommandParser)];
+        assert!(crate::mcr::parse_command_string(
+            "MOVE WINDOW : W : 0 : 0 : 2147483648 : 0 : 100 : 100",
+            &factories
+        )
+        .is_err());
+        assert!(crate::mcr::parse_command_string(
+            "MOVE WINDOW : W : 0 : 0 : 0 : 0 : 99999999999999999999 : 100",
+            &factories
+        )
+        .is_err());
+    }
+
     // ---------- process behaviour ----------
 
     #[test]
