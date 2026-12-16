@@ -418,6 +418,20 @@ fn windows_run_value(exe: &str) -> String {
     format!("\"{exe}\"")
 }
 
+/// Whether a `RegQueryValueExW` result for the Run value means
+/// autostart is registered (`GetValue(name, "") != ""`).
+/// `ERROR_MORE_DATA` (234) means the value exists but overflowed
+/// the probe buffer — a long install path (>~510 UTF-16 units
+/// quoted) probed as *disabled*, so the checkbox showed unchecked
+/// and an unrelated Settings OK deleted the live registration.
+/// A stored value without a trailing NUL still counts: any
+/// non-zero byte is content, only `""` (bare NUL / empty) is not.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn run_value_present(rc: u32, data: &[u8]) -> bool {
+    const ERROR_MORE_DATA: u32 = 234;
+    rc == ERROR_MORE_DATA || (rc == 0 && data.iter().any(|&b| b != 0))
+}
+
 /// `AutoStart` apply errors propagate to [`commit_settings`], which
 /// reports them to the user (U6) instead of log-and-continue.
 #[cfg(windows)]
@@ -581,6 +595,27 @@ const EMBEDDED_LAUNCHER_ICON_PNG: &[u8] =
 #[cfg(target_os = "linux")]
 const AUTOSTART_ICON_REL_PATH: &str = "icons/hicolor/128x128/apps/open-macro-recorder-launcher.png";
 
+/// Desktop-entry *string* value escaping (keyfile layer): a data
+/// home containing a newline/backslash (legal in a Unix path, and
+/// `$XDG_DATA_HOME` is user-controlled) otherwise breaks out of
+/// the `Icon=` line and injects arbitrary keys — e.g. a spliced
+/// `Hidden=true` silently disabling the autostart just written.
+/// GLib unescapes `\\`/`\n`/`\t`/`\r` back to the real path.
+#[cfg(target_os = "linux")]
+fn desktop_string_value(path: &Path) -> String {
+    let mut out = String::new();
+    for c in path.display().to_string().chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Full text of the XDG autostart `.desktop` entry. `Icon` is
 /// omitted when no installed icon is available (generic fallback,
 /// never a dangling path).
@@ -595,7 +630,7 @@ fn autostart_desktop_entry_text(exe: &Path, icon: Option<&Path>) -> String {
         autostart_exec_value(exe)
     );
     if let Some(icon) = icon {
-        text.push_str(&format!("Icon={}\n", icon.display()));
+        text.push_str(&format!("Icon={}\n", desktop_string_value(icon)));
     }
     text.push_str("Terminal=false\nX-GNOME-Autostart-enabled=true\n");
     text
@@ -705,7 +740,10 @@ fn auto_start_probe() -> Option<bool> {
         RegCloseKey(hk);
     }
     // GetValue(name, "") != "" — missing value or empty string -> false.
-    Some(rc == 0 && len > 2)
+    // On ERROR_MORE_DATA `len` is the required size and `buf` holds a
+    // truncated prefix; `run_value_present` treats it as registered.
+    let filled = (len as usize).min(buf.len());
+    Some(run_value_present(rc, &buf[..filled]))
 }
 
 #[cfg(target_os = "macos")]
@@ -729,6 +767,12 @@ fn auto_start_probe() -> Option<bool> {
 #[cfg(target_os = "linux")]
 fn autostart_entry_enabled(text: &str) -> bool {
     let mut in_entry = false;
+    // Duplicate keys (hand-edited / sync-spliced entry): GLib's
+    // keyfile parser keeps the LAST value, so the probe must too —
+    // returning on the first `Hidden=true` showed disabled for an
+    // entry GNOME would actually run (and vice versa).
+    let mut hidden = false;
+    let mut gnome_enabled = true;
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -743,14 +787,12 @@ fn autostart_entry_enabled(text: &str) -> bool {
         };
         let value = value.trim();
         match key.trim() {
-            "Hidden" if value.eq_ignore_ascii_case("true") => return false,
-            "X-GNOME-Autostart-enabled" if value.eq_ignore_ascii_case("false") => {
-                return false;
-            }
+            "Hidden" => hidden = value.eq_ignore_ascii_case("true"),
+            "X-GNOME-Autostart-enabled" => gnome_enabled = !value.eq_ignore_ascii_case("false"),
             _ => {}
         }
     }
-    true
+    !hidden && gnome_enabled
 }
 
 #[cfg(target_os = "linux")]
@@ -873,6 +915,21 @@ mod tests {
             windows_run_value(r"C:\Program Files\OpenMacroRecorder\launcher.exe"),
             r#""C:\Program Files\OpenMacroRecorder\launcher.exe""#
         );
+    }
+
+    #[test]
+    fn run_value_probe_counts_long_and_unterminated_values() {
+        // Missing value / empty string -> not registered.
+        assert!(!run_value_present(2, &[]));
+        assert!(!run_value_present(0, &[0, 0]));
+        assert!(!run_value_present(0, &[]));
+        // Normal quoted path, and a value stored without trailing NUL.
+        assert!(run_value_present(0, b"\"\0C\0"));
+        assert!(run_value_present(0, b"x\0"));
+        // ERROR_MORE_DATA: value exists but overflowed the 1 KiB
+        // probe buffer (long install path) — previously probed
+        // disabled, so an unrelated Settings OK deleted it.
+        assert!(run_value_present(234, &[0u8; 1024]));
     }
 
     #[test]
@@ -1234,7 +1291,35 @@ mod tests {
         // Keys outside [Desktop Entry] don't count.
         fs::write(&path, format!("{text}[Desktop Action x]\nHidden=true\n")).unwrap();
         assert!(auto_start_probe_in(&dir));
+
+        // Duplicate keys: GLib keeps the last value, probe must too.
+        fs::write(&path, format!("{text}Hidden=true\nHidden=false\n")).unwrap();
+        assert!(auto_start_probe_in(&dir), "last Hidden=false wins");
+        fs::write(
+            &path,
+            format!("{text}X-GNOME-Autostart-enabled=false\nX-GNOME-Autostart-enabled=true\n"),
+        )
+        .unwrap();
+        assert!(auto_start_probe_in(&dir), "last enabled=true wins");
+        fs::write(&path, format!("{text}Hidden=false\nHidden=true\n")).unwrap();
+        assert!(!auto_start_probe_in(&dir), "last Hidden=true wins");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A data home containing a newline/backslash must not break
+    /// out of the `Icon=` line and inject keys into the entry.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_autostart_icon_path_is_escaped() {
+        let text = autostart_desktop_entry_text(
+            Path::new("/usr/bin/openrecorder-launcher"),
+            Some(Path::new("/home/u/a\\b\nHidden=true/icon.png")),
+        );
+        assert!(text.contains("Icon=/home/u/a\\\\b\\nHidden=true/icon.png\n"));
+        assert!(
+            autostart_entry_enabled(&text),
+            "injected Hidden=true must stay inside the Icon value"
+        );
     }
 
     /// w10-settings-lenient-siblings-ftx: a wrong-typed field drops only
