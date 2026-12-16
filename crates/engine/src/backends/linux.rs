@@ -2238,18 +2238,26 @@ fn run_system_command(argv: &[&str], timeout: std::time::Duration) -> Result<(),
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to run {prog}: {e}"))?;
+    // The drain thread sends the first non-empty line as soon as
+    // it sees it, then keeps draining. Returning it via `join`
+    // instead would wait for pipe EOF — which a grandchild that
+    // inherited stderr (a polkit/secret agent the tool spawned)
+    // can delay arbitrarily after the tool itself has exited,
+    // hanging playback well past `timeout` on a failure path.
     let stderr_first_line = child.stderr.take().map(|stderr| {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
             use std::io::BufRead as _;
-            let mut first = String::new();
+            let mut sent = false;
             for line in std::io::BufReader::new(stderr).lines() {
                 let Ok(line) = line else { break };
-                if first.is_empty() && !line.trim().is_empty() {
-                    first = line.trim().to_string();
+                if !sent && !line.trim().is_empty() {
+                    let _ = tx.send(line.trim().to_string());
+                    sent = true;
                 }
             }
-            first
-        })
+        });
+        rx
     });
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -2258,8 +2266,12 @@ fn run_system_command(argv: &[&str], timeout: std::time::Duration) -> Result<(),
                 if status.success() {
                     return Ok(());
                 }
+                // Bounded grace for a first line still in flight;
+                // a closed pipe disconnects immediately, and a
+                // grandchild holding stderr open must not stall
+                // the error report (see the drain thread above).
                 let detail = stderr_first_line
-                    .and_then(|t| t.join().ok())
+                    .and_then(|rx| rx.recv_timeout(std::time::Duration::from_millis(500)).ok())
                     .unwrap_or_default();
                 return Err(if detail.is_empty() {
                     format!("{prog} exited with {status}")
@@ -5082,6 +5094,33 @@ mod tests {
             std::time::Duration::from_secs(10)
         )
         .is_ok());
+    }
+
+    #[test]
+    fn system_command_failure_does_not_wait_for_grandchild_stderr() {
+        // Regression: the first-stderr-line was collected by joining
+        // the drain thread, which waits for pipe EOF. A grandchild
+        // inheriting stderr (agent spawned by systemctl/nmcli)
+        // keeps the pipe open after the tool exits, so a refused
+        // shutdown/lock or failed VPN hung playback until the
+        // grandchild exited — unbounded, past the command timeout.
+        let start = std::time::Instant::now();
+        let err = run_system_command(
+            &[
+                "/bin/sh",
+                "-c",
+                "sleep 30 >&2 & echo 'activation failed' >&2; exit 3",
+            ],
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(err.contains("exit status: 3"), "{err}");
+        assert!(err.contains("activation failed"), "{err}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "failure report waited on grandchild stderr: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
