@@ -3890,7 +3890,25 @@ impl AppState {
                     MenuOutcome::LaunchHotkeyLauncher
                 }
             }
-            "tools.restart-admin" => MenuOutcome::RestartAsAdmin,
+            "tools.restart-admin" => {
+                // Deliberate divergence from the specified
+                // `Environment.Exit(0)` relaunch (no FormClosing, no
+                // dirty prompt): with unsaved changes the elevated
+                // instance reopens the on-disk file and this instance
+                // exits, silently discarding the edits. Refuse like
+                // the neighbouring bind-hotkeys/schedule guards so
+                // the user saves first and the relaunch carries the
+                // current document.
+                if self.dirty {
+                    MenuOutcome::Notify(NotifyMsg::boxed(
+                        "Please save your changes first",
+                        "Error",
+                        NotifyIcon::Information,
+                    ))
+                } else {
+                    MenuOutcome::RestartAsAdmin
+                }
+            }
 
             // ---------------- Help ----------------
             "help.contents" => MenuOutcome::OpenUrl(
@@ -6430,6 +6448,26 @@ mod tests {
         assert!(matches!(
             state.menu_action("edit.calc-duration"),
             MenuOutcome::Notify(_)
+        ));
+    }
+
+    #[test]
+    fn restart_admin_refuses_while_dirty() {
+        // The elevated relaunch exits this instance without a dirty
+        // prompt and reopens the on-disk file — dispatching it with
+        // unsaved changes would silently discard them.
+        let mut state = state_with_commands(&["DELAY : 1"]);
+        state.file_path = Some("/tmp/x.mcr".to_string());
+        state.touch();
+        assert!(matches!(
+            state.menu_action("tools.restart-admin"),
+            MenuOutcome::Notify(_)
+        ));
+        // Clean document relaunches as before.
+        state.dirty = false;
+        assert!(matches!(
+            state.menu_action("tools.restart-admin"),
+            MenuOutcome::RestartAsAdmin
         ));
     }
 
