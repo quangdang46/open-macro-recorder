@@ -1075,9 +1075,14 @@ pub fn pause_execution(milliseconds: i32, randomize_ms: i32, playback: Option<&d
         // `milliseconds += random.Next(randomizeMilliseconds)` is
         // unchecked int math — `wrapping_add` matches release-build
         // wrap instead of a debug-build panic. A negative
-        // `randomize_ms` makes `random_range` panic, which the engine's
-        // `catch_unwind` surfaces as "Error executing command" exactly
-        // like the specified `ArgumentOutOfRangeException`.
+        // `randomize_ms` errors like the specified
+        // `ArgumentOutOfRangeException` — the engine's `catch_unwind`
+        // surfaces it as "Error executing command 'DELAY': …", so name
+        // the offending value instead of leaking the rand crate's
+        // internal "cannot sample empty range".
+        if randomize_ms < 0 {
+            panic!("randomize milliseconds must not be negative ({randomize_ms})");
+        }
         ms = ms.wrapping_add(rand::rng().random_range(0..randomize_ms));
     }
     if ms <= 2 {
@@ -1691,6 +1696,26 @@ mod tests {
         assert!(
             elapsed >= Duration::from_millis(100),
             "returned before the flip at ~120 ms — slept through the flag"
+        );
+    }
+
+    #[test]
+    fn pause_execution_negative_randomize_reports_clear_error() {
+        // `DELAY : 5 : 1 : -100` (hand-edited .mcr) reaches here with a
+        // negative randomize span. The engine surfaces the panic as
+        // "Error executing command 'DELAY': <message>", so the message
+        // must name the actual problem instead of leaking the rand
+        // crate's internal "cannot sample empty range".
+        let payload = std::panic::catch_unwind(|| pause_execution(5, -100, None))
+            .expect_err("negative randomize must error, not sleep or no-op");
+        let message = payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert!(
+            message.contains("randomize"),
+            "error must name the randomize value, got: {message}"
         );
     }
 

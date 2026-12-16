@@ -2706,15 +2706,20 @@ impl AppState {
     /// selection; the message text for the specified MessageBox.
     pub fn calc_duration(&self) -> String {
         let mut total: i64 = 0;
+        let mut found = false;
         for &i in &self.selection {
             if let Some(cmd) = self.collection.get(i) {
                 let c = cmd.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(ms) = c.delay_milliseconds() {
+                    found = true;
                     total += ms as i64;
                 }
             }
         }
-        if total == 0 {
+        // Key the "none found" message on whether a DELAY was selected,
+        // not on the sum: a lone `DELAY : 0` (the insert default) or a
+        // cancelling +100/-100 pair totals 0 but is not "no delays".
+        if !found {
             "No 'delays' found in the selection".to_string()
         } else {
             format!("The total duration is {total} milliseconds")
@@ -5090,6 +5095,19 @@ mod tests {
         );
         state.set_selection(&[1]);
         assert_eq!(state.calc_duration(), "No 'delays' found in the selection");
+
+        // A selected DELAY whose total is exactly 0 still IS a delay in
+        // the selection — reporting "No 'delays' found" for a lone
+        // `DELAY : 0` (the insert default) or a +100/-100 pair is wrong.
+        let mut zero = state_with_commands(&["DELAY : 0", "COMMENT : x"]);
+        zero.set_selection(&[0]);
+        assert_eq!(zero.calc_duration(), "The total duration is 0 milliseconds");
+        let mut cancelling = state_with_commands(&["DELAY : 100", "DELAY : -100"]);
+        cancelling.set_selection(&[0, 1]);
+        assert_eq!(
+            cancelling.calc_duration(),
+            "The total duration is 0 milliseconds"
+        );
     }
 
     // ---------- undo edge cases ----------
