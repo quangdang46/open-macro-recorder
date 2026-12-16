@@ -609,14 +609,14 @@ fn window_and_process_commands_regex_flags() {
             other => panic!("cmd {i}: expected WindowCaption fields, got {other:?}"),
         }
     }
-    // IF PROCESS EXISTS quirk: the regex flag is PARSED (dialog fields
-    // expose it) but `to_line` DROPS it — C# ToString omits TreatAsRegex.
-    assert_eq!(line(&cmds[3]), "IF PROCESS EXISTS : p.*");
+    // IF PROCESS EXISTS: regex flag parsed AND re-emitted by `to_line`
+    // so it survives save->load.
+    assert_eq!(line(&cmds[3]), "IF PROCESS EXISTS : p.* : 1");
     let dlg = cmds[3].lock().unwrap().edit_dialog_fields();
     match dlg {
         Some(EditDialogFields::ProcessName(f)) => {
             assert_eq!(f.process_name, "p.*");
-            assert!(f.treat_as_regex, "flag parsed even though not serialized");
+            assert!(f.treat_as_regex, "flag parsed and serialized");
         }
         other => panic!("expected ProcessName dialog fields, got {other:?}"),
     }

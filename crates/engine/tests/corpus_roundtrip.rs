@@ -8,12 +8,11 @@
 //! unit tests.
 //!
 //! The fourth signature element is the command's `edit_dialog_fields()`
-//! (ENG-11): `describe()`/`to_line()` alone are blind to hidden flags —
-//! e.g. `IF PROCESS EXISTS`'s `TreatAsRegex` is dropped by `to_line()`
-//! (w2 F3, spec-faithful) and omitted by `describe()`, so the old
-//! three-element signature could not see save→load flip it. The dialog
-//! fields are the plain-data snapshot of every editable flag, so they
-//! make that loss — and any future one — visible to this test.
+//! (ENG-11): `describe()`/`to_line()` alone are blind to hidden flags
+//! omitted by `describe()`, so the old three-element signature could
+//! not see a save→load flip. The dialog fields are the plain-data
+//! snapshot of every editable flag, so they make any such loss
+//! visible to this test.
 
 use openrecorder_engine::command::{EditDialogFields, SharedCommand};
 use openrecorder_engine::mcr::{self, ParseError};
@@ -64,15 +63,6 @@ fn dialog_fingerprint(fields: Option<EditDialogFields>) -> String {
     }
 }
 
-/// `(process_name, treat_as_regex)` of an `IF PROCESS EXISTS` command,
-/// via its dialog fields.
-fn process_name_fields(cmd: &SharedCommand) -> (String, bool) {
-    match cmd.lock().unwrap().edit_dialog_fields() {
-        Some(EditDialogFields::ProcessName(f)) => (f.process_name, f.treat_as_regex),
-        other => panic!("expected ProcessName dialog fields, got {other:?}"),
-    }
-}
-
 /// `(pause_ms, randomize, randomize_ms)` of a `DELAY` command, via its
 /// dialog fields.
 fn delay_fields(cmd: &SharedCommand) -> (i32, bool, i32) {
@@ -88,10 +78,8 @@ fn delay_fields(cmd: &SharedCommand) -> (i32, bool, i32) {
 
 /// Indices of commands whose stored state is dropped by `to_line()` in a
 /// documented spec-faithful way, so the extended signature differs there
-/// after save→load. Two shapes (both behaviorally inert — the dropped
-/// value is never consumed while its gate is off):
-/// * `IF PROCESS EXISTS` with `TreatAsRegex` set (w2 F3): `to_line()`
-///   drops the flag entirely; save→load flips regex matching.
+/// after save→load (behaviorally inert — the dropped value is never
+/// consumed while its gate is off):
 /// * `DELAY` with `Randomize=false` and `RandomizeMilliseconds != 0`
 ///   (w8-mcr-bytes diff taxonomy): `to_line()` omits the `: 0 : <ms>`
 ///   tail; the parser still reads it (`array.Length > 2`), so a
@@ -107,11 +95,6 @@ fn dormant_loss_indices(cmds: &[SharedCommand]) -> Vec<usize> {
         .filter_map(|(i, c)| {
             let c = c.lock().unwrap();
             match c.edit_dialog_fields() {
-                Some(EditDialogFields::ProcessName(f))
-                    if c.command_name() == "IF PROCESS EXISTS" && f.treat_as_regex =>
-                {
-                    Some(i)
-                }
                 Some(EditDialogFields::Delay(f))
                     if !f.randomize && f.randomize_milliseconds != 0 =>
                 {
@@ -205,40 +188,28 @@ fn parse_fixture(name: &str) -> Vec<SharedCommand> {
 /// and the fixpoint is checked from the SECOND serialization onward,
 /// where the cascade has settled.
 ///
-/// Two raw-emission shapes exist:
-/// * `SET CLIPBOARD` — `ToString` writes the text raw while the parser
-///   applies the FULL unescape (`{#crlf#}` -> CRLF, then ` :: ` -> ` : `;
-///   the specification reference vs the specification
-///   `ToString`).
-/// * `IF WINDOW EXISTS` — `IfWindowExistsCommand.ToString`
-/// concatenates `Windowname` with NO
-///   `.Replace(" : ", " :: ")`, unlike `IF WINDOW IN FOCUS`/`IF PROCESS
-///   EXISTS` which do escape. The parser DOES unescape ` :: ` -> ` : `
-///   (`mcr::unescape_title`), so a caption containing `" : "` re-splits.
-///   (`IF CLIPBOARD EQUALS` is excluded: its `ToString` re-escapes
-///   `" : "` -> `" :: "` like `escape_text`, so it stays idempotent —
-///   the specification.)
+/// The remaining raw-emission shape is a payload ending in `" :"`
+/// (trailing-colon strip, below); `SET CLIPBOARD` and
+/// `IF WINDOW EXISTS` now escape `" : "` symmetrically with their
+/// parsers, so separator payloads round-trip.
 const NON_IDEMPOTENT_FIXTURES: &[&str] = &[
     "04-text-clipboard.mcr",
     "14-escapes.mcr",
     "20-edge-fields.mcr",
     "60-nonidempotent-trailing-colon.mcr",
-    // W4 fuzz fixtures whose `SET CLIPBOARD` payloads unescape ` :: ` to
-    // a literal `" : "` that `to_line` then emits raw — same verified
-    // C# non-idempotency as `14-escapes.mcr`.
+    // W4 fuzz fixtures with trailing-colon / escape payloads — kept in
+    // the non-idempotent set for the trailing-`" :"` strip shape.
     "73-fuzz-multiline-crlf.mcr",
     "79-fuzz-escapes.mcr",
 ];
 
-/// Indices of commands whose stored payload contains `" : "` after
-/// unescape AND whose `to_line` emits it raw enough to re-split on parse.
+/// Indices of commands whose emitted line ends in `" :"` and so loses
+/// that tail to the parser's trailing-strip on re-parse.
 fn unstable_payload_indices(cmds: &[SharedCommand]) -> Vec<usize> {
     cmds.iter()
         .enumerate()
         .filter_map(|(i, c)| {
             let c = c.lock().unwrap();
-            let raw_emit = matches!(c.command_name(), "SET CLIPBOARD" | "IF WINDOW EXISTS");
-            let has_colon_sep = c.describe().get(1).is_some_and(|t| t.contains(" : "));
             // `60-nonidempotent-trailing-colon.mcr`: `TYPE TEXT`'s
             // `to_line` DOES re-escape `" : "` -> `" :: "` via
             // `escape_text`, but a payload ending in `" :"` (e.g. text
@@ -248,7 +219,7 @@ fn unstable_payload_indices(cmds: &[SharedCommand]) -> Vec<usize> {
             // cannot repair this (no trailing space after the colon), so
             // test the emitted line directly.
             let trailing_colon_strip = c.to_line().ends_with(" :");
-            ((raw_emit && has_colon_sep) || trailing_colon_strip).then_some(i)
+            trailing_colon_strip.then_some(i)
         })
         .collect()
 }
@@ -271,11 +242,9 @@ fn every_fixture_round_trips_through_both_serializers() {
         } else {
             Vec::new()
         };
-        // w2 F3 + DELAY dormant-tail loss: `IF PROCESS EXISTS : <name> : 1`
-        // loses its regex flag on save, and `DELAY : 5 : 0 : 999` loses
-        // its randomize tail (both spec-faithful) — the extended signature
-        // now sees them, so those indices join the unstable set and are
-        // pinned below.
+        // DELAY dormant-tail loss: `DELAY : 5 : 0 : 999` loses its
+        // randomize tail (spec-faithful) — the extended signature sees
+        // it, so those indices join the unstable set and are pinned below.
         let dormant_loss = dormant_loss_indices(&cmds);
         unstable.extend(dormant_loss.iter().copied());
         unstable.sort_unstable();
@@ -339,22 +308,6 @@ fn every_fixture_round_trips_through_both_serializers() {
                 for &i in &dormant_loss {
                     let name = cmds[i].lock().unwrap().command_name();
                     match name {
-                        "IF PROCESS EXISTS" => {
-                            let (orig_name, orig_regex) = process_name_fields(&cmds[i]);
-                            let (new_name, new_regex) = process_name_fields(&reparsed[i]);
-                            assert!(
-                                orig_regex,
-                                "{name} ({variant}) dormant-loss index {i} had no regex flag set"
-                            );
-                            assert_eq!(
-                                orig_name, new_name,
-                                "{name} ({variant}) dormant-loss index {i} changed the process name"
-                            );
-                            assert!(
-                                !new_regex,
-                                "{name} ({variant}) dormant-loss index {i} kept its regex flag"
-                            );
-                        }
                         "DELAY" => {
                             let (orig_ms, orig_rand, orig_rand_ms) = delay_fields(&cmds[i]);
                             let (new_ms, new_rand, new_rand_ms) = delay_fields(&reparsed[i]);
@@ -534,16 +487,13 @@ fn documented_serialization_normalizations() {
     assert_eq!(plain.lines().count(), 4);
     assert!(!plain.contains("abortkey"), "{plain}");
 
-    // `14-escapes.mcr`: `SET CLIPBOARD`'s `to_line` writes the payload RAW
-    // (no ` :: ` escaping — the asymmetric quirk), so its serialized line
-    // keeps literal `" : "` sequences inside the text fields. Because the
-    // parser now applies the FULL C# unescape (` :: ` -> ` : `), the stored
-    // text really does contain `" : "` and the emitted line re-splits on
-    // re-parse — a verified C# non-idempotency (see
-    // `NON_IDEMPOTENT_FIXTURES` above).
+    // `14-escapes.mcr`: `SET CLIPBOARD`'s `to_line` escapes `" : "` ->
+    // `" :: "` symmetrically with the parser's unescape, so the
+    // serialized line reproduces the fixture's escaped form and the
+    // payload round-trips instead of re-splitting.
     let plain = serialize_commands(&parse_fixture("14-escapes.mcr"));
     assert!(
-        plain.contains("SET CLIPBOARD :  : leading and trailing  :  : 0 : p\n"),
+        plain.contains("SET CLIPBOARD :  :: leading and trailing  ::  : 0 : p\n"),
         "{plain}"
     );
 

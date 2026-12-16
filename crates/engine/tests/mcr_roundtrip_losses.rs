@@ -1,16 +1,10 @@
-//! ENG-3 / w2 F1–F4: `.mcr` round-trip data losses that are C#-FAITHFUL.
+//! `.mcr` round-trip data-loss audit (w2 F1–F4 + DELAY dormant tail).
 //!
-//! The reference behaviour loses data the same way in all four cases
-//! (the specification, the specification,
-//! the specification, the specification — see
-//! `audit/w2-mcr-roundtrip.md`, verdict: "No Rust `to_line()` contradicts
-//! the reference `ToString()`"). These tests PIN the lossy behaviour
-//! so a future "fix" cannot silently diverge this implementation from the specified behaviour:
-//! each test asserts the save→load rewrite the specified behaviour also performs.
-//! No behaviour is changed here — only observability (w2 recommended
-//! action 1: a field-level round-trip assertion for the IF PROCESS EXISTS
-//! regex flag, which the `(command_name, describe, to_line)` corpus
-//! signature cannot see, since `describe()` omits it too).
+//! F1–F3 were writer/parser asymmetries where the parser already
+//! supported the escaped/flag form but `to_line()` dropped it, so
+//! save→load silently rewrote the command. Those are now FIXED and
+//! pinned as round-trip regressions below. F4 (trailing `" :"` strip)
+//! and the DELAY dormant tail remain documented format losses.
 
 use openrecorder_engine::command::{EditDialogFields, SharedCommand};
 use openrecorder_engine::commands::input::TypeTextCommand;
@@ -70,59 +64,58 @@ fn delay_fields(cmd: &SharedCommand) -> (i32, bool, i32) {
     }
 }
 
-/// w2 F3: `IF PROCESS EXISTS` parses `TreatAsRegex` (field 2) but
-/// `to_line()` drops it — save→load silently flips regex matching, and
-/// `describe()` omits the flag so the corpus signature cannot see it.
+/// w2 F3 (fixed): `IF PROCESS EXISTS` parses `TreatAsRegex` (field 2)
+/// and `to_line()` now emits it — save→load keeps regex matching
+/// instead of silently flipping it off.
 #[test]
-fn if_process_exists_regex_flag_dropped_on_save_like_csharp() {
+fn if_process_exists_regex_flag_survives_save() {
     let cmd = parse_one("IF PROCESS EXISTS : notepad : 1");
     assert_eq!(process_fields(&cmd), ("notepad".to_string(), true));
-    // `describe()` omits the flag (F6) — the corpus signature is blind.
     assert_eq!(
-        cmd.lock().unwrap().describe(),
-        vec!["IF PROCESS EXISTS".to_string(), "notepad".to_string()]
+        cmd.lock().unwrap().to_line(),
+        "IF PROCESS EXISTS : notepad : 1"
     );
-    assert_eq!(cmd.lock().unwrap().to_line(), "IF PROCESS EXISTS : notepad");
     let reloaded = roundtrip("IF PROCESS EXISTS : notepad : 1");
-    assert_eq!(process_fields(&reloaded), ("notepad".to_string(), false));
+    assert_eq!(process_fields(&reloaded), ("notepad".to_string(), true));
+    // Separator in the process name escapes symmetrically too.
+    let reloaded = roundtrip("IF PROCESS EXISTS : a :: b : 1");
+    assert_eq!(process_fields(&reloaded), ("a : b".to_string(), true));
 }
 
-/// w2 F1: `SET CLIPBOARD` text containing literal `" : "` is emitted raw
-/// but re-parsed with the full unescape chain, so save→load rewrites the
-/// payload (the `" : "` inside the text becomes a field separator).
+/// w2 F1 (fixed): `SET CLIPBOARD` text containing literal `" : "` is
+/// escaped on write like TYPE TEXT, matching the parser's full
+/// unescape chain — save→load keeps text, flag and prompt aligned.
 #[test]
-fn set_clipboard_literal_separator_rewritten_on_reload_like_csharp() {
-    let cmd = parse_one("SET CLIPBOARD : a :: b : 0 : ");
+fn set_clipboard_literal_separator_survives_reload() {
+    let cmd = parse_one("SET CLIPBOARD : a :: b : 0 : note");
     assert_eq!(
         set_clipboard_fields(&cmd),
-        ("a : b".to_string(), false, String::new())
+        ("a : b".to_string(), false, "note".to_string())
     );
     assert_eq!(
         cmd.lock().unwrap().to_line(),
-        "SET CLIPBOARD : a : b : 0 : "
+        "SET CLIPBOARD : a :: b : 0 : note"
     );
-    let reloaded = roundtrip("SET CLIPBOARD : a :: b : 0 : ");
-    // The raw `" : "` re-splits: text "a", flag from "b" (not "1"),
-    // prompt text from the "0" field.
+    let reloaded = roundtrip("SET CLIPBOARD : a :: b : 0 : note");
     assert_eq!(
         set_clipboard_fields(&reloaded),
-        ("a".to_string(), false, "0".to_string())
+        ("a : b".to_string(), false, "note".to_string())
     );
 }
 
-/// w2 F2: `IF WINDOW EXISTS` emits `window_name` fully raw (not even
-/// `" :: "` escaped) while the parser unescapes — a stored caption
-/// containing `" : "` re-splits fields on reload.
+/// w2 F2 (fixed): `IF WINDOW EXISTS` escapes the caption separator
+/// like every other caption command, matching the parser's unescape —
+/// a caption containing `" : "` and the regex flag both survive.
 #[test]
-fn if_window_exists_caption_separator_rewritten_on_reload_like_csharp() {
-    let cmd = parse_one("IF WINDOW EXISTS : a :: b : 0");
-    assert_eq!(window_fields(&cmd), ("a : b".to_string(), false));
+fn if_window_exists_caption_separator_survives_reload() {
+    let cmd = parse_one("IF WINDOW EXISTS : a :: b : 1");
+    assert_eq!(window_fields(&cmd), ("a : b".to_string(), true));
     assert_eq!(
         cmd.lock().unwrap().to_line(),
-        "IF WINDOW EXISTS : a : b : 0"
+        "IF WINDOW EXISTS : a :: b : 1"
     );
-    let reloaded = roundtrip("IF WINDOW EXISTS : a :: b : 0");
-    assert_eq!(window_fields(&reloaded), ("a".to_string(), false));
+    let reloaded = roundtrip("IF WINDOW EXISTS : a :: b : 1");
+    assert_eq!(window_fields(&reloaded), ("a : b".to_string(), true));
 }
 
 /// w2 F4: the parser strips one trailing `" :"` before splitting, so any

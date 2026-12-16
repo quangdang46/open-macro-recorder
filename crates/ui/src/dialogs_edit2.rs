@@ -2559,13 +2559,13 @@ mod tests {
         let d = IfProcessDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
         assert_eq!(d.process_name_text, "old");
 
-        // to_line drops the regex flag (C# quirk) but the field keeps it.
+        // to_line emits the regex flag so it survives save->load.
         let mut d2 = d.clone();
         d2.process_name_text = "note*".into();
         d2.treat_as_regex = true;
         d2.commit(&cmd).unwrap();
         let c = lock_command(&cmd).unwrap();
-        assert_eq!(c.to_line(), "IF PROCESS EXISTS : note*");
+        assert_eq!(c.to_line(), "IF PROCESS EXISTS : note* : 1");
         assert!(matches!(
             c.edit_dialog_fields(),
             Some(EditDialogFields::ProcessName(ref f)) if f.treat_as_regex
@@ -2874,7 +2874,7 @@ mod tests {
         }
         .commit(&cmd)
         .unwrap();
-        assert_eq!(line(&cmd), "IF PROCESS EXISTS : note pad");
+        assert_eq!(line(&cmd), "IF PROCESS EXISTS : note pad : 0");
 
         // SET CLIPBOARD prompt is single-line (the clip text is not).
         let cmd = shared(SetClipboardCommand::new("old"));

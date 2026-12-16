@@ -575,10 +575,13 @@ impl MacroCommand for IfProcessExistsCommand {
         vec!["IF PROCESS EXISTS".to_string(), self.process_name.clone()]
     }
     fn to_line(&self) -> String {
-        // C# quirk kept verbatim: ToString drops the TreatAsRegex flag.
+        // Emit the regex flag like IF WINDOW EXISTS / IN FOCUS: the
+        // parser already reads it from field 2, so dropping it here
+        // silently flipped regex matching off on save->load.
         format!(
-            "IF PROCESS EXISTS : {}",
-            self.process_name.replace(" : ", " :: ")
+            "IF PROCESS EXISTS : {} : {}",
+            self.process_name.replace(" : ", " :: "),
+            flag(self.treat_as_regex)
         )
     }
     fn kind(&self) -> CommandKind {
@@ -2240,14 +2243,15 @@ mod tests {
             .to_line(),
             "IF WINDOW IN FOCUS : a :: b : 0"
         );
-        // C# quirk: no regex flag on the line.
+        // Regex flag is emitted (parser reads field 2) so it survives
+        // save->load instead of silently flipping off.
         assert_eq!(
             IfProcessExistsCommand {
                 process_name: "p : q".into(),
                 treat_as_regex: true
             }
             .to_line(),
-            "IF PROCESS EXISTS : p :: q"
+            "IF PROCESS EXISTS : p :: q : 1"
         );
         assert_eq!(
             IfCurIterCommand {

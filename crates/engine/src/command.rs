@@ -989,11 +989,9 @@ pub fn parse_numeric(s: &str) -> Option<f64> {
     cleaned.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
-/// Escape a text payload for `to_line()` — the exact C# chain used by
-/// TYPE TEXT / MESSAGE BOX / IF MESSAGE / IF CLIPBOARD:
+/// Escape a text payload for `to_line()` — the chain used by
+/// TYPE TEXT / MESSAGE BOX / IF MESSAGE / IF CLIPBOARD / SET CLIPBOARD:
 /// `Replace("\n", "{#crlf#}").Replace("\r", "").Replace(" : ", " :: ")`.
-/// SET CLIPBOARD deliberately does NOT use this — its `ToString`
-/// omits the `" :: "` step (`commands/input.rs`).
 pub fn escape_text(s: &str) -> String {
     s.replace('\n', "{#crlf#}")
         .replace('\r', "")
@@ -1437,7 +1435,10 @@ mod tests {
         // Leading zeros never overflow in .NET, however long the run:
         // a zero-padded clipboard counter still parses.
         assert_eq!(parse_integer("00000000000000000000041"), Some(41));
-        assert_eq!(parse_integer("-00000000000000000002147483648"), Some(-2147483648));
+        assert_eq!(
+            parse_integer("-00000000000000000002147483648"),
+            Some(-2147483648)
+        );
         assert_eq!(parse_integer("00000000000000000000000"), Some(0));
         assert_eq!(parse_integer("0003000000000"), None);
         // double.TryParse (Float | AllowThousands): separators + whitespace.

@@ -26,17 +26,16 @@ fn to_line(cmd: &openrecorder_engine::command::SharedCommand) -> String {
 // ---------- §4a SET CLIPBOARD full unescape ----------
 
 /// `SetClipboardCommand` parse runs the SAME `Unescape` chain as
-/// TYPE TEXT (`{#crlf#}` -> CRLF, then ` :: ` -> ` : `;
-/// the specification) even though `ToString` writes `" : "` raw.
+/// TYPE TEXT (`{#crlf#}` -> CRLF, then ` :: ` -> ` : `), and
+/// `to_line` escapes symmetrically so the text round-trips.
 #[test]
 fn set_clipboard_unescapes_colon_colon() {
     let cmd = parse_one("SET CLIPBOARD : multiline{#crlf#}clip :: text : 0 : note");
     let c = cmd.lock().unwrap();
     assert_eq!(c.describe()[1], "multiline\r\nclip : text");
-    // Write side stays asymmetric: `" : "` is emitted raw (C# ToString).
     assert_eq!(
         c.to_line(),
-        "SET CLIPBOARD : multiline{#crlf#}clip : text : 0 : note"
+        "SET CLIPBOARD : multiline{#crlf#}clip :: text : 0 : note"
     );
 }
 

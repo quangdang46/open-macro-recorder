@@ -1212,10 +1212,12 @@ impl MacroCommand for SetClipboardCommand {
     }
 
     fn to_line(&self) -> String {
-        // C# chain: \n -> {#crlf#}, \r removed — no " : " -> " :: " escape.
-        let text = self.text.replace('\n', "{#crlf#}").replace('\r', "");
+        // Full escape_text chain like TYPE TEXT: the parser applies
+        // the matching unescape, so emitting " : " raw re-split the
+        // fields on reload and shifted flag/prompt into the text.
         format!(
-            "SET CLIPBOARD : {text} : {} : {}",
+            "SET CLIPBOARD : {} : {} : {}",
+            escape_text(&self.text),
             if self.prompt_for_value { "1" } else { "0" },
             self.prompt_text
         )
@@ -1618,10 +1620,11 @@ mod tests {
     #[test]
     fn set_clipboard_to_line_quirk() {
         let mut s = SetClipboardCommand::new("hi : there\nnext");
-        // C# ToString: \n -> {#crlf#}, \r removed, but " : " is NOT escaped.
+        // Full escape chain: " : " -> " :: " so the parser's unescape
+        // restores the text instead of re-splitting fields on reload.
         assert_eq!(
             s.to_line(),
-            "SET CLIPBOARD : hi : there{#crlf#}next : 0 : Please enter the text to store in clipboard:"
+            "SET CLIPBOARD : hi :: there{#crlf#}next : 0 : Please enter the text to store in clipboard:"
         );
         s.set_prompt_for_value(true);
         assert!(s.text().is_empty()); // setter quirk clears Text

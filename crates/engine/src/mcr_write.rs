@@ -28,8 +28,8 @@
 //! * Blank/whitespace lines and unknown commands never reach the command
 //!   list, so they cannot be re-emitted.
 //! * Commands whose `to_line()` is lossy by design (e.g. `REPEAT`'s raw
-//!   `PromptText`, `SET CLIPBOARD`'s unescaped `" : "`) serialize the same
-//!   flawed text the specified `ToString()` produces.
+//!   `PromptText`) serialize the same flawed text the specified
+//!   `ToString()` produces.
 
 use std::io;
 use std::path::Path;
@@ -720,7 +720,7 @@ mod tests {
 
     /// Fixture sweep: for every `.mcr` corpus file, iterating
     /// `serialize . parse_tolerant` must converge to a fixpoint. Lossy-by-C#-design
-    /// commands (`SET CLIPBOARD`/`OPEN WEBSITE` text containing a raw `" : "`)
+    /// commands (`OPEN WEBSITE` text containing a raw `" : "`)
     /// may need one normalization pass — the first re-parse truncates at the
     /// unescaped separator — after which the text is stable.
     ///
@@ -731,7 +731,7 @@ mod tests {
     /// * Lines that fail to parse (fixture 16's malformed edge cases, bare
     ///   `LABEL`/`COMMENT`, unknown commands) drop out on the first pass.
     /// * Commands with lossy `to_line()` by C# design (`REPEAT` raw
-    ///   `PromptText`, unescaped `" : "` in `SET CLIPBOARD`/`OPEN WEBSITE`)
+    ///   `PromptText`, unescaped `" : "` in `OPEN WEBSITE`)
     ///   serialize the same flawed text the specified writes — and re-parse
     ///   corrupted exactly like the specified would.
     #[test]
