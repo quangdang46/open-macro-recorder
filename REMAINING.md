@@ -33,6 +33,26 @@ verified on the target platform.
   test-pending behind the single-cargo lock. Individual
   "test-pending" notes below now refer only to the real-machine or
   cross-platform checks named with them.
+- Worktree/branch prune done 2026-12-17: all 30 stale worktrees and
+  838 `resume/*` branches removed (only `main` remains); the 27
+  reconciled unmerged branches plus the dirty superseded worktrees
+  were archived to a verified git bundle + dirty patches in the
+  goal's hidden files before deletion.
+- Two more audit slices merged 2026-12-17 (targeted tests green on
+  the merged head: app scheduler suite, engine flow/mcr/repeat
+  61/0): a launchd OneTime pick missed while asleep no longer
+  fires on wake past the same 1-day run window the cron path
+  enforces (calendar edges — monthly-31, Feb 29, weekly across the
+  year, DST wall-clock specs, hourly anchor past midnight — pinned
+  unclamped; actual DST-gap/ambiguous fire timing stays an OS
+  decision needing real machines below); and playback crash-safety
+  — jumping out of deeply nested REPEATs is linear instead of
+  O(depth²) inside one command (stop could not interrupt it), and
+  macro loading is bounded (256 MiB file cap, 1M parsed-command
+  cap, clear errors). Residual: total playback through extreme
+  nesting is still O(depth²) across commands (stoppable between
+  commands; fixing needs precomputed matching pairs), and app CLI
+  byte reads rely on the parse cap rather than their own cap.
 
 ## Decisions needed from the maintainer
 
