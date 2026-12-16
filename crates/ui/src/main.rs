@@ -2132,11 +2132,16 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         // — primary display, not the monitor union.
                         let w = recorder.host().primary_screen_width();
                         let (wa_left, wa_top, _) = ui::strips::working_area_origin_extent(w);
+                        // Pre-show scale_factor can still be the 1.0
+                        // default; the pin re-apply below recomputes
+                        // the origin with the realised sf every tick.
                         let (x, y) = ui::strips::record_strip_origin(
                             wa_left,
                             wa_top,
                             w,
                             s.play_rec_forms_on_the_right,
+                            strip.window().scale_factor(),
+                            screen_physical,
                         );
                         let _ = strip.show();
                         // Position is re-applied every tick while shown —
@@ -2169,6 +2174,8 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                             wa_top,
                             wa_w,
                             s.play_rec_forms_on_the_right,
+                            strip.window().scale_factor(),
+                            screen_physical,
                         );
                         let _ = strip.show();
                         // Same deferred-position pattern as the record
@@ -2241,8 +2248,18 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     {
                         let w = recorder.host().primary_screen_width();
                         let (wa_left, wa_top, _) = ui::strips::working_area_origin_extent(w);
+                        let sf = record_strip_weak
+                            .as_ref()
+                            .and_then(|w| w.upgrade())
+                            .map(|strip| strip.window().scale_factor())
+                            .unwrap_or(1.0);
                         record_strip_pos = Some(ui::strips::record_strip_origin(
-                            wa_left, wa_top, w, on_right,
+                            wa_left,
+                            wa_top,
+                            w,
+                            on_right,
+                            sf,
+                            screen_physical,
                         ));
                         record_strip_on_right = Some(on_right);
                     }
@@ -2250,18 +2267,45 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         && strip_origin_repin_needed(playback_strip_on_right, on_right)
                     {
                         let w = recorder.host().primary_screen_width();
-                        let (wa_left, wa_top, wa_w) =
-                            ui::strips::working_area_origin_extent(w);
+                        let (wa_left, wa_top, wa_w) = ui::strips::working_area_origin_extent(w);
+                        let sf = playback_strip_weak
+                            .as_ref()
+                            .and_then(|w| w.upgrade())
+                            .map(|strip| strip.window().scale_factor())
+                            .unwrap_or(1.0);
                         playback_strip_pos = Some(ui::strips::playback_strip_origin(
-                            wa_left, wa_top, wa_w, on_right,
+                            wa_left,
+                            wa_top,
+                            wa_w,
+                            on_right,
+                            sf,
+                            screen_physical,
                         ));
                         playback_strip_on_right = Some(on_right);
                     }
                 }
-                if let (Some((x, y)), Some(strip)) = (
+                if let (Some(_), Some(strip)) = (
                     record_strip_pos,
                     record_strip_weak.as_ref().and_then(|w| w.upgrade()),
                 ) {
+                    // Recompute with the strip's CURRENT scale factor:
+                    // the show-edge origin may have been computed with
+                    // the pre-realisation 1.0 default, which misplaces
+                    // the right-edge strip at HiDPI (designer width
+                    // unscaled against a physical basis). The pin
+                    // releases on position confirmation below, so this
+                    // never fights a grip drag afterwards.
+                    let w = recorder.host().primary_screen_width();
+                    let (wa_left, wa_top, _) = ui::strips::working_area_origin_extent(w);
+                    let (x, y) = ui::strips::record_strip_origin(
+                        wa_left,
+                        wa_top,
+                        w,
+                        recorder.settings().play_rec_forms_on_the_right,
+                        strip.window().scale_factor(),
+                        screen_physical,
+                    );
+                    record_strip_pos = Some((x, y));
                     let (px, py) =
                         ui::strips::strip_position_pixels(x, y, strip.window().scale_factor());
                     // UI-8: the record grip drags the strip, so pin only
@@ -2284,10 +2328,24 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                             .set_position(slint::PhysicalPosition::new(px, py));
                     }
                 }
-                if let (Some((x, y)), Some(strip)) = (
+                if let (Some(_), Some(strip)) = (
                     playback_strip_pos,
                     playback_strip_weak.as_ref().and_then(|w| w.upgrade()),
                 ) {
+                    // Same current-sf recompute as the record strip;
+                    // the playback strip is non-movable and re-pinned
+                    // every tick, so this also tracks DPI changes.
+                    let w = recorder.host().primary_screen_width();
+                    let (wa_left, wa_top, wa_w) = ui::strips::working_area_origin_extent(w);
+                    let (x, y) = ui::strips::playback_strip_origin(
+                        wa_left,
+                        wa_top,
+                        wa_w,
+                        recorder.settings().play_rec_forms_on_the_right,
+                        strip.window().scale_factor(),
+                        screen_physical,
+                    );
+                    playback_strip_pos = Some((x, y));
                     let (px, py) =
                         ui::strips::strip_position_pixels(x, y, strip.window().scale_factor());
                     strip

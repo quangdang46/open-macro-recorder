@@ -339,7 +339,7 @@ fn message_dialog_height_px(text: &str) -> i32 {
     (CHROME_PX + lines as i32 * LINE_PX).clamp(96, 480)
 }
 
-/// Physical dialog size in px for a prompt `mode` showing `text` —
+/// LOGICAL dialog size in px for a prompt `mode` showing `text` —
 /// must match `ui/runner_prompt.slint` (`width: 292px`; prompt modes
 /// `152px`, Message/Confirm the Rust-sized `dialog-height`). The
 /// centring in `spawn_dialog` used to hardcode 292x152 for every
@@ -349,6 +349,57 @@ fn dialog_size_px(mode: i32, text: &str) -> (i32, i32) {
         (292, 152)
     } else {
         (292, message_dialog_height_px(text))
+    }
+}
+
+/// Centre a prompt dialog on the primary working area, returning the
+/// PHYSICAL position for `Window::set_position`. `wa` is in
+/// working-area units — physical px on Windows/Linux-X11, points on
+/// macOS — while `dialog_logical` is Slint logical px and the dialog
+/// renders at `logical * scale_factor` physical px. On a physical
+/// basis the dialog size must scale before the subtraction or the
+/// dialog sits `(sf - 1) * size / 2` px right/down of centre at
+/// HiDPI (audit 2026-12-16; the old code subtracted the raw logical
+/// 292 from the physical working-area width). On a logical basis
+/// the size already shares the units and
+/// `strip_position_pixels_pub` converts the result to physical.
+fn centered_prompt_position(
+    wa: (i32, i32, i32, i32),
+    dialog_logical: (i32, i32),
+    scale_factor: f32,
+    wa_physical: bool,
+) -> (i32, i32) {
+    let (l, t, w, h) = wa;
+    let scale = |v: i32| {
+        if wa_physical {
+            (v as f32 * scale_factor.max(f32::EPSILON)).round() as i32
+        } else {
+            v
+        }
+    };
+    crate::playback_strip::strip_position_pixels_pub(
+        l + (w - scale(dialog_logical.0)) / 2,
+        t + (h - scale(dialog_logical.1)) / 2,
+        scale_factor,
+    )
+}
+
+/// Apply [`centered_prompt_position`] to a shown dialog. No-op when
+/// the working area is unavailable (Linux/headless — OS placement).
+fn center_prompt_dialog(dlg: &RunnerPromptDialog, mode: i32, text: &str) {
+    if let Some(wa) = crate::playback_strip::primary_working_area() {
+        // Working-area units are physical exactly where
+        // `strip_position_pixels_pub` is the identity (Windows,
+        // Linux/X11); macOS reports points.
+        let wa_physical = cfg!(any(windows, target_os = "linux"));
+        let (px, py) = centered_prompt_position(
+            wa,
+            dialog_size_px(mode, text),
+            dlg.window().scale_factor(),
+            wa_physical,
+        );
+        dlg.window()
+            .set_position(slint::PhysicalPosition::new(px, py));
     }
 }
 
@@ -407,15 +458,15 @@ impl PromptService {
     fn answer_unserved(req: RunnerPromptRequest) {
         let (reply, fallback) = match req {
             RunnerPromptRequest::MessageOk { reply, .. }
-            | RunnerPromptRequest::MessageCaptioned { reply, .. } => {
-                (reply, PromptReply::Ok)
-            }
+            | RunnerPromptRequest::MessageCaptioned { reply, .. } => (reply, PromptReply::Ok),
             RunnerPromptRequest::Confirm { reply, .. } => (reply, PromptReply::Yes(false)),
             RunnerPromptRequest::PromptString { reply, .. } => {
                 (reply, PromptReply::Text(String::new()))
             }
             RunnerPromptRequest::PromptInt {
-                reply, default_value, ..
+                reply,
+                default_value,
+                ..
             } => (reply, PromptReply::Int(default_value)),
         };
         let _ = reply.send(fallback);
@@ -616,24 +667,33 @@ impl PromptService {
             });
         }
 
-        // Centre on the primary working area (PromptForm is
-        // `StartPosition=CenterScreen`; MessageBox centres on its owner —
-        // the strip — approximated by screen centre).
-        if let Some((l, t, w, h)) = crate::playback_strip::primary_working_area() {
-            let scale = dlg.window().scale_factor();
-            let (dw, dh) = dialog_size_px(mode, text);
-            let (px, py) = crate::playback_strip::strip_position_pixels_pub(
-                l + (w - dw) / 2,
-                t + (h - dh) / 2,
-                scale,
-            );
-            dlg.window()
-                .set_position(slint::PhysicalPosition::new(px, py));
-        }
         if dlg.show().is_err() {
             Self::deliver(&slot, fallback);
             done.set(true);
             return;
+        }
+        // Centre on the primary working area (PromptForm is
+        // `StartPosition=CenterScreen`; MessageBox centres on its owner —
+        // the strip — approximated by screen centre). AFTER show:
+        // pre-show `set_position` is dropped before the winit window
+        // exists and pre-show `scale_factor()` can still be the 1.0
+        // default, both of which misplaced the dialog at HiDPI. One
+        // deferred re-centre covers realisation lag (the
+        // `center_dialog` retry pattern); it no-ops if the user
+        // already answered (dialog hidden).
+        center_prompt_dialog(&dlg, mode, text);
+        {
+            let weak = dlg.as_weak();
+            let text = text.to_string();
+            slint::Timer::single_shot(std::time::Duration::from_millis(50), move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Some(d) = weak.upgrade() {
+                        if d.window().is_visible() {
+                            center_prompt_dialog(&d, mode, &text);
+                        }
+                    }
+                }));
+            });
         }
         self.pending.borrow_mut().push(PendingPrompt {
             _dlg: dlg,
@@ -970,7 +1030,10 @@ mod tests {
             "msg-body := Flickable",
             "height: root.mode >= 2 ? 152px : root.dialog-height;",
         ] {
-            assert!(slint.contains(needle), "runner_prompt.slint missing {needle}");
+            assert!(
+                slint.contains(needle),
+                "runner_prompt.slint missing {needle}"
+            );
         }
     }
 
