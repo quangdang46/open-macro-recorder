@@ -33,6 +33,7 @@ pub mod dialogs_edit4;
 pub mod dialogs_misc;
 pub mod edit_flow;
 pub mod fallback_prompt;
+pub mod file_drop;
 pub mod file_watch;
 pub mod fonts;
 pub mod hotkey;

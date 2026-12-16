@@ -1135,10 +1135,15 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     }
 
     // ---- tick: tray events + runtime commands + playing diff ------------------
+    // OS file drag-and-drop onto the launcher (`file_drop`): dropping
+    // `.mcr` files adds launcher entries; the tick arms delivery and
+    // drains the queue.
+    let drop_queue = openrecorder_ui::file_drop::new_drop_queue();
     {
         let weak = window.as_weak();
         let state = Rc::clone(&state);
         let tray = Rc::clone(&tray);
+        let drop_queue = drop_queue.clone();
         // Strip origin persisted while shown — `set_position`/`hide`
         // are no-ops until the winit window is realised, so both are
         // retried every tick (see main.rs `record_strip_pos`).
@@ -1230,6 +1235,12 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                         }
                         LauncherCmd::Exit => exit_app(&state),
                     }
+                }
+
+                // OS file drop: arm delivery (idempotent) and drain.
+                openrecorder_ui::file_drop::try_install_file_drop(win.window(), &drop_queue);
+                for paths in openrecorder_ui::file_drop::drain_drops(&drop_queue) {
+                    handle_launcher_file_drop(&state, &win, paths);
                 }
 
                 // Playing-state / entry-count diff -> row tint refresh.
@@ -1878,6 +1889,59 @@ fn toggle_row_enabled(st: &mut LauncherState, idx: usize, enabled: bool) {
         }
     } else {
         st.runtime.set_enabled(idx, enabled);
+    }
+}
+
+/// OS file drop onto the launcher: add an entry (no hotkey yet, like
+/// `btnNew_Click`'s blank entry with the path filled in) for every
+/// dropped `.mcr` that is not already listed; everything not added is
+/// named in a notice. Refused while an edit/settings dialog is modal
+/// (the owner is disabled — the drop must not mutate under it).
+/// Persistence follows the existing add path: entries save on exit
+/// (`SaveHotkeysToRegistry`), not per-add.
+fn handle_launcher_file_drop(
+    state: &Rc<RefCell<LauncherState>>,
+    window: &LauncherWindow,
+    paths: Vec<std::path::PathBuf>,
+) {
+    let notice = |text: String| {
+        openrecorder_ui::dialog_shell::message_dialog()
+            .set_title("OpenMacroRecorder")
+            .set_level(rfd::MessageLevel::Warning)
+            .set_description(text)
+            .show();
+    };
+    if state.borrow().dialog_open {
+        notice("Close the open dialog before dropping macro files onto the launcher.".to_string());
+        return;
+    }
+    let existing: Vec<String> = state
+        .borrow()
+        .runtime
+        .entries()
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    let plan = openrecorder_ui::file_drop::plan_launcher_drop(&paths, &existing);
+    if !plan.add.is_empty() {
+        let mut st = state.borrow_mut();
+        let mut added = Vec::new();
+        for path in &plan.add {
+            // `plan_launcher_drop` already rejected non-UTF-8 names.
+            let entry = HotkeyEntry {
+                path: path.to_str().unwrap_or_default().to_string(),
+                ..HotkeyEntry::default()
+            };
+            added.push(st.runtime.add_entry(entry));
+        }
+        // Select the new rows so the drop's effect is visible (and
+        // Edit/Delete act on them immediately).
+        st.selection = added.into_iter().collect();
+        st.anchor = st.selection.iter().next().copied();
+        st.refresh_rows(window);
+    }
+    if !plan.notices.is_empty() {
+        notice(openrecorder_ui::file_drop::notices_text(&plan.notices));
     }
 }
 
