@@ -938,7 +938,12 @@ impl PlatformHost for MacosHost {
         // instead of reaching the launcher (see
         // `launcher_url_target`, shared with the Linux arm).
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let target = crate::backends::launcher_url_target(url, &cwd)?;
+        // A schemeless local target first gets its environment
+        // spellings expanded (`~/page.html`,
+        // `%USERPROFILE%\page.html`), which `open` would otherwise
+        // look up literally (see `macro_path`).
+        let expanded = crate::macro_path::expand_open_url(url);
+        let target = crate::backends::launcher_url_target(&expanded, &cwd)?;
         let mut cmd = Command::new("/usr/bin/open");
         cmd.arg(&target);
         match output_with_timeout(cmd, Duration::from_secs(5)) {
@@ -976,10 +981,19 @@ impl PlatformHost for MacosHost {
         arguments: &str,
         run_as_admin: bool,
     ) -> Result<(), String> {
+        // Environment spellings (`~/tool.sh`, `$HOME/tool.sh`,
+        // `%USERPROFILE%\notes.txt`) expand first: `ShellExecuteW`
+        // expands `%VAR%` on Windows, but `open` expands nothing,
+        // so the literal spelling silently missed (see
+        // `macro_path`). Arguments expand the same way, before the
+        // quote-aware split downstream.
+        let expanded_path = crate::macro_path::expand_open_file_path(path);
+        let expanded_args = crate::macro_path::expand_open_file_arguments(arguments);
+        let arguments: &str = &expanded_args;
         // Windows-authored `sub\file` spelling resolves to the real
         // file first (see `macro_path`); `open` would otherwise look
         // for a literal backslash-named file.
-        let resolved = crate::macro_path::resolve_existing(path);
+        let resolved = crate::macro_path::resolve_existing(&expanded_path);
         // A dash-leading relative path (`-notes.txt`, even
         // `--args` itself) absolutises against the cwd so `open`
         // never parses it as an option; see `launcher_file_target`.
