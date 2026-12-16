@@ -609,7 +609,6 @@ fn associated_document_argv(
     path_var: Option<&std::ffi::OsStr>,
 ) -> Option<Vec<std::ffi::OsString>> {
     use std::ffi::OsString;
-    use std::os::unix::fs::PermissionsExt;
     let extra = crate::backends::split_arguments(arguments);
     if extra.is_empty() {
         return None;
@@ -650,36 +649,81 @@ fn associated_document_argv(
         return None;
     };
     let mut argv = desktop_entry_argv(&desktop_path, associated_target.as_ref(), &extra)?;
-    let program = std::path::PathBuf::from(&argv[0]);
-    argv[0] = if program.is_absolute() {
-        argv[0].clone()
-    } else if program.components().count() > 1 {
-        cwd.join(&program).into_os_string()
-    } else {
-        // Bare program name (the common `Exec=code %F` shape, or
-        // an `env VAR=… app` prefix): resolve through `PATH` the
-        // way the shell/`xdg-open` would. Not found means the
-        // association is stale — fall back rather than hand
-        // `pkexec` a name it rejects.
-        path_var
-            .and_then(|v| {
-                std::env::split_paths(v)
-                    .map(|dir| dir.join(&program))
-                    .find(|candidate| {
-                        std::fs::metadata(candidate)
-                            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                            .unwrap_or(false)
-                    })
-            })?
-            .into_os_string()
-    };
-    // A relative `PATH` entry could still leave the program
-    // relative (or dash-leading); absolutise against the cwd.
-    let program = std::path::PathBuf::from(&argv[0]);
-    if !program.is_absolute() {
-        argv[0] = cwd.join(&program).into_os_string();
+    argv[0] = resolve_associated_program(std::path::Path::new(&argv[0]), cwd, path_var)?;
+    // `Exec=env VAR=… app %f`: the real program sits behind the
+    // assignments. Absolutise it too — left bare, `env` resolves
+    // it against whatever `PATH` survives elevation (`pkexec`
+    // sanitises it), so a user-local app that opens fine
+    // unprivileged died elevated, extra arguments and all. An
+    // `env` option (`-i`, `-u NAME`, `--`) is left untouched:
+    // parsing past it faithfully is `env`'s job, and the plain
+    // resolution above already covers the common shape.
+    if std::path::Path::new(&argv[0])
+        .file_name()
+        .is_some_and(|name| name == "env")
+    {
+        let inner = argv[1..].iter().position(|token| {
+            let token = token.to_string_lossy();
+            !token.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        });
+        if let Some(offset) = inner {
+            let index = offset + 1;
+            if !argv[index].to_string_lossy().starts_with('-') {
+                argv[index] =
+                    resolve_associated_program(std::path::Path::new(&argv[index]), cwd, path_var)?;
+            }
+        }
     }
     Some(argv)
+}
+
+/// Absolutise an associated application's program token and
+/// confirm it is an executable regular file. A bare name (the
+/// common `Exec=code %F` shape) resolves through `PATH` the way
+/// the shell/`xdg-open` would; a relative `PATH` entry is then
+/// absolutised against the cwd so neither `pkexec` nor a later
+/// `PATH` change can redirect it. `None` — the caller falls
+/// back to `xdg-open`, dropping the extra arguments with a log
+/// line — when the association is stale: a missing or
+/// non-executable absolute program used to be handed to the
+/// spawn (or `pkexec`) verbatim and fail the whole open, where
+/// the fallback at least opens the document.
+#[cfg(target_os = "linux")]
+fn resolve_associated_program(
+    program: &std::path::Path,
+    cwd: &std::path::Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    use std::os::unix::fs::PermissionsExt;
+    let is_executable_file = |p: &std::path::Path| {
+        std::fs::metadata(p)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    };
+    let resolved = if program.is_absolute() {
+        program.to_path_buf()
+    } else if program.components().count() > 1 {
+        cwd.join(program)
+    } else {
+        path_var.and_then(|v| {
+            std::env::split_paths(v)
+                .map(|dir| dir.join(program))
+                .find(|candidate| is_executable_file(candidate))
+        })?
+    };
+    let resolved = if resolved.is_absolute() {
+        resolved
+    } else {
+        cwd.join(resolved)
+    };
+    is_executable_file(&resolved).then(|| resolved.into_os_string())
 }
 
 /// The scheme of a bare scheme target (`mailto:…`) the plan kept
@@ -844,18 +888,27 @@ fn find_desktop_file_in(
     if depth > 4 {
         return None;
     }
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+    // One unreadable subdirectory must not abort the whole
+    // search: the association may live in a sibling, and missing
+    // it drops the macro's extra arguments to the `xdg-open`
+    // fallback.
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
             if let Some(found) = find_desktop_file_in(root, &path, id, depth + 1) {
                 return Some(found);
             }
         } else if path.extension().is_some_and(|e| e == "desktop") {
-            let derived = path
+            let Some(derived) = path
                 .strip_prefix(root)
-                .ok()?
-                .to_string_lossy()
-                .replace('/', "-");
+                .ok()
+                .map(|rel| rel.to_string_lossy().replace('/', "-"))
+            else {
+                continue;
+            };
             if derived == id {
                 return Some(path);
             }
@@ -2114,17 +2167,86 @@ mod tests {
         // End to end without `xdg-mime`: a `.desktop` target with
         // arguments resolves to its own Exec, program
         // absolutised for `pkexec`; a missing document declines.
+        // The program must be a real executable (a stale absolute
+        // `Exec=` declines below), so point the entry at a script
+        // in the temp dir instead of a system editor that may not
+        // exist on the test machine.
+        use std::os::unix::fs::PermissionsExt;
+        let editor_bin = dir.join("editor-bin");
+        std::fs::write(&editor_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&editor_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runnable = write_entry(
+            "share/applications/runnable.desktop",
+            &format!(
+                "[Desktop Entry]\nExec={} --title \"My Editor\" %f\n",
+                editor_bin.display()
+            ),
+        );
         let cwd = dir.clone();
         assert_eq!(
-            associated_document_argv(&editor, "--line 42", &cwd, None),
+            associated_document_argv(&runnable, "--line 42", &cwd, None),
             Some(vec![
-                OsString::from("/usr/bin/editor"),
+                editor_bin.clone().into_os_string(),
                 OsString::from("--title"),
                 OsString::from("My Editor"),
                 OsString::from("--line"),
                 OsString::from("42"),
             ])
         );
+        // A stale association (absolute program gone, or present
+        // but not executable) declines so the caller falls back
+        // to `xdg-open` instead of failing the whole open at
+        // spawn/`pkexec` time.
+        let stale = write_entry(
+            "share/applications/stale.desktop",
+            "[Desktop Entry]\nExec=/nonexistent/openrecorder-editor %f\n",
+        );
+        assert_eq!(
+            associated_document_argv(&stale, "--line 42", &cwd, None),
+            None
+        );
+        let not_executable = dir.join("not-executable");
+        std::fs::write(&not_executable, b"plain text\n").unwrap();
+        let noexec = write_entry(
+            "share/applications/noexec-bin.desktop",
+            &format!("[Desktop Entry]\nExec={} %f\n", not_executable.display()),
+        );
+        assert_eq!(
+            associated_document_argv(&noexec, "--line 42", &cwd, None),
+            None
+        );
+        // `Exec=env VAR=… app`: the program behind the assignments
+        // is absolutised through `PATH` as well, or `env` would
+        // resolve it against the sanitised `PATH` under `pkexec`
+        // and a user-local app would die elevated.
+        let env_bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&env_bin_dir).unwrap();
+        let env_app = env_bin_dir.join("my-editor");
+        std::fs::write(&env_app, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&env_app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env_entry = write_entry(
+            "share/applications/env.desktop",
+            "[Desktop Entry]\nExec=env FOO=1 my-editor %f\n",
+        );
+        let env_path = std::env::join_paths([
+            env_bin_dir.as_path(),
+            std::path::Path::new("/usr/bin"),
+            std::path::Path::new("/bin"),
+        ])
+        .unwrap();
+        let env_argv =
+            associated_document_argv(&env_entry, "--line 42", &cwd, Some(env_path.as_os_str()))
+                .expect("env-prefixed association resolves");
+        assert_eq!(
+            std::path::Path::new(&env_argv[0])
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned()),
+            Some("env".to_string())
+        );
+        assert_eq!(env_argv[1], OsString::from("FOO=1"));
+        assert_eq!(env_argv[2], env_app.into_os_string());
+        assert_eq!(env_argv[3], OsString::from("--line"));
+        assert_eq!(env_argv[4], OsString::from("42"));
         assert_eq!(
             associated_document_argv(&dir.join("missing.txt"), "--line 42", &cwd, None),
             None
