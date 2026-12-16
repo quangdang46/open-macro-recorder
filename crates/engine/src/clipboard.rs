@@ -79,26 +79,34 @@ pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) {
 /// are ignored on both sides. A host whose set cannot fail reports
 /// `true` and gets the specified fire-and-forget single write; the
 /// headless default never even opens a clipboard.
-pub fn set_clipboard_value(text: &str, host: &dyn PlatformHost) {
+///
+/// Returns whether a write was actually issued. The specified
+/// behaviour reports nothing (silent give-up, like its empty catch),
+/// so command callers ignore this; it exists so
+/// [`increment_clipboard`]'s documented "clipboard was updated"
+/// result stays honest when the gate or every retry gives up and
+/// the clipboard keeps its old contents.
+pub fn set_clipboard_value(text: &str, host: &dyn PlatformHost) -> bool {
     // the specification — ~1 s contention gate; a clipboard
     // that stays open is left untouched and the function returns.
     if !host.clipboard_wait_for_free() {
-        return;
+        return false;
     }
     // the specification — `SetDataObject(value, copy, 20, 150)`:
     // initial attempt, then up to 20 write retries at 150 ms, stopping
     // at the first success. No read-back, no verify poll.
     if host.clipboard_try_set_text(text) {
-        return;
+        return true;
     }
     for _ in 0..SET_CLIPBOARD_RETRIES {
         std::thread::sleep(SET_CLIPBOARD_RETRY_DELAY);
         if host.clipboard_try_set_text(text) {
-            return;
+            return true;
         }
     }
     // the desktop UI returns after the last retry regardless of outcome — the
     // port does the same (silent give-up, like the specified's empty catch).
+    false
 }
 
 /// Port of `MacroCommand.SendControlV` for callers that don't have a
@@ -192,8 +200,10 @@ pub fn increment_clipboard(value: i32, host: &dyn PlatformHost) -> bool {
         return false;
     };
     let result = (result as i32).wrapping_add(value);
-    set_clipboard_value(&result.to_string(), host);
-    true
+    // A contended clipboard (gate give-up) or a write that never
+    // lands leaves the old text in place — report that instead of
+    // claiming an update that did not happen.
+    set_clipboard_value(&result.to_string(), host)
 }
 
 /// Port of `ClipboardHelper.GetText` for the IF/INCREMENT commands.
@@ -693,6 +703,106 @@ mod tests {
         impl PlatformHost for NoClipboard {}
         let host = NoClipboard;
         assert!(!increment_clipboard(1, &host));
+    }
+
+    #[test]
+    fn increment_clipboard_dotnet_int_edges() {
+        // `int.TryParse` (NumberStyles.Integer) accepts surrounding
+        // ASCII whitespace and a leading sign; the write-back is the
+        // bare sum, so padding/sign/leading zeros are normalized
+        // away — including for a zero step from a hand-edited .mcr
+        // (the edit dialog rejects 0, the file format does not).
+        for (text, step, expected) in [
+            (" 41\r\n", 1, "42"),
+            ("\t-41 ", 1, "-40"),
+            ("+41", -41, "0"),
+            ("-0", 1, "1"),
+            (" 007 ", 0, "7"),
+            // Unchecked i32 addition wraps at both ends, exactly
+            // like the specified `result + Value`.
+            ("2147483647", 1, "-2147483648"),
+            ("-2147483648", -1, "2147483647"),
+            ("2147483647", 2147483647, "-2"),
+        ] {
+            let host = MockHost::new(false).with_text(text);
+            assert!(increment_clipboard(step, &host), "input {text:?}");
+            assert_eq!(
+                host.text.lock().unwrap().clone(),
+                expected,
+                "input {text:?} step {step}"
+            );
+        }
+
+        // Out-of-i32-range values, thousands separators, decimals
+        // and non-ASCII digits all fail `int.TryParse`: no write,
+        // clipboard untouched (a huge digit run must not overflow
+        // the parser into a wrong accept either).
+        for bad in [
+            "2147483648",
+            "-2147483649",
+            "99999999999999999999999999999999999999",
+            "1,000",
+            "41.0",
+            "4 1",
+            "\u{661}\u{662}", // Arabic-Indic digits
+            "\u{A0}41\u{A0}", // NBSP is not .NET IsWhite
+        ] {
+            let host = MockHost::new(false).with_text(bad);
+            assert!(!increment_clipboard(1, &host), "input {bad:?}");
+            assert_eq!(host.text.lock().unwrap().clone(), bad, "input {bad:?}");
+            assert_eq!(host.set_count(), 0, "input {bad:?} must not write");
+        }
+    }
+
+    #[test]
+    fn increment_clipboard_reports_failed_write() {
+        // Regression: a parseable clipboard whose write never lands
+        // (contention gate gives up, or every SetDataObject retry
+        // fails) used to report `true` — "clipboard was updated" —
+        // while the old text stayed in place.
+        let host = MockHost::new(false).with_text("41").contended();
+        assert!(!increment_clipboard(1, &host));
+        assert_eq!(host.text.lock().unwrap().clone(), "41");
+        assert_eq!(host.set_count(), 0, "gate give-up must not write");
+
+        // Same honesty from the shared write helper itself.
+        let host = MockHost::new(false).contended();
+        assert!(!set_clipboard_value("42", &host));
+        let host = MockHost::new(false);
+        assert!(set_clipboard_value("42", &host));
+        assert_eq!(host.text.lock().unwrap().clone(), "42");
+    }
+
+    #[test]
+    fn clear_then_if_clipboard_empty_and_paste_still_sends_chord() {
+        // CLEAR CLIPBOARD leaves empty-but-readable text on the real
+        // backends: IF CLIPBOARD Empty matches, Equals against ""
+        // does not (non-Empty compares require non-empty text), and
+        // a following PASTE still emits Ctrl+V — the target app
+        // decides what an empty paste does, like the specified
+        // behaviour. Newline/unicode contents are equally opaque to
+        // PASTE: it never reads the clipboard at all.
+        let host = MockHost::new(false).with_text("line1\n\u{1F600}");
+        empty_clipboard(&host);
+        assert_eq!(host.text.lock().unwrap().clone(), "");
+        assert!(clipboard_matches(
+            &host,
+            "anything",
+            ClipboardCompareType::Empty
+        ));
+        assert!(!clipboard_matches(&host, "", ClipboardCompareType::Equals));
+        assert!(!increment_clipboard(1, &host), "cleared clipboard");
+
+        let mut playback = MockPlayback::running();
+        paste(&host, &mut playback);
+        assert_eq!(
+            host.entries()
+                .iter()
+                .filter(|e| e.starts_with("keybd_event"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            ctrl_v_keys()
+        );
     }
 
     #[test]
