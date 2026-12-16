@@ -121,7 +121,14 @@ evidence from the named platform before it is marked done.
   There is no Replace feature (parity). The Find prompt prefills the
   previous query, selected, since 2026-12-16 (Enter advances, typing
   replaces; a not-found query is still prefilled, an empty submit
-  keeps it; test-pending).
+  keeps it; test-pending). Type-ahead in menus, context menus,
+  popups and the launcher stays on the current match when the
+  prefix is extended instead of ping-ponging between same-prefix
+  rows, and Find is a no-op while transport is live, since
+  2026-12-17 (recovered from an unmerged audit branch during
+  reconciliation; the undo/autostart/compile-ACL audit branches
+  checked the same day were already superseded on main;
+  test-pending).
 - **Playback pause:** stale/duplicate pause after stop or finish is
   dropped since 2026-12-16, so a late PauseOnMouse burst cannot
   resurrect a finished run. Keep-awake during playback (Linux
