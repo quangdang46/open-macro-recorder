@@ -4589,6 +4589,35 @@ impl PlatformHost for LinuxHost {
         }
         self.with_x11(|x| x.primary_origin()).unwrap_or((0, 0))
     }
+    fn monitor_rects(&self) -> Option<Vec<Rect>> {
+        if portal_enabled() {
+            // Granted streams with geometry, from the established
+            // session only — never pop consent for a geometry query.
+            let rects = self.portal_if_established(|p| {
+                p.streams()
+                    .iter()
+                    .filter(|s| s.has_geometry && s.width > 0 && s.height > 0)
+                    .map(|s| {
+                        Rect::new(
+                            s.x,
+                            s.y,
+                            s.x.saturating_add(s.width),
+                            s.y.saturating_add(s.height),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })?;
+            return (!rects.is_empty()).then_some(rects);
+        }
+        // Active RandR CRTCs. No RandR / no active CRTC: unknown,
+        // searches keep bounding-box behaviour.
+        let (_, active) = self.with_x11(|x| x.primary_crtc_rects()).flatten()?;
+        let rects: Vec<Rect> = active
+            .into_iter()
+            .map(|(x, y, w, h)| Rect::new(x, y, x.saturating_add(w), y.saturating_add(h)))
+            .collect();
+        (!rects.is_empty()).then_some(rects)
+    }
     /// Strict variant: a rect that had to be clamped to the root
     /// window would shift the buffer origin, which this method's
     /// contract forbids — return `None` and let origin-aware

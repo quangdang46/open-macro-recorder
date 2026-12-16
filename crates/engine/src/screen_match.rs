@@ -20973,6 +20973,88 @@ pub(crate) fn decode_base64_payload(base64_image: &str) -> Option<Vec<u8>> {
     DOTNET_BASE64.decode(cleaned).ok()
 }
 
+/// True when `(x, y)` lies on at least one monitor rect
+/// (right/bottom exclusive).
+fn point_on_monitors(monitors: &[Rect], x: i32, y: i32) -> bool {
+    monitors
+        .iter()
+        .any(|m| x >= m.left && x < m.right && y >= m.top && y < m.bottom)
+}
+
+/// Area of `rect` covered by the union of `monitors` (i64 math;
+/// monitor edges are real screen coords, `rect` may be a crafted
+/// search region). Slab sweep over the intersection x-edges.
+fn covered_area(rect: Rect, monitors: &[Rect]) -> i64 {
+    let parts: Vec<Rect> = monitors
+        .iter()
+        .map(|m| {
+            Rect::new(
+                m.left.max(rect.left),
+                m.top.max(rect.top),
+                m.right.min(rect.right),
+                m.bottom.min(rect.bottom),
+            )
+        })
+        .filter(|r| r.right > r.left && r.bottom > r.top)
+        .collect();
+    let mut xs: Vec<i64> = parts
+        .iter()
+        .flat_map(|r| [i64::from(r.left), i64::from(r.right)])
+        .collect();
+    xs.sort_unstable();
+    xs.dedup();
+    let mut area = 0i64;
+    for slab in xs.windows(2) {
+        let (x0, x1) = (slab[0], slab[1]);
+        let mut ys: Vec<(i64, i64)> = parts
+            .iter()
+            .filter(|r| i64::from(r.left) <= x0 && i64::from(r.right) >= x1)
+            .map(|r| (i64::from(r.top), i64::from(r.bottom)))
+            .collect();
+        ys.sort_unstable();
+        let (mut covered_y, mut cur): (i64, Option<(i64, i64)>) = (0, None);
+        for (y0, y1) in ys {
+            match cur {
+                Some((c0, c1)) if y0 <= c1 => cur = Some((c0, c1.max(y1))),
+                Some((c0, c1)) => {
+                    covered_y += c1 - c0;
+                    cur = Some((y0, y1));
+                }
+                None => cur = Some((y0, y1)),
+            }
+        }
+        if let Some((c0, c1)) = cur {
+            covered_y += c1 - c0;
+        }
+        area += (x1 - x0) * covered_y;
+    }
+    area
+}
+
+/// True when every pixel of `rect` is on some monitor — a needle
+/// footprint spanning two adjacent monitors qualifies, one
+/// overlapping a dead zone (or off-screen) does not.
+fn rect_on_monitors(monitors: &[Rect], rect: Rect) -> bool {
+    let area = i64::from(rect.width()) * i64::from(rect.height());
+    area > 0 && covered_area(rect, monitors) >= area
+}
+
+/// Monitor rects worth masking with for a search over `area`:
+/// `None` when the backend cannot enumerate them or they cover
+/// `area` completely (single monitor / aligned layout — no dead
+/// zone, keep the unmasked scan byte-identical).
+fn dead_zone_monitors(host: &dyn PlatformHost, area: Rect) -> Option<Vec<Rect>> {
+    let monitors: Vec<Rect> = host
+        .monitor_rects()?
+        .into_iter()
+        .filter(|m| m.right > m.left && m.bottom > m.top)
+        .collect();
+    if monitors.is_empty() || rect_on_monitors(&monitors, area) {
+        return None;
+    }
+    Some(monitors)
+}
+
 /// Port of `FindPixelCommand.GetPixelColor`: 0xRRGGBB of one pixel via
 /// `get_pixel_rgb`, falling back to a 1x1 capture when unsupported.
 /// The fallback reads the pixel at `(x - origin_x, y - origin_y)` inside
@@ -20980,6 +21062,20 @@ pub(crate) fn decode_base64_payload(base64_image: &str) -> Option<Vec<u8>> {
 /// contract, and still correct if a backend ever returns a larger
 /// shifted capture containing the point (bead open-recorder-rs-74h).
 pub fn get_pixel_color(x: i32, y: i32, host: &dyn PlatformHost) -> Option<u32> {
+    // Dead zone between offset monitors: the point is inside the
+    // union bounding box but on no display, and capture/GetPixel
+    // report it black — IF PIXEL COLOR black would match a pixel
+    // nothing shows. Known monitor rects gate both the fast path
+    // and the fallback; unknown rects keep the old behaviour.
+    if let Some(monitors) = host.monitor_rects() {
+        let monitors: Vec<Rect> = monitors
+            .into_iter()
+            .filter(|m| m.right > m.left && m.bottom > m.top)
+            .collect();
+        if !monitors.is_empty() && !point_on_monitors(&monitors, x, y) {
+            return None;
+        }
+    }
     if let Some(c) = host.get_pixel_rgb(x, y) {
         return Some(c);
     }
@@ -21122,12 +21218,25 @@ pub fn find_pixel(
         return None;
     }
 
+    // Dead-zone mask: capture pixels between offset monitors are
+    // fabricated black, so a black search would "find" a point no
+    // display shows (and FIND PIXEL would park the cursor there).
+    // Checked only on colour candidates — the scan itself is
+    // unchanged. `None` (unknown rects / no dead zone in bounds)
+    // keeps the bounding-box scan.
+    let monitors = dead_zone_monitors(host, bounds);
     for y in 0..ch {
         for x in 0..cw {
             let i = ((y as i64 * cw as i64 + x as i64) * 3) as usize;
             let c = ((rgb[i] as u32) << 16) | ((rgb[i + 1] as u32) << 8) | rgb[i + 2] as u32;
             if c == color {
-                return Some((cap.origin_x.wrapping_add(x), cap.origin_y.wrapping_add(y)));
+                let (gx, gy) = (cap.origin_x.wrapping_add(x), cap.origin_y.wrapping_add(y));
+                if monitors
+                    .as_deref()
+                    .is_none_or(|m| point_on_monitors(m, gx, gy))
+                {
+                    return Some((gx, gy));
+                }
             }
         }
     }
@@ -21162,6 +21271,48 @@ pub fn search_bitmap(
     haystack: &impl Rgb24Data,
     similarity: i32,
     playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Option<Rect> {
+    search_bitmap_masked(needle, haystack, similarity, playback, None)
+}
+
+/// [`search_bitmap`] over a located capture, masking dead zones:
+/// a candidate whose footprint is not fully on a real monitor is
+/// rejected (its off-monitor pixels are fabricated black, so a
+/// dark needle would match partly or wholly in the gap between
+/// offset monitors) and the scan continues to later positions.
+/// A footprint spanning two adjacent monitors still matches.
+/// Unknown monitor rects / no dead zone in the capture keep the
+/// plain scan.
+pub fn search_bitmap_in_capture(
+    needle: &impl Rgb24Data,
+    cap: &ScreenCapture,
+    host: &dyn PlatformHost,
+    similarity: i32,
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Option<Rect> {
+    let area = Rect::new(
+        cap.origin_x,
+        cap.origin_y,
+        cap.origin_x.saturating_add(cap.image.width),
+        cap.origin_y.saturating_add(cap.image.height),
+    );
+    let monitors = dead_zone_monitors(host, area);
+    search_bitmap_masked(
+        needle,
+        &cap.image,
+        similarity,
+        playback,
+        monitors.as_deref().map(|m| (cap.origin_x, cap.origin_y, m)),
+    )
+}
+
+fn search_bitmap_masked(
+    needle: &impl Rgb24Data,
+    haystack: &impl Rgb24Data,
+    similarity: i32,
+    playback: Option<&dyn crate::host::PlaybackHost>,
+    // (capture origin x, origin y, monitor rects) when masking.
+    mask: Option<(i32, i32, &[Rect])>,
 ) -> Option<Rect> {
     let (sw, sh) = (needle.width(), needle.height());
     let (bw, bh) = (haystack.width(), haystack.height());
@@ -21242,6 +21393,20 @@ pub fn search_bitmap(
                 }
             }
             if match_found {
+                // Dead-zone mask (see `search_bitmap_in_capture`):
+                // checked only on full matches, so the scan cost
+                // is unchanged; a rejected candidate keeps scanning.
+                if let Some((ox, oy, monitors)) = mask {
+                    let footprint = Rect::new(
+                        ox.saturating_add(x),
+                        oy.saturating_add(y),
+                        ox.saturating_add(x).saturating_add(sw),
+                        oy.saturating_add(y).saturating_add(sh),
+                    );
+                    if !rect_on_monitors(monitors, footprint) {
+                        continue;
+                    }
+                }
                 return Some(Rect::new(x, y, x + sw, y + sh));
             }
         }
@@ -21467,6 +21632,7 @@ mod tests {
         pixels: Vec<u8>, // w*h*3
         cursor: Mutex<Option<(i32, i32)>>,
         pixel_rgb: Option<u32>,
+        monitors: Option<Vec<Rect>>,
         events: Mutex<Vec<String>>,
     }
 
@@ -21478,6 +21644,7 @@ mod tests {
                 pixels: vec![fill; (width * height * 3) as usize],
                 cursor: Mutex::new(None),
                 pixel_rgb: None,
+                monitors: None,
                 events: Mutex::new(Vec::new()),
             }
         }
@@ -21503,6 +21670,9 @@ mod tests {
         }
         fn screen_height(&self) -> i32 {
             self.height
+        }
+        fn monitor_rects(&self) -> Option<Vec<Rect>> {
+            self.monitors.clone()
         }
         fn get_pixel_rgb(&self, x: i32, y: i32) -> Option<u32> {
             self.pixel_rgb.inspect(|_| {
@@ -21567,6 +21737,73 @@ mod tests {
         let needle = img(2, 2, vec![255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0]);
         let found = search_bitmap(&needle, &haystack_with_block(), 0, None).unwrap();
         assert_eq!(found, Rect::new(1, 2, 3, 4));
+    }
+
+    #[test]
+    fn dead_zone_between_offset_monitors_never_matches() {
+        // Diagonal layout: monitors top-left + bottom-right of an
+        // 8x4 bounding box; top-right / bottom-left are dead zones
+        // whose capture pixels are fabricated black. Monitor area
+        // is white, so black exists ONLY in the dead zones.
+        let mut host = MockHost::new(8, 4, 0);
+        host.monitors = Some(vec![Rect::new(0, 0, 4, 2), Rect::new(4, 2, 8, 4)]);
+        for y in 0..2 {
+            for x in 0..4 {
+                host.set_pixel(x, y, 255, 255, 255);
+            }
+        }
+        for y in 2..4 {
+            for x in 4..8 {
+                host.set_pixel(x, y, 255, 255, 255);
+            }
+        }
+        // FIND PIXEL black: no real black pixel exists.
+        assert_eq!(find_pixel(0, false, false, Rect::EMPTY, &host), None);
+        assert_eq!(
+            find_pixel(0xFFFFFF, false, false, Rect::EMPTY, &host),
+            Some((0, 0))
+        );
+        // IF PIXEL COLOR at a dead point: sentinel path (None),
+        // not fabricated black; on-monitor reads still work.
+        assert_eq!(get_pixel_color(6, 0, &host), None);
+        assert_eq!(get_pixel_color(0, 0, &host), Some(0xFFFFFF));
+        // FIND/IF IMAGE dark needle: only dead-zone matches exist.
+        let cap = host
+            .capture_screen_rgb24_located(Rect::new(0, 0, 8, 4))
+            .unwrap();
+        let black = img(2, 2, vec![0; 2 * 2 * 3]);
+        assert_eq!(search_bitmap_in_capture(&black, &cap, &host, 0, None), None);
+        let white = img(2, 2, vec![255; 2 * 2 * 3]);
+        assert_eq!(
+            search_bitmap_in_capture(&white, &cap, &host, 0, None),
+            Some(Rect::new(0, 0, 2, 2))
+        );
+
+        // Candidate continuation: all-black screen, monitors
+        // bottom-left + top-right. Scan-order candidates in /
+        // overlapping the dead zones are rejected until the first
+        // footprint fully on a monitor at (4,0).
+        let mut host = MockHost::new(8, 4, 0);
+        host.monitors = Some(vec![Rect::new(0, 2, 4, 4), Rect::new(4, 0, 8, 2)]);
+        assert_eq!(
+            find_pixel(0, false, false, Rect::EMPTY, &host),
+            Some((4, 0))
+        );
+        let cap = host
+            .capture_screen_rgb24_located(Rect::new(0, 0, 8, 4))
+            .unwrap();
+        assert_eq!(
+            search_bitmap_in_capture(&black, &cap, &host, 0, None),
+            Some(Rect::new(4, 0, 6, 2))
+        );
+
+        // Footprint spanning two adjacent (y-overlapping) monitors
+        // is fully covered; one shifted into the gap is not.
+        let monitors = [Rect::new(0, 0, 4, 3), Rect::new(4, 1, 8, 4)];
+        assert!(rect_on_monitors(&monitors, Rect::new(3, 1, 5, 3)));
+        assert!(!rect_on_monitors(&monitors, Rect::new(3, 0, 5, 2)));
+        assert!(point_on_monitors(&monitors, 7, 3));
+        assert!(!point_on_monitors(&monitors, 7, 0));
     }
 
     #[test]

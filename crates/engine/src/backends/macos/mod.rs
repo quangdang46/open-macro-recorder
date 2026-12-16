@@ -206,6 +206,29 @@ impl MacosHost {
         (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
     }
 
+    /// Per-display rects for dead-zone masking. A display whose
+    /// geometry query fails makes the list partial — masking with
+    /// it would hide that display's real pixels — so any failure
+    /// reports unknown (`None`) instead.
+    fn monitor_rect_list(&self) -> Option<Vec<Rect>> {
+        let mut rects = Vec::new();
+        for m in Monitor::all().ok()? {
+            let (Ok(mx), Ok(my), Ok(mw), Ok(mh)) = (m.x(), m.y(), m.width(), m.height()) else {
+                return None;
+            };
+            if mw == 0 || mh == 0 {
+                return None;
+            }
+            rects.push(Rect::new(
+                mx,
+                my,
+                mx.saturating_add(mw as i32),
+                my.saturating_add(mh as i32),
+            ));
+        }
+        (!rects.is_empty()).then_some(rects)
+    }
+
     /// Right/bottom edges of [`screen_union_rect`](Self::screen_union_rect)
     /// for the `screen_width`/`screen_height` clamp-bound accessors.
     /// A union lying entirely at negative coordinates (e.g. lid-closed
@@ -575,6 +598,10 @@ impl PlatformHost for MacosHost {
             (b.origin.x + b.size.width) as i32,
             (b.origin.y + b.size.height) as i32,
         )
+    }
+
+    fn monitor_rects(&self) -> Option<Vec<Rect>> {
+        self.monitor_rect_list()
     }
 
     /// Capture `rect` (global points, exclusive right/bottom) to RGB24 —

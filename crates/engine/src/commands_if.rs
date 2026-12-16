@@ -17,7 +17,8 @@ use crate::dotnet_regex::{compile_user_regex, fancy_is_match, UserRegex};
 use crate::primitives::{ClipboardCompareType, Rect};
 use crate::screen_match::{
     capture_with_cursor_park_located, decode_needle_cached, established_screen_bounds, find_pixel,
-    get_bitmap_as_base64, get_pixel_color, is_decodable_image, search_bitmap, set_cursor_to_match,
+    get_bitmap_as_base64, get_pixel_color, is_decodable_image, search_bitmap_in_capture,
+    set_cursor_to_match,
 };
 
 /// Shared `IfMacroCommand.ProcessCommand`: `None` (continue) when the
@@ -1017,9 +1018,10 @@ impl IfImageCommand {
         let Some(small) = decode_needle_cached(bytes) else {
             return self.not_found;
         };
-        let found = search_bitmap(
+        let found = search_bitmap_in_capture(
             small.as_ref(),
-            &cap.image,
+            &cap,
+            ctx.host,
             self.similarity,
             Some(&*ctx.playback),
         );
@@ -1156,7 +1158,7 @@ impl IfImageCommand {
             return self.not_found;
         };
         // btnTest path: `playbackForm` is null here — no stop check.
-        let found = search_bitmap(small.as_ref(), &cap.image, self.similarity, None);
+        let found = search_bitmap_in_capture(small.as_ref(), &cap, host, self.similarity, None);
         let flag = found.is_some();
         if flag && self.position_mouse_to_img {
             if let Some(f) = found {

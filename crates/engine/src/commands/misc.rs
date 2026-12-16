@@ -15,7 +15,7 @@ use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{Rect, ShutdownType};
 use crate::screen_match::{
     capture_with_cursor_park_located, decode_needle_cached, find_pixel, get_bitmap_as_base64,
-    image_search_region_raw, is_decodable_image, search_bitmap, set_cursor_to_match,
+    image_search_region_raw, is_decodable_image, search_bitmap_in_capture, set_cursor_to_match,
 };
 
 /// Window-title escape used by CLOSE/SWITCH/MOVE WINDOW — only `" : "` is
@@ -781,9 +781,10 @@ impl MacroCommand for FindImageCommand {
         // that clamps/shifts (macOS monitor-union) still lands the
         // cursor on the match — internal notes BH1(a) residual closed.
         let cap = capture_with_cursor_park_located(region, ctx.host)?;
-        if let Some(found) = search_bitmap(
+        if let Some(found) = search_bitmap_in_capture(
             small.as_ref(),
-            &cap.image,
+            &cap,
+            ctx.host,
             self.similarity,
             Some(&*ctx.playback),
         ) {
