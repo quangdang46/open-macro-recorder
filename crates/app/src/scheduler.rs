@@ -1025,6 +1025,23 @@ impl ScheduledMacros {
         env: &SchedulerEnv,
         onetime: Option<NaiveDateTime>,
     ) -> io::Result<()> {
+        // XML 1.0 cannot represent most C0 control characters at
+        // all (not even as entities), and a macOS file name may
+        // legally contain them: escaping would emit a plist
+        // launchd rejects, yet `apply` would report `Applied` and
+        // record the dedup marker, so the dead schedule would
+        // never be retried or reported. Fail loudly instead, like
+        // the cron backend does for newline paths.
+        if ![&env.exe, &m.file, &task_name(m)]
+            .iter()
+            .all(|s| xml_text_is_valid(s))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "launchd cannot schedule a macro whose path contains \
+                 characters XML cannot represent",
+            ));
+        }
         let dir = &env.launchd_dir;
         fs::create_dir_all(dir)?;
         let plist = launchd_plist_at(m, &env.exe, hh, mm, onetime);
@@ -1149,34 +1166,69 @@ impl ScheduledMacros {
         self.store_path.with_extension("applied.json")
     }
 
-    /// task-name -> spec-fingerprint map; missing/corrupt -> empty
-    /// (same swallow-everything policy as [`ScheduledMacros::load`]).
-    fn load_applied_markers(&self) -> std::collections::HashMap<String, String> {
-        eng::read_store_text(&self.applied_markers_path())
+    /// Raw sidecar object, entries verbatim; missing/non-object ->
+    /// empty. Kept untyped so one wrong-typed value (hand-edited or
+    /// version-skewed sidecar) cannot take the whole map down with
+    /// it: the previous whole-map `HashMap<String, String>`
+    /// deserialize returned empty for e.g.
+    /// `{"a.mcr - Macro": "<spec>", "b.mcr - Macro": 123}`, so
+    /// EVERY entry looked stale — `apply_all` resurrected
+    /// user-deleted tasks and reset repetition anchors, the OneTime
+    /// heal lost recorded boundaries and could cancel a pending
+    /// rolled-forward task, and the next record/remove overwrote
+    /// the file with only its own entry, dropping the rest for
+    /// good. Same per-entry blast-radius fix as
+    /// [`ScheduledMacros::load`].
+    fn load_applied_markers_raw(&self) -> serde_json::Map<String, serde_json::Value> {
+        match eng::read_store_text(&self.applied_markers_path())
             .ok()
             .and_then(|t| eng::parse_store_value(&t))
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default()
+        {
+            Some(serde_json::Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        }
     }
 
-    /// Generic sidecar write: record `spec` under `task`.
+    /// task-name -> spec-fingerprint map: the string-valued entries
+    /// of the sidecar (non-string values are preserved verbatim by
+    /// record/remove but never consulted).
+    fn load_applied_markers(&self) -> std::collections::HashMap<String, String> {
+        self.load_applied_markers_raw()
+            .into_iter()
+            .filter_map(|(k, v)| match v {
+                serde_json::Value::String(s) => Some((k, s)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Generic sidecar write: record `spec` under `task`, preserving
+    /// every other entry verbatim (including wrong-typed ones).
     fn record_applied_marker(&self, task: &str, spec: &str) {
         let path = self.applied_markers_path();
-        let mut map = self.load_applied_markers();
-        map.insert(task.to_string(), spec.to_string());
+        let mut map = self.load_applied_markers_raw();
+        map.insert(
+            task.to_string(),
+            serde_json::Value::String(spec.to_string()),
+        );
         if let Ok(json) = serde_json::to_string(&map) {
             if let Some(dir) = path.parent() {
                 let _ = fs::create_dir_all(dir);
             }
+            // A sidecar that is not a JSON object at all loaded as
+            // empty above; preserve its bytes before replacing it,
+            // like the main store's save does.
+            eng::preserve_corrupt_store(&path, eng::StoreShape::Object);
             let _ = eng::write_json_atomic(&path, &json);
         }
     }
 
     /// Generic sidecar delete: drop `task`'s marker; remove the file
-    /// when the map empties so no empty sidecar lingers.
+    /// when the map empties so no empty sidecar lingers. Other
+    /// entries (including wrong-typed ones) survive verbatim.
     fn remove_applied_marker(&self, task: &str) {
         let path = self.applied_markers_path();
-        let mut map = self.load_applied_markers();
+        let mut map = self.load_applied_markers_raw();
         if map.remove(task).is_none() {
             return;
         }
@@ -1185,6 +1237,7 @@ impl ScheduledMacros {
             return;
         }
         if let Ok(json) = serde_json::to_string(&map) {
+            eng::preserve_corrupt_store(&path, eng::StoreShape::Object);
             let _ = eng::write_json_atomic(&path, &json);
         }
     }
@@ -2142,7 +2195,10 @@ fn schtasks_start_at(
     };
     (
         format!("{:04}/{:02}/{:02}", date.year(), date.month(), date.day()),
-        format!("{hh:02}:{mm:02}"),
+        // Clamp like `cron_schedule_exprs`: `schtasks_create_argv`
+        // is `pub`, and an out-of-range `/st 25:99` makes schtasks
+        // reject the create (Failed, retried forever).
+        format!("{:02}:{:02}", hh.clamp(0, 23), mm.clamp(0, 59)),
     )
 }
 
@@ -2184,6 +2240,11 @@ fn schedule_keys_at(
     mm: i32,
     onetime: Option<NaiveDateTime>,
 ) -> String {
+    // `hh`/`mm` come from `parse_time` (already clamped), but
+    // `launchd_plist` is `pub` — clamp defensively like
+    // `cron_schedule_exprs` does, so a direct caller cannot emit
+    // an Hour/Minute launchd rejects.
+    let (hh, mm) = (hh.clamp(0, 23), mm.clamp(0, 59));
     // `Cal(params string[] kv)` — alternating key/value pairs.
     let cal = |pairs: &[(&str, String)]| {
         let mut s = String::from("          <key>StartCalendarInterval</key><dict>\n");
@@ -2313,6 +2374,15 @@ fn schedule_keys_at(
 /// literal in element text). The reference implementation interpolated values raw,
 /// so a path containing `&` produced a plist `plutil`/launchd rejects;
 /// the the desktop UI specified has no plist, so escaping is a strict fix.
+/// Whether `s` can appear as XML 1.0 element text: tab/LF/CR and
+/// everything from U+0020 up except the noncharacters U+FFFE/U+FFFF
+/// (surrogates cannot occur in a Rust `str`).
+fn xml_text_is_valid(s: &str) -> bool {
+    s.chars().all(|c| {
+        matches!(c, '\t' | '\n' | '\r') || (c >= '\u{20}' && !matches!(c, '\u{fffe}' | '\u{ffff}'))
+    })
+}
+
 fn xml_escape(s: &str) -> String {
     // `&` must be replaced FIRST so the entities we introduce are not
     // re-escaped.
@@ -5678,6 +5748,170 @@ mod tests {
         // Corrupt marker file -> treated as empty (stale), never panic.
         fs::write(dir.join("scheduled.applied.json"), "{not json").unwrap();
         assert!(!store.schtasks_spec_is_current(&m, &env));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marker_one_bad_value_keeps_sibling_markers() {
+        // One wrong-typed value in the sidecar (hand edit / version
+        // skew) must not invalidate every other entry's marker:
+        // the whole-map deserialize made all specs look stale
+        // (apply_all resurrected deleted tasks, the OneTime heal
+        // lost recorded boundaries) and the next record overwrote
+        // the file with only its own entry.
+        let dir = tmpdir("marker_bad_sibling");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let env = test_env(Rec::default(), dir.join("LaunchAgents"));
+        let a = file_entry("/tmp/a.mcr", Frequency::Daily);
+        let b = file_entry("/tmp/b.mcr", Frequency::Daily);
+        store.record_schtasks_marker(&a, &env, None);
+        assert!(store.schtasks_spec_is_current(&a, &env));
+
+        // Inject a wrong-typed sibling next to a's valid marker.
+        let marker_path = dir.join("scheduled.applied.json");
+        let mut map: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&marker_path).unwrap()).unwrap();
+        map.as_object_mut()
+            .unwrap()
+            .insert("bad.mcr - Macro".into(), serde_json::json!(123));
+        fs::write(&marker_path, map.to_string()).unwrap();
+
+        // a's marker still counts; the bad value is not a spec.
+        assert!(
+            store.schtasks_spec_is_current(&a, &env),
+            "valid sibling marker must survive a bad value"
+        );
+
+        // Recording b preserves both a's marker and the bad entry.
+        store.record_schtasks_marker(&b, &env, None);
+        assert!(store.schtasks_spec_is_current(&a, &env));
+        assert!(store.schtasks_spec_is_current(&b, &env));
+        let disk = fs::read_to_string(&marker_path).unwrap();
+        assert!(disk.contains("\"bad.mcr - Macro\":123"), "{disk}");
+
+        // Removing b likewise leaves a and the bad entry in place.
+        store.remove_schtasks_marker(&b);
+        assert!(store.schtasks_spec_is_current(&a, &env));
+        let disk = fs::read_to_string(&marker_path).unwrap();
+        assert!(disk.contains("\"bad.mcr - Macro\":123"), "{disk}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marker_nonobject_sidecar_preserved_as_bak_on_record() {
+        // A sidecar that is not a JSON object loads as empty; the
+        // first record after that must preserve its bytes as .bak
+        // instead of destroying them silently (main-store policy).
+        let dir = tmpdir("marker_bak");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let env = test_env(Rec::default(), dir.join("LaunchAgents"));
+        let marker_path = dir.join("scheduled.applied.json");
+        fs::write(&marker_path, "[1,2]").unwrap();
+        let m = file_entry("/tmp/a.mcr", Frequency::Daily);
+        store.record_schtasks_marker(&m, &env, None);
+        assert!(store.schtasks_spec_is_current(&m, &env));
+        assert_eq!(
+            fs::read(dir.join("scheduled.applied.json.bak")).unwrap(),
+            b"[1,2]"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launchd_and_schtasks_clamp_out_of_range_clock() {
+        // `launchd_plist`/`schtasks_create_argv` are pub: direct
+        // garbage hh/mm must clamp like the cron backend instead
+        // of emitting Hour 25 / `/st 25:99` the OS rejects.
+        let m = entry(Frequency::Daily);
+        let plist = launchd_plist(&m, "exe", 25, 99);
+        assert!(
+            plist.contains("<key>Hour</key><integer>23</integer>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<key>Minute</key><integer>59</integer>"),
+            "{plist}"
+        );
+        let args = schtasks_create_argv(&m, "exe", 25, 99);
+        let st = args.iter().position(|a| a == "/st").unwrap();
+        assert_eq!(args[st + 1], "23:59", "{args:?}");
+        // XML-unrepresentable control chars are detected (the
+        // launchd write fails loudly instead of recording a
+        // marker for a plist launchd will refuse).
+        assert!(!xml_text_is_valid("/tmp/a\u{1}.mcr"));
+        assert!(!xml_text_is_valid("\u{fffe}"));
+        assert!(xml_text_is_valid("/tmp/a b\tc.mcr"));
+    }
+
+    /// Garbage-store matrix: invalid time/date, zero/huge interval,
+    /// duplicate basename, missing file and a long-past OneTime in
+    /// ONE store must not panic, loop, or block the valid entries
+    /// behind them in `apply_all`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_garbage_entries_do_not_block_valid_ones() {
+        let dir = tmpdir("garbage_matrix");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mk = |name: &str| {
+            let p = dir.join(name);
+            fs::write(&p, "DELAY : 1\n").unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let mut huge = file_entry(&mk("huge.mcr"), Frequency::Hourly);
+        huge.interval_hours = i32::MAX;
+        huge.interval_minutes = i32::MAX;
+        let mut bad_clock = file_entry(&mk("clock.mcr"), Frequency::Daily);
+        bad_clock.time = "25:99".into();
+        bad_clock.first_run = "2025-13-32T25:99:99".into();
+        let mut zero = file_entry(&mk("zero.mcr"), Frequency::Hourly);
+        zero.interval_hours = 0;
+        zero.interval_minutes = -30;
+        let mut past = file_entry(&mk("past.mcr"), Frequency::OneTime);
+        past.first_run = "2000-01-01T00:00:00".into();
+        let missing = file_entry("/nonexistent/gone.mcr", Frequency::Daily);
+        let mut dup_stale = file_entry(&mk("dup.mcr"), Frequency::Daily);
+        dup_stale.time = "01:00".into();
+        let mut dup_fresh = dup_stale.clone();
+        dup_fresh.time = "02:00".into();
+        let valid = file_entry(&mk("valid.mcr"), Frequency::Daily);
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        // Failing/garbage entries FIRST: none may stop the rest.
+        store.all = vec![
+            huge, bad_clock, zero, past, missing, dup_stale, dup_fresh, valid,
+        ];
+        store.apply_all(&env);
+
+        let calls = rec.calls();
+        let joined = calls
+            .iter()
+            .map(|(_, a)| a.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Huge interval: cron cannot express the clamped cadence,
+        // so nothing installs for it (and no marker is recorded).
+        assert!(!joined.contains("huge.mcr"), "{joined}");
+        // Invalid clock/date clamps to 23:59 and still installs.
+        assert!(joined.contains("59 23 * * *"), "{joined}");
+        // Zero/negative interval floors to every minute.
+        assert!(joined.contains("* * * * *"), "{joined}");
+        // Long-past OneTime is healed away, never run.
+        assert!(
+            calls.iter().any(|(_, a)| a == &cron_remove_script(&past)),
+            "{calls:?}"
+        );
+        // Duplicate basename: only the LAST entry installs.
+        assert!(joined.contains("0 2 * * *"), "{joined}");
+        assert!(!joined.contains("0 1 * * *"), "{joined}");
+        // The valid entry behind all the garbage still installs.
+        assert!(joined.contains("valid.mcr"), "{joined}");
         let _ = fs::remove_dir_all(&dir);
     }
 
