@@ -28,10 +28,16 @@
 //!   with no file loaded the action itself bails on Untitled.
 //! - `--play file.mcr` is NOT in the specified behaviour; it is the accepted
 //!   divergence the specified port added so scheduled tasks can run headless.
-//!   `args[0] == "--play"` (ordinal) and `args[1]` is the file. A bare
+//!   `args[0] == "--play"` (ordinal) and `args[1]` is the file; the
+//!   `--play=file.mcr` spelling is accepted too (the compile tool's
+//!   long options take `--name=value`, so scripts reach for it here —
+//!   it used to fall through to an interactive GUI launch). A bare
 //!   `--play` with no file is a usage error ([`CliArgs::headless_play_missing_file`]),
-//!   not an interactive launch; anything else falls through to the
-//!   interactive path.
+//!   not an interactive launch, and so are extra arguments after the
+//!   file ([`CliArgs::headless_play_extra_args`]) — silently playing
+//!   the first file while dropping a second file or a typo'd flag is
+//!   how a scheduled job reports success for the wrong macro.
+//!   Anything else falls through to the interactive path.
 //! - Second-instance forwarding: C# writes `LastOpenFile` (the `.mcr`
 //!   arg or `""`) to HKCU and broadcasts `WM_SHOWME`; the running
 //!   instance's `ShowMe()` only calls `OpenFile` — forwarded opens NEVER
@@ -51,8 +57,9 @@ pub struct CliArgs {
     /// `LoadFile(CmdArgsList[1].Replace("\"", ""))`. `None` when the first
     /// argument is absent or does not end in `.mcr`.
     pub file: Option<String>,
-    /// `args[0] == "--play"` -> headless playback of `args[1]` (the
-    /// scheduler/headless divergence, E4/F2).
+    /// `args[0] == "--play"` -> headless playback of `args[1]`, or
+    /// `args[0] == "--play=<file>"` (the scheduler/headless
+    /// divergence, E4/F2).
     pub headless_play: Option<String>,
     /// `/a` present (exact match).
     pub autoplay_flag: bool,
@@ -107,7 +114,28 @@ impl CliArgs {
     /// the GUI (hanging a cron/systemd job, or exiting 0 via the
     /// second-instance forward) and the macro silently never plays.
     pub fn headless_play_missing_file(&self) -> bool {
-        self.raw.first().map(String::as_str) == Some("--play") && self.headless_play.is_none()
+        let first = self.raw.first().map(String::as_str);
+        (first == Some("--play") || first == Some("--play=")) && self.headless_play.is_none()
+    }
+
+    /// Arguments after the `--play` file (`--play a.mcr b.mcr`,
+    /// `--play a.mcr --bogus`, `--play=a.mcr b.mcr`). `--play` is
+    /// this port's own headless extension and playback injects
+    /// input, so — like the runner template's positional/unknown-flag
+    /// checks — leftovers are a usage error the caller must report
+    /// (exit 1) instead of silently playing the first file and
+    /// exiting 0. The specified `/a`/`/c`/`/sched` switches have no
+    /// headless meaning and count as extra here too.
+    pub fn headless_play_extra_args(&self) -> bool {
+        if self.headless_play.is_none() {
+            return false;
+        }
+        let consumed = if self.raw.first().map(String::as_str) == Some("--play") {
+            2
+        } else {
+            1 // `--play=<file>`
+        };
+        self.raw.len() > consumed
     }
 }
 
@@ -173,11 +201,17 @@ where
         .map(|a| a.replace('"', ""));
 
     // Headless: `args[0] == "--play"` and a second argument exists
-    // (the reference design `Program.Main`: `args.Length >= 2 && args[0] == "--play"`).
-    let headless_play = if raw.first().map(String::as_str) == Some("--play") {
-        raw.get(1).cloned()
-    } else {
-        None
+    // (the reference design `Program.Main`: `args.Length >= 2 && args[0] == "--play"`),
+    // or the `--play=<file>` spelling with a non-empty value. An
+    // empty `--play=` is the missing-file usage error, not a file
+    // named "".
+    let headless_play = match raw.first().map(String::as_str) {
+        Some("--play") => raw.get(1).cloned(),
+        Some(first) => first
+            .strip_prefix("--play=")
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        None => None,
     };
 
     CliArgs {
@@ -652,6 +686,48 @@ mod tests {
         assert!(!parse_cli_args(["x.mcr"]).headless_play_missing_file());
         // Only the FIRST arg counts, like headless_play itself.
         assert!(!parse_cli_args(["x.mcr", "--play"]).headless_play_missing_file());
+    }
+
+    #[test]
+    fn play_equals_form_plays_instead_of_launching_gui() {
+        // `--play=x.mcr` (the `--name=value` spelling the compile
+        // tool accepts) used to match neither `--play` nor `.mcr`,
+        // so a scheduled invocation launched the GUI — hanging the
+        // job or exiting 0 via the second-instance forward with the
+        // macro never played, the bare-`--play` failure mode.
+        let a = parse_cli_args(["--play=/tmp/x.mcr"]);
+        assert_eq!(a.headless_play.as_deref(), Some("/tmp/x.mcr"));
+        assert!(!a.headless_play_missing_file());
+        assert!(!a.headless_play_extra_args());
+        // A value containing '=' survives (split on the first '=').
+        let a = parse_cli_args(["--play=/tmp/a=b.mcr"]);
+        assert_eq!(a.headless_play.as_deref(), Some("/tmp/a=b.mcr"));
+        // Empty value is the missing-file usage error, not "".
+        let a = parse_cli_args(["--play="]);
+        assert_eq!(a.headless_play, None);
+        assert!(a.headless_play_missing_file());
+        // Only the FIRST arg counts.
+        let a = parse_cli_args(["x.mcr", "--play=y.mcr"]);
+        assert_eq!(a.headless_play, None);
+    }
+
+    #[test]
+    fn play_extra_args_are_a_usage_error_not_silently_dropped() {
+        // Playback injects input: a second file or a typo'd flag
+        // after `--play <file>` must fail loudly (exit 1 via main)
+        // instead of playing the first file and exiting 0 — the
+        // runner template already rejects both shapes.
+        assert!(parse_cli_args(["--play", "a.mcr", "b.mcr"]).headless_play_extra_args());
+        assert!(parse_cli_args(["--play", "a.mcr", "--bogus"]).headless_play_extra_args());
+        assert!(parse_cli_args(["--play", "a.mcr", "/a"]).headless_play_extra_args());
+        assert!(parse_cli_args(["--play=a.mcr", "b.mcr"]).headless_play_extra_args());
+        // The plain forms have no leftovers.
+        assert!(!parse_cli_args(["--play", "a.mcr"]).headless_play_extra_args());
+        assert!(!parse_cli_args(["--play=a.mcr"]).headless_play_extra_args());
+        // No headless request -> nothing extra, whatever follows.
+        assert!(!parse_cli_args(["--play"]).headless_play_extra_args());
+        assert!(!parse_cli_args(["x.mcr", "/a", "/c"]).headless_play_extra_args());
+        assert!(!parse_cli_args(Vec::<String>::new()).headless_play_extra_args());
     }
 
     // ---------- gating matrix ----------
