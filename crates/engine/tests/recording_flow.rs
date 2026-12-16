@@ -553,10 +553,12 @@ fn recorded_macro_round_trips_through_mcr_and_playback() {
             // Wheel moves to the recorded point, then sends -120.
             "set_cursor_pos (10, 10)",
             "send_mouse_button (Wheel, delta=-120)",
-            // HorizontalWheel + side buttons are recorded verbatim
-            // but inert on playback (only the cursor move lands) —
-            // pinned parity, not a recording loss.
+            // HorizontalWheel moves to the recorded point, then
+            // sends +120 on the horizontal axis. Side buttons are
+            // recorded verbatim but inert on playback (only the
+            // cursor move lands).
             "set_cursor_pos (10, 10)",
+            "send_mouse_button (HorizontalWheel, delta=120)",
             "set_cursor_pos (10, 10)",
             "set_cursor_pos (10, 10)",
             // Playback finish force-releases modifiers so a macro
