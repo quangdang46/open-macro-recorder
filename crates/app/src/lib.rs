@@ -507,6 +507,16 @@ pub fn compile_commands(
     // they never asked for.
     let (tmp, mut tmp_file) = create_compile_tmp(&effective_output)
         .with_context(|| format!("cannot write {}", output.display()))?;
+    // Permissions of a previous output, captured before the rename
+    // replaces it: recompiling must not widen them (see the mode
+    // computation in the write closure below).
+    #[cfg(unix)]
+    let previous_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&effective_output)
+            .ok()
+            .map(|md| md.permissions().mode() & 0o777)
+    };
     let write_result = (|| -> std::io::Result<()> {
         use std::io::Write;
         tmp_file.write_all(&exe)?;
@@ -516,17 +526,27 @@ pub fn compile_commands(
         tmp_file.sync_all()?;
         // Carry xattrs/ACL/ownership of a previous output onto the
         // tmp before the rename replaces its inode (best-effort;
-        // before the 0755 widening below so the mode stays final).
+        // before the mode setting below so the mode stays final).
         eng::copy_file_attributes_best_effort(&effective_output, &tmp);
         // The output must be directly executable (the specified
-        // `asm.Write` produces a runnable .exe). Widen from the
-        // owner-only creation mode only once the content is durable,
-        // so a crash mid-write orphans a private tmp, not a
-        // world-readable copy of the macro payload.
+        // `asm.Write` produces a runnable .exe). Set the mode only
+        // once the content is durable, so a crash mid-write orphans
+        // a private tmp, not a world-readable copy of the macro
+        // payload. A FRESH output gets 0755; a previous output keeps
+        // its permission classes — a payload can contain typed
+        // secrets, so recompiling over a 0600/0640 exe must not
+        // silently make it world-readable. Execute bits are added
+        // where read was granted, plus owner read+execute (the
+        // runner reads its own image); setuid/setgid/sticky are
+        // never carried over.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            tmp_file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+            let mode = match previous_mode {
+                Some(prev) => prev | ((prev & 0o444) >> 2) | 0o500,
+                None => 0o755,
+            };
+            tmp_file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
         Ok(())
     })();
@@ -2414,6 +2434,42 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(litter.is_empty(), "tmp litter: {litter:?}");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Recompiling over an existing output must not widen its
+    /// permissions: a macro payload can contain typed secrets, so a
+    /// previous output the user kept private (0600) or group-only
+    /// (0640) must stay that way — the old unconditional 0755 made
+    /// every recompiled exe world-readable. Execute bits are added
+    /// where read was granted (plus owner read+execute, which the
+    /// runner needs to read its own image), nothing else widens.
+    #[cfg(unix)]
+    #[test]
+    fn compile_output_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("or_compile_mode_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = tmp.join("runner-fake");
+        let mut template = b"\x7fELF\x02\x01\x01\x00FAKE-ELF".to_vec();
+        template.extend_from_slice(RUNNER_TEMPLATE_MARKER);
+        std::fs::write(&runner, &template).unwrap();
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        for (before, after) in [(0o600, 0o700), (0o640, 0o750), (0o444, 0o555)] {
+            let out = tmp.join(format!("out-{before:o}.exe"));
+            std::fs::write(&out, "stale").unwrap();
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(before)).unwrap();
+            compile_commands(
+                &commands,
+                &out,
+                &runner,
+                &eng::CompiledExeSettings::default(),
+                true,
+            )
+            .unwrap();
+            let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, after, "mode {before:o} widened to {mode:o}");
+        }
         std::fs::remove_dir_all(&tmp).ok();
     }
 }
