@@ -297,8 +297,16 @@ impl CommandParser for InputParser {
                     key_code: key_code_strict(field(&fields, 1)?)?,
                     key_event_type: KeyboardEventType::from_event_name(field(&fields, 2)?),
                 }),
+                // `TYPE TEXT : <escaped>` is a single-text-field
+                // command: re-join the tail like TYPE DATE below, so
+                // authored text containing the raw `" : "` separator
+                // (hand-edited/pasted macro text, where the escaped
+                // `" :: "` form was not used) is typed in full
+                // instead of truncating at `fields[1]`. The escaped
+                // canonical form is a single field and parses
+                // exactly as before.
                 "TYPE TEXT" => mcr::shared_command(TypeTextCommand {
-                    text: crate::unescape_text(field(&fields, 1)?),
+                    text: crate::unescape_text(&joined_tail(&fields)?),
                 }),
                 // `TYPE DATE : <format>` / `TYPE ENVIRONMENT : <name>`
                 // are single-text-field commands whose `to_line` emits
@@ -321,8 +329,12 @@ impl CommandParser for InputParser {
                 "SET CLIPBOARD" => {
                     let mut c = SetClipboardCommand::new(crate::unescape_text(field(&fields, 1)?));
                     c.set_prompt_for_value(flag_field(&fields, 2));
-                    if let Some(t) = fields.get(3) {
-                        c.prompt_text = t.to_string();
+                    // The prompt text is the last field and is
+                    // emitted raw, so re-join its tail: a prompt
+                    // containing `" : "` was silently cut at the
+                    // first separator on load.
+                    if fields.len() > 3 {
+                        c.prompt_text = fields[3..].join(" : ");
                     }
                     mcr::shared_command(c)
                 }
@@ -754,5 +766,53 @@ mod tests {
         ] {
             assert_eq!(round_trip(line), line, "`{line}`");
         }
+    }
+
+    #[test]
+    fn type_text_and_set_clipboard_prompt_separator_text_not_truncated() {
+        // TYPE TEXT is a single-text-field command and SET
+        // CLIPBOARD's prompt text is its last field, so authored
+        // text containing the raw `" : "` separator (hand-edited or
+        // pasted macro text) must not be silently cut at the first
+        // separator: everything after it was dropped, so the macro
+        // typed/shown a shorter text than the file says. The
+        // escaped canonical form (`" :: "`) and plain lines parse
+        // exactly as before, and the re-serialized line re-parses
+        // to itself.
+        let round_trip = |line: &str| -> String {
+            let cmds =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        };
+        // Raw separator in TYPE TEXT: preserved, re-serialized in
+        // the escaped canonical form.
+        assert_eq!(
+            round_trip("TYPE TEXT : hello : world"),
+            "TYPE TEXT : hello :: world"
+        );
+        assert_eq!(
+            round_trip("TYPE TEXT : a : b : c"),
+            "TYPE TEXT : a :: b :: c"
+        );
+        // Escaped and plain forms are unchanged.
+        assert_eq!(
+            round_trip("TYPE TEXT : hello :: world"),
+            "TYPE TEXT : hello :: world"
+        );
+        assert_eq!(round_trip("TYPE TEXT : plain"), "TYPE TEXT : plain");
+        // Raw separators in the trailing prompt text: preserved
+        // verbatim (the prompt field is emitted raw).
+        for line in [
+            "SET CLIPBOARD : x : 0 : Enter : value : now",
+            "SET CLIPBOARD : x : 0 : note",
+            "SET CLIPBOARD : x : 0 : ",
+        ] {
+            assert_eq!(round_trip(line), line, "`{line}`");
+        }
+        // The canonical TYPE TEXT line is a fixed point.
+        let canonical = round_trip("TYPE TEXT : hello : world");
+        assert_eq!(round_trip(&canonical), canonical);
     }
 }
