@@ -5436,6 +5436,36 @@ fn clamp_saved_window_origin(value: i32) -> i32 {
 /// every caller ORs it with the flag its maximize paths keep in sync
 /// (same pattern as `main.rs` caption toggles / `strips.rs`).
 
+/// Geometry write-back decision for [`save_window_geometry`]:
+/// `geometry` is `(left, top, width, height)` in stored logical
+/// units, `None` when maximized (the maximized frame is not a
+/// restore rect). Maximized records only the flag; a normal close
+/// records the rect and clears the flag. A minimized close (taskbar
+/// or tray exit) records nothing: the minimized frame is not a
+/// restore rect either — on Windows it sits at (-32000, -32000)
+/// with a caption-sized rect, so writing it back would make the
+/// next launch open a tiny window clamped to (0, 0) instead of
+/// where the user left it. The stored rect and flag survive, which
+/// also keeps `start_maximized` when the window was minimized from
+/// maximized but the component flag was lost.
+fn apply_window_geometry_writeback(
+    settings: &mut eng::Settings,
+    maximized: bool,
+    minimized: bool,
+    geometry: Option<(i32, i32, i32, i32)>,
+) {
+    if minimized && !maximized {
+        return;
+    }
+    if let Some((left, top, width, height)) = geometry {
+        settings.window_left = left;
+        settings.window_top = top;
+        settings.window_width = width;
+        settings.window_height = height;
+    }
+    settings.start_maximized = maximized;
+}
+
 pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window, component_maximized: bool) {
     let mut state = ctx.state.borrow_mut();
     let mut settings = state.settings().clone();
@@ -5450,15 +5480,20 @@ pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window, component_ma
     // including the emulated Windows non-client frame our borderless
     // window does not have (`WIN_FRAME_EMU`, see `apply_startup_geometry`).
     let maximized = component_maximized || window.is_maximized();
-    if !maximized {
+    let minimized = window.is_minimized() || crate::strips::native_window_minimized(window);
+    let geometry = if maximized || minimized {
+        None
+    } else {
         let (ex, ey) = crate::strips::native_frame_extra(window);
         let (emu_w, emu_h) = crate::strips::WIN_FRAME_EMU;
-        settings.window_left = clamp_saved_window_origin((pos.x as f32 / sf) as i32);
-        settings.window_top = clamp_saved_window_origin((pos.y as f32 / sf) as i32);
-        settings.window_width = ((size.width as f32 + ex) / sf + emu_w) as i32;
-        settings.window_height = (((size.height as f32 + ey) / sf) + emu_h).max(1.0) as i32;
-    }
-    settings.start_maximized = maximized;
+        Some((
+            clamp_saved_window_origin((pos.x as f32 / sf) as i32),
+            clamp_saved_window_origin((pos.y as f32 / sf) as i32),
+            ((size.width as f32 + ex) / sf + emu_w) as i32,
+            (((size.height as f32 + ey) / sf) + emu_h).max(1.0) as i32,
+        ))
+    };
+    apply_window_geometry_writeback(&mut settings, maximized, minimized, geometry);
     // Write back into the live state too — a later `save_settings()`
     // from another path must not clobber the geometry with the stale
     // in-memory copy.
@@ -6746,6 +6781,62 @@ mod tests {
         assert_eq!(clamp_saved_window_origin(-5), -5);
         assert_eq!(clamp_saved_window_origin(0), 0);
         assert_eq!(clamp_saved_window_origin(640), 640);
+    }
+
+    /// Closing while minimized (taskbar/tray exit) must not overwrite
+    /// the stored restore rect with the minimized frame — on Windows
+    /// that frame sits at (-32000, -32000) with a caption-sized rect,
+    /// so the next launch would open a tiny window clamped to (0, 0)
+    /// instead of where the user left it. The previously stored
+    /// geometry (and maximized flag) survives a minimized close.
+    #[test]
+    fn geometry_writeback_minimized_close_keeps_stored_rect() {
+        let mut settings = eng::Settings {
+            window_left: 120,
+            window_top: 80,
+            window_width: 900,
+            window_height: 700,
+            ..eng::Settings::default()
+        };
+        apply_window_geometry_writeback(
+            &mut settings,
+            false,
+            true,
+            Some((-32000, -32000, 160, 28)),
+        );
+        assert_eq!(settings.window_left, 120);
+        assert_eq!(settings.window_top, 80);
+        assert_eq!(settings.window_width, 900);
+        assert_eq!(settings.window_height, 700);
+        assert!(!settings.start_maximized);
+    }
+
+    #[test]
+    fn geometry_writeback_normal_and_maximized_close() {
+        let mut settings = eng::Settings::default();
+        apply_window_geometry_writeback(&mut settings, false, false, Some((10, 20, 800, 600)));
+        assert_eq!(
+            (
+                settings.window_left,
+                settings.window_top,
+                settings.window_width,
+                settings.window_height,
+                settings.start_maximized
+            ),
+            (10, 20, 800, 600, false)
+        );
+        // Maximized: flag only, restore rect untouched.
+        apply_window_geometry_writeback(&mut settings, true, false, None);
+        assert_eq!(
+            (
+                settings.window_left,
+                settings.window_top,
+                settings.window_width,
+                settings.window_height,
+                settings.start_maximized
+            ),
+            (10, 20, 800, 600, true)
+        );
     }
 
     /// U4: a successful Register-`Ok` exit releases the TrialForm's
