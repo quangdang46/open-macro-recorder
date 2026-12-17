@@ -4746,6 +4746,17 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
                 .set_level(rfd::MessageLevel::Info)
                 .show();
         }
+        UiRequest::ShowMessageTitledModal { text, title, reply } => {
+            // Playback-host captioned box: the reply releases the
+            // worker only after dismissal (modal contract).
+            guarded_reply_rfd(reply, (), || {
+                message_dialog()
+                    .set_title(&title)
+                    .set_description(&text)
+                    .set_level(rfd::MessageLevel::Info)
+                    .show();
+            });
+        }
         UiRequest::ShowMessageModal { text, reply } => {
             // Blocks the UI thread until dismissed; the reply releases
             // the playback worker — the modal contract. Windows shows
@@ -4926,6 +4937,15 @@ pub fn service_playback_ui_request(req: UiRequest) {
                 .set_description(&text)
                 .set_level(rfd::MessageLevel::Info)
                 .show();
+        }
+        UiRequest::ShowMessageTitledModal { text, title, reply } => {
+            guarded_reply_rfd(reply, (), || {
+                message_dialog()
+                    .set_title(&title)
+                    .set_description(&text)
+                    .set_level(rfd::MessageLevel::Info)
+                    .show();
+            });
         }
         UiRequest::ShowMessageModal { text, reply } => {
             guarded_reply_rfd(reply, (), || {
