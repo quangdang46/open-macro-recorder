@@ -130,7 +130,41 @@ pub(crate) fn expand_open_file_path(path: &str) -> Cow<'_, str> {
     if Path::new(path).exists() {
         return Cow::Borrowed(path);
     }
+    // A URL target (`https://…?a=$HOME`, `mailto:…?subject=%HOME%`)
+    // is data for the scheme handler, not a path spelling: the
+    // `$`/`%` in its query must not expand, exactly as
+    // `expand_open_url` already guarded the `://` form for
+    // `OPEN WEBSITE`. `OPEN FILE` reaches the same launchers with
+    // the same targets, so it needs the same guard.
+    if url_scheme(path).is_some() {
+        return Cow::Borrowed(path);
+    }
     expand_spellings(path, Tilde::LeadingOnly, &env_lookup)
+}
+
+/// The scheme of a URL-shaped launch target, or `None` for a path.
+/// Two shapes count: hierarchical (`https://…`, `file:///…`) and
+/// opaque (`mailto:…`, `tel:…` — no path separator at all, so a
+/// Windows drive spelling `C:\tools\app.exe` and a relative path
+/// with a colon in a later component (`docs/a:b`) stay paths).
+/// Compiled everywhere so it is unit-testable off Unix; the
+/// Linux/macOS launchers use it to hand the target to the scheme
+/// handler verbatim instead of absolutising it against the cwd.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn url_scheme(target: &str) -> Option<&str> {
+    let (scheme, rest) = target.split_once(':')?;
+    let valid_scheme = scheme
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    let url_shaped = match rest.strip_prefix("//") {
+        Some(after) => !after.is_empty(),
+        None => !rest.is_empty() && !rest.contains('/') && !rest.contains('\\'),
+    };
+    (valid_scheme && url_shaped).then_some(scheme)
 }
 
 /// Expand the environment spellings in an `OPEN FILE` arguments
@@ -556,6 +590,29 @@ mod expand_tests {
         assert_eq!(path("%NESTED%/x"), "%TEMP% $HOME ~/x");
         assert_eq!(args("$NESTED ~/x"), "%TEMP% $HOME ~ /home/u/x");
         assert_eq!(args("$QUOTE ~/x"), "\" /home/u/x");
+    }
+
+    #[test]
+    fn url_targets_are_not_expanded() {
+        // Regression: `OPEN WEBSITE` guarded `://` targets, but
+        // `OPEN FILE` expanded `$VAR`/`%VAR%` inside a URL query,
+        // mangling the address before the scheme handler saw it.
+        // Both URL shapes stay verbatim; a drive-letter spelling
+        // is a path and still expands.
+        for url in [
+            "https://example.com/?a=$HOME&b=%HOME%",
+            "file:///tmp/$HOME.txt",
+            "mailto:someone@example.com?subject=$HOME",
+        ] {
+            assert_eq!(expand_open_file_path(url), url, "{url}");
+            assert_eq!(expand_open_url(url), url, "{url}");
+        }
+        assert_eq!(url_scheme("https://example.com"), Some("https"));
+        assert_eq!(url_scheme("mailto:a@example.com"), Some("mailto"));
+        assert_eq!(url_scheme("C:\\tools\\app.exe"), None);
+        assert_eq!(url_scheme("C:/tools/app.exe"), None);
+        assert_eq!(url_scheme("docs/a:b"), None);
+        assert_eq!(url_scheme("/srv/a://b"), None);
     }
 
     #[cfg(unix)]
