@@ -421,6 +421,34 @@ fn request_macos_permissions() {
     }
 }
 
+/// How a GUI launch resolved the single-instance check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuiInstanceOutcome {
+    /// This process holds the instance lock and will run the UI.
+    First,
+    /// A running instance already exists; this process forwarded its
+    /// file/flags to it and exits without running the UI.
+    Forwarded,
+    /// The instance lock was unavailable and no running instance
+    /// answered the forward, so this process runs the UI unguarded
+    /// (degraded mode).
+    Unguarded,
+}
+
+/// Whether a GUI launch should fire the macOS permission prompts.
+/// Only a process that will actually run the UI needs the grants: a
+/// forwarded second instance exits immediately, and prompting there
+/// would burn the one-shot TCC prompts (Accessibility / Input
+/// Monitoring / Screen Recording) for a process that never records,
+/// plays, or captures. The launcher already prompts only inside its
+/// run path, after the same check; the recorder mirrors that.
+fn gui_instance_should_prompt(outcome: GuiInstanceOutcome) -> bool {
+    matches!(
+        outcome,
+        GuiInstanceOutcome::First | GuiInstanceOutcome::Unguarded
+    )
+}
+
 fn main_inner() -> ExitCode {
     // `Environment.GetCommandLineArgs` minus argv[0] — `CmdArgsList[1]`
     // is `raw[0]` here (see `app::cli` docs for the exact semantics).
@@ -511,11 +539,10 @@ fn main_inner() -> ExitCode {
         ) as u8);
     }
 
-    // GUI launch (including a second instance about to forward to
-    // the running one, and file-association opens): prompt up front
-    // as before — RECORD/PLAY/screen commands silently fail without
-    // the grants.
-    request_macos_permissions();
+    // GUI launch: the macOS permission prompts fire further down,
+    // after the single-instance check — a second instance that only
+    // forwards to the running one and exits must not burn the
+    // one-shot TCC prompts (see `gui_instance_should_prompt`).
 
     // macOS bundled `.app`: Finder delivers double-clicked `.mcr`
     // files as a kAEOpenDocuments Apple Event, not argv, and Slint's
@@ -571,9 +598,9 @@ fn main_inner() -> ExitCode {
     let restart_deadline = cli
         .restart_admin_flag
         .then(|| std::time::Instant::now() + std::time::Duration::from_secs(10));
-    let guard = loop {
+    let (guard, outcome) = loop {
         match eng::SingleInstanceGuard::try_acquire(eng::InstanceKind::Recorder) {
-        Ok(g) => break Some(g),
+        Ok(g) => break (Some(g), GuiInstanceOutcome::First),
         Err(eng::AcquireError::AlreadyRunning)
             if restart_deadline.is_some_and(|d| std::time::Instant::now() < d) =>
         {
@@ -585,7 +612,7 @@ fn main_inner() -> ExitCode {
                     "openrecorder: cannot reach the running instance: {e}"
                 );
             }
-            return ExitCode::SUCCESS;
+            break (None, GuiInstanceOutcome::Forwarded);
         }
         Err(eng::AcquireError::Io(e)) => {
             // The C# named mutex is kernel-global — an FS-level lock
@@ -596,12 +623,21 @@ fn main_inner() -> ExitCode {
                 "openrecorder: instance lock unavailable ({e}); trying forward"
             );
             if eng::forward_to_instance(eng::InstanceKind::Recorder, &request).is_ok() {
-                return ExitCode::SUCCESS;
+                break (None, GuiInstanceOutcome::Forwarded);
             }
-            break None;
+            break (None, GuiInstanceOutcome::Unguarded);
         }
         }
     };
+    if !gui_instance_should_prompt(outcome) {
+        // Forwarded to the running instance: exit without firing the
+        // macOS permission prompts this process will never use.
+        return ExitCode::SUCCESS;
+    }
+    // First (or unguarded) instance, still before any window exists:
+    // prompt up front — RECORD/PLAY/screen commands silently fail
+    // without the grants.
+    request_macos_permissions();
     // Held for the process lifetime — dropping releases the lock.
     let _guard = guard;
 
@@ -3347,5 +3383,49 @@ mod tests {
         // the strip back to the ctor origin.
         assert!(!strip_origin_repin_needed(Some(false), false));
         assert!(!strip_origin_repin_needed(Some(true), true));
+    }
+
+    // ---- second-instance macOS permission prompt ordering ---------------
+
+    #[test]
+    fn gui_permission_prompt_runs_after_single_instance_forward() {
+        // A second GUI instance only forwards its file/flags to the
+        // running instance and exits; it must not burn the one-shot
+        // macOS TCC prompts (Accessibility / Input Monitoring / Screen
+        // Recording) on the way. The GUI prompt call therefore has to
+        // sit after the single-instance acquire/forward decision, but
+        // still before the UI runs so a first instance prompts up
+        // front. (The headless `--play` prompt rides its own
+        // before-playback hook and is not this call site.)
+        let src = include_str!("main.rs");
+        let acquire = src
+            .find("SingleInstanceGuard::try_acquire(")
+            .expect("single-instance acquire call site");
+        let prompt = src
+            .find("request_macos_permissions();")
+            .expect("GUI permission prompt call site");
+        let run = src
+            .find("run_ui(launch, pending)")
+            .expect("run_ui call site");
+        assert!(
+            prompt > acquire,
+            "GUI permission prompt must run after the single-instance \
+             forward decision, not before it"
+        );
+        assert!(
+            prompt < run,
+            "first instance must still prompt before the UI runs"
+        );
+    }
+
+    #[test]
+    fn gui_permission_prompt_only_for_instance_that_runs_ui() {
+        // First instance: prompts, as before.
+        assert!(gui_instance_should_prompt(GuiInstanceOutcome::First));
+        // Degraded unguarded run still runs the UI: prompts.
+        assert!(gui_instance_should_prompt(GuiInstanceOutcome::Unguarded));
+        // Forwarded second instance exits without running the UI:
+        // no one-shot TCC prompt may fire.
+        assert!(!gui_instance_should_prompt(GuiInstanceOutcome::Forwarded));
     }
 }
