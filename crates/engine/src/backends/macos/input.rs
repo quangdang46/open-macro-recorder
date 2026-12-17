@@ -27,6 +27,7 @@ use core_graphics::event::{
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 
+use crate::backends::macos_pure::MacMoveKind;
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes};
 
 /// Marker written into `kCGEventSourceUserData` on every event we inject.
@@ -79,14 +80,43 @@ fn mouse_event_kind(code: MouseEventCodes) -> Option<(CGEventType, CGMouseButton
     })
 }
 
-/// Post a mouse button (or move) event at the CURRENT cursor position,
-/// exactly like `MacOSBackend.SendMouseButton`. `delta` is in WHEEL_DELTA
-/// (120) units; wheel deltas are converted to scroll lines
-/// (`round(delta / 120 * 3)`), matching the specified conversion.
-///
-/// Divergence from C#: `HorizontalWheel` scrolls the horizontal axis
-/// (`wheel2`); the specified behaviour passed the delta as `wheel1` for both codes.
-pub fn post_mouse_button(code: MouseEventCodes, delta: i32) -> bool {
+/// Post the mouse-motion event for a cursor move to `(x, y)`. A warp
+/// alone generates no event, so without this a `Move` command never
+/// produces hover motion and a drag (button down, moves, button up)
+/// never produces dragged events — apps tracking either see only the
+/// endpoints. `kind`/`click_state` come from the host's
+/// `MacMouseTracker`: dragged with the held press's count while a
+/// button is down, plain moved otherwise.
+pub fn post_mouse_move(x: i32, y: i32, kind: MacMoveKind, click_state: i64) -> bool {
+    let Some(source) = event_source() else {
+        return false;
+    };
+    let (event_type, button) = match kind {
+        MacMoveKind::Moved => (CGEventType::MouseMoved, CGMouseButton::Left),
+        MacMoveKind::LeftDragged => (CGEventType::LeftMouseDragged, CGMouseButton::Left),
+        MacMoveKind::RightDragged => (CGEventType::RightMouseDragged, CGMouseButton::Right),
+        MacMoveKind::OtherDragged => (CGEventType::OtherMouseDragged, CGMouseButton::Center),
+    };
+    let Ok(event) =
+        CGEvent::new_mouse_event(source, event_type, CGPoint::new(x as f64, y as f64), button)
+    else {
+        return false;
+    };
+    event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_state);
+    stamp_injected(&event);
+    event.post(CGEventTapLocation::HID);
+    true
+}
+
+/// Post a mouse button (or move) event at the CURRENT cursor position.
+/// `delta` is in WHEEL_DELTA (120) units; wheel deltas are converted
+/// to scroll lines (`round(delta / 120 * 3)`). `click_state` is the
+/// multi-click count from the host's `MacMouseTracker` — the window
+/// server does not derive it for posted events, so an unstamped
+/// second rapid click would still report a click count of 1 and
+/// never register as a double-click. `HorizontalWheel` scrolls the
+/// horizontal axis (`wheel2`).
+pub fn post_mouse_button(code: MouseEventCodes, delta: i32, click_state: Option<i64>) -> bool {
     let Some(source) = event_source() else {
         return false;
     };
@@ -132,6 +162,9 @@ pub fn post_mouse_button(code: MouseEventCodes, delta: i32) -> bool {
     let Ok(event) = CGEvent::new_mouse_event(source, event_type, point, button) else {
         return false;
     };
+    if let Some(click_state) = click_state {
+        event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_state);
+    }
     stamp_injected(&event);
     event.post(CGEventTapLocation::HID);
     true

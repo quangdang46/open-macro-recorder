@@ -24,6 +24,11 @@ mod linux_wayland_hotkeys;
 mod linux_wayland_input_capture;
 #[cfg(target_os = "macos")]
 pub mod macos;
+/// Pure mouse-state tracking for the macOS backend — compiled on
+/// every OS so the drag/click-state logic is unit-testable off
+/// macOS (the `CGEvent` calls stay in `backends/macos/`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) mod macos_pure;
 mod mock;
 /// Shared `Host.ProcessExists` name matching used by the Windows and
 /// macOS backends — compiled everywhere so the matcher is unit-testable

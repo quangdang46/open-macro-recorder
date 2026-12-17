@@ -83,6 +83,10 @@ struct HotkeyEntry {
 pub struct MacosHost {
     /// Tick count of the last event WE injected (pause-on-mouse poller).
     last_injected_input_ms: AtomicI64,
+    /// Held-button + multi-click state for injected mouse events —
+    /// decides dragged-vs-moved motion events and the click state
+    /// stamped on each down/up (see `backends::macos_pure`).
+    mouse_tracker: Mutex<crate::backends::macos_pure::MacMouseTracker>,
     /// The active `CGEventTap` created lazily by the first hotkey
     /// registration (`MacHotkeyManager._tap`).
     hotkey_tap: Mutex<Option<input::InputTap>>,
@@ -176,6 +180,7 @@ impl MacosHost {
     pub fn new() -> Self {
         Self {
             last_injected_input_ms: AtomicI64::new(0),
+            mouse_tracker: Mutex::new(crate::backends::macos_pure::MacMouseTracker::new()),
             hotkey_tap: Mutex::new(None),
             hotkey_tap_init: Mutex::new(()),
             hotkey_tap_gen: Arc::new(AtomicU64::new(0)),
@@ -354,7 +359,18 @@ impl PlatformHost for MacosHost {
 
     fn set_cursor_pos(&self, x: i32, y: i32) {
         self.stamp_injected();
+        // Warp first so the cursor lands even where posting events
+        // is not permitted, then post the motion event a warp never
+        // generates: plain moved for hover, dragged while a button
+        // is held — without it a recorded drag shows apps only the
+        // down/up endpoints and selection/drag-and-drop never starts.
         input::warp_cursor(x, y);
+        let (kind, click_state) = self
+            .mouse_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .move_event();
+        input::post_mouse_move(x, y, kind, click_state);
     }
 
     fn get_cursor_pos(&self) -> Option<(i32, i32)> {
@@ -363,7 +379,17 @@ impl PlatformHost for MacosHost {
 
     fn send_mouse_button(&self, code: MouseEventCodes, delta: i32) {
         self.stamp_injected();
-        input::post_mouse_button(code, delta);
+        // Track the transition before posting so the event carries
+        // its click state (double/triple-click chaining) and later
+        // moves know a button is held. Position is the current
+        // cursor — the engine positions before every button event.
+        let (x, y) = input::cursor_pos().unwrap_or((0, 0));
+        let click_state = self
+            .mouse_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note_button(code, x, y, tick_ms());
+        input::post_mouse_button(code, delta, click_state);
     }
 
     /// `MouseButtonsSwapped = false` on macOS.
