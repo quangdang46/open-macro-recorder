@@ -110,7 +110,7 @@ pub const SMART_REC_INFO_TEXT: &str = "By default Macro Recorder records mouse a
 /// the dialog open instead of silently applying the previous value.
 /// Same `decimal.Parse` rules + designer clamp as the edit dialogs.
 pub(crate) fn parse_spin_text(text: &str, min: i32, max: i32) -> Option<i32> {
-    crate::dialogs_edit1::parse_updown_decimal(text)
+    openrecorder_engine::parse_updown_decimal(text)
         .map(|v| v.trunc().clamp(min as f64, max as f64) as i32)
 }
 

@@ -261,7 +261,7 @@ const MOVE_WND_GET_SIZE_DEFAULT: &str = "Get current size from ";
 /// Uses the shared `decimal.Parse`-style parser — raw `f64::parse`
 /// wrongly accepted `1e3`/`NaN`/`inf` that NumericUpDown rejects.
 fn parse_num(text: &str, field: &'static str) -> Result<f64, DialogReject> {
-    crate::dialogs_edit1::parse_updown_decimal(text).ok_or(DialogReject::InvalidNumber(field))
+    openrecorder_engine::parse_updown_decimal(text).ok_or(DialogReject::InvalidNumber(field))
 }
 
 /// `numX.Value` semantics: truncate to integer, clamp to the control's

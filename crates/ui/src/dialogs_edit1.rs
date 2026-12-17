@@ -557,89 +557,12 @@ pub(crate) fn multiline_text(text: &str) -> String {
         .replace('\n', "\r\n")
 }
 
-/// the desktop UI `NumericUpDown` text parse (en-US assumption, like the rest
-/// of this implementation): `decimal.Parse` with `NumberStyles.Number`
-/// (leading/trailing white, leading OR trailing sign, decimal point,
-/// thousands separators). Rejects exponent/`NaN`/`inf`/parentheses —
-/// `NumberStyles.Number` takes none of those, unlike `f64::parse`.
-pub(crate) fn parse_updown_decimal(text: &str) -> Option<f64> {
-    // .NET `Number.IsWhite` — space and `\t`..=`\r` only. Rust's
-    // Unicode `trim()` also stripped NBSP/em-space, which
-    // `decimal.Parse` treats as junk (same rule as `parse_numeric`).
-    let t = text.trim_matches(|c: char| c == ' ' || ('\t'..='\r').contains(&c));
-    // `AllowTrailingSign`: "5-" is -5. A sign at BOTH ends, or a
-    // second sign anywhere (caught by the grammar loop below), is
-    // junk.
-    let (t, trailing) = match t.strip_suffix(['+', '-']) {
-        Some(rest) => (rest, Some(t.as_bytes()[t.len() - 1])),
-        None => (t, None),
-    };
-    let (t, leading) = match t.strip_prefix(['+', '-']) {
-        Some(rest) => (rest, Some(t.as_bytes()[0])),
-        None => (t, None),
-    };
-    if t.is_empty() || (trailing.is_some() && leading.is_some()) {
-        return None;
-    }
-    let neg = leading == Some(b'-') || trailing == Some(b'-');
-    // Grammar (same `ParseNumber` state machine `parse_numeric`
-    // pins): digits with at most one '.', where the ',' group
-    // separator is consumed only once a digit has been seen and
-    // before the decimal point — so ",500", "-,5" and ",.5" are
-    // junk while "500,", "1,,000" and "1,.5" parse, and "1.234,5"
-    // (comma after the point) is junk under the en-US pin.
-    let b = t.as_bytes();
-    let (mut seen_digit, mut seen_decimal) = (false, false);
-    for &c in b {
-        match c {
-            b'0'..=b'9' => seen_digit = true,
-            b'.' if !seen_decimal => seen_decimal = true,
-            b',' if seen_digit && !seen_decimal => {}
-            _ => return None,
-        }
-    }
-    if !seen_digit {
-        return None;
-    }
-    // `decimal.Parse` throws OverflowException past decimal.MaxValue
-    // (79228162514264337593543950335 ≈ 7.9e28) and WinForms keeps the
-    // old Value; reject like other invalid text instead of letting
-    // f64 infinity (or a finite-but-huge value) silently clamp to the
-    // field Maximum on commit. The bound is checked on the digit
-    // string, not the f64: one f64 ulp at 7.9e28 is ~1.8e13, so an
-    // f64 comparison accepted MaxValue+1 (and far beyond) as equal
-    // to MaxValue. A long mantissa is fine either way — leading
-    // zeros, a zero fraction past MaxValue, or a tiny fraction with
-    // hundreds of digits never overflow by length alone.
-    const DECIMAL_MAX_DIGITS: &str = "79228162514264337593543950335";
-    let cleaned: String = t.chars().filter(|&c| c != ',').collect();
-    let (int_part, frac_part) = match cleaned.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (cleaned.as_str(), ""),
-    };
-    let int_digits = int_part.trim_start_matches('0');
-    let over_max = match int_digits.len().cmp(&DECIMAL_MAX_DIGITS.len()) {
-        std::cmp::Ordering::Greater => true,
-        std::cmp::Ordering::Less => false,
-        std::cmp::Ordering::Equal => {
-            int_digits > DECIMAL_MAX_DIGITS
-                || (int_digits == DECIMAL_MAX_DIGITS && frac_part.bytes().any(|b| b != b'0'))
-        }
-    };
-    if over_max {
-        return None;
-    }
-    let magnitude: f64 = cleaned.parse().ok()?;
-    let v = if neg { -magnitude } else { magnitude };
-    v.is_finite().then_some(v)
-}
-
 /// the desktop UI NumericUpDown can never hold invalid text; the free-text
 /// port parses on commit. `Ok` is clamped to the control's
 /// Minimum/Maximum, `Err` keeps the dialog open. The C# reads
 /// `(int)numX.Value` — decimal input truncates toward zero.
 fn parse_num(text: &str) -> Option<i64> {
-    parse_updown_decimal(text).map(|v| v.trunc() as i64)
+    openrecorder_engine::parse_updown_decimal(text).map(|v| v.trunc() as i64)
 }
 
 pub(crate) fn parse_clamped(
@@ -2449,49 +2372,11 @@ mod tests {
 
     #[test]
     fn updown_decimal_overflow_rejects_instead_of_clamping_to_max() {
-        // `decimal.Parse` throws OverflowException past
-        // decimal.MaxValue (~7.9e28); WinForms keeps the old Value.
-        // The free-text port must reject like other invalid text —
-        // NOT parse to f64 infinity and silently clamp to the field
-        // Maximum (typing 400 digits set X=10000 before this fix).
-        assert_eq!(parse_updown_decimal(&"9".repeat(400)), None);
-        assert_eq!(parse_updown_decimal(&format!("-{}", "9".repeat(400))), None);
-        // Finite in f64 but past decimal.MaxValue: same overflow.
-        assert_eq!(parse_updown_decimal("100000000000000000000000000000"), None);
-        // At/under decimal.MaxValue still parses (then clamps).
-        assert!(parse_updown_decimal("79228162514264337593543950335").is_some());
-        assert_eq!(parse_updown_decimal("1,234.5"), Some(1234.5));
-
-        // `NumberStyles.Number` grammar edges (en-US pin, same
-        // `ParseNumber` state machine as engine `parse_numeric`):
-        // a group separator before any digit is junk — these used
-        // to parse by simply stripping every ','.
-        for bad in [
-            ",500", "-,5", "+,5", ",.5", "1.234,5", "1e3", "NaN", "inf", "(5)", "$5",
-        ] {
-            assert_eq!(parse_updown_decimal(bad), None, "input {bad:?}");
-        }
-        // Separators after a digit (even doubled / trailing / right
-        // before the point) parse, like `double.TryParse`.
-        assert_eq!(parse_updown_decimal("500,"), Some(500.0));
-        assert_eq!(parse_updown_decimal("1,,000"), Some(1000.0));
-        assert_eq!(parse_updown_decimal("1,.5"), Some(1.5));
-        // `AllowTrailingSign` is part of `NumberStyles.Number`.
-        assert_eq!(parse_updown_decimal("5-"), Some(-5.0));
-        assert_eq!(parse_updown_decimal("1,234.5-"), Some(-1234.5));
-        assert_eq!(parse_updown_decimal("5+"), Some(5.0));
-        for bad in ["-5-", "+5+", "-5+", "+", "-", "-+", "5--"] {
-            assert_eq!(parse_updown_decimal(bad), None, "input {bad:?}");
-        }
-        // Only .NET white (space, \t..=\r) is trimmed; NBSP and
-        // other Unicode spaces are junk, not padding.
-        assert_eq!(parse_updown_decimal(" \t-2.5\r\n"), Some(-2.5));
-        assert_eq!(parse_updown_decimal("\u{A0}5\u{A0}"), None);
-        assert_eq!(parse_updown_decimal("\u{2003}5"), None);
-        // Non-ASCII digits/signs stay junk under the en-US pin.
-        assert_eq!(parse_updown_decimal("５"), None);
-        assert_eq!(parse_updown_decimal("\u{2212}5"), None);
-
+        // Grammar/overflow pins live with the shared parser in the
+        // engine (`updown_decimal_grammar_and_overflow`); here only
+        // the dialog-level effect: overflow text rejects and keeps
+        // the dialog open instead of clamping to the field Maximum
+        // (typing 400 digits set X=10000 before that fix).
         let mut cmd = MouseCommand::default();
         let mut draft = MouseDraft::load(&cmd).unwrap();
         draft.x_text = "9".repeat(400);
@@ -2500,37 +2385,15 @@ mod tests {
 
     #[test]
     fn updown_negative_zero_and_long_mantissa_edges() {
-        // "-0" keeps its sign in the parsed value (like a signed
-        // zero decimal) but truncates/clamps to plain 0 — no field
-        // can store a negative zero, and "-0.5" truncates toward
-        // zero, not down to -1.
+        // "-0" truncates/clamps to plain 0 — no field can store a
+        // negative zero, and "-0.5" truncates toward zero, not
+        // down to -1. (Signed-zero/overflow grammar pins live with
+        // the shared parser in the engine.)
         for text in ["-0", "0-", "-0.0", "-0.000"] {
-            let v = parse_updown_decimal(text).unwrap();
-            assert_eq!(v, 0.0, "input {text:?}");
-            assert!(v.is_sign_negative(), "input {text:?}");
             assert_eq!(parse_clamped(text, -100, 100, "X"), Ok(0));
         }
         assert_eq!(parse_clamped("-0.5", -100, 100, "X"), Ok(0));
         assert_eq!(parse_clamped("-1.5", -100, 100, "X"), Ok(-1));
-
-        // The decimal.MaxValue bound is exact, not f64-rounded:
-        // MaxValue+1 used to parse (same f64) and silently clamp
-        // to the field Maximum instead of rejecting.
-        assert!(parse_updown_decimal("79228162514264337593543950335").is_some());
-        assert_eq!(parse_updown_decimal("79228162514264337593543950336"), None);
-        assert_eq!(parse_updown_decimal("-79228162514264337593543950336"), None);
-        // Leading zeros / group separators don't change the bound,
-        // and a zero fraction of any length stays at MaxValue,
-        // while any nonzero fraction digit past it overflows.
-        assert!(parse_updown_decimal("00079228162514264337593543950335").is_some());
-        assert!(parse_updown_decimal(
-            "79,228,162,514,264,337,593,543,950,335.000000000000000000000000000000"
-        )
-        .is_some());
-        assert_eq!(
-            parse_updown_decimal("79228162514264337593543950335.000000000000000000000000000001"),
-            None
-        );
 
         // Mantissas far past 50 digits: no panic, no overflow by
         // length alone, and the truncated field value is exact.
@@ -2551,8 +2414,6 @@ mod tests {
             parse_clamped(&format!("-0.{}1", "0".repeat(200)), -100, 100, "X"),
             Ok(0)
         );
-        // A long integer mantissa past MaxValue still rejects.
-        assert_eq!(parse_updown_decimal(&"1".repeat(60)), None);
     }
 
     #[test]
