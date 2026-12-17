@@ -1601,21 +1601,52 @@ impl WaitForUserDraft {
         })
     }
 
+    /// `SaveCommand` without a known abort-playback chord (tests /
+    /// callers with no settings at hand): no resume-vs-abort check.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        self.apply_with_abort_chord(cmd, 0, HotkeyModifiers::NONE)
+    }
+
     /// `SaveCommand`: timeout and `WaitForAnything` always write;
     /// `Key`/`Modifiers` only in hotkey mode (the engine accessor repeats
     /// the guard). Hotkey mode with an empty chord (Backspace/Delete in
     /// the capture control clears it to vk 0) rejects: playback cannot
     /// register vk 0 and silently skips the wait entirely, so saving it
     /// would store a command that does nothing while looking armed.
-    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::WaitForUser(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
+    /// A resume chord equal to the abort-playback chord also rejects
+    /// when the user changed it onto that chord or switched a stored
+    /// abort chord into hotkey mode: playback registers resume first,
+    /// so the press would resume instead of aborting and the abort
+    /// hotkey would be dead for the whole wait. A stored command that
+    /// already carries the conflicting chord in hotkey mode stays
+    /// saveable (unrelated edits must not wedge the dialog).
+    pub fn apply_with_abort_chord(
+        &self,
+        cmd: &mut dyn MacroCommand,
+        abort_vk: i32,
+        abort_mods: HotkeyModifiers,
+    ) -> Result<(), DialogReject> {
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::WaitForUser(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
         if self.wait_index != 0 && self.hotkey_vk <= 0 {
             return Err(DialogReject::Message("Enter a hotkey please"));
+        }
+        if self.wait_index != 0
+            && abort_vk > 0
+            && self.hotkey_vk == abort_vk
+            && self.hotkey_mods == abort_mods.0
+            && (prev.wait_for_anything
+                || prev.key != self.hotkey_vk
+                || prev.modifiers.0 != self.hotkey_mods)
+        {
+            return Err(DialogReject::Message(
+                "That hotkey is already assigned to 'Abort playback' — \
+                 pressing it during the wait would resume instead of \
+                 aborting. Choose a different hotkey, or change \
+                 'Abort playback' in Settings.",
+            ));
         }
         let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
         let fields = WaitForUserDialogFields {
@@ -2061,8 +2092,13 @@ pub fn open_edit_wait_for_window(
 }
 
 /// Instantiate, populate and show `EditWaitForUserForm`.
+/// `abort_vk`/`abort_mods` are the live Settings abort-playback
+/// chord, checked against the resume chord on OK (see
+/// [`WaitForUserDraft::apply_with_abort_chord`]).
 pub fn open_edit_wait_for_user(
     cmd: SharedCommand,
+    abort_vk: i32,
+    abort_mods: HotkeyModifiers,
     hooks: EditDialogHooks,
     on_closed: impl FnOnce(DialogOutcome) + 'static,
 ) -> Result<(), slint::PlatformError> {
@@ -2095,7 +2131,7 @@ pub fn open_edit_wait_for_user(
                 }
                 let draft = WaitForUserDraft::from_form(&f);
                 let mut guard = cmd.lock().unwrap_or_else(|e| e.into_inner());
-                match draft.apply(&mut *guard) {
+                match draft.apply_with_abort_chord(&mut *guard, abort_vk, abort_mods) {
                     Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
                     Err(reject) => notify_reject(&hooks, &reject),
                 }
@@ -2954,6 +2990,69 @@ mod tests {
         draft.apply(&mut cmd).unwrap();
         assert!(cmd.wait_for_anything);
         assert_eq!(cmd.key, 65);
+    }
+
+    #[test]
+    fn wait_user_resume_chord_equal_to_abort_rejected_only_when_changed_or_enabled() {
+        // Playback registers the resume chord before the abort
+        // chord, so an identical chord resumes instead of
+        // aborting and the abort hotkey is dead for the whole
+        // wait. Changing the resume chord onto the abort chord
+        // (or switching a stored abort chord into hotkey mode)
+        // must reject and leave the command untouched.
+        let abort_vk = 0x51; // Q
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false;
+        cmd.key = 65;
+        cmd.modifiers = HotkeyModifiers::CONTROL;
+        let mut draft = WaitForUserDraft::load(&cmd).unwrap();
+        draft.hotkey_vk = abort_vk;
+        let reject = draft
+            .apply_with_abort_chord(&mut cmd, abort_vk, HotkeyModifiers::CONTROL)
+            .unwrap_err();
+        assert!(matches!(reject, DialogReject::Message(_)), "{reject:?}");
+        assert_eq!(cmd.key, 65);
+
+        // Same vk with different modifiers is a different chord.
+        draft.hotkey_mods = HotkeyModifiers::ALT.0;
+        draft
+            .apply_with_abort_chord(&mut cmd, abort_vk, HotkeyModifiers::CONTROL)
+            .unwrap();
+        assert_eq!(cmd.key, abort_vk);
+
+        // A stored command that already carries the conflicting
+        // chord (loaded macro) must not wedge the dialog: an
+        // unrelated edit (timeout) still saves, chord preserved.
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false;
+        cmd.key = abort_vk;
+        cmd.modifiers = HotkeyModifiers::CONTROL;
+        let mut draft = WaitForUserDraft::load(&cmd).unwrap();
+        draft.timeout_text = "5000".to_string();
+        draft
+            .apply_with_abort_chord(&mut cmd, abort_vk, HotkeyModifiers::CONTROL)
+            .unwrap();
+        assert_eq!(cmd.key, abort_vk);
+        assert_eq!(cmd.pause_in_milliseconds, 5000);
+
+        // Enabling hotkey mode on a stored abort chord is the
+        // user arming the conflict — reject.
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = true;
+        cmd.key = abort_vk;
+        cmd.modifiers = HotkeyModifiers::CONTROL;
+        let mut draft = WaitForUserDraft::load(&cmd).unwrap();
+        draft.wait_index = 1;
+        assert!(draft
+            .apply_with_abort_chord(&mut cmd, abort_vk, HotkeyModifiers::CONTROL)
+            .is_err());
+        assert!(cmd.wait_for_anything);
+
+        // Staying in any-activity mode never arms the chord.
+        draft.wait_index = 0;
+        draft
+            .apply_with_abort_chord(&mut cmd, abort_vk, HotkeyModifiers::CONTROL)
+            .unwrap();
     }
 
     // ----- non-editable -----
