@@ -279,11 +279,16 @@ impl MacosHost {
         }
         let entries = Arc::clone(&self.hotkeys);
         let gen_counter = Arc::clone(&self.hotkey_tap_gen);
+        // VKs of aux-control presses this tap swallowed, so the
+        // matching release is swallowed too (an orphan release
+        // reaching the system could still toggle media playback)
+        // even if the chord's modifiers were let go first.
+        let swallowed_aux = Arc::new(Mutex::new(std::collections::HashSet::new()));
         // Fresh generation per tap: a predecessor still draining its
         // `join()` sees a stale gen in `hotkey_tap_event` and goes inert.
         let gen = gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let tap = input::spawn_hotkey_tap(move |event| {
-            Self::hotkey_tap_event(&entries, &gen_counter, gen, event)
+        let tap = input::spawn_hotkey_tap(move |etype, event| {
+            Self::hotkey_tap_event(&entries, &gen_counter, gen, &swallowed_aux, etype, event)
         });
         match tap {
             Ok(t) => {
@@ -300,17 +305,27 @@ impl MacosHost {
         }
     }
 
-    /// `MacHotkeyManager.OnEvent` — keyDown only; match
+    /// Hotkey dispatch for one tap event: match
     /// `(current & h.Mods) == h.Mods` (required-modifier SUBSET, extras
     /// allowed) plus `h.Vk == vk`; fire the callback and swallow.
     /// Among several matches the most specific chord wins
     /// ([`crate::backends::macos_pure::pick_hotkey_match`]) so a
     /// subset chord registered earlier cannot shadow a fuller one.
     /// Returns true when the event was consumed.
+    ///
+    /// Volume/media keys arrive as aux-control system-defined
+    /// events, not keyDown: a press matching a chord fires and is
+    /// swallowed (so the volume/media action does not also happen,
+    /// like a swallowed keyDown), its release is swallowed without
+    /// firing, and an unmatched press passes through untouched so
+    /// the key keeps its system action. Held-key repeats fire
+    /// again, like repeated keyDowns.
     fn hotkey_tap_event(
         entries: &Arc<Mutex<Vec<HotkeyEntry>>>,
         gen_counter: &AtomicU64,
         gen: u64,
+        swallowed_aux: &Mutex<std::collections::HashSet<i32>>,
+        etype: core_graphics::event::CGEventType,
         event: &core_graphics::event::CGEvent,
     ) -> bool {
         // Stale tap: `unregister_hotkeys` already took this `InputTap`
@@ -321,14 +336,34 @@ impl MacosHost {
         if gen_counter.load(Ordering::SeqCst) != gen {
             return false;
         }
-        let keycode = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
-        // `as u16` would alias keycodes >= 65536 onto valid ones; real
-        // HID keycodes are small but reject out-of-range explicitly.
-        let Ok(keycode) = u16::try_from(keycode) else {
-            return false;
-        };
-        let Some(vk) = input::mac_keycode_to_vk(keycode) else {
-            return false;
+        let vk = if etype as u32 == input::SYSDEFINED_EVENT_TYPE {
+            let Some(aux) = input::aux_control_key(event) else {
+                return false;
+            };
+            let Some(vk) = aux.vk else {
+                return false;
+            };
+            if !aux.down {
+                // Swallow only the release of a press this tap
+                // consumed; a release whose press passed through
+                // (or predates registration) passes too.
+                return swallowed_aux
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&vk);
+            }
+            vk
+        } else {
+            let keycode = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
+            // `as u16` would alias keycodes >= 65536 onto valid ones; real
+            // HID keycodes are small but reject out-of-range explicitly.
+            let Ok(keycode) = u16::try_from(keycode) else {
+                return false;
+            };
+            let Some(vk) = input::mac_keycode_to_vk(keycode) else {
+                return false;
+            };
+            vk
         };
         let current = input::flags_to_hotkey_modifiers(event.get_flags());
         let callback = {
@@ -345,9 +380,17 @@ impl MacosHost {
         let Some(callback) = callback else {
             return false;
         };
-        // `try { matched.Callback?.Invoke(); } catch { }`. Recover a
-        // poisoned guard so a panicking callback can't permanently
-        // swallow this hotkey (the event tap keeps returning `true`).
+        if etype as u32 == input::SYSDEFINED_EVENT_TYPE {
+            // Remember the consumed press so its release is
+            // swallowed too (see the aux arm above).
+            swallowed_aux
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(vk);
+        }
+        // Recover a poisoned guard so a panicking callback can't
+        // permanently swallow this hotkey (the event tap keeps
+        // returning `true`).
         let mut cb = callback.lock().unwrap_or_else(|e| e.into_inner());
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb()));
         true
@@ -545,7 +588,16 @@ impl PlatformHost for MacosHost {
     /// stops the tap).
     fn watch_any_input(&self, on_input: Box<dyn FnMut() + Send>) -> Option<Box<dyn InputWatch>> {
         let mut on_input = Some(on_input);
-        let tap = input::spawn_event_tap(input::all_input_event_types(), move |_, _| {
+        let tap = input::spawn_event_tap(input::all_input_event_types(), move |etype, event| {
+            // System-defined events are in the mask for the
+            // aux-control buttons (a volume/media press is user
+            // input and must wake the watch); other subtypes are
+            // system traffic, not input, and must not.
+            if etype as u32 == input::SYSDEFINED_EVENT_TYPE
+                && input::aux_control_key(event).is_none()
+            {
+                return true;
+            }
             if let Some(mut cb) = on_input.take() {
                 cb();
                 false // stop after the first event

@@ -179,6 +179,70 @@ pub fn pick_hotkey_match(
     best.map(|(idx, _)| idx)
 }
 
+/// One aux-control button transition decoded from a system-defined
+/// event's `data1` field (see [`parse_aux_control_data1`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuxControlKey {
+    /// VK code for the button, or `None` for aux buttons with no VK
+    /// in the key table (brightness, eject, keyboard illumination,
+    /// …): a real button transition the recorder treats like an
+    /// unmapped key and hotkey dispatch lets pass through, so the
+    /// system action still happens.
+    pub vk: Option<i32>,
+    /// `true` for the press, `false` for the release.
+    pub down: bool,
+    /// Held-key auto-repeat press (volume/brightness ramping).
+    /// Consumers treat it as another down, like a repeated keyDown.
+    pub repeat: bool,
+}
+
+/// Windows media/volume VK -> IOKit `NX_KEYTYPE_*` aux-control code
+/// (ev_keymap.h). `None` for VKs with no aux-control equivalent
+/// (MediaStop, browser/launch keys): those stay unmapped rather
+/// than aliasing a different action.
+pub fn vk_to_nx_keytype(vk: i32) -> Option<i64> {
+    Some(match vk {
+        0xAD => 7,  // VolumeMute -> NX_KEYTYPE_MUTE
+        0xAE => 1,  // VolumeDown -> NX_KEYTYPE_SOUND_DOWN
+        0xAF => 0,  // VolumeUp -> NX_KEYTYPE_SOUND_UP
+        0xB0 => 17, // MediaNextTrack -> NX_KEYTYPE_NEXT
+        0xB1 => 18, // MediaPreviousTrack -> NX_KEYTYPE_PREVIOUS
+        0xB3 => 16, // MediaPlayPause -> NX_KEYTYPE_PLAY
+        _ => return None,
+    })
+}
+
+/// Decode the `data1` field of a system-defined aux-control event
+/// (subtype 8, `NX_SUBTYPE_AUX_CONTROL_BUTTONS`) — the shape a
+/// physical volume/media key press takes; these keys never arrive
+/// as keyDown/keyUp. Layout: `NX_KEYTYPE_*` in the high word, key
+/// state in bits 8-15 (`0xA` down / `0xB` up), auto-repeat in
+/// bit 0. `None` when the state is neither down nor up (not a
+/// button transition). The reverse of [`vk_to_nx_keytype`], so a
+/// recorded or hotkey-matched media key is the same VK playback
+/// injects.
+pub fn parse_aux_control_data1(data1: i64) -> Option<AuxControlKey> {
+    let down = match (data1 >> 8) & 0xFF {
+        0xA => true,
+        0xB => false,
+        _ => return None,
+    };
+    let vk = match (data1 >> 16) & 0xFFFF {
+        0 => Some(0xAF),  // NX_KEYTYPE_SOUND_UP -> VolumeUp
+        1 => Some(0xAE),  // NX_KEYTYPE_SOUND_DOWN -> VolumeDown
+        7 => Some(0xAD),  // NX_KEYTYPE_MUTE -> VolumeMute
+        16 => Some(0xB3), // NX_KEYTYPE_PLAY -> MediaPlayPause
+        17 => Some(0xB0), // NX_KEYTYPE_NEXT -> MediaNextTrack
+        18 => Some(0xB1), // NX_KEYTYPE_PREVIOUS -> MediaPreviousTrack
+        _ => None,
+    };
+    Some(AuxControlKey {
+        vk,
+        down,
+        repeat: data1 & 1 != 0,
+    })
+}
+
 /// Convert a scroll event's raw axis fields (vertical, horizontal)
 /// to the recorded `(delta_y, delta_x)` pair. Both axes are kept —
 /// a purely horizontal scroll is a real gesture and becomes a
@@ -336,6 +400,78 @@ mod tests {
             assert_eq!(t.note_button(code, 10, 10, 50), None);
         }
         assert_eq!(t.move_event(), (MacMoveKind::LeftDragged, 1));
+    }
+
+    #[test]
+    fn aux_control_data1_maps_media_keys_down_up_repeat() {
+        // Physical media/volume keys arrive as system-defined
+        // aux-control events: NX key type in data1's high word,
+        // 0xA (down) / 0xB (up) in bits 8-15, repeat in bit 0.
+        let data1 = |keytype: i64, state: i64, repeat: i64| (keytype << 16) | (state << 8) | repeat;
+        for (keytype, vk) in [
+            (0, 0xAF),  // sound up -> VolumeUp
+            (1, 0xAE),  // sound down -> VolumeDown
+            (7, 0xAD),  // mute -> VolumeMute
+            (16, 0xB3), // play -> MediaPlayPause
+            (17, 0xB0), // next -> MediaNextTrack
+            (18, 0xB1), // previous -> MediaPreviousTrack
+        ] {
+            assert_eq!(
+                parse_aux_control_data1(data1(keytype, 0xA, 0)),
+                Some(AuxControlKey {
+                    vk: Some(vk),
+                    down: true,
+                    repeat: false
+                }),
+                "keytype {keytype} down"
+            );
+            assert_eq!(
+                parse_aux_control_data1(data1(keytype, 0xB, 0)),
+                Some(AuxControlKey {
+                    vk: Some(vk),
+                    down: false,
+                    repeat: false
+                }),
+                "keytype {keytype} up"
+            );
+            // Held-key auto-repeat: still a down, flagged repeat.
+            assert_eq!(
+                parse_aux_control_data1(data1(keytype, 0xA, 1)),
+                Some(AuxControlKey {
+                    vk: Some(vk),
+                    down: true,
+                    repeat: true
+                }),
+                "keytype {keytype} repeat"
+            );
+            // The VK playback injects for this key round-trips.
+            assert_eq!(vk_to_nx_keytype(vk), Some(keytype), "vk {vk:#x}");
+        }
+        // MediaStop has no aux-control equivalent in either direction.
+        assert_eq!(vk_to_nx_keytype(0xB2), None);
+    }
+
+    #[test]
+    fn aux_control_data1_unmapped_and_malformed() {
+        let data1 = |keytype: i64, state: i64| (keytype << 16) | (state << 8);
+        // Brightness (2/3) and other aux buttons have no VK in the
+        // key table: a real button transition, but unmapped — the
+        // recorder treats it like an unmapped key, hotkeys pass it.
+        for keytype in [2, 3, 14, 21] {
+            assert_eq!(
+                parse_aux_control_data1(data1(keytype, 0xA)),
+                Some(AuxControlKey {
+                    vk: None,
+                    down: true,
+                    repeat: false
+                }),
+                "keytype {keytype}"
+            );
+        }
+        // A state other than down/up is not a button transition.
+        assert_eq!(parse_aux_control_data1(data1(0, 0)), None);
+        assert_eq!(parse_aux_control_data1(data1(0, 0xC)), None);
+        assert_eq!(parse_aux_control_data1(0), None);
     }
 
     #[test]
