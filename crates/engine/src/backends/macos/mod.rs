@@ -825,6 +825,15 @@ impl PlatformHost for MacosHost {
         // miss it — restore it first (W4-M3).
         deminiaturize_window(&w);
         activate_app(&w.owner);
+        // Activating the app alone surfaces its key window, which is
+        // not necessarily the matched one: with several windows open,
+        // Cmd+W would close whichever document was key instead of
+        // the titled target. Raise the matched window first so it
+        // becomes key. Best-effort like the other scripts — if the
+        // raise fails (AX title differs from the window-list name),
+        // Cmd+W still runs, preserving the previous behaviour for
+        // the already-key case.
+        raise_window(&w);
         apple_script(&format!(
             "tell application \"System Events\" to tell (first process whose name is {}) to keystroke \"w\" using command down",
             quote(&w.owner)
@@ -841,6 +850,11 @@ impl PlatformHost for MacosHost {
                 // (W4-M3). Maximize is left alone, like the specified behaviour.
                 deminiaturize_window(&w);
                 activate_app(&w.owner);
+                // App activation alone surfaces the app's key window,
+                // not necessarily the matched one — raise the titled
+                // window so SWITCH lands on it when the app has
+                // several windows open.
+                raise_window(&w);
             }
         }
     }
@@ -1351,6 +1365,31 @@ fn deminiaturize_window(w: &window_list::WindowEntry) {
     ));
 }
 
+/// Best-effort `AXRaise` of the matched window — makes it the key
+/// window of its app. `activate_app` alone only brings the app
+/// forward with whichever window was already key, so CLOSE
+/// WINDOW's Cmd+W could close a different document than the
+/// titled target and SWITCH TO WINDOW could land on the wrong
+/// window of a multi-window app. `try`-guarded: a window without
+/// the action (or whose AX title differs from the window-list
+/// name) must not abort anything.
+fn raise_window(w: &window_list::WindowEntry) {
+    apple_script(&raise_window_script(&w.owner, &w.name));
+}
+
+fn raise_window_script(owner: &str, name: &str) -> String {
+    format!(
+        "tell application \"System Events\" to tell (first process whose name is {}) \
+         to tell window {}\n\
+         try\n\
+         perform action \"AXRaise\"\n\
+         end try\n\
+         end tell",
+        quote(owner),
+        quote(name),
+    )
+}
+
 /// The `ShowWindow`-equivalent AppleScript for MOVE WINDOW (W4-M2).
 /// `state` uses the swapped `State` codes the engine passes:
 /// 2=maximized, 1=minimized, anything else = normal/restore — mirroring
@@ -1740,7 +1779,7 @@ impl PlaybackHost for MacOsPlaybackHost {
 
 #[cfg(test)]
 mod tests {
-    use super::{output_with_timeout, window_title_matches, MacosHost};
+    use super::{output_with_timeout, raise_window_script, window_title_matches, MacosHost};
     use crate::backends::split_arguments;
     use crate::host::PlatformHost;
     use crate::primitives::Rect;
@@ -1786,6 +1825,17 @@ mod tests {
             false
         ));
         assert!(!window_title_matches("Other", "Notepad", false));
+    }
+
+    #[test]
+    fn raise_window_script_targets_named_window() {
+        // CLOSE/SWITCH must raise the matched window itself, not
+        // just activate its app (whose key window may be another
+        // document). Owner/name are quoted like every other script.
+        let script = raise_window_script("TextEdit", "Doc \"B\"");
+        assert!(script.contains("(first process whose name is \"TextEdit\")"));
+        assert!(script.contains("tell window \"Doc \\\"B\\\"\""));
+        assert!(script.contains("perform action \"AXRaise\""));
     }
 
     #[test]

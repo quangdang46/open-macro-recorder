@@ -871,6 +871,7 @@ struct X11Capture {
 #[derive(Clone, Copy)]
 struct Atoms {
     net_client_list: u32,
+    net_client_list_stacking: u32,
     net_active_window: u32,
     net_wm_name: u32,
     utf8_string: u32,
@@ -902,6 +903,7 @@ fn intern_atoms(conn: &RustConnection) -> Option<Atoms> {
     };
     Some(Atoms {
         net_client_list: one("_NET_CLIENT_LIST")?,
+        net_client_list_stacking: one("_NET_CLIENT_LIST_STACKING")?,
         net_active_window: one("_NET_ACTIVE_WINDOW")?,
         net_wm_name: one("_NET_WM_NAME")?,
         utf8_string: one("UTF8_STRING")?,
@@ -1199,16 +1201,26 @@ impl X11Capture {
     }
 
     /// Titled top-level windows as `(window, title)`, stacking
-    /// order bottom-to-top. `_NET_CLIENT_LIST` when a WM publishes
-    /// it (includes minimized windows, like `EnumDesktopWindows` +
-    /// `IsWindowVisible` seeing iconic ones); otherwise the root's
-    /// mapped non-override-redirect children (no WM = no iconic
-    /// state, unmapped means hidden).
+    /// order bottom-to-top. `_NET_CLIENT_LIST_STACKING` when a WM
+    /// publishes it (includes minimized windows, like
+    /// `EnumDesktopWindows` + `IsWindowVisible` seeing iconic
+    /// ones); `_NET_CLIENT_LIST` alone is mapping order, not
+    /// stacking, so it is only a fallback — with it, the
+    /// last-match title lookup would pick the most recently
+    /// mapped same-titled window instead of the topmost one.
+    /// Without either list, the root's mapped
+    /// non-override-redirect children (no WM = no iconic state,
+    /// unmapped means hidden; `query_tree` children are stacking
+    /// order).
     fn list_windows(&self) -> Vec<(u32, String)> {
         let (Some(atoms), Some(root)) = (self.atoms, self.root()) else {
             return Vec::new();
         };
-        let (candidates, from_client_list) = match self.prop_u32s(root, atoms.net_client_list) {
+        let wm_list = wm_window_candidates(
+            self.prop_u32s(root, atoms.net_client_list_stacking),
+            self.prop_u32s(root, atoms.net_client_list),
+        );
+        let (candidates, from_client_list) = match wm_list {
             Some(list) => (list, true),
             None => (
                 self.conn
@@ -1558,6 +1570,36 @@ impl X11Capture {
             );
             let _ = self.conn.flush();
         }
+    }
+}
+
+/// Window candidates from the WM's root lists, bottom-to-top.
+/// `_NET_CLIENT_LIST_STACKING` carries the stacking order the
+/// last-match title lookup relies on (topmost same-titled window
+/// wins); `_NET_CLIENT_LIST` is mapping order and only fills in
+/// windows a stale stacking list missed (placed at the bottom,
+/// so they never shadow a stacked window) or stands alone when
+/// the WM publishes no stacking list. `None` = neither property
+/// present, so the caller falls back to the root's children; a
+/// present-but-empty list is the WM asserting no managed
+/// windows and does not resurrect unmanaged ones.
+fn wm_window_candidates(
+    stacking: Option<Vec<u32>>,
+    client_list: Option<Vec<u32>>,
+) -> Option<Vec<u32>> {
+    match (stacking, client_list) {
+        (None, None) => None,
+        (Some(stacking), client_list) if !stacking.is_empty() => {
+            let mut out: Vec<u32> = client_list
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|w| !stacking.contains(w))
+                .collect();
+            out.extend(stacking);
+            Some(out)
+        }
+        (_, Some(client_list)) if !client_list.is_empty() => Some(client_list),
+        (Some(_), _) | (_, Some(_)) => Some(Vec::new()),
     }
 }
 
@@ -5792,6 +5834,35 @@ mod tests {
     }
 
     #[test]
+    fn wm_window_candidates_prefer_stacking_order() {
+        // Stacking (bottom-to-top) wins over mapping order, so the
+        // last-match title lookup lands on the topmost window;
+        // client-list-only windows sink to the bottom instead of
+        // vanishing or shadowing stacked ones.
+        assert_eq!(
+            wm_window_candidates(Some(vec![3, 2, 1]), Some(vec![1, 2, 3, 4])),
+            Some(vec![4, 3, 2, 1])
+        );
+        // No stacking list: mapping order is all there is.
+        assert_eq!(
+            wm_window_candidates(None, Some(vec![1, 2])),
+            Some(vec![1, 2])
+        );
+        assert_eq!(
+            wm_window_candidates(Some(vec![]), Some(vec![1, 2])),
+            Some(vec![1, 2])
+        );
+        // Neither property: caller falls back to root children.
+        assert_eq!(wm_window_candidates(None, None), None);
+        // Present but empty: the WM asserts no managed windows.
+        assert_eq!(wm_window_candidates(Some(vec![]), None), Some(vec![]));
+        assert_eq!(
+            wm_window_candidates(Some(vec![]), Some(vec![])),
+            Some(vec![])
+        );
+    }
+
+    #[test]
     fn window_state_code_minimized_beats_maximized() {
         assert_eq!(window_state_code(true, true, true, false), 1);
         assert_eq!(window_state_code(false, false, false, true), 1);
@@ -6885,10 +6956,23 @@ mod tests {
         // Simulate an EWMH WM: supporting-check window, client
         // list, active window, and this connection selecting
         // SubstructureRedirect on root to receive requests.
+        // A second "Alpha Window" mapped after alpha: _NET_CLIENT_LIST
+        // is mapping order ([alpha, beta, gamma]), but the stacking
+        // order puts alpha on top ([gamma, beta, alpha] bottom-to-top).
+        // Title matching must pick the topmost same-titled window
+        // (alpha), not the most recently mapped one (gamma).
+        let gamma = make_window(400, 300, 80, 40, false);
+        set_title(
+            gamma,
+            "WM_NAME",
+            "Alpha Window",
+            u32::from(AtomEnum::STRING),
+        );
         let wm_check = make_window(0, 0, 1, 1, true);
         set_prop32(wm_check, "_NET_SUPPORTING_WM_CHECK", &[wm_check]);
         set_prop32(root, "_NET_SUPPORTING_WM_CHECK", &[wm_check]);
-        set_prop32(root, "_NET_CLIENT_LIST", &[alpha, beta]);
+        set_prop32(root, "_NET_CLIENT_LIST", &[alpha, beta, gamma]);
+        set_prop32(root, "_NET_CLIENT_LIST_STACKING", &[gamma, beta, alpha]);
         set_prop32(root, "_NET_ACTIVE_WINDOW", &[beta]);
         conn.change_window_attributes(
             root,
@@ -6903,7 +6987,7 @@ mod tests {
             Some("Beta Window")
         );
         let titles = host.window_titles();
-        assert_eq!(titles, ["Alpha Window", "Beta Window"]);
+        assert_eq!(titles, ["Alpha Window", "Beta Window", "Alpha Window"]);
 
         host.close_window_by_title("Alpha Window", false);
         let msg = next_client_message(&conn);
@@ -6930,11 +7014,12 @@ mod tests {
         for name in [
             "_NET_SUPPORTING_WM_CHECK",
             "_NET_CLIENT_LIST",
+            "_NET_CLIENT_LIST_STACKING",
             "_NET_ACTIVE_WINDOW",
         ] {
             conn.delete_property(root, atom(name)).unwrap();
         }
-        for win in [alpha, beta, ghost, wm_check] {
+        for win in [alpha, beta, gamma, ghost, wm_check] {
             conn.destroy_window(win).unwrap();
         }
         sync(&conn);
