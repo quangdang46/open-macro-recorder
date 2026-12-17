@@ -133,6 +133,19 @@ pub(crate) fn set_clipboard_value_stoppable(
     false
 }
 
+/// Modifier family of a VK (generic and left/right spellings of
+/// one physical modifier), for deciding how the paste chord
+/// interacts with modifiers the macro already holds.
+fn modifier_family(vk: i32) -> Option<u8> {
+    Some(match vk {
+        16 | 160 | 161 => 0, // Shift
+        17 | 162 | 163 => 1, // Control
+        18 | 164 | 165 => 2, // Alt (Menu)
+        91 | 92 => 3,        // Win / Command
+        _ => return None,
+    })
+}
+
 /// Port of `MacroCommand.SendControlV` for callers that don't have a
 /// `CommandContext` — same modifier/'V' sequence with 100ms gaps. The
 /// modifier VK comes from `host.shortcut_modifier_vk()` (VK_LCONTROL on
@@ -154,6 +167,10 @@ struct PasteChordGuard<'a> {
     mod_vk: i32,
     mod_down: bool,
     v_down: bool,
+    /// Macro-held keys released for the chord (interfering
+    /// modifiers and 'V' itself), in press order, still to be
+    /// re-pressed once the chord is done.
+    suspended: Vec<i32>,
 }
 
 impl PasteChordGuard<'_> {
@@ -188,6 +205,39 @@ impl PasteChordGuard<'_> {
             self.mod_down = false;
         }
     }
+    /// Release macro-held keys that would change the chord's
+    /// meaning (a held Shift/Alt turns Ctrl+V into Ctrl+Shift+V /
+    /// Ctrl+Alt+V — paste-special or nothing in many apps — and a
+    /// held 'V' would be released by the chord's own KeyUp).
+    /// Released in reverse press order through `send_key`, the
+    /// path that pressed them, and remembered for
+    /// [`restore_suspended`](Self::restore_suspended) so the
+    /// macro's chord state survives the paste.
+    fn suspend(&mut self, keys: &[i32]) {
+        for &vk in keys.iter().rev() {
+            self.host.send_key(vk, KeyboardEventType::KeyUp);
+            self.playback
+                .note_injected_key(vk, KeyboardEventType::KeyUp);
+            self.suspended.insert(0, vk);
+        }
+    }
+    /// Re-press the suspended keys in press order. A panic leaves
+    /// the not-yet-restored tail in `suspended` for the drop path.
+    fn restore_suspended(&mut self) {
+        while let Some(&vk) = self.suspended.first() {
+            self.playback
+                .note_injected_key(vk, KeyboardEventType::KeyDown);
+            self.host.send_key(vk, KeyboardEventType::KeyDown);
+            self.suspended.remove(0);
+        }
+    }
+    /// Playback stopped mid-chord: the suspended keys stay
+    /// released (re-pressing them after the stop would hold them
+    /// until the finish cleanup) and the registry already noted
+    /// their KeyUps.
+    fn abandon_suspended(&mut self) {
+        self.suspended.clear();
+    }
 }
 
 impl Drop for PasteChordGuard<'_> {
@@ -205,6 +255,21 @@ impl Drop for PasteChordGuard<'_> {
                 }));
             }
         }
+        // Suspended macro-held keys go back down on the unwind
+        // path too, so playback continuing after the command
+        // error keeps the macro's chord state — unless playback
+        // has stopped, where they stay released like the
+        // stop-in-gap path.
+        if !self.playback.is_stopped() {
+            for vk in std::mem::take(&mut self.suspended) {
+                let host = self.host;
+                let playback = &mut *self.playback;
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    playback.note_injected_key(vk, KeyboardEventType::KeyDown);
+                    host.send_key(vk, KeyboardEventType::KeyDown);
+                }));
+            }
+        }
     }
 }
 
@@ -217,13 +282,36 @@ fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
         return;
     }
     let mod_vk = host.shortcut_modifier_vk();
+    // Modifiers the macro itself holds (Keyboard KeyDown around a
+    // TYPE TEXT/PASTE) change what this chord means: a held Shift
+    // or Alt makes it Ctrl+Shift+V / Ctrl+Alt+V, a held 'V' is
+    // released by the chord's KeyUp, and a held paste modifier
+    // (exact or generic spelling) was released by the chord,
+    // silently breaking the rest of the macro's chord. Suspend
+    // the interfering keys for the chord and restore them after;
+    // a paste modifier already held is left entirely alone.
+    let held = playback.held_injected_keys();
+    let mod_family = modifier_family(mod_vk);
+    let mod_held = held
+        .iter()
+        .any(|&vk| vk == mod_vk || (mod_family.is_some() && modifier_family(vk) == mod_family));
+    let mut suspended_keys: Vec<i32> = Vec::new();
+    for &vk in &held {
+        let interferes =
+            vk == 0x56 || (modifier_family(vk).is_some() && modifier_family(vk) != mod_family);
+        if interferes && !suspended_keys.contains(&vk) {
+            suspended_keys.push(vk);
+        }
+    }
     let mut chord = PasteChordGuard {
         host,
         playback,
         mod_vk,
         mod_down: false,
         v_down: false,
+        suspended: Vec::new(),
     };
+    chord.suspend(&suspended_keys);
     // Track both keys in the held-input registry like the KEYBOARD
     // command does: an abort/interrupt landing in the 100ms gaps
     // below runs the stop cleanup concurrently (or exits the
@@ -231,7 +319,9 @@ fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
     // releases cover LCONTROL/RSHIFT/LMENU only — the macOS
     // Command modifier (VK_LWIN) and the 'V' itself would stay
     // physically stuck system-wide.
-    chord.press(mod_vk);
+    if !mod_held {
+        chord.press(mod_vk);
+    }
     // The 100 ms gaps keep their full length while playback runs,
     // but observe the stop flag: an abort in the first gap releases
     // the modifier WITHOUT pressing 'V' (no paste after stop), and
@@ -239,14 +329,24 @@ fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
     // the releases, which always run.
     pause_execution(100, 0, Some(&*chord.playback));
     if chord.playback.is_stopped() {
-        chord.release(mod_vk);
+        if !mod_held {
+            chord.release(mod_vk);
+        }
+        chord.abandon_suspended();
         return;
     }
     chord.press(0x56); // 'V'
     pause_execution(100, 0, Some(&*chord.playback));
     chord.release(0x56);
     pause_execution(100, 0, Some(&*chord.playback));
-    chord.release(mod_vk);
+    if !mod_held {
+        chord.release(mod_vk);
+    }
+    if chord.playback.is_stopped() {
+        chord.abandon_suspended();
+    } else {
+        chord.restore_suspended();
+    }
 }
 
 /// The exact clipboard dance shared by TYPE TEXT / TYPE DATE / TYPE
@@ -621,6 +721,21 @@ mod tests {
         fn note_injected_key(&mut self, vk: i32, event: KeyboardEventType) {
             self.noted_keys.push((vk, event));
         }
+        fn held_injected_keys(&self) -> Vec<i32> {
+            let mut held: Vec<i32> = Vec::new();
+            for &(vk, event) in &self.noted_keys {
+                match event {
+                    KeyboardEventType::KeyDown => {
+                        if !held.contains(&vk) {
+                            held.push(vk);
+                        }
+                    }
+                    KeyboardEventType::KeyUp => held.retain(|&h| h != vk),
+                    KeyboardEventType::KeyPress => {}
+                }
+            }
+            held
+        }
     }
 
     fn ctrl_v_keys() -> Vec<String> {
@@ -815,6 +930,121 @@ mod tests {
                 (162, KeyboardEventType::KeyUp),
             ]
         );
+    }
+
+    #[test]
+    fn paste_suspends_and_restores_macro_held_shift() {
+        // A macro holding Shift (Keyboard ShiftRight KeyDown) around
+        // TYPE TEXT/PASTE used to fire Ctrl+Shift+V — paste-special
+        // or nothing in many apps — instead of Ctrl+V. The held
+        // Shift must be released for the chord and re-pressed after
+        // it, so the macro's chord state survives the paste.
+        let host = MockHost::new(false);
+        let mut playback = MockPlayback::running();
+        playback.note_injected_key(161, KeyboardEventType::KeyDown);
+        paste(&host, &mut playback);
+        let mut expected = vec!["key(161,KeyUp)".to_string()];
+        expected.extend(ctrl_v_keys());
+        expected.push("key(161,KeyDown)".to_string());
+        assert_eq!(host.entries(), expected);
+        assert_eq!(
+            playback.noted_keys,
+            vec![
+                (161, KeyboardEventType::KeyDown),
+                (161, KeyboardEventType::KeyUp),
+                (162, KeyboardEventType::KeyDown),
+                (86, KeyboardEventType::KeyDown),
+                (86, KeyboardEventType::KeyUp),
+                (162, KeyboardEventType::KeyUp),
+                (161, KeyboardEventType::KeyDown),
+            ]
+        );
+    }
+
+    #[test]
+    fn paste_does_not_release_macro_held_paste_modifier() {
+        // Ctrl already held by the macro (exact LControl, or the
+        // generic Control VK): the chord must not press/release it
+        // — releasing it silently broke every following command in
+        // the macro's Ctrl chord (the next KeyPress fired bare).
+        for held_vk in [162, 17] {
+            let host = MockHost::new(false);
+            let mut playback = MockPlayback::running();
+            playback.note_injected_key(held_vk, KeyboardEventType::KeyDown);
+            paste(&host, &mut playback);
+            assert_eq!(
+                host.entries(),
+                vec![
+                    "keybd_event(86,KeyDown)".to_string(),
+                    "keybd_event(86,KeyUp)".to_string(),
+                ],
+                "held vk {held_vk}"
+            );
+            assert_eq!(
+                playback.noted_keys,
+                vec![
+                    (held_vk, KeyboardEventType::KeyDown),
+                    (86, KeyboardEventType::KeyDown),
+                    (86, KeyboardEventType::KeyUp),
+                ],
+                "held vk {held_vk}"
+            );
+        }
+    }
+
+    #[test]
+    fn paste_suspends_held_alt_and_v_in_reverse_and_restores_in_order() {
+        // Alt held turns the chord into Ctrl+Alt+V; 'V' itself held
+        // would be released by the chord's KeyUp. Both are
+        // suspended (reverse press order) and restored (press
+        // order) around a plain Ctrl+V.
+        let host = MockHost::new(false);
+        let mut playback = MockPlayback::running();
+        playback.note_injected_key(164, KeyboardEventType::KeyDown);
+        playback.note_injected_key(86, KeyboardEventType::KeyDown);
+        paste(&host, &mut playback);
+        let mut expected = vec!["key(86,KeyUp)".to_string(), "key(164,KeyUp)".to_string()];
+        expected.extend(ctrl_v_keys());
+        expected.push("key(164,KeyDown)".to_string());
+        expected.push("key(86,KeyDown)".to_string());
+        assert_eq!(host.entries(), expected);
+    }
+
+    #[test]
+    fn paste_stop_in_first_gap_does_not_restore_suspended_shift() {
+        // Abort after the paste modifier went down: no 'V', and the
+        // suspended Shift stays released — re-pressing it after the
+        // user stopped would hold it until the finish cleanup.
+        let mut playback = MockPlayback::running();
+        let host = MockHost::new(false).stop_on_modifier_down(playback.stop_flag());
+        playback.note_injected_key(161, KeyboardEventType::KeyDown);
+        paste(&host, &mut playback);
+        assert_eq!(
+            host.entries(),
+            vec![
+                "key(161,KeyUp)".to_string(),
+                "keybd_event(162,KeyDown)".to_string(),
+                "keybd_event(162,KeyUp)".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn paste_panic_mid_chord_restores_suspended_shift() {
+        // Backend fault on the 'V' KeyDown with Shift suspended:
+        // the unwind path restores Shift like the normal path, so
+        // playback continuing after the command error keeps the
+        // macro's chord state.
+        let host = MockHost::new(false).panic_on_v_down();
+        let mut playback = MockPlayback::running();
+        playback.note_injected_key(161, KeyboardEventType::KeyDown);
+        let r =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| paste(&host, &mut playback)));
+        assert!(r.is_err());
+        let mut expected = vec!["key(161,KeyUp)".to_string()];
+        expected.extend(ctrl_v_keys());
+        expected.push("key(161,KeyDown)".to_string());
+        assert_eq!(host.entries(), expected);
     }
 
     #[test]

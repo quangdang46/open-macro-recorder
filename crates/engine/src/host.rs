@@ -552,6 +552,15 @@ pub trait PlaybackHost: Send {
     /// KeyDown and its KeyUp (abort mid-press). Default: not
     /// tracked (direct command execution outside the engine).
     fn note_injected_key(&mut self, _vk: i32, _event: KeyboardEventType) {}
+    /// VKs the macro currently holds down (a noted KeyDown with no
+    /// matching KeyUp yet), in press order. The paste chord reads
+    /// this so a macro-held modifier neither turns Ctrl+V into a
+    /// different chord nor gets released out from under the macro.
+    /// Default: nothing tracked (direct command execution outside
+    /// the engine, where no held state exists).
+    fn held_injected_keys(&self) -> Vec<i32> {
+        Vec::new()
+    }
     /// Mouse counterpart of [`note_injected_key`](Self::note_injected_key):
     /// a stop/finish mid-drag must not leave the button held.
     fn note_injected_mouse_button(&mut self, _code: MouseEventCodes) {}
