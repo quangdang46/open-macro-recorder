@@ -784,6 +784,32 @@ fn vk_to_xkb_name(vk: i32) -> Option<String> {
         0xB1 => "XF86AudioPrev".into(),
         0xB2 => "XF86AudioStop".into(),
         0xB3 => "XF86AudioPlay".into(),
+        // Browser/launch keys, mirroring `vk_to_keysym`'s XF86
+        // keysyms — without these a hotkey bound to one of these
+        // keys registers on X11 but silently cannot bind through
+        // the portal.
+        0xA6 => "XF86Back".into(),
+        0xA7 => "XF86Forward".into(),
+        0xA8 => "XF86Refresh".into(),
+        0xA9 => "XF86Stop".into(),
+        0xAA => "XF86Search".into(),
+        0xAB => "XF86Favorites".into(),
+        0xAC => "XF86HomePage".into(),
+        0xB4 => "XF86Mail".into(),
+        0xB5 => "XF86AudioMedia".into(),
+        0xB6 => "XF86MyComputer".into(),
+        0xB7 => "XF86Calculator".into(),
+        0xE2 => "less".into(), // VK_OEM_102, extra ISO "<>" key
+        // IME mode VKs -> Hangul/Henkan keysym names, as in
+        // `vk_to_keysym`.
+        0x15 => "Hangul".into(),
+        0x17 => "Hangul_Jeonja".into(),
+        0x18 => "Hangul_End".into(),
+        0x19 => "Hangul_Hanja".into(),
+        0x1C => "Henkan_Mode".into(),
+        0x1D => "Muhenkan".into(),
+        0x1E => "Kanji".into(),
+        0x1F => "Zenkaku_Hankaku".into(),
         _ => return None,
     })
 }
@@ -873,6 +899,19 @@ mod tests {
         );
         assert_eq!(chord_trigger(0x0D, m(1)).as_deref(), Some("ALT+Return"));
         assert_eq!(chord_trigger(0x87, m(0)).as_deref(), Some("F24"));
+        // Browser/launch, OEM102 and IME keys: `vk_to_keysym` (X11
+        // grab + portal injection) covers these VKs, so a hotkey
+        // bound to one must also be representable as a portal
+        // trigger instead of failing registration on Wayland.
+        assert_eq!(chord_trigger(0xA6, m(0)).as_deref(), Some("XF86Back"));
+        assert_eq!(
+            chord_trigger(0xAC, m(2)).as_deref(),
+            Some("CTRL+XF86HomePage")
+        );
+        assert_eq!(chord_trigger(0xB7, m(0)).as_deref(), Some("XF86Calculator"));
+        assert_eq!(chord_trigger(0xE2, m(1)).as_deref(), Some("ALT+less"));
+        assert_eq!(chord_trigger(0x15, m(0)).as_deref(), Some("Hangul"));
+        assert_eq!(chord_trigger(0x1C, m(0)).as_deref(), Some("Henkan_Mode"));
         // Unknown modifier bits drop, like the X11 mask mapping.
         assert_eq!(chord_trigger(0x78, m(2 | 16)).as_deref(), Some("CTRL+F9"));
         // Unrepresentable chords fail synchronously.
