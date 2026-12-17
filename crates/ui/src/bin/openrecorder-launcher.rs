@@ -292,6 +292,23 @@ fn main_inner() -> ExitCode {
         None => {}
     }
 
+    // Unknown arguments are a usage error, not a launch with the
+    // argument silently dropped: a typo'd `nominimize` otherwise
+    // starts minimised (or forwards ShowMe and exits 0) with no sign
+    // anything was wrong. Checked before the autostart self-heal and
+    // the single-instance forward so a bad invocation has no side
+    // effects. Only `nominimize` is meaningful (first real arg).
+    let args: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
+    if let Some(arg) = openrecorder_ui::launcher::unknown_launcher_arg(&args) {
+        if arg.is_empty() {
+            openrecorder_engine::err_line!("openrecorder-launcher: empty argument");
+        } else {
+            openrecorder_engine::err_line!("openrecorder-launcher: unknown argument `{arg}`");
+        }
+        openrecorder_engine::err_line!("usage: openrecorder-launcher [nominimize]");
+        return ExitCode::FAILURE;
+    }
+
     // Self-heal a stale autostart entry (binary moved since the
     // user enabled AutoStart) before the instance check, so even a
     // launch that forwards ShowMe to a still-running old copy
@@ -314,10 +331,6 @@ fn main_inner() -> ExitCode {
     // Whole-window accessibility scale, shared with the recorder:
     // export before the first window is created (see `ui_scale`).
     openrecorder_ui::ui_scale::apply_ui_scale(&openrecorder_engine::load_settings());
-
-    // `Program.Main`: only `nominimize` is meaningful (checked as
-    // `GetCommandLineArgs()[1]` in C# — first real arg here).
-    let args: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
 
     let runtime = LauncherRuntime::new();
 
