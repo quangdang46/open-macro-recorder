@@ -87,9 +87,30 @@ pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) {
 /// result stays honest when the gate or every retry gives up and
 /// the clipboard keeps its old contents.
 pub fn set_clipboard_value(text: &str, host: &dyn PlatformHost) -> bool {
+    set_clipboard_value_stoppable(text, host, None)
+}
+
+/// [`set_clipboard_value`] with a playback stop flag: the contention
+/// gate and the write retries can together block for ~4 s, and an
+/// abort landing in that window must not still write the clipboard
+/// (the TYPE TEXT dance would then paste after the user stopped
+/// playback). The gate call itself is one host call and cannot be
+/// interrupted, so the flag is checked around it and between retries.
+pub(crate) fn set_clipboard_value_stoppable(
+    text: &str,
+    host: &dyn PlatformHost,
+    playback: Option<&dyn PlaybackHost>,
+) -> bool {
+    let stopped = || playback.is_some_and(|p| p.is_stopped());
+    if stopped() {
+        return false;
+    }
     // the specification — ~1 s contention gate; a clipboard
     // that stays open is left untouched and the function returns.
     if !host.clipboard_wait_for_free() {
+        return false;
+    }
+    if stopped() {
         return false;
     }
     // the specification — `SetDataObject(value, copy, 20, 150)`:
@@ -99,7 +120,10 @@ pub fn set_clipboard_value(text: &str, host: &dyn PlatformHost) -> bool {
         return true;
     }
     for _ in 0..SET_CLIPBOARD_RETRIES {
-        std::thread::sleep(SET_CLIPBOARD_RETRY_DELAY);
+        pause_execution(SET_CLIPBOARD_RETRY_DELAY.as_millis() as i32, 0, playback);
+        if stopped() {
+            return false;
+        }
         if host.clipboard_try_set_text(text) {
             return true;
         }
@@ -115,9 +139,84 @@ pub fn set_clipboard_value(text: &str, host: &dyn PlatformHost) -> bool {
 /// Windows, VK_LWIN/Command on macOS). Events go through
 /// `host.send_keybd_event` — the `keybd_event` port (forced EXTENDEDKEY,
 /// scan 0) — matching the specified `WinApi.keybd_event` calls.
+/// Releases the paste chord's keys on drop unless disarmed. A host
+/// call panicking mid-chord (backend fault) used to unwind straight
+/// past the KeyUps, leaving the modifier — and possibly 'V' — held
+/// system-wide while playback continued with the next command. The
+/// registry notes go out BEFORE each KeyDown injection for the same
+/// reason: a panic after the key physically went down but before
+/// the note would leave it untracked, while a phantom registry entry
+/// for a key that never went down only costs a harmless extra KeyUp
+/// from the stop cleanup.
+struct PasteChordGuard<'a> {
+    host: &'a dyn PlatformHost,
+    playback: &'a mut dyn PlaybackHost,
+    mod_vk: i32,
+    mod_down: bool,
+    v_down: bool,
+}
+
+impl PasteChordGuard<'_> {
+    fn press(&mut self, vk: i32) {
+        self.playback
+            .note_injected_key(vk, KeyboardEventType::KeyDown);
+        if vk == 0x56 {
+            self.v_down = true;
+        } else {
+            self.mod_down = true;
+        }
+        self.host.send_keybd_event(vk, KeyboardEventType::KeyDown);
+    }
+    fn release(&mut self, vk: i32) {
+        // The down flag clears only after the KeyUp lands: if the
+        // injection itself panics, the drop path retries the release
+        // once (contained there) and the registry entry stays until
+        // a release succeeds.
+        self.host.send_keybd_event(vk, KeyboardEventType::KeyUp);
+        self.playback
+            .note_injected_key(vk, KeyboardEventType::KeyUp);
+        if vk == 0x56 {
+            self.v_down = false;
+        } else {
+            self.mod_down = false;
+        }
+    }
+}
+
+impl Drop for PasteChordGuard<'_> {
+    fn drop(&mut self) {
+        // Unwind path only — the normal sequence releases both keys
+        // itself. Each release is contained so a second host panic
+        // cannot abort the process or skip the other key.
+        for (vk, down) in [(0x56, self.v_down), (self.mod_vk, self.mod_down)] {
+            if down {
+                let host = self.host;
+                let playback = &mut *self.playback;
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    host.send_keybd_event(vk, KeyboardEventType::KeyUp);
+                    playback.note_injected_key(vk, KeyboardEventType::KeyUp);
+                }));
+            }
+        }
+    }
+}
+
 fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
+    // An abort that already landed must not paste: this chord is the
+    // one irreversible step of TYPE TEXT / PASTE, and the pauses
+    // before it (300 ms snapshot wait, clipboard contention retries)
+    // give the user ample time to stop playback first.
+    if playback.is_stopped() {
+        return;
+    }
     let mod_vk = host.shortcut_modifier_vk();
-    host.send_keybd_event(mod_vk, KeyboardEventType::KeyDown);
+    let mut chord = PasteChordGuard {
+        host,
+        playback,
+        mod_vk,
+        mod_down: false,
+        v_down: false,
+    };
     // Track both keys in the held-input registry like the KEYBOARD
     // command does: an abort/interrupt landing in the 100ms gaps
     // below runs the stop cleanup concurrently (or exits the
@@ -125,18 +224,22 @@ fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
     // releases cover LCONTROL/RSHIFT/LMENU only — the macOS
     // Command modifier (VK_LWIN) and the 'V' itself would stay
     // physically stuck system-wide.
-    playback.note_injected_key(mod_vk, KeyboardEventType::KeyDown);
-    // `MacroCommand.SendControlV` calls the form-less `PauseExecution(100)`
-    // overload — no stop check, the gaps always run to completion.
-    pause_execution(100, 0, None);
-    host.send_keybd_event(0x56, KeyboardEventType::KeyDown); // 'V'
-    playback.note_injected_key(0x56, KeyboardEventType::KeyDown);
-    pause_execution(100, 0, None);
-    host.send_keybd_event(0x56, KeyboardEventType::KeyUp);
-    playback.note_injected_key(0x56, KeyboardEventType::KeyUp);
-    pause_execution(100, 0, None);
-    host.send_keybd_event(mod_vk, KeyboardEventType::KeyUp);
-    playback.note_injected_key(mod_vk, KeyboardEventType::KeyUp);
+    chord.press(mod_vk);
+    // The 100 ms gaps keep their full length while playback runs,
+    // but observe the stop flag: an abort in the first gap releases
+    // the modifier WITHOUT pressing 'V' (no paste after stop), and
+    // an abort after 'V' went down only shortens the wait before
+    // the releases, which always run.
+    pause_execution(100, 0, Some(&*chord.playback));
+    if chord.playback.is_stopped() {
+        chord.release(mod_vk);
+        return;
+    }
+    chord.press(0x56); // 'V'
+    pause_execution(100, 0, Some(&*chord.playback));
+    chord.release(0x56);
+    pause_execution(100, 0, Some(&*chord.playback));
+    chord.release(mod_vk);
 }
 
 /// The exact clipboard dance shared by TYPE TEXT / TYPE DATE / TYPE
@@ -161,14 +264,43 @@ pub fn type_text_via_clipboard(
     host: &dyn PlatformHost,
     playback: &mut dyn PlaybackHost,
 ) {
+    // The dance takes ~1.7 s before the paste chord (longer under
+    // clipboard contention), all of it before anything irreversible
+    // happens — so an abort landing in that window must stop the
+    // command, not merely take effect at the next command boundary
+    // after the text was already pasted into whatever window the
+    // user has since focused. The pauses below therefore observe
+    // the stop flag, and each stage re-checks it before touching
+    // the clipboard further. Aborting before the clear leaves the
+    // user's clipboard untouched; aborting after it restores the
+    // snapshot, exactly like the normal tail. Only the post-paste
+    // 1000 ms wait stays unconditional: the chord already fired,
+    // and restoring early could make a slow target paste the
+    // restored snapshot instead of the typed text.
+    if playback.is_stopped() {
+        return;
+    }
     let snapshot = snapshot_all(host);
-    // The TYPE * commands call the form-less `PauseExecution` overload —
-    // these sleeps ignore the stop flag exactly like the specified.
-    pause_execution(300, 0, None);
+    pause_execution(300, 0, Some(&*playback));
+    if playback.is_stopped() {
+        return;
+    }
     host.clipboard_clear();
     let text = text();
-    set_clipboard_value(&text, host);
-    pause_execution(100, 0, None);
+    if playback.is_stopped() {
+        restore(snapshot, host);
+        return;
+    }
+    set_clipboard_value_stoppable(&text, host, Some(&*playback));
+    if playback.is_stopped() {
+        restore(snapshot, host);
+        return;
+    }
+    pause_execution(100, 0, Some(&*playback));
+    if playback.is_stopped() {
+        restore(snapshot, host);
+        return;
+    }
     send_control_v(host, playback);
     pause_execution(1000, 0, None);
     restore(snapshot, host);
@@ -193,6 +325,17 @@ pub fn empty_clipboard(host: &dyn PlatformHost) {
 /// The C# uses `int.TryParse` + unchecked `int` addition, so the parse is
 /// i32-scoped and the sum wraps.
 pub fn increment_clipboard(value: i32, host: &dyn PlatformHost) -> bool {
+    increment_clipboard_stoppable(value, host, None)
+}
+
+/// [`increment_clipboard`] with a playback stop flag, for the
+/// INCREMENT CLIPBOARD command: an abort during the write retries
+/// must not still overwrite the clipboard.
+pub(crate) fn increment_clipboard_stoppable(
+    value: i32,
+    host: &dyn PlatformHost,
+    playback: Option<&dyn PlaybackHost>,
+) -> bool {
     let Some(text) = host.clipboard_get_text() else {
         return false;
     };
@@ -203,7 +346,7 @@ pub fn increment_clipboard(value: i32, host: &dyn PlatformHost) -> bool {
     // A contended clipboard (gate give-up) or a write that never
     // lands leaves the old text in place — report that instead of
     // claiming an update that did not happen.
-    set_clipboard_value(&result.to_string(), host)
+    set_clipboard_value_stoppable(&result.to_string(), host, playback)
 }
 
 /// Port of `ClipboardHelper.GetText` for the IF/INCREMENT commands.
@@ -283,7 +426,7 @@ mod tests {
     use crate::command::is_numeric;
     use crate::primitives::KeyboardEventType;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     /// Records every clipboard/keyboard call in order.
@@ -305,6 +448,13 @@ mod tests {
         /// (nonexistent) read-back.
         concurrent_overwrite: Mutex<Option<String>>,
         reads: AtomicU64,
+        /// When set, injecting the paste modifier's KeyDown flips
+        /// this stop flag — an abort landing in the first 100 ms
+        /// gap of the chord.
+        stop_on_modifier_down: Mutex<Option<Arc<AtomicBool>>>,
+        /// When set, injecting 'V' KeyDown panics — a backend fault
+        /// mid-chord.
+        panic_on_v_down: AtomicBool,
     }
 
     impl MockHost {
@@ -317,6 +467,8 @@ mod tests {
                 gate_free: AtomicBool::new(true),
                 concurrent_overwrite: Mutex::new(None),
                 reads: AtomicU64::new(0),
+                stop_on_modifier_down: Mutex::new(None),
+                panic_on_v_down: AtomicBool::new(false),
             }
         }
         fn with_text(self, text: &str) -> Self {
@@ -329,6 +481,14 @@ mod tests {
         }
         fn contended(self) -> Self {
             self.gate_free.store(false, Ordering::Relaxed);
+            self
+        }
+        fn stop_on_modifier_down(self, flag: Arc<AtomicBool>) -> Self {
+            *self.stop_on_modifier_down.lock().unwrap() = Some(flag);
+            self
+        }
+        fn panic_on_v_down(self) -> Self {
+            self.panic_on_v_down.store(true, Ordering::Relaxed);
             self
         }
         fn overwrite_after_write(self, text: &str) -> Self {
@@ -405,20 +565,40 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("keybd_event({vk},{event:?})"));
+            if event == KeyboardEventType::KeyDown && vk != 0x56 {
+                if let Some(flag) = self.stop_on_modifier_down.lock().unwrap().as_ref() {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
+            if vk == 0x56
+                && event == KeyboardEventType::KeyDown
+                && self.panic_on_v_down.load(Ordering::Relaxed)
+            {
+                panic!("backend fault on V down");
+            }
         }
     }
 
     struct MockPlayback {
-        stopped: AtomicBool,
+        stopped: Arc<AtomicBool>,
         noted_keys: Vec<(i32, KeyboardEventType)>,
     }
 
     impl MockPlayback {
         fn running() -> Self {
             Self {
-                stopped: AtomicBool::new(false),
+                stopped: Arc::new(AtomicBool::new(false)),
                 noted_keys: Vec::new(),
             }
+        }
+        fn stopped() -> Self {
+            Self {
+                stopped: Arc::new(AtomicBool::new(true)),
+                noted_keys: Vec::new(),
+            }
+        }
+        fn stop_flag(&self) -> Arc<AtomicBool> {
+            Arc::clone(&self.stopped)
         }
     }
 
@@ -468,6 +648,188 @@ mod tests {
             ]
         );
         assert_eq!(host.entries(), ctrl_v_keys());
+    }
+
+    #[test]
+    fn paste_and_type_text_do_nothing_when_already_stopped() {
+        // Regression: the dance's pauses ignored the stop flag, so
+        // aborting during TYPE TEXT still cleared the clipboard and
+        // pasted the text ~1.7 s later. Already-stopped entry must
+        // touch neither clipboard nor keys, and must not even
+        // evaluate the text producer.
+        let host = MockHost::new(false).with_text("keep");
+        let mut playback = MockPlayback::stopped();
+        paste(&host, &mut playback);
+        type_text_via_clipboard(
+            || panic!("text producer must not run when stopped"),
+            &host,
+            &mut playback,
+        );
+        assert!(host.entries().is_empty(), "entries {:?}", host.entries());
+        assert_eq!(host.text.lock().unwrap().clone(), "keep");
+        assert!(playback.noted_keys.is_empty());
+    }
+
+    #[test]
+    fn type_text_stop_during_snapshot_pause_leaves_clipboard_untouched() {
+        // Abort landing in the 300 ms snapshot pause: return
+        // promptly, no clear/set/paste, clipboard as it was.
+        let host = MockHost::new(false).with_text("keep");
+        let mut playback = MockPlayback::running();
+        let flag = playback.stop_flag();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let start = Instant::now();
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        assert!(
+            start.elapsed() < Duration::from_millis(1000),
+            "elapsed {:?}",
+            start.elapsed()
+        );
+        assert!(host.entries().is_empty(), "entries {:?}", host.entries());
+        assert_eq!(host.text.lock().unwrap().clone(), "keep");
+    }
+
+    #[test]
+    fn type_text_stop_after_clear_restores_snapshot_without_pasting() {
+        // Abort observed after the clear (here flipped by the text
+        // producer itself): the snapshot goes back, the typed text
+        // is never written and no chord fires.
+        let host = MockHost::new(false).with_text("keep");
+        let mut playback = MockPlayback::running();
+        let flag = playback.stop_flag();
+        type_text_via_clipboard(
+            move || {
+                flag.store(true, Ordering::Relaxed);
+                "typed".to_string()
+            },
+            &host,
+            &mut playback,
+        );
+        assert_eq!(
+            host.entries(),
+            vec!["clear".to_string(), "set_text(keep)".to_string()]
+        );
+        assert_eq!(host.text.lock().unwrap().clone(), "keep");
+        assert!(playback.noted_keys.is_empty());
+    }
+
+    #[test]
+    fn type_text_stop_during_write_retries_abandons_write_and_paste() {
+        // Every write attempt fails (contention): the retry loop
+        // alone would burn ~3 s and then still fire Ctrl+V. An
+        // abort mid-retries ends the loop, restores the snapshot
+        // and never pastes.
+        let host = MockHost::new(false)
+            .with_text("keep")
+            .failing_try_sets(usize::MAX);
+        let mut playback = MockPlayback::running();
+        let flag = playback.stop_flag();
+        std::thread::spawn(move || {
+            // Past the 300 ms snapshot pause, inside the retries.
+            std::thread::sleep(Duration::from_millis(600));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let start = Instant::now();
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        assert!(
+            start.elapsed() < Duration::from_millis(2000),
+            "elapsed {:?}",
+            start.elapsed()
+        );
+        assert!(
+            !host.entries().iter().any(|e| e.starts_with("keybd_event")),
+            "no paste chord after stop: {:?}",
+            host.entries()
+        );
+        assert_eq!(host.text.lock().unwrap().clone(), "keep");
+        assert!(playback.noted_keys.is_empty());
+    }
+
+    #[test]
+    fn paste_stop_in_first_gap_releases_modifier_without_pressing_v() {
+        // Abort lands after the modifier went down: release it and
+        // never press 'V' — the paste must not happen, and the
+        // registry notes stay balanced.
+        let mut playback = MockPlayback::running();
+        let host = MockHost::new(false).stop_on_modifier_down(playback.stop_flag());
+        paste(&host, &mut playback);
+        assert_eq!(
+            host.entries(),
+            vec![
+                "keybd_event(162,KeyDown)".to_string(),
+                "keybd_event(162,KeyUp)".to_string(),
+            ]
+        );
+        assert_eq!(
+            playback.noted_keys,
+            vec![
+                (162, KeyboardEventType::KeyDown),
+                (162, KeyboardEventType::KeyUp),
+            ]
+        );
+    }
+
+    #[test]
+    fn paste_panic_mid_chord_releases_both_keys() {
+        // Backend fault on the 'V' KeyDown: the panic propagates,
+        // but both keys get their KeyUp (and registry note) instead
+        // of staying held while playback continues.
+        let host = MockHost::new(false).panic_on_v_down();
+        let mut playback = MockPlayback::running();
+        let r =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| paste(&host, &mut playback)));
+        assert!(r.is_err());
+        assert_eq!(
+            host.entries(),
+            vec![
+                "keybd_event(162,KeyDown)".to_string(),
+                "keybd_event(86,KeyDown)".to_string(),
+                "keybd_event(86,KeyUp)".to_string(),
+                "keybd_event(162,KeyUp)".to_string(),
+            ]
+        );
+        assert_eq!(
+            playback.noted_keys,
+            vec![
+                (162, KeyboardEventType::KeyDown),
+                (86, KeyboardEventType::KeyDown),
+                (86, KeyboardEventType::KeyUp),
+                (162, KeyboardEventType::KeyUp),
+            ]
+        );
+    }
+
+    #[test]
+    fn type_text_huge_and_special_text_round_trips_through_dance() {
+        // 150k+ chars with emoji (surrogate pairs in UTF-16),
+        // combining marks, tabs, CRLF/LF and an embedded NUL: the
+        // clipboard payload must be byte-identical to the command
+        // text (no truncation, no per-char path), and the prior
+        // clipboard content is restored afterwards.
+        let unit = "dòng \u{1F600} e\u{301}\t\r\n\0end\n";
+        let big = unit.repeat(8_000);
+        assert!(big.chars().count() > 100_000);
+        let host = MockHost::new(false).with_text("keep");
+        let mut playback = MockPlayback::running();
+        let expected = big.clone();
+        type_text_via_clipboard(move || big, &host, &mut playback);
+        let entries = host.entries();
+        assert!(
+            entries.contains(&format!("set_text({expected})")),
+            "typed payload must reach the clipboard verbatim"
+        );
+        assert_eq!(host.text.lock().unwrap().clone(), "keep");
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.starts_with("keybd_event"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            ctrl_v_keys()
+        );
     }
 
     #[test]
