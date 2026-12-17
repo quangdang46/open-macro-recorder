@@ -8,7 +8,8 @@
 use rand::Rng;
 
 use crate::clipboard::{
-    empty_clipboard, increment_clipboard, paste, set_clipboard_value, type_text_via_clipboard,
+    empty_clipboard, increment_clipboard_stoppable, paste, set_clipboard_value_stoppable,
+    type_text_via_clipboard,
 };
 use crate::command::{
     escape_text, pause_execution, CommandContext, CommandKind, ItemColor, MacroCommand,
@@ -913,23 +914,51 @@ impl MacroCommand for KeyboardCommand {
         } else {
             self.key_code
         };
+        // The held-input registry note goes out BEFORE a KeyDown
+        // injection: a backend panic after the key physically went
+        // down but before the note would leave it held and untracked
+        // (the stop cleanup could not release what it never saw),
+        // while a phantom entry for a key that never went down only
+        // costs a harmless extra KeyUp from that cleanup. KeyUp
+        // keeps the opposite order so a panicking release stays
+        // registered and the cleanup retries it.
         match self.key_event_type {
             KeyboardEventType::KeyDown => {
-                ctx.host.send_key(vk, KeyboardEventType::KeyDown);
                 ctx.playback
                     .note_injected_key(vk, KeyboardEventType::KeyDown);
+                ctx.host.send_key(vk, KeyboardEventType::KeyDown);
             }
             KeyboardEventType::KeyUp => {
                 ctx.host.send_key(vk, KeyboardEventType::KeyUp);
                 ctx.playback.note_injected_key(vk, KeyboardEventType::KeyUp);
             }
             KeyboardEventType::KeyPress => {
-                ctx.host.send_key(vk, KeyboardEventType::KeyDown);
                 ctx.playback
                     .note_injected_key(vk, KeyboardEventType::KeyDown);
-                pause_execution(100, 0, None);
-                ctx.host.send_key(vk, KeyboardEventType::KeyUp);
-                ctx.playback.note_injected_key(vk, KeyboardEventType::KeyUp);
+                // A panic anywhere in the press (backend fault on
+                // the down, or on the up itself) must not leave the
+                // key held while playback continues with the next
+                // command: attempt the release once, contained,
+                // then let the panic surface as the command error.
+                let host = ctx.host;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    host.send_key(vk, KeyboardEventType::KeyDown);
+                    pause_execution(100, 0, None);
+                    host.send_key(vk, KeyboardEventType::KeyUp);
+                }));
+                match result {
+                    Ok(()) => ctx.playback.note_injected_key(vk, KeyboardEventType::KeyUp),
+                    Err(payload) => {
+                        let released =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                host.send_key(vk, KeyboardEventType::KeyUp);
+                            }));
+                        if released.is_ok() {
+                            ctx.playback.note_injected_key(vk, KeyboardEventType::KeyUp);
+                        }
+                        std::panic::resume_unwind(payload);
+                    }
+                }
             }
         }
         None
@@ -1225,7 +1254,7 @@ impl MacroCommand for SetClipboardCommand {
         if self.prompt_for_value {
             self.text = ctx.playback.prompt_string(&self.prompt_text, true);
         }
-        set_clipboard_value(&self.text, ctx.host);
+        set_clipboard_value_stoppable(&self.text, ctx.host, Some(&*ctx.playback));
         None
     }
 
@@ -1284,7 +1313,7 @@ impl MacroCommand for IncrementClipboardCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         // Shared port parses i32-range-checked (`int.TryParse`); `Value` stays i32 like
         // the specified behaviour `int.Parse` on load.
-        increment_clipboard(self.value, ctx.host);
+        increment_clipboard_stoppable(self.value, ctx.host, Some(&*ctx.playback));
         None
     }
 
@@ -1371,6 +1400,9 @@ mod tests {
         fg_rect: Option<Rect>,
         swapped: bool,
         clipboard: Mutex<Option<String>>,
+        /// When set, `send_key` KeyDown panics after logging — a
+        /// backend fault with the key already physically down.
+        panic_on_key_down: AtomicBool,
     }
 
     impl PlatformHost for MockHost {
@@ -1395,6 +1427,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("key:{vk}:{:?}", event));
+            if event == KeyboardEventType::KeyDown && self.panic_on_key_down.load(Ordering::Relaxed)
+            {
+                panic!("backend fault on key down");
+            }
         }
         fn send_keybd_event(&self, vk: i32, event: KeyboardEventType) {
             // Distinct tag so tests can prove SendControlV routes through
@@ -1424,6 +1460,7 @@ mod tests {
     struct MockPlayback {
         stopped: AtomicBool,
         prompt: String,
+        noted_keys: Vec<(i32, KeyboardEventType)>,
     }
     impl PlaybackHost for MockPlayback {
         fn is_stopped(&self) -> bool {
@@ -1436,6 +1473,9 @@ mod tests {
         fn resume_play_wait_for_user(&mut self) {}
         fn prompt_string(&self, _text: &str, _multiline: bool) -> String {
             self.prompt.clone()
+        }
+        fn note_injected_key(&mut self, vk: i32, event: KeyboardEventType) {
+            self.noted_keys.push((vk, event));
         }
     }
 
@@ -1468,6 +1508,7 @@ mod tests {
             fg_rect: None,
             swapped: false,
             clipboard: Mutex::new(None),
+            panic_on_key_down: AtomicBool::new(false),
         }
     }
 
@@ -1475,6 +1516,7 @@ mod tests {
         MockPlayback {
             stopped: AtomicBool::new(false),
             prompt: "entered".to_string(),
+            noted_keys: Vec::new(),
         }
     }
 
@@ -2151,6 +2193,55 @@ mod tests {
             &host.events.lock().unwrap()[2..],
             &["key:67:KeyDown", "key:67:KeyUp"]
         );
+    }
+
+    #[test]
+    fn keyboard_keypress_panic_still_releases_key() {
+        // Backend fault after the KeyDown physically landed: the
+        // panic surfaces as the command error, but the KeyUp is
+        // attempted first and the held-input notes stay balanced —
+        // otherwise the key (possibly a modifier) stays held while
+        // playback continues with the next command.
+        let commands = Vec::new();
+        let host = mock_host();
+        host.panic_on_key_down.store(true, Ordering::Relaxed);
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let mut k = KeyboardCommand {
+            key_code: 162, // LCONTROL
+            key_event_type: KeyboardEventType::KeyPress,
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(&mut k, 0, &commands, &host, &mut playback, &settings)
+        }));
+        assert!(r.is_err());
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec!["key:162:KeyDown", "key:162:KeyUp"]
+        );
+        assert_eq!(
+            playback.noted_keys,
+            vec![
+                (162, KeyboardEventType::KeyDown),
+                (162, KeyboardEventType::KeyUp),
+            ]
+        );
+
+        // A bare KeyDown that panics stays registered (note goes
+        // out before injection), so the stop cleanup can release
+        // the physically-held key.
+        let host = mock_host();
+        host.panic_on_key_down.store(true, Ordering::Relaxed);
+        let mut playback = mock_playback();
+        let mut k = KeyboardCommand {
+            key_code: 16, // remapped to RSHIFT 161
+            key_event_type: KeyboardEventType::KeyDown,
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(&mut k, 0, &commands, &host, &mut playback, &settings)
+        }));
+        assert!(r.is_err());
+        assert_eq!(playback.noted_keys, vec![(161, KeyboardEventType::KeyDown)]);
     }
 
     #[test]
