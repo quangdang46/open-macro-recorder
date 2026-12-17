@@ -177,7 +177,8 @@ fn preserve_store_backup_bytes(path: &Path, bytes: &[u8], reason: &str) {
 /// fails — a torn write missing the final `}`/`]`, a trailing comma,
 /// a hand-edited `NaN`/`Infinity`/`1e999` in one field, JSONC
 /// comments (`//`/`/* */` outside strings), an
-/// unterminated last string — is the text run through the bounded
+/// unterminated last string, a lone-surrogate `\u` escape — is the
+/// text run through the bounded
 /// repair in [`repair_store_json`] and parsed again, so the intact
 /// fields survive and only the damaged field falls back to its
 /// default via the callers' per-field lenient probes. Repair never
@@ -440,8 +441,43 @@ fn repair_store_json(text: &str) -> Option<String> {
                         b'u' => {
                             let hex = bytes.get(i + 2..i + 6);
                             if hex.is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)) {
-                                out.extend_from_slice(&bytes[i..i + 6]);
-                                i += 6;
+                                let unit = u16::from_str_radix(
+                                    std::str::from_utf8(hex.unwrap()).unwrap_or("0"),
+                                    16,
+                                )
+                                .unwrap_or(0);
+                                if (0xD800..0xDC00).contains(&unit) {
+                                    // High surrogate: only valid as half
+                                    // of a pair. A torn/hand-edited lone
+                                    // half makes serde_json reject the
+                                    // WHOLE document, so degrade it to
+                                    // U+FFFD instead of passing it
+                                    // through and losing every field.
+                                    let pair = (bytes.get(i + 6) == Some(&b'\\')
+                                        && bytes.get(i + 7) == Some(&b'u'))
+                                    .then(|| bytes.get(i + 8..i + 12))
+                                    .flatten()
+                                    .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+                                    .and_then(|h| {
+                                        u16::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()
+                                    })
+                                    .is_some_and(|low| (0xDC00..0xE000).contains(&low));
+                                    if pair {
+                                        out.extend_from_slice(&bytes[i..i + 12]);
+                                        i += 12;
+                                    } else {
+                                        out.extend_from_slice(b"\\ufffd");
+                                        i += 6;
+                                    }
+                                } else if (0xDC00..0xE000).contains(&unit) {
+                                    // Lone low surrogate: same U+FFFD
+                                    // degradation as above.
+                                    out.extend_from_slice(b"\\ufffd");
+                                    i += 6;
+                                } else {
+                                    out.extend_from_slice(&bytes[i..i + 6]);
+                                    i += 6;
+                                }
                             } else if bytes[i + 2..].iter().all(u8::is_ascii_hexdigit) {
                                 // `\u12` torn at EOF.
                                 incomplete_escape = Some(out.len());
@@ -3872,6 +3908,41 @@ mod tests {
         let record = load_license_from(&path);
         assert_eq!(record.email, "NaN");
         assert_eq!(record.code, "Infinity");
+    }
+
+    #[test]
+    fn salvage_lone_surrogate_escape_only_damages_that_string() {
+        // A lone `\uD83D` (half of a surrogate pair, e.g. an emoji in
+        // a recent-file path written by an escaping tool and then
+        // torn/hand-edited) is invalid JSON: serde_json rejects the
+        // WHOLE document, and the repair scan used to pass the escape
+        // through verbatim so the repaired text failed too — every
+        // setting reset to defaults over one damaged string. The
+        // damaged code unit must degrade to U+FFFD (the same lossy
+        // fallback the byte decoder uses) while siblings survive.
+        let path = temp_file("salvage-lone-surrogate");
+        fs::write(
+            &path,
+            br#"{"PlaybackSpeed": 9, "FutureKey": "x\uD83Dy", "NumberOfPlaybacks": 7}"#,
+        )
+        .unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 9);
+        assert_eq!(loaded.number_of_playbacks, 7);
+
+        // Lone low surrogate, high surrogate followed by a non-low
+        // escape, and a valid pair (must stay the real character)
+        // in the recent-files store.
+        let path = temp_file("salvage-surrogate-recent");
+        fs::write(
+            &path,
+            br#"["/a\uDE00.mcr", "/b\uD83D\u0041.mcr", "/c\uD83D\uDE00.mcr"]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_recent_files_from(&path),
+            ["/a\u{fffd}.mcr", "/b\u{fffd}A.mcr", "/c\u{1f600}.mcr"]
+        );
     }
 
     #[test]
