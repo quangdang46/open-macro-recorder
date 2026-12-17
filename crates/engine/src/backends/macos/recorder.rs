@@ -42,7 +42,8 @@ use core_graphics::event::{CGEvent, CGEventFlags, CGEventType, EventField};
 use crate::primitives::MouseEventCodes;
 
 use super::input::{
-    all_input_event_types, is_injected_event, mac_keycode_to_vk, spawn_event_tap, InputTap,
+    all_input_event_types, aux_control_key, is_injected_event, mac_keycode_to_vk, spawn_event_tap,
+    InputTap, SYSDEFINED_EVENT_TYPE,
 };
 
 /// Mouse button identity for recorded events (macOS has no separate
@@ -226,6 +227,21 @@ fn convert_event(
     modifiers: &mut ModifierTracker,
 ) -> Option<RecordedInputEvent> {
     let pos = event.location();
+    // Volume/media keys arrive only as aux-control system-defined
+    // events, never keyDown/keyUp — without this arm they silently
+    // never recorded. A mapped button records as its VK (the same
+    // VK playback injects; held-key repeats record as further
+    // downs, like repeated keyDowns); an aux button with no VK
+    // (brightness, eject, …) takes the unmapped-key path so the
+    // just-resumed bookkeeping still clears. Other system-defined
+    // subtypes are not input and record nothing.
+    if etype as u32 == SYSDEFINED_EVENT_TYPE {
+        let aux = aux_control_key(event)?;
+        return Some(match aux.vk {
+            Some(vk) => RecordedInputEvent::Key { vk, down: aux.down },
+            None => RecordedInputEvent::UnmappedKey { key_up: !aux.down },
+        });
+    }
     match etype {
         CGEventType::KeyDown | CGEventType::KeyUp => {
             let key_up = matches!(etype, CGEventType::KeyUp);

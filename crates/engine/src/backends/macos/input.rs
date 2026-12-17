@@ -27,7 +27,7 @@ use core_graphics::event::{
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 
-use crate::backends::macos_pure::MacMoveKind;
+use crate::backends::macos_pure::{parse_aux_control_data1, AuxControlKey, MacMoveKind};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes};
 
 /// Marker written into `kCGEventSourceUserData` on every event we inject.
@@ -212,20 +212,41 @@ pub fn post_key(vk: i32, event_type: KeyboardEventType) -> bool {
     true
 }
 
-/// Windows media/volume VK -> IOKit `NX_KEYTYPE_*` aux-control code
-/// (ev_keymap.h). `None` for VKs with no aux-control equivalent
-/// (VK_MEDIA_STOP, browser/launch keys): those stay unmapped rather
-/// than aliasing a different action.
+/// Windows media/volume VK -> IOKit `NX_KEYTYPE_*` aux-control code.
+/// The table lives in `macos_pure` (with its reverse,
+/// `parse_aux_control_data1`) so both directions are unit-testable
+/// off macOS.
 pub fn vk_to_nx_keytype(vk: i32) -> Option<i64> {
-    Some(match vk {
-        0xAD => 7,  // VK_VOLUME_MUTE -> NX_KEYTYPE_MUTE
-        0xAE => 1,  // VK_VOLUME_DOWN -> NX_KEYTYPE_SOUND_DOWN
-        0xAF => 0,  // VK_VOLUME_UP -> NX_KEYTYPE_SOUND_UP
-        0xB0 => 17, // VK_MEDIA_NEXT_TRACK -> NX_KEYTYPE_NEXT
-        0xB1 => 18, // VK_MEDIA_PREV_TRACK -> NX_KEYTYPE_PREVIOUS
-        0xB3 => 16, // VK_MEDIA_PLAY_PAUSE -> NX_KEYTYPE_PLAY
-        _ => return None,
-    })
+    crate::backends::macos_pure::vk_to_nx_keytype(vk)
+}
+
+/// Raw `CGEventType` value for system-defined events
+/// (`NX_SYSDEFINED`); core-graphics has no variant for it.
+pub const SYSDEFINED_EVENT_TYPE: u32 = 14;
+
+/// `CGEventType` for [`SYSDEFINED_EVENT_TYPE`], for tap masks.
+fn sysdefined_event_type() -> CGEventType {
+    // SAFETY: CGEventType is repr(u32) and 14 is the documented
+    // system-defined type; core-graphics simply has no variant
+    // for it.
+    unsafe { std::mem::transmute::<u32, CGEventType>(SYSDEFINED_EVENT_TYPE) }
+}
+
+/// CGEventField carrying the event subtype (99) and, for
+/// aux-control events, the packed button state in `data1` (149).
+const EVENT_FIELD_SUBTYPE: u32 = 99;
+const EVENT_FIELD_DATA1: u32 = 149;
+/// `NX_SUBTYPE_AUX_CONTROL_BUTTONS`: volume/media/brightness keys.
+const AUX_CONTROL_SUBTYPE: i64 = 8;
+
+/// Decode a system-defined event as an aux-control button
+/// transition. `None` for other system-defined subtypes and for
+/// malformed button states — callers let those pass untouched.
+pub fn aux_control_key(event: &CGEvent) -> Option<AuxControlKey> {
+    if event.get_integer_value_field(EVENT_FIELD_SUBTYPE) != AUX_CONTROL_SUBTYPE {
+        return None;
+    }
+    parse_aux_control_data1(event.get_integer_value_field(EVENT_FIELD_DATA1))
 }
 
 /// Post one NX_SYSDEFINED aux-control event (type 14, subtype 8 =
@@ -247,13 +268,11 @@ fn post_media_key(nx_keytype: i64, event_type: KeyboardEventType) -> bool {
         let Ok(event) = CGEvent::new(source.clone()) else {
             return false;
         };
-        // SAFETY: CGEventType is repr(u32) and 14 is the documented
-        // NX_SYSDEFINED type; core-graphics simply has no variant
-        // for it. set_type forwards the raw value to CGEventSetType.
-        event.set_type(unsafe { std::mem::transmute::<u32, CGEventType>(14) });
-        event.set_integer_value_field(99, 8); // subtype: aux control buttons
+        // set_type forwards the raw value to CGEventSetType.
+        event.set_type(sysdefined_event_type());
+        event.set_integer_value_field(EVENT_FIELD_SUBTYPE, AUX_CONTROL_SUBTYPE);
         let data1 = (nx_keytype << 16) | if down { 0x0A00 } else { 0x0B00 };
-        event.set_integer_value_field(149, data1);
+        event.set_integer_value_field(EVENT_FIELD_DATA1, data1);
         event.set_flags(CGEventFlags::from_bits_truncate(if down {
             0x0A00
         } else {
@@ -552,11 +571,15 @@ pub fn mac_keycode_to_vk(keycode: u16) -> Option<i32> {
 // --------------------------------------------------------- event tap -----
 
 /// All event types the recorder / `watch_any_input` care about.
+/// System-defined events are included for the aux-control buttons
+/// (volume/media keys never arrive as keyDown/keyUp); consumers
+/// filter to that subtype via [`aux_control_key`].
 pub fn all_input_event_types() -> Vec<CGEventType> {
     vec![
         CGEventType::KeyDown,
         CGEventType::KeyUp,
         CGEventType::FlagsChanged,
+        sysdefined_event_type(),
         CGEventType::MouseMoved,
         CGEventType::LeftMouseDown,
         CGEventType::LeftMouseUp,
@@ -699,29 +722,31 @@ where
     finish_tap_setup(rx, handle, cancel)
 }
 
-/// Spawn an ACTIVE `CGEventTap` for global hotkeys — implementation of
-/// `MacHotkeyManager.EnsureTap`. Listens to
-/// `keyDown` only (the specified mask also includes keyUp/flagsChanged but its
-/// `OnEvent` returns the event untouched for anything but keyDown, so a
-/// keyDown-only mask is equivalent). `on_event` returns `true` to
-/// SWALLOW the event — the specified `return IntPtr.Zero` — and `false` to let
-/// it pass through.
+/// Spawn an ACTIVE `CGEventTap` for global hotkeys. Listens to
+/// `keyDown` plus system-defined events: volume/media keys never
+/// arrive as keyDown, only as aux-control system-defined events,
+/// so a keyDown-only mask made a hotkey bound to one silently
+/// never fire. `on_event` receives the event type and returns
+/// `true` to SWALLOW the event and `false` to let it pass through
+/// (unmatched aux-control presses must pass, or the volume/media
+/// action itself would break).
 pub fn spawn_hotkey_tap<F>(on_event: F) -> Result<InputTap, String>
 where
-    F: FnMut(&CGEvent) -> bool + Send + 'static,
+    F: FnMut(CGEventType, &CGEvent) -> bool + Send + 'static,
 {
     let (tx, rx) = mpsc::channel::<CFRunLoop>();
     let on_event = std::sync::Mutex::new(on_event);
     let callback = move |_: CGEventTapProxy, etype: CGEventType, event: &CGEvent| {
-        if etype as u32 != CGEventType::KeyDown as u32 {
+        if etype as u32 != CGEventType::KeyDown as u32 && etype as u32 != SYSDEFINED_EVENT_TYPE {
             return CallbackResult::Keep;
         }
         // Same FFI-boundary guard as `spawn_event_tap`: panic -> let the
-        // event pass through like the specified catch arm.
+        // event pass through.
         let swallow = on_event
             .lock()
             .map(|mut f| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(event))).unwrap_or(false)
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(etype, event)))
+                    .unwrap_or(false)
             })
             .unwrap_or(false);
         if swallow {
@@ -738,7 +763,7 @@ where
         // swallowed like the specified `return IntPtr.Zero`.
         run_event_tap(
             CGEventTapOptions::Default,
-            vec![CGEventType::KeyDown],
+            vec![CGEventType::KeyDown, sysdefined_event_type()],
             callback,
             tx,
             cancel_thread,
