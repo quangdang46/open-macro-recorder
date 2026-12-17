@@ -11,6 +11,18 @@ verified on the target platform.
   settings, platform backends, accessibility, tray, high-contrast
   palettes, UI scaling, and packaging (below).
 - Two more audit slices merged 2026-12-17 (targeted tests green on
+  the merged head, engine Wayland hotkeys 3/0 + ui message-block
+  4/0): Wayland global-hotkey binding now covers the browser/launch,
+  OEM102 and IME keys the X11 table already had (20 VKs whose
+  hotkeys silently failed to register on Wayland; coverage now
+  equal at 151 VKs, fake-portal verified, real compositor check
+  below); and a captioned error box (e.g. a RUN CSHARP failure) in
+  the GUI recorder and launcher now blocks the playback worker
+  until dismissed, matching the runner/headless hosts, instead of
+  letting the macro inject input behind the box and queue one box
+  per REPEAT iteration. Keyboard modifier pairing/round-trip and
+  MESSAGE BOX/IF MESSAGE/COMMENT audited clean in the same slices.
+- Two more audit slices merged 2026-12-17 (targeted tests green on
   the merged head, engine file/window 19/0): DELETE FILE now removes
   dangling and directory symlinks (and other non-directory entries)
   instead of silently keeping them because `is_file()` followed the
