@@ -200,8 +200,9 @@ evidence from the named platform before it is marked done.
   strict exact-rect since 2026-12-16. FIND IMAGE adversarial
   near-match tiling cost is bounded by a multi-probe filter since
   2026-12-16 (match results and scan order unchanged, stop flag
-  polled mid-comparison; test-pending — the `search_bitmap` tests
-  did not run behind the cargo flock queue).
+  polled mid-comparison; `search_bitmap` tests verified 10/0 on
+  2026-12-17, plus find/dead-zone 22/0 — FIND PIXEL/IMAGE
+  audited clean the same day, no bug found).
 - **Menus/popups:** Insert/IF submenu panels clamp and scroll inside
   the window, re-hovering the open menu title no longer collapses
   its submenu, and disabled context-menu rows cannot open submenus
@@ -408,7 +409,15 @@ evidence from the named platform before it is marked done.
   arguments never resolved a handler, and `$VAR`/`%VAR%` in a URL
   query was expanded; all three now match the other platforms
   (targeted tests 23/0). Clipboard commands audited clean the
-  same day (engine clipboard tests 49/0+1 ignored).
+  same day (engine clipboard tests 49/0+1 ignored). IF FILE
+  EXISTS wildcards use Win32/DOS semantics since 2026-12-17
+  (`*.` matches extensionless files, `?` collapses before the
+  dot/end; the 8.3 extension anomaly is deliberately not
+  emulated and directory-part wildcards still error to ELSE;
+  commands_if 22/0 on the merged head), and the IF WINDOW
+  EXISTS dialog Test button routes through checked evaluation
+  so a window-enumeration failure shows the could-not-test
+  error instead of unwinding through the UI callback.
 
 ## Hard platform limits (documented, not bugs)
 
