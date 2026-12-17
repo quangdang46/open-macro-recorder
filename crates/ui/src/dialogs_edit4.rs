@@ -90,8 +90,9 @@ use slint::ComponentHandle;
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
     arm_prevent_form_close, multiline_text, notify_reject_focus,
-    reject_escaped_field_unrepresentable, reject_field_separator,
-    reject_last_field_separator, single_line_text, DialogOutcome, DialogReject, EditDialogHooks,
+    reject_escaped_field_unrepresentable, reject_escaped_last_field_unrepresentable,
+    reject_field_separator, reject_last_field_separator, reject_rejoined_last_field_separator,
+    single_line_text, DialogOutcome, DialogReject, EditDialogHooks,
     FocusField, NotifyRequest,
 };
 use crate::dialogs_edit2::{
@@ -399,7 +400,9 @@ impl CSharpDraft {
             });
         }
         let csharp_code = multiline_text(self.code.trim());
-        reject_last_field_separator(&csharp_code)?;
+        // The code is the only field and the loader re-joins the
+        // tail, so a spaced ternary colon round-trips.
+        reject_rejoined_last_field_separator(&csharp_code)?;
         // The code field escapes only line breaks, so a literal
         // "{#crlf#}" in the source (e.g. in a string) would read
         // back as a line break on save/reload.
@@ -768,7 +771,7 @@ impl IfMessageDraft {
             });
         }
         let message_text = multiline_text(text);
-        reject_escaped_field_unrepresentable(&message_text)?;
+        reject_escaped_last_field_unrepresentable(&message_text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfMessage(IfMessageDialogFields {
             message_text,
         }));
@@ -920,7 +923,7 @@ impl MessageBoxDraft {
             });
         }
         let message_text = multiline_text(text);
-        reject_escaped_field_unrepresentable(&message_text)?;
+        reject_escaped_last_field_unrepresentable(&message_text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::MessageBox(MessageBoxDialogFields {
             message_text,
         }));
@@ -3057,19 +3060,19 @@ mod tests {
         };
         draft.commit(&cmd).unwrap();
 
-        // RUN CSHARP code is raw apart from {#crlf#}: a ternary
-        // with spaced colon would truncate the code on reload.
+        // RUN CSHARP code is raw apart from {#crlf#}, but it is
+        // the only field and the loader re-joins the tail, so a
+        // ternary with spaced colon round-trips and is accepted.
         let cmd = shared(RunCSharpCommand {
             csharp_code: "class Program { static void Main() {} }".into(),
         });
         let draft = CSharpDraft {
             code: "class Program { static void Main() { var x = true ? 1 : 2; } }".into(),
         };
-        assert!(draft.commit(&cmd).is_err());
-        let draft = CSharpDraft {
-            code: "class Program { static void Main() { var x = true ? 1:2; } }".into(),
-        };
         draft.commit(&cmd).unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
         // A literal "{#crlf#}" in the source would read back as a
         // line break, since that spelling stores the code's own
         // line breaks.
@@ -3452,14 +3455,16 @@ mod tests {
 
     #[test]
     fn escaped_fields_reject_unrepresentable_spellings() {
-        // MESSAGE BOX / IF MESSAGE (escaped last fields) and
-        // IF CLIPBOARD (escaped middle field) share TYPE TEXT's
-        // unrepresentable shapes: trailing " :" (stripped in a last
-        // field, field-shifting in a middle one), literal " :: "
-        // and "{#crlf#}" (unescaped to " : " / a line break), and
-        // the overlapping " : : " (its escape leaves a residual
-        // separator that re-splits, truncating/shifting).
-        for bad in ["foo :", ":", "a :: b", "a : : b", "x{#crlf#}y"] {
+        // MESSAGE BOX / IF MESSAGE (escaped last fields, loader
+        // re-joins the tail) and IF CLIPBOARD (escaped middle
+        // field) share most unrepresentable shapes: trailing " :"
+        // (stripped in a last field, field-shifting in a middle
+        // one) and literal " :: " / "{#crlf#}" (unescaped to
+        // " : " / a line break). The overlapping " : : " differs:
+        // representable in a re-joined last field, but in
+        // IF CLIPBOARD's middle field its escape leaves a residual
+        // separator that re-splits and shifts the flag fields.
+        for bad in ["foo :", ":", "a :: b", "x{#crlf#}y"] {
             let mb = shared(MessageBoxCommand {
                 message_text: "orig".into(),
             });
@@ -3520,7 +3525,7 @@ mod tests {
         // IF MESSAGE trim (so "foo : " stores the rejected
         // "foo :"); IF CLIPBOARD stores verbatim, trailing space
         // included.
-        for ok in ["a : b", "a : :: b", "a ::", ":: b"] {
+        for ok in ["a : b", "a : : b", "a : :: b", "a ::", ":: b"] {
             let mb = shared(MessageBoxCommand {
                 message_text: String::new(),
             });
@@ -3564,6 +3569,16 @@ mod tests {
                 EditDialogFields::IfClip(ref f) if f.compared_text == ok
             ));
         }
+        // ...but the overlapping separator stays unrepresentable
+        // in this middle field.
+        assert!(matches!(
+            IfClipDraft {
+                clipboard_text: "a : : b".into(),
+                ..Default::default()
+            }
+            .commit(&ic),
+            Err(DialogReject::Message(_))
+        ));
     }
 
     #[test]

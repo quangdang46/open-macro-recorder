@@ -1112,9 +1112,17 @@ impl CommandParser for MiscCommandParser {
             return Err("unexpected match shape".to_string());
         };
         Ok(match keyword {
-            "MESSAGE BOX" => mcr::shared_command(MessageBoxCommand {
-                message_text: crate::unescape_text(field(&fields, 1)?),
-            }),
+            // Single-text-field: re-join the tail (like TYPE TEXT)
+            // so authored text containing the raw " : " separator
+            // is shown in full instead of truncating at
+            // `fields[1]`; the escaped canonical form is a single
+            // field and parses exactly as before.
+            "MESSAGE BOX" => {
+                field(&fields, 1)?;
+                mcr::shared_command(MessageBoxCommand {
+                    message_text: crate::unescape_text(&fields[1..].join(" : ")),
+                })
+            }
             "OPEN WEBSITE" => mcr::shared_command(UrlCommand {
                 url: field(&fields, 1)?.to_string(),
             }),
@@ -1200,9 +1208,15 @@ impl CommandParser for MiscCommandParser {
                 mcr::shared_command(c)
             }
             // Only {#crlf#} is unescaped — " :: " survives literally.
-            "RUN CSHARP" => mcr::shared_command(RunCSharpCommand {
-                csharp_code: mcr::unescape_csharp(field(&fields, 1)?),
-            }),
+            // The code is the only field, so re-join the tail: a
+            // spaced ternary colon ("ok ? 1 : 2") in authored code
+            // was silently cut at the first separator on load.
+            "RUN CSHARP" => {
+                field(&fields, 1)?;
+                mcr::shared_command(RunCSharpCommand {
+                    csharp_code: mcr::unescape_csharp(&fields[1..].join(" : ")),
+                })
+            }
             _ => return Err(format!("no parser for `{keyword}`")),
         })
     }
@@ -2349,10 +2363,11 @@ mod tests {
             parse_to_line("RUN CSHARP : line1{#crlf#}line2 :: kept"),
             Some("RUN CSHARP : line1{#crlf#}line2 :: kept".to_string())
         );
-        // Code containing an unescaped " : " is truncated at it (array[1]).
+        // Code containing an unescaped " : " re-joins the tail
+        // instead of truncating at it (the code is the only field).
         assert_eq!(
             parse_to_line("RUN CSHARP : a : b"),
-            Some("RUN CSHARP : a".to_string())
+            Some("RUN CSHARP : a : b".to_string())
         );
         // Not our keyword -> None.
         assert!(parse_to_line("DELAY : 5").is_none());

@@ -255,8 +255,10 @@ pub(crate) fn single_line_text(text: &str) -> String {
 /// The loader splits command lines on `" : "`. Escaped text fields
 /// (TYPE TEXT, MESSAGE BOX, captions, SET CLIPBOARD text) write
 /// `" :: "` and unescape on load, but the raw fields — file paths,
-/// GOTO/LABEL names, TYPE DATE format, RUN CSHARP code, URL, RAS
-/// name, REPEAT/SET CLIPBOARD prompt text, OPEN FILE arguments —
+/// GOTO/LABEL names, URL, RAS name, REPEAT prompt text, OPEN FILE
+/// arguments (the raw text fields whose loader re-joins the tail —
+/// TYPE DATE/ENVIRONMENT, SET CLIPBOARD prompt, RUN CSHARP code —
+/// use [`reject_rejoined_last_field_separator`] instead) —
 /// store `" :: "` literally (pinned by the raw-field fixtures), so
 /// there is no escape to write: a stored `" : "` re-splits on
 /// save/reload, truncating the value and shifting every field after
@@ -298,9 +300,27 @@ pub(crate) fn reject_last_field_separator(stored: &str) -> Result<(), DialogReje
     reject_field_separator(stored)
 }
 
-/// Reject text an ESCAPED `.mcr` field (TYPE TEXT, MESSAGE BOX,
-/// IF MESSAGE — last fields; IF CLIPBOARD, SET CLIPBOARD — middle
-/// fields) cannot represent, even though the escape chain handles
+/// [`reject_last_field_separator`] for a raw LAST field whose loader
+/// re-joins the split tail (SET CLIPBOARD prompt text, TYPE DATE
+/// format, TYPE ENVIRONMENT name, RUN CSHARP code): an interior
+/// " : " is representable there and round-trips verbatim, so only
+/// the shapes the loader's trailing-" :" strip still eats are
+/// refused — a trailing " :" (reloads without it) and a lone ":"
+/// (the whole row vanishes).
+pub(crate) fn reject_rejoined_last_field_separator(stored: &str) -> Result<(), DialogReject> {
+    if stored == ":" || stored.ends_with(" :") {
+        return Err(DialogReject::Message(
+            "This text cannot end with \" :\" — the macro file format would cut it off when the macro is saved and reloaded. Please change it (for example, add a trailing space).",
+        ));
+    }
+    Ok(())
+}
+
+/// Reject text an ESCAPED `.mcr` MIDDLE field (IF CLIPBOARD,
+/// SET CLIPBOARD text; the escaped last fields TYPE TEXT,
+/// MESSAGE BOX and IF MESSAGE use
+/// [`reject_escaped_last_field_unrepresentable`]) cannot
+/// represent, even though the escape chain handles
 /// the common cases (`" : "` writes as `" :: "`, a line break as
 /// `"{#crlf#}"`).
 ///
@@ -360,6 +380,51 @@ pub(crate) fn reject_escaped_field_unrepresentable(stored: &str) -> Result<(), D
     } else {
         Err(DialogReject::Message(
             "This text cannot contain \" :: \" or \" : : \" — the macro file format uses \" :: \" to store \" : \", so those spellings would change or be cut off when the macro is saved and reloaded. Please remove one of the colons or the surrounding spaces.",
+        ))
+    }
+}
+
+/// [`reject_escaped_field_unrepresentable`] for an escaped LAST
+/// field whose loader re-joins the split tail before unescaping
+/// (TYPE TEXT, MESSAGE BOX, IF MESSAGE). The re-join makes the
+/// overlapping " : : " representable — it writes "a :: : b", splits
+/// to ["a ::", "b"], and re-joins + unescapes back to "a : : b" —
+/// so the round trip is simulated exactly as the loader performs
+/// it (trailing-" :" strip, split, tail re-join, unescape) instead
+/// of against a sentinel tail. A literal " :: " or "{#crlf#}" and
+/// a trailing " :" still corrupt and are refused; a value loaded
+/// from disk always passes.
+pub(crate) fn reject_escaped_last_field_unrepresentable(
+    stored: &str,
+) -> Result<(), DialogReject> {
+    if stored == ":" || stored.ends_with(" :") {
+        return Err(DialogReject::Message(
+            "This text cannot end with \" :\" — the macro file format would cut it off when the macro is saved and reloaded. Please change it (for example, add a trailing space).",
+        ));
+    }
+    if stored.contains("{#crlf#}") {
+        return Err(DialogReject::Message(
+            "This text cannot contain \"{#crlf#}\" — the macro file format uses that spelling to store a line break, so it would change when the macro is saved and reloaded. Please change it.",
+        ));
+    }
+    let escaped = stored
+        .replace('\n', "{#crlf#}")
+        .replace('\r', "")
+        .replace(" : ", " :: ");
+    let line = format!("TEXT : {escaped}");
+    let stripped = line.strip_suffix(" :").unwrap_or(&line);
+    let fields: Vec<&str> = stripped.split(" : ").collect();
+    let round_trips = fields.len() > 1
+        && fields[1..]
+            .join(" : ")
+            .replace("{#crlf#}", "\r\n")
+            .replace(" :: ", " : ")
+            == stored;
+    if round_trips {
+        Ok(())
+    } else {
+        Err(DialogReject::Message(
+            "This text cannot contain \" :: \" — the macro file format uses \" :: \" to store \" : \", so that spelling would change when the macro is saved and reloaded. Please remove one of the colons or the surrounding spaces.",
         ))
     }
 }
