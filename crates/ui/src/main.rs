@@ -554,25 +554,19 @@ fn main_inner() -> ExitCode {
     // instance, not to a terminal-launched copy).
     ui::open_documents::install_open_documents_handler();
 
-    // GUI-only setup, after the headless `--play` return above.
-    // Snapshot the OS dark-mode flag before `force_light_appearance`
-    // pins the app to Aqua — the custom caption chrome follows the
-    // system appearance (dark titlebar under macOS dark mode).
-    ui::strips::init_chrome_dark();
-
-    // "Segoe UI" is not a macOS face; register any copies found on disk
-    // (Wine prefixes etc.) so the toolbar RECORD/PLAY labels match the
-    // Windows build instead of falling back to an arbitrary font.
-    openrecorder_ui::fonts::register_segoe_ui();
-    // Dialogs + command list request "Microsoft Sans Serif"; present the
-    // Wine/Tahoma substitute under that family so text tracks the reference.
-    openrecorder_ui::fonts::register_ms_sans_serif();
-
-    let settings = eng::load_settings();
-    // Whole-window accessibility scale: must be exported before the
-    // first window is created (see `ui_scale`); 100% is a no-op.
-    ui::ui_scale::apply_ui_scale(&settings);
-    let launch = app::cli::ui_launch(&cli, &settings);
+    // The rest of the GUI-only setup (chrome-theme probe, font
+    // registration, settings load) deliberately runs AFTER the
+    // single-instance check below: a second instance only forwards
+    // its file/flags to the running one and exits, and none of that
+    // setup is needed to forward. Running it here would make every
+    // forwarded launch walk the system font trees and initialise
+    // the Slint platform backend (panicking with no display, before
+    // the forward could happen), spawn the Linux portal watcher
+    // thread, sweep the config dir, and — on Windows, when the
+    // settings store is missing or unusable — import the legacy
+    // registry values and write the store back under the running
+    // instance. The forward request is built from the CLI alone;
+    // the instance lock itself only needs the config dir path.
 
     // `Program.Main`: named mutex -> SingleInstanceGuard. A second
     // instance forwards the file/flags (`LastOpenFile` + `WM_SHOWME`
@@ -640,6 +634,28 @@ fn main_inner() -> ExitCode {
     request_macos_permissions();
     // Held for the process lifetime — dropping releases the lock.
     let _guard = guard;
+
+    // GUI-only setup for the instance that will run the UI, deferred
+    // past the forward decision above (see the note there) but still
+    // before any window exists.
+    // Snapshot the OS dark-mode flag before `force_light_appearance`
+    // pins the app to Aqua — the custom caption chrome follows the
+    // system appearance (dark titlebar under macOS dark mode).
+    ui::strips::init_chrome_dark();
+
+    // "Segoe UI" is not a macOS face; register any copies found on disk
+    // (Wine prefixes etc.) so the toolbar RECORD/PLAY labels match the
+    // Windows build instead of falling back to an arbitrary font.
+    openrecorder_ui::fonts::register_segoe_ui();
+    // Dialogs + command list request "Microsoft Sans Serif"; present the
+    // Wine/Tahoma substitute under that family so text tracks the reference.
+    openrecorder_ui::fonts::register_ms_sans_serif();
+
+    let settings = eng::load_settings();
+    // Whole-window accessibility scale: must be exported before the
+    // first window is created (see `ui_scale`); 100% is a no-op.
+    ui::ui_scale::apply_ui_scale(&settings);
+    let launch = app::cli::ui_launch(&cli, &settings);
 
     // the specification — `FileAssociate.CreateAssociation(".mcr", ...)` on
     // every first-instance start. Windows writes the HKCU keys, Linux
@@ -3416,6 +3432,51 @@ mod tests {
             prompt < run,
             "first instance must still prompt before the UI runs"
         );
+    }
+
+    #[test]
+    fn gui_setup_loads_run_after_single_instance_forward() {
+        // A second GUI instance only forwards its file/flags to the
+        // running instance and exits, so nothing it does not need for
+        // the forward may run before the acquire/forward decision:
+        // font registration walks the system font trees and
+        // initialises the Slint platform backend (which panics with
+        // no display, so a headless second launch would die before
+        // forwarding), the chrome-theme probe spawns a portal
+        // watcher thread on Linux, and loading settings sweeps the
+        // config dir and — on Windows, when the JSON store is
+        // missing or unusable — imports the legacy registry values
+        // and writes the store back, which can clobber a save the
+        // running instance just made. All of it is only needed by a
+        // process that will run the UI, and still has to land before
+        // the UI runs (fonts/scale before the first window).
+        let src = include_str!("main.rs");
+        let acquire = src
+            .find("SingleInstanceGuard::try_acquire(")
+            .expect("single-instance acquire call site");
+        let run = src
+            .find("run_ui(launch, pending)")
+            .expect("run_ui call site");
+        for (what, needle) in [
+            ("chrome-theme probe", "init_chrome_dark();"),
+            ("Segoe UI font registration", "register_segoe_ui();"),
+            (
+                "MS Sans Serif font registration",
+                "register_ms_sans_serif();",
+            ),
+            ("settings load", "eng::load_settings()"),
+            ("UI scale export", "apply_ui_scale(&settings)"),
+        ] {
+            let at = src
+                .find(needle)
+                .unwrap_or_else(|| panic!("{what} call site"));
+            assert!(
+                at > acquire,
+                "{what} must run after the single-instance forward \
+                 decision, not before it"
+            );
+            assert!(at < run, "{what} must still run before the UI runs");
+        }
     }
 
     #[test]
