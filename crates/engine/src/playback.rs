@@ -182,6 +182,57 @@ struct PlaybackProxy<'a> {
     shared: &'a Arc<Shared>,
 }
 
+impl PlaybackProxy<'_> {
+    /// `PausePlayWaitForUser` bracket after the waiting claim:
+    /// unregister the playback chords, stop pause-on-mouse, run
+    /// the host callback and emit the waiting status.
+    fn pause_play_wait_for_user_bracket(&mut self) {
+        // `PlaybackForm.PausePlayWaitForUser` unregisters `_hkAbort`
+        // then `_hkPause`, each guarded by its `Registered` flag, BEFORE
+        // `WaitForUser(true)` — an unregistered (lost-race/empty) chord
+        // must not touch the OS binding. These are the SAME chord slots
+        // `register_playback_hotkeys`/`unregister_playback_hotkeys`
+        // mutate under `hotkey_ops` — take it here too or a WAIT FOR
+        // USER unregister can interleave with a rearm.
+        {
+            let _ops = self
+                .shared
+                .hotkey_ops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for slot in [self.abort_chord, self.pause_chord] {
+                let chord = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some((vk, mods)) = chord {
+                    self.platform.unregister_hotkey(vk, mods);
+                }
+            }
+        }
+        // `PausePlayWaitForUser` also uninstalls the PauseOnMouse hook
+        // unconditionally — doing it engine-side keeps headless/compiled
+        // hosts (which never install a UI-side poller) from pausing
+        // mid-wait on stray mouse moves.
+        self.shared.stop_mouse_pause_polling();
+        // The waiting shadow (C#'s disabled `tbtnPlayPause`) was
+        // armed by the claim before this bracket, so `pause()`
+        // already drops requests like clicks on the disabled
+        // button (the runner strip's button stays clickable).
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pause_play_wait_for_user();
+        // `PlaybackForm.PausePlayWaitForUser` sets
+        // `StatusText = "Waiting for user..."` inside the same Invoke
+        //. UI hosts set that text through their
+        // `pause_play_wait_for_user` callback; headless hosts (compiled
+        // runner strip, `--play`) have no such channel, so emit the
+        // `StatusChanged` event engine-side — idempotent for the UI,
+        // which applies the same literal.
+        self.shared.emit(PlaybackEvent::StatusChanged(
+            "Waiting for user...".to_string(),
+        ));
+    }
+}
+
 impl PlaybackHost for PlaybackProxy<'_> {
     fn is_stopped(&self) -> bool {
         self.inner
@@ -245,50 +296,38 @@ impl PlaybackHost for PlaybackProxy<'_> {
         self.engine_stopped.store(true, Ordering::SeqCst);
     }
     fn pause_play_wait_for_user(&mut self) {
-        // `PlaybackForm.PausePlayWaitForUser` unregisters `_hkAbort`
-        // then `_hkPause`, each guarded by its `Registered` flag, BEFORE
-        // `WaitForUser(true)` — an unregistered (lost-race/empty) chord
-        // must not touch the OS binding. These are the SAME chord slots
-        // `register_playback_hotkeys`/`unregister_playback_hotkeys`
-        // mutate under `hotkey_ops` — take it here too or a WAIT FOR
-        // USER unregister can interleave with a rearm.
+        // Unconditional claim for direct callers; the WAIT FOR USER
+        // command goes through `try_pause_play_wait_for_user` so a
+        // pause that landed first freezes it before arming.
         {
-            let _ops = self
+            let _gate = self
                 .shared
-                .hotkey_ops
+                .pause_gate
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for slot in [self.abort_chord, self.pause_chord] {
-                let chord = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-                if let Some((vk, mods)) = chord {
-                    self.platform.unregister_hotkey(vk, mods);
-                }
-            }
+            self.shared.waiting_for_user.store(true, Ordering::SeqCst);
         }
-        // `PausePlayWaitForUser` also uninstalls the PauseOnMouse hook
-        // unconditionally — doing it engine-side keeps headless/compiled
-        // hosts (which never install a UI-side poller) from pausing
-        // mid-wait on stray mouse moves.
-        self.shared.stop_mouse_pause_polling();
-        // C# disables `tbtnPlayPause` for the whole wait — arm the
-        // engine-side shadow so `pause()` drops requests like clicks on
-        // the disabled button (the runner strip's button stays
-        // clickable; the playback chords are already unregistered).
-        self.shared.waiting_for_user.store(true, Ordering::SeqCst);
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pause_play_wait_for_user();
-        // `PlaybackForm.PausePlayWaitForUser` sets
-        // `StatusText = "Waiting for user..."` inside the same Invoke
-        //. UI hosts set that text through their
-        // `pause_play_wait_for_user` callback; headless hosts (compiled
-        // runner strip, `--play`) have no such channel, so emit the
-        // `StatusChanged` event engine-side — idempotent for the UI,
-        // which applies the same literal.
-        self.shared.emit(PlaybackEvent::StatusChanged(
-            "Waiting for user...".to_string(),
-        ));
+        self.pause_play_wait_for_user_bracket();
+    }
+    fn try_pause_play_wait_for_user(&mut self) -> bool {
+        // Claim atomically against `pause()` (same gate): if a
+        // pause already landed, arm nothing and let the command
+        // freeze + retry; once claimed, `pause()` drops requests
+        // for the whole bracket + wait, including the chord
+        // unregisters and mouse-poll stop below.
+        {
+            let _gate = self
+                .shared
+                .pause_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.shared.is_paused.load(Ordering::SeqCst) {
+                return false;
+            }
+            self.shared.waiting_for_user.store(true, Ordering::SeqCst);
+        }
+        self.pause_play_wait_for_user_bracket();
+        true
     }
     fn resume_play_wait_for_user(&mut self) {
         // `WaitForUserCommand.ProcessCommand` tail order:
@@ -489,6 +528,15 @@ struct Shared {
     /// button; the strip still shows "Waiting for user..." via the
     /// `StatusChanged` event emitted alongside.
     waiting_for_user: AtomicBool,
+    /// Serializes `pause()`'s waiting-check + `is_paused` set
+    /// against the WAIT FOR USER claim (`waiting_for_user` set
+    /// after an `is_paused` check). Without it a pause landing
+    /// between the command's entry freeze check and the waiting
+    /// flag going up set `is_paused` underneath the armed wait —
+    /// the timeout ran behind the "Paused" status and the resume
+    /// click was consumed as the any-input signal. Held only for
+    /// the flag transitions, never across host calls or emits.
+    pause_gate: Mutex<()>,
     finished: AtomicBool,
     /// Thread currently delivering `Finished` inside `finish_tail`,
     /// if any. A `start()` issued from a Finished handler (the
@@ -1038,27 +1086,38 @@ impl Shared {
         // compiled-runner strip, whose button stays enabled; without the
         // guard a click mid-wait flips the status to "Paused..." where
         // the specified behaviour ignores it.
-        if self.waiting_for_user.load(Ordering::SeqCst) {
-            return;
-        }
-        // A stale pause landing after stop/finish (a queued
-        // PauseOnMouse event racing the run's end, a late strip/host
-        // callback) must not resurrect the run as "Paused.": the
-        // status emit flips the finished strip back to paused/resume
-        // and the unconditional `block_input(false)` below could
-        // release a block a concurrent engine instance just took.
-        // Duplicate pauses are dropped the same way — one Paused
-        // status per pause, not one per stray mouse burst. The
-        // swap-then-check order keeps the final flag truthful when
-        // stop/finish interleaves: they clear `is_paused`, and a
-        // pause that observes their `is_stopped`/`finished` rolls
-        // its own set back instead of emitting.
-        if self.is_paused.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        if self.is_stopped.load(Ordering::SeqCst) || self.finished.load(Ordering::SeqCst) {
-            self.is_paused.store(false, Ordering::SeqCst);
-            return;
+        // The waiting check and the `is_paused` set run under
+        // `pause_gate`, serialized against the WAIT FOR USER claim:
+        // a pause either lands before the claim (the claim then
+        // fails and the command freezes before arming) or after it
+        // (dropped here). Without the gate, a pause whose waiting
+        // check ran just before the claim set `is_paused`
+        // underneath the armed wait. The gate is dropped before
+        // the host call / status emit below.
+        {
+            let _gate = self.pause_gate.lock().unwrap_or_else(|e| e.into_inner());
+            if self.waiting_for_user.load(Ordering::SeqCst) {
+                return;
+            }
+            // A stale pause landing after stop/finish (a queued
+            // PauseOnMouse event racing the run's end, a late strip/host
+            // callback) must not resurrect the run as "Paused.": the
+            // status emit flips the finished strip back to paused/resume
+            // and the unconditional `block_input(false)` below could
+            // release a block a concurrent engine instance just took.
+            // Duplicate pauses are dropped the same way — one Paused
+            // status per pause, not one per stray mouse burst. The
+            // swap-then-check order keeps the final flag truthful when
+            // stop/finish interleaves: they clear `is_paused`, and a
+            // pause that observes their `is_stopped`/`finished` rolls
+            // its own set back instead of emitting.
+            if self.is_paused.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            if self.is_stopped.load(Ordering::SeqCst) || self.finished.load(Ordering::SeqCst) {
+                self.is_paused.store(false, Ordering::SeqCst);
+                return;
+            }
         }
         // Specified PausePlayback releases the input block while paused —
         // `BlockInput(false)` unconditionally, like `StopPlayback`.
@@ -2320,6 +2379,7 @@ impl PlaybackEngine {
             is_stopped: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
             waiting_for_user: AtomicBool::new(false),
+            pause_gate: Mutex::new(()),
             finished: AtomicBool::new(false),
             finished_emit_thread: Mutex::new(None),
             pending_restart: AtomicBool::new(false),
@@ -2627,6 +2687,15 @@ mod tests {
         /// call — lets a test land a hotkey press inside `start()`'s
         /// register→spawn window deterministically.
         ui_hook: Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
+        /// One-shot hook run at the end of the next `unregister_hotkey`
+        /// call — lets a test land a pause inside WAIT FOR USER's
+        /// arming bracket deterministically.
+        unregister_hook: Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
+        /// One-shot hook run inside the next `tick_count` call — the
+        /// WAIT FOR USER deadline anchor is the first tick of a run
+        /// whose first command is the wait, so this lands a pause
+        /// between the entry freeze check and the wait claim.
+        tick_hook: Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
     }
 
     impl TestHost {
@@ -2649,6 +2718,8 @@ mod tests {
                 mouse_watches: Arc::new(Mutex::new(Vec::new())),
                 messages: Arc::new(Mutex::new(Vec::new())),
                 ui_hook: Arc::new(Mutex::new(None)),
+                unregister_hook: Arc::new(Mutex::new(None)),
+                tick_hook: Arc::new(Mutex::new(None)),
             }
         }
 
@@ -2767,6 +2838,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .retain(|(k, m, _)| !(*k == vk && *m == mods));
+            let hook = self.unregister_hook.lock().unwrap().take();
+            if let Some(mut hook) = hook {
+                hook();
+            }
         }
         fn unregister_hotkeys(&self) {
             self.hotkey_epoch.fetch_add(1, Ordering::SeqCst);
@@ -2810,6 +2885,10 @@ mod tests {
             *self.clipboard.lock().unwrap() = Some(text.to_string());
         }
         fn tick_count(&self) -> i64 {
+            let hook = self.tick_hook.lock().unwrap().take();
+            if let Some(mut hook) = hook {
+                hook();
+            }
             self.tick.load(Ordering::SeqCst)
         }
         fn time_begin_period(&self, ms: u32) {
@@ -4240,6 +4319,152 @@ mod tests {
                 .any(|t| t.starts_with("Playing...")),
             "expected play-status restore after the wait, got {statuses:?}"
         );
+        assert!(
+            !statuses.iter().any(|t| t.starts_with("Paused")),
+            "dropped pause must not emit a Paused status, got {statuses:?}"
+        );
+    }
+
+    /// A pause landing after the WAIT FOR USER entry freeze check
+    /// but before the wait is claimed (the deadline-anchor tick is
+    /// that exact window) is a pause BEFORE the wait: it must freeze
+    /// before the watch/chords arm, like a pause already set at
+    /// entry — not set `is_paused` underneath an armed wait, where
+    /// the timeout would run behind the "Paused" status and the
+    /// resume click would be consumed as the any-input signal.
+    #[test]
+    fn wait_for_user_pause_landing_before_claim_freezes_before_arming() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(
+            s,
+            vec![sc(WaitForUserCommand {
+                wait_for_anything: true,
+                key: 88,
+                modifiers: HotkeyModifiers::ALT | HotkeyModifiers::CONTROL,
+                pause_in_milliseconds: 0,
+            })],
+        );
+        let engine2 = PlaybackEngine {
+            shared: Arc::clone(&f.engine.shared),
+        };
+        *f.host.tick_hook.lock().unwrap() = Some(Box::new(move || {
+            engine2.pause();
+        }));
+        f.engine.start();
+        assert!(wait_for(|| f.engine.is_paused(), 3000), "pause landed");
+        // Give a buggy arming path ample time to register the watch
+        // underneath the pause; a correct one stays frozen.
+        std::thread::sleep(Duration::from_millis(250));
+        let armed_while_paused = f.host.has_call("watch_any_input");
+        let waiting_while_paused = f.engine.waiting_for_user();
+        // Resume: the freeze lifts, the wait claims and arms, then
+        // user input releases it.
+        f.engine.resume();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if f.host.fire_watch() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let finished = wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 5000);
+        if !finished {
+            f.engine.stop();
+            let _ = wait_for(|| !f.engine.worker_alive(), 5000);
+        }
+        assert!(finished, "wait completes after resume + input");
+        assert!(
+            !armed_while_paused,
+            "watch armed while playback was paused before the wait"
+        );
+        assert!(
+            !waiting_while_paused,
+            "wait claimed while playback was paused before the wait"
+        );
+        let statuses: Vec<String> = f
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                PlaybackEvent::StatusChanged(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        let paused_pos = statuses
+            .iter()
+            .position(|t| t.starts_with("Paused"))
+            .unwrap_or_else(|| panic!("missing Paused status in {statuses:?}"));
+        let waiting_pos = statuses
+            .iter()
+            .position(|t| t == "Waiting for user...")
+            .unwrap_or_else(|| panic!("missing Waiting status in {statuses:?}"));
+        assert!(
+            paused_pos < waiting_pos,
+            "pause must freeze before the wait claims: {statuses:?}"
+        );
+    }
+
+    /// A pause landing inside the arming bracket itself (the first
+    /// playback-chord unregister of `PausePlayWaitForUser`) is a
+    /// pause DURING the wait: the pause button is disabled for the
+    /// whole wait, so it must be dropped — it must not set
+    /// `is_paused` underneath the armed watch.
+    #[test]
+    fn wait_for_user_pause_landing_during_arming_is_dropped() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(
+            s,
+            vec![sc(WaitForUserCommand {
+                wait_for_anything: true,
+                key: 88,
+                modifiers: HotkeyModifiers::ALT | HotkeyModifiers::CONTROL,
+                pause_in_milliseconds: 0,
+            })],
+        );
+        let engine2 = PlaybackEngine {
+            shared: Arc::clone(&f.engine.shared),
+        };
+        *f.host.unregister_hook.lock().unwrap() = Some(Box::new(move || {
+            engine2.pause();
+        }));
+        f.engine.start();
+        assert!(
+            wait_for(|| f.host.has_call("watch_any_input"), 3000),
+            "wait armed"
+        );
+        let paused_at_arm = f.engine.is_paused();
+        let waiting_at_arm = f.engine.waiting_for_user();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if f.host.fire_watch() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let finished = wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 5000);
+        if !finished {
+            f.engine.stop();
+            let _ = wait_for(|| !f.engine.worker_alive(), 5000);
+        }
+        assert!(finished, "wait completes on user input");
+        assert!(
+            !paused_at_arm,
+            "pause during WAIT FOR USER arming must be dropped"
+        );
+        assert!(waiting_at_arm, "wait claimed before arming");
+        let statuses: Vec<String> = f
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                PlaybackEvent::StatusChanged(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
         assert!(
             !statuses.iter().any(|t| t.starts_with("Paused")),
             "dropped pause must not emit a Paused status, got {statuses:?}"

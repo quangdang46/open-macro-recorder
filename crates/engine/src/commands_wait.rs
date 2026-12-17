@@ -325,16 +325,30 @@ impl MacroCommand for WaitForUserCommand {
         // "Paused" status and the click that resumes playback is
         // itself consumed as the any-input resume signal. Stop
         // breaks the freeze and the tail below still runs once.
-        while ctx.playback.is_paused() && !ctx.playback.is_stopped() {
-            ctx.pause(50, 0);
-        }
-        // Anchor the deadline at command entry (after the entry
-        // freeze): arming the watch/chords can block for seconds
-        // on a first-use event-tap spawn, and that setup time is
-        // part of the wait the user asked for — anchoring after
-        // registration made a short timeout last setup + timeout.
-        let start = ctx.host.tick_count();
-        ctx.playback.pause_play_wait_for_user();
+        // The freeze check alone leaves a race: a pause landing
+        // between it and the wait claim (strip click /
+        // pause-on-mouse in that window) set `is_paused` underneath
+        // the armed wait, because `pause()` only drops requests
+        // once the waiting flag is up. The claim is atomic against
+        // `pause()`: either the pause lands first and the claim
+        // fails — freeze and retry, still before arming — or the
+        // claim lands first and the pause is dropped like a click
+        // on the disabled button. Each retry re-anchors the
+        // deadline, so frozen time never counts toward the timeout.
+        let start = loop {
+            while ctx.playback.is_paused() && !ctx.playback.is_stopped() {
+                ctx.pause(50, 0);
+            }
+            // Anchor the deadline at command entry (after the entry
+            // freeze): arming the watch/chords can block for seconds
+            // on a first-use event-tap spawn, and that setup time is
+            // part of the wait the user asked for — anchoring after
+            // registration made a short timeout last setup + timeout.
+            let start = ctx.host.tick_count();
+            if ctx.playback.try_pause_play_wait_for_user() {
+                break start;
+            }
+        };
         // Drop stale deferred unregisters from a panicked previous wait
         // on this worker thread — they must not fire under a new owner.
         crate::command::clear_wait_user_pending_unregisters();

@@ -506,6 +506,19 @@ pub trait PlaybackHost: Send {
     fn resume_playback(&mut self);
     fn stop_playback(&mut self);
     fn pause_play_wait_for_user(&mut self);
+    /// Claim the WAIT FOR USER bracket: returns `false` without
+    /// arming anything when playback is already paused, so the
+    /// command can freeze and retry instead of arming the
+    /// watch/chords underneath a pause that landed after its entry
+    /// freeze check. The engine's `PlaybackProxy` makes the claim
+    /// atomic against `pause()` (a pause either lands before the
+    /// claim and freezes the wait, or after it and is dropped like
+    /// a click on the disabled pause button). Hosts without an
+    /// engine pause state claim unconditionally.
+    fn try_pause_play_wait_for_user(&mut self) -> bool {
+        self.pause_play_wait_for_user();
+        true
+    }
     fn resume_play_wait_for_user(&mut self);
     fn show_message(&self, _text: &str) {}
     /// `MessageBox.Show(text, caption)` — `show_message` with an explicit
