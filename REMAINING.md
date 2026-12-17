@@ -55,18 +55,25 @@ verified on the target platform.
   properly-nested repeater stacks use O(1)/amortised paths, with
   the old scans kept as fallback for crossing/malformed shapes
   (index-vs-scan property test on 300 random structures; engine
-  flow/wait/playback/if 130/0). Residual: EXIT LOOP still
-  forward-scans to its ENDREPEAT per execution, crossing/GOTO
-  re-entry stacks keep linear scans, and app CLI byte reads rely
-  on the parse cap rather than their own cap.
+  flow/wait/playback/if 130/0). EXIT LOOP targets are likewise
+  precomputed in the structure index (2026-12-17, one reverse
+  O(N) pass, O(1) lookup, scan kept as no-index fallback;
+  property test vs the scan on every row of 300 random
+  structures; engine flow 26/0 on the merged head). Residual:
+  crossing/GOTO re-entry stacks keep linear scans, and app CLI
+  byte reads rely on the parse cap rather than their own cap.
 - Unknown GUI arguments are usage errors since 2026-12-17: a
   typo'd flag, stray positional, second file, or empty argument
   exits 1 naming the argument instead of silently opening an
   empty GUI (scheduled jobs hung or exited 0 with the macro never
   running); `--` before a dash-leading `.mcr` works and the macOS
   LaunchServices `-psn_…` argument is skipped (app cli 27/0, ui
-  bin check pass). Residual: a typo'd launcher `nominimize`
-  argument is still swallowed (starts minimised silently).
+  bin check pass). The launcher binary follows the same rule
+  since 2026-12-17: unknown/extra/empty arguments exit 1 with
+  usage before any side effect or single-instance forward, and
+  a leading `--`/`-psn_…` no longer shadows `nominimize`
+  (ui launcher 74/0 on the merged head; runner/compile arg
+  parsing audited already-correct).
 
 ## Decisions needed from the maintainer
 
