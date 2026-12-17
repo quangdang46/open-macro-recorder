@@ -162,8 +162,15 @@ pub fn is_mcr_path(path: &Path) -> bool {
 }
 
 /// Why one dropped path will not be acted on, phrased for the notice
-/// box. `None` = the path is an openable `.mcr` candidate.
-fn reject_reason(path: &Path) -> Option<String> {
+/// box. `None` = the path is an openable `.mcr` candidate. The
+/// readability probe is injected so the unreadable-file branch is
+/// testable even where the test process could read through
+/// permission bits (e.g. running as root); production passes a real
+/// `File::open`.
+fn reject_reason_with(
+    path: &Path,
+    probe_readable: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> Option<String> {
     if path.is_dir() {
         return Some(format!(
             "{} is a folder; drop a .mcr file instead.",
@@ -191,7 +198,21 @@ fn reject_reason(path: &Path) -> Option<String> {
     // device, socket) are rejected for the same reason and because
     // reading one could block the UI thread indefinitely.
     match path.metadata() {
-        Ok(md) if md.is_file() => None,
+        // Existing but unreadable (permission bits, an exclusive
+        // lock held by another program, a stale network mount)
+        // must not claim the open slot either: the load would fail
+        // and a later, readable macro in the same batch would be
+        // turned away with "only the first dropped macro opens"
+        // even though nothing opened. Probe with a real open —
+        // permission bits alone are not the ground truth (ACLs,
+        // capabilities) — and name it like a missing file.
+        Ok(md) if md.is_file() => match probe_readable(path) {
+            Ok(()) => None,
+            Err(_) => Some(format!(
+                "{} could not be read and was not opened.",
+                path.display()
+            )),
+        },
         Ok(_) => Some(format!(
             "{} is not a regular file and was not opened.",
             path.display()
@@ -213,9 +234,16 @@ pub struct MainDropPlan {
 }
 
 pub fn plan_main_drop(paths: &[PathBuf]) -> MainDropPlan {
+    plan_main_drop_with(paths, &mut |p| std::fs::File::open(p).map(drop))
+}
+
+fn plan_main_drop_with(
+    paths: &[PathBuf],
+    probe_readable: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> MainDropPlan {
     let mut plan = MainDropPlan::default();
     for path in paths {
-        if let Some(reason) = reject_reason(path) {
+        if let Some(reason) = reject_reason_with(path, probe_readable) {
             plan.notices.push(reason);
         } else if plan.open.is_none() {
             plan.open = Some(path.clone());
@@ -239,9 +267,17 @@ pub struct LauncherDropPlan {
 }
 
 pub fn plan_launcher_drop(paths: &[PathBuf], existing: &[String]) -> LauncherDropPlan {
+    plan_launcher_drop_with(paths, existing, &mut |p| std::fs::File::open(p).map(drop))
+}
+
+fn plan_launcher_drop_with(
+    paths: &[PathBuf],
+    existing: &[String],
+    probe_readable: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> LauncherDropPlan {
     let mut plan = LauncherDropPlan::default();
     for path in paths {
-        if let Some(reason) = reject_reason(path) {
+        if let Some(reason) = reject_reason_with(path, probe_readable) {
             plan.notices.push(reason);
             continue;
         }
@@ -634,6 +670,41 @@ mod tests {
         let plan = plan_launcher_drop(&[dir.join("gone.mcr")], &[]);
         assert!(plan.add.is_empty());
         assert_eq!(plan.notices.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_mcr_does_not_block_a_later_readable_one() {
+        // An existing but unreadable macro (permissions, exclusive
+        // lock) used to claim the single open slot: the load failed
+        // and the readable macro behind it was turned away even
+        // though nothing had opened. The probe is injected because
+        // a test process running as root reads through mode bits.
+        let dir = temp_dir("main-unreadable");
+        let locked = dir.join("locked.mcr");
+        let real = dir.join("real.mcr");
+        for p in [&locked, &real] {
+            fs::write(p, "COMMENT : x\n").unwrap();
+        }
+        let mut probe = |p: &Path| {
+            if p == locked {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                Ok(())
+            }
+        };
+        let plan = plan_main_drop_with(&[locked.clone(), real.clone()], &mut probe);
+        assert_eq!(plan.open, Some(real.clone()));
+        assert_eq!(plan.notices.len(), 1, "{:?}", plan.notices);
+        assert!(
+            plan.notices[0].contains("could not be read"),
+            "{:?}",
+            plan.notices
+        );
+        // The launcher likewise never adds an unreadable path.
+        let plan = plan_launcher_drop_with(&[locked.clone(), real.clone()], &[], &mut probe);
+        assert_eq!(plan.add, vec![real]);
+        assert_eq!(plan.notices.len(), 1, "{:?}", plan.notices);
         let _ = fs::remove_dir_all(&dir);
     }
 
