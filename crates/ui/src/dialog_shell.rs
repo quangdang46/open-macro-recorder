@@ -2448,7 +2448,18 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
             dialogs_edit1::open_edit_wait_for_window(cmd.clone(), host.clone(), hooks1.clone(), cb)
         }),
         DialogKind::EditWaitForUser => edit14!(|cb| {
-            dialogs_edit1::open_edit_wait_for_user(cmd.clone(), hooks1.clone(), cb)
+            let (abort_vk, abort_mods) = {
+                let state = ctx.state.borrow();
+                let settings = state.settings();
+                (settings.abort_play_key, settings.abort_play_key_mod)
+            };
+            dialogs_edit1::open_edit_wait_for_user(
+                cmd.clone(),
+                abort_vk,
+                abort_mods,
+                hooks1.clone(),
+                cb,
+            )
         }),
         DialogKind::EditWaitProcess => edit14!(|cb| {
             dialogs_edit1::open_edit_wait_process(cmd.clone(), host.clone(), hooks1.clone(), cb)

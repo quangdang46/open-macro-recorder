@@ -351,7 +351,11 @@ pub const ABORT_PAUSE_CONFLICT_MESSAGE: &str =
 /// `(vk, modifiers)` with modifiers masked to the three bits the
 /// capture control can represent, and an unbound abort chord
 /// (`vk == 0`, via Backspace/Delete or a modifier-only capture;
-/// out-of-range VKs sanitize to unbound) never conflicts. The
+/// out-of-range VKs sanitize to unbound) never conflicts. A
+/// stored abort chord that already equals Play/Pause
+/// (hand-edited / older version) also passes while the draft
+/// leaves it untouched, so unrelated edits still save; only
+/// changing the abort chord onto Play/Pause rejects. The
 /// other main-dialog pairs need no launcher counterpart — Record /
 /// Abort-record / Step-by-step are never armed during launcher
 /// playback, and launcher macro entries unregister for the run, so
@@ -362,10 +366,13 @@ pub fn validate_settings_draft(
     settings: &Settings,
 ) -> Result<(), &'static str> {
     let abort_vk = sanitize_hotkey_vk(draft.abort_play_key);
+    let abort_mods = draft.abort_play_key_mod & LAUNCHER_MOD_MASK;
+    let unchanged_from_stored = abort_vk == sanitize_hotkey_vk(settings.abort_play_key)
+        && abort_mods == settings.abort_play_key_mod.0 & LAUNCHER_MOD_MASK;
     if abort_vk != 0
+        && !unchanged_from_stored
         && abort_vk == sanitize_hotkey_vk(settings.pause_play_key)
-        && draft.abort_play_key_mod & LAUNCHER_MOD_MASK
-            == settings.pause_play_key_mod.0 & LAUNCHER_MOD_MASK
+        && abort_mods == settings.pause_play_key_mod.0 & LAUNCHER_MOD_MASK
     {
         return Err(ABORT_PAUSE_CONFLICT_MESSAGE);
     }
@@ -1864,6 +1871,42 @@ mod tests {
             },
         );
         assert_eq!(applied.abort_play_key, 0);
+    }
+
+    #[test]
+    fn settings_validate_allows_preexisting_abort_pause_conflict_until_changed() {
+        // A stored abort chord that already equals Play/Pause
+        // (hand-edited / older version) must not wedge the
+        // launcher Settings dialog: OK with the chord untouched
+        // passes so unrelated edits save. Changing the abort
+        // chord onto Play/Pause still rejects.
+        let preexisting = Settings {
+            abort_play_key: Settings::default().pause_play_key,
+            abort_play_key_mod: HotkeyModifiers::CONTROL,
+            ..Settings::default()
+        };
+        let draft = LauncherSettingsDraft {
+            abort_play_key: preexisting.abort_play_key,
+            abort_play_key_mod: MOD_CTRL,
+            ..Default::default()
+        };
+        assert_eq!(validate_settings_draft(&draft, &preexisting), Ok(()));
+
+        // Stored abort elsewhere, draft moved onto Play/Pause.
+        let stored = Settings {
+            abort_play_key: 0x51,
+            abort_play_key_mod: HotkeyModifiers::ALT,
+            ..Settings::default()
+        };
+        let moved = LauncherSettingsDraft {
+            abort_play_key: stored.pause_play_key,
+            abort_play_key_mod: MOD_CTRL,
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_settings_draft(&moved, &stored),
+            Err(ABORT_PAUSE_CONFLICT_MESSAGE)
+        );
     }
 
     #[test]

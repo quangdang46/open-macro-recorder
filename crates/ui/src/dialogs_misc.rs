@@ -256,35 +256,76 @@ impl SettingsDraft {
     /// outright, so clearing two actions at once must not be rejected
     /// as assigning "the same hotkey" to both.
     pub fn validate_hotkeys(&self) -> Result<(), HotkeyConflict> {
+        self.validate_hotkeys_against(None)
+    }
+
+    /// [`validate_hotkeys`] for an OK against stored `settings`: a
+    /// conflicting pair whose chords are both unchanged from the
+    /// stored config (hand-edited / older version) does not reject
+    /// — the user must still be able to save unrelated edits, and
+    /// the stored chords round-trip untouched. Changing either
+    /// chord of a pair into a conflict rejects as usual. Chord
+    /// comparison for "unchanged" masks modifiers to the three
+    /// bits the capture control can represent, like
+    /// [`HotkeyChord::from_i32`], so the form's Win-bit drop does
+    /// not count as a change.
+    fn validate_hotkey_changes(&self, settings: &Settings) -> Result<(), HotkeyConflict> {
+        self.validate_hotkeys_against(Some(settings))
+    }
+
+    fn validate_hotkeys_against(&self, stored: Option<&Settings>) -> Result<(), HotkeyConflict> {
+        // (draft a, draft b, stored a, stored b, message)
+        let stored_chords = stored.map(|s| {
+            (
+                HotkeyChord::from_settings(s.pause_play_key, s.pause_play_key_mod),
+                HotkeyChord::from_settings(s.abort_play_key, s.abort_play_key_mod),
+                HotkeyChord::from_settings(s.record_key, s.record_key_mod),
+                HotkeyChord::from_settings(s.abort_rec_key, s.abort_rec_key_mod),
+                HotkeyChord::from_settings(s.step_by_step_play_key, s.step_by_step_play_key_mod),
+            )
+        });
+        let unchanged = |draft: HotkeyChord, stored: Option<HotkeyChord>| {
+            stored.is_some_and(|s| draft.vk == s.vk && draft.mods.0 & 0x07 == s.mods.0 & 0x07)
+        };
         let pairs = [
             (
                 self.pause_play,
                 self.record,
+                stored_chords.map(|c| c.0),
+                stored_chords.map(|c| c.2),
                 "Sorry, you can't assign the same hotkey to 'Record' and 'Play/Pause'",
             ),
             (
                 self.step_by_step,
                 self.pause_play,
+                stored_chords.map(|c| c.4),
+                stored_chords.map(|c| c.0),
                 "Sorry, you can't assign the same hotkey to 'Step-by-step play' and 'Play/Pause'",
             ),
             (
                 self.step_by_step,
                 self.record,
+                stored_chords.map(|c| c.4),
+                stored_chords.map(|c| c.2),
                 "Sorry, you can't assign the same hotkey to 'Record' and 'Step-by-step play'",
             ),
             (
                 self.pause_play,
                 self.abort_play,
+                stored_chords.map(|c| c.0),
+                stored_chords.map(|c| c.1),
                 "Sorry, you can't assign the same hotkey to 'Abort playback' and 'Play/Pause'",
             ),
             (
                 self.record,
                 self.abort_rec,
+                stored_chords.map(|c| c.2),
+                stored_chords.map(|c| c.3),
                 "Sorry, you can't assign the same hotkey to 'Record' and 'Abort record'",
             ),
         ];
-        for (a, b, message) in pairs {
-            if a.vk != 0 && a == b {
+        for (a, b, stored_a, stored_b, message) in pairs {
+            if a.vk != 0 && a == b && !(unchanged(a, stored_a) && unchanged(b, stored_b)) {
                 return Err(HotkeyConflict { message });
             }
         }
@@ -310,7 +351,7 @@ impl SettingsDraft {
         .ok_or(HotkeyConflict {
             message: "Invalid number in \"Interface scale\".",
         })?;
-        self.validate_hotkeys()?;
+        self.validate_hotkey_changes(settings)?;
         let mut draft = self.clone();
         draft.number_of_playbacks = number_of_playbacks;
         draft.ui_scale_percent = ui_scale_percent;
@@ -1761,6 +1802,42 @@ mod tests {
         d.record = chord(0x52, HotkeyModifiers::CONTROL);
         d.pause_play = chord(0x52, HotkeyModifiers::CONTROL);
         assert!(d.validate_hotkeys().is_err());
+    }
+
+    #[test]
+    fn settings_commit_allows_preexisting_hotkey_conflict_until_a_chord_changes() {
+        // A stored config that already carries a conflicting pair
+        // (hand-edited / older version) must not wedge Settings:
+        // an unrelated edit saves and preserves the chords. Only
+        // changing a chord into a (new) conflict rejects.
+        let mut s = Settings::default();
+        s.record_key = s.pause_play_key;
+        s.record_key_mod = s.pause_play_key_mod;
+        let mut d = SettingsDraft::from_settings(&s);
+        d.spy_mode = !d.spy_mode;
+        d.commit(&mut s).unwrap();
+        assert_eq!(s.record_key, s.pause_play_key);
+        assert_eq!(s.record_key_mod, s.pause_play_key_mod);
+
+        // Changing Record onto the Step-by-step chord is a new
+        // conflict the user just created — reject, untouched.
+        let mut d = SettingsDraft::from_settings(&s);
+        d.record = d.step_by_step;
+        let before = serde_json::to_string(&s).unwrap();
+        assert_eq!(
+            d.commit(&mut s).unwrap_err().message,
+            "Sorry, you can't assign the same hotkey to 'Record' and 'Step-by-step play'"
+        );
+        assert_eq!(serde_json::to_string(&s).unwrap(), before);
+
+        // Changing Abort playback onto Play/Pause likewise.
+        let mut d = SettingsDraft::from_settings(&s);
+        d.abort_play = d.pause_play;
+        assert_eq!(
+            d.commit(&mut s).unwrap_err().message,
+            "Sorry, you can't assign the same hotkey to 'Abort playback' and 'Play/Pause'"
+        );
+        assert_eq!(serde_json::to_string(&s).unwrap(), before);
     }
 
     #[test]
