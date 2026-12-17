@@ -92,49 +92,70 @@ pub struct IfFileExistsCommand {
 
 /// Anchored, case-insensitive `*`/`?` match — equivalent to the
 /// `Directory.GetFiles(dir, pattern)` name filter (top-level files only).
+///
+/// The filter behind that API uses Win32/DOS wildcard semantics, not
+/// Unix glob: every `?` is a DOS_QM (one character, collapsing to
+/// zero just before a `.` or at the end of the name, so
+/// `report?.csv` matches `report.csv`), a `.` before `?`/`*` is a
+/// DOS_DOT (a literal dot or the end of the name, so `foo.*` and
+/// `foo.???` match the extensionless `foo`), and a trailing `*.`
+/// is a DOS_STAR (`*.` matches only names without an extension).
+/// `"*.*"` matches everything, extensionless files included.
 fn wildcard_match(pattern: &str, name: &str) -> bool {
-    // .NET Framework `GetFiles` treats "*.*" as match-ALL — Win32
-    // FindFirstFile semantics, extensionless files included.
-    if pattern.eq_ignore_ascii_case("*.*") {
-        return true;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Tok {
+        Lit(char),
+        Star,
+        /// Trailing `*.`: the rest of the name, provided it carries
+        /// no extension dot (a final dot is consumed).
+        DosStar,
+        DosQm,
+        DosDot,
     }
+
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
     let n: Vec<char> = name.to_lowercase().chars().collect();
-    // Win32 `FindFirstFile` quirk (`Directory.GetFiles` on .NET
-    // Framework): a trailing `.*` also matches the bare stem —
-    // `foo.*` hits `foo`, `foo.` and `foo.bar`, but NOT `foobar`.
-    if p.len() >= 2 && p[p.len() - 2] == '.' && p[p.len() - 1] == '*' {
-        if glob_match(&p[..p.len() - 2], &n) {
-            return true;
+    let mut toks: Vec<Tok> = Vec::with_capacity(p.len());
+    let mut i = 0;
+    while i < p.len() {
+        match p[i] {
+            '?' => toks.push(Tok::DosQm),
+            '*' if i + 2 == p.len() && p[i + 1] == '.' => {
+                toks.push(Tok::DosStar);
+                i += 1;
+            }
+            '*' => toks.push(Tok::Star),
+            '.' if matches!(p.get(i + 1), Some('?' | '*')) => toks.push(Tok::DosDot),
+            // Path normalisation eats one trailing period:
+            // `foo?.` filters like `foo?`.
+            '.' if i + 1 == p.len() && i > 0 && p[i - 1] != '.' => {}
+            c => toks.push(Tok::Lit(c)),
         }
+        i += 1;
     }
-    glob_match(&p, &n)
-}
 
-fn glob_match(p: &[char], n: &[char]) -> bool {
-    let (mut pi, mut ni) = (0usize, 0usize);
-    let mut star_p = usize::MAX;
-    let mut star_n = 0usize;
-    while ni < n.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
-            pi += 1;
-            ni += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_p = pi;
-            star_n = ni;
-            pi += 1;
-        } else if star_p != usize::MAX {
-            pi = star_p + 1;
-            star_n += 1;
-            ni = star_n;
-        } else {
-            return false;
+    // DP over (token, name) suffixes; pattern and file names are
+    // short, and this keeps `*` backtracking linear in both.
+    let (tp, nn) = (toks.len(), n.len());
+    let mut dp = vec![vec![false; nn + 1]; tp + 1];
+    dp[tp][nn] = true;
+    for pi in (0..tp).rev() {
+        for ni in (0..=nn).rev() {
+            dp[pi][ni] = match toks[pi] {
+                Tok::Lit(c) => ni < nn && n[ni] == c && dp[pi + 1][ni + 1],
+                Tok::Star => dp[pi + 1][ni] || (ni < nn && dp[pi][ni + 1]),
+                Tok::DosStar => dp[pi + 1][nn] && (!n[ni..].contains(&'.') || n[nn - 1] == '.'),
+                Tok::DosQm => {
+                    ((ni == nn || n[ni] == '.') && dp[pi + 1][ni])
+                        || (ni < nn && n[ni] != '.' && dp[pi + 1][ni + 1])
+                }
+                Tok::DosDot => {
+                    (ni == nn && dp[pi + 1][ni]) || (ni < nn && n[ni] == '.' && dp[pi + 1][ni + 1])
+                }
+            };
         }
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    dp[0][0]
 }
 
 impl IfFileExistsCommand {
@@ -2525,6 +2546,67 @@ mod tests {
         // Condition true -> falls through (None), same as the *.txt case.
         assert_eq!(run(0, parts, |cx| c.process(cx)), None);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Win32/DOS wildcard semantics behind `Directory.GetFiles`:
+    /// `*.` is "no extension", a `?` collapses to zero characters
+    /// just before a `.` or at the end of the name (DOS_QM), and a
+    /// `.` before `?`/`*` matches a literal dot or the end of the
+    /// name (DOS_DOT). A Unix-style glob got all three wrong, so
+    /// e.g. `report?.csv` missed an existing `report.csv` and
+    /// `*.` never matched an extensionless file.
+    #[test]
+    fn file_exists_wildcard_dos_question_and_trailing_dot() {
+        for (pattern, name) in [
+            ("*.", "noext"),
+            ("foo*.", "foobar"),
+            ("report?.csv", "report.csv"),
+            ("report?.csv", "report1.csv"),
+            ("foo.???", "foo"),
+            ("foo.???", "foo.ab"),
+            ("foo.???", "foo.abc"),
+            ("*.?", "foo"),
+            ("*.?", "foo.a"),
+            // `*` crosses the dot and the DOS_DOT then matches the
+            // end of the name, so `*.?` in fact matches any name.
+            ("*.?", "foo.ab"),
+            ("???.txt", "a.txt"),
+            ("foo.*", "foo"),
+            ("foo.*", "foo.bar"),
+            ("*.txt", "a.txt"),
+        ] {
+            assert!(
+                wildcard_match(pattern, name),
+                "{pattern} should match {name}"
+            );
+        }
+        for (pattern, name) in [
+            ("*.", "a.txt"),
+            ("report?.csv", "report12.csv"),
+            ("foo.???", "foo.abcd"),
+            ("a?b", "ab"),
+            ("foo.*", "foobar"),
+            ("*.txt", "a.txtother"),
+        ] {
+            assert!(
+                !wildcard_match(pattern, name),
+                "{pattern} should not match {name}"
+            );
+        }
+
+        // Same through the filesystem path a macro actually takes.
+        let dir = std::env::temp_dir().join(format!("or-if-dosglob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("report.csv"), b"x").unwrap();
+        std::fs::write(dir.join("noext"), b"x").unwrap();
+        for pattern in ["report?.csv", "*."] {
+            let c = IfFileExistsCommand {
+                filename: format!("{}\\\\{pattern}", dir.display()),
+            };
+            assert_eq!(c.evaluate_result(), Ok(true), "{}", c.filename);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
