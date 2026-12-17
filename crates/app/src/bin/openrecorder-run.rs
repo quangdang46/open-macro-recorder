@@ -108,8 +108,12 @@ fn payload_from_self(bytes: &[u8]) -> Result<String> {
 /// A normal launch (compiled exe or bare runner) still requests the
 /// grants; hotkey taps simply fail closed without them.
 ///
-/// Called only once a payload is known to exist and parse — bare or
-/// invalid invocations must not prompt for permissions and then fail.
+/// Passed as the `before_playback` hook into the app crate, which
+/// calls it only once the payload is known to parse, be non-empty
+/// and hold the playback lock — bare, corrupt, empty or
+/// lock-refused invocations must not burn the one-shot prompts on
+/// a run that injects nothing. It still fires before the platform
+/// host is created, so a valid run prompts before any injection.
 fn request_permissions() {
     #[cfg(target_os = "macos")]
     {
@@ -123,15 +127,19 @@ fn request_permissions() {
 }
 
 fn run(self_bytes: Result<Vec<u8>>) -> Result<i32> {
-    run_with(self_bytes, &mut request_permissions)
+    run_with(self_bytes, request_permissions)
 }
 
 /// [`run`] with the macOS permission request injected, so tests can
-/// assert WHEN it fires relative to payload validation.
-fn run_with(
-    self_bytes: Result<Vec<u8>>,
-    request_permissions: &mut dyn FnMut(),
-) -> Result<i32> {
+/// assert WHEN it fires relative to payload validation. The request
+/// rides the app crate's `before_playback` hook: it fires only
+/// after the payload parses, is non-empty and the playback lock is
+/// held, before the platform host is created — a corrupt, empty or
+/// lock-refused run exits with its usual code/message without
+/// prompting. (Exit codes and diagnostics are unchanged: the app
+/// crate prints the same corrupt/empty/lock messages the old
+/// parse preflight here used to gate on.)
+fn run_with(self_bytes: Result<Vec<u8>>, request_permissions: impl FnOnce()) -> Result<i32> {
     // The reference `extp_etl` runner's `Main()` takes no args and always
     // plays the embedded payload — so a COMPILED exe ignores argv even
     // when given a file (`compiled.exe other.mcr` still plays the
@@ -139,31 +147,19 @@ fn run_with(
     // bare `openrecorder-run` template only, which has no payload.
     let self_err = match self_bytes.and_then(|b| payload_from_self(&b)) {
         Ok(payload) => {
-            // Same parse preflight as the file-arg branch below: a
-            // corrupt embedded payload exits 1 and plays nothing,
-            // so it must not fire the one-shot macOS permission
-            // prompts first. `play_payload` still runs either way —
-            // it re-parses and prints the canonical corrupt-payload
-            // diagnostics; only the prompt is gated on the preflight.
-            if app::payload_parses(&payload, app::PayloadSource::CompiledExe).is_ok() {
-                request_permissions();
-            }
-            return Ok(app::play_payload(&payload));
+            return Ok(app::play_payload_with_before_playback(
+                &payload,
+                request_permissions,
+            ));
         }
         Err(e) => e,
     };
     match payload_arg()? {
-        Some((payload, source)) => {
-            // Parse-dry-run BEFORE the permission prompts: a malformed
-            // payload must exit 1 without firing one-shot TCC dialogs.
-            // (`play_payload_source` re-parses — .mcr files are small.)
-            if let Err(e) = app::payload_parses(&payload, source) {
-                openrecorder_engine::err_line!("openrecorder-run: {e}");
-                return Ok(1);
-            }
-            request_permissions();
-            Ok(app::play_payload_source(&payload, source))
-        }
+        Some((payload, source)) => Ok(app::play_payload_source_with_before_playback(
+            &payload,
+            source,
+            request_permissions,
+        )),
         None => {
             // Mirror MacroRunner's "No embedded macro found." -> exit 1.
             if self_err.to_string() == "No embedded macro found." {
@@ -318,14 +314,31 @@ mod tests {
     fn corrupt_embedded_payload_exits_1_without_permission_request() {
         // A compiled exe whose embedded payload is malformed exits 1
         // and plays nothing — it must not fire the one-shot macOS
-        // permission prompts on the way (the file-arg branch already
-        // preflights the parse before prompting; the embedded branch
-        // prompted first, contradicting `request_permissions`' own
-        // "only once a payload is known to exist and parse").
+        // permission prompts on the way.
         let compiled = app::append_payload(b"MZtemplate", b"DELAY : notanint\n");
-        let mut prompted = false;
-        let code = run_with(Ok(compiled), &mut || prompted = true).unwrap();
+        let prompted = std::rc::Rc::new(std::cell::Cell::new(false));
+        let prompted2 = std::rc::Rc::clone(&prompted);
+        let code = run_with(Ok(compiled), move || prompted2.set(true)).unwrap();
         assert_eq!(code, 1);
-        assert!(!prompted, "permission request fired for a corrupt payload");
+        assert!(
+            !prompted.get(),
+            "permission request fired for a corrupt payload"
+        );
+    }
+
+    #[test]
+    fn empty_embedded_payload_exits_0_without_permission_request() {
+        // An empty compiled payload plays nothing and exits 0 — it
+        // must not fire the one-shot macOS permission prompts either
+        // (same contract as the `--play` hook in cli.rs).
+        let compiled = app::append_payload(b"MZtemplate", b"");
+        let prompted = std::rc::Rc::new(std::cell::Cell::new(false));
+        let prompted2 = std::rc::Rc::clone(&prompted);
+        let code = run_with(Ok(compiled), move || prompted2.set(true)).unwrap();
+        assert_eq!(code, 0);
+        assert!(
+            !prompted.get(),
+            "permission request fired for an empty payload"
+        );
     }
 }
