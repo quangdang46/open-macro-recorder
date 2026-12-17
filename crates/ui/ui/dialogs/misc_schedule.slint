@@ -68,20 +68,22 @@ export component ScheduleForm inherits DialogWindow {
     // y/m/d/h/m ints like `DateTimePicker.Value` — Slint can't parse the
     // CustomFormat string, so Rust formats/parses it at the boundary
     // (FirstRunDateTime). The picker's text is editable: it commits on
-    // Enter/focus-loss and reverts invalid input, like the specified control;
-    // per-section caret editing remains a known gap.
+    // Enter/focus-loss; invalid input stays in the buffer so OK
+    // validation rejects it instead of silently scheduling the old
+    // date (see `first_run_commit_value` in dialogs_misc.rs).
+    // Per-section caret editing remains a known gap.
     in-out property <int> first-run-year: 2024;
     in-out property <int> first-run-month: 1;
     in-out property <int> first-run-day: 1;
     in-out property <int> first-run-hour: 0;
     in-out property <int> first-run-minute: 0;
-    // The picker's editable text buffer — two-way bound so Rust can
-    // restore the canonical text when a commit fails to parse (the specified
-    // DateTimePicker reverts invalid input on leave).
+    // The picker's editable text buffer — two-way bound so the OK
+    // handler validates exactly what the user typed.
     in-out property <string> first-run-edit-text: "";
     // Picker text commit (Enter / focus loss) — Rust parses via
-    // `FirstRunDateTime::parse` and either writes the five value
-    // properties or restores `first-run-edit-text`.
+    // `FirstRunDateTime::parse`; a good parse writes the five value
+    // properties, a bad one leaves the buffer as typed so the OK
+    // handler fails validation instead of scheduling the old date.
     callback first-run-commit(string);
     // Calendar popup visibility — internal to the dialog; the click-away
     // layer below binds to this so a click outside closes the dropdown

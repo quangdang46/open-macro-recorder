@@ -1186,6 +1186,21 @@ pub fn resolve_first_run_text(edit_text: &str) -> String {
     edit_text.to_string()
 }
 
+/// Picker focus-loss/Enter commit: the value to write into the
+/// picker's y/m/d/h/m properties, or `None` when the typed text
+/// does not parse. On `None` the caller must leave the edit buffer
+/// exactly as typed — restoring the old canonical text there would
+/// defeat [`resolve_first_run_text`]: pressing OK with the mouse
+/// moves focus to the button first, so this commit runs before the
+/// OK click, and a restored buffer would make that click silently
+/// schedule the OLD date and close instead of failing validation
+/// like the Enter path. Keeping the typed text visible also lets
+/// the user see and fix what they entered; picking a calendar day
+/// or refocusing the field resyncs the buffer from the value.
+pub fn first_run_commit_value(edit_text: &str) -> Option<FirstRunDateTime> {
+    FirstRunDateTime::parse(edit_text)
+}
+
 pub fn schedule_draft_from_form(form: &ScheduleForm) -> ScheduleDraft {
     ScheduleDraft {
         frequency: ScheduleFrequency::from_i32(form.get_frequency()),
@@ -2241,6 +2256,38 @@ mod tests {
                 "pending text {bad:?} must not fall back to the stale value"
             );
         }
+    }
+
+    #[test]
+    fn schedule_focus_loss_commit_keeps_invalid_text_for_ok_validation() {
+        // Mouse OK sequence: typing an invalid date, then pressing
+        // OK moves focus to the button, firing the picker's
+        // focus-loss commit BEFORE the click. The commit must not
+        // restore the old value into the buffer — the click would
+        // then schedule the old date silently. It reports no value
+        // to write, the buffer keeps the typed text, and the OK
+        // draft fails validation (dialog stays open with a warning).
+        let spec = spec_for(ScheduleFrequency::OneTime);
+        for bad in [
+            "2025-02-31  09:05", // February 31st does not exist
+            "2025-02-29  09:05", // 2025 is not a leap year
+            "2025-03-15  24:00", // hour out of range
+            "2025-03-15  09:60", // minute out of range
+            "",                  // cleared field
+        ] {
+            assert_eq!(first_run_commit_value(bad), None, "commit of {bad:?}");
+            let mut draft = ScheduleDraft::from_spec(&spec, "/tmp/x.mcr");
+            draft.first_run_text = resolve_first_run_text(bad);
+            assert_eq!(
+                draft.to_spec().unwrap_err(),
+                ScheduleError::InvalidFirstRun,
+                "OK after focus-loss commit of {bad:?} must fail, not schedule the old date"
+            );
+        }
+        // A valid typed date still commits to the value properties,
+        // leap day included.
+        let dt = first_run_commit_value("2028-02-29  09:05").unwrap();
+        assert_eq!(dt.format(), "2028-02-29  09:05");
     }
 
     // ---------------- WelcomeForm ----------------------------------------
