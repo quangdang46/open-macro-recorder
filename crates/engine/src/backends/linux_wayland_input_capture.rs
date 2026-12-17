@@ -1081,13 +1081,20 @@ const SCROLL_DELTA_PER_NOTCH: f32 = 15.0;
 
 /// Stateful libei -> recorded-event mapping: synthetic cursor
 /// position (seeded at `Activated`, accumulated from relative
-/// motion, clamped to the zone union), smooth-scroll accumulation.
+/// motion, clamped to the zone union), smooth- and discrete-scroll
+/// accumulation.
 #[derive(Default)]
 struct EiMapper {
     zones: Vec<Zone>,
     cursor: Option<(f32, f32)>,
     scroll_acc_x: f32,
     scroll_acc_y: f32,
+    /// Discrete-scroll remainders in 120ths of a notch: high-res
+    /// wheels report fractions (60 = half a notch), which the
+    /// recorder's `delta / 120` would truncate to a zero wheel
+    /// command, so they accumulate until a whole notch is reached.
+    discrete_acc_x: i64,
+    discrete_acc_y: i64,
 }
 
 impl EiMapper {
@@ -1185,20 +1192,31 @@ impl EiMapper {
             }
             EiInput::ScrollDiscrete { dx, dy } => {
                 let (x, y) = self.cursor_i32();
+                // Accumulate fractions of 120 and emit only whole
+                // notches (see `discrete_acc_*`); the remainder —
+                // including a direction reversal unwinding it —
+                // carries into the next step. Whole notches from
+                // one step stay in a single event, as before.
+                self.discrete_acc_y += i64::from(dy);
+                self.discrete_acc_x += i64::from(dx);
+                let notches_y = self.discrete_acc_y / 120;
+                self.discrete_acc_y -= notches_y * 120;
+                let notches_x = self.discrete_acc_x / 120;
+                self.discrete_acc_x -= notches_x * 120;
                 let mut out = Vec::new();
-                if dy != 0 {
+                if notches_y != 0 {
                     out.push(LinuxRecordedEvent::Scroll {
                         // Recorded delta is WHEEL_DELTA-signed:
                         // +120 = up; libei dy positive = down.
-                        delta: -dy,
+                        delta: (-notches_y * 120).clamp(-2_147_483_640, 2_147_483_640) as i32,
                         horizontal: false,
                         x,
                         y,
                     });
                 }
-                if dx != 0 {
+                if notches_x != 0 {
                     out.push(LinuxRecordedEvent::Scroll {
-                        delta: dx,
+                        delta: (notches_x * 120).clamp(-2_147_483_640, 2_147_483_640) as i32,
                         horizontal: true,
                         x,
                         y,
@@ -1654,6 +1672,68 @@ mod tests {
                 x: 10,
                 y: 10
             }]
+        );
+    }
+
+    /// High-resolution wheels report discrete steps as fractions of
+    /// 120 (e.g. 60 = half a notch). Passing a fraction through to
+    /// the recorder loses it — the recorded wheel delta truncates
+    /// `60 / 120` to zero — so fractions must accumulate here, like
+    /// smooth deltas already do, and only whole notches are emitted.
+    /// Reversing direction unwinds the remainder first; a multi-notch
+    /// step keeps its whole notches in one event.
+    #[test]
+    fn mapper_discrete_scroll_fractions_accumulate_to_notches() {
+        let mut mapper = EiMapper::default();
+        mapper.set_zones(vec![Zone {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        }]);
+        mapper.seed_cursor(10.0, 10.0);
+        let scroll = |delta: i32, horizontal: bool| LinuxRecordedEvent::Scroll {
+            delta,
+            horizontal,
+            x: 10,
+            y: 10,
+        };
+        // Two half-notches down make one recorded notch down.
+        assert!(mapper
+            .map(EiInput::ScrollDiscrete { dx: 0, dy: 60 })
+            .is_empty());
+        assert_eq!(
+            mapper.map(EiInput::ScrollDiscrete { dx: 0, dy: 60 }),
+            vec![scroll(-120, false)]
+        );
+        // Reversal unwinds the remainder before emitting upward.
+        assert!(mapper
+            .map(EiInput::ScrollDiscrete { dx: 0, dy: -30 })
+            .is_empty());
+        assert_eq!(
+            mapper.map(EiInput::ScrollDiscrete { dx: 0, dy: -90 }),
+            vec![scroll(120, false)]
+        );
+        // Horizontal fractions accumulate on their own axis.
+        assert!(mapper
+            .map(EiInput::ScrollDiscrete { dx: 40, dy: 0 })
+            .is_empty());
+        assert!(mapper
+            .map(EiInput::ScrollDiscrete { dx: 40, dy: 0 })
+            .is_empty());
+        assert_eq!(
+            mapper.map(EiInput::ScrollDiscrete { dx: 40, dy: 0 }),
+            vec![scroll(120, true)]
+        );
+        // 2.5 notches in one step: whole notches emit together, the
+        // half-notch remainder carries into the next step.
+        assert_eq!(
+            mapper.map(EiInput::ScrollDiscrete { dx: 0, dy: 300 }),
+            vec![scroll(-240, false)]
+        );
+        assert_eq!(
+            mapper.map(EiInput::ScrollDiscrete { dx: 0, dy: 60 }),
+            vec![scroll(-120, false)]
         );
     }
 

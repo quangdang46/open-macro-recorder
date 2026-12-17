@@ -15,6 +15,9 @@
 //!   must not be captured) — except the release of a key whose `KeyDown`
 //!   was recorded before the pause and is still held, which must pair
 //!   with that `KeyDown` instead of leaving the key down at playback.
+//!   Mouse button releases get the same treatment: a release with no
+//!   recorded press is dropped at start/after resume, while a button
+//!   held through the pause still records its release.
 //! - `Stop` trims trailing `DELAY` commands (`RemoveLastDelays`).
 //! - `RecordingMouse.Create` precedence: mouse-offsets delta ('C' mode) →
 //!   foreground-window-relative ('R' mode, only inside the fg rect and only
@@ -753,6 +756,34 @@ impl Recorder {
         self.on_mouse_button_inner(x, y, code, Some(event_ms), host, settings);
     }
 
+    /// Whether the latest recorded event for this button is its
+    /// press — i.e. the button was pressed during recording and not
+    /// yet released in the recorded list. `stored_up` is the release
+    /// code as [`RecordingMouse::create`] would store it (L/R swap
+    /// already applied), matching the codes in the list. Scans the
+    /// list itself so trims and `clear()` are reflected, like
+    /// [`Recorder::has_unmatched_key_down`].
+    fn has_unmatched_button_down(&self, stored_up: MouseEventCodes) -> bool {
+        let down = match stored_up {
+            MouseEventCodes::LeftButtonUp => MouseEventCodes::LeftButtonDown,
+            MouseEventCodes::RightButtonUp => MouseEventCodes::RightButtonDown,
+            MouseEventCodes::MiddleButtonUp => MouseEventCodes::MiddleButtonDown,
+            _ => return false,
+        };
+        matches!(
+            self.commands
+                .iter()
+                .rev()
+                .filter_map(|c| {
+                    c.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mouse_event_code()
+                })
+                .find(|c| *c == down || *c == stored_up),
+            Some(c) if c == down
+        )
+    }
+
     fn on_mouse_button_inner(
         &mut self,
         x: i32,
@@ -764,6 +795,31 @@ impl Recorder {
     ) {
         if !self.accepts_direct_feed(hook_ms) || !settings.enable_mouse_recording {
             return;
+        }
+        // Mouse analogue of the keyup suppression in
+        // `on_key_event_inner`: a button pressed before recording
+        // started (or while paused) and released after start/resume
+        // has no recorded press to pair with, and recording the
+        // release alone fires a stray button-up at the release point
+        // on playback. A button whose press was recorded before the
+        // pause is still held — its release must record, or playback
+        // keeps dragging with the button down. The dropped release
+        // records no delay either, like a skipped keyup.
+        if matches!(
+            code,
+            MouseEventCodes::LeftButtonUp
+                | MouseEventCodes::RightButtonUp
+                | MouseEventCodes::MiddleButtonUp
+        ) && (self.just_resumed || self.commands.is_empty())
+        {
+            let stored = if host.mouse_buttons_swapped() || settings.invert_mouse_buttons {
+                swap_mouse_buttons(code)
+            } else {
+                code
+            };
+            if !self.has_unmatched_button_down(stored) {
+                return;
+            }
         }
         self.add_delay(host, hook_ms);
         let cmd = self.mouse.create(x, y, code, 0, host, settings);
@@ -1670,6 +1726,82 @@ mod tests {
                 (0xA0, KeyboardEventType::KeyUp),
                 (0x42, KeyboardEventType::KeyDown),
                 (0x42, KeyboardEventType::KeyUp),
+            ]
+        );
+    }
+
+    /// Mouse analogue of the keyup suppression: a button pressed
+    /// before recording started (or while paused) and released after
+    /// start/resume has no recorded press to pair with — recording
+    /// the release alone teleports the playback cursor to the
+    /// release point and fires a stray button-up there. A button
+    /// whose press WAS recorded before the pause must still record
+    /// its release after resume, or playback drags on with the
+    /// button held. Stored codes are L/R-swapped when the OS or
+    /// settings swap buttons, so the pairing check must compare in
+    /// stored-code space.
+    #[test]
+    fn button_release_without_recorded_press_dropped_at_start_and_after_resume() {
+        let (mut rec, mut host, settings) = started_recorder(0);
+        // Released after start, pressed before it: dropped, no delay.
+        host.tick_ms = 10;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        assert_eq!(rec.command_count(), 0);
+        // A real click pair records normally.
+        host.tick_ms = 20;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_mouse_button(5, 5, MouseEventCodes::LeftButtonUp, &host, &settings);
+        let before = rec.command_count();
+        // Pressed while paused, released after resume: dropped.
+        rec.pause();
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_mouse_button(9, 9, MouseEventCodes::RightButtonUp, &host, &settings);
+        assert_eq!(rec.command_count(), before);
+        // Pressed before pause, held through it, released after
+        // resume: the release pairs with the recorded press.
+        host.tick_ms = 120;
+        rec.on_mouse_button(7, 7, MouseEventCodes::LeftButtonDown, &host, &settings);
+        rec.pause();
+        host.tick_ms = 200;
+        rec.resume(&host);
+        host.tick_ms = 210;
+        rec.on_mouse_button(7, 7, MouseEventCodes::LeftButtonUp, &host, &settings);
+        let codes: Vec<MouseEventCodes> = rec.commands().iter().filter_map(mouse_code).collect();
+        assert_eq!(
+            codes,
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
+            ]
+        );
+
+        // Swapped buttons: raw Left is stored as Right; the held
+        // release must still find its recorded press.
+        let settings = Settings {
+            invert_mouse_buttons: true,
+            ..Default::default()
+        };
+        let mut rec = Recorder::new();
+        host.tick_ms = 300;
+        assert!(rec.start(&host));
+        host.tick_ms = 310;
+        rec.on_mouse_button(1, 1, MouseEventCodes::LeftButtonDown, &host, &settings);
+        rec.pause();
+        host.tick_ms = 400;
+        rec.resume(&host);
+        host.tick_ms = 410;
+        rec.on_mouse_button(1, 1, MouseEventCodes::LeftButtonUp, &host, &settings);
+        let codes: Vec<MouseEventCodes> = rec.commands().iter().filter_map(mouse_code).collect();
+        assert_eq!(
+            codes,
+            vec![
+                MouseEventCodes::RightButtonDown,
+                MouseEventCodes::RightButtonUp,
             ]
         );
     }
