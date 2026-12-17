@@ -52,6 +52,19 @@
 //! - Content the user has already incorporated (reload) or declined
 //!   is noted like a self-write, so a late duplicate event for that
 //!   same change does not prompt a second time.
+//! - An external overwrite landing inside the self-write window
+//!   (after our rename, before the window closes) has its event
+//!   dropped with the rest of the window, so
+//!   [`FileWatch::end_self_write`] rechecks the disk against both
+//!   the pre-write snapshot and the written bytes and queues the
+//!   prompt itself when neither matches.
+//! - The shell tick defers the reload prompt while a modal dialog,
+//!   the Welcome dialog, or playback/recording is live
+//!   ([`should_prompt_file_watch`]): answering Yes mid-dialog would
+//!   reload the document under the open edit dialog (orphaning its
+//!   pending state), and mid-transport it would swap the recorder
+//!   collection under the running macro. The prompt stays queued
+//!   and fires once the blocker clears.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -109,6 +122,14 @@ pub struct FileWatch {
     self_writes: Arc<Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>>>,
     /// `EnableRaisingEvents = false` window — true while our write runs.
     writing: Arc<AtomicBool>,
+    /// `(canonical path, bytes on disk before the write)` captured by
+    /// [`FileWatch::begin_self_write`] for the end-of-write recheck:
+    /// at [`FileWatch::end_self_write`], disk content matching
+    /// neither this snapshot (failed write) nor the written bytes
+    /// (normal save) means an external overwrite landed inside the
+    /// window and its event was dropped. `None` bytes = the file
+    /// did not exist (or could not be read) before the write.
+    write_snapshot: Mutex<Option<(PathBuf, Option<Vec<u8>>)>>,
     /// Set when the notify backend reports an error (inotify watch
     /// limit/queue overflow, watched directory removed, …): the OS
     /// watch is gone or unreliable, so the next `sync_file_watch`
@@ -339,6 +360,26 @@ fn event_path_matches(event_path: &Path, watched: &Path) -> bool {
 /// yet (including a previous arm that failed — the next Open/Save
 /// retries), a watcher on a different file, or a watcher whose
 /// backend died. A live watcher on the same file is kept.
+/// Whether the shell tick may show queued reload prompts now. The
+/// prompt is deferred — never dropped — while a counted modal
+/// dialog (edit dialog, startup gate), the Welcome dialog (which is
+/// owner-modal at the OS level but not part of the counted modal
+/// set), or playback/recording is live: a Yes reloads the document
+/// immediately, which would orphan the open edit dialog's pending
+/// state, let Welcome's Record/recent choices overwrite the
+/// reloaded file, or swap the recorder collection under a running
+/// macro (and the prompt's own clicks would be captured by a live
+/// recording). Queued prompts coalesce while deferred, and the
+/// save/load stale-prompt clearing still applies, so deferring
+/// cannot resurrect a prompt for content already incorporated.
+pub fn should_prompt_file_watch(
+    modal_dialog_blocks: bool,
+    welcome_open: bool,
+    transport_live: bool,
+) -> bool {
+    !modal_dialog_blocks && !welcome_open && !transport_live
+}
+
 pub(crate) fn needs_rearm(current: Option<(&Path, bool)>, target: &Path) -> bool {
     match current {
         None => true,
@@ -406,6 +447,7 @@ impl FileWatch {
             pending,
             self_writes,
             writing,
+            write_snapshot: Mutex::new(None),
             dead,
             watched: path.to_path_buf(),
             #[cfg(unix)]
@@ -423,6 +465,12 @@ impl FileWatch {
         // must see the drop flag, not a self_writes entry whose bytes
         // don't match the not-yet-written file (spurious reload prompt).
         self.writing.store(true, Ordering::SeqCst);
+        // Pre-write snapshot for the end-of-write recheck (see
+        // `write_snapshot`): taken here, before the caller writes.
+        *self
+            .write_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((canon(path), std::fs::read(path).ok()));
         self.self_writes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -448,6 +496,33 @@ impl FileWatch {
             .values_mut()
         {
             *at = now;
+        }
+        // End-of-write recheck: an external overwrite landing after
+        // our rename but before this call had its notify event
+        // dropped by the `writing` window, so no prompt would ever
+        // queue and the next Save would silently overwrite the
+        // external version. Disk content matching neither the
+        // pre-write snapshot (the write failed and nothing landed)
+        // nor the written bytes (a normal save) is exactly that
+        // external overwrite — queue the prompt here. Content an
+        // external writer landed BEFORE our rename is overwritten
+        // by the save itself and cannot be detected this way.
+        let snapshot = self
+            .write_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((key, before)) = snapshot {
+            let written = self
+                .self_writes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .map(|(bytes, _)| bytes.clone());
+            let current = std::fs::read(&key).ok();
+            if current != before && current != written {
+                queue_pending(&self.pending, key);
+            }
         }
         self.writing.store(false, Ordering::SeqCst);
     }
@@ -1341,6 +1416,64 @@ mod tests {
         assert!(!pending.is_empty(), "new external change missed");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An external overwrite landing while our own save is in flight
+    /// (after our rename, before `end_self_write`) has its notify
+    /// event dropped by the `writing` window — without a recheck at
+    /// the end of the write no prompt ever queues, and the next Save
+    /// silently overwrites the external version. The recheck must
+    /// queue it, while a normal save (disk holds exactly our bytes)
+    /// and a failed save (disk still holds the pre-write bytes)
+    /// queue nothing.
+    #[test]
+    fn end_self_write_rechecks_for_external_overwrite_during_write() {
+        let dir = std::env::temp_dir().join(format!("orw-during-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("macro.mcr");
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+        let w = FileWatch::watch(&file).expect("watcher");
+        let _ = w.take_pending();
+
+        // Normal save: disk holds exactly the written bytes.
+        w.begin_self_write(&file, b"DELAY : 2\n");
+        std::fs::write(&file, "DELAY : 2\n").unwrap();
+        w.end_self_write();
+        assert_eq!(w.pending_len(), 0, "normal save queued a prompt");
+
+        // Failed save: the write never landed, disk is unchanged.
+        w.begin_self_write(&file, b"DELAY : 3\n");
+        w.end_self_write();
+        assert_eq!(w.pending_len(), 0, "failed save queued a prompt");
+
+        // External overwrite after our write landed but before the
+        // write window closed: its event is dropped as in-window,
+        // so only the end-of-write recheck can surface it.
+        w.begin_self_write(&file, b"DELAY : 4\n");
+        std::fs::write(&file, "DELAY : 4\n").unwrap();
+        std::fs::write(&file, "DELAY : 9\n").unwrap();
+        w.end_self_write();
+        assert_eq!(
+            w.pending_len(),
+            1,
+            "external overwrite during the write window was swallowed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_prompt_is_deferred_by_modal_welcome_or_transport() {
+        assert!(should_prompt_file_watch(false, false, false));
+        // A Yes under an open edit dialog would reload the document
+        // out from under its pending state.
+        assert!(!should_prompt_file_watch(true, false, false));
+        // Welcome is not in the counted modal set — it must defer
+        // on its own or its choices overwrite the reloaded file.
+        assert!(!should_prompt_file_watch(false, true, false));
+        // Mid-transport a Yes swaps the recorder collection under
+        // the running macro; the prompt waits for it to finish.
+        assert!(!should_prompt_file_watch(false, false, true));
     }
 
     #[test]

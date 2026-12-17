@@ -2018,8 +2018,22 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // `.mcr` file watcher (`InitFileSystemWatcher`): each queued
                 // external change gets the specified "Reload?" Yes/No; Yes reloads
                 // the *current* file — "Untitled" after New no-ops like the
-                // `File.Exists("Untitled")` check.
-                for changed in ctx.state.borrow().take_file_watch_events() {
+                // `File.Exists("Untitled")` check. The prompt is DEFERRED
+                // (the queue is left untouched) while a modal dialog, the
+                // Welcome dialog, or playback/recording is live — a Yes
+                // would reload the document under the open dialog or swap
+                // the recorder collection under the running macro; it
+                // fires on a later tick once the blocker clears.
+                let file_watch_events = if ui::file_watch::should_prompt_file_watch(
+                    ctx.state.borrow_mut().pending_dialog_blocks(),
+                    dialog_shell::welcome_dialog_open(),
+                    ctx.recorder.is_playing() || ctx.recorder.is_recording(),
+                ) {
+                    ctx.state.borrow().take_file_watch_events()
+                } else {
+                    Vec::new()
+                };
+                for changed in file_watch_events {
                     // Snapshot the bytes being declined about, so a
                     // late duplicate event for this same change does
                     // not prompt again after a No (a newer overwrite
