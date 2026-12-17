@@ -691,7 +691,17 @@ evidence from the named platform before it is marked done.
   longer rejects single-column/row search rectangles that
   playback scans inclusively (only inverted rects are
   rejected; ui pixel_search 10/0, engine wheel/mouse 38/0
-  on the merged head).
+  on the merged head). OPEN FILE arguments now split with
+  Windows backslash-quote rules on Unix since 2026-12-17, so a
+  quoted path ending in a doubled backslash no longer swallows
+  the following arguments into one group (engine open-file
+  tests 12/0 on the merged head, macOS test target
+  cross-checks), and minimise-to-tray shows the tray icon
+  before hiding the launcher window, so a tray watcher dying
+  mid-minimise or a failed status-item creation can no longer
+  strand a hidden window with no restore path (ui tray 12/0,
+  launcher bin 3/0 on the merged head; real GNOME/KDE watcher
+  death/return and macOS status-item checks remain DOC-20).
 
 ## Hard platform limits (documented, not bugs)
 
