@@ -7,6 +7,22 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-17 (targeted tests green on
+  the merged head: engine clipboard/type_text/held/stop 49/0, after
+  one interaction fix): a stop landing between the held-input
+  registry note and the physical Down injection no longer leaves
+  the key/button stuck — every Down (keyboard, mouse, click, key
+  press, paste chord, and restored paste-suspended keys) is
+  re-noted after injection so the finish drain releases it; and
+  the TYPE TEXT / TYPE DATE / TYPE ENVIRONMENT / PASTE chord now
+  suspends macro-held interfering modifiers (Shift/Alt/'V') for
+  the Ctrl+V and restores them after, and leaves an already-held
+  paste modifier (exact or generic spelling) untouched, instead
+  of firing Ctrl+Shift+V or silently releasing the macro's Ctrl
+  chord. Residuals: physically-held user modifiers during paste
+  are still invisible to the registry, cleanup still releases
+  the three fixed modifiers unconditionally (pinned), and real
+  Windows/macOS checks remain below.
+- Two more audit slices merged 2026-12-17 (targeted tests green on
   the merged head: engine recording/mapper 51/0, ui geometry
   writeback 3/0): recording no longer captures an orphan mouse
   button release — a button pressed before recording started (or
