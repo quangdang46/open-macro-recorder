@@ -6,6 +6,22 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: engine macro_path 13/0, aarch64-apple-darwin
+  engine tests check PASS): macOS key mapping no longer drops
+  Help, Separator (numpad comma) and Kana on playback, and
+  recording/hotkeys now see keypad-comma, Kana, keypad "=" and
+  the legacy volume keycodes instead of losing them; and a path
+  pasted in "Copy as path" spelling (surrounding quotes and/or
+  padding) is unwrapped in the path dialogs, launcher and
+  scheduler and at playback for already-saved macros, while a
+  literal spelling that really exists on disk still wins
+  verbatim. Residuals: macOS media/volume hotkeys still cannot
+  fire (the hotkey tap only hears KeyDown, media keys arrive as
+  aux-control events), single-quoted paths are not unwrapped,
+  the OPEN WEBSITE dialog still stores its URL verbatim
+  (playback unwraps it), and real Windows/macOS checks remain
+  below.
 - Two more audit slices merged 2026-12-17 (targeted tests green on
   the merged head: engine keysym/vk 4/0, app cli 30/0, runner and
   compile bins 19/0): the Separator (numpad comma) key now replays
