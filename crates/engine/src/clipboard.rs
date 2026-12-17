@@ -166,6 +166,13 @@ impl PasteChordGuard<'_> {
             self.mod_down = true;
         }
         self.host.send_keybd_event(vk, KeyboardEventType::KeyDown);
+        // Re-note after the injection: a stop landing between the
+        // first note and the injection drains the registry and
+        // releases before the key physically goes down, so without
+        // this the down lands past the cleanup untracked (the
+        // registry dedups, so the repeat is free normally).
+        self.playback
+            .note_injected_key(vk, KeyboardEventType::KeyDown);
     }
     fn release(&mut self, vk: i32) {
         // The down flag clears only after the KeyUp lands: if the
@@ -634,7 +641,10 @@ mod tests {
         // abort/interrupt in the 100ms gaps left them stuck (the
         // stop cleanup's fixed releases do not cover the macOS
         // Command modifier or 'V'). Every down/up must be noted,
-        // in injection order, balanced at the end.
+        // in injection order, balanced at the end. Downs are noted
+        // twice — before AND after injection — so a stop draining
+        // the registry between the first note and the injection
+        // cannot leave the landed down untracked.
         let host = MockHost::new(true);
         let mut playback = MockPlayback::running();
         paste(&host, &mut playback);
@@ -642,6 +652,8 @@ mod tests {
             playback.noted_keys,
             vec![
                 (162, KeyboardEventType::KeyDown),
+                (162, KeyboardEventType::KeyDown),
+                (86, KeyboardEventType::KeyDown),
                 (86, KeyboardEventType::KeyDown),
                 (86, KeyboardEventType::KeyUp),
                 (162, KeyboardEventType::KeyUp),
@@ -767,6 +779,7 @@ mod tests {
             playback.noted_keys,
             vec![
                 (162, KeyboardEventType::KeyDown),
+                (162, KeyboardEventType::KeyDown),
                 (162, KeyboardEventType::KeyUp),
             ]
         );
@@ -795,6 +808,8 @@ mod tests {
             playback.noted_keys,
             vec![
                 (162, KeyboardEventType::KeyDown),
+                (162, KeyboardEventType::KeyDown),
+                // 'V' down panicked, so no post-injection re-note.
                 (86, KeyboardEventType::KeyDown),
                 (86, KeyboardEventType::KeyUp),
                 (162, KeyboardEventType::KeyUp),
