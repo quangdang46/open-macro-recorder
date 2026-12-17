@@ -348,6 +348,22 @@ impl MacroCommand for GotoCommand {
             // for the SAME REPEAT (one shared loop; a surviving
             // sibling would be stale for `IF ITERATION` / a stray
             // ENDREPEAT and would shield outer loops from this pop).
+            // On a properly nested stack there are no siblings and
+            // `leaves` is monotone (indices increase, matching
+            // ENDREPEATs do not, toward the top), so the popped
+            // entries are exactly a suffix: truncate it instead of
+            // retaining over the whole stack, which charged
+            // O(depth) to every GOTO that popped even one loop —
+            // quadratic over a LABEL/GOTO cycle re-entering the
+            // innermost of deeply nested loops.
+            if ctx.repeaters.last().is_some_and(|top| top.nested_prefix) {
+                let mut keep = ctx.repeaters.len();
+                while keep > 0 && leaves(ctx.repeaters[keep - 1].command_index) {
+                    keep -= 1;
+                }
+                ctx.repeaters.truncate(keep);
+                return Some(command_index);
+            }
             // Siblings need not be contiguous, so collect the popped
             // indices first and retain once at the end.
             let mut popped: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -1952,5 +1968,301 @@ mod tests {
         );
         cx.structure = Some(&index);
         ExitLoopCommand.process(&mut cx);
+    }
+
+    /// Deterministic LCG for the property tests below.
+    fn lcg(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *state >> 33
+    }
+
+    #[test]
+    fn goto_matches_reference_pop_semantics_on_random_stacks() {
+        // Property: GOTO's pop set must equal the reference
+        // semantics (pop from the top until a containing loop,
+        // removing every same-REPEAT sibling of a popped entry)
+        // for crossing, duplicate and unterminated shapes alike.
+        // `nested_prefix` is set only where the prefix really is
+        // properly nested, which is the flag's contract.
+        use crate::command::StructureIndex;
+        use CommandKind::{EndRepeat, Label, Other, Repeat};
+        let host = MockHost;
+        let settings = Settings::default();
+        let mut rng = 0x5eed_u64;
+        for _case in 0..400 {
+            let n = 4 + (lcg(&mut rng) % 20) as usize;
+            let mut kinds: Vec<CommandKind> = (0..n)
+                .map(|_| match lcg(&mut rng) % 5 {
+                    0 => Repeat,
+                    1 => EndRepeat,
+                    _ => Other,
+                })
+                .collect();
+            kinds[n - 1] = Label;
+            let commands: Vec<SharedCommand> = kinds.iter().map(|&k| cmd(k)).collect();
+            let index = StructureIndex::build(&commands);
+            let repeat_rows: Vec<usize> = (0..n).filter(|&i| kinds[i] == Repeat).collect();
+            let depth = (lcg(&mut rng) % 8) as usize;
+            let mut stack: Vec<RepeatState> = Vec::new();
+            for d in 0..depth {
+                if repeat_rows.is_empty() {
+                    break;
+                }
+                let row = repeat_rows[(lcg(&mut rng) as usize) % repeat_rows.len()];
+                // Properly nested prefix so far, and this entry
+                // strictly inside the previous one?
+                let nested = stack.iter().all(|r: &RepeatState| r.nested_prefix)
+                    && match stack.last() {
+                        None => true,
+                        Some(top) => {
+                            top.command_index < row
+                                && match (
+                                    index.repeat_end(top.command_index),
+                                    index.repeat_end(row),
+                                ) {
+                                    (Some(None), Some(_)) => true,
+                                    (Some(Some(top_end)), Some(Some(end))) => end < top_end,
+                                    _ => false,
+                                }
+                        }
+                    };
+                stack.push(RepeatState {
+                    iteration: d as i64,
+                    nested_prefix: nested,
+                    ..RepeatState::new(row, 3)
+                });
+            }
+            let target = (lcg(&mut rng) as usize) % n;
+            let labels = HashMap::from([("t".to_string(), target)]);
+            // Reference semantics.
+            let leaves = |row: usize| {
+                target < row || matches!(index.repeat_end(row), Some(Some(end)) if end < target)
+            };
+            let mut popped: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            for r in stack.iter().rev() {
+                if popped.contains(&r.command_index) {
+                    continue;
+                }
+                if !leaves(r.command_index) {
+                    break;
+                }
+                popped.insert(r.command_index);
+            }
+            let expected: Vec<(usize, i64)> = stack
+                .iter()
+                .filter(|r| !popped.contains(&r.command_index))
+                .map(|r| (r.command_index, r.iteration))
+                .collect();
+
+            let mut repeaters = stack;
+            let mut playback = MockPlayback {
+                stopped: AtomicBool::new(false),
+                paused: AtomicBool::new(false),
+            };
+            let mut cx = ctx(
+                n - 1,
+                &commands,
+                &labels,
+                &mut repeaters,
+                &host,
+                &mut playback,
+                &settings,
+            );
+            cx.structure = Some(&index);
+            assert_eq!(
+                GotoCommand {
+                    label_name: "t".into()
+                }
+                .process(&mut cx),
+                Some(target)
+            );
+            let got: Vec<(usize, i64)> = repeaters
+                .iter()
+                .map(|r| (r.command_index, r.iteration))
+                .collect();
+            assert_eq!(got, expected, "kinds {kinds:?} target {target}");
+        }
+    }
+
+    #[test]
+    fn playback_stack_stays_properly_nested_on_random_structure() {
+        // Invariant pin: starting from an empty stack, every
+        // transition real playback can make (REPEAT push,
+        // ENDREPEAT iterate/pop, GOTO, IF/ELSE skip, EXIT LOOP)
+        // keeps the repeater stack properly nested — indices
+        // strictly increasing, matching ENDREPEATs non-increasing,
+        // every `nested_prefix` verified. Crossing/duplicate
+        // entries (and the general linear scans kept for them)
+        // are therefore unreachable from playback; they only
+        // serve hand-built states. Matching pairs are always
+        // nested-or-disjoint, and every jump pops the loops it
+        // leaves, so no transition can create a crossing entry.
+        use crate::command::StructureIndex;
+        use crate::commands_wait::RepeatCommand;
+        use CommandKind::{Else, EndIf, EndRepeat, If, Label, Other, Repeat};
+        let host = MockHost;
+        let settings = Settings::default();
+        let mut rng = 0x9e37_u64;
+        for _case in 0..300 {
+            let n = 6 + (lcg(&mut rng) % 26) as usize;
+            let kinds: Vec<CommandKind> = (0..n)
+                .map(|_| match lcg(&mut rng) % 9 {
+                    0 => Repeat,
+                    1 => EndRepeat,
+                    2 => If,
+                    3 => Else,
+                    4 => EndIf,
+                    5 => Label,
+                    _ => Other,
+                })
+                .collect();
+            let commands: Vec<SharedCommand> = kinds.iter().map(|&k| cmd(k)).collect();
+            let index = StructureIndex::build(&commands);
+            let label_rows: Vec<usize> = (0..n).filter(|&i| kinds[i] == Label).collect();
+            let labels: HashMap<String, usize> = label_rows
+                .iter()
+                .enumerate()
+                .map(|(j, &row)| (format!("l{j}"), row))
+                .collect();
+            let mut repeaters: Vec<RepeatState> = Vec::new();
+            let mut pc = 0usize;
+            for _step in 0..400 {
+                if pc >= n {
+                    break;
+                }
+                let mut playback = MockPlayback {
+                    stopped: AtomicBool::new(false),
+                    paused: AtomicBool::new(false),
+                };
+                let mut cx = ctx(
+                    pc,
+                    &commands,
+                    &labels,
+                    &mut repeaters,
+                    &host,
+                    &mut playback,
+                    &settings,
+                );
+                cx.structure = Some(&index);
+                // EXIT LOOP on an empty stack panics; playback
+                // catches it and continues at the next command.
+                let jump = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    match kinds[pc] {
+                        Repeat => {
+                            let mut c = RepeatCommand::new();
+                            c.repeat_count = 2;
+                            c.process(&mut cx)
+                        }
+                        EndRepeat => EndRepeatCommand.process(&mut cx),
+                        Else => ElseCommand.process(&mut cx),
+                        If => {
+                            if lcg(&mut rng) % 2 == 0 {
+                                Some(skip_to_else_or_endif(&mut cx))
+                            } else {
+                                None
+                            }
+                        }
+                        Label | Other => {
+                            // Randomly turn filler rows into GOTO /
+                            // EXIT LOOP so jumps into and out of
+                            // bodies are exercised.
+                            match lcg(&mut rng) % 4 {
+                                0 if !label_rows.is_empty() => GotoCommand {
+                                    label_name: format!(
+                                        "l{}",
+                                        (lcg(&mut rng) as usize) % label_rows.len()
+                                    ),
+                                }
+                                .process(&mut cx),
+                                1 => ExitLoopCommand.process(&mut cx),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    }
+                }))
+                .unwrap_or(None);
+                for w in repeaters.windows(2) {
+                    assert!(w[0].nested_prefix && w[1].nested_prefix, "kinds {kinds:?}");
+                    assert!(w[0].command_index < w[1].command_index, "kinds {kinds:?}");
+                    let end = |r: &RepeatState| match index.repeat_end(r.command_index) {
+                        Some(Some(end)) => end,
+                        _ => usize::MAX,
+                    };
+                    assert!(end(&w[0]) >= end(&w[1]), "kinds {kinds:?}");
+                }
+                if let Some(top) = repeaters.last() {
+                    assert!(top.nested_prefix, "kinds {kinds:?}");
+                }
+                pc = jump.map(|j| j + 1).unwrap_or(pc + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn goto_reentry_cycles_do_not_rescan_the_whole_stack() {
+        // Regression: a GOTO that pops only the innermost of
+        // DEPTH nested loops removed it with a `retain` over the
+        // whole stack (plus a hash set), so a LABEL/GOTO cycle
+        // re-entering that loop paid O(DEPTH) per cycle —
+        // quadratic over DEPTH cycles, each inside one command.
+        // Popped entries of a properly nested stack form a
+        // suffix; removing them must be O(popped).
+        use crate::command::StructureIndex;
+        const DEPTH: usize = 20_000;
+        const CYCLES: usize = 20_000;
+        let host = MockHost;
+        let settings = Settings::default();
+        // REPEAT xDEPTH, GOTO@DEPTH, ENDREPEAT xDEPTH, LABEL out
+        // (out sits after the innermost ENDREPEAT but inside the
+        // next loop out, so each GOTO pops exactly one entry).
+        let mut commands: Vec<SharedCommand> =
+            (0..DEPTH).map(|_| cmd(CommandKind::Repeat)).collect();
+        commands.push(cmd(CommandKind::Other));
+        commands.extend((0..DEPTH).map(|_| cmd(CommandKind::EndRepeat)));
+        commands.push(cmd(CommandKind::Label));
+        let out = DEPTH + 2;
+        let labels = HashMap::from([("out".to_string(), out)]);
+        let index = StructureIndex::build(&commands);
+        let mut repeaters: Vec<RepeatState> = (0..DEPTH)
+            .map(|i| RepeatState {
+                iteration: i as i64,
+                nested_prefix: true,
+                ..RepeatState::new(i, 3)
+            })
+            .collect();
+        for _ in 0..CYCLES {
+            let mut playback = MockPlayback {
+                stopped: AtomicBool::new(false),
+                paused: AtomicBool::new(false),
+            };
+            let mut cx = ctx(
+                DEPTH,
+                &commands,
+                &labels,
+                &mut repeaters,
+                &host,
+                &mut playback,
+                &settings,
+            );
+            cx.structure = Some(&index);
+            assert_eq!(
+                GotoCommand {
+                    label_name: "out".into()
+                }
+                .process(&mut cx),
+                Some(out)
+            );
+            assert_eq!(repeaters.len(), DEPTH - 1);
+            assert_eq!(repeaters.last().unwrap().iteration, (DEPTH - 2) as i64);
+            // Re-enter the innermost loop for the next cycle.
+            repeaters.push(RepeatState {
+                iteration: (DEPTH - 1) as i64,
+                nested_prefix: true,
+                ..RepeatState::new(DEPTH - 1, 3)
+            });
+        }
     }
 }
