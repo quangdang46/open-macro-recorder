@@ -6004,6 +6004,11 @@ fn scheduler_frequency(f: dialogs_misc::ScheduleFrequency) -> app::scheduler::Fr
 fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &str) -> bool {
     use app::scheduler::{ApplyOutcome, ScheduledMacro, ScheduledMacros, SchedulerEnv};
 
+    // A quoted "copy as path" spelling / stray surrounding spaces
+    // in the path field strip before validation and storage: the
+    // verbatim spelling registered a task pointing at a quoted
+    // file name that never exists when it fires.
+    let macro_file_path = &crate::dialogs_edit1::path_field_text(macro_file_path);
     if let Err(e) = spec.validate(macro_file_path) {
         openrecorder_engine::err_line!("openrecorder: cannot schedule macro: {e:?}");
         return true;

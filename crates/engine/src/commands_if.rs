@@ -162,14 +162,24 @@ impl IfFileExistsCommand {
     /// `Err` where the specified `Directory.GetFiles` throws (empty
     /// directory part, missing/unreadable directory).
     fn evaluate_result(&self) -> Result<bool, String> {
-        if self.filename.contains('*') || self.filename.contains('?') {
+        // A quoted/padded pattern (`"dir\\*.txt"`) unwraps before
+        // the directory/name split below, which would otherwise
+        // keep the quotes in both halves and never match; a literal
+        // entry of the quoted spelling still wins.
+        let filename = if std::fs::symlink_metadata(&self.filename).is_ok() {
+            std::borrow::Cow::Borrowed(self.filename.as_str())
+        } else {
+            crate::macro_path::unquote_pasted_path(&self.filename)
+        };
+        let filename: &str = &filename;
+        if filename.contains('*') || filename.contains('?') {
             // Path.GetDirectoryName/GetFileName split on both separators so
             // Windows-style paths behave like the specified on any host OS.
             // Keep the separator: `Path.GetDirectoryName("C:\\*.txt")`
             // returns `"C:\\"` (the root), not `"C:"` (drive-relative).
-            let (dir, name) = match self.filename.rfind(['/', '\\']) {
-                Some(i) => (&self.filename[..=i], &self.filename[i + 1..]),
-                None => ("", self.filename.as_str()),
+            let (dir, name) = match filename.rfind(['/', '\\']) {
+                Some(i) => (&filename[..=i], &filename[i + 1..]),
+                None => ("", filename),
             };
             // `Path.GetDirectoryName("*.txt")` returns `""` (NOT null),
             // so the cross-platform design `dir ?? "."` does NOT substitute and

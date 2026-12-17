@@ -250,6 +250,25 @@ pub(crate) fn single_line_text(text: &str) -> String {
         .collect()
 }
 
+/// Text from a path field, made safe to store: [`single_line_text`]
+/// plus the paste artefacts around a hand-typed path — stray
+/// leading/trailing whitespace and one pair of double quotes
+/// wrapping the whole path (the "copy as path" spelling, quotes
+/// included). Stored verbatim, that spelling missed at playback
+/// (file-not-found, silently) even though the dialog accepted it.
+/// Only a quote pair wrapping the whole path, with no quote
+/// inside, strips — a quote inside the name is data. A literal
+/// spelling that names a real entry (a Unix file really named
+/// with surrounding quotes/spaces, dangling symlink included)
+/// wins verbatim, matching the engine's playback resolution.
+pub(crate) fn path_field_text(text: &str) -> String {
+    let single = single_line_text(text);
+    if std::fs::symlink_metadata(&single).is_ok() {
+        return single;
+    }
+    openrecorder_engine::unquote_pasted_path(&single).into_owned()
+}
+
 /// Reject text a raw (non-escaped) `.mcr` field cannot represent.
 ///
 /// The loader splits command lines on `" : "`. Escaped text fields
