@@ -949,11 +949,19 @@ fn sync_parent_dir(path: &Path) {
 /// screen and read the clipboard exactly like the recorder does. Only
 /// the playback-prompt role stays headless (the runner has no UI).
 pub fn play_payload(payload: &str) -> i32 {
-    play_payload_auto(
-        payload,
-        PayloadSource::CompiledExe,
-        eng::backends::create_host(),
-    )
+    play_payload_with_before_playback(payload, || {})
+}
+
+/// [`play_payload`] with a hook the runner binary uses for the macOS
+/// permission prompts: `before_playback` runs only once the payload
+/// is known to parse, be non-empty and hold the playback lock —
+/// immediately before the platform host is created. A corrupt payload
+/// (exit `1`), an empty one (exit `0`, nothing to play) or a
+/// lock-refused run therefore never fires one-shot permission
+/// prompts for a run that injects nothing, mirroring the `--play`
+/// hook in `cli.rs`.
+pub fn play_payload_with_before_playback(payload: &str, before_playback: impl FnOnce()) -> i32 {
+    play_payload_auto(payload, PayloadSource::CompiledExe, before_playback)
 }
 
 /// [`play_payload`] for `openrecorder-run <file>`: the source decides the
@@ -978,7 +986,17 @@ pub fn play_payload(payload: &str) -> i32 {
 /// `--play` uses the recorder behaviour. A `.mcr` played via
 /// `openrecorder-run` is otherwise identical to `--play`.
 pub fn play_payload_source(payload: &str, source: PayloadSource) -> i32 {
-    play_payload_auto(payload, source, eng::backends::create_host())
+    play_payload_source_with_before_playback(payload, source, || {})
+}
+
+/// [`play_payload_source`] with the permission-prompt hook — see
+/// [`play_payload_with_before_playback`] for the ordering contract.
+pub fn play_payload_source_with_before_playback(
+    payload: &str,
+    source: PayloadSource,
+    before_playback: impl FnOnce(),
+) -> i32 {
+    play_payload_auto(payload, source, before_playback)
 }
 
 /// Public-runner entry point: identical to `play_payload_with` but the
@@ -991,26 +1009,28 @@ pub fn play_payload_source(payload: &str, source: PayloadSource) -> i32 {
 /// — or a `--play` run — while one is playing exits `1` instead of
 /// injecting input concurrently. The lock is taken inside
 /// `play_payload_impl` after the parse/empty checks, so a refused run
-/// never masks a bad macro (and vice versa).
-fn play_payload_auto(
-    payload: &str,
-    source: PayloadSource,
-    platform_host: Box<dyn eng::PlatformHost>,
-) -> i32 {
+/// never masks a bad macro (and vice versa). The platform host is
+/// created lazily inside `play_payload_impl` too — passing
+/// `create_host` itself, not its result — so a corrupt/empty/refused
+/// run never touches the OS backend, and `before_playback` (the
+/// macOS permission prompts) fires after the lock but before the
+/// host exists.
+fn play_payload_auto(payload: &str, source: PayloadSource, before_playback: impl FnOnce()) -> i32 {
     play_payload_impl(
         payload,
         source,
-        move || platform_host,
+        eng::backends::create_host,
         true,
         || eng::SingleInstanceGuard::try_acquire_playback().map(Some),
-        || {},
+        before_playback,
     )
 }
 
 /// Parse-only preflight mirroring `play_payload_with`'s source-dependent
-/// parse — `openrecorder-run` calls this BEFORE requesting macOS
-/// permissions so a payload that will exit 1 fails without firing
-/// one-shot TCC prompts it can never revoke. `CompiledExe` fails
+/// parse. (The runner no longer needs it to gate its macOS permission
+/// prompts — they ride the `before_playback` hook inside
+/// `play_payload_impl`, after validation and the playback lock.)
+/// `CompiledExe` fails
 /// when the tolerant parse reports malformed lines (APP-4); unknown
 /// lines still pass (never-crash compatibility). A plain `.mcr`
 /// (`RawMcr`) also fails when it parses to zero commands — that is
@@ -1037,8 +1057,7 @@ pub fn payload_parses(payload: &str, source: PayloadSource) -> Result<(), String
             .map(|_| ())
             .map_err(|e| e.to_string()),
         PayloadSource::RawMcr => {
-            let commands =
-                eng::mcr::parse_commands(&macro_text).map_err(|e| e.to_string())?;
+            let commands = eng::mcr::parse_commands(&macro_text).map_err(|e| e.to_string())?;
             if commands.is_empty() {
                 Err("Empty macro.".to_string())
             } else {
@@ -1074,13 +1093,35 @@ fn play_payload_with_lock(
     platform_host: Box<dyn eng::PlatformHost>,
     acquire_playback_lock: impl FnOnce() -> Result<Option<eng::SingleInstanceGuard>, eng::AcquireError>,
 ) -> i32 {
-    play_payload_impl(
+    play_payload_with_lock_and_hook(
         payload,
         source,
         move || platform_host,
-        false,
         acquire_playback_lock,
         || {},
+    )
+}
+
+/// Test-only variant with injectable host factory and
+/// `before_playback` hook, so tests can assert the runner's
+/// permission prompts fire only after validation + lock and before
+/// the platform host is created (mirrors
+/// `headless_play_before_playback_fires_only_after_validation`).
+#[cfg(test)]
+fn play_payload_with_lock_and_hook(
+    payload: &str,
+    source: PayloadSource,
+    make_platform: impl FnOnce() -> Box<dyn eng::PlatformHost>,
+    acquire_playback_lock: impl FnOnce() -> Result<Option<eng::SingleInstanceGuard>, eng::AcquireError>,
+    before_playback: impl FnOnce(),
+) -> i32 {
+    play_payload_impl(
+        payload,
+        source,
+        make_platform,
+        false,
+        acquire_playback_lock,
+        before_playback,
     )
 }
 
@@ -1202,14 +1243,12 @@ fn play_payload_impl(
     // already returned, so a refused run never masks a bad macro — and
     // a bad macro never masks a refusal.
     //
-    // Ordering note: `openrecorder-run` requests the one-shot macOS
-    // permission prompts BEFORE calling into here (after its own
-    // parse preflight), so a lock-refused runner run on macOS may
-    // already have fired them (async, harmless — no input is
-    // injected and no engine ever starts). The GUI binary's
-    // `--play` hook below fires only after this lock is held. The
-    // lock itself is taken here, before any hotkey registration or
-    // injection.
+    // Ordering: the one-shot macOS permission prompts ride the
+    // `before_playback` hook below, which fires only after this
+    // lock is held — for the compiled runner exactly as for the
+    // GUI binary's `--play` — so a lock-refused run never burns
+    // them on a playback that injects nothing. The lock itself is
+    // taken here, before any hotkey registration or injection.
     let _playback_guard = match acquire_playback_lock() {
         Ok(guard) => guard,
         Err(eng::AcquireError::AlreadyRunning) => {
@@ -1230,10 +1269,9 @@ fn play_payload_impl(
         }
     };
 
-    // Validation and the lock both passed — only now may the GUI
-    // binary fire its one-shot macOS permission prompts (the
-    // `before_playback` hook `--play` passes in; the runner already
-    // prompted before calling here and passes a no-op), still
+    // Validation and the lock both passed — only now may the
+    // one-shot macOS permission prompts fire (the `before_playback`
+    // hook both `--play` and the compiled runner pass in), still
     // before the platform host exists. Settings load likewise
     // waits until here so a corrupt/empty/refused payload triggers
     // none of its side effects.
@@ -2010,6 +2048,96 @@ mod tests {
             },
         );
         assert_eq!(code, 0);
+    }
+
+    /// The runner's macOS permission prompts ride the
+    /// `before_playback` hook: they must fire only after the
+    /// payload has parsed, been found non-empty and the playback
+    /// lock taken — never for a corrupt payload (exit 1), an empty
+    /// compiled/pack payload (exit 0, nothing to play), an empty
+    /// plain `.mcr` (exit 1) or a lock refusal — and always before
+    /// the platform host is created. A lock I/O failure still
+    /// plays (degraded unguarded), so the hook fires there too.
+    #[test]
+    fn play_payload_before_playback_fires_only_after_validation_and_lock() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        // (payload, source, expected exit, expected hook/host events)
+        let cases: Vec<(&str, PayloadSource, i32, Vec<&str>)> = vec![
+            ("DELAY : notanint\n", PayloadSource::CompiledExe, 1, vec![]),
+            ("", PayloadSource::CompiledExe, 0, vec![]),
+            ("", PayloadSource::RawMcrPack, 0, vec![]),
+            ("", PayloadSource::RawMcr, 1, vec![]),
+            ("DELAY : notanint\n", PayloadSource::RawMcrPack, 1, vec![]),
+            (
+                "DELAY : 1\n",
+                PayloadSource::CompiledExe,
+                0,
+                vec!["before", "host"],
+            ),
+            (
+                "DELAY : 1\n",
+                PayloadSource::RawMcr,
+                0,
+                vec!["before", "host"],
+            ),
+        ];
+        for (payload, source, want_code, want_events) in cases {
+            let events: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+            let host_events = Rc::clone(&events);
+            let hook_events = Rc::clone(&events);
+            let code = play_payload_with_lock_and_hook(
+                payload,
+                source,
+                move || {
+                    host_events.borrow_mut().push("host");
+                    Box::new(eng::HeadlessHost::new())
+                },
+                || Ok(None),
+                move || hook_events.borrow_mut().push("before"),
+            );
+            assert_eq!(code, want_code, "{payload:?} {source:?}");
+            assert_eq!(*events.borrow(), want_events, "{payload:?} {source:?}");
+        }
+        // A valid macro refused by the playback lock plays nothing,
+        // so it must not prompt (or create a host) either.
+        let events: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+        let host_events = Rc::clone(&events);
+        let hook_events = Rc::clone(&events);
+        let code = play_payload_with_lock_and_hook(
+            "DELAY : 1\n",
+            PayloadSource::CompiledExe,
+            move || {
+                host_events.borrow_mut().push("host");
+                Box::new(eng::HeadlessHost::new())
+            },
+            || Err(eng::AcquireError::AlreadyRunning),
+            move || hook_events.borrow_mut().push("before"),
+        );
+        assert_eq!(code, 1);
+        assert!(events.borrow().is_empty());
+        // Lock I/O failure degrades to unguarded playback — a real
+        // run, so the hook fires (before the host) as usual.
+        let events: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+        let host_events = Rc::clone(&events);
+        let hook_events = Rc::clone(&events);
+        let code = play_payload_with_lock_and_hook(
+            "DELAY : 1\n",
+            PayloadSource::CompiledExe,
+            move || {
+                host_events.borrow_mut().push("host");
+                Box::new(eng::HeadlessHost::new())
+            },
+            || {
+                Err(eng::AcquireError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "test lock failure",
+                )))
+            },
+            move || hook_events.borrow_mut().push("before"),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(*events.borrow(), vec!["before", "host"]);
     }
 
     #[test]
