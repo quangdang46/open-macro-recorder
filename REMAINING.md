@@ -6,6 +6,21 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- One more audit slice merged 2026-12-17 (targeted tests green on
+  the merged head: engine command_parsers 6/0, corpus_roundtrip
+  7/0, mcr_roundtrip_losses 7/0), plus a flow-control audit that
+  found no provable bug (EXIT LOOP/REPEAT/IF/GOTO/PLAY MACRO
+  nesting, crossing and malformed loads already pinned by
+  property tests; flow 29/0, flow_edges 37/0): TYPE TEXT and the
+  SET CLIPBOARD prompt no longer truncate authored text at the
+  first raw " : " separator on load — the tail is rejoined like
+  TYPE DATE already did, so a hand-edited or pasted macro types
+  and prompts the full text in the file instead of a silently
+  shortened version; the canonical escaped form round-trips
+  unchanged. Residuals: the SET CLIPBOARD edit dialog still
+  rejects a new prompt containing " : ", IF CLIPBOARD compared
+  text still relies on escaping, and real Windows/macOS checks
+  remain below.
 - Two more audit slices merged 2026-12-17 (targeted tests green on
   the merged head: app scheduler 88/0, ui alias/validate/duplicate/
   ghost 32/0): schedule identity now folds letter case on Windows
