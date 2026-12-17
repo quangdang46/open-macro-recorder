@@ -10,12 +10,16 @@
 //!
 //! Startup flow (mirrors the specified order):
 //!
-//! 1. `LauncherRuntime::new()` — `LauncherStore::load()`
-//!    (`launcher.json`) + platform backend + playback host, exactly like
-//!    `Program.Main`'s `Settings.Load()` + `PlatformHost.Register()`.
-//! 2. Single-instance mutex (`{41758B52-...}` -> `InstanceKind::Launcher`
+//! 1. Single-instance mutex (`{41758B52-...}` -> `InstanceKind::Launcher`
 //!    lock file). A second instance forwards `ShowMe` and exits 0 — the
-//!    `WM_SHOWME2` broadcast equivalent.
+//!    `WM_SHOWME2` broadcast equivalent. Only the autostart self-heal
+//!    runs before it, so a forwarding launch still repoints a stale
+//!    logon entry at this exe.
+//! 2. `LauncherRuntime::new()` — `LauncherStore::load()`
+//!    (`launcher.json`) + platform backend + playback host, exactly like
+//!    `Program.Main`'s `Settings.Load()` + `PlatformHost.Register()`,
+//!    after the forward decision so a second instance never loads (or,
+//!    on Windows, registry-imports and writes back) the stores.
 //! 3. `register_all()` — `MainForm_Load`'s `RegisterAllHotkeys`.
 //! 4. Tray icon (`NotifyIcon` port, `tray.rs`) + `LauncherWindow` Slint
 //!    shell. `StartLauncherMinimized && arg[0] != "nominimize"` starts
@@ -317,6 +321,52 @@ fn main_inner() -> ExitCode {
     // (see `heal_stale_auto_start_registration`).
     launcher_dialogs::heal_stale_auto_start_registration();
 
+    // The rest of the GUI setup (chrome-theme probe, font
+    // registration, settings/store loads) deliberately runs AFTER
+    // the single-instance check below: a second instance only
+    // forwards ShowMe to the running one and exits, and none of
+    // that setup is needed to forward. Running it here would make
+    // every forwarded launch walk the system font trees and
+    // initialise the Slint platform backend (panicking with no
+    // display, before the forward could happen), spawn the Linux
+    // portal watcher thread, sweep the config dir, and — on
+    // Windows, when a JSON store is missing or unusable — import
+    // the legacy registry values and write the store back under
+    // the running instance. The instance lock itself only needs
+    // the config dir path.
+
+    // Named mutex -> SingleInstanceGuard; second instance broadcasts
+    // ShowMe (WM_SHOWME2) and exits 0.
+    let guard = match LauncherRuntime::try_acquire_instance() {
+        Ok(guard) => Some(guard),
+        Err(AcquireError::AlreadyRunning) => {
+            if let Err(e) = LauncherRuntime::forward_show_me() {
+                openrecorder_engine::err_line!(
+                    "openrecorder-launcher: cannot reach the running instance: {e}"
+                );
+            }
+            return ExitCode::SUCCESS;
+        }
+        Err(AcquireError::Io(e)) => {
+            // Same degraded-mode choice as the recorder's main.rs: an
+            // FS-level lock failure must not silently duplicate a
+            // running launcher — try forwarding first, run unguarded
+            // only when no instance server answers.
+            openrecorder_engine::err_line!(
+                "openrecorder-launcher: instance lock unavailable ({e}); trying forward"
+            );
+            if LauncherRuntime::forward_show_me().is_ok() {
+                return ExitCode::SUCCESS;
+            }
+            None
+        }
+    };
+    // Held for the process lifetime — dropping releases the lock.
+    let _guard = guard;
+
+    // GUI setup for the instance that will run the UI, deferred
+    // past the forward decision above but still before any window
+    // exists.
     // Snapshot the OS dark-mode flag before any appearance override —
     // caption chrome follows the system appearance.
     openrecorder_ui::strips::init_chrome_dark();
@@ -334,36 +384,7 @@ fn main_inner() -> ExitCode {
 
     let runtime = LauncherRuntime::new();
 
-    // Named mutex -> SingleInstanceGuard; second instance broadcasts
-    // ShowMe (WM_SHOWME2) and exits 0.
-    match LauncherRuntime::try_acquire_instance() {
-        Ok(guard) => {
-            // Held for the process lifetime — dropping releases the lock.
-            let _guard = guard;
-            run_launcher(runtime, args)
-        }
-        Err(AcquireError::AlreadyRunning) => {
-            if let Err(e) = LauncherRuntime::forward_show_me() {
-                openrecorder_engine::err_line!(
-                    "openrecorder-launcher: cannot reach the running instance: {e}"
-                );
-            }
-            ExitCode::SUCCESS
-        }
-        Err(AcquireError::Io(e)) => {
-            // Same degraded-mode choice as the recorder's main.rs: an
-            // FS-level lock failure must not silently duplicate a
-            // running launcher — try forwarding first, run unguarded
-            // only when no instance server answers.
-            openrecorder_engine::err_line!(
-                "openrecorder-launcher: instance lock unavailable ({e}); trying forward"
-            );
-            if LauncherRuntime::forward_show_me().is_ok() {
-                return ExitCode::SUCCESS;
-            }
-            run_launcher(runtime, args)
-        }
-    }
+    run_launcher(runtime, args)
 }
 
 /// Panic boundary for Slint callback/timer bodies: a panic unwinding
@@ -2923,6 +2944,68 @@ mod tests {
     use std::collections::BTreeSet;
     use std::rc::Rc;
     use std::sync::Arc;
+
+    #[test]
+    fn gui_setup_loads_run_after_single_instance_forward() {
+        // A second launcher instance only forwards ShowMe to the
+        // running one and exits, so nothing it does not need for the
+        // forward may run before the acquire/forward decision: font
+        // registration walks the system font trees and initialises
+        // the Slint platform backend (which panics with no display,
+        // so a headless second launch would die before forwarding),
+        // the chrome-theme probe spawns a portal watcher thread on
+        // Linux, and loading settings / the launcher store sweeps
+        // the config dir and — on Windows, when a JSON store is
+        // missing or unusable — imports the legacy registry values
+        // and writes the store back, which can clobber a save the
+        // running instance just made. All of it is only needed by a
+        // process that will run the UI, and still has to land before
+        // the UI runs (fonts/scale before the first window). The
+        // autostart self-heal is the deliberate exception: it runs
+        // before the check so even a forwarding launch repoints a
+        // stale logon entry at this exe.
+        let src = include_str!("openrecorder-launcher.rs");
+        let acquire = src
+            .find("LauncherRuntime::try_acquire_instance()")
+            .expect("single-instance acquire call site");
+        let heal = src
+            .find("heal_stale_auto_start_registration();")
+            .expect("autostart self-heal call site");
+        assert!(
+            heal < acquire,
+            "autostart self-heal must stay before the instance check \
+             so a forwarding launch still repoints a stale entry"
+        );
+        let run = src
+            .find("run_launcher(runtime, args)")
+            .expect("run_launcher call site");
+        for (what, needle) in [
+            ("chrome-theme probe", "init_chrome_dark();"),
+            ("Segoe UI font registration", "register_segoe_ui();"),
+            (
+                "MS Sans Serif font registration",
+                "register_ms_sans_serif();",
+            ),
+            (
+                "settings load / UI scale export",
+                "apply_ui_scale(&openrecorder_engine::load_settings())",
+            ),
+            (
+                "launcher runtime load",
+                "let runtime = LauncherRuntime::new();",
+            ),
+        ] {
+            let at = src
+                .find(needle)
+                .unwrap_or_else(|| panic!("{what} call site"));
+            assert!(
+                at > acquire,
+                "{what} must run after the single-instance forward \
+                 decision, not before it"
+            );
+            assert!(at < run, "{what} must still run before the UI runs");
+        }
+    }
 
     #[test]
     fn space_extends_live_type_ahead_only() {
