@@ -155,11 +155,11 @@ fn retained_hide_setter<T: 'static>(
 pub const INVALID_COLOR_MESSAGE: &str = "Enter valid color please";
 /// `MessageBox.Show("No image specified", "Error", ...)`.
 pub const NO_IMAGE_MESSAGE: &str = "No image specified";
-/// Enabled search rectangle whose Right/Bottom do not exceed
-/// Left/Top: the scan area is empty, so the search could never find
-/// anything while looking armed.
+/// Enabled search rectangle whose Right/Bottom are before Left/Top:
+/// playback scans Right/Bottom as the last pixel (inclusive), so only
+/// inverted edges scan nothing while looking armed.
 pub const INVALID_RECT_MESSAGE: &str =
-    "Enter a valid rectangle please — Right must be greater than Left and Bottom greater than Top, otherwise nothing can be found in it.";
+    "Enter a valid rectangle please — Right must not be less than Left and Bottom must not be less than Top, otherwise nothing can be found in it.";
 /// Specific-region width/height of zero (the image-region twin of
 /// [`INVALID_RECT_MESSAGE`]; wording matches the move-window size
 /// gate).
@@ -565,12 +565,13 @@ impl PixelSearchDraft {
                 updown_value(&self.right_text, -COORD_MAX, COORD_MAX, "Right")?,
                 updown_value(&self.bottom_text, -COORD_MAX, COORD_MAX, "Bottom")?,
             );
-            // An empty/inverted rectangle (the fresh-insert default
-            // is all zeros) scans no pixels at playback, so OK used
-            // to arm a search that could never match. Reject while
+            // Playback scans Right/Bottom as the last pixel
+            // (inclusive edges), so equal edges are a real single
+            // column/row/pixel — only an inverted rectangle scans
+            // no pixels and could never match. Reject that while
             // the group is enabled; unchecking it keeps the stored
             // edges writable through the lenient path below.
-            if rect.right <= rect.left || rect.bottom <= rect.top {
+            if rect.right < rect.left || rect.bottom < rect.top {
                 return Err(DialogReject::Message(INVALID_RECT_MESSAGE));
             }
             Ok(rect)
@@ -3336,8 +3337,8 @@ mod tests {
     fn pixel_search_updown_preserves_and_rejects() {
         // E2: multi-monitor edges (negative / >10000) round-trip
         // instead of clamping to the designer 0..=10000. (Ordered
-        // edges: an enabled empty/inverted rect rejects — see
-        // `pixel_search_enabled_rect_must_have_area`.)
+        // edges: an enabled inverted rect rejects — see
+        // `pixel_search_enabled_rect_must_not_be_inverted`.)
         let mut d = PixelSearchDraft {
             rgb_text: "FFFFFF".into(),
             search_rect: true,
@@ -3361,16 +3362,12 @@ mod tests {
     }
 
     #[test]
-    fn pixel_search_enabled_rect_must_have_area() {
-        // Checking "search in rectangle" with the fresh-insert
-        // all-zero edges (or inverted edges) used to arm a search
-        // over no pixels: it could never match, with no hint why.
-        for (top, left, bottom, right) in [
-            ("0", "0", "0", "0"),
-            ("10", "10", "10", "50"),
-            ("50", "10", "10", "50"),
-            ("10", "50", "50", "10"),
-        ] {
+    fn pixel_search_enabled_rect_must_not_be_inverted() {
+        // Playback treats Right/Bottom as the LAST scanned pixel
+        // (inclusive edges), so equal edges scan a real single
+        // column/row/pixel and must save; only inverted edges scan
+        // no pixels and could never match, with no hint why.
+        for (top, left, bottom, right) in [("50", "10", "10", "50"), ("10", "50", "50", "10")] {
             let d = PixelSearchDraft {
                 rgb_text: "FFFFFF".into(),
                 search_rect: true,
@@ -3391,17 +3388,27 @@ mod tests {
             d.search_rect = false;
             assert!(d.rect().is_ok());
         }
-        // A 1x1 rectangle is a real search area.
-        let d = PixelSearchDraft {
-            rgb_text: "FFFFFF".into(),
-            search_rect: true,
-            top_text: "10".into(),
-            left_text: "10".into(),
-            bottom_text: "11".into(),
-            right_text: "11".into(),
-            ..Default::default()
-        };
-        assert_eq!(d.rect(), Ok(Rect::new(10, 10, 11, 11)));
+        // Equal edges are a real search area under the inclusive
+        // playback scan: a single pixel, a single row, a single
+        // column (and the fresh-insert all-zero rect is pixel 0,0).
+        for (top, left, bottom, right, rect) in [
+            ("0", "0", "0", "0", Rect::new(0, 0, 0, 0)),
+            ("10", "10", "10", "10", Rect::new(10, 10, 10, 10)),
+            ("10", "10", "10", "50", Rect::new(10, 10, 50, 10)),
+            ("10", "10", "50", "10", Rect::new(10, 10, 10, 50)),
+            ("10", "10", "11", "11", Rect::new(10, 10, 11, 11)),
+        ] {
+            let d = PixelSearchDraft {
+                rgb_text: "FFFFFF".into(),
+                search_rect: true,
+                top_text: top.into(),
+                left_text: left.into(),
+                bottom_text: bottom.into(),
+                right_text: right.into(),
+                ..Default::default()
+            };
+            assert_eq!(d.rect(), Ok(rect), "rect T{top} L{left} B{bottom} R{right}");
+        }
     }
 
     #[test]
