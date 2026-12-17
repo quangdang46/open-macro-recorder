@@ -402,7 +402,13 @@ evidence from the named platform before it is marked done.
   translated instead of kept literal; the guard now scans every
   separator prefix for a real directory whose final component
   contains a backslash (standalone module tests 9/9, cargo
-  test-pending).
+  test-pending). OPEN FILE URL targets on Linux fixed
+  2026-12-17: a `scheme://` target was absolutised into a bogus
+  local path instead of dispatching to the scheme handler, URL
+  arguments never resolved a handler, and `$VAR`/`%VAR%` in a URL
+  query was expanded; all three now match the other platforms
+  (targeted tests 23/0). Clipboard commands audited clean the
+  same day (engine clipboard tests 49/0+1 ignored).
 
 ## Hard platform limits (documented, not bugs)
 
