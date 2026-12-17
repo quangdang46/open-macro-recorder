@@ -745,6 +745,103 @@ fn legacy_double_byte_encodings_decode_as_cp1252_mojibake() {
     );
 }
 
+/// No-BOM UTF-16/32 whose payload is mostly above U+00FF (CJK text)
+/// defeats the NUL-pattern sniff — both bytes of most units are
+/// non-zero — and used to open EMPTY, so a later Save baked the loss
+/// over the only copy. The structural rescue (ASCII keyword start,
+/// no NUL/replacement/control chars) must decode it in both
+/// endiannesses, including a single line with no trailing newline,
+/// while genuine UTF-8/Windows-1252 files (incl. one carrying a NUL
+/// in a text field) are never reinterpreted.
+#[test]
+fn utf16_32_no_bom_cjk_payload_rescued_structurally() {
+    let src = "TYPE TEXT : \u{3053}\u{3093}\u{306b}\u{3061}\u{306f}\u{4e16}\u{754c}\
+               \u{3053}\u{3093}\u{306b}\u{3061}\u{306f}\u{4e16}\u{754c}\r\nDELAY : 5\r\n";
+    let u16_bytes = |be: bool| -> Vec<u8> {
+        src.encode_utf16()
+            .flat_map(|u| if be { u.to_be_bytes() } else { u.to_le_bytes() })
+            .collect()
+    };
+    let u32_bytes = |be: bool| -> Vec<u8> {
+        src.chars()
+            .flat_map(|c| {
+                if be {
+                    (c as u32).to_be_bytes()
+                } else {
+                    (c as u32).to_le_bytes()
+                }
+            })
+            .collect()
+    };
+    for bytes in [
+        u16_bytes(false),
+        u16_bytes(true),
+        u32_bytes(false),
+        u32_bytes(true),
+    ] {
+        let text = mcr::decode_csharp_bytes(&bytes);
+        assert_eq!(text, src);
+        let cmds = mcr::parse_commands(&text).unwrap();
+        assert_eq!(names(&cmds), vec!["TYPE TEXT", "DELAY"]);
+    }
+    // Single line, no trailing newline, CJK-heavy.
+    let one = "TYPE TEXT : \u{4e2d}\u{6587}\u{4e2d}\u{6587}\u{4e2d}\u{6587}\u{4e2d}\u{6587}";
+    let bytes: Vec<u8> = one.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    assert_eq!(mcr::decode_csharp_bytes(&bytes), one);
+    // Bare keyword first, then CJK payload.
+    let bare =
+        "ENDIF\r\nCOMMENT : \u{4e2d}\u{6587}\u{6ce8}\u{91ca}\u{4e2d}\u{6587}\u{6ce8}\u{91ca}\r\n";
+    let bytes: Vec<u8> = bare.encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
+    assert_eq!(mcr::decode_csharp_bytes(&bytes), bare);
+
+    // Guards: genuine UTF-8 / Windows-1252 / NUL-carrying files are
+    // not reinterpreted as UTF-16/32.
+    let utf8 = "TYPE TEXT : \u{3053}\u{3093}\u{306b}\u{3061}\u{306f}\nDELAY : 5\n";
+    assert_eq!(mcr::decode_csharp_bytes(utf8.as_bytes()), utf8);
+    assert_eq!(
+        mcr::decode_csharp_bytes(b"TYPE TEXT : caf\xe9 caf\xe9\nDELAY : 5\n"),
+        "TYPE TEXT : caf\u{e9} caf\u{e9}\nDELAY : 5\n"
+    );
+    let cmds =
+        mcr::parse_commands(&mcr::decode_csharp_bytes(b"TYPE TEXT : a\0b\nDELAY : 1\n")).unwrap();
+    assert_eq!(names(&cmds), vec!["TYPE TEXT", "DELAY"]);
+}
+
+/// Repeated leading BOMs (editor prepending its BOM to a file that
+/// already had one): keeping the extra U+FEFF silently dropped the
+/// first command — and shifted a `LABEL` payload so its `GOTO` no
+/// longer matched. All leading BOMs are stripped in every encoding;
+/// a mid-file U+FEFF is left alone.
+#[test]
+fn repeated_leading_boms_are_stripped() {
+    // UTF-8 double/triple BOM.
+    for boms in [2, 3] {
+        let mut bytes = [0xEF, 0xBB, 0xBF].repeat(boms);
+        bytes.extend_from_slice(b"LABEL : start\nGOTO : start\n");
+        let text = mcr::decode_csharp_bytes(&bytes);
+        assert_eq!(text, "LABEL : start\nGOTO : start\n");
+        let cmds = mcr::parse_commands(&text).unwrap();
+        let lines: Vec<String> = cmds.iter().map(|c| c.lock().unwrap().to_line()).collect();
+        assert_eq!(lines, vec!["LABEL : start", "GOTO : start"]);
+    }
+    // UTF-16LE/BE and UTF-32LE double BOM.
+    let src = "DELAY : 5\nENDIF\n";
+    let mut le16 = vec![0xFF, 0xFE, 0xFF, 0xFE];
+    le16.extend(src.encode_utf16().flat_map(|u| u.to_le_bytes()));
+    assert_eq!(mcr::decode_csharp_bytes(&le16), src);
+    let mut be16 = vec![0xFE, 0xFF, 0xFE, 0xFF];
+    be16.extend(src.encode_utf16().flat_map(|u| u.to_be_bytes()));
+    assert_eq!(mcr::decode_csharp_bytes(&be16), src);
+    let mut le32 = vec![0xFF, 0xFE, 0x00, 0x00, 0xFF, 0xFE, 0x00, 0x00];
+    le32.extend(src.chars().flat_map(|c| (c as u32).to_le_bytes()));
+    assert_eq!(mcr::decode_csharp_bytes(&le32), src);
+    // Mid-file U+FEFF stays (pinned fixture behaviour).
+    assert_eq!(
+        mcr::decode_csharp_bytes("DELAY : 5\n\u{FEFF}DELAY : 6\n".as_bytes()),
+        "DELAY : 5\n\u{FEFF}DELAY : 6\n"
+    );
+}
+
 /// `GetCodeByKey`: `IndexOf("KeyCode") > -1` → `int.Parse(Substring(7))`
 /// throws on malformed input — the whole file parse aborts.
 #[test]
