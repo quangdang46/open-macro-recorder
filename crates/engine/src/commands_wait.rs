@@ -524,11 +524,33 @@ fn wait_loop(
     // Raw `PauseInMilliseconds` like the specified — a negative timeout fails the
     // `elapsed < timeout` test immediately instead of waiting |timeout|.
     let timeout = timeout_ms;
-    let start = host.tick_count();
-    while (timeout == 0 || host.tick_count() - start < timeout)
-        && check(host) != target
-        && !playback.is_stopped()
-    {
+    let mut start = host.tick_count();
+    loop {
+        if playback.is_stopped() {
+            return;
+        }
+        if timeout != 0 && host.tick_count() - start >= timeout {
+            return;
+        }
+        if playback.is_paused() {
+            // Freeze while paused: the worker only parks at command
+            // boundaries, so without this the deadline kept running
+            // (and the condition kept being polled/consumed) behind
+            // the "Paused" status — an unbounded wait could never
+            // actually be paused, and a timed wait resumed already
+            // expired. Shift `start` by the paused span so only
+            // unpaused time counts toward the timeout; resume with
+            // a live worker just clears the flag, so the wait picks
+            // up where it froze. Stop still breaks the freeze via
+            // the check above / `pause_execution`'s stop slices.
+            let pause_start = host.tick_count();
+            pause_execution(50, 0, Some(playback));
+            start = start.saturating_add(host.tick_count() - pause_start);
+            continue;
+        }
+        if check(host) == target {
+            return;
+        }
         // Cap the poll slice at the remaining timeout so a short
         // timeout (e.g. 100 ms) ends on time instead of after a full
         // 500 ms slice. `max(3)` keeps `pause_execution` sleeping
@@ -539,7 +561,18 @@ fn wait_loop(
         } else {
             (timeout - (host.tick_count() - start)).min(500).max(3)
         };
-        pause_execution(slice as i32, 0, Some(playback));
+        // Sleep the poll slice in <=50 ms chunks (without
+        // re-polling the condition) so a pause landing mid-slice
+        // freezes the deadline promptly instead of only being
+        // noticed after the slice — by which time a short timeout
+        // has already expired. `pause_execution` already returns
+        // early on stop; the chunk loop adds the pause check.
+        let mut remaining = slice;
+        while remaining > 0 && !playback.is_paused() && !playback.is_stopped() {
+            let step = remaining.min(50);
+            pause_execution(step as i32, 0, Some(playback));
+            remaining -= step;
+        }
     }
 }
 
@@ -742,10 +775,30 @@ impl WaitForCursorCommand {
 
 impl MacroCommand for WaitForCursorCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        while ctx.host.is_wait_cursor() && !ctx.playback.is_stopped() {
-            ctx.pause(500, 0);
+        loop {
+            if ctx.playback.is_stopped() {
+                return None;
+            }
+            if ctx.playback.is_paused() {
+                // Freeze like `wait_loop`: don't consume the cursor
+                // condition behind the "Paused" status. Stop breaks
+                // the freeze via the check above / `ctx.pause`'s
+                // stop slices.
+                ctx.pause(50, 0);
+                continue;
+            }
+            if !ctx.host.is_wait_cursor() {
+                return None;
+            }
+            // <=50 ms chunks like `wait_loop`, so a pause landing
+            // mid-slice freezes promptly instead of after 500 ms.
+            let mut remaining = 500;
+            while remaining > 0 && !ctx.playback.is_paused() && !ctx.playback.is_stopped() {
+                let step = remaining.min(50);
+                ctx.pause(step, 0);
+                remaining -= step;
+            }
         }
-        None
     }
 
     fn command_name(&self) -> &'static str {
@@ -987,6 +1040,11 @@ mod tests {
 
     struct MockPlayback {
         stopped: Cell<bool>,
+        /// Thread-flippable stop/pause flags for the pause-freeze
+        /// tests (the command runs on the test thread, so a helper
+        /// thread flips these mid-wait).
+        stopped_flag: Arc<AtomicBool>,
+        paused: Arc<AtomicBool>,
         prompt_value: i32,
         pause_wait_calls: Cell<usize>,
         resume_wait_calls: Cell<usize>,
@@ -997,6 +1055,8 @@ mod tests {
         fn new() -> Self {
             Self {
                 stopped: Cell::new(false),
+                stopped_flag: Arc::new(AtomicBool::new(false)),
+                paused: Arc::new(AtomicBool::new(false)),
                 prompt_value: 0,
                 pause_wait_calls: Cell::new(0),
                 resume_wait_calls: Cell::new(0),
@@ -1007,7 +1067,10 @@ mod tests {
 
     impl PlaybackHost for MockPlayback {
         fn is_stopped(&self) -> bool {
-            self.stopped.get()
+            self.stopped.get() || self.stopped_flag.load(Ordering::SeqCst)
+        }
+        fn is_paused(&self) -> bool {
+            self.paused.load(Ordering::SeqCst)
         }
         fn pause_playback(&mut self) {}
         fn resume_playback(&mut self) {}
@@ -1838,6 +1901,90 @@ mod tests {
             crate::command::take_wait_user_pending_unregisters().len(),
             2
         );
+    }
+
+    #[test]
+    fn wait_timeout_freezes_while_playback_paused() {
+        // Pause only parks the worker at command boundaries, so a
+        // WAIT whose deadline kept running while paused timed out
+        // behind the "Paused" status: on resume the macro proceeded
+        // as if the window never appeared, even though the user
+        // paused precisely to freeze it. The deadline must freeze
+        // for the paused span (and the condition must not be polled
+        // or consumed meanwhile).
+        let mut f = Fixture::new();
+        f.host.window_exists_result = false;
+        let paused = Arc::clone(&f.playback.paused);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            paused.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(600));
+            paused.store(false, Ordering::SeqCst);
+        });
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "Ghost".to_string();
+        cmd.pause_in_milliseconds = 400;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        flipper.join().unwrap();
+        // 400 ms of unpaused waiting + ~600 ms paused; without the
+        // freeze this returns at ~400 ms, long before resume.
+        assert!(
+            elapsed >= Duration::from_millis(800),
+            "wait timed out during pause: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_millis(2500), "elapsed {elapsed:?}");
+    }
+
+    #[test]
+    fn wait_for_cursor_freezes_while_playback_paused() {
+        // Same freeze for the unbounded cursor wait: the wait
+        // condition must not be consumed while paused (previously
+        // the wait completed behind the "Paused" status and the
+        // macro parked at the NEXT command instead).
+        let mut f = Fixture::new();
+        f.host.wait_cursor_remaining.store(1, Ordering::SeqCst);
+        f.playback.paused.store(true, Ordering::SeqCst);
+        let paused = Arc::clone(&f.playback.paused);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            paused.store(false, Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        WaitForCursorCommand::new().process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        flipper.join().unwrap();
+        // ~300 ms frozen + one 500 ms poll slice after resume;
+        // without the freeze this exits at ~500 ms, still paused.
+        assert!(
+            elapsed >= Duration::from_millis(650),
+            "cursor wait ran during pause: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_millis(2500), "elapsed {elapsed:?}");
+    }
+
+    #[test]
+    fn wait_stop_breaks_pause_freeze_promptly() {
+        // The freeze must not wedge stop: aborting while paused
+        // inside an unbounded wait exits promptly (stop clears the
+        // pause flag engine-side, and the freeze slices check it).
+        let mut f = Fixture::new();
+        f.host.window_exists_result = false;
+        f.playback.paused.store(true, Ordering::SeqCst);
+        let stopped = Arc::clone(&f.playback.stopped_flag);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            stopped.store(true, Ordering::SeqCst);
+        });
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "Ghost".to_string();
+        cmd.pause_in_milliseconds = 0; // unbounded
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        flipper.join().unwrap();
+        assert!(elapsed < Duration::from_millis(1000), "elapsed {elapsed:?}");
     }
 
     #[test]

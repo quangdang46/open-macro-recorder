@@ -480,6 +480,17 @@ pub trait PlatformHost: Send + Sync {
 /// C# split between the static `Host` bag and `PlayList.Host`.
 pub trait PlaybackHost: Send {
     fn is_stopped(&self) -> bool;
+    /// Whether playback is currently paused (pause hotkey / strip
+    /// button / pause-on-mouse). The worker only parks at command
+    /// boundaries, so a long-running WAIT polls this to freeze its
+    /// deadline and condition checks while paused instead of timing
+    /// out or consuming its condition behind the "Paused" status.
+    /// Default `false`: hosts that never pause (direct command
+    /// execution in tests) keep the plain wait behaviour; the
+    /// engine's `PlaybackProxy` reports the real flag.
+    fn is_paused(&self) -> bool {
+        false
+    }
     fn pause_playback(&mut self);
     /// `PAUSE PLAYBACK` dispatch: returns `true` when the host already
     /// satisfied the pause itself (e.g. a terminal host that blocked
