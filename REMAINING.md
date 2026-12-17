@@ -7,6 +7,20 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: ui edit_flow 131/0, ui schedule 8/0): undo of a
+  non-contiguous delete/cut now restores each row at its original
+  index instead of re-inserting the rows as one block at the first
+  deleted index, which stranded an ELSE outside its IF/END IF and
+  silently changed which branch plays (redo still removes exactly
+  the restored rows); and clicking OK with the mouse in the
+  Schedule dialog after typing an invalid first-run date/time
+  (31/2, 24:00, blank) now rejects with a warning and keeps the
+  dialog open, instead of the focus-loss commit silently restoring
+  the old date and scheduling it — matching the Enter path, with
+  the invalid text left visible for correction. Residuals: undo
+  still does not re-select restored rows, and real-desktop GUI
+  click-through remains DOC-20.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: ui edit_flow 129/0, engine updown 1/0, ui
   updown 4/0): paste now has a byte cap (the same 256 MiB bound
   the macro file reader uses, checked before parsing, no full-text
