@@ -39,7 +39,7 @@ use std::time::Duration;
 use openrecorder_engine::single_instance::AcquireError;
 use openrecorder_ui::launcher::{next_sort, HotkeyEntry};
 use openrecorder_ui::launcher_dialogs::{
-    self, commit_edit, commit_settings, settings_draft_from_form,
+    self, commit_edit, commit_settings, settings_draft_from_form, LauncherSettingsCommitError,
 };
 use openrecorder_ui::launcher_runtime::{LauncherRuntime, GHOST_ROW_ID_BASE};
 use openrecorder_ui::strips::{self, PlaybackStripState};
@@ -2660,7 +2660,19 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
                             launcher_dialog_closed(&state);
                             let _ = form.hide();
                         }
-                        Err(e) => {
+                        Err(LauncherSettingsCommitError::Conflict(message)) => {
+                            // Same as the main Settings dialog: show
+                            // the conflict verbatim and keep the
+                            // dialog open so the abort chord can be
+                            // changed; nothing was saved.
+                            openrecorder_ui::dialog_shell::native_message_box(
+                                "Error",
+                                message,
+                                openrecorder_ui::dialog_shell::NativeMessageIcon::Error,
+                                openrecorder_ui::dialog_shell::NativeMessageButtons::Ok,
+                            );
+                        }
+                        Err(LauncherSettingsCommitError::Persist(e)) => {
                             // U6: never close as if saved — tell the
                             // user (the error names any partial
                             // commit) and keep the dialog open so

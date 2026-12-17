@@ -26,7 +26,11 @@
 //!   host-side (`browse()` callback) — `rfd` is not a `ui` dependency.
 //! - `SettingsForm` edits five values: `AutoStart` + `StartMinimized`
 //!   (launcher-only) and `AbortPlayKey`/`AbortPlayKeyMod`/`HidePlayWnd`
-//!   (shared engine `Settings`, delegated in C# too).
+//!   (shared engine `Settings`, delegated in C# too). Its OK also
+//!   runs the main Settings dialog's abort-vs-Play/Pause duplicate
+//!   check ([`validate_settings_draft`]): this dialog is the other
+//!   place the abort chord can be set, and the engine arms it
+//!   alongside the stored `PausePlayKey`.
 //!
 //! internal notes:
 //! - `Settings.AutoStart` writes `HKCU\...\CurrentVersion\Run`
@@ -270,7 +274,11 @@ pub fn settings_draft(
         auto_start,
         start_minimized: store.start_minimized,
         hide_play_wnd: settings.hide_play_wnd,
-        abort_play_key: settings.abort_play_key,
+        // A garbage VK displays as "None"/"?" yet would commit back
+        // verbatim; seed it unbound so display and commit agree
+        // (load already sanitizes — this covers in-memory settings),
+        // like `HotkeyDraft::from_entry`.
+        abort_play_key: sanitize_hotkey_vk(settings.abort_play_key),
         // HotkeyModifiersNative drops the Win bit on load.
         abort_play_key_mod: (settings.abort_play_key_mod.0 & LAUNCHER_MOD_MASK),
     }
@@ -323,17 +331,70 @@ pub fn apply_settings_draft(
 ) {
     auto_start.auto_start = draft.auto_start;
     store.start_minimized = draft.start_minimized;
-    settings.abort_play_key = draft.abort_play_key;
+    settings.abort_play_key = sanitize_hotkey_vk(draft.abort_play_key);
     settings.abort_play_key_mod = HotkeyModifiers(draft.abort_play_key_mod & LAUNCHER_MOD_MASK);
     settings.hide_play_wnd = draft.hide_play_wnd;
 }
 
-/// `btnOk_Click` end-to-end: persist all five values. Writes
-/// `launcher_settings.json` (AutoStart), `launcher.json` via the runtime
-/// (StartMinimized) and `settings.json` (the shared engine trio) — the
-/// same stores [`settings_draft_for_runtime`] reads. Returns the first
-/// I/O error (the specified registry setters swallow errors; we surface them
-/// like `settings_store::save_settings`).
+/// Verbatim conflict text shared with the main Settings dialog's
+/// `ValidateHotkeys` abort-vs-Play/Pause check.
+pub const ABORT_PAUSE_CONFLICT_MESSAGE: &str =
+    "Sorry, you can't assign the same hotkey to 'Abort playback' and 'Play/Pause'";
+
+/// The one duplicate-chord check this dialog owes: it edits only
+/// `AbortPlayKey`, but the playback engine arms that chord alongside
+/// `PausePlayKey` (set in the main Settings dialog / the shared
+/// store), and registration is first-wins — abort registers first,
+/// so an identical chord silently kills Play/Pause (pause, resume
+/// and restart-by-hotkey) for every launcher playback. Semantics
+/// mirror the main dialog exactly: chords compare on
+/// `(vk, modifiers)` with modifiers masked to the three bits the
+/// capture control can represent, and an unbound abort chord
+/// (`vk == 0`, via Backspace/Delete or a modifier-only capture;
+/// out-of-range VKs sanitize to unbound) never conflicts. The
+/// other main-dialog pairs need no launcher counterpart — Record /
+/// Abort-record / Step-by-step are never armed during launcher
+/// playback, and launcher macro entries unregister for the run, so
+/// reusing their chord for abort is the idle-launches /
+/// playing-aborts behaviour, not a collision.
+pub fn validate_settings_draft(
+    draft: &LauncherSettingsDraft,
+    settings: &Settings,
+) -> Result<(), &'static str> {
+    let abort_vk = sanitize_hotkey_vk(draft.abort_play_key);
+    if abort_vk != 0
+        && abort_vk == sanitize_hotkey_vk(settings.pause_play_key)
+        && draft.abort_play_key_mod & LAUNCHER_MOD_MASK
+            == settings.pause_play_key_mod.0 & LAUNCHER_MOD_MASK
+    {
+        return Err(ABORT_PAUSE_CONFLICT_MESSAGE);
+    }
+    Ok(())
+}
+
+/// Why a launcher Settings OK did not take effect; the dialog stays
+/// open in both cases, mirroring the main dialog's
+/// `SettingsCommitError` split so a hotkey conflict is never
+/// reported as a save failure.
+#[derive(Debug)]
+pub enum LauncherSettingsCommitError {
+    /// Abort chord duplicates Play/Pause — verbatim MessageBox text.
+    /// Nothing was persisted or applied.
+    Conflict(&'static str),
+    /// Persisting failed (the message names any partial commit).
+    Persist(io::Error),
+}
+
+/// `btnOk_Click` end-to-end: validate the abort chord against the
+/// stored Play/Pause chord ([`validate_settings_draft`] — on
+/// conflict nothing persists and the caller keeps the dialog open,
+/// like the main Settings dialog), then persist all five values.
+/// Writes `launcher_settings.json` (AutoStart), `launcher.json` via
+/// the runtime (StartMinimized) and `settings.json` (the shared
+/// engine trio) — the same stores [`settings_draft_for_runtime`]
+/// reads. Returns the first I/O error (the specified registry
+/// setters swallow errors; we surface them like
+/// `settings_store::save_settings`).
 ///
 /// The engine trio is also pushed into the running
 /// [`LauncherRuntime`]'s playback engine — the specified `Settings` setters are
@@ -343,7 +404,10 @@ pub fn apply_settings_draft(
 /// registry values only in `SaveHotkeysToRegistry` on `FormClosing`,
 /// so the HKCU hotkey export is deferred to the close path — the JSON
 /// store and `StartLauncherMinimized` still persist immediately.
-pub fn commit_settings(runtime: &LauncherRuntime, draft: &LauncherSettingsDraft) -> io::Result<()> {
+pub fn commit_settings(
+    runtime: &LauncherRuntime,
+    draft: &LauncherSettingsDraft,
+) -> Result<(), LauncherSettingsCommitError> {
     // U6: persist the JSON stores FIRST and apply the OS autostart
     // registration LAST. Previously `apply_auto_start` ran first and
     // its failure was only logged, so a save error midway left the OS
@@ -370,16 +434,21 @@ pub fn commit_settings(runtime: &LauncherRuntime, draft: &LauncherSettingsDraft)
         }
     };
     let mut settings = settings_store::load_settings();
-    settings.abort_play_key = draft.abort_play_key;
+    // Validate BEFORE the first write: a conflict must leave every
+    // store (and the live engine) untouched, not half-saved.
+    validate_settings_draft(draft, &settings).map_err(LauncherSettingsCommitError::Conflict)?;
+    settings.abort_play_key = sanitize_hotkey_vk(draft.abort_play_key);
     settings.abort_play_key_mod = HotkeyModifiers(draft.abort_play_key_mod & LAUNCHER_MOD_MASK);
     settings.hide_play_wnd = draft.hide_play_wnd;
-    step("settings.json", settings_store::save_settings(&settings))?;
+    step("settings.json", settings_store::save_settings(&settings))
+        .map_err(LauncherSettingsCommitError::Persist)?;
     step(
         "launcher_settings.json",
         save_launcher_settings(&LauncherSettingsStore {
             auto_start: draft.auto_start,
         }),
-    )?;
+    )
+    .map_err(LauncherSettingsCommitError::Persist)?;
     // Persist `StartLauncherMinimized` through a store CLONE: mutating
     // the runtime first meant a failed save + Cancel still left the
     // new value in memory, and the save-on-exit then persisted the
@@ -387,13 +456,14 @@ pub fn commit_settings(runtime: &LauncherRuntime, draft: &LauncherSettingsDraft)
     // (and every later step) succeeded.
     let mut store = runtime.store();
     store.start_minimized = draft.start_minimized;
-    step("launcher.json", store.save_store())?;
+    step("launcher.json", store.save_store()).map_err(LauncherSettingsCommitError::Persist)?;
     // `Settings.AutoStart` setter — writes/deletes the OS login-item
     // registration, now only once every store above persisted.
     step(
         "autostart registration",
         apply_auto_start_platform(draft.auto_start),
-    )?;
+    )
+    .map_err(LauncherSettingsCommitError::Persist)?;
     runtime.set_start_minimized(draft.start_minimized);
     // Live engine settings likewise apply only after every persist
     // step succeeded — a failed OK + Cancel must not leave the new
@@ -1714,6 +1784,86 @@ mod tests {
         );
         assert_eq!(store.entries.len(), 0);
         assert!(store.entries.len() <= MAX_HOTKEYS);
+    }
+
+    #[test]
+    fn settings_validate_rejects_abort_equal_to_pause() {
+        // The launcher dialog edits only the abort chord, but the
+        // engine arms it alongside the stored Play/Pause chord and
+        // registration is first-wins (abort first) — an identical
+        // chord silently killed pause/resume/restart-by-hotkey for
+        // every launcher playback. The main Settings dialog already
+        // rejects this pair; the launcher OK must too, with the
+        // same message.
+        let settings = Settings::default(); // pause = Ctrl+P, abort = Ctrl+Q
+        let mut draft = LauncherSettingsDraft {
+            abort_play_key: settings.pause_play_key,
+            abort_play_key_mod: MOD_CTRL,
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_settings_draft(&draft, &settings),
+            Err(ABORT_PAUSE_CONFLICT_MESSAGE)
+        );
+        // Same vk, different modifiers is a different chord.
+        draft.abort_play_key_mod = MOD_ALT;
+        assert_eq!(validate_settings_draft(&draft, &settings), Ok(()));
+        // The stored default abort chord passes, of course.
+        draft.abort_play_key = settings.abort_play_key;
+        draft.abort_play_key_mod = MOD_CTRL;
+        assert_eq!(validate_settings_draft(&draft, &settings), Ok(()));
+        // Unbound abort (Backspace/Delete, or a modifier-only
+        // capture leaving vk=0 with mods set) never conflicts —
+        // registration skips vk=0, even when Play/Pause is unbound
+        // with the same modifiers.
+        let unbound_pause = Settings {
+            pause_play_key: 0,
+            ..Settings::default()
+        };
+        draft.abort_play_key = 0;
+        draft.abort_play_key_mod = MOD_CTRL;
+        assert_eq!(validate_settings_draft(&draft, &unbound_pause), Ok(()));
+        // Out-of-range VKs sanitize to unbound instead of comparing
+        // (and storing) garbage.
+        draft.abort_play_key = 999_999;
+        assert_eq!(validate_settings_draft(&draft, &settings), Ok(()));
+        // Modifier comparison masks to the bits the capture control
+        // can represent, like the main dialog: a stored Win bit on
+        // Play/Pause does not make Ctrl+P a different chord there.
+        let win_pause = Settings {
+            pause_play_key_mod: HotkeyModifiers::CONTROL | HotkeyModifiers::WIN,
+            ..Settings::default()
+        };
+        draft.abort_play_key = win_pause.pause_play_key;
+        draft.abort_play_key_mod = MOD_CTRL | MOD_WIN;
+        assert_eq!(
+            validate_settings_draft(&draft, &win_pause),
+            Err(ABORT_PAUSE_CONFLICT_MESSAGE)
+        );
+        // Garbage abort VKs also seed/commit as unbound, so the
+        // displayed "None" is what an OK stores.
+        let garbage = Settings {
+            abort_play_key: -5,
+            ..Settings::default()
+        };
+        let store = LauncherStore {
+            entries: Vec::new(),
+            start_minimized: true,
+        };
+        assert_eq!(settings_draft(&store, &garbage, false).abort_play_key, 0);
+        let mut store = store;
+        let mut applied = Settings::default();
+        let mut auto = LauncherSettingsStore::default();
+        apply_settings_draft(
+            &mut store,
+            &mut applied,
+            &mut auto,
+            &LauncherSettingsDraft {
+                abort_play_key: 999_999,
+                ..Default::default()
+            },
+        );
+        assert_eq!(applied.abort_play_key, 0);
     }
 
     #[test]
