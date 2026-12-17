@@ -2007,6 +2007,11 @@ export component MainWindow inherits Window {
         KeyBinding { keys: @keys(Alt + F4); activated => { root.menu-shortcut("file.exit"); } }
         KeyBinding { keys: @keys(Control + Z); activated => { root.menu-shortcut("edit.undo"); } }
         KeyBinding { keys: @keys(Control + Y); activated => { root.menu-shortcut("edit.redo"); } }
+        // Ctrl+Shift+Z is the redo chord users reach for on
+        // Linux/macOS; the menu advertises Ctrl+Y, both route to
+        // the same action (dialog text fields are separate
+        // windows and keep their own text undo/redo).
+        KeyBinding { keys: @keys(Control + Shift + Z); activated => { root.menu-shortcut("edit.redo"); } }
         KeyBinding { keys: @keys(Control + X); activated => { root.menu-shortcut("edit.cut"); } }
         KeyBinding { keys: @keys(Control + C); activated => { root.menu-shortcut("edit.copy"); } }
         KeyBinding { keys: @keys(Control + V); activated => { root.menu-shortcut("edit.paste"); } }

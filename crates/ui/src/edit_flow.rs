@@ -410,49 +410,88 @@ impl UndoEngine {
         }
     }
 
-    /// An undo/redo re-inserted fresh row objects for a payload
-    /// (`restored`). Other entries logged against the ORIGINAL
-    /// rows (an earlier `AddCommands` for a row later deleted and
-    /// restored, a later `DeleteCommands` for a row re-added by
-    /// redo) hold dead identities for them: their inverse removal
-    /// then resolves only the surviving subset — leaving the
-    /// restored row behind, and the next redo duplicates it.
-    /// Re-point each dead identity at the restored row whose
-    /// serialization matches the payload line logged for that
-    /// slot (rows and payload lines are logged in the same
-    /// order; identical lines consume distinct restored rows
-    /// within one entry, but entries re-point independently —
-    /// an Add and a Delete may both own the same live row).
-    pub fn repoint_dead_rows(&mut self, except: usize, restored: &[SharedCommand]) {
-        if restored.is_empty() {
+    /// An undo/redo re-inserted fresh row objects (`restored`)
+    /// for the rows the applied action previously pointed at
+    /// (`previous`, in payload order). Other entries logged
+    /// against those same row objects (an earlier `AddCommands`
+    /// for a row later deleted and restored, a later
+    /// `DeleteCommands` for a row re-added by redo) still hold
+    /// the old identities: their inverse removal then finds
+    /// nothing in the document — leaving the restored row
+    /// behind, and the next redo duplicates it. Re-point exactly
+    /// those identities, matched by allocation identity against
+    /// `previous`, at the corresponding restored row.
+    ///
+    /// Matching by serialized text instead is wrong with
+    /// duplicate rows (identical DELAY/ELSE/... lines are the
+    /// norm in a macro): two Add entries for two identical rows
+    /// both grabbed the first restored copy, so undoing both
+    /// removed one row and stranded the other; and redoing an
+    /// unrelated identical add hijacked earlier entries whose
+    /// row was long gone. Allocation identity is exact — a
+    /// `Weak` keeps its allocation unique for as long as the
+    /// entry holds it — and it also follows rows whose old
+    /// `Arc` is still alive outside the document (the playback
+    /// engine retains its loaded snapshot), which a
+    /// dead-only check missed.
+    pub fn repoint_restored_rows(
+        &mut self,
+        except: usize,
+        previous: &[Weak<Mutex<dyn MacroCommand>>],
+        payload: &str,
+        restored: &[SharedCommand],
+    ) {
+        if restored.is_empty() || previous.is_empty() {
             return;
         }
-        let restored_lines: Vec<String> = restored
-            .iter()
-            .map(|cmd| cmd.lock().unwrap_or_else(|e| e.into_inner()).to_line())
-            .collect();
+        // Previous slot -> restored slot. Rows, payload lines and
+        // restored rows are all in the same order, so equal
+        // counts map slot-for-slot (also covering payload lines
+        // whose re-serialization normalizes). A count mismatch
+        // means a payload line failed to re-parse and dropped
+        // out: align the survivors by line, in order, so slots
+        // after the drop still land on their own row.
+        let mut slot_map: Vec<Option<usize>> = vec![None; previous.len()];
+        if previous.len() == restored.len() {
+            for (slot, mapped) in slot_map.iter_mut().enumerate() {
+                *mapped = Some(slot);
+            }
+        } else {
+            let lines: Vec<&str> = payload.split('\n').filter(|l| !l.is_empty()).collect();
+            if lines.len() != previous.len() {
+                return;
+            }
+            let restored_lines: Vec<String> = restored
+                .iter()
+                .map(|cmd| cmd.lock().unwrap_or_else(|e| e.into_inner()).to_line())
+                .collect();
+            let mut next = 0;
+            for (slot, line) in lines.iter().enumerate() {
+                if let Some(i) = (next..restored.len()).find(|&i| restored_lines[i] == *line) {
+                    slot_map[slot] = Some(i);
+                    next = i + 1;
+                }
+            }
+        }
+        let mut by_ptr: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::with_capacity(previous.len());
+        for (slot, row) in previous.iter().enumerate() {
+            if let Some(restored_slot) = slot_map[slot] {
+                by_ptr
+                    .entry(row.as_ptr() as *const () as usize)
+                    .or_insert(restored_slot);
+            }
+        }
+        if by_ptr.is_empty() {
+            return;
+        }
         for (pos, action) in self.actions.iter_mut().enumerate() {
-            if pos == except || action.rows.is_empty() {
+            if pos == except {
                 continue;
             }
-            let payload: Vec<&str> = action
-                .commands_str
-                .split('\n')
-                .filter(|l| !l.is_empty())
-                .collect();
-            let mut used = vec![false; restored.len()];
-            for (slot, row) in action.rows.iter_mut().enumerate() {
-                if row.upgrade().is_some() {
-                    continue;
-                }
-                let Some(line) = payload.get(slot) else {
-                    continue;
-                };
-                if let Some(i) =
-                    (0..restored.len()).find(|&i| !used[i] && restored_lines[i] == *line)
-                {
-                    used[i] = true;
-                    *row = Arc::downgrade(&restored[i]);
+            for row in &mut action.rows {
+                if let Some(&restored_slot) = by_ptr.get(&(row.as_ptr() as *const () as usize)) {
+                    *row = Arc::downgrade(&restored[restored_slot]);
                 }
             }
         }
@@ -462,9 +501,10 @@ impl UndoEngine {
     /// (`replace_command`): keep every logged identity pointing at
     /// the live row.
     pub fn replace_row(&mut self, old: &SharedCommand, new: &SharedCommand) {
+        let old_ptr = Arc::as_ptr(old) as *const () as usize;
         for action in &mut self.actions {
             for row in &mut action.rows {
-                if row.upgrade().is_some_and(|live| Arc::ptr_eq(&live, old)) {
+                if row.as_ptr() as *const () as usize == old_ptr {
                     *row = Arc::downgrade(new);
                 }
             }
@@ -1495,14 +1535,29 @@ impl AppState {
         // None resolving (document replaced under the entry) is a
         // no-op, never a neighbour delete.
         if !action.rows.is_empty() {
-            let mut indices: Vec<usize> = action
+            // One pass over the document with a pointer set —
+            // resolving each logged row with `position_of` made
+            // undoing a large paste/import/record (or redoing a
+            // large delete) quadratic in the macro size. Only the
+            // first occurrence of each logged identity is removed,
+            // matching the old per-row lookup.
+            let wanted: std::collections::HashSet<usize> = action
                 .rows
                 .iter()
-                .filter_map(|row| row.upgrade())
-                .filter_map(|cmd| self.collection.position_of(&cmd))
+                .map(|row| row.as_ptr() as *const () as usize)
                 .collect();
-            indices.sort_unstable();
-            indices.dedup();
+            let mut seen: std::collections::HashSet<usize> =
+                std::collections::HashSet::with_capacity(wanted.len());
+            let indices: Vec<usize> = self
+                .collection
+                .commands()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, cmd)| {
+                    let ptr = Arc::as_ptr(cmd) as *const () as usize;
+                    (wanted.contains(&ptr) && seen.insert(ptr)).then_some(i)
+                })
+                .collect();
             if indices.is_empty() {
                 return false;
             }
@@ -1589,7 +1644,12 @@ impl AppState {
                 // added a since-deleted row) must follow them, or
                 // undoing that entry leaves the restored row behind
                 // and its redo duplicates it.
-                self.undo.repoint_dead_rows(action_pos, &cmds);
+                self.undo.repoint_restored_rows(
+                    action_pos,
+                    &action.rows,
+                    &action.commands_str,
+                    &cmds,
+                );
                 // `BulkAddCommands` builds fresh `ListViewItem`s for the
                 // restored rows — they are NOT selected — while surviving
                 // selection/focus at or past the insert point shift by
@@ -1644,8 +1704,13 @@ impl AppState {
                 self.undo.set_rows(action_pos, &cmds);
                 // Same fresh-Arc re-pointing as undo-of-delete: a
                 // later Delete entry for these rows must follow the
-                // re-added objects, not the dead originals.
-                self.undo.repoint_dead_rows(action_pos, &cmds);
+                // re-added objects, not the originals.
+                self.undo.repoint_restored_rows(
+                    action_pos,
+                    &action.rows,
+                    &action.commands_str,
+                    &cmds,
+                );
                 // Re-added items were never selected in C# — only the
                 // surviving rows' selection/focus shift past the insert.
                 self.remap_after_insert(at, n);
@@ -5775,6 +5840,100 @@ mod tests {
         state.confirm_dialog();
         assert!(state.redo()); // redo delete
         assert_eq!(state.collection().to_lines(), "");
+    }
+
+    #[test]
+    fn undo_of_two_identical_adds_after_delete_undo_removes_both() {
+        // Two identical rows added by separate actions, deleted
+        // together, then restored by undoing the delete as fresh
+        // row objects. Each Add entry must follow ITS restored
+        // row: re-pointing both at the first restored copy (they
+        // serialize identically) makes the second Add undo a
+        // no-op and leaves a duplicate behind.
+        let mut state = AppState::new();
+        let _ = state.insert_command("ELSE");
+        state.set_clipboard_text("COMMENT : mid\r\n");
+        state.paste();
+        state.set_selection(&[1]);
+        state.set_current_index(Some(1));
+        let _ = state.insert_command("ELSE");
+        assert_eq!(state.collection().to_lines(), "ELSE\nCOMMENT : mid\nELSE\n");
+        state.set_selection(&[0, 2]);
+        state.delete_selected(false);
+        assert_eq!(state.collection().to_lines(), "COMMENT : mid\n");
+        // Undo the delete: both ELSE rows return (contiguous at
+        // the logged index, like the specified bulk add).
+        assert!(state.undo());
+        assert_eq!(state.collection().to_lines(), "ELSE\nELSE\nCOMMENT : mid\n");
+        // Undo the second ELSE insert, the paste, and the first
+        // ELSE insert — every row must go.
+        assert!(state.undo());
+        assert!(state.undo());
+        assert!(state.undo());
+        assert_eq!(state.collection().to_lines(), "");
+        // Redo everything: the delete removes both ELSE rows
+        // again, leaving only the pasted comment.
+        assert!(state.redo());
+        assert!(state.redo());
+        assert!(state.redo());
+        assert_eq!(state.collection().to_lines(), "ELSE\nCOMMENT : mid\nELSE\n");
+        assert!(state.redo());
+        assert_eq!(state.collection().to_lines(), "COMMENT : mid\n");
+    }
+
+    #[test]
+    fn redo_of_unrelated_identical_add_does_not_hijack_earlier_entries() {
+        // Insert ELSE, delete it, then paste an identical ELSE.
+        // Redoing the paste re-inserts a fresh ELSE — the earlier
+        // insert/delete entries (whose ELSE is long gone) must
+        // NOT be re-pointed at this unrelated copy just because
+        // the serialization matches, or undoing the first insert
+        // later no-ops and leaves a row behind.
+        let mut state = AppState::new();
+        let _ = state.insert_command("ELSE");
+        state.set_selection(&[0]);
+        state.delete_selected(false);
+        state.set_clipboard_text("ELSE\r\n");
+        state.paste();
+        assert_eq!(state.collection().to_lines(), "ELSE\n");
+        assert!(state.undo()); // undo paste
+        assert!(state.redo()); // redo paste: fresh ELSE row
+        state.set_selection(&[0]);
+        state.delete_selected(false);
+        assert!(state.undo()); // undo that delete: ELSE returns
+        assert_eq!(state.collection().to_lines(), "ELSE\n");
+        assert!(state.undo()); // undo paste
+        assert_eq!(state.collection().to_lines(), "");
+        assert!(state.undo()); // undo first delete: ELSE returns
+        assert_eq!(state.collection().to_lines(), "ELSE\n");
+        assert!(state.undo()); // undo first insert: it must go
+        assert_eq!(state.collection().to_lines(), "");
+    }
+
+    #[test]
+    fn undo_of_add_after_delete_undo_follows_row_retained_outside_document() {
+        // The playback engine retains its loaded command snapshot,
+        // so a deleted row's `Arc` can stay alive outside the
+        // document. Undoing the delete restores a fresh row
+        // object; the earlier paste entry must follow it even
+        // though its logged identity never died — otherwise
+        // undoing the paste removes only the surviving row and
+        // strands the restored one.
+        let mut state = AppState::new();
+        state.set_clipboard_text("DELAY : 1\r\nCOMMENT : b\r\n");
+        state.paste();
+        // Retain the DELAY row like a playback snapshot would.
+        let _retained = state.collection().get(0).cloned().unwrap();
+        state.set_selection(&[0]);
+        state.delete_selected(false);
+        assert!(state.undo()); // undo delete: DELAY returns fresh
+        assert_eq!(state.collection().to_lines(), "DELAY : 1\nCOMMENT : b\n");
+        assert!(state.undo()); // undo paste: both rows go
+        assert_eq!(state.collection().to_lines(), "");
+        assert!(state.redo()); // redo paste: exactly the two rows
+        assert_eq!(state.collection().to_lines(), "DELAY : 1\nCOMMENT : b\n");
+        assert!(state.redo()); // redo delete
+        assert_eq!(state.collection().to_lines(), "COMMENT : b\n");
     }
 
     #[test]
