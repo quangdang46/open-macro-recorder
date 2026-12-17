@@ -7,6 +7,20 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-17 (targeted tests green on
+  the merged head: engine keysym/vk 4/0, app cli 30/0, runner and
+  compile bins 19/0): the Separator (numpad comma) key now replays
+  as the real numpad key on Linux/X11 instead of the main-keyboard
+  comma (which also turned into `<` under a held Shift); and CLI /
+  runner validation now precedes side effects — `--play ""` is a
+  usage error like `--play=`, a compiled runner with a corrupt or
+  empty payload exits before any macOS permission prompt, and
+  `openrecorder-compile --help/--version`/unknown args no longer
+  load (and potentially write) settings. Residuals: GUI
+  `--play <bad file>` on macOS still prompts before opening the
+  file, non-UTF8 paths stay lossy in runner/`--play`, duplicate
+  flags are last-wins, several macOS VKs stay unmapped, and real
+  Windows/macOS checks remain below.
+- Two more audit slices merged 2026-12-17 (targeted tests green on
   the merged head: engine clipboard/type_text/held/stop 49/0, after
   one interaction fix): a stop landing between the held-input
   registry note and the physical Down injection no longer leaves
