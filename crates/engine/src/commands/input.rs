@@ -511,6 +511,26 @@ fn chrono_specifier(c: char, n: usize) -> String {
 
 // ---------- DELAY (DelayCommand) ----------
 
+/// Split a speed-scaled delay into the i32 chunks `ctx.pause` accepts,
+/// preserving the total. Non-positive or in-range values stay a single
+/// chunk (including the exact value, so `pause_execution`'s <=2ms no-op
+/// and negative-value handling are unchanged); a non-finite scaled
+/// value (only reachable with a nonsensical coefficient) degrades to
+/// the old saturating cast.
+fn delay_pause_chunks(scaled_ms: f64) -> Vec<i32> {
+    if !scaled_ms.is_finite() || scaled_ms <= i32::MAX as f64 {
+        return vec![scaled_ms as i32];
+    }
+    let mut remaining = scaled_ms as i64;
+    let mut chunks = Vec::new();
+    while remaining > 0 {
+        let chunk = remaining.min(i32::MAX as i64);
+        chunks.push(chunk as i32);
+        remaining -= chunk;
+    }
+    chunks
+}
+
 /// Port of `DelayCommand` — `'DELAY : <ms> [: 1 : <randMs>]'`, gray row.
 pub struct DelayCommand {
     pub pause_in_milliseconds: i32,
@@ -543,15 +563,21 @@ impl MacroCommand for DelayCommand {
             }
         }
         // `Math.Round` is banker's rounding — `round_ties_even` matches.
-        let ms = (self.pause_in_milliseconds as f64 * coefficient).round_ties_even() as i32;
-        ctx.pause(
-            ms,
-            if self.randomize {
-                self.randomize_milliseconds
-            } else {
-                0
-            },
-        );
+        // Keep the scaled value wide: at a coefficient above 1 a delay
+        // near i32::MAX scales past i32, and a plain `as i32` cast
+        // saturates, silently shortening playback. Pause in i32 chunks
+        // instead (the randomize add-on rides on the first chunk only,
+        // as before).
+        let scaled = (self.pause_in_milliseconds as f64 * coefficient).round_ties_even();
+        let randomize_ms = if self.randomize {
+            self.randomize_milliseconds
+        } else {
+            0
+        };
+        let chunks = delay_pause_chunks(scaled);
+        for (i, chunk) in chunks.iter().enumerate() {
+            ctx.pause(*chunk, if i == 0 { randomize_ms } else { 0 });
+        }
         None
     }
 
@@ -1661,6 +1687,22 @@ mod tests {
         run(&mut d, 1, &commands, &host, &mut playback, &settings);
         // Quirk: coefficient forced to 1.0 -> ~29ms instead of ~8ms.
         assert!(start.elapsed() >= Duration::from_millis(25));
+    }
+
+    #[test]
+    fn delay_pause_chunks_preserve_scaled_total() {
+        // In-range and non-positive values pass through as one chunk.
+        assert_eq!(delay_pause_chunks(500.0), vec![500]);
+        assert_eq!(delay_pause_chunks(0.0), vec![0]);
+        assert_eq!(delay_pause_chunks(-5.0), vec![-5]);
+        assert_eq!(delay_pause_chunks(i32::MAX as f64), vec![i32::MAX]);
+        // Scaled past i32 (coefficient > 1 on a near-max delay): chunks
+        // sum to the scaled total instead of saturating at i32::MAX.
+        let scaled = (i32::MAX as f64 * 1.3f64.powi(4)).round_ties_even();
+        let chunks = delay_pause_chunks(scaled);
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|c| *c > 0));
+        assert_eq!(chunks.iter().map(|c| *c as i64).sum::<i64>(), scaled as i64);
     }
 
     #[test]
