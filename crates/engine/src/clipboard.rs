@@ -228,6 +228,12 @@ impl PasteChordGuard<'_> {
             self.playback
                 .note_injected_key(vk, KeyboardEventType::KeyDown);
             self.host.send_key(vk, KeyboardEventType::KeyDown);
+            // Re-note after the injection, like `press`: a stop
+            // draining the registry between the first note and the
+            // injection would otherwise leave the restored key
+            // physically down and untracked.
+            self.playback
+                .note_injected_key(vk, KeyboardEventType::KeyDown);
             self.suspended.remove(0);
         }
     }
@@ -267,6 +273,9 @@ impl Drop for PasteChordGuard<'_> {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     playback.note_injected_key(vk, KeyboardEventType::KeyDown);
                     host.send_key(vk, KeyboardEventType::KeyDown);
+                    // Re-note after the injection (stop-race, as
+                    // in `press`/`restore_suspended`).
+                    playback.note_injected_key(vk, KeyboardEventType::KeyDown);
                 }));
             }
         }
@@ -952,10 +961,15 @@ mod tests {
             vec![
                 (161, KeyboardEventType::KeyDown),
                 (161, KeyboardEventType::KeyUp),
+                // Chord downs and the restored Shift are noted
+                // before AND after injection (stop-race re-note).
                 (162, KeyboardEventType::KeyDown),
+                (162, KeyboardEventType::KeyDown),
+                (86, KeyboardEventType::KeyDown),
                 (86, KeyboardEventType::KeyDown),
                 (86, KeyboardEventType::KeyUp),
                 (162, KeyboardEventType::KeyUp),
+                (161, KeyboardEventType::KeyDown),
                 (161, KeyboardEventType::KeyDown),
             ]
         );
@@ -984,6 +998,8 @@ mod tests {
                 playback.noted_keys,
                 vec![
                     (held_vk, KeyboardEventType::KeyDown),
+                    // 'V' down noted before AND after injection.
+                    (86, KeyboardEventType::KeyDown),
                     (86, KeyboardEventType::KeyDown),
                     (86, KeyboardEventType::KeyUp),
                 ],
