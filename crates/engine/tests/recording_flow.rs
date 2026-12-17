@@ -93,13 +93,22 @@ fn gaps_of_one_ms_or_less_emit_no_delay() {
     );
 }
 
-/// Delay magnitude saturates at `i32::MAX` like the specified `(int)Math.Min`.
+/// A gap past one DELAY field (`i32::MAX` ms) is split across
+/// consecutive DELAY lines summing to the full gap, not clamped.
 #[test]
-fn huge_delay_saturates_at_i32_max() {
+fn huge_delay_splits_at_i32_max() {
     let (mut rec, mut host, settings) = started(0);
     host.tick_ms = 5_000_000_000; // ~5e9 ms > i32::MAX
     rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
-    assert_eq!(lines(&rec)[0], "DELAY : 2147483647");
+    assert_eq!(
+        lines(&rec),
+        vec![
+            "DELAY : 2147483647".to_string(),
+            "DELAY : 2147483647".to_string(),
+            "DELAY : 705032706".to_string(),
+            "Keyboard : A : KeyDown".to_string(),
+        ]
+    );
 }
 
 /// First KeyUp after start is swallowed (the recording hotkey itself);

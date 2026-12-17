@@ -6,8 +6,10 @@
 //!
 //! Faithful quirks kept from the specified:
 //! - `AddDelay` inserts a `DELAY` command before each recorded event only
-//!   when the wall-clock delta is **> 1 ms**, capped at `int.MaxValue`, and
-//!   does NOT fire `CommandsChanged` (only real commands do).
+//!   when the monotonic-clock delta is **> 1 ms** (a gap longer than one
+//!   `DELAY` field can hold is split across consecutive `DELAY` commands
+//!   so the recorded total is preserved), and does NOT fire
+//!   `CommandsChanged` (only real commands do).
 //! - The first `KeyUp` after start/resume is skipped when the command list
 //!   is empty or `just_resumed` is set (the hotkey that started recording
 //!   must not be captured).
@@ -431,17 +433,34 @@ impl Recorder {
         let now = event_ms
             .unwrap_or_else(|| host.tick_count())
             .max(self.ready_floor_ms);
-        let delta = now - self.last_event_ms;
+        // Saturating: a broken/mixed clock domain must not overflow-panic
+        // (debug) or wrap to a small/negative delta (release).
+        let delta = now.saturating_sub(self.last_event_ms);
         self.last_event_ms = match event_ms {
             Some(_) => now.max(self.last_event_ms),
             None => host.tick_count().max(now),
         };
         if delta > 1 {
-            self.commands.push(shared(DelayCommand {
-                pause_in_milliseconds: delta.min(i32::MAX as i64) as i32,
-                randomize: false,
-                randomize_milliseconds: 0,
-            }));
+            // One DELAY field is i32 milliseconds (~24.8 days). Clamping
+            // a longer gap (recording left idle, or the machine asleep
+            // on a tick clock that counts suspend time) to a single
+            // i32::MAX silently shortened playback by the remainder;
+            // consecutive DELAY lines parse and play back as their sum,
+            // so split instead. The chunk cap (~680 years of gap) only
+            // bounds the damage from a wildly wrong clock reading —
+            // without it an absurd delta would allocate billions of
+            // commands here.
+            const MAX_DELAY_CHUNKS: i64 = 10_000;
+            let mut remaining = delta.min(i32::MAX as i64 * MAX_DELAY_CHUNKS);
+            while remaining > 0 {
+                let chunk = remaining.min(i32::MAX as i64);
+                self.commands.push(shared(DelayCommand {
+                    pause_in_milliseconds: chunk as i32,
+                    randomize: false,
+                    randomize_milliseconds: 0,
+                }));
+                remaining -= chunk;
+            }
         }
     }
 
@@ -801,11 +820,15 @@ impl Recorder {
         // before tap install returns — on a consent-gated portal
         // that gap is seconds). Their leading DELAY measured from
         // `start`, i.e. it is install latency, not user timing:
-        // drop it. The baseline already anchors at the last such
-        // event, so it must NOT move to `now` — that would eat the
-        // gap to the next event. Inter-event DELAYs recorded
-        // pre-ready are real and stay.
-        let leading_delay = self
+        // drop it (all chunks of it — a gap over one DELAY field is
+        // recorded as consecutive DELAYs, and consecutive leading
+        // DELAYs can only be chunks of that one gap, since every
+        // recorded event appends its command right after its delay).
+        // The baseline already anchors at the last such event, so it
+        // must NOT move to `now` — that would eat the gap to the next
+        // event. Inter-event DELAYs recorded pre-ready are real and
+        // stay.
+        while self
             .commands
             .first()
             .map(|c| {
@@ -813,8 +836,8 @@ impl Recorder {
                     .unwrap_or_else(|e| e.into_inner())
                     .is_delay_command()
             })
-            .unwrap_or(false);
-        if leading_delay {
+            .unwrap_or(false)
+        {
             self.commands.remove(0);
         }
     }
@@ -1325,6 +1348,134 @@ mod tests {
         assert_eq!(rec.commands()[1].lock().unwrap().command_name(), "DELAY");
         let d = rec.commands()[1].lock().unwrap();
         assert!(d.describe()[1] == "9");
+    }
+
+    fn delay_values(rec: &Recorder) -> Vec<i64> {
+        rec.commands()
+            .iter()
+            .filter_map(|c| c.lock().unwrap().delay_milliseconds().map(i64::from))
+            .collect()
+    }
+
+    /// A gap longer than one DELAY field (i32 ms, ~24.8 days — recording
+    /// left idle, or suspend time on a tick clock that counts it) must
+    /// be split across consecutive DELAYs summing to the full gap, not
+    /// clamped to a single i32::MAX. The split form must also survive
+    /// a save/load round-trip in both serialize shapes.
+    #[test]
+    fn long_gap_split_across_delays_and_round_trips() {
+        let gap = i32::MAX as i64 + 12_345;
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = gap;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        assert_eq!(delay_values(&rec), vec![i32::MAX as i64, 12_345]);
+        assert_eq!(rec.command_count(), 3);
+
+        for text in [
+            crate::mcr_write::serialize_commands(rec.commands()),
+            crate::mcr_write::serialize_commands_with_delay_prefixes(rec.commands()),
+        ] {
+            let parsed = crate::mcr::parse_commands(&text).unwrap();
+            let total: i64 = parsed
+                .iter()
+                .filter_map(|c| c.lock().unwrap().delay_milliseconds().map(i64::from))
+                .sum();
+            assert_eq!(total, gap, "round-trip via {text:?}");
+            assert_eq!(parsed.len(), 3, "round-trip via {text:?}");
+        }
+
+        // Boundary: exactly i32::MAX stays one DELAY, one ms more splits.
+        for (tick, expected) in [
+            (i32::MAX as i64, vec![i32::MAX as i64]),
+            (i32::MAX as i64 + 1, vec![i32::MAX as i64, 1]),
+        ] {
+            let (mut rec, mut host, settings) = started_recorder(0);
+            host.tick_ms = tick;
+            rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+            assert_eq!(delay_values(&rec), expected);
+        }
+    }
+
+    /// An absurd clock reading (mixed clock domains, broken backend)
+    /// must neither overflow nor allocate unbounded DELAY chunks: the
+    /// recorded total is capped, and the event itself still records.
+    #[test]
+    fn absurd_gap_is_capped_not_unbounded() {
+        let (mut rec, mut host, settings) = started_recorder(i64::MIN);
+        host.tick_ms = i64::MAX;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        let delays = delay_values(&rec);
+        assert_eq!(delays.len(), 10_000);
+        assert_eq!(delays.iter().sum::<i64>(), i32::MAX as i64 * 10_000);
+        assert_eq!(
+            rec.commands()
+                .last()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .command_name(),
+            "KEYBOARD"
+        );
+    }
+
+    /// A long pause is excluded from the recorded timing: resume
+    /// re-arms the delay clock, so even a 40-day pause contributes
+    /// nothing and the next gap measures from the resume.
+    #[test]
+    fn long_pause_contributes_no_delay() {
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        rec.pause();
+        host.tick_ms += 40 * 24 * 60 * 60 * 1000;
+        rec.resume(&host);
+        host.tick_ms += 100;
+        rec.on_key_event(0x42, KeyboardEventType::KeyDown, &host, &settings);
+        assert_eq!(delay_values(&rec), vec![10, 100]);
+    }
+
+    /// Direct-feed clock stepping backwards: the spanning delta is
+    /// negative and records no DELAY (never a negative/wrapped one),
+    /// the baseline re-arms at the stepped-back reading, and later
+    /// gaps are measured normally from there.
+    #[test]
+    fn backwards_clock_step_drops_one_delta_then_recovers() {
+        let (mut rec, mut host, settings) = started_recorder(10_000);
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        host.tick_ms = 5_000;
+        rec.on_key_event(0x42, KeyboardEventType::KeyDown, &host, &settings);
+        assert!(delay_values(&rec).is_empty());
+        host.tick_ms = 5_100;
+        rec.on_key_event(0x43, KeyboardEventType::KeyDown, &host, &settings);
+        assert_eq!(delay_values(&rec), vec![100]);
+    }
+
+    /// Hook-feed stamps arriving slightly out of order: the late stamp
+    /// records no DELAY and must not rewind the baseline, or the next
+    /// gap would be inflated by the rewind amount.
+    #[test]
+    fn hook_out_of_order_stamp_does_not_rewind_baseline() {
+        let (mut rec, host, settings) = started_recorder(0);
+        rec.on_key_event_at(0x41, KeyboardEventType::KeyDown, 10_000, &host, &settings);
+        rec.on_key_event_at(0x42, KeyboardEventType::KeyDown, 9_990, &host, &settings);
+        rec.on_key_event_at(0x43, KeyboardEventType::KeyDown, 10_100, &host, &settings);
+        assert_eq!(delay_values(&rec), vec![10_000, 100]);
+    }
+
+    /// A split leading gap recorded before the input source reported
+    /// ready is install latency: every chunk is dropped, not just the
+    /// first, and the next gap still measures from the last event.
+    #[test]
+    fn input_source_ready_drops_all_leading_delay_chunks() {
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = i32::MAX as i64 + 5_000;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        assert_eq!(rec.command_count(), 3);
+        rec.input_source_ready(&host);
+        assert_eq!(rec.command_count(), 1);
+        host.tick_ms += 100;
+        rec.on_key_event(0x42, KeyboardEventType::KeyDown, &host, &settings);
+        assert_eq!(delay_values(&rec), vec![100]);
     }
 
     /// Scripted clock for the `TimeGetTime` double-read test: each
