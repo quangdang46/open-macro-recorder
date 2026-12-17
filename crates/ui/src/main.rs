@@ -407,6 +407,20 @@ fn guard_ui_action(f: impl FnOnce()) {
     let _ = guard_ui_callback(f);
 }
 
+/// macOS TCC prompts (platform addition — Windows/Linux need
+/// none): the `request_*` helpers trigger the async system
+/// prompts; the app works without them but RECORD/PLAY/screen
+/// commands silently fail.
+fn request_macos_permissions() {
+    #[cfg(target_os = "macos")]
+    {
+        use eng::backends::macos::permissions;
+        permissions::request_accessibility();
+        permissions::request_input_monitoring();
+        permissions::request_screen_recording();
+    }
+}
+
 fn main_inner() -> ExitCode {
     // `Environment.GetCommandLineArgs` minus argv[0] — `CmdArgsList[1]`
     // is `raw[0]` here (see `app::cli` docs for the exact semantics).
@@ -473,33 +487,16 @@ fn main_inner() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // macOS TCC prompts (platform addition — Windows needs none): the
-    // request_* helpers trigger the async system prompts; the app works
-    // without them but RECORD/PLAY/screen commands silently fail.
-    // Hoisted above the `--play` early-return so scheduled/headless
-    // playback still gets the prompts on a fresh install.
-    #[cfg(target_os = "macos")]
-    {
-        use eng::backends::macos::permissions;
-        permissions::request_accessibility();
-        permissions::request_input_monitoring();
-        permissions::request_screen_recording();
-    }
-
-    // macOS bundled `.app`: Finder delivers double-clicked `.mcr`
-    // files as a kAEOpenDocuments Apple Event, not argv, and Slint's
-    // winit backend does not forward it — register our handler now,
-    // before the GUI/event loop exists, so the launch-time event is
-    // queued for the shell tick instead of dropped. Headless
-    // `--play` below never drains the queue, and registering in a
-    // process that turns out to be a forwarded second instance is
-    // harmless (LaunchServices sends the event to the running
-    // instance, not to a terminal-launched copy).
-    ui::open_documents::install_open_documents_handler();
-
     // Headless `--play file.mcr` runs BEFORE the single-instance check —
     // the reference design `Program.Main` order; scheduled tasks must work while
-    // the UI instance is up.
+    // the UI instance is up. The macOS permission prompts ride the
+    // `before_playback` hook so a missing/corrupt/empty file exits 1
+    // BEFORE any one-shot prompt fires (the user would otherwise
+    // grant Accessibility/Input Monitoring/Screen Recording only to
+    // learn the macro cannot play); a valid macro still prompts,
+    // after validation and before the platform host is created, so
+    // scheduled/headless playback gets the prompts on a fresh
+    // install exactly as before.
     if let Some(path) = &cli.headless_play {
         // `Environment.GetCommandLineArgs` strips ONE surrounding
         // quote pair per arg — mirror that, not `trim_matches` (which
@@ -508,8 +505,27 @@ fn main_inner() -> ExitCode {
             .strip_prefix('"')
             .and_then(|p| p.strip_suffix('"'))
             .unwrap_or(path);
-        return ExitCode::from(app::cli::play_file_headless(Path::new(path)) as u8);
+        return ExitCode::from(app::cli::play_file_headless_with_before_playback(
+            Path::new(path),
+            request_macos_permissions,
+        ) as u8);
     }
+
+    // GUI launch (including a second instance about to forward to
+    // the running one, and file-association opens): prompt up front
+    // as before — RECORD/PLAY/screen commands silently fail without
+    // the grants.
+    request_macos_permissions();
+
+    // macOS bundled `.app`: Finder delivers double-clicked `.mcr`
+    // files as a kAEOpenDocuments Apple Event, not argv, and Slint's
+    // winit backend does not forward it — register our handler now,
+    // before the GUI/event loop exists, so the launch-time event is
+    // queued for the shell tick instead of dropped. Registering in a
+    // process that turns out to be a forwarded second instance is
+    // harmless (LaunchServices sends the event to the running
+    // instance, not to a terminal-launched copy).
+    ui::open_documents::install_open_documents_handler();
 
     // GUI-only setup, after the headless `--play` return above.
     // Snapshot the OS dark-mode flag before `force_light_appearance`
