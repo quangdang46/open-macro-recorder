@@ -222,7 +222,6 @@ pub fn argb32_from_rgba(rgba: &[u8]) -> Vec<u8> {
 #[cfg(any(windows, target_os = "macos"))]
 mod imp {
     use super::{icon_rgba_from_bytes, TrayEvent, TrayMenuItem, TRAY_ICON_ICO, TRAY_TOOLTIP};
-    #[cfg(target_os = "macos")]
     use std::cell::Cell;
     #[cfg(target_os = "macos")]
     use std::time::{Duration, Instant};
@@ -267,6 +266,14 @@ mod imp {
         /// `&self`.
         #[cfg(target_os = "macos")]
         last_left_click: Cell<Option<Instant>>,
+        /// Latched when showing the icon failed (macOS status-item
+        /// creation is the fallible path): `is_available` reports
+        /// false so the host plain-minimises instead of hiding
+        /// behind an icon that never appeared, and the tick's
+        /// minimise poll does not retry (and re-log) every 50ms.
+        /// Cleared by the next `set_visible(false)` — the restore
+        /// path — so a later minimise tries showing again.
+        show_failed: Cell<bool>,
     }
 
     impl LauncherTray {
@@ -333,22 +340,48 @@ mod imp {
                 exit_item,
                 #[cfg(target_os = "macos")]
                 last_left_click: Cell::new(None),
+                show_failed: Cell::new(false),
             })
         }
 
         /// `MainForm_Resize`: `_notifyIcon1.Visible = minimized`. The C#
-        /// keeps the icon hidden while the window is shown.
-        pub fn set_visible(&self, visible: bool) {
-            let _ = self.icon.set_visible(visible);
+        /// keeps the icon hidden while the window is shown. Returns
+        /// whether the requested state was applied: the host shows
+        /// the icon BEFORE hiding the window and only hides on
+        /// `true`, so a failed show (macOS status-item creation)
+        /// degrades to a plain minimise instead of stranding the
+        /// window behind an icon that never appeared.
+        pub fn set_visible(&self, visible: bool) -> bool {
+            if visible && self.show_failed.get() {
+                return false;
+            }
+            match self.icon.set_visible(visible) {
+                Ok(()) => {
+                    self.show_failed.set(false);
+                    true
+                }
+                Err(e) => {
+                    if visible && !self.show_failed.replace(true) {
+                        openrecorder_engine::err_line!(
+                            "openrecorder-launcher: tray icon cannot be shown: {e}"
+                        );
+                    }
+                    if !visible {
+                        self.show_failed.set(false);
+                    }
+                    false
+                }
+            }
         }
 
         /// Whether a tray icon can actually be displayed right now —
         /// the host's strand guard keys minimise-to-tray on this, not
-        /// mere construction. The Windows/macOS shell tray always
-        /// exists once built; the Linux backend reports watcher
+        /// mere construction. The Windows/macOS shell tray exists
+        /// once built, unless showing the icon has already failed
+        /// (see `show_failed`); the Linux backend reports watcher
         /// presence instead (see its `is_available`).
         pub fn is_available(&self) -> bool {
-            true
+            !self.show_failed.get()
         }
 
         /// Drain pending tray-icon + menu events. Call on the UI thread
@@ -574,6 +607,15 @@ mod linux_imp {
         }
     }
 
+    /// Whether a request to show the icon must be refused because
+    /// no watcher/host can display it right now. Hiding is never
+    /// refused: the Passive state must apply even while offline so
+    /// a returning watcher does not resurrect the icon over a shown
+    /// window.
+    fn icon_show_refused(visible: bool, available: bool) -> bool {
+        visible && !available
+    }
+
     /// Live StatusNotifierItem equivalent of the tray icon. The
     /// service runs on its own thread; this handle is UI-thread only
     /// by convention, like the Windows/macOS backend.
@@ -633,17 +675,41 @@ mod linux_imp {
         /// watcher can die mid-session (shell restart, tray plugin
         /// disabled) while the window is shown, and hiding to the
         /// tray then would strand it — the host keys its
-        /// minimise-to-tray strand guard on this.
+        /// minimise-to-tray strand guard on this. A shut-down tray
+        /// service (its update channel closed) is likewise
+        /// unavailable even if no `watcher_offline` ever fired.
         pub fn is_available(&self) -> bool {
-            self.online.load(Ordering::Relaxed)
+            self.online.load(Ordering::Relaxed) && !self.handle.is_closed()
         }
 
         /// Icon shown iff the launcher window is hidden to the tray.
-        pub fn set_visible(&self, visible: bool) {
-            if self.visible.swap(visible, Ordering::Relaxed) != visible {
-                // Nudge ksni to re-read `status()` and emit NewStatus.
-                let _ = self.handle.update(|_| {});
+        /// Returns whether the requested state is actually in
+        /// effect: the host shows the icon BEFORE hiding the window
+        /// and only hides on `true`. Showing is refused outright
+        /// while no watcher/host can display the icon — latching
+        /// the Active flag then would pop the icon up when a watcher
+        /// returns, while the window is shown. The flag is set
+        /// before the ksni update so a watcher dying mid-show sees
+        /// "icon shown" in `watcher_offline` and queues a restore;
+        /// the availability re-check after the update then reports
+        /// `false` so the host does not hide in the first place.
+        pub fn set_visible(&self, visible: bool) -> bool {
+            if icon_show_refused(visible, self.is_available()) {
+                return false;
             }
+            if self.visible.swap(visible, Ordering::Relaxed) != visible
+                && self.handle.update(|_| {}).is_none()
+            {
+                // Tray service is gone: report unavailable from now
+                // on so the strand guard plain-minimises, and do not
+                // leave the shown flag latched for a dead service.
+                self.online.store(false, Ordering::Relaxed);
+                if visible {
+                    self.visible.store(false, Ordering::Relaxed);
+                }
+                return false;
+            }
+            !visible || self.is_available()
         }
 
         /// Drain pending activate/menu events for the UI tick.
@@ -735,6 +801,20 @@ mod linux_imp {
             t.visible.store(true, Ordering::Relaxed);
             assert!(t.watcher_offline(ksni::OfflineReason::No));
             assert_eq!(rx.try_recv(), Ok(TrayEvent::ShowWindow));
+        }
+
+        #[test]
+        fn showing_icon_is_refused_while_watcher_offline() {
+            // The host hides the window only when showing the icon
+            // reports success; refusing here (instead of latching
+            // Active for a watcher that may return later, over a
+            // shown window) is what keeps minimise-to-tray from
+            // stranding the window when the watcher died between
+            // the host's availability guard and the hide.
+            assert!(icon_show_refused(true, false));
+            assert!(!icon_show_refused(true, true));
+            assert!(!icon_show_refused(false, false));
+            assert!(!icon_show_refused(false, true));
         }
 
         #[test]

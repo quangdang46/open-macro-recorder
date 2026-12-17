@@ -639,7 +639,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         Ok(t) => {
             // `MainForm_Resize` compatibility applied at construction: the
             // NotifyIcon starts `Visible = minimized` — no visible flash.
-            t.set_visible(minimized);
+            // A failed show is not fatal here: the initial-visibility
+            // decision below re-checks it before hiding anything.
+            let _ = t.set_visible(minimized);
             Some(t)
         }
         Err(e) => {
@@ -739,7 +741,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
             if let Some(t) = tray.borrow().as_ref() {
-                t.set_visible(false);
+                let _ = t.set_visible(false);
             }
         }
     }
@@ -843,12 +845,23 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                         win.window().set_minimized(true);
                     }
                     MinimizeToTrayAction::HideToTray => {
-                        let _ = win.hide();
+                        // Show the icon BEFORE hiding, and hide only
+                        // if it actually appeared: the Linux watcher
+                        // can die between the `have_tray` guard above
+                        // and here (its offline handler must see the
+                        // icon as shown to queue a restore), and a
+                        // failed icon show must degrade to the plain
+                        // minimise instead of stranding the window.
                         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-                        {
-                            if let Some(t) = tray.borrow().as_ref() {
-                                t.set_visible(true);
-                            }
+                        let icon_shown =
+                            tray.borrow().as_ref().is_some_and(|t| t.set_visible(true));
+                        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+                        let icon_shown = false;
+                        if icon_shown {
+                            let _ = win.hide();
+                        } else {
+                            win.set_hidden(false);
+                            win.window().set_minimized(true);
                         }
                     }
                 }
@@ -1165,22 +1178,19 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
 
     // ---- initial rows + start visibility -------------------------------------
     state.borrow_mut().refresh_rows(&window);
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-    {
-        // MainForm_Resize compatibility: icon visible iff the form is hidden.
-        if let Some(t) = tray.borrow().as_ref() {
-            t.set_visible(minimized);
-        }
-    }
     // `StartMinimized` starts hidden ONLY when a tray icon exists to
     // restore from — with no tray (creation failed, or no tray
     // backend at all) hiding at boot would strand the window
-    // forever. Same
-    // guard as the minimize-to-tray toolbar button.
+    // forever. Same guard as the minimize-to-tray toolbar button.
     // Availability, not construction: a watcher that died between
-    // tray spawn and here displays no icon to restore from.
+    // tray spawn and here displays no icon to restore from, and a
+    // failed icon show (checked before the hide below, icon visible
+    // iff the form is hidden) must not hide the window either.
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-    let have_tray = tray.borrow().as_ref().is_some_and(|t| t.is_available());
+    let have_tray = tray.borrow().as_ref().is_some_and(|t| {
+        let icon_ready = t.set_visible(minimized);
+        t.is_available() && (!minimized || icon_ready)
+    });
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     let have_tray = tray.borrow().as_ref().is_some();
     if !minimized || !have_tray {
@@ -1258,11 +1268,18 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     if tray_creation_retry_due(tray.borrow().is_some(), tray_retry_ticks) {
                         tray_retry_ticks = 0;
                         if let Ok(t) = openrecorder_ui::tray::LauncherTray::new() {
-                            t.set_visible(win.get_hidden());
+                            let icon_ready = t.set_visible(win.get_hidden());
                             *tray.borrow_mut() = Some(t);
                             openrecorder_engine::err_line!(
                                 "openrecorder-launcher: tray icon available"
                             );
+                            if win.get_hidden() && !icon_ready {
+                                // Hidden window, but the recovered
+                                // icon cannot be shown — restore
+                                // rather than strand it.
+                                let dialog_open = state.borrow().dialog_open;
+                                show_window(&win, &tray, false, dialog_open);
+                            }
                         }
                     }
                 }
@@ -1310,11 +1327,18 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     && (win.window().is_minimized()
                         || strips::native_window_minimized(win.window()))
                 {
-                    win.window().set_minimized(false);
-                    win.set_hidden(true);
-                    let _ = win.hide();
-                    if let Some(t) = tray.borrow().as_ref() {
-                        t.set_visible(true);
+                    // Icon first, hide only on success — same strand
+                    // guard as the toolbar button: a watcher dying
+                    // between the availability check above and the
+                    // hide must queue a restore (its offline handler
+                    // keys on the icon being shown), and a failed
+                    // icon show leaves the window iconic for the
+                    // taskbar/Dock restore instead of hiding it.
+                    let icon_shown = tray.borrow().as_ref().is_some_and(|t| t.set_visible(true));
+                    if icon_shown {
+                        win.window().set_minimized(false);
+                        win.set_hidden(true);
+                        let _ = win.hide();
                     }
                 }
 
@@ -3343,6 +3367,46 @@ mod tests {
             minimize_to_tray_action(true, false),
             MinimizeToTrayAction::Ignore
         );
+    }
+
+    /// Hiding to the tray must not strand the window: the tray icon
+    /// has to be shown (and its show must have succeeded) BEFORE the
+    /// window hides. On Linux the StatusNotifierWatcher can die
+    /// between the `is_available` guard and the hide; if the window
+    /// hides first and the icon's visible flag is only set after,
+    /// `watcher_offline` sees "icon not shown", queues no restore,
+    /// and the hidden window has no restore path. Likewise a failed
+    /// icon show (macOS status-item creation, a dead Linux tray
+    /// service) must fall back to a plain minimise, not be swallowed
+    /// after the window is already gone. Guard the wiring at source
+    /// level: `set_visible` reports success on both backends and no
+    /// call site shows the icon as a bare unchecked statement.
+    #[test]
+    fn hide_to_tray_checks_icon_show_before_hiding() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let bin = std::fs::read_to_string(root.join("src/bin/openrecorder-launcher.rs")).unwrap();
+        let tray = std::fs::read_to_string(root.join("src/tray.rs")).unwrap();
+        // `concat!` so the guard strings themselves do not count.
+        let reporting = tray
+            .matches(concat!(
+                "pub fn set_visible(&self, visible: bool) -> ",
+                "bool"
+            ))
+            .count();
+        assert_eq!(
+            reporting, 2,
+            "both tray backends must report whether showing the icon succeeded"
+        );
+        for bare in [
+            concat!("t.set_visible(", "true);"),
+            concat!("t.set_visible(", "minimized);"),
+        ] {
+            assert!(
+                !bin.lines().any(|line| line.trim() == bare),
+                "unchecked tray-icon show `{bare}` can hide the window \
+                 behind an icon that never appeared"
+            );
+        }
     }
 
     /// A panic while opening the edit dialog (after
