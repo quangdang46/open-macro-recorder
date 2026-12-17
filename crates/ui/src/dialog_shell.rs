@@ -2886,11 +2886,24 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
         }
     };
     crate::bind_chrome_dark!(form);
-    // `DateTimePicker.Value` defaults to now and the radio defaults
-    // to One time — without this the picker's 2024-01-01 defaults make
-    // every OK click schedule a stale date.
+    // Reopening the scheduler for an already-scheduled macro
+    // edits that schedule: prefill from the stored entry so an
+    // unchanged OK rewrites the same schedule instead of silently
+    // resetting frequency/time/interval to the fresh defaults.
+    // No stored entry (or no config dir): `DateTimePicker.Value`
+    // defaults to now and the radio defaults to One time —
+    // without this the picker's 2024-01-01 defaults make every OK
+    // click schedule a stale date.
+    let spec = file_path
+        .as_deref()
+        .and_then(|path| {
+            let mut store = app::scheduler::ScheduledMacros::platform_default()?;
+            store.load();
+            dialogs_misc::existing_schedule_spec(&store.all, path)
+        })
+        .unwrap_or_else(dialogs_misc::ScheduleSpec::new);
     let draft = dialogs_misc::ScheduleDraft::from_spec(
-        &dialogs_misc::ScheduleSpec::new(),
+        &spec,
         &file_path.clone().unwrap_or_default(),
     );
     dialogs_misc::apply_schedule_draft_to_form(&draft, &form);
@@ -2942,6 +2955,9 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
                             }
                             dialogs_misc::ScheduleError::InvalidNumber(field) => {
                                 format!("Invalid number in \"{field}\".")
+                            }
+                            dialogs_misc::ScheduleError::InvalidInterval => {
+                                "The interval must be at least 1 minute.".to_string()
                             }
                         };
                         message_dialog()

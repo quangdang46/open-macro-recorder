@@ -290,7 +290,8 @@ export component ScheduleForm inherits DialogWindow {
             arrow-next => { root.frequency = 0; freq-daily.focus-control(); }
         }
         // hours NumericUpDown (62,110,36x20) max 23; "hr" (100,113);
-        // minutes (119,110,36x20) 1..59; "min" (158,113).
+        // minutes (119,110,36x20) 0..59 — 0 allows exact-hour
+        // intervals; Rust rejects a zero total on OK. "min" (158,113).
         WinSpinInt {
             high-contrast: root.chrome-high-contrast;
             hc-face: root.chrome-client-hc-face;
@@ -335,7 +336,7 @@ export component ScheduleForm inherits DialogWindow {
             width: 36px;
             value <=> root.minutes;
             text <=> root.minutes-text;
-            min-value: 1;
+            min-value: 0;
             max-value: 59;
             enabled: root.frequency == 4;
         }
