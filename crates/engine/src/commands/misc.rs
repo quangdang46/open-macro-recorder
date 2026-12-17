@@ -186,8 +186,9 @@ impl MacroCommand for FileOpenCommand {
     }
 }
 
-/// `DeleteFileCommand` — deletes only existing files. `File.Delete`
-/// throws on failure (read-only/IO) which kills playback; this implementation
+/// `DeleteFileCommand` — deletes an existing file entry; a missing
+/// path or a real directory is a silent no-op. `File.Delete` throws
+/// on failure (read-only/IO) which kills playback; this implementation
 /// panics into the H1 catch-all so the error surfaces as the
 /// "Error executing command" message instead of dying silently.
 pub struct DeleteFileCommand {
@@ -196,10 +197,34 @@ pub struct DeleteFileCommand {
 
 impl MacroCommand for DeleteFileCommand {
     fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
-        let resolved = crate::macro_path::resolve_existing(&self.filename);
+        let mut resolved = crate::macro_path::resolve_existing(&self.filename);
+        // A dangling symlink `exists()` in neither spelling, so the
+        // Windows-separator translation above cannot pick the real
+        // entry (`sub\dangling` on Unix); fall back to the translated
+        // spelling when only it names an entry. The literal spelling
+        // still wins whenever it names one.
+        #[cfg(not(windows))]
+        if std::fs::symlink_metadata(resolved.as_ref()).is_err() && self.filename.contains('\\') {
+            let translated = self.filename.replace('\\', "/");
+            if std::fs::symlink_metadata(&translated).is_ok() {
+                resolved = std::borrow::Cow::Owned(translated);
+            }
+        }
         let path = Path::new(resolved.as_ref());
-        if path.is_file() {
-            std::fs::remove_file(path).unwrap_or_else(|e| panic!("{e}"));
+        // Judge the entry itself, not its target: `is_file` follows
+        // links, so a dangling symlink or a symlink to a directory
+        // silently survived even though `File.Delete` removes the
+        // link. A real directory (not a link to one) stays a no-op.
+        if let Ok(md) = std::fs::symlink_metadata(path) {
+            if !md.is_dir() {
+                if let Err(e) = std::fs::remove_file(path) {
+                    // A directory symlink on Windows needs the
+                    // directory removal call; Unix unlinks it above.
+                    if !(md.file_type().is_symlink() && std::fs::remove_dir(path).is_ok()) {
+                        panic!("{e}");
+                    }
+                }
+            }
         }
         None
     }
@@ -1549,7 +1574,10 @@ mod tests {
             ops[0]
         );
         drop(ops);
-        assert_eq!(c.rect, Rect::new(100_001, -100_001, i32::MIN, 2_000_000_000));
+        assert_eq!(
+            c.rect,
+            Rect::new(100_001, -100_001, i32::MIN, 2_000_000_000)
+        );
 
         // Boundary values pass through unchanged; degenerate sizes
         // clamp up to 1 so the move leg still applies.
@@ -1739,6 +1767,44 @@ mod tests {
         };
         run(&mut del, &host, &mut pb);
         assert!(!src.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DELETE FILE must remove the directory entry the user named,
+    /// not only entries that resolve to a regular file: a dangling
+    /// symlink or a symlink to a directory is still a file entry
+    /// (`File.Delete` removes the link itself), but `Path::is_file`
+    /// follows the link, so both silently survived playback. A real
+    /// directory and a missing path stay silent no-ops.
+    #[cfg(unix)]
+    #[test]
+    fn delete_file_removes_dangling_and_dir_symlinks() {
+        let dir = std::env::temp_dir().join(format!("misc-del-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("realdir")).unwrap();
+        std::os::unix::fs::symlink(dir.join("gone.txt"), dir.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(dir.join("realdir"), dir.join("dirlink")).unwrap();
+        // Windows-separator spelling of a dangling link in a subdir:
+        // neither spelling `exists()` (the target is gone), so the
+        // separator translation must not strand the delete either.
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::os::unix::fs::symlink(dir.join("gone.txt"), dir.join("sub").join("dangling")).unwrap();
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        for name in [
+            dir.join("dangling").to_string_lossy().into_owned(),
+            dir.join("dirlink").to_string_lossy().into_owned(),
+            format!("{}\\\\sub\\\\dangling", dir.display()),
+            // Real directory / missing path: silent no-op, no panic.
+            dir.join("realdir").to_string_lossy().into_owned(),
+            dir.join("missing").to_string_lossy().into_owned(),
+        ] {
+            run(&mut DeleteFileCommand { filename: name }, &host, &mut pb);
+        }
+        assert!(std::fs::symlink_metadata(dir.join("dangling")).is_err());
+        assert!(std::fs::symlink_metadata(dir.join("dirlink")).is_err());
+        assert!(std::fs::symlink_metadata(dir.join("sub").join("dangling")).is_err());
+        assert!(dir.join("realdir").is_dir(), "real directory must survive");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
