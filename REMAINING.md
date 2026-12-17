@@ -11,6 +11,18 @@ verified on the target platform.
   settings, platform backends, accessibility, tray, high-contrast
   palettes, UI scaling, and packaging (below).
 - Two more audit slices merged 2026-12-17 (targeted tests green on
+  the merged head, engine file/window 19/0): DELETE FILE now removes
+  dangling and directory symlinks (and other non-directory entries)
+  instead of silently keeping them because `is_file()` followed the
+  link, including Windows-spelled paths on Unix; window commands on
+  Linux now pick the topmost same-title window via
+  `_NET_CLIENT_LIST_STACKING` instead of map order, and macOS
+  CLOSE/SWITCH raise the matched window (AXRaise, best-effort)
+  before Cmd+W instead of acting on whichever document was key
+  (real-Mac AXRaise check below). COPY FILE, OPEN WEBSITE, MOVE
+  WINDOW geometry/state and title matching audited clean in the
+  same slices.
+- Two more audit slices merged 2026-12-17 (targeted tests green on
   the merged head, engine recording/delay/pause 71/0): a key held
   through a recording pause now records its release after resume
   (the resume-chord suppression swallowed the KeyUp, leaving the
