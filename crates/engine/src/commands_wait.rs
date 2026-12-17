@@ -113,11 +113,15 @@ impl MacroCommand for RepeatCommand {
             .last()
             .map(|top| top.nested_prefix)
             .unwrap_or(true);
-        let sibling_iteration = if nested_stack {
+        let sibling_pos = if nested_stack {
             ctx.repeaters
                 .binary_search_by_key(&ctx.index, |r| r.command_index)
                 .ok()
-                .map(|pos| ctx.repeaters[pos].iteration)
+        } else {
+            None
+        };
+        let sibling_iteration = if nested_stack {
+            sibling_pos.map(|pos| ctx.repeaters[pos].iteration)
         } else {
             ctx.repeaters
                 .iter()
@@ -198,7 +202,15 @@ impl MacroCommand for RepeatCommand {
         // nested-REPEAT case) only the entry just pushed needs it —
         // scanning the whole stack per REPEAT is quadratic in the
         // nesting depth.
-        if sibling_iteration.is_some() {
+        if let Some(pos) = sibling_pos {
+            // Properly nested stack: indices strictly increase, so
+            // the sibling found above and the entry just pushed
+            // are the only entries for this REPEAT.
+            ctx.repeaters[pos].repeat_count = self.repeat_count;
+            if let Some(top) = ctx.repeaters.last_mut() {
+                top.repeat_count = self.repeat_count;
+            }
+        } else if sibling_iteration.is_some() {
             for r in ctx.repeaters.iter_mut() {
                 if r.command_index == ctx.index {
                     r.repeat_count = self.repeat_count;
