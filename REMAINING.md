@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-17 (targeted tests green on
+  the merged head: app scheduler 88/0, ui alias/validate/duplicate/
+  ghost 32/0): schedule identity now folds letter case on Windows
+  and macOS, where the OS slot does — scheduling `x.mcr` when
+  `X.mcr` already has a schedule (any folder) asks for confirmation
+  naming both paths instead of silently overwriting the one Task
+  Scheduler task / launchd plist and leaving two phantom store
+  entries flip-flopping on every startup; Linux keeps case-sensitive
+  slots, where both schedules legitimately coexist. And alias-VK
+  hotkey chords (generic vs left Shift/Control/Alt, Print vs
+  Snapshot — pairs that collapse to one keysym/trigger on
+  X11/Wayland/macOS) are now treated as collisions in Settings and
+  launcher validation, duplicate enable/promote, and ghost suspend
+  against abort/pause, instead of passing exact-match checks and
+  shadowing each other at grab time; stored spellings are not
+  rewritten and pre-existing alias pairs do not wedge dialogs.
+  Residuals: macOS subset-matching can still shadow, a stored
+  alias abort/pause pair stays first-wins until the user changes a
+  chord, case-sensitive APFS/Windows folders still fold after the
+  confirm, and real Windows/macOS checks remain below.
+- Two more audit slices merged 2026-12-17 (targeted tests green on
   the merged head: ui launcher 84/0, app scheduler 86/0, ui
   schedule 6/0; first merged-head attempt OOM-killed at -j2 in a
   widget crate, rerun -j1 green): stored launcher duplicate chords
