@@ -10,6 +10,23 @@ verified on the target platform.
   since the resume: commands, dialogs/flows, CLI/scheduler/compile,
   settings, platform backends, accessibility, tray, high-contrast
   palettes, UI scaling, and packaging (below).
+- Three more audit slices merged 2026-12-17 (targeted tests green:
+  engine misc+wait 67/0 on the merged head, ui hotkey AltGr pin
+  1/0 in its slice): a bare AltGr press in the hotkey capture
+  control no longer commits a real "RMenu" chord that OK would bind
+  to AltGr alone — it is dropped like Shift/Control/Menu;
+  DELETE FILE and COPY FILE no longer silently skip a path that
+  cannot be stat'ed for a reason other than absence (permission,
+  symlink loop, over-long name) while missing paths and paths
+  under a regular file stay silent no-ops; and WAIT FOR USER now
+  freezes when playback is already paused at entry (matching the
+  other WAIT commands) and counts chord/watch registration time
+  inside its timeout. Residuals: a pause landing between the
+  waiting-flag check and WAIT FOR USER arming can still set paused
+  mid-wait (needs engine ordering work), a resume chord equal to
+  the abort chord resumes instead of aborting (dialog does not
+  reject the duplicate), and real Windows/macOS checks remain
+  below.
 - Two more audit slices merged 2026-12-17 (targeted tests green on
   the merged head, engine mcr_parse 37/0 + ui dialogs_edit 168/0):
   a no-BOM UTF-16/32 macro whose payload is mostly characters above
