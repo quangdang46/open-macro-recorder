@@ -11,6 +11,19 @@ verified on the target platform.
   settings, platform backends, accessibility, tray, high-contrast
   palettes, UI scaling, and packaging (below).
 - Two more audit slices merged 2026-12-17 (targeted tests green on
+  the merged head, engine settings_store+playback 133/0): a lone
+  surrogate `\u` escape in a JSON store (settings/recent/license/
+  launcher/scheduler) no longer resets every field to defaults —
+  the repair pass degrades it to U+FFFD while valid surrogate
+  pairs still decode; and playback hotkey re-arm is two-phase, so
+  swapping the abort/pause chords in Settings mid-playback no
+  longer silently kills abort, and unbinding a chord (vk=0) now
+  actually unregisters it instead of leaving it armed behind a
+  "None" label. Residuals: hand-edited alias-VK chords can still
+  collide effectively on X11/Wayland, macOS subset-matching can
+  shadow a fuller chord, and launcher Settings does not validate
+  abort == pause.
+- Two more audit slices merged 2026-12-17 (targeted tests green on
   the merged head, engine Wayland hotkeys 3/0 + ui message-block
   4/0): Wayland global-hotkey binding now covers the browser/launch,
   OEM102 and IME keys the X11 table already had (20 VKs whose
