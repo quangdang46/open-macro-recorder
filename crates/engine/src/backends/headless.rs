@@ -179,19 +179,13 @@ fn parse_yes_no(line: &str) -> bool {
 }
 
 /// `PromptForm` Integer mode clamps to its `NumericUpDown` range
-/// (Min=0, Max=100000 — same clamp as `RunnerPlaybackHost::answer_for`
-/// in `crates/app/src/runner_prompt.rs`); an empty line keeps the
-/// engine default and an unparsable line falls back to it too, like an
-/// unanswered headless prompt.
+/// (Min=0, Max=100000); an empty line keeps the engine default and an
+/// unparsable line falls back to it too, like an unanswered headless
+/// prompt. The text grammar is the GUI field's
+/// ([`crate::command::parse_updown_int`]) so a count typed here
+/// resolves exactly as it would in the GUI or compiled runner.
 fn parse_prompt_int(line: &str, default_value: i32) -> i32 {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return default_value;
-    }
-    trimmed
-        .parse::<i32>()
-        .map(|v| v.clamp(0, 100_000))
-        .unwrap_or(default_value)
+    crate::command::parse_updown_int(line, 0, 100_000).unwrap_or(default_value)
 }
 
 impl PlatformHost for HeadlessHost {
@@ -1535,9 +1529,23 @@ mod tests {
         // PromptForm NumericUpDown range 0..=100000.
         assert_eq!(parse_prompt_int("100001", 7), 100_000);
         assert_eq!(parse_prompt_int("-5", 7), 0);
-        assert_eq!(parse_prompt_int("99999999999999999999", 7), 7);
+        // Same text grammar as the GUI prompt's numeric field:
+        // thousands separators, a fractional part (truncated toward
+        // zero), a trailing sign, and magnitudes past i32 all parse
+        // and clamp instead of silently reverting to the default —
+        // a REPEAT count typed the same way must resolve the same in
+        // the GUI, the compiled runner and this terminal prompt.
+        assert_eq!(parse_prompt_int("1,000", 7), 1_000);
+        assert_eq!(parse_prompt_int("2.9", 7), 2);
+        assert_eq!(parse_prompt_int("5-", 7), 0);
+        assert_eq!(parse_prompt_int("9999999999", 7), 100_000);
+        assert_eq!(parse_prompt_int("99999999999999999999", 7), 100_000);
+        // Past the numeric field's decimal range the text is invalid
+        // and the previous/default value stands, like the GUI.
+        assert_eq!(parse_prompt_int("79228162514264337593543950336", 7), 7);
         assert_eq!(parse_prompt_int("abc", 7), 7);
         assert_eq!(parse_prompt_int("12x", 7), 7);
+        assert_eq!(parse_prompt_int("1e3", 7), 7);
     }
 
     #[test]
