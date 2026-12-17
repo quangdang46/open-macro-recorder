@@ -1255,6 +1255,75 @@ pub fn parse_numeric(s: &str) -> Option<f64> {
     cleaned.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// Text typed into an integer numeric-up-down field (the REPEAT
+/// prompt-for-count field, Min=0 / Max=100000), parsed the way the
+/// GUI prompt parses it and clamped into `min..=max`: leading/
+/// trailing white (the `IsWhite` set only), a leading OR trailing
+/// sign, `,` group separators, and an optional fractional part
+/// truncated toward zero. Exponent/`NaN`/`Infinity` spellings are
+/// junk here even though [`parse_numeric`] accepts them, and a
+/// magnitude past the field's decimal range
+/// (79228162514264337593543950335) is invalid rather than clamped —
+/// the caller keeps its previous/default value, exactly like the
+/// GUI field reverting. Every prompt host (GUI, compiled runner,
+/// terminal) must resolve the same typed count the same way, so
+/// they share this one grammar instead of each parsing `i32`.
+pub fn parse_updown_int(text: &str, min: i32, max: i32) -> Option<i32> {
+    let t = text.trim_matches(is_dotnet_white);
+    let (t, trailing) = match t.strip_suffix(['+', '-']) {
+        Some(rest) => (rest, Some(t.as_bytes()[t.len() - 1])),
+        None => (t, None),
+    };
+    let (t, leading) = match t.strip_prefix(['+', '-']) {
+        Some(rest) => (rest, Some(t.as_bytes()[0])),
+        None => (t, None),
+    };
+    if t.is_empty() || (trailing.is_some() && leading.is_some()) {
+        return None;
+    }
+    let neg = leading == Some(b'-') || trailing == Some(b'-');
+    // Same `ParseNumber` state machine as `parse_numeric`, minus the
+    // exponent: digits with at most one '.', ',' consumed only once
+    // a digit has been seen and before the decimal point.
+    let (mut seen_digit, mut seen_decimal) = (false, false);
+    for &c in t.as_bytes() {
+        match c {
+            b'0'..=b'9' => seen_digit = true,
+            b'.' if !seen_decimal => seen_decimal = true,
+            b',' if seen_digit && !seen_decimal => {}
+            _ => return None,
+        }
+    }
+    if !seen_digit {
+        return None;
+    }
+    // Decimal-range bound checked on the digit string, not the f64:
+    // one f64 ulp at 7.9e28 is ~1.8e13, so an f64 comparison would
+    // accept values far past the bound as equal to it.
+    const DECIMAL_MAX_DIGITS: &str = "79228162514264337593543950335";
+    let cleaned: String = t.chars().filter(|&c| c != ',').collect();
+    let (int_part, frac_part) = match cleaned.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (cleaned.as_str(), ""),
+    };
+    let int_digits = int_part.trim_start_matches('0');
+    let over_max = match int_digits.len().cmp(&DECIMAL_MAX_DIGITS.len()) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => {
+            int_digits > DECIMAL_MAX_DIGITS
+                || (int_digits == DECIMAL_MAX_DIGITS && frac_part.bytes().any(|b| b != b'0'))
+        }
+    };
+    if over_max {
+        return None;
+    }
+    let magnitude: f64 = cleaned.parse().ok()?;
+    let v = if neg { -magnitude } else { magnitude };
+    v.is_finite()
+        .then(|| v.trunc().clamp(min as f64, max as f64) as i32)
+}
+
 /// Escape a text payload for `to_line()` — the chain used by
 /// TYPE TEXT / MESSAGE BOX / IF MESSAGE / IF CLIPBOARD / SET CLIPBOARD:
 /// `Replace("\n", "{#crlf#}").Replace("\r", "").Replace(" : ", " :: ")`.

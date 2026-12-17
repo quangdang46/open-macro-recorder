@@ -324,6 +324,12 @@ pub(crate) struct PromptService {
 /// and grow the box, capped at 480px where the body's Flickable
 /// scroll takes over. 96px floor keeps short messages at the
 /// established size.
+/// Integer prompt answer: the GUI numeric field's grammar + clamp
+/// (0..=100000), falling back to the engine default on invalid text.
+fn parse_int_answer(raw: &str, default_value: i32) -> i32 {
+    eng::parse_updown_int(raw, 0, 100_000).unwrap_or(default_value)
+}
+
 fn message_dialog_height_px(text: &str) -> i32 {
     const CHARS_PER_LINE: usize = 42;
     const LINE_PX: i32 = 15;
@@ -560,21 +566,18 @@ impl PromptService {
     fn answer_for(dlg: &RunnerPromptDialog, mode: i32, fallback: &PromptReply) -> PromptReply {
         match mode {
             // PromptForm Integer — parse + clamp like the specified
-            // NumericUpDown (Min=0, Max=100000); an unparsable entry
+            // NumericUpDown (Min=0, Max=100000) with the GUI field's
+            // text grammar, so a count typed into a compiled macro
+            // resolves as it would in the GUI; an unparsable entry
             // falls back to the engine default like an unanswered
             // headless prompt.
-            2 => {
-                let raw = dlg.get_int_text().to_string();
-                let v = raw
-                    .trim()
-                    .parse::<i32>()
-                    .map(|v| v.clamp(0, 100_000))
-                    .unwrap_or_else(|_| match fallback {
-                        PromptReply::Int(d) => *d,
-                        _ => 1,
-                    });
-                PromptReply::Int(v)
-            }
+            2 => PromptReply::Int(parse_int_answer(
+                dlg.get_int_text().as_ref(),
+                match fallback {
+                    PromptReply::Int(d) => *d,
+                    _ => 1,
+                },
+            )),
             // PromptForm String/StringMultiLine — read on ANY close,
             // empty allowed.
             3 | 4 => PromptReply::Text(dlg.get_string_value().to_string()),
@@ -910,11 +913,19 @@ mod tests {
     /// falls back to the engine default on unparsable input.
     #[test]
     fn int_answer_parse_and_clamp() {
-        // Build a dialog headlessly? RunnerPromptDialog::new() needs a
-        // Slint context — instead test the pure parse logic by
-        // duplicating it is brittle; cover via PromptReply round-trip
-        // below. (UI-side parse is exercised manually/e2e.)
-        let _ = PromptReply::Int(5);
+        assert_eq!(parse_int_answer("42", 7), 42);
+        assert_eq!(parse_int_answer("100001", 7), 100_000);
+        assert_eq!(parse_int_answer("-5", 7), 0);
+        // GUI-field grammar: separators, fraction, trailing sign and
+        // past-i32 magnitudes parse + clamp instead of reverting to
+        // the default (the old plain `i32` parse did).
+        assert_eq!(parse_int_answer("1,000", 7), 1_000);
+        assert_eq!(parse_int_answer("2.9", 7), 2);
+        assert_eq!(parse_int_answer("5-", 7), 0);
+        assert_eq!(parse_int_answer("9999999999", 7), 100_000);
+        assert_eq!(parse_int_answer("", 7), 7);
+        assert_eq!(parse_int_answer("abc", 7), 7);
+        assert_eq!(parse_int_answer("1e3", 7), 7);
     }
 
     /// APP-10: the centring size must match `runner_prompt.slint`
