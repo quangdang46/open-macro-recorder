@@ -2803,19 +2803,33 @@ impl AppState {
         }
     }
 
-    /// `OnPaste` — the specified loop splits on `"\n"`, trims each segment
-    /// (leading edge only here — see the loop) and
-    /// runs `CreateFromCommandString`: `null` (unknown command) skips the
-    /// line, a parse exception aborts the whole paste via the outer
-    /// `catch`. Inserts after the first selected row (or appends) and
-    /// replaces a multi-selection first. Deliberate deviation: a paste
-    /// that parses to zero commands (plain text copied from another
+    /// `OnPaste` — splits the clipboard text into lines (CRLF, lone
+    /// CR and LF are all terminators, like the file reader and the
+    /// copy read-back verify), trims each segment (leading edge
+    /// only here — see the loop) and runs `CreateFromCommandString`:
+    /// `null` (unknown command) skips the line, a parse exception
+    /// aborts the whole paste via the outer `catch`. Inserts after
+    /// the first selected row (or appends) and replaces a
+    /// multi-selection first. Deliberate deviation: a paste that
+    /// parses to zero commands (plain text copied from another
     /// app, whitespace only) is a no-op — the specified flow still ran
     /// the multi-selection delete and the bulk-add tail, so pasting
     /// non-macro text over a multi-selection deleted those rows and
     /// inserted nothing (and marked the document dirty with an empty
     /// undo entry even for a single/no selection).
     pub fn paste(&mut self) -> MenuOutcome {
+        self.paste_capped(mcr::MAX_PARSED_COMMANDS)
+    }
+
+    /// [`Self::paste`] with an explicit command cap (the seam its
+    /// tests use) — pasted text gets the same bound as a file
+    /// parse, so a huge clipboard cannot force unbounded command
+    /// allocation, insert and undo-payload serialization. Past
+    /// the cap the whole paste aborts like a parse exception:
+    /// nothing is inserted and the selection (in particular a
+    /// multi-selection) is left untouched, never a silent
+    /// partial paste.
+    fn paste_capped(&mut self, max_commands: usize) -> MenuOutcome {
         if self.pending_dialog_blocks() || self.transport_live {
             return MenuOutcome::Unhandled;
         }
@@ -2843,28 +2857,33 @@ impl AppState {
             .map(str::to_string)
             .unwrap_or(clipboard_text);
         let mut parsed: Vec<SharedCommand> = Vec::new();
-        for line in clipboard_text.split('\n') {
-            // `Split("\n", RemoveEmptyEntries)` drops only "" entries.
+        // CRLF, lone CR and LF all terminate a line (`csharp_lines`,
+        // the file reader's splitting): a clipboard owner/manager
+        // may re-serve a copy with CR-only endings — the copy
+        // read-back verify counts that as landed and cut deletes
+        // the rows — so splitting on '\n' only merged the rows
+        // into one segment (a leading COMMENT swallowed the rest
+        // as payload; a leading DELAY aborted the whole paste).
+        for line in mcr::csharp_lines(&clipboard_text) {
             if line.is_empty() {
                 continue;
             }
-            // Trim the LEADING edge (indented clipboard text) and the
-            // single CRLF `\r`, but never trailing spaces or tabs:
-            // they can be the empty last field of a copied command
-            // (`LABEL : `, `COMMENT : `, `COPY FILE :  : `...) or
-            // payload text itself (`COMMENT : note\t` — the dialog
-            // trims, but a hand-edited `.mcr` comment can end in a
-            // tab, and copy must round-trip it). A full trim turns
-            // `LABEL : ` into `LABEL :`, which the parser rejects —
-            // aborting the WHOLE paste, so copying any row with an
-            // empty trailing field made paste silently do nothing.
+            // Trim the LEADING edge (indented clipboard text), but
+            // never trailing spaces or tabs: they can be the empty
+            // last field of a copied command (`LABEL : `,
+            // `COMMENT : `, `COPY FILE :  : `...) or payload text
+            // itself (`COMMENT : note\t` — the dialog trims, but a
+            // hand-edited `.mcr` comment can end in a tab, and copy
+            // must round-trip it). A full trim turns `LABEL : `
+            // into `LABEL :`, which the parser rejects — aborting
+            // the WHOLE paste, so copying any row with an empty
+            // trailing field made paste silently do nothing.
             let trimmed = line.trim_start();
-            let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
             if trimmed.is_empty() {
                 continue;
             }
-            match mcr::parse_command_string_auto(trimmed) {
-                Ok(Some(cmd)) => parsed.push(cmd),
+            let cmd = match mcr::parse_command_string_auto(trimmed) {
+                Ok(Some(cmd)) => Some(cmd),
                 Ok(None) | Err(_) if trimmed.ends_with('\t') => {
                     // External clipboard text (spreadsheet TSV, a
                     // trailing tab after a bare keyword like `ENDIF\t`)
@@ -2873,13 +2892,19 @@ impl AppState {
                     // payload tab already parsed above.
                     let retry = trimmed.trim_end_matches('\t');
                     match mcr::parse_command_string_auto(retry) {
-                        Ok(Some(cmd)) => parsed.push(cmd),
-                        Ok(None) => {} // C# `return null` -> skip
+                        Ok(cmd) => cmd,
                         Err(_) => return MenuOutcome::Handled, // catch-all abort
                     }
                 }
-                Ok(None) => {}                         // C# `return null` -> skip
+                Ok(None) => None,
                 Err(_) => return MenuOutcome::Handled, // C# catch-all abort
+            };
+            // `null` (unknown command) skips the line.
+            if let Some(cmd) = cmd {
+                if parsed.len() >= max_commands {
+                    return MenuOutcome::Handled; // over cap: abort whole
+                }
+                parsed.push(cmd);
             }
         }
 
@@ -5620,6 +5645,57 @@ mod tests {
         state.set_clipboard_text("\u{feff}DELAY : 100\r\nCOMMENT : hi\r\n\0\0");
         state.paste();
         assert_eq!(names(&state), vec!["DELAY", "COMMENT"]);
+    }
+
+    #[test]
+    fn paste_tolerates_lone_cr_and_mixed_line_endings() {
+        // The copy read-back verify counts a manager rewriting CRLF
+        // to lone CR as landed (and cut then deletes the rows), so
+        // paste must insert the same rows from CR-separated text.
+        // Splitting on '\n' only merged CR-separated rows into one
+        // segment: a leading COMMENT swallowed the rest as payload,
+        // a leading DELAY failed to parse and aborted the paste.
+        let mut state = AppState::new();
+        state.set_clipboard_text("COMMENT : hi\rDELAY : 100\rLABEL : \r");
+        state.paste();
+        assert_eq!(
+            state.collection().to_lines(),
+            "COMMENT : hi\nDELAY : 100\nLABEL : \n"
+        );
+        // Mixed endings and blank segments between them behave the
+        // same as the CRLF/LF forms.
+        let mut mixed = AppState::new();
+        mixed.set_clipboard_text("\r\nDELAY : 1\r\rCOMMENT : x\nDELAY : 2\r\n");
+        mixed.paste();
+        assert_eq!(
+            mixed.collection().to_lines(),
+            "DELAY : 1\nCOMMENT : x\nDELAY : 2\n"
+        );
+    }
+
+    #[test]
+    fn paste_over_command_cap_aborts_whole_and_keeps_selection() {
+        // Pasted text gets the file parse's command bound
+        // (`MAX_PARSED_COMMANDS`): past it the paste aborts whole
+        // like a parse exception — no partial insert, and the
+        // multi-selection replace delete never runs.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[0, 2]);
+        state.set_clipboard_text("COMMENT : a\nCOMMENT : b\nCOMMENT : c\n");
+        state.paste_capped(2);
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 1\nDELAY : 2\nDELAY : 3\n"
+        );
+        assert_eq!(state.selection(), &[0, 2]);
+        assert!(!state.undo_engine().undo_enabled());
+        // Exactly at the cap still pastes.
+        state.set_clipboard_text("COMMENT : a\nCOMMENT : b\n");
+        state.paste_capped(2);
+        assert_eq!(
+            state.collection().to_lines(),
+            "COMMENT : a\nCOMMENT : b\nDELAY : 2\n"
+        );
     }
 
     #[test]
