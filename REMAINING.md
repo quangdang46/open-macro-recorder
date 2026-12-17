@@ -10,6 +10,17 @@ verified on the target platform.
   since the resume: commands, dialogs/flows, CLI/scheduler/compile,
   settings, platform backends, accessibility, tray, high-contrast
   palettes, UI scaling, and packaging (below).
+- Two more audit slices merged 2026-12-17 (targeted tests green on
+  the merged head, engine recording/delay/pause 71/0): a key held
+  through a recording pause now records its release after resume
+  (the resume-chord suppression swallowed the KeyUp, leaving the
+  modifier held for every later command at playback; the chord's
+  own release is still suppressed), and DELAY now freezes while
+  playback is paused, matching the earlier WAIT freeze (a paused
+  DELAY previously kept counting down behind the Paused state).
+  PLAY MACRO recursion/cycle/depth/budget, path resolution,
+  missing/corrupt child handling, PAUSE PLAYBACK and BREAKPOINT
+  audited clean in the same slice.
 - Verified counts on this VM (2026-12-17, full suites on local main):
   engine lib 1001/0 (15 ignored) plus all engine integration suites
   green, ui lib 693/0, ui binaries 29/0, app 193/0 lib + 20/0 bins.
