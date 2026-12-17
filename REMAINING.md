@@ -11,6 +11,21 @@ verified on the target platform.
   settings, platform backends, accessibility, tray, high-contrast
   palettes, UI scaling, and packaging (below).
 - Two more audit slices merged 2026-12-17 (targeted tests green on
+  the merged head, engine mcr_parse 37/0 + ui dialogs_edit 168/0):
+  a no-BOM UTF-16/32 macro whose payload is mostly characters above
+  U+00FF (e.g. CJK TYPE TEXT) no longer opens empty — a structural
+  fallback rescues it when the decoded text starts with a real
+  command line — and repeated leading BOMs are stripped instead of
+  silently dropping the first command or shifting a LABEL so GOTO
+  misses; edit dialogs now reject a changed caption/process regex
+  that can never match (invalid/unsupported pattern, previously a
+  silent no-match or an infinite WAIT) and an enabled pixel/image
+  search area with zero size, keeping the dialog open with guidance
+  (unchanged stored patterns and disabled groups stay lenient).
+  Residuals: truncated no-BOM UTF-16 tail stays lossy, a mid-file
+  U+FEFF line still drops, and an enabled reversed rectangle loaded
+  from file must be fixed or unchecked before OK.
+- Two more audit slices merged 2026-12-17 (targeted tests green on
   the merged head, ui schedule/dirty-gate/picker 9/0): the Schedule
   dialog now prefills the macro's existing schedule (exact-path
   match, last entry wins; weekly/monthly day fields round-trip)
