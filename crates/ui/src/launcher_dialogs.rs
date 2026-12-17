@@ -54,7 +54,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use openrecorder_engine::primitives::HotkeyModifiers;
+use openrecorder_engine::primitives::{canonical_hotkey_vk, HotkeyModifiers};
 use openrecorder_engine::settings::Settings;
 use openrecorder_engine::settings_store::{self, config_dir};
 
@@ -219,11 +219,14 @@ pub const DUPLICATE_CHORD_MESSAGE: &str =
 /// a stored duplicate whose chord the draft leaves exactly as-is
 /// stays saveable for unrelated edits, and a disabled entry (not
 /// armed; enabling it is where the conflict is refused) or an
-/// unbound draft chord never conflicts. Chords compare exactly as
+/// unbound draft chord never conflicts. Chords compare as
 /// registration sees them: the draft's sanitized VK and
 /// Alt/Ctrl/Shift-masked modifiers against each other entry's
 /// stored VK/modifiers verbatim, so a Win-bit or garbage-modifier
-/// holder is a different (or never-registering) chord.
+/// holder is a different (or never-registering) chord — except VKs
+/// compare through `canonical_hotkey_vk`, because alias spellings
+/// of one physical key (generic vs left-hand modifiers, Print vs
+/// Snapshot) grab the same key on the Linux/macOS backends.
 pub fn validate_no_duplicate_chord<'a>(
     current: &HotkeyEntry,
     draft: &HotkeyDraft,
@@ -234,11 +237,16 @@ pub fn validate_no_duplicate_chord<'a>(
     }
     let vk = sanitize_hotkey_vk(draft.vk);
     let modifier = draft.modifier & LAUNCHER_MOD_MASK;
-    if vk == 0 || (sanitize_hotkey_vk(current.vk) == vk && current.modifier == modifier) {
+    if vk == 0
+        || (canonical_hotkey_vk(sanitize_hotkey_vk(current.vk)) == canonical_hotkey_vk(vk)
+            && current.modifier == modifier)
+    {
         return Ok(());
     }
     if others.into_iter().any(|other| {
-        other.enabled && sanitize_hotkey_vk(other.vk) == vk && other.modifier == modifier
+        other.enabled
+            && canonical_hotkey_vk(sanitize_hotkey_vk(other.vk)) == canonical_hotkey_vk(vk)
+            && other.modifier == modifier
     }) {
         return Err(DUPLICATE_CHORD_MESSAGE);
     }
@@ -411,7 +419,11 @@ pub const ABORT_PAUSE_CONFLICT_MESSAGE: &str =
 /// stored abort chord that already equals Play/Pause
 /// (hand-edited / older version) also passes while the draft
 /// leaves it untouched, so unrelated edits still save; only
-/// changing the abort chord onto Play/Pause rejects. The
+/// changing the abort chord onto Play/Pause rejects. VKs compare
+/// through `canonical_hotkey_vk`: an alias spelling of the
+/// Play/Pause key (generic vs left-hand modifier, Print vs
+/// Snapshot) grabs the same physical key and kills it just the
+/// same. The
 /// other main-dialog pairs need no launcher counterpart — Record /
 /// Abort-record / Step-by-step are never armed during launcher
 /// playback, and launcher macro entries unregister for the run, so
@@ -427,7 +439,8 @@ pub fn validate_settings_draft(
         && abort_mods == settings.abort_play_key_mod.0 & LAUNCHER_MOD_MASK;
     if abort_vk != 0
         && !unchanged_from_stored
-        && abort_vk == sanitize_hotkey_vk(settings.pause_play_key)
+        && canonical_hotkey_vk(abort_vk)
+            == canonical_hotkey_vk(sanitize_hotkey_vk(settings.pause_play_key))
         && abort_mods == settings.pause_play_key_mod.0 & LAUNCHER_MOD_MASK
     {
         return Err(ABORT_PAUSE_CONFLICT_MESSAGE);
@@ -2077,6 +2090,68 @@ mod tests {
         assert_eq!(
             validate_settings_draft(&moved, &stored),
             Err(ABORT_PAUSE_CONFLICT_MESSAGE)
+        );
+    }
+
+    #[test]
+    fn alias_vk_chords_conflict_like_exact_duplicates() {
+        // Alias VK spellings (generic vs left-hand modifiers,
+        // Print vs Snapshot) grab the same physical key on the
+        // Linux/macOS backends, so both launcher checks must treat
+        // them as the same chord as an exact duplicate.
+        // Abort moved onto the alias of Play/Pause rejects.
+        let settings = Settings {
+            pause_play_key: 0x2C, // Snapshot
+            pause_play_key_mod: HotkeyModifiers::CONTROL,
+            ..Settings::default()
+        };
+        let draft = LauncherSettingsDraft {
+            abort_play_key: 0x2A, // Print — same key
+            abort_play_key_mod: MOD_CTRL,
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_settings_draft(&draft, &settings),
+            Err(ABORT_PAUSE_CONFLICT_MESSAGE)
+        );
+        // A stored alias pair left untouched still passes.
+        let preexisting = Settings {
+            abort_play_key: 0x2A,
+            abort_play_key_mod: HotkeyModifiers::CONTROL,
+            ..settings.clone()
+        };
+        assert_eq!(validate_settings_draft(&draft, &preexisting), Ok(()));
+
+        // Editing an enabled entry onto another enabled entry's
+        // alias chord rejects as a duplicate.
+        let current = HotkeyEntry {
+            vk: 0x59,
+            modifier: MOD_CTRL,
+            path: "a.mcr".into(),
+            enabled: true,
+            registered: false,
+        };
+        let holder = HotkeyEntry {
+            vk: 0x11, // generic Control
+            ..current.clone()
+        };
+        let onto_alias = HotkeyDraft {
+            path: "a.mcr".into(),
+            vk: 0xA2, // left Control — same key
+            modifier: MOD_CTRL,
+        };
+        assert_eq!(
+            validate_no_duplicate_chord(&current, &onto_alias, [&holder]),
+            Err(DUPLICATE_CHORD_MESSAGE)
+        );
+        // Right-hand variant is a distinct key.
+        let onto_right = HotkeyDraft {
+            vk: 0xA3,
+            ..onto_alias.clone()
+        };
+        assert_eq!(
+            validate_no_duplicate_chord(&current, &onto_right, [&holder]),
+            Ok(())
         );
     }
 

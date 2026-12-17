@@ -51,7 +51,7 @@ use openrecorder_engine::collection::{FileMacroParser, MacroCommandsCollection};
 use openrecorder_engine::host::{PlatformHost, PlaybackHost};
 use openrecorder_engine::mcr;
 use openrecorder_engine::playback::{PlaybackEngine, PlaybackEvent};
-use openrecorder_engine::primitives::HotkeyModifiers;
+use openrecorder_engine::primitives::{canonical_hotkey_vk, HotkeyModifiers};
 use openrecorder_engine::settings::Settings;
 use openrecorder_engine::settings_store;
 use openrecorder_engine::single_instance::{
@@ -756,7 +756,7 @@ impl LauncherRuntime {
                     && store.entries.iter().enumerate().any(|(i, other)| {
                         i != index
                             && other.enabled
-                            && other.vk == e.vk
+                            && canonical_hotkey_vk(other.vk) == canonical_hotkey_vk(e.vk)
                             && other.modifier == e.modifier
                     });
                 Some((e.vk, e.modifier, duplicate))
@@ -1237,6 +1237,11 @@ impl Inner {
     /// keep their OS registration in C#). `Hotkey.Register` fails with
     /// ERROR_HOTKEY_ALREADY_REGISTERED (1409) in that case.
     ///
+    /// VKs compare through `canonical_hotkey_vk`: alias spellings
+    /// of one physical key (generic vs left-hand modifiers, Print
+    /// vs Snapshot) are one OS grab on the Linux/macOS backends, so
+    /// a holder under either spelling holds the chord.
+    ///
     /// Ghosts count only while `enabled` and armed: C#'s
     /// `MacroHotkey.IsEnabled = false` unregisters the orphan's hotkey,
     /// freeing the chord — mirrored by [`Self::set_ghost_enabled`],
@@ -1244,10 +1249,11 @@ impl Inner {
     fn chord_held(&self, vk: i32, mods: i32) -> bool {
         let live = {
             let store = self.store_lock();
-            store
-                .entries
-                .iter()
-                .any(|e| e.registered && e.vk == vk && e.modifier == mods)
+            store.entries.iter().any(|e| {
+                e.registered
+                    && canonical_hotkey_vk(e.vk) == canonical_hotkey_vk(vk)
+                    && e.modifier == mods
+            })
         };
         live || self
             .ghosts
@@ -1257,20 +1263,29 @@ impl Inner {
             // The OS chord a ghost squats is its ARMED chord, which can
             // differ from the displayed `(vk, modifier)` after an
             // `EditHotkeyForm` commit (see [`GhostHotkey::armed`]).
-            .any(|g| g.entry.enabled && g.armed == Some((vk, mods)))
+            .any(|g| {
+                g.entry.enabled
+                    && g.armed.is_some_and(|(avk, amods)| {
+                        canonical_hotkey_vk(avk) == canonical_hotkey_vk(vk) && amods == mods
+                    })
+            })
     }
 
     /// Whether `vk`/`mods` is the engine's current abort or pause
-    /// chord (exact match; alias-VK/subset-matching collisions are
-    /// the documented platform residuals). Unbound chords (vk <= 0)
-    /// never collide.
+    /// chord. VKs compare through `canonical_hotkey_vk` — an alias
+    /// spelling of the abort/pause key grabs the same physical key
+    /// and shadows it just like the exact chord (subset-matching
+    /// remains a documented platform residual). Unbound chords
+    /// (vk <= 0) never collide.
     fn playback_chord_collides(&self, vk: i32, mods: i32) -> bool {
         if vk <= 0 {
             return false;
         }
         let s = self.engine.settings();
-        (vk == s.abort_play_key && mods == s.abort_play_key_mod.0)
-            || (vk == s.pause_play_key && mods == s.pause_play_key_mod.0)
+        (canonical_hotkey_vk(vk) == canonical_hotkey_vk(s.abort_play_key)
+            && mods == s.abort_play_key_mod.0)
+            || (canonical_hotkey_vk(vk) == canonical_hotkey_vk(s.pause_play_key)
+                && mods == s.pause_play_key_mod.0)
     }
 
     /// Yield every armed ghost chord that collides with the
@@ -1482,7 +1497,8 @@ impl Inner {
 
     /// A chord just freed by its owner (disable / delete / ghost
     /// teardown / edit moving off it): hand it to the next enabled
-    /// entry still checked on the exact chord instead of leaving
+    /// entry still checked on the same effective chord (alias VK
+    /// spellings included) instead of leaving
     /// that entry silently dead until the next `register_all`.
     /// Stored duplicates are the only way two enabled entries share
     /// a chord (enable/edit onto a held chord is refused), and
@@ -1499,10 +1515,12 @@ impl Inner {
         }
         let live = {
             let store = self.store_lock();
-            store
-                .entries
-                .iter()
-                .position(|e| e.enabled && !e.registered && e.vk == vk && e.modifier == mods)
+            store.entries.iter().position(|e| {
+                e.enabled
+                    && !e.registered
+                    && canonical_hotkey_vk(e.vk) == canonical_hotkey_vk(vk)
+                    && e.modifier == mods
+            })
         };
         if let Some(index) = live {
             self.register_entry_at(index);
@@ -1519,12 +1537,14 @@ impl Inner {
                     g.entry.enabled
                         && g.armed.is_none()
                         && !g.suspended
-                        && g.entry.vk == vk
+                        && canonical_hotkey_vk(g.entry.vk) == canonical_hotkey_vk(vk)
                         && g.entry.modifier == mods
                 })
-                .map(|pos| (pos, ghosts[pos].ghost_row))
+                // Register the ghost's own VK spelling, not the
+                // freed owner's alias of it.
+                .map(|pos| (pos, ghosts[pos].ghost_row, ghosts[pos].entry.vk))
         };
-        let Some((pos, ghost_row)) = ghost else {
+        let Some((pos, ghost_row, vk)) = ghost else {
             return;
         };
         if self.playing.load(Ordering::SeqCst) && self.playback_chord_collides(vk, mods) {
@@ -1599,12 +1619,12 @@ impl Inner {
                 } else {
                     e.path.clone()
                 };
-                match groups
-                    .iter_mut()
-                    .find(|(chord, _, _)| *chord == (e.vk, e.modifier))
-                {
+                // Group by canonical VK: alias spellings of one
+                // key are one effective chord (see `chord_held`).
+                let key = (canonical_hotkey_vk(e.vk), e.modifier);
+                match groups.iter_mut().find(|(chord, _, _)| *chord == key) {
                     Some((_, _, paths)) => paths.push(path),
-                    None => groups.push(((e.vk, e.modifier), e.hotkey_display(), vec![path])),
+                    None => groups.push((key, e.hotkey_display(), vec![path])),
                 }
             }
         }
@@ -1720,11 +1740,11 @@ impl Inner {
             };
             if let Some((false, vk, mods)) = peek {
                 let live_duplicate = vk != 0
-                    && self
-                        .store_lock()
-                        .entries
-                        .iter()
-                        .any(|other| other.enabled && other.vk == vk && other.modifier == mods);
+                    && self.store_lock().entries.iter().any(|other| {
+                        other.enabled
+                            && canonical_hotkey_vk(other.vk) == canonical_hotkey_vk(vk)
+                            && other.modifier == mods
+                    });
                 if live_duplicate || (vk != 0 && self.chord_held(vk, mods)) {
                     return false;
                 }
@@ -2038,16 +2058,21 @@ impl Inner {
         // term is a registration-time gate, not a teardown guard).
         let held_by_other = {
             let store = self.store_lock();
-            store
-                .entries
-                .iter()
-                .any(|e| e.registered && e.vk == avk && e.modifier == amods)
+            store.entries.iter().any(|e| {
+                e.registered
+                    && canonical_hotkey_vk(e.vk) == canonical_hotkey_vk(avk)
+                    && e.modifier == amods
+            })
         } || self
             .ghosts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|g| g.armed == Some((avk, amods)));
+            .any(|g| {
+                g.armed.is_some_and(|(gvk, gmods)| {
+                    canonical_hotkey_vk(gvk) == canonical_hotkey_vk(avk) && gmods == amods
+                })
+            });
         if held_by_other {
             return;
         }
@@ -3713,6 +3738,54 @@ mod tests {
 
         // Playback finished: the ghost owns Ctrl+Q again and replays.
         assert!(host.press_registered_hotkey_chord(0x51, HotkeyModifiers(2)));
+        assert!(rt.is_playing());
+        assert_eq!(rt.playback_run_id(), 2);
+        wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Alias-VK spelling of the abort chord: a ghost armed on
+    /// Ctrl+Print (0x2A) while abort is Ctrl+Snapshot (0x2C) grabs
+    /// the same physical key on the Linux/macOS backends, so the
+    /// suspend must recognise it exactly like the exact chord —
+    /// otherwise the ghost shadows abort for the whole run.
+    #[test]
+    fn ghost_on_alias_of_abort_chord_yields_to_playback() {
+        let dir =
+            std::env::temp_dir().join(format!("launcher-gabort-alias-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("live.mcr");
+        std::fs::write(&live, "DELAY : 3000\n").unwrap();
+        let ghost = dir.join("ghost.mcr");
+        std::fs::write(&ghost, "DELAY : 300\n").unwrap();
+
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, &live.to_string_lossy(), true),
+            entry(0x2A, 2, &ghost.to_string_lossy(), true), // Ctrl+Print
+        ]);
+        let mut settings = Settings::default();
+        settings.abort_play_key = 0x2C; // Ctrl+Snapshot — same key
+        settings.abort_play_key_mod = HotkeyModifiers::CONTROL;
+        rt.apply_engine_settings(&settings);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(1, Some(GHOST_ROW_ID_BASE)).is_some());
+
+        assert!(rt.replay_index(0));
+        assert!(rt.is_playing());
+        // The ghost's alias chord is yielded: pressing it (as the
+        // OS grab would deliver the shared key) must not queue
+        // the ghost macro, and the engine abort chord stops.
+        assert!(
+            !host.press_registered_hotkey_chord(0x2A, HotkeyModifiers(2)),
+            "alias ghost chord still armed during playback"
+        );
+        assert!(host.press_registered_hotkey_chord(0x2C, HotkeyModifiers(2)));
+        wait_until_stopped(&rt);
+        assert!(!rt.is_playing());
+        assert_eq!(rt.playback_run_id(), 1);
+
+        // After the run the ghost owns its chord again and replays.
+        assert!(host.press_registered_hotkey_chord(0x2A, HotkeyModifiers(2)));
         assert!(rt.is_playing());
         assert_eq!(rt.playback_run_id(), 2);
         wait_until_stopped(&rt);

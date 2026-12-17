@@ -336,6 +336,27 @@ impl HotkeyModifiers {
     }
 }
 
+/// Canonical spelling of a hotkey VK for chord-collision
+/// comparisons. A few VK pairs name the same physical key, and the
+/// platform backends resolve both spellings to one grab: generic
+/// Shift/Control/Menu vs their left-hand variants (X11
+/// `Shift_L`/`Control_L`/`Alt_L` keysyms, the same Wayland trigger
+/// names, the same macOS keycodes) and Print vs Snapshot (the
+/// `Print` keysym). Two chords differing only by such a spelling
+/// therefore collide effectively — registration is first-wins and
+/// one action silently never fires — even though the stored VKs
+/// differ. Right-hand variants are distinct keys and stay distinct.
+/// Comparison-only: stored/displayed VKs are never rewritten.
+pub const fn canonical_hotkey_vk(vk: i32) -> i32 {
+    match vk {
+        0x10 => 0xA0, // generic Shift -> left Shift
+        0x11 => 0xA2, // generic Control -> left Control
+        0x12 => 0xA4, // generic Menu -> left Menu (Alt)
+        0x2A => 0x2C, // Print -> Snapshot
+        _ => vk,
+    }
+}
+
 impl std::ops::BitOr for HotkeyModifiers {
     type Output = Self;
     fn bitor(self, rhs: Self) -> Self {
@@ -1333,5 +1354,20 @@ mod tests {
             keys_representation(81, HotkeyModifiers(271)),
             "Shift+Ctrl+Alt+Windows+Q"
         );
+    }
+
+    #[test]
+    fn canonical_hotkey_vk_collapses_alias_spellings_only() {
+        // Generic modifier / Print spellings canonicalize to the
+        // left-hand / Snapshot spelling the backends grab.
+        assert_eq!(canonical_hotkey_vk(0x10), 0xA0);
+        assert_eq!(canonical_hotkey_vk(0x11), 0xA2);
+        assert_eq!(canonical_hotkey_vk(0x12), 0xA4);
+        assert_eq!(canonical_hotkey_vk(0x2A), 0x2C);
+        // Canonical spellings and right-hand variants are fixed
+        // points — right-hand keys are distinct physical keys.
+        for vk in [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x2C, 0x51, 0] {
+            assert_eq!(canonical_hotkey_vk(vk), vk);
+        }
     }
 }

@@ -36,7 +36,7 @@
 
 use chrono::{Datelike, Timelike};
 use openrecorder_engine::host::PlatformHost;
-use openrecorder_engine::primitives::HotkeyModifiers;
+use openrecorder_engine::primitives::{canonical_hotkey_vk, HotkeyModifiers};
 use openrecorder_engine::settings::Settings;
 use openrecorder_engine::settings_store::MAX_RECENT_FILES;
 use slint::{Model as _, ModelRc, SharedString, VecModel};
@@ -251,7 +251,12 @@ impl SettingsDraft {
     /// order, returning the verbatim MessageBox text of the first hit.
     /// Chords compare on `(vk, modifiers)` exactly like
     /// `Hotkey == Hotkey && HotkeyModifiersNative == HotkeyModifiersNative`,
-    /// except unbound chords (`vk == 0`, via Backspace/Delete or a
+    /// except VKs compare through `canonical_hotkey_vk`: alias
+    /// spellings of one physical key (generic vs left-hand
+    /// modifiers, Print vs Snapshot — hand-edited stores can carry
+    /// either) grab the same key on the Linux/macOS backends, so
+    /// they conflict like exact duplicates. Unbound chords
+    /// (`vk == 0`, via Backspace/Delete or a
     /// modifier-only capture) never conflict: registration skips them
     /// outright, so clearing two actions at once must not be rejected
     /// as assigning "the same hotkey" to both.
@@ -325,7 +330,11 @@ impl SettingsDraft {
             ),
         ];
         for (a, b, stored_a, stored_b, message) in pairs {
-            if a.vk != 0 && a == b && !(unchanged(a, stored_a) && unchanged(b, stored_b)) {
+            if a.vk != 0
+                && canonical_hotkey_vk(a.vk) == canonical_hotkey_vk(b.vk)
+                && a.mods == b.mods
+                && !(unchanged(a, stored_a) && unchanged(b, stored_b))
+            {
                 return Err(HotkeyConflict { message });
             }
         }
@@ -1783,6 +1792,44 @@ mod tests {
     }
 
     #[test]
+    fn validate_hotkeys_rejects_alias_vk_chords() {
+        // Hand-edited alias VKs resolve to the same physical key /
+        // OS grab on the Linux (X11 keysym + Wayland trigger) and
+        // macOS backends: generic Shift/Control/Menu vs their
+        // left-hand variants, and Print vs Snapshot. Assigning
+        // both spellings to two actions must conflict like an
+        // exact duplicate — registration is first-wins, so one
+        // action would silently never fire.
+        let mut d = SettingsDraft::from_settings(&Settings::default());
+        d.pause_play = chord(0x2C, HotkeyModifiers::CONTROL); // Snapshot
+        d.abort_play = chord(0x2A, HotkeyModifiers::CONTROL); // Print
+        assert_eq!(
+            d.validate_hotkeys().unwrap_err().message,
+            "Sorry, you can't assign the same hotkey to 'Abort playback' and 'Play/Pause'"
+        );
+        let mut d = SettingsDraft::from_settings(&Settings::default());
+        d.record = chord(0x10, HotkeyModifiers::CONTROL); // generic Shift
+        d.pause_play = chord(0xA0, HotkeyModifiers::CONTROL); // left Shift
+        assert!(d.validate_hotkeys().is_err());
+        // Right-hand variants are distinct keys, not aliases.
+        let mut d = SettingsDraft::from_settings(&Settings::default());
+        d.record = chord(0xA1, HotkeyModifiers::CONTROL); // right Shift
+        d.pause_play = chord(0xA0, HotkeyModifiers::CONTROL); // left Shift
+        assert!(d.validate_hotkeys().is_ok());
+        // A stored alias pair left untouched still saves (unrelated
+        // edits must not wedge), like a stored exact duplicate.
+        let mut s = Settings::default();
+        s.pause_play_key = 0x2C;
+        s.pause_play_key_mod = HotkeyModifiers::CONTROL;
+        s.abort_play_key = 0x2A;
+        s.abort_play_key_mod = HotkeyModifiers::CONTROL;
+        let mut d = SettingsDraft::from_settings(&s);
+        d.spy_mode = !d.spy_mode;
+        d.commit(&mut s).unwrap();
+        assert_eq!(s.abort_play_key, 0x2A);
+    }
+
+    #[test]
     fn validate_hotkeys_allows_multiple_unbound_chords() {
         // Backspace/Delete in a HotkeyControl unbinds it (vk=0). Two
         // unbound actions cannot conflict — registration skips vk=0 —
@@ -2259,7 +2306,10 @@ mod tests {
             include_str!("../build.rs"),
             include_str!("../../app/build.rs"),
         ] {
-            assert!(src.contains("CARGO_PKG_VERSION"), "build.rs must derive version");
+            assert!(
+                src.contains("CARGO_PKG_VERSION"),
+                "build.rs must derive version"
+            );
             assert!(!src.contains("version_5_9"), "stale fixed version tuple");
             assert!(
                 !src.contains("\"FileVersion\", \""),
