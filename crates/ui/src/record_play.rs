@@ -84,7 +84,18 @@ pub enum UiRequest {
     /// `IPlaybackHost.ShowMessage` / `Host.ShowMessage`.
     ShowMessage(String),
     /// `MessageBox.Show(text, caption)` variant — explicit C# caption.
+    /// Non-blocking: shell notifications (warnings, vetoes) that no
+    /// worker waits on.
     ShowMessageTitled { text: String, title: String },
+    /// Playback-host `MessageBox.Show(text, caption)` (RUN CSHARP error
+    /// reports): modal like the runner/headless hosts, so the worker
+    /// blocks on `reply` until the dialog is dismissed instead of
+    /// injecting the next commands behind the error box.
+    ShowMessageTitledModal {
+        text: String,
+        title: String,
+        reply: mpsc::Sender<()>,
+    },
     /// `IPlaybackHost.ShowMessageBlocking` — the specified `MESSAGE BOX`
     /// command's modal `TopMostMessageBox`; the worker blocks on `reply`
     /// until the dialog is dismissed.
@@ -354,11 +365,18 @@ impl PlaybackHost for AppPlaybackHost {
         let _ = rx.recv();
     }
 
+    /// `MessageBox.Show(text, caption)` is modal on the playback
+    /// thread (RUN CSHARP error reports) — block on the reply like
+    /// `show_message`, matching the runner/headless hosts. A dropped
+    /// queue (app exiting) releases the worker.
     fn show_message_captioned(&self, text: &str, caption: &str) {
-        self.push(UiRequest::ShowMessageTitled {
+        let (tx, rx) = mpsc::channel();
+        self.push(UiRequest::ShowMessageTitledModal {
             text: text.to_string(),
             title: caption.to_string(),
+            reply: tx,
         });
+        let _ = rx.recv();
     }
 
     /// `TopMostMessageBox` — modal OK; the worker blocks on `recv` like
@@ -3988,16 +4006,28 @@ mod tests {
         let host_impl = AppPlaybackHost {
             inner: app.inner.weak(),
         };
-        host_impl.show_message_captioned("hello", "Macro Recorder");
-        let reqs = app.take_ui_requests();
-        assert_eq!(reqs.len(), 1);
-        match &reqs[0] {
-            UiRequest::ShowMessageTitled { text, title } => {
-                assert_eq!(text, "hello");
-                assert_eq!(title, "Macro Recorder");
+        // Captioned playback messages block until dismissed, so call
+        // from a worker thread and answer the queued request.
+        let handle =
+            std::thread::spawn(move || host_impl.show_message_captioned("hello", "Macro Recorder"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reply = loop {
+            let reqs = app.take_ui_requests();
+            if let Some(req) = reqs.into_iter().next() {
+                match req {
+                    UiRequest::ShowMessageTitledModal { text, title, reply } => {
+                        assert_eq!(text, "hello");
+                        assert_eq!(title, "Macro Recorder");
+                        break reply;
+                    }
+                    _ => panic!("wrong request"),
+                }
             }
-            _ => panic!("wrong request"),
-        }
+            assert!(Instant::now() < deadline, "no titled request queued");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let _ = reply.send(());
+        handle.join().unwrap();
         assert!(app.take_ui_requests().is_empty());
     }
 
@@ -4052,6 +4082,40 @@ mod tests {
                 break reply;
             }
             assert!(Instant::now() < deadline, "no modal request queued");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(!handle.is_finished(), "worker did not block on the dialog");
+        let _ = reply.send(());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn show_message_captioned_blocks_worker_until_dismissed() {
+        // RUN CSHARP error reports go through `show_message_captioned`
+        // (`MessageBox.Show(text, caption)` — modal in the runner and
+        // headless hosts): the GUI worker must likewise wait for the
+        // dismissal instead of injecting the next commands behind the
+        // error box or queueing one box per REPEAT iteration.
+        let (app, _host) = test_app();
+        let host_impl = AppPlaybackHost {
+            inner: app.inner.weak(),
+        };
+        let handle =
+            std::thread::spawn(move || host_impl.show_message_captioned("boom", "Macro Recorder"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reply = loop {
+            let reqs = app.take_ui_requests();
+            if let Some(req) = reqs.into_iter().next() {
+                match req {
+                    UiRequest::ShowMessageTitledModal { text, title, reply } => {
+                        assert_eq!(text, "boom");
+                        assert_eq!(title, "Macro Recorder");
+                        break reply;
+                    }
+                    _ => panic!("wrong request"),
+                }
+            }
+            assert!(Instant::now() < deadline, "no titled request queued");
             std::thread::sleep(Duration::from_millis(5));
         };
         assert!(!handle.is_finished(), "worker did not block on the dialog");

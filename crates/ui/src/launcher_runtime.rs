@@ -347,11 +347,17 @@ impl PlaybackHost for LauncherPlaybackHost {
         let _ = rx.recv();
     }
 
+    /// Modal like the recorder's host: block until the captioned
+    /// error box (RUN CSHARP reports) is dismissed. A dropped queue
+    /// (launcher exiting) releases the worker.
     fn show_message_captioned(&self, text: &str, caption: &str) {
-        self.push(UiRequest::ShowMessageTitled {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.push(UiRequest::ShowMessageTitledModal {
             text: text.to_string(),
             title: caption.to_string(),
+            reply: tx,
         });
+        let _ = rx.recv();
     }
 
     /// `TopMostMessageBox` — modal OK; the worker blocks on `recv`.
