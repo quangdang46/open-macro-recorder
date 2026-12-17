@@ -155,6 +155,15 @@ fn retained_hide_setter<T: 'static>(
 pub const INVALID_COLOR_MESSAGE: &str = "Enter valid color please";
 /// `MessageBox.Show("No image specified", "Error", ...)`.
 pub const NO_IMAGE_MESSAGE: &str = "No image specified";
+/// Enabled search rectangle whose Right/Bottom do not exceed
+/// Left/Top: the scan area is empty, so the search could never find
+/// anything while looking armed.
+pub const INVALID_RECT_MESSAGE: &str =
+    "Enter a valid rectangle please — Right must be greater than Left and Bottom greater than Top, otherwise nothing can be found in it.";
+/// Specific-region width/height of zero (the image-region twin of
+/// [`INVALID_RECT_MESSAGE`]; wording matches the move-window size
+/// gate).
+pub const INVALID_REGION_SIZE_MESSAGE: &str = "Enter a valid width/height please";
 /// `lblHelp_Click` MessageBox text (`BaseEditIfForm`), verbatim.
 pub const IF_HELP_MESSAGE: &str = "The IF statement controls the execution of a block of commands (or a single command) depending on whether the condition is TRUE.\n\nIf the condition is TRUE, Macro Player executes the subsequent commands that follow the IF statement.\nIf the condition is FALSE, flow control skips to the corresponding 'ENDIF' statement.\nAn optional ELSE statement executes subsequent commands if the condition is FALSE.\n\nHere's how it works: 'IF [condition] [do-this] ELSE [do-that] END IF'\n\nMacro Recorder offers various IF statements:\n-'IF Message' which displays a message with YES and NO buttons (evaluates to TRUE if user presses YES)\n-\"IF File Exists\" which searches for a file (evaluates to TRUE if a file exists)\n-\"IF Clipboard Text Equals\" checks if the text in the clipboard is equal to the given text\netc.\n\nThe IF-statements can also be used to \"wait for\" something, see the manual for more info.\n\nNOTE: always remeber to insert ENDIF statements!!! Otherwise your logic may be corrupted.";
 /// `btnTest_Click` catch-arm MessageBox text.
@@ -550,12 +559,21 @@ impl PixelSearchDraft {
     /// current rect (the Mouse/MoveWnd keep-previous rule).
     fn rect_with_fallback(&self, fallback: Rect) -> Result<Rect, DialogReject> {
         if self.search_rect {
-            Ok(Rect::new(
+            let rect = Rect::new(
                 updown_value(&self.left_text, -COORD_MAX, COORD_MAX, "Left")?,
                 updown_value(&self.top_text, -COORD_MAX, COORD_MAX, "Top")?,
                 updown_value(&self.right_text, -COORD_MAX, COORD_MAX, "Right")?,
                 updown_value(&self.bottom_text, -COORD_MAX, COORD_MAX, "Bottom")?,
-            ))
+            );
+            // An empty/inverted rectangle (the fresh-insert default
+            // is all zeros) scans no pixels at playback, so OK used
+            // to arm a search that could never match. Reject while
+            // the group is enabled; unchecking it keeps the stored
+            // edges writable through the lenient path below.
+            if rect.right <= rect.left || rect.bottom <= rect.top {
+                return Err(DialogReject::Message(INVALID_RECT_MESSAGE));
+            }
+            Ok(rect)
         } else {
             Ok(Rect::new(
                 updown_value_lenient(&self.left_text, -COORD_MAX, COORD_MAX, fallback.left),
@@ -1075,6 +1093,14 @@ impl ImageRegionFields {
         let top = updown_value(&self.top_text, -COORD_MAX, COORD_MAX, "Top")?;
         let w = updown_value(&self.width_text, 0, COORD_MAX, "Width")?;
         let h = updown_value(&self.height_text, 0, COORD_MAX, "Height")?;
+        // Zero width/height (the fresh-insert region default) is an
+        // empty search area that can never contain the image; the
+        // move-window dialog gates its size the same way. Only
+        // reached in specific-region mode, so switching back to
+        // whole-screen/foreground remains the escape hatch.
+        if w == 0 || h == 0 {
+            return Err(DialogReject::Message(INVALID_REGION_SIZE_MESSAGE));
+        }
         Ok(Rect::new(left, top, left + w, top + h))
     }
 
@@ -3309,17 +3335,19 @@ mod tests {
     #[test]
     fn pixel_search_updown_preserves_and_rejects() {
         // E2: multi-monitor edges (negative / >10000) round-trip
-        // instead of clamping to the designer 0..=10000.
+        // instead of clamping to the designer 0..=10000. (Ordered
+        // edges: an enabled empty/inverted rect rejects — see
+        // `pixel_search_enabled_rect_must_have_area`.)
         let mut d = PixelSearchDraft {
             rgb_text: "FFFFFF".into(),
             search_rect: true,
-            top_text: "99999".into(),
+            top_text: "-5000".into(),
             left_text: "-1920".into(),
-            bottom_text: "1080".into(),
+            bottom_text: "99999".into(),
             right_text: "42".into(),
             ..Default::default()
         };
-        assert_eq!(d.rect(), Ok(Rect::new(-1920, 99_999, 42, 1080)));
+        assert_eq!(d.rect(), Ok(Rect::new(-1920, -5000, 42, 99_999)));
         // Unparseable enabled field rejects instead of silently
         // writing 0 (the old silent-0 fallback).
         d.bottom_text = "abc".into();
@@ -3329,7 +3357,51 @@ mod tests {
         // Same text with the rect group disabled must not wedge OK
         // (E4 principle) — lenient fallback for the disabled group.
         d.search_rect = false;
-        assert_eq!(d.rect(), Ok(Rect::new(-1920, 99_999, 42, 0)));
+        assert_eq!(d.rect(), Ok(Rect::new(-1920, -5000, 42, 0)));
+    }
+
+    #[test]
+    fn pixel_search_enabled_rect_must_have_area() {
+        // Checking "search in rectangle" with the fresh-insert
+        // all-zero edges (or inverted edges) used to arm a search
+        // over no pixels: it could never match, with no hint why.
+        for (top, left, bottom, right) in [
+            ("0", "0", "0", "0"),
+            ("10", "10", "10", "50"),
+            ("50", "10", "10", "50"),
+            ("10", "50", "50", "10"),
+        ] {
+            let d = PixelSearchDraft {
+                rgb_text: "FFFFFF".into(),
+                search_rect: true,
+                top_text: top.into(),
+                left_text: left.into(),
+                bottom_text: bottom.into(),
+                right_text: right.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                d.rect(),
+                Err(DialogReject::Message(INVALID_RECT_MESSAGE)),
+                "rect T{top} L{left} B{bottom} R{right} must reject"
+            );
+            // Unchecked, the same edges still write through the
+            // lenient disabled-group path (stored-rect semantics).
+            let mut d = d.clone();
+            d.search_rect = false;
+            assert!(d.rect().is_ok());
+        }
+        // A 1x1 rectangle is a real search area.
+        let d = PixelSearchDraft {
+            rgb_text: "FFFFFF".into(),
+            search_rect: true,
+            top_text: "10".into(),
+            left_text: "10".into(),
+            bottom_text: "11".into(),
+            right_text: "11".into(),
+            ..Default::default()
+        };
+        assert_eq!(d.rect(), Ok(Rect::new(10, 10, 11, 11)));
     }
 
     #[test]
@@ -3709,6 +3781,33 @@ mod tests {
             "10;20;30;40"
         );
         assert_eq!(ImageRegionFields::to_region_field(None), "");
+    }
+
+    #[test]
+    fn image_region_zero_size_rejected() {
+        // Specific-region mode with the fresh-insert 0 width/height
+        // (or a negative size clamped to 0) searched an empty area
+        // and could never contain the image.
+        for (w, h) in [("0", "40"), ("30", "0"), ("0", "0"), ("-5", "40")] {
+            let f = ImageRegionFields {
+                left_text: "10".into(),
+                top_text: "20".into(),
+                width_text: w.into(),
+                height_text: h.into(),
+            };
+            assert_eq!(
+                f.rect(),
+                Err(DialogReject::Message(INVALID_REGION_SIZE_MESSAGE)),
+                "region {w}x{h} must reject"
+            );
+        }
+        let f = ImageRegionFields {
+            left_text: "10".into(),
+            top_text: "20".into(),
+            width_text: "1".into(),
+            height_text: "1".into(),
+        };
+        assert_eq!(f.rect(), Ok(Rect::new(10, 20, 11, 21)));
     }
 
     #[test]

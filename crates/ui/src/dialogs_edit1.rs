@@ -405,6 +405,56 @@ pub(crate) fn reject_caption_unrepresentable(stored: &str) -> Result<(), DialogR
     }
 }
 
+/// Reject a caption/process pattern the user just switched to (or
+/// edited into) "treat as regular expression" form that can never
+/// match: an invalid pattern, or one using syntax the engine cannot
+/// evaluate, makes every playback check silently report "not found"
+/// — a WAIT with timeout 0 then waits forever on a typo like `[`.
+/// Validation compiles through the engine's own user-regex path, so
+/// the dialect checked here is exactly the one playback uses
+/// (window captions case-insensitively, process names
+/// case-sensitively after the playback `.exe`-suffix strip).
+///
+/// An UNCHANGED stored pattern passes even when unmatchable: a macro
+/// loaded from disk may carry one deliberately (its condition simply
+/// never fires), and editing e.g. only the timeout must not trap the
+/// dialog until the pattern is rewritten or regex mode is switched
+/// off, which would change the matching semantics.
+pub(crate) fn reject_unmatchable_regex(
+    stored: &str,
+    treat_as_regex: bool,
+    prev_stored: &str,
+    prev_treat_as_regex: bool,
+    process_name: bool,
+    focus: &'static str,
+) -> Result<(), DialogReject> {
+    if !treat_as_regex || (prev_treat_as_regex && stored == prev_stored) {
+        return Ok(());
+    }
+    // Playback strips one trailing ".exe" (case-insensitive) from a
+    // process name before compiling it as a regex, so validate the
+    // stripped form: "foo[.exe" is the invalid pattern "foo[", while
+    // a suffix-only difference must not false-reject.
+    let pattern = if process_name {
+        match stored.get(stored.len().saturating_sub(4)..) {
+            Some(suffix) if suffix.eq_ignore_ascii_case(".exe") => &stored[..stored.len() - 4],
+            _ => stored,
+        }
+    } else {
+        stored
+    };
+    use openrecorder_engine::dotnet_regex::{compile_user_regex, UserRegex};
+    match compile_user_regex(pattern, !process_name) {
+        UserRegex::Ready(_) | UserRegex::Fancy(_) | UserRegex::Balancing(_) => Ok(()),
+        UserRegex::Invalid(_) | UserRegex::UnsupportedDotNet(_) => {
+            Err(DialogReject::MessageFocused {
+                text: "Enter a valid regular expression please — this pattern would never match. Fix it or uncheck \"Treat the above as a Regular Expression\".",
+                focus,
+            })
+        }
+    }
+}
+
 /// Normalize a multiline editor's text to CRLF line endings — the
 /// specified multiline `TextBox.Text` always returns CRLF, whatever
 /// was typed or pasted. Slint returns LF for typed/pasted lines (and
@@ -1395,12 +1445,10 @@ impl WaitForWindowDraft {
     /// `SaveCommand`: blank (after `Trim`) title -> MessageBox +
     /// `PreventFormClose`; otherwise the text is saved verbatim.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::WaitForWindow(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::WaitForWindow(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
         if self.window_title_text.trim().is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: "Enter a window title please",
@@ -1410,6 +1458,14 @@ impl WaitForWindowDraft {
         let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
         let window_caption = single_line_text(&self.window_title_text);
         reject_caption_unrepresentable(&window_caption)?;
+        reject_unmatchable_regex(
+            &window_caption,
+            self.treat_as_regex,
+            &prev.window_caption,
+            prev.treat_as_regex,
+            false,
+            "windows",
+        )?;
         let fields = WaitForWindowDialogFields {
             window_caption,
             exists: self.wait_index == 0,
@@ -1466,12 +1522,10 @@ impl WaitForProcessDraft {
     /// `SaveCommand`: blank (after `Trim`) name -> MessageBox +
     /// `PreventFormClose`; otherwise the text is saved verbatim.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::WaitForProcess(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::WaitForProcess(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
         if self.process_name_text.trim().is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: "Enter a process name please",
@@ -1481,6 +1535,14 @@ impl WaitForProcessDraft {
         let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
         let process_name = single_line_text(&self.process_name_text);
         reject_caption_unrepresentable(&process_name)?;
+        reject_unmatchable_regex(
+            &process_name,
+            self.treat_as_regex,
+            &prev.process_name,
+            prev.treat_as_regex,
+            true,
+            "processes",
+        )?;
         let fields = WaitForProcessDialogFields {
             process_name,
             exists: self.wait_index == 0,
@@ -2769,6 +2831,75 @@ mod tests {
             draft.apply(&mut cmd).unwrap();
             assert_eq!(cmd.window_caption, ok);
         }
+    }
+
+    #[test]
+    fn wait_regex_must_be_matchable_when_changed() {
+        // Enabling regex mode (or editing the pattern) with an
+        // invalid pattern used to save a WAIT that could never match
+        // — with timeout 0 it waited forever on a typo. Reject and
+        // leave the command untouched.
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "Notepad".to_string();
+        let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+        draft.window_title_text = "[".to_string();
+        draft.treat_as_regex = true;
+        assert!(matches!(
+            draft.apply(&mut cmd),
+            Err(DialogReject::MessageFocused {
+                focus: "windows",
+                ..
+            })
+        ));
+        assert_eq!(cmd.window_caption, "Notepad");
+        assert!(!cmd.treat_as_regex);
+
+        // The same text without regex mode is a literal caption.
+        draft.treat_as_regex = false;
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.window_caption, "[");
+
+        // A valid pattern in the engine's dialect (lookahead needs
+        // the backtracking engine) saves fine.
+        let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+        draft.window_title_text = "(?=.*note).*".to_string();
+        draft.treat_as_regex = true;
+        draft.apply(&mut cmd).unwrap();
+        assert!(cmd.treat_as_regex);
+
+        // An unchanged stored unmatchable pattern does not trap an
+        // unrelated edit (timeout): the loaded macro's condition
+        // simply never fires, as before.
+        cmd.window_caption = "[".to_string();
+        cmd.treat_as_regex = true;
+        let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+        draft.timeout_text = "5000".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.pause_in_milliseconds, 5000);
+        // ...but editing that pattern to another invalid one rejects.
+        let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+        draft.window_title_text = "(".to_string();
+        assert!(draft.apply(&mut cmd).is_err());
+        assert_eq!(cmd.window_caption, "[");
+
+        // Process names compile case-sensitively after the playback
+        // ".exe" strip, so "foo[.exe" is the invalid pattern "foo[".
+        let mut cmd = WaitForProcessCommand::new();
+        cmd.process_name = "notepad".to_string();
+        let mut draft = WaitForProcessDraft::load(&cmd).unwrap();
+        draft.process_name_text = "foo[.exe".to_string();
+        draft.treat_as_regex = true;
+        assert!(matches!(
+            draft.apply(&mut cmd),
+            Err(DialogReject::MessageFocused {
+                focus: "processes",
+                ..
+            })
+        ));
+        assert_eq!(cmd.process_name, "notepad");
+        draft.process_name_text = "note.*".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.process_name, "note.*");
     }
 
     // ----- WaitForUser -----

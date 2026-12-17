@@ -85,8 +85,8 @@ use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
     multiline_text, notify_reject_focus, process_names_for_dialog, reject_caption_unrepresentable,
     reject_escaped_field_unrepresentable, reject_field_separator, reject_last_field_separator,
-    single_line_text, window_titles_for_dialog, DialogReject, EditDialogHooks, FocusField,
-    NotifyRequest,
+    reject_unmatchable_regex, single_line_text, window_titles_for_dialog, DialogReject,
+    EditDialogHooks, FocusField, NotifyRequest,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
 /// (same C# base form).
@@ -695,12 +695,10 @@ impl WindowTitleDraft {
 
     /// `SaveCommand` — blank title rejected; caption stored verbatim.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::WindowCaption(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::WindowCaption(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
         if self.window_title_text.trim().is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_WINDOW_TITLE_MESSAGE,
@@ -709,6 +707,14 @@ impl WindowTitleDraft {
         }
         let window_caption = single_line_text(&self.window_title_text);
         reject_caption_unrepresentable(&window_caption)?;
+        reject_unmatchable_regex(
+            &window_caption,
+            self.treat_as_regex,
+            &prev.window_caption,
+            prev.treat_as_regex,
+            false,
+            "windows",
+        )?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::WindowCaption(
             openrecorder_engine::command::WindowCaptionDialogFields {
                 window_caption,
@@ -933,6 +939,14 @@ impl MoveWndDraft {
         }
         let window_caption = single_line_text(&self.window_title_text);
         reject_caption_unrepresentable(&window_caption)?;
+        reject_unmatchable_regex(
+            &window_caption,
+            self.treat_as_regex,
+            &prev.window_caption,
+            prev.treat_as_regex,
+            false,
+            "windows",
+        )?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::MoveWindow(
             openrecorder_engine::command::MoveWindowDialogFields {
                 window_caption,
@@ -1022,12 +1036,10 @@ impl IfProcessDraft {
 
     /// `SaveCommand` — blank name rejected; stored verbatim.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::ProcessName(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::ProcessName(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
         if self.process_name_text.trim().is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_PROCESS_NAME_MESSAGE,
@@ -1036,6 +1048,14 @@ impl IfProcessDraft {
         }
         let process_name = single_line_text(&self.process_name_text);
         reject_caption_unrepresentable(&process_name)?;
+        reject_unmatchable_regex(
+            &process_name,
+            self.treat_as_regex,
+            &prev.process_name,
+            prev.treat_as_regex,
+            true,
+            "processes",
+        )?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::ProcessName(
             openrecorder_engine::command::ProcessNameDialogFields {
                 process_name,
@@ -2654,6 +2674,73 @@ mod tests {
                 Some(EditDialogFields::WindowCaption(ref f)) if f.window_caption == ok
             ));
         }
+    }
+
+    #[test]
+    fn caption_and_process_regex_must_be_matchable_when_changed() {
+        // CLOSE/SWITCH/IF WINDOW/MOVE and IF PROCESS share the WAIT
+        // dialogs' hole: an invalid regex saved fine and then never
+        // matched at playback. Reject the change, keep the stored
+        // command; an unchanged stored pattern still passes.
+        let cmd = shared(CloseWindowCommand {
+            window_caption: "orig".into(),
+            treat_as_regex: false,
+        });
+        assert!(matches!(
+            WindowTitleDraft {
+                window_title_text: "[".into(),
+                treat_as_regex: true,
+            }
+            .commit(&cmd),
+            Err(DialogReject::MessageFocused {
+                focus: "windows",
+                ..
+            })
+        ));
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "CLOSE WINDOW : orig : 0"
+        );
+
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "orig".into(),
+            treat_as_regex: false,
+            state: 0,
+            rect: Rect::new(0, 0, 10, 10),
+        });
+        let mut d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        d.window_title_text = "(".into();
+        d.treat_as_regex = true;
+        assert!(matches!(
+            d.commit(&cmd),
+            Err(DialogReject::MessageFocused {
+                focus: "windows",
+                ..
+            })
+        ));
+        assert!(lock_command(&cmd).unwrap().to_line().contains(" : orig : "));
+
+        let cmd = shared(IfProcessExistsCommand {
+            process_name: "[".into(),
+            treat_as_regex: true,
+        });
+        // Unchanged stored pattern: no trap.
+        let d = IfProcessDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        d.commit(&cmd).unwrap();
+        // Editing it to another invalid pattern rejects.
+        let mut d = d.clone();
+        d.process_name_text = "foo(".into();
+        assert!(matches!(
+            d.commit(&cmd),
+            Err(DialogReject::MessageFocused {
+                focus: "processes",
+                ..
+            })
+        ));
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "IF PROCESS EXISTS : [ : 1"
+        );
     }
 
     #[test]
