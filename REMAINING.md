@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-17 (targeted tests green on
+  the merged head: ui launcher 84/0, app scheduler 86/0, ui
+  schedule 6/0; first merged-head attempt OOM-killed at -j2 in a
+  widget crate, rerun -j1 green): stored launcher duplicate chords
+  now surface once per chord per runtime with a warning naming the
+  shadowed entries, and when the chord owner is disabled, deleted,
+  edited away or its ghost claim released, the next enabled
+  duplicate (live entry in store order, then checked ghost) is
+  registered immediately instead of staying checked-but-dead until
+  the next register_all; and scheduling a macro whose basename
+  matches another folder's scheduled macro now asks for
+  confirmation naming both paths before replacing that schedule
+  (the OS task key stays basename-based on all three backends, so
+  same-basename macros still share one schedule slot — full-path
+  keys would need legacy task/plist/cron migration). Residuals:
+  duplicate warning latch is once per chord per session, Windows
+  case-insensitive basename collision (X.mcr vs x.mcr) is not yet
+  warned, and real-GUI checks remain below.
+- Two more audit slices merged 2026-12-17 (targeted tests green on
   the merged head: engine wait_for_user 20/0, ui launcher 82/0 on
   rerun after one timing flake in
   fresh_replay_drops_stale_strip_events_and_wait_requests, which
