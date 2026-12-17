@@ -745,13 +745,14 @@ impl WindowTitleDraft {
             EditDialogFields::WindowCaption(f) => f,
             _ => return None,
         };
-        Some(
-            IfWindowExistsCommand {
-                window_name: f.window_caption,
-                treat_as_regex: f.treat_as_regex,
-            }
-            .eval_condition(host),
-        )
+        // `eval_condition_checked`: a window-enumeration failure maps
+        // to `None` -> "Error. Could not test the IF command."
+        // instead of unwinding through the Slint callback.
+        IfWindowExistsCommand {
+            window_name: f.window_caption,
+            treat_as_regex: f.treat_as_regex,
+        }
+        .eval_condition_checked(host)
     }
 
     /// `btnTest_Click` for `EditIfWndInFocusForm`.
