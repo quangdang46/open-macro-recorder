@@ -130,6 +130,7 @@ fn typed_text_in_mode(cmd: &mut dyn MacroCommand, compiled_runner: bool) -> Opti
         own_kind: CommandKind::Other,
         own_mouse_event_code: None,
         compiled_runner,
+        structure: None,
     };
     cmd.process(&mut cx);
     let text = host.clipboard.lock().unwrap().clone();

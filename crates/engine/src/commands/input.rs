@@ -1490,6 +1490,7 @@ mod tests {
             own_kind,
             own_mouse_event_code,
             compiled_runner,
+            structure: None,
         };
         cmd.process(&mut cx)
     }

@@ -130,6 +130,16 @@ pub struct RepeatState {
     pub repeat_count: i64,
     /// RepeatCommand._internalLoopCounter.
     pub iteration: i64,
+    /// The stack prefix up to and including this entry is properly
+    /// nested: `command_index` strictly increases and matching
+    /// ENDREPEATs do not increase, so no two entries share a REPEAT
+    /// and crossed entries always form a suffix. Set only when
+    /// `RepeatCommand` could verify it against the precomputed
+    /// [`StructureIndex`]; `false` (the default for hand-built
+    /// states) keeps every consumer on its general scan, so a stale
+    /// or unverified flag can only cost time, never correctness.
+    /// Popping/retaining entries preserves it for the survivors.
+    pub nested_prefix: bool,
 }
 
 impl RepeatState {
@@ -138,6 +148,7 @@ impl RepeatState {
             command_index,
             repeat_count,
             iteration: 0,
+            nested_prefix: false,
         }
     }
 
@@ -154,6 +165,130 @@ impl RepeatState {
             return false;
         }
         true
+    }
+}
+
+
+/// Precomputed structural matching for one loaded command list:
+/// each REPEAT's matching ENDREPEAT and each IF/ELSE skip target,
+/// built in one O(n) pass when the list is loaded for playback.
+///
+/// The depth-counted scans these replace are linear per command,
+/// which makes playback through deeply nested REPEAT/IF structure
+/// quadratic in the depth across commands (each ENDREPEAT rescanned
+/// its whole body, each ELSE rescanned to its ENDIF). Targets here
+/// reproduce those scans exactly, including malformed structure:
+/// an unterminated REPEAT has no match, an IF skip stops at the
+/// first depth-0 ELSE or ENDIF, an ELSE skip at the ENDIF balancing
+/// the IFs after it (stray ELSEs included), and a skip with no
+/// terminator lands on the last command, like the capped scan.
+pub struct StructureIndex {
+    kinds: Vec<CommandKind>,
+    /// Matching ENDREPEAT per REPEAT row; `u32::MAX` elsewhere and
+    /// for unterminated REPEATs.
+    repeat_end: Vec<u32>,
+    /// Skip target per IF/ELSE row; `u32::MAX` elsewhere.
+    skip_target: Vec<u32>,
+}
+
+impl StructureIndex {
+    /// Probe every command's `kind()` once and build the index.
+    /// Kinds are fixed per command object, so the index stays valid
+    /// for the loaded snapshot even if a command's fields are edited.
+    pub fn build(commands: &[SharedCommand]) -> Self {
+        let kinds = commands
+            .iter()
+            .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()).kind())
+            .collect();
+        Self::from_kinds(kinds)
+    }
+
+    pub(crate) fn from_kinds(kinds: Vec<CommandKind>) -> Self {
+        let n = kinds.len();
+        let mut repeat_end = vec![u32::MAX; n];
+        let mut skip_target = vec![u32::MAX; n];
+        let mut open_repeats: Vec<usize> = Vec::new();
+        // Open IF frames: (IF row or None for a stray ELSE's
+        // pseudo-frame, ELSE rows awaiting their ENDIF, whether the
+        // IF already recorded its skip target at its first ELSE).
+        let mut open_ifs: Vec<(Option<usize>, Vec<usize>, bool)> = Vec::new();
+        for (i, &kind) in kinds.iter().enumerate() {
+            match kind {
+                CommandKind::Repeat => open_repeats.push(i),
+                CommandKind::EndRepeat => {
+                    if let Some(repeat) = open_repeats.pop() {
+                        repeat_end[repeat] = i as u32;
+                    }
+                }
+                CommandKind::If => open_ifs.push((Some(i), Vec::new(), false)),
+                CommandKind::Else => match open_ifs.last_mut() {
+                    Some((if_row, elses, recorded)) => {
+                        if let (Some(if_row), false) = (*if_row, *recorded) {
+                            skip_target[if_row] = i as u32;
+                            *recorded = true;
+                        }
+                        elses.push(i);
+                    }
+                    None => open_ifs.push((None, vec![i], true)),
+                },
+                CommandKind::EndIf => {
+                    if let Some((if_row, elses, recorded)) = open_ifs.pop() {
+                        if let (Some(if_row), false) = (if_row, recorded) {
+                            skip_target[if_row] = i as u32;
+                        }
+                        for else_row in elses {
+                            skip_target[else_row] = i as u32;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Unterminated IF/ELSE: the capped scan lands on the last row.
+        if n > 0 {
+            let last = (n - 1) as u32;
+            for (if_row, elses, recorded) in open_ifs {
+                if let (Some(if_row), false) = (if_row, recorded) {
+                    skip_target[if_row] = last;
+                }
+                for else_row in elses {
+                    skip_target[else_row] = last;
+                }
+            }
+        }
+        Self {
+            kinds,
+            repeat_end,
+            skip_target,
+        }
+    }
+
+    pub fn kind(&self, index: usize) -> Option<CommandKind> {
+        self.kinds.get(index).copied()
+    }
+
+    /// Matching ENDREPEAT of the REPEAT at `index`: outer `None`
+    /// when that row is not a REPEAT (caller falls back to its
+    /// scan), inner `None` for an unterminated REPEAT.
+    pub fn repeat_end(&self, index: usize) -> Option<Option<usize>> {
+        if self.kinds.get(index) != Some(&CommandKind::Repeat) {
+            return None;
+        }
+        Some(match self.repeat_end[index] {
+            u32::MAX => None,
+            end => Some(end as usize),
+        })
+    }
+
+    /// Skip target of the IF/ELSE at `index`, or `None` when that
+    /// row is neither (caller falls back to its scan).
+    pub fn skip_target(&self, index: usize) -> Option<usize> {
+        match self.kinds.get(index) {
+            Some(CommandKind::If) | Some(CommandKind::Else) => {
+                Some(self.skip_target[index] as usize)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -191,6 +326,11 @@ pub struct CommandContext<'a> {
     /// (`reference/MacroRecorder`, `reference/MacroLauncher`) paste
     /// the raw value instead.
     pub compiled_runner: bool,
+    /// Precomputed REPEAT/IF matching for `commands`, when the
+    /// caller loaded the list through the playback engine. `None`
+    /// (direct `process()` calls in tests) keeps the original
+    /// depth-counted scans.
+    pub structure: Option<&'a StructureIndex>,
 }
 
 impl CommandContext<'_> {

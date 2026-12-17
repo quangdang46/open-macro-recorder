@@ -1386,6 +1386,7 @@ mod tests {
             own_kind,
             own_mouse_event_code,
             compiled_runner: false,
+            structure: None,
         };
         f(&mut cx)
     }
@@ -1557,6 +1558,7 @@ mod tests {
             command_index: 0,
             repeat_count: 3,
             iteration: 1,
+            nested_prefix: false,
         }];
         let mut c = IfCurIterCommand {
             iteration_number: 2,
@@ -1577,6 +1579,7 @@ mod tests {
             command_index: 0,
             repeat_count: 3,
             iteration: 2,
+            nested_prefix: false,
         }];
         let mut c = IfCurIterCommand {
             iteration_number: 3,
@@ -1597,6 +1600,7 @@ mod tests {
             command_index: 0,
             repeat_count: 3,
             iteration: 1,
+            nested_prefix: false,
         }];
         let mut c = IfCurIterCommand {
             iteration_number: 3,

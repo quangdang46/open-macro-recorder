@@ -109,6 +109,7 @@ fn if_image_process_captures_screen_before_decode_failure() {
         own_kind: CommandKind::If,
         own_mouse_event_code: None,
         compiled_runner: false,
+        structure: None,
     };
 
     // Condition false -> if_process jumps to the (empty) ELSE/ENDIF scan.
