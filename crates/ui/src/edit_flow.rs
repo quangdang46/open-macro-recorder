@@ -372,18 +372,63 @@ pub struct UndoAction {
     pub rows: Vec<Weak<Mutex<dyn MacroCommand>>>,
 }
 
+/// History caps for `UndoEngine`. Entries are fine-grained (only the
+/// affected rows, serialized), so a typical insert/delete entry is tens
+/// to hundreds of bytes and 200 entries — in line with common editor
+/// defaults — is far more history than a session normally walks back.
+/// The entry count alone does not bound memory, though: a bulk
+/// delete/paste/record entry serializes every affected row, and an
+/// image command's line carries its base64 image payload, so a handful
+/// of entries can hold megabytes each and a long session editing a
+/// large macro would otherwise grow without limit. The byte budget
+/// (estimated payload, see `UndoEngine::estimated_bytes`) is the real
+/// memory bound; 32 MiB keeps many bulk operations undoable while
+/// capping worst-case retention at a small fraction of a typical
+/// machine's RAM. The newest entry is always kept, even if it alone
+/// exceeds the budget: making e.g. a delete-all of a huge macro
+/// silently non-undoable would be a data-loss surprise, and that one
+/// entry is bounded by the document it came from.
+const MAX_UNDO_ENTRIES: usize = 200;
+const MAX_UNDO_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+
 /// Port of `UndoEngine`: an action list plus a cursor; logging truncates
 /// the redo tail. Applying the actions to the collection lives in
 /// [`AppState`] (the specified delegates to `MainForm.UndoBulkAdd`/`UndoDeleteAt`).
+///
+/// History is capped (see `MAX_UNDO_ENTRIES`/`MAX_UNDO_PAYLOAD_BYTES`):
+/// logging past a cap evicts the oldest entries, which simply stop
+/// being undoable — the cursor and the surviving entries' row
+/// identities are unaffected.
 #[derive(Default)]
 pub struct UndoEngine {
     actions: Vec<UndoAction>,
     /// `_currentIndex` — actions before it are undoable, from it redoable.
     pos: usize,
+    /// Running sum of `estimated_bytes` over `actions`, kept in step by
+    /// `log`/`set_rows`/`reset` so the byte cap needs no rescan.
+    payload_bytes: usize,
 }
 
 impl UndoEngine {
-    /// `LogAction` — drops the redo tail, appends, moves the cursor.
+    /// Estimated heap retained by one entry: its serialized payload
+    /// (the dominant term — base64 image lines included), its row
+    /// identity vector, and the entry struct itself.
+    fn estimated_bytes(action: &UndoAction) -> usize {
+        action
+            .commands_str
+            .len()
+            .saturating_add(
+                action
+                    .rows
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Weak<Mutex<dyn MacroCommand>>>()),
+            )
+            .saturating_add(std::mem::size_of::<UndoAction>())
+    }
+
+    /// `LogAction` — drops the redo tail, appends, moves the cursor,
+    /// then evicts oldest-first until both history caps hold (the
+    /// just-logged entry is never evicted; see the cap constants).
     pub fn log(
         &mut self,
         kind: UndoActionKind,
@@ -391,14 +436,34 @@ impl UndoEngine {
         commands_str: String,
         rows: &[SharedCommand],
     ) {
-        self.actions.truncate(self.pos);
-        self.actions.push(UndoAction {
+        for dropped in self.actions.drain(self.pos..) {
+            self.payload_bytes = self
+                .payload_bytes
+                .saturating_sub(Self::estimated_bytes(&dropped));
+        }
+        let action = UndoAction {
             kind,
             index,
             commands_str,
             rows: rows.iter().map(Arc::downgrade).collect(),
-        });
+        };
+        self.payload_bytes = self
+            .payload_bytes
+            .saturating_add(Self::estimated_bytes(&action));
+        self.actions.push(action);
         self.pos += 1;
+        while self.actions.len() > 1
+            && (self.actions.len() > MAX_UNDO_ENTRIES
+                || self.payload_bytes > MAX_UNDO_PAYLOAD_BYTES)
+        {
+            let evicted = self.actions.remove(0);
+            self.payload_bytes = self
+                .payload_bytes
+                .saturating_sub(Self::estimated_bytes(&evicted));
+            // Eviction happens right after logging, when the cursor
+            // sits at the end; keep it glued to the same entry.
+            self.pos = self.pos.saturating_sub(1);
+        }
     }
 
     /// Re-point an action at the fresh rows its undo/redo just
@@ -406,7 +471,13 @@ impl UndoEngine {
     /// edit or move.
     pub fn set_rows(&mut self, action_pos: usize, rows: &[SharedCommand]) {
         if let Some(action) = self.actions.get_mut(action_pos) {
+            self.payload_bytes = self
+                .payload_bytes
+                .saturating_sub(Self::estimated_bytes(action));
             action.rows = rows.iter().map(Arc::downgrade).collect();
+            self.payload_bytes = self
+                .payload_bytes
+                .saturating_add(Self::estimated_bytes(action));
         }
     }
 
@@ -542,6 +613,7 @@ impl UndoEngine {
     pub fn reset(&mut self) {
         self.actions.clear();
         self.pos = 0;
+        self.payload_bytes = 0;
     }
 }
 
@@ -6071,6 +6143,120 @@ mod tests {
         assert!(state.undo());
         assert!(state.undo());
         assert!(!state.undo());
+    }
+
+    #[test]
+    fn undo_history_entry_cap_evicts_oldest() {
+        // Logging past MAX_UNDO_ENTRIES evicts oldest-first; the
+        // survivors undo/redo in the usual order and the evicted
+        // prefix is simply no longer reachable.
+        let mut engine = UndoEngine::default();
+        let total = MAX_UNDO_ENTRIES + 50;
+        for i in 0..total {
+            engine.log(UndoActionKind::AddCommands, i, format!("CMD {i}\n"), &[]);
+        }
+        assert_eq!(engine.actions.len(), MAX_UNDO_ENTRIES);
+        assert_eq!(engine.actions[0].index, 50, "oldest 50 evicted");
+        assert!(engine.undo_enabled());
+        assert!(!engine.redo_enabled());
+        // Undo walks exactly the surviving entries, newest first.
+        for expected in (50..total).rev() {
+            let (_, action) = engine.undo().expect("surviving entry undoable");
+            assert_eq!(action.index, expected);
+        }
+        assert!(engine.undo().is_none());
+        assert!(!engine.undo_enabled());
+        // Redo replays them oldest-surviving first.
+        for expected in 50..total {
+            let (_, action) = engine.redo().expect("surviving entry redoable");
+            assert_eq!(action.index, expected);
+        }
+        assert!(engine.redo().is_none());
+    }
+
+    #[test]
+    fn undo_history_byte_cap_evicts_oldest() {
+        // A few bulk/image-sized payloads must trip the byte budget
+        // long before the entry cap: oldest entries evict until the
+        // estimated retained payload fits again.
+        let mut engine = UndoEngine::default();
+        let chunk = MAX_UNDO_PAYLOAD_BYTES / 4 + 1;
+        for i in 0..6 {
+            engine.log(UndoActionKind::DeleteCommands, i, "x".repeat(chunk), &[]);
+        }
+        assert!(
+            engine.payload_bytes <= MAX_UNDO_PAYLOAD_BYTES,
+            "retained {} bytes over budget",
+            engine.payload_bytes
+        );
+        assert_eq!(engine.actions.len(), 3, "only the newest entries fit");
+        assert_eq!(engine.actions[0].index, 3, "oldest evicted first");
+        // Undo/redo within the surviving history still work.
+        let (_, action) = engine.undo().unwrap();
+        assert_eq!(action.index, 5);
+        let (_, action) = engine.redo().unwrap();
+        assert_eq!(action.index, 5);
+    }
+
+    #[test]
+    fn undo_history_keeps_single_oversized_entry() {
+        // One entry bigger than the whole budget (delete-all of a
+        // huge macro) stays undoable rather than being evicted by
+        // its own logging; the next log evicts it as usual.
+        let mut engine = UndoEngine::default();
+        engine.log(
+            UndoActionKind::DeleteCommands,
+            0,
+            "x".repeat(MAX_UNDO_PAYLOAD_BYTES + 1),
+            &[],
+        );
+        assert_eq!(engine.actions.len(), 1);
+        assert!(engine.undo_enabled());
+        engine.log(UndoActionKind::AddCommands, 1, "ENDIF\n".to_string(), &[]);
+        assert_eq!(engine.actions.len(), 1, "oversized entry evicted next log");
+        assert_eq!(engine.actions[0].index, 1);
+        let (_, action) = engine.undo().unwrap();
+        assert_eq!(action.index, 1);
+        assert!(engine.undo().is_none());
+    }
+
+    #[test]
+    fn undo_new_edit_clears_redo_within_cap() {
+        let mut engine = UndoEngine::default();
+        engine.log(UndoActionKind::AddCommands, 0, "A\n".to_string(), &[]);
+        engine.log(UndoActionKind::AddCommands, 1, "B\n".to_string(), &[]);
+        assert_eq!(engine.undo().unwrap().1.index, 1);
+        assert!(engine.redo_enabled());
+        // A fresh edit after undo truncates the redo tail.
+        engine.log(UndoActionKind::AddCommands, 2, "C\n".to_string(), &[]);
+        assert!(!engine.redo_enabled());
+        assert!(engine.redo().is_none());
+        assert_eq!(engine.undo().unwrap().1.index, 2);
+        assert_eq!(engine.undo().unwrap().1.index, 0);
+        assert!(engine.undo().is_none());
+    }
+
+    #[test]
+    fn undo_cap_end_to_end_through_app_state() {
+        // Inserting past the entry cap through the real flow: the
+        // oldest inserts stop being undoable, the newest
+        // MAX_UNDO_ENTRIES undo/redo exactly.
+        let mut state = AppState::new();
+        let total = MAX_UNDO_ENTRIES + 5;
+        for _ in 0..total {
+            let _ = state.insert_command("ENDIF");
+        }
+        assert_eq!(state.collection().len(), total);
+        for _ in 0..MAX_UNDO_ENTRIES {
+            assert!(state.undo());
+        }
+        assert!(!state.undo(), "evicted inserts are not undoable");
+        assert_eq!(state.collection().len(), 5);
+        for _ in 0..MAX_UNDO_ENTRIES {
+            assert!(state.redo());
+        }
+        assert!(!state.redo());
+        assert_eq!(state.collection().len(), total);
     }
 
     #[test]
