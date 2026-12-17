@@ -208,6 +208,7 @@ openrecorder-run [file.mcr|.mcrpack|.exe]    # play a macro / compiled exe
 ```
 
 Every executable accepts `--help` and `--version` as its first argument.
+Unknown arguments are a usage error (exit 1) rather than being ignored.
 
 ## Project status
 
