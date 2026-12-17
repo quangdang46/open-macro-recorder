@@ -59,8 +59,22 @@ verified on the target platform.
   precomputed in the structure index (2026-12-17, one reverse
   O(N) pass, O(1) lookup, scan kept as no-index fallback;
   property test vs the scan on every row of 300 random
-  structures; engine flow 26/0 on the merged head). Residual:
-  crossing/GOTO re-entry stacks keep linear scans. App CLI byte
+  structures; engine flow 26/0 on the merged head). The
+  crossing/GOTO residual was audited 2026-12-17: real playback
+  stacks are always properly nested (property-pinned over random
+  structures), so the crossing scans are unreachable outside
+  hand-built state, but GOTO popping even one loop rescanned the
+  whole nested stack (adversarial 20k-deep GOTO cycle 113s);
+  nested pops now truncate in O(popped) and the repeat-count
+  mirror is O(log n) (adversarial suite now 0.53s). TYPE TEXT
+  clipboard-paste honours abort since 2026-12-17: stop during the
+  snapshot/clear/set pauses or write retries restores the
+  clipboard and never pastes into the newly focused window, and
+  the paste chord / KEYBOARD press release their keys via RAII
+  guards even if the backend panics mid-chord (engine flow/
+  clipboard/input 144/0 on the merged head; pause still finishes
+  the paste, the 1s post-paste restore wait is deliberately not
+  interruptible, real-desktop paste check above). App CLI byte
   reads are bounded at the engine caps since 2026-12-17
   (`--play`/runner/compile inputs and the runner template fail
   clearly over cap instead of reading unbounded files, devices or
