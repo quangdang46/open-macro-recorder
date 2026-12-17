@@ -179,6 +179,24 @@ pub fn pick_hotkey_match(
     best.map(|(idx, _)| idx)
 }
 
+/// Convert a scroll event's raw axis fields (vertical, horizontal)
+/// to the recorded `(delta_y, delta_x)` pair. Both axes are kept —
+/// a purely horizontal scroll is a real gesture and becomes a
+/// HorizontalWheel command downstream, matching what the other
+/// platform recorders capture. Signs pass through unchanged so
+/// playback scrolls the same direction that was recorded. `None`
+/// only when neither axis moved. Out-of-range field values clamp
+/// to `i32` instead of wrapping to the opposite direction.
+pub fn recorded_scroll_deltas(delta_y: i64, delta_x: i64) -> Option<(i32, i32)> {
+    if delta_y == 0 && delta_x == 0 {
+        return None;
+    }
+    Some((
+        delta_y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        delta_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +336,26 @@ mod tests {
             assert_eq!(t.note_button(code, 10, 10, 50), None);
         }
         assert_eq!(t.move_event(), (MacMoveKind::LeftDragged, 1));
+    }
+
+    #[test]
+    fn recorded_scroll_keeps_both_axes_and_signs() {
+        // Pure horizontal scroll must survive recording (it becomes a
+        // HorizontalWheel command downstream); dropping it loses the
+        // whole gesture. Signs pass through unchanged so playback
+        // scrolls the same direction that was recorded.
+        assert_eq!(recorded_scroll_deltas(0, 3), Some((0, 3)));
+        assert_eq!(recorded_scroll_deltas(0, -3), Some((0, -3)));
+        assert_eq!(recorded_scroll_deltas(-6, 3), Some((-6, 3)));
+        assert_eq!(recorded_scroll_deltas(6, 0), Some((6, 0)));
+        // A scroll event with no movement on either axis records
+        // nothing.
+        assert_eq!(recorded_scroll_deltas(0, 0), None);
+        // Out-of-range field values clamp instead of wrapping to the
+        // opposite direction.
+        assert_eq!(
+            recorded_scroll_deltas(i64::from(i32::MAX) + 1, i64::from(i32::MIN) - 1),
+            Some((i32::MAX, i32::MIN))
+        );
     }
 }
