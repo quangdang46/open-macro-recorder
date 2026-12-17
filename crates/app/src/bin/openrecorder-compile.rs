@@ -162,25 +162,50 @@ enum Parsed {
     Args(Args),
 }
 
+impl Args {
+    fn new(settings: eng::CompiledExeSettings) -> Self {
+        Args {
+            input: PathBuf::new(),
+            output: None,
+            runner: None,
+            settings,
+            licensed_override: None,
+            force: false,
+        }
+    }
+}
+
 fn parse_args() -> Result<Parsed> {
-    let args = Args {
-        input: PathBuf::new(),
-        output: None,
-        runner: None,
-        // The specified behaviour embeds the LIVE Settings hotkeys/flags
-        // (`MainForm.CompileToEXE` reads `Settings.AbortPlayKey` etc.), so
-        // seed from the user's settings.json rather than bare defaults —
-        // explicit --* flags still override below.
-        settings: eng::CompiledExeSettings::from(&eng::load_settings()),
-        licensed_override: None,
-        force: false,
-    };
     // `args_os`, not the lossy variant: a non-UTF-8 input/output
     // path (legal on Unix) used to get U+FFFD baked in, so compile
     // read a different file than named — or wrote the exe to a
     // mangled name while reporting success for it.
     let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
-    parse_args_from(&argv, args)
+    parse_args_lazy(&argv, || {
+        // The specified behaviour embeds the LIVE Settings hotkeys/flags
+        // (`MainForm.CompileToEXE` reads `Settings.AbortPlayKey` etc.), so
+        // seed from the user's settings.json rather than bare defaults —
+        // explicit --* flags still override in `parse_args_from`.
+        Args::new(eng::CompiledExeSettings::from(&eng::load_settings()))
+    })
+}
+
+/// Parse with the seeded [`Args`] produced lazily by `seed`.
+///
+/// Validation runs FIRST against bare defaults and only a fully
+/// valid invocation seeds: seeding reads settings.json via
+/// `load_settings`, which is not a pure read (it sweeps stale
+/// config-dir orphans and, on Windows first run, imports the
+/// registry store and writes settings.json), so `--help`,
+/// `--version` and every usage error must answer without those
+/// side effects. Argument validation never depends on the seeded
+/// values (explicit flags override them), and `parse_args_from` is
+/// pure, so the second pass over the same argv is exact.
+fn parse_args_lazy(argv: &[OsString], seed: impl FnOnce() -> Args) -> Result<Parsed> {
+    match parse_args_from(argv, Args::new(eng::CompiledExeSettings::default()))? {
+        Parsed::Args(_) => parse_args_from(argv, seed()),
+        other => Ok(other),
+    }
 }
 
 /// Strip an ASCII prefix (`--output=`) from an OS string, keeping
@@ -900,5 +925,48 @@ mod tests {
     fn key_value_whitespace_trimmed() {
         let a = args_of(parse(&["in.mcr", "-o", "out.exe", "--abortkey", " 81 "]).unwrap());
         assert_eq!(a.settings.abort_play_key, 81);
+    }
+
+    #[test]
+    fn help_version_and_usage_errors_do_not_load_settings() {
+        // Seeding reads settings.json via `load_settings`, which is
+        // not a pure read: it sweeps stale config-dir orphans and,
+        // on Windows first run, imports the registry store and
+        // writes settings.json. `--help`/`--version` and every
+        // usage error must answer without those side effects; only
+        // a fully valid invocation may seed.
+        use std::cell::Cell;
+        for parts in [
+            vec!["--help"],
+            vec!["--version"],
+            vec!["--bogus"],
+            vec!["in.mcr"], // missing -o
+            vec!["in.mcr", "other.mcr", "-o", "out.exe"], // two inputs
+            vec!["in.mcr", "-o"], // missing value
+        ] {
+            let seeded = Cell::new(false);
+            let _ = parse_args_lazy(&argv(&parts), || {
+                seeded.set(true);
+                fresh_args()
+            });
+            assert!(!seeded.get(), "{parts:?} loaded settings");
+        }
+        // A valid invocation seeds exactly once, and seeded values
+        // still apply (here: hideplaybox seeded on, `=false` unset).
+        let seeded = Cell::new(0);
+        let a = args_of(
+            parse_args_lazy(
+                &argv(&["in.mcr", "-o", "out.exe", "--hideplaybox=false"]),
+                || {
+                    seeded.set(seeded.get() + 1);
+                    let mut args = fresh_args();
+                    args.settings.hide_play_wnd = true;
+                    args
+                },
+            )
+            .unwrap(),
+        );
+        assert_eq!(seeded.get(), 1);
+        assert!(!a.settings.hide_play_wnd);
     }
 }

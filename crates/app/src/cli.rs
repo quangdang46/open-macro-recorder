@@ -277,10 +277,11 @@ where
     // Headless: `args[0] == "--play"` and a second argument exists
     // (the reference design `Program.Main`: `args.Length >= 2 && args[0] == "--play"`),
     // or the `--play=<file>` spelling with a non-empty value. An
-    // empty `--play=` is the missing-file usage error, not a file
-    // named "".
+    // empty value in either spelling (`--play=`, `--play ""` — a
+    // shell variable that expanded away) is the missing-file usage
+    // error, not a file named "".
     let headless_play = match raw.first().map(String::as_str) {
-        Some("--play") => raw.get(1).cloned(),
+        Some("--play") => raw.get(1).filter(|v| !v.is_empty()).cloned(),
         Some(first) => first
             .strip_prefix("--play=")
             .filter(|v| !v.is_empty())
@@ -773,6 +774,24 @@ mod tests {
         assert!(!parse_cli_args(["x.mcr"]).headless_play_missing_file());
         // Only the FIRST arg counts, like headless_play itself.
         assert!(!parse_cli_args(["x.mcr", "--play"]).headless_play_missing_file());
+    }
+
+    #[test]
+    fn play_empty_file_arg_is_missing_file_usage_error() {
+        // `--play ""` (a shell variable that expanded away) must be
+        // the same missing-file usage error as `--play=`: it used to
+        // become a file named "" and fail later with a bare
+        // "cannot read : ..." — after the macOS permission prompts
+        // in `main`, which run before the file is even opened.
+        let a = parse_cli_args(["--play", ""]);
+        assert_eq!(a.headless_play, None);
+        assert!(a.headless_play_missing_file());
+        assert!(!a.headless_play_extra_args());
+        assert_eq!(a.unknown_arg(), None);
+        // Still missing (not extra) when more args follow the empty
+        // value — `main` reports the usage error either way.
+        let a = parse_cli_args(["--play", "", "x.mcr"]);
+        assert!(a.headless_play_missing_file());
     }
 
     #[test]

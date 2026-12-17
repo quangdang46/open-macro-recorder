@@ -123,6 +123,15 @@ fn request_permissions() {
 }
 
 fn run(self_bytes: Result<Vec<u8>>) -> Result<i32> {
+    run_with(self_bytes, &mut request_permissions)
+}
+
+/// [`run`] with the macOS permission request injected, so tests can
+/// assert WHEN it fires relative to payload validation.
+fn run_with(
+    self_bytes: Result<Vec<u8>>,
+    request_permissions: &mut dyn FnMut(),
+) -> Result<i32> {
     // The reference `extp_etl` runner's `Main()` takes no args and always
     // plays the embedded payload — so a COMPILED exe ignores argv even
     // when given a file (`compiled.exe other.mcr` still plays the
@@ -130,7 +139,15 @@ fn run(self_bytes: Result<Vec<u8>>) -> Result<i32> {
     // bare `openrecorder-run` template only, which has no payload.
     let self_err = match self_bytes.and_then(|b| payload_from_self(&b)) {
         Ok(payload) => {
-            request_permissions();
+            // Same parse preflight as the file-arg branch below: a
+            // corrupt embedded payload exits 1 and plays nothing,
+            // so it must not fire the one-shot macOS permission
+            // prompts first. `play_payload` still runs either way —
+            // it re-parses and prints the canonical corrupt-payload
+            // diagnostics; only the prompt is gated on the preflight.
+            if app::payload_parses(&payload, app::PayloadSource::CompiledExe).is_ok() {
+                request_permissions();
+            }
             return Ok(app::play_payload(&payload));
         }
         Err(e) => e,
@@ -295,5 +312,20 @@ mod tests {
         assert!(unknown_flags(&argv(&["--", "--bogus"])).is_empty());
         assert!(unknown_flags(&argv(&["x.mcr"])).is_empty());
         assert!(unknown_flags(&argv(&[])).is_empty());
+    }
+
+    #[test]
+    fn corrupt_embedded_payload_exits_1_without_permission_request() {
+        // A compiled exe whose embedded payload is malformed exits 1
+        // and plays nothing — it must not fire the one-shot macOS
+        // permission prompts on the way (the file-arg branch already
+        // preflights the parse before prompting; the embedded branch
+        // prompted first, contradicting `request_permissions`' own
+        // "only once a payload is known to exist and parse").
+        let compiled = app::append_payload(b"MZtemplate", b"DELAY : notanint\n");
+        let mut prompted = false;
+        let code = run_with(Ok(compiled), &mut || prompted = true).unwrap();
+        assert_eq!(code, 1);
+        assert!(!prompted, "permission request fired for a corrupt payload");
     }
 }

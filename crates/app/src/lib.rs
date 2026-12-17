@@ -1008,10 +1008,13 @@ fn play_payload_auto(
 
 /// Parse-only preflight mirroring `play_payload_with`'s source-dependent
 /// parse — `openrecorder-run` calls this BEFORE requesting macOS
-/// permissions so a malformed `.mcr`/`.mcrpack` argument fails without
-/// firing one-shot TCC prompts it can never revoke. `CompiledExe` fails
+/// permissions so a payload that will exit 1 fails without firing
+/// one-shot TCC prompts it can never revoke. `CompiledExe` fails
 /// when the tolerant parse reports malformed lines (APP-4); unknown
-/// lines still pass (never-crash compatibility).
+/// lines still pass (never-crash compatibility). A plain `.mcr`
+/// (`RawMcr`) also fails when it parses to zero commands — that is
+/// the exit-1 "Empty macro." outcome, unlike the exit-0 empty
+/// compiled-exe / `.mcrpack` cases.
 pub fn payload_parses(payload: &str, source: PayloadSource) -> Result<(), String> {
     let macro_text = match source {
         PayloadSource::RawMcr => payload.to_string(),
@@ -1029,9 +1032,18 @@ pub fn payload_parses(payload: &str, source: PayloadSource) -> Result<(), String
                 ))
             }
         }
-        PayloadSource::RawMcrPack | PayloadSource::RawMcr => eng::mcr::parse_commands(&macro_text)
+        PayloadSource::RawMcrPack => eng::mcr::parse_commands(&macro_text)
             .map(|_| ())
             .map_err(|e| e.to_string()),
+        PayloadSource::RawMcr => {
+            let commands =
+                eng::mcr::parse_commands(&macro_text).map_err(|e| e.to_string())?;
+            if commands.is_empty() {
+                Err("Empty macro.".to_string())
+            } else {
+                Ok(())
+            }
+        }
     }
 }
 
@@ -1922,6 +1934,22 @@ mod tests {
             0
         );
         assert!(payload_parses(with_unknown, PayloadSource::CompiledExe).is_ok());
+    }
+
+    #[test]
+    fn payload_parses_rejects_empty_raw_mcr_before_permission_prompts() {
+        // The preflight exists so a payload that will exit 1 never
+        // fires the one-shot macOS permission prompts. A plain
+        // `.mcr` with zero commands exits 1 ("Empty macro."), so
+        // the preflight must reject it — including unknown-lines-
+        // only text, which parses to zero commands. Compiled-exe /
+        // `.mcrpack` empties exit 0 and must still pass.
+        assert!(payload_parses("", PayloadSource::RawMcr).is_err());
+        assert!(payload_parses("  \n", PayloadSource::RawMcr).is_err());
+        assert!(payload_parses("NOT A COMMAND\n", PayloadSource::RawMcr).is_err());
+        assert!(payload_parses("DELAY : 1\n", PayloadSource::RawMcr).is_ok());
+        assert!(payload_parses("", PayloadSource::RawMcrPack).is_ok());
+        assert!(payload_parses("", PayloadSource::CompiledExe).is_ok());
     }
 
     // ---------- compiled-runner playback lock (APP-10 follow-up) ----------
