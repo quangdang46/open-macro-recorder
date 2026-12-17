@@ -867,7 +867,11 @@ pub struct ScheduleSpec {
     pub frequency: ScheduleFrequency,
     /// `hours` NumericUpDown (0..=23, "hr").
     pub hours: i32,
-    /// `minutes` NumericUpDown (1..=59, "min").
+    /// `minutes` NumericUpDown (0..=59, "min"). Zero is allowed so
+    /// exact-hour intervals ("every 2 hours") are expressible — the
+    /// store's `IntervalMinutes` defaults to 0 and every backend
+    /// handles it; [`ScheduleDraft::to_spec`] rejects a zero TOTAL
+    /// interval instead.
     pub minutes: i32,
     pub first_run: FirstRunDateTime,
 }
@@ -896,6 +900,82 @@ impl ScheduleSpec {
         Ok(())
     }
 
+    /// Rebuild the dialog state from a stored entry so reopening
+    /// the scheduler for an already-scheduled macro EDITS that
+    /// schedule instead of silently resetting every field to the
+    /// fresh-dialog defaults (One time / now / 0h1m) and overwriting
+    /// the stored entry on OK. Backend-relevant fields round-trip:
+    /// frequency, wall-clock time, interval, and — via the
+    /// first-run date — the Weekly day-of-week / Monthly
+    /// day-of-month / OneTime date. A hand-edited entry whose
+    /// `DayOfWeek`/`DayOfMonth` disagrees with its `FirstRun` date
+    /// keeps the explicit day fields (the date is shifted to
+    /// match), because those are what the backends fire on. An
+    /// unparseable `FirstRun` falls back to today's date with the
+    /// stored time (recurring entries only use it as a start
+    /// boundary). Intervals clamp into the dialog domain
+    /// (0..=23 h, 0..=59 min); a stored zero total stays zero so
+    /// OK validation prompts the user instead of silently
+    /// rewriting it.
+    pub fn from_entry(entry: &openrecorder_app::scheduler::ScheduledMacro) -> Self {
+        use openrecorder_app::scheduler::Frequency as F;
+        let frequency = match entry.frequency {
+            F::Daily => ScheduleFrequency::Daily,
+            F::Weekly => ScheduleFrequency::Weekly,
+            F::Monthly => ScheduleFrequency::Monthly,
+            F::OneTime => ScheduleFrequency::OneTime,
+            F::Hourly => ScheduleFrequency::Every,
+        };
+        let (hour, minute) = openrecorder_app::scheduler::parse_time(&entry.time);
+        let today = FirstRunDateTime::now();
+        let mut date =
+            parse_first_run_date(&entry.first_run).unwrap_or((today.year, today.month, today.day));
+        match frequency {
+            ScheduleFrequency::Weekly => {
+                let target = if (0..=6).contains(&entry.day_of_week) {
+                    entry.day_of_week
+                } else {
+                    0
+                };
+                if let Some(d) = chrono::NaiveDate::from_ymd_opt(date.0, date.1, date.2) {
+                    let current = d.weekday().num_days_from_sunday() as i32;
+                    let shifted = d + chrono::Duration::days(i64::from(target - current));
+                    date = (shifted.year(), shifted.month(), shifted.day());
+                }
+            }
+            ScheduleFrequency::Monthly => {
+                let dom = entry.day_of_month.clamp(1, 31) as u32;
+                // Advance to a month that actually has that day
+                // (e.g. day 31 stored against a February first-run).
+                let (mut y, mut m) = (date.0, date.1);
+                for _ in 0..24 {
+                    if dom <= days_in_month(y, m) {
+                        break;
+                    }
+                    m += 1;
+                    if m > 12 {
+                        m = 1;
+                        y += 1;
+                    }
+                }
+                date = (y, m, dom.min(days_in_month(y, m)));
+            }
+            _ => {}
+        }
+        Self {
+            frequency,
+            hours: entry.interval_hours.clamp(0, 23),
+            minutes: entry.interval_minutes.clamp(0, 59),
+            first_run: FirstRunDateTime {
+                year: date.0,
+                month: date.1,
+                day: date.2,
+                hour: hour.clamp(0, 23) as u32,
+                minute: minute.clamp(0, 59) as u32,
+            },
+        }
+    }
+
     /// `TaskName()` — `Path.GetFileName(MacroFilePath) + " - Macro"`.
     /// Delegates to [`openrecorder_app::scheduler::platform_file_name`]
     /// so the platform-separator rules stay in one place (the dialog
@@ -912,6 +992,46 @@ impl Default for ScheduleSpec {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Date part of a stored `FirstRun` (`yyyy-MM-ddTHH:mm:ss…`), or
+/// `None` when it doesn't carry a valid picker-range date.
+fn parse_first_run_date(text: &str) -> Option<(i32, u32, u32)> {
+    let date = text.split(['T', ' ']).next()?;
+    let mut parts = date.split('-');
+    let year: i32 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let dt = FirstRunDateTime {
+        year,
+        month,
+        day,
+        hour: 0,
+        minute: 0,
+    };
+    dt.is_valid().then_some((year, month, day))
+}
+
+/// The stored schedule for exactly this macro file, as dialog
+/// state — `None` when the file has no schedule yet (the dialog
+/// then opens on fresh defaults). Matching is by full path, not
+/// task name: a same-basename macro in another folder is a
+/// different file, and prefilling from its entry would show (and
+/// on OK, overwrite with) someone else's schedule. With
+/// duplicate entries for the path (hand-edited store) the last
+/// one wins, matching `apply_all`.
+pub fn existing_schedule_spec(
+    entries: &[openrecorder_app::scheduler::ScheduledMacro],
+    macro_file_path: &str,
+) -> Option<ScheduleSpec> {
+    entries
+        .iter()
+        .rev()
+        .find(|e| e.file == macro_file_path)
+        .map(ScheduleSpec::from_entry)
 }
 
 /// `linkLabel1_LinkClicked` — `Process.Start("control.exe", "schedtasks")`.
@@ -932,6 +1052,10 @@ pub enum ScheduleError {
     /// before the picker's own commit runs (see
     /// [`resolve_first_run_text`]); the shell keeps the dialog open.
     InvalidFirstRun,
+    /// Every-interval total is zero (0 hr 0 min) — not a schedule;
+    /// registering it would floor to a degenerate every-minute
+    /// task on the backends. The shell keeps the dialog open.
+    InvalidInterval,
 }
 
 /// Form-facing draft: `first_run` stays text at the Rust boundary (the
@@ -971,14 +1095,18 @@ impl ScheduleDraft {
         // validate their text only there so a stale invalid text
         // can't wedge OK in other modes (E4 principle).
         let (hours, minutes) = if self.frequency == ScheduleFrequency::Every {
-            (
-                parse_spin_text(&self.hours_text, 0, 23)
-                    .ok_or(ScheduleError::InvalidNumber("Hours"))?,
-                parse_spin_text(&self.minutes_text, 1, 59)
-                    .ok_or(ScheduleError::InvalidNumber("Minutes"))?,
-            )
+            let hours = parse_spin_text(&self.hours_text, 0, 23)
+                .ok_or(ScheduleError::InvalidNumber("Hours"))?;
+            // Minutes may be 0 (exact-hour interval); only a zero
+            // TOTAL is invalid.
+            let minutes = parse_spin_text(&self.minutes_text, 0, 59)
+                .ok_or(ScheduleError::InvalidNumber("Minutes"))?;
+            if hours == 0 && minutes == 0 {
+                return Err(ScheduleError::InvalidInterval);
+            }
+            (hours, minutes)
         } else {
-            (self.hours.clamp(0, 23), self.minutes.clamp(1, 59))
+            (self.hours.clamp(0, 23), self.minutes.clamp(0, 59))
         };
         Ok(ScheduleSpec {
             frequency: self.frequency,
@@ -1865,6 +1993,96 @@ mod tests {
         assert_eq!(draft.to_spec().unwrap_err(), ScheduleError::InvalidFirstRun);
         let ok = ScheduleDraft::from_spec(&spec, "/tmp/x.mcr");
         assert_eq!(ok.to_spec().unwrap(), spec);
+    }
+
+    #[test]
+    fn schedule_every_exact_hour_and_zero_interval() {
+        // The store/backend represent exact-hour intervals
+        // (`IntervalMinutes = 0` with hours > 0 is the stored
+        // default shape), so the dialog must be able to express
+        // "every 2 hours" instead of silently turning it into
+        // 2h1m via a minutes floor of 1.
+        let mut draft = ScheduleDraft::from_spec(&spec_for(ScheduleFrequency::Every), "/tmp/x.mcr");
+        draft.hours_text = "2".into();
+        draft.minutes_text = "0".into();
+        let spec = draft.to_spec().unwrap();
+        assert_eq!((spec.hours, spec.minutes), (2, 0));
+        // A zero total interval is not a schedule: reject it and
+        // keep the dialog open instead of registering a degenerate
+        // every-minute task.
+        draft.hours_text = "0".into();
+        draft.minutes_text = "0".into();
+        assert_eq!(draft.to_spec().unwrap_err(), ScheduleError::InvalidInterval);
+        // Sub-hour intervals still work.
+        draft.minutes_text = "45".into();
+        let spec = draft.to_spec().unwrap();
+        assert_eq!((spec.hours, spec.minutes), (0, 45));
+    }
+
+    #[test]
+    fn schedule_dialog_prefills_existing_entry_round_trip() {
+        use openrecorder_app::scheduler::{Frequency as F, ScheduledMacro};
+        // Every frequency the dialog can create must reopen with
+        // the same fields, and an unchanged OK must rewrite the
+        // identical entry (no silent reset to One-time/now).
+        let cases = [
+            (F::Daily, 2026, 3, 15, 9, 5, 0, 1),
+            (F::Weekly, 2026, 3, 18, 22, 30, 0, 1), // Wednesday
+            (F::Monthly, 2026, 1, 31, 6, 0, 0, 1),  // day 31
+            (F::OneTime, 2028, 2, 29, 12, 45, 0, 1), // leap day
+            (F::Hourly, 2026, 3, 15, 9, 5, 2, 0),   // exact 2 hours
+            (F::Hourly, 2026, 3, 15, 9, 5, 0, 45),
+        ];
+        for (freq, y, mo, d, h, mi, ih, im) in cases {
+            let entry = ScheduledMacro::at_first_run("/tmp/x.mcr", freq, y, mo, d, h, mi, ih, im);
+            let spec = ScheduleSpec::from_entry(&entry);
+            let draft = ScheduleDraft::from_spec(&spec, "/tmp/x.mcr");
+            let spec = draft.to_spec().unwrap();
+            let fr = spec.first_run;
+            let rewritten = ScheduledMacro::at_first_run(
+                "/tmp/x.mcr",
+                freq,
+                fr.year,
+                fr.month,
+                fr.day,
+                fr.hour,
+                fr.minute,
+                spec.hours,
+                spec.minutes,
+            );
+            assert_eq!(rewritten, entry, "round-trip for {freq:?}");
+        }
+        // Hand-edited day fields disagreeing with FirstRun: the
+        // explicit DayOfWeek/DayOfMonth (what backends fire on)
+        // win over the date.
+        let mut entry =
+            ScheduledMacro::at_first_run("/tmp/x.mcr", F::Weekly, 2026, 3, 15, 9, 5, 0, 1);
+        entry.day_of_week = 3; // Wednesday; 2026-03-15 is a Sunday
+        let spec = ScheduleSpec::from_entry(&entry);
+        assert_eq!(spec.first_run.day_of_week(), 3);
+        assert_eq!((spec.first_run.hour, spec.first_run.minute), (9, 5));
+        let mut entry =
+            ScheduledMacro::at_first_run("/tmp/x.mcr", F::Monthly, 2026, 2, 10, 9, 5, 0, 1);
+        entry.day_of_month = 31;
+        let spec = ScheduleSpec::from_entry(&entry);
+        assert_eq!(spec.first_run.day, 31);
+        assert!(spec.first_run.is_valid());
+    }
+
+    #[test]
+    fn existing_schedule_spec_matches_exact_path_last_wins() {
+        use openrecorder_app::scheduler::{Frequency as F, ScheduledMacro};
+        let other_dir =
+            ScheduledMacro::at_first_run("/other/x.mcr", F::Daily, 2026, 3, 15, 9, 5, 0, 1);
+        let mine = ScheduledMacro::at_first_run("/tmp/x.mcr", F::Weekly, 2026, 3, 18, 22, 30, 0, 1);
+        let entries = vec![other_dir, mine];
+        // Same basename in another folder must not prefill.
+        assert!(existing_schedule_spec(&entries[..1], "/tmp/x.mcr").is_none());
+        let spec = existing_schedule_spec(&entries, "/tmp/x.mcr").unwrap();
+        assert_eq!(spec.frequency, ScheduleFrequency::Weekly);
+        assert_eq!((spec.first_run.hour, spec.first_run.minute), (22, 30));
+        assert!(existing_schedule_spec(&entries, "/tmp/never.mcr").is_none());
+        assert!(existing_schedule_spec(&[], "/tmp/x.mcr").is_none());
     }
 
     #[test]
