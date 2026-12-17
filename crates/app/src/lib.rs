@@ -1003,6 +1003,7 @@ fn play_payload_auto(
         move || platform_host,
         true,
         || eng::SingleInstanceGuard::try_acquire_playback().map(Some),
+        || {},
     )
 }
 
@@ -1079,6 +1080,7 @@ fn play_payload_with_lock(
         move || platform_host,
         false,
         acquire_playback_lock,
+        || {},
     )
 }
 
@@ -1093,8 +1095,16 @@ pub(crate) fn play_payload_source_headless_with(
     source: PayloadSource,
     make_platform: impl FnOnce() -> Box<dyn eng::PlatformHost>,
     acquire_playback_lock: impl FnOnce() -> Result<Option<eng::SingleInstanceGuard>, eng::AcquireError>,
+    before_playback: impl FnOnce(),
 ) -> i32 {
-    play_payload_impl(payload, source, make_platform, false, acquire_playback_lock)
+    play_payload_impl(
+        payload,
+        source,
+        make_platform,
+        false,
+        acquire_playback_lock,
+        before_playback,
+    )
 }
 
 fn play_payload_impl(
@@ -1103,6 +1113,7 @@ fn play_payload_impl(
     make_platform: impl FnOnce() -> Box<dyn eng::PlatformHost>,
     ui: bool,
     acquire_playback_lock: impl FnOnce() -> Result<Option<eng::SingleInstanceGuard>, eng::AcquireError>,
+    before_playback: impl FnOnce(),
 ) -> i32 {
     // On OSes without a real backend `create_host()` returns
     // `HeadlessHost` (engine `backends/mod.rs`): input injection,
@@ -1126,57 +1137,6 @@ fn play_payload_impl(
             (text, eng::compiled_exe_trailer_line(payload))
         }
     };
-
-    // Specified `extp_etl` `Settings`: every playback field is a fixed
-    // const/default EXCEPT `SpeedCoefficient`, which the static ctor
-    // computes from the registry `PlaybackSpeed` +
-    // `PlaybackIgnoreTimeouts` values only. The Rust equivalent of that
-    // registry read is `settings.json`, so copy just those two keys onto
-    // a default `Settings` — the recorder's other mutable settings
-    // (NumberOfPlaybacks, PauseOnMouse, DontRestore…) must NOT leak into
-    // a compiled exe.
-    //
-    // A plain `.mcr` played through the runner is the SAME recorder
-    // macro `--play` runs (cli.rs), so it does NOT get the compiled-exe
-    // isolation: it uses the recorder's full persisted settings,
-    // exactly like `play_text_headless`. Only compiled exes and
-    // `.mcrpack`s (compiled artifacts) get the extp isolation below.
-    let user = eng::load_settings();
-    let mut settings = match source {
-        PayloadSource::RawMcr => user.clone(),
-        _ => eng::Settings {
-            playback_speed: user.playback_speed,
-            playback_ignore_timeouts: user.playback_ignore_timeouts,
-            ..Default::default()
-        },
-    };
-    if source == PayloadSource::RawMcr {
-        // No trailer under RawMcr — `load_settings()` above already
-        // supplies the recorder's hotkeys (a stray `abortkey=` line in
-        // the file is an unknown command, not a trailer).
-    } else if let Some(line) = &trailer_line {
-        // `extp_etl` `Settings` static ctor + `ReadSettings` start from
-        // `(Keys)0`/`None` and set all six fields unconditionally — a
-        // partial trailer must not inherit the recorder's Q+Ctrl/P+Ctrl
-        // defaults `Settings::default()` carries.
-        settings.abort_play_key = 0;
-        settings.pause_play_key = 0;
-        settings.abort_play_key_mod = eng::HotkeyModifiers(0);
-        settings.pause_play_key_mod = eng::HotkeyModifiers(0);
-        eng::apply_compiled_exe_trailer(&mut settings, line);
-    } else {
-        // `extp_etl` `Settings` static ctor sets AbortPlayKey/PausePlayKey
-        // to `(Keys)0` — a trailer-less compiled payload registers NO
-        // playback hotkeys, unlike the recorder defaults
-        // `Settings::default()` carries. (A plain `.mcr` never reaches
-        // this branch — it uses the full recorder settings above.)
-        settings.abort_play_key = 0;
-        settings.pause_play_key = 0;
-        // `extp_etl` `HotkeyModifiers.None` (0) — the key-0 chords can't
-        // register anyway, but zero the flags for exactness.
-        settings.abort_play_key_mod = eng::HotkeyModifiers(0);
-        settings.pause_play_key_mod = eng::HotkeyModifiers(0);
-    }
 
     let commands = match source {
         // APP-4: a corrupt compiled payload must fail loudly — the
@@ -1243,10 +1203,13 @@ fn play_payload_impl(
     // a bad macro never masks a refusal.
     //
     // Ordering note: `openrecorder-run` requests the one-shot macOS
-    // permission prompts BEFORE calling into here, so a refused run on
-    // macOS may already have fired them (async, harmless — no input is
-    // injected and no engine ever starts). The lock itself is taken
-    // here, before any hotkey registration or injection.
+    // permission prompts BEFORE calling into here (after its own
+    // parse preflight), so a lock-refused runner run on macOS may
+    // already have fired them (async, harmless — no input is
+    // injected and no engine ever starts). The GUI binary's
+    // `--play` hook below fires only after this lock is held. The
+    // lock itself is taken here, before any hotkey registration or
+    // injection.
     let _playback_guard = match acquire_playback_lock() {
         Ok(guard) => guard,
         Err(eng::AcquireError::AlreadyRunning) => {
@@ -1266,6 +1229,66 @@ fn play_payload_impl(
             None
         }
     };
+
+    // Validation and the lock both passed — only now may the GUI
+    // binary fire its one-shot macOS permission prompts (the
+    // `before_playback` hook `--play` passes in; the runner already
+    // prompted before calling here and passes a no-op), still
+    // before the platform host exists. Settings load likewise
+    // waits until here so a corrupt/empty/refused payload triggers
+    // none of its side effects.
+    before_playback();
+
+    // Specified `extp_etl` `Settings`: every playback field is a fixed
+    // const/default EXCEPT `SpeedCoefficient`, which the static ctor
+    // computes from the registry `PlaybackSpeed` +
+    // `PlaybackIgnoreTimeouts` values only. The Rust equivalent of that
+    // registry read is `settings.json`, so copy just those two keys onto
+    // a default `Settings` — the recorder's other mutable settings
+    // (NumberOfPlaybacks, PauseOnMouse, DontRestore…) must NOT leak into
+    // a compiled exe.
+    //
+    // A plain `.mcr` played through the runner is the SAME recorder
+    // macro `--play` runs (cli.rs), so it does NOT get the compiled-exe
+    // isolation: it uses the recorder's full persisted settings,
+    // exactly like `play_text_headless`. Only compiled exes and
+    // `.mcrpack`s (compiled artifacts) get the extp isolation below.
+    let user = eng::load_settings();
+    let mut settings = match source {
+        PayloadSource::RawMcr => user.clone(),
+        _ => eng::Settings {
+            playback_speed: user.playback_speed,
+            playback_ignore_timeouts: user.playback_ignore_timeouts,
+            ..Default::default()
+        },
+    };
+    if source == PayloadSource::RawMcr {
+        // No trailer under RawMcr — `load_settings()` above already
+        // supplies the recorder's hotkeys (a stray `abortkey=` line in
+        // the file is an unknown command, not a trailer).
+    } else if let Some(line) = &trailer_line {
+        // `extp_etl` `Settings` static ctor + `ReadSettings` start from
+        // `(Keys)0`/`None` and set all six fields unconditionally — a
+        // partial trailer must not inherit the recorder's Q+Ctrl/P+Ctrl
+        // defaults `Settings::default()` carries.
+        settings.abort_play_key = 0;
+        settings.pause_play_key = 0;
+        settings.abort_play_key_mod = eng::HotkeyModifiers(0);
+        settings.pause_play_key_mod = eng::HotkeyModifiers(0);
+        eng::apply_compiled_exe_trailer(&mut settings, line);
+    } else {
+        // `extp_etl` `Settings` static ctor sets AbortPlayKey/PausePlayKey
+        // to `(Keys)0` — a trailer-less compiled payload registers NO
+        // playback hotkeys, unlike the recorder defaults
+        // `Settings::default()` carries. (A plain `.mcr` never reaches
+        // this branch — it uses the full recorder settings above.)
+        settings.abort_play_key = 0;
+        settings.pause_play_key = 0;
+        // `extp_etl` `HotkeyModifiers.None` (0) — the key-0 chords can't
+        // register anyway, but zero the flags for exactness.
+        settings.abort_play_key_mod = eng::HotkeyModifiers(0);
+        settings.pause_play_key_mod = eng::HotkeyModifiers(0);
+    }
 
     // The platform host is created only now — after the parse/empty
     // checks and the playback lock — so a refused or malformed run

@@ -433,9 +433,12 @@ fn headless_status_is_notice(status: &str) -> bool {
 /// concurrently. The UI instance is unaffected — the lock is separate
 /// from the recorder guard by design.
 pub fn play_text_headless(text: &str) -> i32 {
-    play_text_headless_platform(text, eng::backends::create_host, || {
-        eng::SingleInstanceGuard::try_acquire_playback().map(Some)
-    })
+    play_text_headless_platform(
+        text,
+        eng::backends::create_host,
+        || eng::SingleInstanceGuard::try_acquire_playback().map(Some),
+        || {},
+    )
 }
 
 /// Injectable variant of [`play_text_headless`] — tests pass a headless or
@@ -446,13 +449,14 @@ pub fn play_text_headless(text: &str) -> i32 {
 /// production lock behaviour is covered by tests calling
 /// `play_text_headless_platform` directly with a stub acquire.
 pub fn play_text_headless_with(text: &str, platform: Box<dyn eng::PlatformHost>) -> i32 {
-    play_text_headless_platform(text, || platform, || Ok(None))
+    play_text_headless_platform(text, || platform, || Ok(None), || {})
 }
 
 fn play_text_headless_platform(
     text: &str,
     make_platform: impl FnOnce() -> Box<dyn eng::PlatformHost>,
     acquire_playback_lock: impl FnOnce() -> Result<Option<eng::SingleInstanceGuard>, eng::AcquireError>,
+    before_playback: impl FnOnce(),
 ) -> i32 {
     // `ReadCommandsFromFile`: delay-prefix aware, first malformed line
     // aborts the whole parse (the specified throw surfaces as a nonzero exit).
@@ -494,6 +498,11 @@ fn play_text_headless_platform(
         }
     };
 
+    // Validation and the lock both passed — only now may the GUI
+    // binary fire its one-shot macOS permission prompts, still
+    // before the platform host exists.
+    before_playback();
+
     // Same headless-fallback caveat as `play_payload_impl`: on OSes
     // where `create_host()` is `HeadlessHost` every OS service the
     // macro uses is a no-op, so the run exits 0 having done nothing.
@@ -527,21 +536,39 @@ fn play_text_headless_platform(
 /// empty macro (`ReadCommandsFromFile` returns an empty list for a
 /// missing file -> `cmds.Count == 0` -> 1).
 pub fn play_file_headless(path: &Path) -> i32 {
-    play_file_headless_platform(path, eng::backends::create_host, || {
-        eng::SingleInstanceGuard::try_acquire_playback().map(Some)
-    })
+    play_file_headless_with_before_playback(path, || {})
+}
+
+/// [`play_file_headless`] with a hook the GUI binary uses for the
+/// macOS permission prompts: `before_playback` runs only once the
+/// file is known to be readable, parseable and non-empty (a plain
+/// `.mcr`) and the playback lock is held — immediately before the
+/// platform host is created. A missing/corrupt/empty file therefore
+/// exits `1` without firing one-shot permission prompts the user
+/// would grant only to learn the macro cannot play, and an empty
+/// compiled exe / `.mcrpack` (exit `0`, nothing to play) does not
+/// prompt either. The file is still read exactly once, so
+/// `--play /dev/stdin` and other FIFOs keep working.
+pub fn play_file_headless_with_before_playback(path: &Path, before_playback: impl FnOnce()) -> i32 {
+    play_file_headless_platform(
+        path,
+        eng::backends::create_host,
+        || eng::SingleInstanceGuard::try_acquire_playback().map(Some),
+        before_playback,
+    )
 }
 
 /// Injectable variant of [`play_file_headless`] — see
 /// [`play_text_headless_with`].
 pub fn play_file_headless_with(path: &Path, platform: Box<dyn eng::PlatformHost>) -> i32 {
-    play_file_headless_platform(path, || platform, || Ok(None))
+    play_file_headless_platform(path, || platform, || Ok(None), || {})
 }
 
 fn play_file_headless_platform(
     path: &Path,
     make_platform: impl FnOnce() -> Box<dyn eng::PlatformHost>,
     acquire_playback_lock: impl FnOnce() -> Result<Option<eng::SingleInstanceGuard>, eng::AcquireError>,
+    before_playback: impl FnOnce(),
 ) -> i32 {
     // `File.OpenText` semantics (BOM sniff + lone-\r line splitting).
     // Read bytes + `decode_csharp_bytes` rather than
@@ -578,14 +605,21 @@ fn play_file_headless_platform(
             crate::PayloadSource::CompiledExe,
             make_platform,
             acquire_playback_lock,
+            before_playback,
         ),
         Ok((text, _)) if is_pack => crate::play_payload_source_headless_with(
             &text,
             crate::PayloadSource::RawMcrPack,
             make_platform,
             acquire_playback_lock,
+            before_playback,
         ),
-        Ok((text, _)) => play_text_headless_platform(&text, make_platform, acquire_playback_lock),
+        Ok((text, _)) => play_text_headless_platform(
+            &text,
+            make_platform,
+            acquire_playback_lock,
+            before_playback,
+        ),
         Err(e) => {
             openrecorder_engine::err_line!("openrecorder: {}: {e:#}", path.display());
             1
@@ -1199,6 +1233,7 @@ mod tests {
                 Box::new(eng::HeadlessHost::new())
             },
             || Err(eng::AcquireError::AlreadyRunning),
+            || {},
         );
         assert_eq!(code, 1);
         assert!(!created.load(std::sync::atomic::Ordering::SeqCst));
@@ -1217,8 +1252,88 @@ mod tests {
                     "test lock failure",
                 )))
             },
+            || {},
         );
         assert_eq!(code, 0);
+    }
+
+    /// The GUI binary's macOS permission prompts ride the
+    /// `before_playback` hook: they must fire only after the file
+    /// has been read, parsed, found non-empty and the playback lock
+    /// taken — never for a missing/corrupt/empty file (exit 1), an
+    /// empty pack (exit 0, nothing to play) or a lock refusal — and
+    /// always before the platform host is created.
+    #[test]
+    fn headless_play_before_playback_fires_only_after_validation() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let dir = std::env::temp_dir().join(format!("or_cli_test_before_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let trailer = "abortkey=65;abortkeymod=0;pausekey=66;pausekeymod=0;                       hideplaybox=1;blockinput=0";
+        let write = |name: &str, bytes: &[u8]| {
+            let f = dir.join(name);
+            std::fs::write(&f, bytes).unwrap();
+            f
+        };
+        // (file, expected exit, expected hook/host events)
+        let cases: Vec<(std::path::PathBuf, i32, Vec<&str>)> = vec![
+            (dir.join("missing.mcr"), 1, vec![]),
+            (write("empty.mcr", b""), 1, vec![]),
+            (write("bad.mcr", b"DELAY : notanint\n"), 1, vec![]),
+            (
+                write(
+                    "bad.mcrpack",
+                    format!("DELAY : notanint\n{trailer}").as_bytes(),
+                ),
+                1,
+                vec![],
+            ),
+            (
+                write("foreign.exe", b"\x7fELF\x02\x01\x01\x00FAKE"),
+                1,
+                vec![],
+            ),
+            (write("empty.mcrpack", b""), 0, vec![]),
+            (write("ok.mcr", b"DELAY : 1\n"), 0, vec!["before", "host"]),
+            (
+                write("ok.mcrpack", format!("DELAY : 1\n{trailer}").as_bytes()),
+                0,
+                vec!["before", "host"],
+            ),
+        ];
+        for (file, want_code, want_events) in cases {
+            let events: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+            let host_events = Rc::clone(&events);
+            let hook_events = Rc::clone(&events);
+            let code = play_file_headless_platform(
+                &file,
+                move || {
+                    host_events.borrow_mut().push("host");
+                    Box::new(eng::HeadlessHost::new())
+                },
+                || Ok(None),
+                move || hook_events.borrow_mut().push("before"),
+            );
+            assert_eq!(code, want_code, "{}", file.display());
+            assert_eq!(*events.borrow(), want_events, "{}", file.display());
+        }
+        // A valid macro refused by the playback lock plays nothing,
+        // so it must not prompt (or create a host) either.
+        let events: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+        let host_events = Rc::clone(&events);
+        let hook_events = Rc::clone(&events);
+        let code = play_file_headless_platform(
+            &dir.join("ok.mcr"),
+            move || {
+                host_events.borrow_mut().push("host");
+                Box::new(eng::HeadlessHost::new())
+            },
+            || Err(eng::AcquireError::AlreadyRunning),
+            move || hook_events.borrow_mut().push("before"),
+        );
+        assert_eq!(code, 1);
+        assert!(events.borrow().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1232,6 +1347,7 @@ mod tests {
             "DELAY : 1\n",
             || Box::new(eng::HeadlessHost::new()),
             move || eng::SingleInstanceGuard::try_acquire_playback_in(&dir2).map(Some),
+            || {},
         );
         assert_eq!(code, 1);
         drop(_held);
@@ -1241,6 +1357,7 @@ mod tests {
             "DELAY : 1\n",
             || Box::new(eng::HeadlessHost::new()),
             move || eng::SingleInstanceGuard::try_acquire_playback_in(&dir3).map(Some),
+            || {},
         );
         assert_eq!(code, 0);
         let _ = std::fs::remove_dir_all(&dir);
