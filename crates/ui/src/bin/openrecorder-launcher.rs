@@ -440,6 +440,25 @@ fn minimize_to_tray_action(dialog_open: bool, have_tray: bool) -> MinimizeToTray
     }
 }
 
+/// Ticks between tray-creation retries when startup creation
+/// failed (100 x 50ms = 5s). Creation failure can be transient —
+/// no StatusNotifierWatcher yet on Linux while the shell or its
+/// tray extension is still starting, Explorer not up yet on
+/// Windows when the launcher autostarts at logon — and the host
+/// appearing seconds later must not leave the launcher tray-less
+/// (plain-minimise fallback, StartMinimized ignored) for the
+/// whole session. A permanently tray-less desktop (stock GNOME
+/// without an extension) just retries quietly at this cadence;
+/// only the startup failure and the eventual recovery are logged.
+const TRAY_CREATION_RETRY_TICKS: u32 = 100;
+
+/// Whether the tick should attempt tray creation again: only
+/// while no tray exists, and only once per
+/// [`TRAY_CREATION_RETRY_TICKS`] ticks since the last attempt.
+fn tray_creation_retry_due(have_tray: bool, ticks_since_attempt: u32) -> bool {
+    !have_tray && ticks_since_attempt >= TRAY_CREATION_RETRY_TICKS
+}
+
 /// The `confirm` prompt for [`should_exit_after_save`] — Yes exits
 /// and loses the unsaved hotkey changes, No stays in the launcher.
 fn confirm_exit_despite_save_failure(e: &std::io::Error) -> bool {
@@ -1178,6 +1197,10 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         // retried every tick (see main.rs `record_strip_pos`).
         let mut playback_strip_pos: Option<(i32, i32)> = None;
         let mut playback_hide_ticks = 0u32;
+        // Ticks since the last tray-creation attempt — the retry
+        // cadence for a transient startup tray failure (see
+        // `tray_creation_retry_due`).
+        let mut tray_retry_ticks = 0u32;
         let last_caption_theme = std::cell::Cell::new(strips::chrome_theme());
         let tick = slint::Timer::default();
         tick.start(slint::TimerMode::Repeated, TICK, move || {
@@ -1209,6 +1232,29 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     if openrecorder_ui::dock_reopen::take_pending_dock_reopen() {
                         let dialog_open = state.borrow().dialog_open;
                         show_window(&win, &tray, false, dialog_open);
+                    }
+                }
+
+                // Tray creation retry: startup creation can fail
+                // transiently (no StatusNotifierWatcher / Explorer
+                // yet) while the host appears seconds later — retry
+                // at a throttled cadence instead of running
+                // tray-less for the whole session. The recovered
+                // icon starts with the same visibility rule as
+                // startup (`Visible = hidden`); retry failures stay
+                // silent (the startup failure already logged).
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                {
+                    tray_retry_ticks = tray_retry_ticks.saturating_add(1);
+                    if tray_creation_retry_due(tray.borrow().is_some(), tray_retry_ticks) {
+                        tray_retry_ticks = 0;
+                        if let Ok(t) = openrecorder_ui::tray::LauncherTray::new() {
+                            t.set_visible(win.get_hidden());
+                            *tray.borrow_mut() = Some(t);
+                            openrecorder_engine::err_line!(
+                                "openrecorder-launcher: tray icon available"
+                            );
+                        }
                     }
                 }
 
@@ -3142,6 +3188,36 @@ mod tests {
         assert_eq!(anchor, Some(2));
         let (sel, _) = marquee_selection(&view_order, &base, Some(2), 1, 1, true);
         assert_eq!(sel, BTreeSet::from([0, 2]));
+    }
+
+    /// Tray creation can fail at startup for a transient reason —
+    /// no StatusNotifierWatcher yet on Linux (shell/extension still
+    /// starting), Explorer not up yet on Windows at logon — while
+    /// the host appears seconds later. The launcher must retry
+    /// creation from the tick instead of running tray-less for the
+    /// whole session (minimise-to-tray degraded to plain minimise,
+    /// StartMinimized ignored) until a manual restart. Guard the
+    /// wiring at source level: the tick body must attempt
+    /// `LauncherTray::new` again, not only the startup path.
+    #[test]
+    fn tick_retries_tray_creation_after_startup_failure() {
+        let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/bin/openrecorder-launcher.rs");
+        let text = std::fs::read_to_string(bin).unwrap();
+        // `concat!` so the guard strings themselves do not count as
+        // call sites / definitions in the source being checked.
+        let attempts = text
+            .matches(concat!("openrecorder_ui::tray::LauncherTray::", "new()"))
+            .count();
+        assert!(
+            attempts >= 2,
+            "tray creation is only attempted at startup ({attempts} call site); \
+             a transient startup failure loses the tray for the whole session"
+        );
+        assert!(
+            text.contains(concat!("fn tray_creation_retry_", "due")),
+            "tick never checks whether a tray-creation retry is due"
+        );
     }
 
     /// Save-on-exit failure must not silently quit and drop every
