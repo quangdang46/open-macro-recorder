@@ -348,6 +348,28 @@ pub enum UndoActionKind {
     AddCommands,
     /// Commands were deleted — undo re-inserts, redo deletes.
     DeleteCommands,
+    /// Commands replaced a deleted selection in one user action
+    /// (paste over a multi-selection) — undo removes the added
+    /// commands and restores the deleted ones at their original
+    /// positions, redo replays both halves. One entry, so one
+    /// undo restores the exact prior document.
+    ReplaceCommands,
+}
+
+/// The deleted half of a [`UndoActionKind::ReplaceCommands`] entry:
+/// the rows a paste removed, with the position each occupied, so
+/// undo can restore a non-contiguous selection exactly instead of
+/// re-inserting the rows as one block.
+#[derive(Clone)]
+pub struct ReplacedRows {
+    /// Original index of each deleted row, ascending, parallel to
+    /// the payload lines in `commands_str`.
+    pub indices: Vec<usize>,
+    /// Serialized deleted rows (`"\n"`-joined, like a delete entry).
+    pub commands_str: String,
+    /// Identity of the deleted rows — after an undo, the fresh
+    /// rows it restored (redo removes exactly those).
+    pub rows: Vec<Weak<Mutex<dyn MacroCommand>>>,
 }
 
 /// One logged undo step (`UndoEngine.Action`).
@@ -370,6 +392,9 @@ pub struct UndoAction {
     /// Empty when the caller has no live rows (empty parse/recording)
     /// — removal then falls back to payload matching.
     pub rows: Vec<Weak<Mutex<dyn MacroCommand>>>,
+    /// Deleted half for [`UndoActionKind::ReplaceCommands`];
+    /// `None` for plain add/delete entries.
+    pub replaced: Option<ReplacedRows>,
 }
 
 /// History caps for `UndoEngine`. Entries are fine-grained (only the
@@ -414,7 +439,7 @@ impl UndoEngine {
     /// (the dominant term — base64 image lines included), its row
     /// identity vector, and the entry struct itself.
     fn estimated_bytes(action: &UndoAction) -> usize {
-        action
+        let mut bytes = action
             .commands_str
             .len()
             .saturating_add(
@@ -423,7 +448,20 @@ impl UndoEngine {
                     .len()
                     .saturating_mul(std::mem::size_of::<Weak<Mutex<dyn MacroCommand>>>()),
             )
-            .saturating_add(std::mem::size_of::<UndoAction>())
+            .saturating_add(std::mem::size_of::<UndoAction>());
+        if let Some(replaced) = &action.replaced {
+            bytes = bytes
+                .saturating_add(replaced.commands_str.len())
+                .saturating_add(
+                    replaced
+                        .rows
+                        .len()
+                        .saturating_mul(std::mem::size_of::<Weak<Mutex<dyn MacroCommand>>>()),
+                )
+                .saturating_add(replaced.indices.len().saturating_mul(size_of::<usize>()))
+                .saturating_add(std::mem::size_of::<ReplacedRows>());
+        }
+        bytes
     }
 
     /// `LogAction` — drops the redo tail, appends, moves the cursor,
@@ -436,17 +474,39 @@ impl UndoEngine {
         commands_str: String,
         rows: &[SharedCommand],
     ) {
+        self.log_action(UndoAction {
+            kind,
+            index,
+            commands_str,
+            rows: rows.iter().map(Arc::downgrade).collect(),
+            replaced: None,
+        });
+    }
+
+    /// Log a paste-over-selection replace as ONE entry: the added
+    /// rows plus the deleted selection they replaced.
+    pub fn log_replace(
+        &mut self,
+        index: usize,
+        commands_str: String,
+        rows: &[SharedCommand],
+        replaced: ReplacedRows,
+    ) {
+        self.log_action(UndoAction {
+            kind: UndoActionKind::ReplaceCommands,
+            index,
+            commands_str,
+            rows: rows.iter().map(Arc::downgrade).collect(),
+            replaced: Some(replaced),
+        });
+    }
+
+    fn log_action(&mut self, action: UndoAction) {
         for dropped in self.actions.drain(self.pos..) {
             self.payload_bytes = self
                 .payload_bytes
                 .saturating_sub(Self::estimated_bytes(&dropped));
         }
-        let action = UndoAction {
-            kind,
-            index,
-            commands_str,
-            rows: rows.iter().map(Arc::downgrade).collect(),
-        };
         self.payload_bytes = self
             .payload_bytes
             .saturating_add(Self::estimated_bytes(&action));
@@ -475,6 +535,25 @@ impl UndoEngine {
                 .payload_bytes
                 .saturating_sub(Self::estimated_bytes(action));
             action.rows = rows.iter().map(Arc::downgrade).collect();
+            self.payload_bytes = self
+                .payload_bytes
+                .saturating_add(Self::estimated_bytes(action));
+        }
+    }
+
+    /// [`Self::set_rows`] for the deleted half of a replace entry:
+    /// after its undo restored fresh rows, redo must remove those.
+    pub fn set_replaced_rows(&mut self, action_pos: usize, rows: &[SharedCommand]) {
+        if let Some(action) = self.actions.get_mut(action_pos) {
+            if action.replaced.is_none() {
+                return;
+            }
+            self.payload_bytes = self
+                .payload_bytes
+                .saturating_sub(Self::estimated_bytes(action));
+            if let Some(replaced) = &mut action.replaced {
+                replaced.rows = rows.iter().map(Arc::downgrade).collect();
+            }
             self.payload_bytes = self
                 .payload_bytes
                 .saturating_add(Self::estimated_bytes(action));
@@ -560,7 +639,12 @@ impl UndoEngine {
             if pos == except {
                 continue;
             }
-            for row in &mut action.rows {
+            let replaced_rows = action.replaced.as_mut().map(|replaced| &mut replaced.rows);
+            for row in action
+                .rows
+                .iter_mut()
+                .chain(replaced_rows.into_iter().flatten())
+            {
                 if let Some(&restored_slot) = by_ptr.get(&(row.as_ptr() as *const () as usize)) {
                     *row = Arc::downgrade(&restored[restored_slot]);
                 }
@@ -574,7 +658,12 @@ impl UndoEngine {
     pub fn replace_row(&mut self, old: &SharedCommand, new: &SharedCommand) {
         let old_ptr = Arc::as_ptr(old) as *const () as usize;
         for action in &mut self.actions {
-            for row in &mut action.rows {
+            let replaced_rows = action.replaced.as_mut().map(|replaced| &mut replaced.rows);
+            for row in action
+                .rows
+                .iter_mut()
+                .chain(replaced_rows.into_iter().flatten())
+            {
                 if row.as_ptr() as *const () as usize == old_ptr {
                     *row = Arc::downgrade(new);
                 }
@@ -1013,6 +1102,39 @@ impl Default for AppState {
 /// - one leading BOM, added by managers that store/restore the
 ///   text as a UTF-8 file (paste strips it too — see
 ///   [`AppState::paste`] — so the rows still insert identically).
+/// Lazy form of the file reader's line splitting (CRLF, lone CR
+/// and LF are all terminators; empty segments between consecutive
+/// terminators are yielded so line numbers match the physical
+/// count) for paste: yields each segment without materializing a
+/// slice per line, so a clipboard of nothing but line breaks
+/// cannot force an allocation many times its byte size before the
+/// paste caps trip.
+fn clipboard_lines(text: &str) -> impl Iterator<Item = &str> {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    std::iter::from_fn(move || {
+        if start >= bytes.len() {
+            return None;
+        }
+        while i < bytes.len() {
+            if bytes[i] == b'\r' || bytes[i] == b'\n' {
+                let line = &text[start..i];
+                if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 1;
+                }
+                i += 1;
+                start = i;
+                return Some(line);
+            }
+            i += 1;
+        }
+        let line = &text[start..];
+        start = bytes.len();
+        Some(line)
+    })
+}
+
 fn clipboard_copy_landed(got: &str, want: &str) -> bool {
     fn normalize(s: &str) -> String {
         let s = s.strip_prefix('\u{feff}').unwrap_or(s);
@@ -1602,19 +1724,29 @@ impl AppState {
     /// exact match; no match (rows edited/moved apart since) is a
     /// no-op like the shrunk-list case, never a wrong-row delete.
     fn remove_payload_rows(&mut self, action: &UndoAction) -> bool {
+        self.remove_logged_rows(&action.rows, &action.commands_str, action.index)
+    }
+
+    /// [`Self::remove_payload_rows`] for an explicit row set — the
+    /// deleted half of a replace entry on redo.
+    fn remove_logged_rows(
+        &mut self,
+        rows: &[Weak<Mutex<dyn MacroCommand>>],
+        commands_str: &str,
+        index: usize,
+    ) -> bool {
         // Identity first: the exact rows this action added/restored,
         // wherever they now sit and however they were edited since.
         // None resolving (document replaced under the entry) is a
         // no-op, never a neighbour delete.
-        if !action.rows.is_empty() {
+        if !rows.is_empty() {
             // One pass over the document with a pointer set —
             // resolving each logged row with `position_of` made
             // undoing a large paste/import/record (or redoing a
             // large delete) quadratic in the macro size. Only the
             // first occurrence of each logged identity is removed,
             // matching the old per-row lookup.
-            let wanted: std::collections::HashSet<usize> = action
-                .rows
+            let wanted: std::collections::HashSet<usize> = rows
                 .iter()
                 .map(|row| row.as_ptr() as *const () as usize)
                 .collect();
@@ -1643,11 +1775,7 @@ impl AppState {
             indent_redraw_from(&self.collection, indices[0]);
             return true;
         }
-        let payload: Vec<&str> = action
-            .commands_str
-            .split('\n')
-            .filter(|l| !l.is_empty())
-            .collect();
+        let payload: Vec<&str> = commands_str.split('\n').filter(|l| !l.is_empty()).collect();
         let count = payload.len();
         if count == 0 || count > self.collection.len() {
             return false;
@@ -1660,8 +1788,8 @@ impl AppState {
                     })
                 })
         };
-        let at = if matches_at(action.index) {
-            action.index
+        let at = if matches_at(index) {
+            index
         } else if let Some(at) = (0..=self.collection.len() - count).find(|&at| matches_at(at)) {
             at
         } else {
@@ -1734,6 +1862,50 @@ impl AppState {
                     self.pending_ensure_visible = Some(at);
                 }
             }
+            // Undo of a replace (paste over a multi-selection):
+            // remove the pasted rows, then restore the deleted
+            // rows at their original indices — ascending inserts
+            // into the surviving rows rebuild the exact prior
+            // document, non-contiguous selection included.
+            UndoActionKind::ReplaceCommands => {
+                if self.remove_payload_rows(&action) {
+                    self.dirty = true;
+                }
+                if let Some(replaced) = &action.replaced {
+                    let cmds = Self::deserialize_commands(&replaced.commands_str);
+                    let first = replaced.indices.first().copied().unwrap_or(action.index);
+                    for (cmd, &idx) in cmds.iter().zip(replaced.indices.iter()) {
+                        let at = idx.min(self.collection.len());
+                        indent_note_insert(&self.collection, at, std::slice::from_ref(cmd));
+                        self.collection.insert_at(at, cmd.clone());
+                        self.remap_after_insert(at, 1);
+                    }
+                    // Payload lines that failed to re-parse drop
+                    // out of `cmds`; any surplus restored rows go
+                    // in as one block at the first deleted index.
+                    if cmds.len() > replaced.indices.len() {
+                        let extra = &cmds[replaced.indices.len()..];
+                        let at = first.min(self.collection.len());
+                        indent_note_insert(&self.collection, at, extra);
+                        self.collection.insert_range_at(at, extra.iter().cloned());
+                        self.remap_after_insert(at, extra.len());
+                    }
+                    if !cmds.is_empty() {
+                        self.dirty = true;
+                    }
+                    self.undo.set_replaced_rows(action_pos, &cmds);
+                    self.undo.repoint_restored_rows(
+                        action_pos,
+                        &replaced.rows,
+                        &replaced.commands_str,
+                        &cmds,
+                    );
+                    indent_redraw_from(&self.collection, first);
+                    if first < self.collection.len().saturating_sub(1) {
+                        self.pending_ensure_visible = Some(first);
+                    }
+                }
+            }
         }
         self.refresh_dirty_after_undo_redo();
         true
@@ -1785,6 +1957,36 @@ impl AppState {
                 );
                 // Re-added items were never selected in C# — only the
                 // surviving rows' selection/focus shift past the insert.
+                self.remap_after_insert(at, n);
+                indent_redraw_from(&self.collection, at);
+                if at < self.collection.len().saturating_sub(1) {
+                    self.pending_ensure_visible = Some(at);
+                }
+            }
+            // Redo of a replace: remove the rows its undo
+            // restored, then re-insert the pasted rows.
+            UndoActionKind::ReplaceCommands => {
+                if let Some(replaced) = &action.replaced {
+                    let first = replaced.indices.first().copied().unwrap_or(action.index);
+                    if self.remove_logged_rows(&replaced.rows, &replaced.commands_str, first) {
+                        self.dirty = true;
+                    }
+                }
+                let cmds = Self::deserialize_commands(&action.commands_str);
+                let at = action.index.min(self.collection.len());
+                let n = cmds.len();
+                indent_note_insert(&self.collection, at, &cmds);
+                self.collection.insert_range_at(at, cmds.iter().cloned());
+                if n > 0 {
+                    self.dirty = true;
+                }
+                self.undo.set_rows(action_pos, &cmds);
+                self.undo.repoint_restored_rows(
+                    action_pos,
+                    &action.rows,
+                    &action.commands_str,
+                    &cmds,
+                );
                 self.remap_after_insert(at, n);
                 indent_redraw_from(&self.collection, at);
                 if at < self.collection.len().saturating_sub(1) {
@@ -2818,53 +3020,81 @@ impl AppState {
     /// inserted nothing (and marked the document dirty with an empty
     /// undo entry even for a single/no selection).
     pub fn paste(&mut self) -> MenuOutcome {
-        self.paste_capped(mcr::MAX_PARSED_COMMANDS)
+        self.paste_capped(mcr::MAX_PARSED_COMMANDS, mcr::MAX_MACRO_FILE_BYTES as usize)
     }
 
-    /// [`Self::paste`] with an explicit command cap (the seam its
-    /// tests use) — pasted text gets the same bound as a file
-    /// parse, so a huge clipboard cannot force unbounded command
-    /// allocation, insert and undo-payload serialization. Past
-    /// the cap the whole paste aborts like a parse exception:
-    /// nothing is inserted and the selection (in particular a
-    /// multi-selection) is left untouched, never a silent
-    /// partial paste.
-    fn paste_capped(&mut self, max_commands: usize) -> MenuOutcome {
+    /// [`Self::paste`] with explicit caps (the seam its tests use).
+    /// Pasted text gets the same bounds as a file parse — the
+    /// command cap (`MAX_PARSED_COMMANDS`) and the byte cap
+    /// (`MAX_MACRO_FILE_BYTES`, the largest `.mcr` the file reader
+    /// will load): the command cap alone left one giant line (or
+    /// millions of unknown/blank lines) costing RAM and parse time
+    /// proportional to the clipboard, while a byte cap below the
+    /// file cap would refuse pasting rows copied from a macro the
+    /// file reader itself accepts. Past either cap — or on a
+    /// malformed known command — the whole paste aborts: nothing
+    /// is inserted, the selection (in particular a
+    /// multi-selection) is left untouched, never a silent partial
+    /// paste, and the user is told why via [`MenuOutcome::Notify`]
+    /// instead of the abort looking like a dead Paste command.
+    fn paste_capped(&mut self, max_commands: usize, max_bytes: usize) -> MenuOutcome {
         if self.pending_dialog_blocks() || self.transport_live {
             return MenuOutcome::Unhandled;
+        }
+        fn abort(reason: String) -> MenuOutcome {
+            MenuOutcome::Notify(NotifyMsg::boxed(
+                format!("Paste aborted: {reason}. Nothing was pasted."),
+                "Paste",
+                NotifyIcon::Warning,
+            ))
         }
         // `Clipboard.GetText()` — null/empty aborts before parsing.
         // With an OS clipboard host the internal buffer is bypassed
         // entirely (command text copied from any app pastes too).
-        let clipboard_text = match &self.clipboard_host {
+        // Borrowed where possible so checking the byte cap never
+        // clones a huge clipboard first.
+        let owned: String;
+        let clipboard_text: &str = match &self.clipboard_host {
             Some(host) => match host.clipboard_get_text() {
-                Some(text) if !text.is_empty() => text,
+                Some(text) if !text.is_empty() => {
+                    owned = text;
+                    &owned
+                }
                 _ => return MenuOutcome::Handled,
             },
             None => {
                 if self.clipboard_text.is_empty() {
                     return MenuOutcome::Handled;
                 }
-                self.clipboard_text.clone()
+                &self.clipboard_text
             }
         };
+        if clipboard_text.len() > max_bytes {
+            return abort(format!(
+                "the clipboard text is too large ({} bytes, limit {max_bytes} bytes)",
+                clipboard_text.len()
+            ));
+        }
         // A clipboard owner/manager that stores the text as a UTF-8
         // file can re-serve it with a leading BOM; it is never part
         // of the first command line, and leaving it in makes the
         // first line unparseable (aborting the whole paste).
         let clipboard_text = clipboard_text
             .strip_prefix('\u{feff}')
-            .map(str::to_string)
             .unwrap_or(clipboard_text);
         let mut parsed: Vec<SharedCommand> = Vec::new();
-        // CRLF, lone CR and LF all terminate a line (`csharp_lines`,
-        // the file reader's splitting): a clipboard owner/manager
-        // may re-serve a copy with CR-only endings — the copy
-        // read-back verify counts that as landed and cut deletes
-        // the rows — so splitting on '\n' only merged the rows
-        // into one segment (a leading COMMENT swallowed the rest
-        // as payload; a leading DELAY aborted the whole paste).
-        for line in mcr::csharp_lines(&clipboard_text) {
+        // CRLF, lone CR and LF all terminate a line (the file
+        // reader's splitting): a clipboard owner/manager may
+        // re-serve a copy with CR-only endings — the copy read-back
+        // verify counts that as landed and cut deletes the rows —
+        // so splitting on '\n' only merged the rows into one
+        // segment (a leading COMMENT swallowed the rest as
+        // payload; a leading DELAY aborted the whole paste).
+        // Iterated lazily: materializing every segment first would
+        // allocate a slice per line, so a clipboard of nothing but
+        // line breaks cost many times its byte size before the
+        // command cap could ever trip.
+        for (line_no, line) in clipboard_lines(clipboard_text).enumerate() {
             if line.is_empty() {
                 continue;
             }
@@ -2893,16 +3123,30 @@ impl AppState {
                     let retry = trimmed.trim_end_matches('\t');
                     match mcr::parse_command_string_auto(retry) {
                         Ok(cmd) => cmd,
-                        Err(_) => return MenuOutcome::Handled, // catch-all abort
+                        Err(e) => {
+                            return abort(format!(
+                                "line {} could not be parsed ({})",
+                                line_no + 1,
+                                mcr::truncate_error_text(&e.message)
+                            ));
+                        }
                     }
                 }
                 Ok(None) => None,
-                Err(_) => return MenuOutcome::Handled, // C# catch-all abort
+                Err(e) => {
+                    return abort(format!(
+                        "line {} could not be parsed ({})",
+                        line_no + 1,
+                        mcr::truncate_error_text(&e.message)
+                    ));
+                }
             };
             // `null` (unknown command) skips the line.
             if let Some(cmd) = cmd {
                 if parsed.len() >= max_commands {
-                    return MenuOutcome::Handled; // over cap: abort whole
+                    return abort(format!(
+                        "the clipboard holds more than {max_commands} commands"
+                    ));
                 }
                 parsed.push(cmd);
             }
@@ -2916,11 +3160,30 @@ impl AppState {
         }
         let sel = self.selection.clone();
         let mut at = sel.first().map(|&i| i + 1).unwrap_or(self.collection.len());
-        let multi_sel = sel.len() > 1;
-        if multi_sel {
-            self.delete_selected(false);
+        // Pasting over a multi-selection replaces it as ONE user
+        // action: capture the deleted rows (with their positions)
+        // and log a single replace entry below, so one undo
+        // restores the exact prior document instead of first
+        // removing the pasted rows and leaving the deleted ones
+        // for a second undo.
+        let replaced = if sel.len() > 1 {
+            // Pair each index with its row so a stale selection
+            // index cannot misalign indices and payload lines.
+            let (indices, deleted): (Vec<usize>, Vec<SharedCommand>) = sel
+                .iter()
+                .filter_map(|&i| self.collection.get(i).cloned().map(|cmd| (i, cmd)))
+                .unzip();
+            let replaced = ReplacedRows {
+                indices,
+                commands_str: Self::serialize_joined(&deleted),
+                rows: deleted.iter().map(Arc::downgrade).collect(),
+            };
+            self.delete_selected(true);
             at = at.saturating_sub(1);
-        }
+            Some(replaced)
+        } else {
+            None
+        };
         let ins_at = at.min(self.collection.len());
         // `BulkAddCommands(list, num)` — fresh `ListViewItem`s
         // (`IndentCount` 0) then `RedrawListViewIndent(num)`.
@@ -2929,8 +3192,12 @@ impl AppState {
             .insert_range_at(ins_at, parsed.iter().cloned());
         self.dirty = true;
         let payload = Self::serialize_commands(&parsed);
-        self.undo
-            .log(UndoActionKind::AddCommands, ins_at, payload, &parsed);
+        match replaced {
+            Some(replaced) => self.undo.log_replace(ins_at, payload, &parsed, replaced),
+            None => self
+                .undo
+                .log(UndoActionKind::AddCommands, ins_at, payload, &parsed),
+        }
         indent_redraw_from(&self.collection, ins_at);
         // `BulkAddCommands` preserves surviving `ListViewItem` selection
         // and focus — they shift past the insert (the deleted selection
@@ -5682,7 +5949,7 @@ mod tests {
         let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
         state.set_selection(&[0, 2]);
         state.set_clipboard_text("COMMENT : a\nCOMMENT : b\nCOMMENT : c\n");
-        state.paste_capped(2);
+        state.paste_capped(2, usize::MAX);
         assert_eq!(
             state.collection().to_lines(),
             "DELAY : 1\nDELAY : 2\nDELAY : 3\n"
@@ -5691,10 +5958,119 @@ mod tests {
         assert!(!state.undo_engine().undo_enabled());
         // Exactly at the cap still pastes.
         state.set_clipboard_text("COMMENT : a\nCOMMENT : b\n");
-        state.paste_capped(2);
+        state.paste_capped(2, usize::MAX);
         assert_eq!(
             state.collection().to_lines(),
             "COMMENT : a\nCOMMENT : b\nDELAY : 2\n"
+        );
+    }
+
+    #[test]
+    fn paste_parse_abort_notifies_and_keeps_document() {
+        // A malformed known command aborts the whole paste; the user
+        // must see why instead of a silent no-op, and the document,
+        // selection and undo stack stay untouched.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[0, 2]);
+        state.set_clipboard_text("COMMENT : ok\nLABEL\nCOMMENT : x");
+        let outcome = state.paste();
+        match outcome {
+            MenuOutcome::Notify(msg) => {
+                assert!(msg.text.contains("line 2"), "msg: {}", msg.text);
+                assert!(msg.text.contains("Nothing was pasted"), "msg: {}", msg.text);
+            }
+            _ => panic!("paste abort must notify the user"),
+        }
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 1\nDELAY : 2\nDELAY : 3\n"
+        );
+        assert_eq!(state.selection(), &[0, 2]);
+        assert!(!state.undo_engine().undo_enabled());
+    }
+
+    #[test]
+    fn paste_over_command_cap_notifies() {
+        let mut state = state_with_commands(&["DELAY : 1"]);
+        state.set_clipboard_text("COMMENT : a\nCOMMENT : b\nCOMMENT : c\n");
+        match state.paste_capped(2, usize::MAX) {
+            MenuOutcome::Notify(msg) => {
+                assert!(msg.text.contains("Nothing was pasted"), "msg: {}", msg.text);
+            }
+            _ => panic!("over-cap paste must notify the user"),
+        }
+        assert_eq!(state.collection().to_lines(), "DELAY : 1\n");
+        assert!(!state.undo_engine().undo_enabled());
+    }
+
+    #[test]
+    fn paste_over_byte_cap_aborts_and_notifies() {
+        // The command cap alone does not bound a single giant line:
+        // pasted text also gets the file reader's byte cap
+        // (`MAX_MACRO_FILE_BYTES` in production), checked before
+        // any parsing. Over it the paste aborts whole, tells the
+        // user, and leaves document/selection/undo untouched;
+        // exactly at the cap still pastes.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[0, 2]);
+        let giant = format!("COMMENT : {}\n", "x".repeat(64));
+        state.set_clipboard_text(giant.clone());
+        match state.paste_capped(usize::MAX, 32) {
+            MenuOutcome::Notify(msg) => {
+                assert!(msg.text.contains("too large"), "msg: {}", msg.text);
+                assert!(msg.text.contains("Nothing was pasted"), "msg: {}", msg.text);
+            }
+            _ => panic!("over-byte-cap paste must notify the user"),
+        }
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 1\nDELAY : 2\nDELAY : 3\n"
+        );
+        assert_eq!(state.selection(), &[0, 2]);
+        assert!(!state.undo_engine().undo_enabled());
+        // Exactly at the byte cap pastes (here over the
+        // multi-selection, replacing it).
+        let at_cap = giant.len();
+        match state.paste_capped(usize::MAX, at_cap) {
+            MenuOutcome::Handled => {}
+            _ => panic!("paste exactly at the byte cap must proceed"),
+        }
+        assert_eq!(names(&state), vec!["COMMENT", "DELAY"]);
+    }
+
+    #[test]
+    fn paste_replace_multi_selection_is_one_undo_entry() {
+        // Pasting over a multi-selection is one user action: a
+        // single undo restores the exact prior document (including
+        // the positions of a non-contiguous selection), and redo
+        // replays the whole replace.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3", "DELAY : 4"]);
+        state.set_selection(&[0, 2]);
+        state.set_clipboard_text("COMMENT : a\nCOMMENT : b\n");
+        state.paste();
+        assert_eq!(
+            state.collection().to_lines(),
+            "COMMENT : a\nCOMMENT : b\nDELAY : 2\nDELAY : 4\n"
+        );
+        assert!(state.undo(), "one undo for the whole replace");
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 1\nDELAY : 2\nDELAY : 3\nDELAY : 4\n",
+            "undo restores deleted rows at their original positions"
+        );
+        assert!(
+            !state.undo_engine().undo_enabled(),
+            "replace logged exactly one undo entry"
+        );
+        assert!(state.redo(), "redo replays the replace");
+        assert_eq!(
+            state.collection().to_lines(),
+            "COMMENT : a\nCOMMENT : b\nDELAY : 2\nDELAY : 4\n"
+        );
+        assert!(state.undo(), "undo after redo restores again");
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 1\nDELAY : 2\nDELAY : 3\nDELAY : 4\n"
         );
     }
 
