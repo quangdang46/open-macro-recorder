@@ -7,6 +7,22 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: ui url_ 8/0, app headless/payload 17/0, plus
+  aarch64-apple-darwin ui bin check PASS on the slice): the OPEN
+  WEBSITE dialog now strips quoted/padded paste spelling before
+  storing and test-launching the URL, matching the path dialogs
+  (quoted-empty is blank and rejected, single-quoted and
+  mid-URL quotes stay verbatim); and GUI `--play` now validates
+  the macro file before the macOS permission prompts — a
+  missing/corrupt/empty file, a lock-refused run, or an empty
+  pack/compiled payload no longer burns the one-shot prompts,
+  while a valid macro still prompts before the platform host is
+  created and the file is read exactly once (FIFO/stdin safe).
+  Residuals: real macOS prompt behaviour remains DOC-20, a
+  compiled runner refused by the playback lock may already have
+  prompted, and a second GUI instance still prompts before
+  forwarding.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: engine macro_path 13/0, aarch64-apple-darwin
   engine tests check PASS): macOS key mapping no longer drops
   Help, Separator (numpad comma) and Kana on playback, and
