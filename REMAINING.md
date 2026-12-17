@@ -49,10 +49,24 @@ verified on the target platform.
   — jumping out of deeply nested REPEATs is linear instead of
   O(depth²) inside one command (stop could not interrupt it), and
   macro loading is bounded (256 MiB file cap, 1M parsed-command
-  cap, clear errors). Residual: total playback through extreme
-  nesting is still O(depth²) across commands (stoppable between
-  commands; fixing needs precomputed matching pairs), and app CLI
-  byte reads rely on the parse cap rather than their own cap.
+  cap, clear errors). Total playback through extreme nesting is
+  now linear across commands too (2026-12-17): REPEAT/IF matching
+  pairs are precomputed once at load (O(N), ~9 bytes/command) and
+  properly-nested repeater stacks use O(1)/amortised paths, with
+  the old scans kept as fallback for crossing/malformed shapes
+  (index-vs-scan property test on 300 random structures; engine
+  flow/wait/playback/if 130/0). Residual: EXIT LOOP still
+  forward-scans to its ENDREPEAT per execution, crossing/GOTO
+  re-entry stacks keep linear scans, and app CLI byte reads rely
+  on the parse cap rather than their own cap.
+- Unknown GUI arguments are usage errors since 2026-12-17: a
+  typo'd flag, stray positional, second file, or empty argument
+  exits 1 naming the argument instead of silently opening an
+  empty GUI (scheduled jobs hung or exited 0 with the macro never
+  running); `--` before a dash-leading `.mcr` works and the macOS
+  LaunchServices `-psn_…` argument is skipped (app cli 27/0, ui
+  bin check pass). Residual: a typo'd launcher `nominimize`
+  argument is still swallowed (starts minimised silently).
 
 ## Decisions needed from the maintainer
 
