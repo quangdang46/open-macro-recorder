@@ -303,6 +303,9 @@ impl MacosHost {
     /// `MacHotkeyManager.OnEvent` — keyDown only; match
     /// `(current & h.Mods) == h.Mods` (required-modifier SUBSET, extras
     /// allowed) plus `h.Vk == vk`; fire the callback and swallow.
+    /// Among several matches the most specific chord wins
+    /// ([`crate::backends::macos_pure::pick_hotkey_match`]) so a
+    /// subset chord registered earlier cannot shadow a fuller one.
     /// Returns true when the event was consumed.
     fn hotkey_tap_event(
         entries: &Arc<Mutex<Vec<HotkeyEntry>>>,
@@ -332,9 +335,12 @@ impl MacosHost {
             // Poison-tolerant like every other lock in this file — a
             // panicking callback must not wedge hotkey dispatch.
             let list = entries.lock().unwrap_or_else(|e| e.into_inner());
-            list.iter()
-                .find(|h| h.vk == vk && (current & h.mods) == h.mods)
-                .map(|h| Arc::clone(&h.callback))
+            crate::backends::macos_pure::pick_hotkey_match(
+                list.iter().map(|h| (h.vk, h.mods)),
+                vk,
+                current,
+            )
+            .map(|idx| Arc::clone(&list[idx].callback))
         };
         let Some(callback) = callback else {
             return false;

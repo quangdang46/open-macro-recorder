@@ -304,8 +304,9 @@ impl MockHost {
     /// [`press_registered_hotkey`](Self::press_registered_hotkey) keyed on
     /// the full `(vk, mods)` chord — the pair the OS backends dispatch on
     /// (Win32 `RegisterHotKey` requires the exact modifier set; the macOS
-    /// tap uses subset matching `(current & mods) == mods`, so this
-    /// helper's exact match is the stricter of the two).
+    /// tap uses subset matching `(current & mods) == mods` with the
+    /// most specific match winning, so this helper's exact match is
+    /// the stricter of the two).
     pub fn press_registered_hotkey_chord(&self, vk: i32, mods: HotkeyModifiers) -> bool {
         self.press_hotkey_inner(vk, Some(mods))
     }

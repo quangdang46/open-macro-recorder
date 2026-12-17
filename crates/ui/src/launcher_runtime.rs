@@ -1274,8 +1274,11 @@ impl Inner {
     /// Whether `vk`/`mods` is the engine's current abort or pause
     /// chord. VKs compare through `canonical_hotkey_vk` — an alias
     /// spelling of the abort/pause key grabs the same physical key
-    /// and shadows it just like the exact chord (subset-matching
-    /// remains a documented platform residual). Unbound chords
+    /// and shadows it just like the exact chord. A subset/superset
+    /// chord needs no suspend: the macOS tap's subset matching
+    /// picks the most specific match, so abort/pause stay reachable
+    /// by their exact modifiers in either registration order, and
+    /// the Windows/Linux backends match exactly. Unbound chords
     /// (vk <= 0) never collide.
     fn playback_chord_collides(&self, vk: i32, mods: i32) -> bool {
         if vk <= 0 {

@@ -1,4 +1,5 @@
-//! Pure mouse-state tracking for the macOS backend (`backends/macos`).
+//! Pure mouse-state tracking and hotkey-chord matching for the macOS
+//! backend (`backends/macos`).
 //!
 //! Compiled on every OS so the logic is unit-testable off macOS; the
 //! `CGEvent` calls stay in `backends/macos/input.rs`.
@@ -21,7 +22,7 @@
 //!   each down/up, chaining clicks of the same button that land close
 //!   together in time and position like physical input does.
 
-use crate::primitives::MouseEventCodes;
+use crate::primitives::{HotkeyModifiers, MouseEventCodes};
 
 /// Default system double-click interval. The user-configured value is
 /// not readable through the backend's current surface, so chaining
@@ -141,6 +142,43 @@ impl MacMouseTracker {
     }
 }
 
+/// Pick which registered hotkey chord a keyDown fires, by index into
+/// `chords` (registration order). Matching is required-modifier
+/// SUBSET — `(current & mods) == mods`, extras allowed — so a lone
+/// chord still fires when the user happens to hold an extra modifier.
+///
+/// When several chords on the same key match, the MOST SPECIFIC one
+/// (most required modifiers) wins, ties broken by registration
+/// order. First-match alone lets a subset chord registered earlier
+/// shadow a fuller one for the whole session: abort on Ctrl+Q armed
+/// before Play/Pause on Ctrl+Shift+Q (the playback registration
+/// order), a WAIT FOR USER resume chord subset of the abort chord,
+/// or a launcher entry subset of abort/pause (entries arm at
+/// startup, playback chords later) each silently ate the fuller
+/// chord's press and swallowed the event. Most-specific keeps every
+/// chord reachable by pressing exactly its modifiers, in either
+/// registration order, without rejecting subset pairs that the
+/// exact-match Windows/Linux backends serve fine.
+pub fn pick_hotkey_match(
+    chords: impl IntoIterator<Item = (i32, HotkeyModifiers)>,
+    vk: i32,
+    current: HotkeyModifiers,
+) -> Option<usize> {
+    let mut best: Option<(usize, u32)> = None;
+    for (idx, (hvk, mods)) in chords.into_iter().enumerate() {
+        if hvk != vk || (current & mods) != mods {
+            continue;
+        }
+        // Strictly greater replaces, so equal specificity keeps the
+        // earliest registration.
+        let specificity = (mods.0 as u32).count_ones();
+        if best.is_none_or(|(_, best_specificity)| specificity > best_specificity) {
+            best = Some((idx, specificity));
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +257,51 @@ mod tests {
         assert_eq!(t.move_event(), (MacMoveKind::LeftDragged, 1));
         assert_eq!(t.note_button(C::LeftButtonUp, 10, 10, 200), Some(1));
         assert_eq!(t.move_event(), (MacMoveKind::Moved, 0));
+    }
+
+    #[test]
+    fn hotkey_subset_chord_does_not_shadow_fuller_chord() {
+        use HotkeyModifiers as M;
+        const Q: i32 = 0x51;
+        // Subset registered first (abort Ctrl+Q before Play/Pause
+        // Ctrl+Shift+Q; launcher entry before playback chords):
+        // pressing the fuller chord must fire the fuller entry.
+        let chords = [(Q, M::CONTROL), (Q, M::CONTROL | M::SHIFT)];
+        assert_eq!(pick_hotkey_match(chords, Q, M::CONTROL | M::SHIFT), Some(1));
+        // Pressing exactly the subset still fires the subset.
+        assert_eq!(pick_hotkey_match(chords, Q, M::CONTROL), Some(0));
+        // Fuller registered first: both presses keep their chord.
+        let chords = [(Q, M::CONTROL | M::SHIFT), (Q, M::CONTROL)];
+        assert_eq!(pick_hotkey_match(chords, Q, M::CONTROL | M::SHIFT), Some(0));
+        assert_eq!(pick_hotkey_match(chords, Q, M::CONTROL), Some(1));
+        // A modifier-free chord is a subset of every chord on its
+        // key; it must not eat modified presses, and still fires
+        // bare (and with an extra modifier when nothing fuller is
+        // registered — subset semantics for a lone chord).
+        let chords = [(Q, M::NONE), (Q, M::CONTROL)];
+        assert_eq!(pick_hotkey_match(chords, Q, M::CONTROL), Some(1));
+        assert_eq!(pick_hotkey_match(chords, Q, M::NONE), Some(0));
+        assert_eq!(
+            pick_hotkey_match([(Q, M::CONTROL)], Q, M::CONTROL | M::SHIFT),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn hotkey_match_ties_and_misses() {
+        use HotkeyModifiers as M;
+        const Q: i32 = 0x51;
+        // Equal specificity, both subsets of the press (Ctrl+Q vs
+        // Shift+Q, both held): registration order decides, as
+        // before; each still fires on its own exact press.
+        let chords = [(Q, M::CONTROL), (Q, M::SHIFT)];
+        assert_eq!(pick_hotkey_match(chords, Q, M::CONTROL | M::SHIFT), Some(0));
+        assert_eq!(pick_hotkey_match(chords, Q, M::SHIFT), Some(1));
+        // Wrong key / missing required modifier: no match, the
+        // event is not swallowed.
+        assert_eq!(pick_hotkey_match(chords, 0x52, M::CONTROL), None);
+        assert_eq!(pick_hotkey_match(chords, Q, M::ALT), None);
+        assert_eq!(pick_hotkey_match([], Q, M::CONTROL), None);
     }
 
     #[test]
