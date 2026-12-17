@@ -59,8 +59,8 @@ pub use mcr_write::{
 };
 pub use playback::{PlaybackEngine, PlaybackEvent};
 pub use primitives::{
-    key_name_by_vk, keys_representation, vk_by_key_name, ClipboardCompareType, CoordinatesMode,
-    HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect, ShutdownType,
+    canonical_hotkey_vk, key_name_by_vk, keys_representation, vk_by_key_name, ClipboardCompareType,
+    CoordinatesMode, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect, ShutdownType,
 };
 pub use recording::{
     merge_recorded, remove_last_key_event, remove_last_mouse_clicks, wheel_delta_units,
