@@ -150,6 +150,12 @@ struct Inner {
     /// it `register_all` would queue one dialog per entry.
     #[cfg(all(not(target_os = "macos"), not(windows)))]
     hotkey_registration_warned: AtomicBool,
+    /// Chords already surfaced by the stored-duplicate warning (see
+    /// [`Inner::warn_stored_duplicates`]) — `register_all` runs at
+    /// startup, after every playback and around dialogs, so without
+    /// this latch a stored duplicate pair would queue a modal
+    /// warning on every pass.
+    duplicate_chords_warned: Mutex<std::collections::HashSet<(i32, i32)>>,
     /// Deleted entries whose orphaned `MacroHotkey` is still alive. C#
     /// `HotkeyCollection.RemoveAt` never calls `UnregisterHotkey`, so a
     /// registered entry's OS hotkey keeps firing the removed
@@ -473,6 +479,7 @@ impl LauncherRuntime {
             seen_backend_warnings: Mutex::new(std::collections::HashSet::new()),
             #[cfg(all(not(target_os = "macos"), not(windows)))]
             hotkey_registration_warned: AtomicBool::new(false),
+            duplicate_chords_warned: Mutex::new(std::collections::HashSet::new()),
             ghosts: Mutex::new(Vec::new()),
             pending_ghost_replays: Mutex::new(std::collections::VecDeque::new()),
         });
@@ -611,6 +618,10 @@ impl LauncherRuntime {
             self.inner
                 .host
                 .unregister_hotkey(entry.vk, HotkeyModifiers(entry.modifier));
+            // The freed chord goes to the next enabled duplicate
+            // (stored pair) instead of staying dead until the next
+            // `register_all`.
+            self.inner.promote_duplicate(entry.vk, entry.modifier);
         } else if entry.registered || ghost_row.is_some() {
             let armed = entry.registered.then(|| (entry.vk, entry.modifier));
             // Deleted mid-playback while armed on the abort/pause
@@ -714,6 +725,7 @@ impl LauncherRuntime {
         };
         if let Some((vk, mods)) = stale {
             self.inner.host.unregister_hotkey(vk, HotkeyModifiers(mods));
+            self.inner.promote_duplicate(vk, mods);
         }
     }
 
@@ -1437,10 +1449,7 @@ impl Inner {
             // registration is just a taken chord and stays silent like
             // C#'s `GetCanRegister` probe.
             #[cfg(all(not(target_os = "macos"), not(windows)))]
-            if !self
-                .hotkey_registration_warned
-                .swap(true, Ordering::SeqCst)
-            {
+            if !self.hotkey_registration_warned.swap(true, Ordering::SeqCst) {
                 self.queue_warning_message(
                     "Warning: this platform has no hotkey backend — \
                      launcher hotkeys cannot be registered and will not respond.",
@@ -1468,6 +1477,160 @@ impl Inner {
             }
         };
         self.host.unregister_hotkey(vk, HotkeyModifiers(mods));
+        self.promote_duplicate(vk, mods);
+    }
+
+    /// A chord just freed by its owner (disable / delete / ghost
+    /// teardown / edit moving off it): hand it to the next enabled
+    /// entry still checked on the exact chord instead of leaving
+    /// that entry silently dead until the next `register_all`.
+    /// Stored duplicates are the only way two enabled entries share
+    /// a chord (enable/edit onto a held chord is refused), and
+    /// registration is first-wins, so at most one shadowed entry
+    /// can claim the chord — live entries in store order first
+    /// (the order `register_all` would pick), then a checked ghost
+    /// row. No-op while another holder still claims the chord;
+    /// `register_entry_at`'s playback guard keeps a duplicate off
+    /// the abort/pause chord mid-run (`playback_finished`'s
+    /// `register_all` arms it then).
+    fn promote_duplicate(&self, vk: i32, mods: i32) {
+        if vk == 0 || self.chord_held(vk, mods) {
+            return;
+        }
+        let live = {
+            let store = self.store_lock();
+            store
+                .entries
+                .iter()
+                .position(|e| e.enabled && !e.registered && e.vk == vk && e.modifier == mods)
+        };
+        if let Some(index) = live {
+            self.register_entry_at(index);
+            return;
+        }
+        // Checked ghost duplicate (deleted while shadowed): arm it
+        // like `set_ghost_enabled`'s enable path, including parking
+        // on the abort/pause chord until playback finishes.
+        let ghost = {
+            let ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
+            ghosts
+                .iter()
+                .position(|g| {
+                    g.entry.enabled
+                        && g.armed.is_none()
+                        && !g.suspended
+                        && g.entry.vk == vk
+                        && g.entry.modifier == mods
+                })
+                .map(|pos| (pos, ghosts[pos].ghost_row))
+        };
+        let Some((pos, ghost_row)) = ghost else {
+            return;
+        };
+        if self.playing.load(Ordering::SeqCst) && self.playback_chord_collides(vk, mods) {
+            if let Some(g) = self
+                .ghosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(pos)
+            {
+                if g.ghost_row == ghost_row && g.entry.enabled && g.armed.is_none() {
+                    g.armed = Some((vk, mods));
+                    g.suspended = true;
+                }
+            }
+            return;
+        }
+        let weak = self.weak();
+        let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.host.try_register_hotkey(
+                vk,
+                HotkeyModifiers(mods),
+                Box::new(move || {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.hotkey_pressed(vk, mods);
+                    }
+                }),
+            )
+        }));
+        let ok = match registered {
+            Ok(ok) => ok,
+            Err(e) => {
+                self.emit_fatal(crate::dialog_shell::panic_text(&*e));
+                false
+            }
+        };
+        if ok {
+            if let Some(g) = self
+                .ghosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(pos)
+            {
+                // Only claim the slot if it is still the same ghost
+                // and nothing armed/disabled it while the OS call ran.
+                if g.ghost_row == ghost_row
+                    && g.entry.enabled
+                    && g.armed.is_none()
+                    && !g.suspended
+                    && g.entry.vk == vk
+                    && g.entry.modifier == mods
+                {
+                    g.armed = Some((vk, mods));
+                }
+            }
+        }
+    }
+
+    /// Surface stored duplicate chords once per chord per runtime:
+    /// two or more enabled entries on one chord register
+    /// first-wins, so every entry after the first is checked but
+    /// never fires. Enable/edit can no longer create that state,
+    /// but stored data can carry it in — warn through the same
+    /// queued `ShowMessageTitled` path as the other launcher
+    /// warnings instead of leaving the shadowed entries silent.
+    fn warn_stored_duplicates(&self) {
+        let mut groups: Vec<((i32, i32), String, Vec<String>)> = Vec::new();
+        {
+            let store = self.store_lock();
+            for e in store.entries.iter().filter(|e| e.enabled && e.vk != 0) {
+                let path = if e.path.is_empty() {
+                    "(no macro file)".to_string()
+                } else {
+                    e.path.clone()
+                };
+                match groups
+                    .iter_mut()
+                    .find(|(chord, _, _)| *chord == (e.vk, e.modifier))
+                {
+                    Some((_, _, paths)) => paths.push(path),
+                    None => groups.push(((e.vk, e.modifier), e.hotkey_display(), vec![path])),
+                }
+            }
+        }
+        let fresh: Vec<String> = {
+            let mut warned = self
+                .duplicate_chords_warned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            groups
+                .into_iter()
+                .filter(|(_, _, paths)| paths.len() > 1)
+                .filter(|(chord, _, _)| warned.insert(*chord))
+                .map(|(_, display, paths)| format!("{display}: {}", paths.join(", ")))
+                .collect()
+        };
+        if fresh.is_empty() {
+            return;
+        }
+        self.queue_warning_message(&format!(
+            "Warning: multiple enabled launcher entries share the same \
+             hotkey, so only the first of each group will respond:\n\n{}\n\n\
+             Disable or remove the first entry and the next enabled entry \
+             with that hotkey takes over automatically. To use both \
+             macros, give one of them a different hotkey.",
+            fresh.join("\n")
+        ));
     }
 
     /// `MacroHotkeyCollection.UnregisterAllHotkeys` — every live entry
@@ -1491,6 +1654,7 @@ impl Inner {
     }
 
     fn register_all(&self) {
+        self.warn_stored_duplicates();
         let n = self.store_lock().entries.len();
         // C# RegisterAllHotkeys iterates the collection in order;
         // `register_entry_at` applies the KeyCode!=0 && IsEnabled gate
@@ -1594,6 +1758,13 @@ impl Inner {
             // the other owner). A suspended ghost's chord is yielded
             // to the engine — the OS registration is the engine's
             // abort/pause, not the ghost's, so leave it alone.
+            // The claim this ghost held, once actually released —
+            // handed to the next enabled duplicate below. A
+            // suspended ghost's claim is released too (the engine
+            // keeps the OS chord for the run; `promote_duplicate`'s
+            // playback guard defers the duplicate to
+            // `playback_finished` in that case).
+            let mut freed = armed.filter(|_| suspended);
             if let Some((avk, amods)) = armed.filter(|_| !suspended) {
                 if !self.chord_held(avk, amods) {
                     // `armed` was already taken above; a panic here
@@ -1614,8 +1785,13 @@ impl Inner {
                         {
                             g.armed = Some((avk, amods));
                         }
+                    } else {
+                        freed = Some((avk, amods));
                     }
                 }
+            }
+            if let Some((avk, amods)) = freed {
+                self.promote_duplicate(avk, amods);
             }
             return true;
         }
@@ -1759,6 +1935,9 @@ impl Inner {
         // (the old chord was already unregistered above — same end
         // state minus the dialog).
         if entry.is_empty() || self.chord_held(entry.vk, old_mods) {
+            // The old chord was freed above — a checked duplicate
+            // on it takes over now.
+            self.promote_duplicate(avk, amods);
             return;
         }
         // Edited onto the abort/pause chord mid-playback: park as
@@ -1774,6 +1953,7 @@ impl Inner {
                 g.armed = Some((entry.vk, old_mods));
                 g.suspended = true;
             }
+            self.promote_duplicate(avk, amods);
             return;
         }
         let weak = self.weak();
@@ -1808,6 +1988,10 @@ impl Inner {
                 g.armed = Some((vk, mods));
             }
         }
+        // If the edit moved the ghost off its old chord (or the
+        // re-register failed), a checked duplicate on the old chord
+        // takes it over; same-chord re-arm makes this a no-op.
+        self.promote_duplicate(avk, amods);
     }
 
     /// `btnDelete_Click` on a ghost row: `Items.Remove(val)` drops the
@@ -1835,8 +2019,13 @@ impl Inner {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(row, _)| *row != Some(ghost_row));
         // A suspended ghost yielded its chord to the engine — the OS
-        // registration is abort/pause, not the ghost's to free.
+        // registration is abort/pause, not the ghost's to free. Its
+        // claim is gone either way, so a checked duplicate may take
+        // over (deferred past playback by the promote guard).
         if ghost.suspended {
+            if let Some((avk, amods)) = ghost.armed {
+                self.promote_duplicate(avk, amods);
+            }
             return;
         }
         let Some((avk, amods)) = ghost.armed else {
@@ -1874,6 +2063,8 @@ impl Inner {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(ghost);
+        } else {
+            self.promote_duplicate(avk, amods);
         }
     }
 
@@ -2623,6 +2814,130 @@ mod tests {
     }
 
     #[test]
+    fn stored_duplicate_warns_once_and_promotes_on_owner_disable() {
+        // Stored duplicates (pre-existing data, not created through
+        // the now-rejecting enable/edit paths) register first-wins.
+        // That must not be silent: the first `register_all` surfaces
+        // one warning naming the shared chord, and disabling the
+        // owner immediately promotes the next enabled duplicate
+        // instead of leaving it checked-but-dead until some later
+        // `register_all` (playback finish / dialog close).
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 2, "a.mcr", true),
+            entry(0x58, 2, "b.mcr", true),
+            entry(0x58, 2, "c.mcr", true),
+        ]);
+        rt.register_all();
+        assert_eq!(host.calls_named("try_register_hotkey").len(), 1);
+        assert!(rt.entries()[0].registered);
+        assert!(!rt.entries()[1].registered);
+
+        let warnings: Vec<String> = rt
+            .drain_ui_requests()
+            .into_iter()
+            .filter_map(|req| match req {
+                UiRequest::ShowMessageTitled { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "stored duplicate must surface once");
+        assert!(
+            warnings[0].contains("b.mcr") && warnings[0].contains("c.mcr"),
+            "warning must name the shadowed entries: {}",
+            warnings[0]
+        );
+
+        // Later register_all passes (playback finish, dialog close)
+        // must not re-warn about the same chord.
+        rt.register_all();
+        assert!(rt.drain_ui_requests().is_empty());
+
+        // Disabling the owner promotes the NEXT duplicate in store
+        // order, immediately.
+        assert!(rt.set_enabled(0, false));
+        assert_eq!(host.calls_named("try_register_hotkey").len(), 2);
+        assert!(rt.entries()[1].registered, "b must take over the chord");
+        assert!(!rt.entries()[2].registered);
+
+        // And disabling that owner promotes the third.
+        assert!(rt.set_enabled(1, false));
+        assert_eq!(host.calls_named("try_register_hotkey").len(), 3);
+        assert!(rt.entries()[2].registered, "c must take over the chord");
+    }
+
+    #[test]
+    fn deleting_owner_or_ghost_promotes_next_duplicate() {
+        // Hidden-orphan delete of the owner frees the chord; the
+        // enabled duplicate must claim it at once.
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, "a.mcr", true),
+            entry(0x58, 0, "b.mcr", true),
+        ]);
+        rt.register_all();
+        assert!(rt.remove_entry(0).is_some());
+        assert_eq!(host.calls_named("try_register_hotkey").len(), 2);
+        assert!(rt.entries()[0].registered, "b must promote on delete");
+
+        // Ghost owner disabled via its checkbox: same promotion.
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, "a.mcr", true),
+            entry(0x58, 0, "b.mcr", true),
+        ]);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(0, Some(GHOST_ROW_ID_BASE)).is_some());
+        assert!(!rt.entries()[0].registered, "ghost still holds chord");
+        assert!(rt.set_ghost_enabled(GHOST_ROW_ID_BASE, false));
+        assert_eq!(host.calls_named("try_register_hotkey").len(), 2);
+        assert!(
+            rt.entries()[0].registered,
+            "b must promote on ghost disable"
+        );
+
+        // Ghost owner row deleted outright: same promotion.
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, "a.mcr", true),
+            entry(0x58, 0, "b.mcr", true),
+        ]);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(0, Some(GHOST_ROW_ID_BASE)).is_some());
+        rt.remove_ghost(GHOST_ROW_ID_BASE);
+        assert_eq!(host.calls_named("try_register_hotkey").len(), 2);
+        assert!(rt.entries()[0].registered, "b must promote on ghost delete");
+
+        // The duplicate itself is the ghost (deleted while shadowed,
+        // still checked): disabling the live owner arms the ghost.
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, "a.mcr", true),
+            entry(0x58, 0, "b.mcr", true),
+        ]);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(1, Some(GHOST_ROW_ID_BASE)).is_some());
+        assert_eq!(host.calls_named("try_register_hotkey").len(), 1);
+        assert!(rt.set_enabled(0, false));
+        assert_eq!(
+            host.calls_named("try_register_hotkey").len(),
+            2,
+            "checked ghost duplicate must promote"
+        );
+        // The promoted ghost really holds the OS chord: disabling it
+        // unregisters.
+        assert!(rt.set_ghost_enabled(GHOST_ROW_ID_BASE, false));
+        assert_eq!(host.calls_named("unregister_hotkey").len(), 2);
+
+        // Ghost owner edited onto a different chord: the live
+        // duplicate claims the freed chord, the ghost arms its new one.
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, "a.mcr", true),
+            entry(0x58, 0, "b.mcr", true),
+        ]);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(0, Some(GHOST_ROW_ID_BASE)).is_some());
+        rt.ghost_update(GHOST_ROW_ID_BASE, &entry(0x59, 0, "a.mcr", true));
+        assert!(rt.entries()[0].registered, "b must promote on ghost edit");
+        assert_eq!(host.calls_named("try_register_hotkey").len(), 3);
+    }
+
+    #[test]
     fn enabling_duplicate_chord_is_rejected_not_silently_dead() {
         // Checking the box on an entry whose chord another enabled
         // entry already holds used to leave it checked but never
@@ -3307,7 +3622,10 @@ mod tests {
         rt.set_ghost_enabled(GHOST_ROW_ID_BASE, false);
 
         wait_until_stopped(&rt);
-        assert!(!rt.is_playing(), "queued ghost press replayed after disable");
+        assert!(
+            !rt.is_playing(),
+            "queued ghost press replayed after disable"
+        );
         assert_eq!(
             rt.playback_run_id(),
             1,
