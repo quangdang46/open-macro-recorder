@@ -190,6 +190,14 @@ impl PlaybackHost for PlaybackProxy<'_> {
             .is_stopped()
             || self.engine_stopped.load(Ordering::SeqCst)
     }
+    fn is_paused(&self) -> bool {
+        // Engine flag only: hosts pause THROUGH the engine (strip /
+        // hotkey / pause-on-mouse all land in `Shared::pause`), and
+        // the atomic read keeps WAIT poll slices lock-free. A host
+        // that satisfies `PAUSE PLAYBACK` itself blocks inside its
+        // callback, so no wait is running to observe a pause then.
+        self.shared.is_paused.load(Ordering::SeqCst)
+    }
     fn pause_playback(&mut self) {
         let handled = self
             .inner
