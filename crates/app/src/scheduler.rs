@@ -1900,6 +1900,31 @@ pub fn task_name(m: &ScheduledMacro) -> String {
     format!("{file_name} - Macro")
 }
 
+/// The stored entry that registering `macro_file_path` would silently
+/// replace: OS task names (and the store upsert key) derive from the
+/// file's basename only ([`task_name`]), so a same-basename macro in
+/// another folder shares one task/plist/cron block — registering it
+/// overwrites the other file's schedule with no trace. Callers must
+/// confirm with the user before [`ScheduledMacros::register`] when
+/// this returns `Some`. Re-scheduling the same file (exact path
+/// match, like the dialog prefill) edits its own entry and is not a
+/// collision. With duplicate entries (hand-edited store) the last
+/// one is the effective registration, so it is the one returned.
+pub fn colliding_schedule_entry<'a>(
+    entries: &'a [ScheduledMacro],
+    macro_file_path: &str,
+) -> Option<&'a ScheduledMacro> {
+    let probe = ScheduledMacro {
+        file: macro_file_path.to_string(),
+        ..ScheduledMacro::default()
+    };
+    let name = task_name(&probe);
+    entries
+        .iter()
+        .rev()
+        .find(|e| e.file != macro_file_path && task_name(e) == name)
+}
+
 /// `Path.GetFileName` equivalent: substring after the last platform
 /// directory separator, or the whole string when there is none. Unix
 /// treats `\\` as a filename char; Windows accepts both separators.
@@ -5692,6 +5717,38 @@ mod tests {
         assert!(disk.contains(&pb), "{disk}");
         assert!(!disk.contains(&pa), "stale path must be gone: {disk}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Same-basename collision must be detectable BEFORE `register`
+    /// silently replaces the other folder's entry: the dialog asks
+    /// for confirmation naming the entry that would be lost. Editing
+    /// the same file's own schedule is not a collision, and neither
+    /// is a different basename.
+    #[test]
+    fn colliding_schedule_entry_detects_same_basename_other_folder() {
+        let entries = vec![
+            file_entry("/a/x.mcr", Frequency::Daily),
+            file_entry("/a/y.mcr", Frequency::Weekly),
+        ];
+        let hit = colliding_schedule_entry(&entries, "/b/x.mcr")
+            .expect("same basename in another folder must collide");
+        assert_eq!(hit.file, "/a/x.mcr");
+        assert!(
+            colliding_schedule_entry(&entries, "/a/x.mcr").is_none(),
+            "re-scheduling the same file edits its own entry"
+        );
+        assert!(colliding_schedule_entry(&entries, "/b/z.mcr").is_none());
+        assert!(colliding_schedule_entry(&[], "/b/x.mcr").is_none());
+        // Hand-edited duplicates: the last entry is the effective
+        // one (`apply_all` last-wins), so it is the one named.
+        let dup = vec![
+            file_entry("/a/x.mcr", Frequency::Daily),
+            file_entry("/c/x.mcr", Frequency::Weekly),
+        ];
+        assert_eq!(
+            colliding_schedule_entry(&dup, "/b/x.mcr").unwrap().file,
+            "/c/x.mcr"
+        );
     }
 
     /// F5 (macOS side — FIXED by b2q): both colliding files share the

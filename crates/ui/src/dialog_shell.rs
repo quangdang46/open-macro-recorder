@@ -2936,14 +2936,17 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
                         // modal count + hide BEFORE re-raising, or
                         // `modal_dialogs_open` latches and every later
                         // action/quit is refused.
-                        let created = std::panic::catch_unwind(
-                            std::panic::AssertUnwindSafe(|| {
-                                create_scheduled_task(
-                                    &spec,
-                                    form.get_macro_file_path().as_ref(),
-                                );
-                            }),
-                        );
+                        let created =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                create_scheduled_task(&spec, form.get_macro_file_path().as_ref())
+                            }));
+                        // `false` = the user declined replacing a
+                        // same-basename macro's schedule; keep the
+                        // dialog open so they can Cancel or adjust
+                        // instead of losing the form.
+                        if matches!(created, Ok(false)) {
+                            return;
+                        }
                         // Modal close BEFORE hide (`ShowDialog` owner
                         // re-enabled when the form closes).
                         modal_dialog_close(&ctx2);
@@ -5959,13 +5962,16 @@ fn scheduler_frequency(f: dialogs_misc::ScheduleFrequency) -> app::scheduler::Fr
 /// Create the scheduled task for `spec`: build the
 /// [`app::scheduler::ScheduledMacro`] entry (the `SchedulerDialog`
 /// OK-click mapping), then `register` it — upsert into `scheduled.json`
-/// by file path and apply the OS backend.
-fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &str) {
+/// by task name (the file's basename) and apply the OS backend.
+/// Returns `false` only when the user declines replacing a
+/// same-basename macro's schedule, so the caller keeps the dialog
+/// open; every other outcome closes it as before.
+fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &str) -> bool {
     use app::scheduler::{ApplyOutcome, ScheduledMacro, ScheduledMacros, SchedulerEnv};
 
     if let Err(e) = spec.validate(macro_file_path) {
         openrecorder_engine::err_line!("openrecorder: cannot schedule macro: {e:?}");
-        return;
+        return true;
     }
     let fr = spec.first_run;
     let entry = ScheduledMacro::at_first_run(
@@ -5991,9 +5997,27 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
                  No scheduled task was created and nothing was saved.",
             )
             .show();
-        return;
+        return true;
     };
     store.load();
+    // Task names derive from the file's basename only, so scheduling
+    // this macro would silently replace the schedule of a
+    // same-basename macro in another folder (one shared OS task).
+    // Confirm first, naming both files; declining registers nothing.
+    if let Some(other) = app::scheduler::colliding_schedule_entry(&store.all, &entry.file) {
+        let replace = confirm_yes_no_titled(
+            &format!(
+                "A schedule already exists for another macro with the same file name:\n\n{}\n\n\
+                 Only one schedule can exist per file name, so scheduling\n{}\n\
+                 will replace that schedule.\n\nReplace it?",
+                other.file, entry.file
+            ),
+            "Schedule",
+        );
+        if !replace {
+            return false;
+        }
+    }
     let store_path = store.store_path().display().to_string();
     let outcome = store.register(&entry, &SchedulerEnv::platform_default());
     // `save_error` is orthogonal to the apply outcome: the OS task may
@@ -6086,6 +6110,7 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
                 .show();
         }
     }
+    true
 }
 
 // ===========================================================================
