@@ -2735,9 +2735,14 @@ impl AppState {
     /// (leading edge only here — see the loop) and
     /// runs `CreateFromCommandString`: `null` (unknown command) skips the
     /// line, a parse exception aborts the whole paste via the outer
-    /// `catch`. Inserts after the first selected row (or appends),
-    /// replaces a multi-selection first, and logs `AddCommands` even for
-    /// an empty parse like the specified.
+    /// `catch`. Inserts after the first selected row (or appends) and
+    /// replaces a multi-selection first. Deliberate deviation: a paste
+    /// that parses to zero commands (plain text copied from another
+    /// app, whitespace only) is a no-op — the specified flow still ran
+    /// the multi-selection delete and the bulk-add tail, so pasting
+    /// non-macro text over a multi-selection deleted those rows and
+    /// inserted nothing (and marked the document dirty with an empty
+    /// undo entry even for a single/no selection).
     pub fn paste(&mut self) -> MenuOutcome {
         if self.pending_dialog_blocks() || self.transport_live {
             return MenuOutcome::Unhandled;
@@ -2806,6 +2811,12 @@ impl AppState {
             }
         }
 
+        if parsed.is_empty() {
+            // Nothing pasteable — keep the selection (in particular do
+            // not run the multi-selection replace delete below), the
+            // dirty flag, and the undo stack untouched.
+            return MenuOutcome::Handled;
+        }
         let sel = self.selection.clone();
         let mut at = sel.first().map(|&i| i + 1).unwrap_or(self.collection.len());
         let multi_sel = sel.len() > 1;
@@ -2815,8 +2826,7 @@ impl AppState {
         }
         let ins_at = at.min(self.collection.len());
         // `BulkAddCommands(list, num)` — fresh `ListViewItem`s
-        // (`IndentCount` 0) then `RedrawListViewIndent(num)`; runs even
-        // for an empty parse like the specified.
+        // (`IndentCount` 0) then `RedrawListViewIndent(num)`.
         indent_note_insert(&self.collection, ins_at, &parsed);
         self.collection
             .insert_range_at(ins_at, parsed.iter().cloned());
@@ -2830,8 +2840,7 @@ impl AppState {
         // is already gone).
         self.remap_after_insert(ins_at, parsed.len());
         // `BulkAddCommands(list, num)` -> `EnsureVisible(num)` when the
-        // insert point isn't the last row — fires even
-        // for an empty parse, like the unconditional C# call.
+        // insert point isn't the last row.
         if ins_at < self.collection.len().saturating_sub(1) {
             self.pending_ensure_visible = Some(ins_at);
         }
@@ -2938,8 +2947,9 @@ impl AppState {
     /// "Changes are not saved!" prompt — verbatim quirk).
     pub fn bulk_set_delays(&mut self, mode: DelayResetMode, value: i32) {
         // The apply callback bypasses menu dispatch (the prompt opened
-        // earlier) — same owner-disabled guard as `menu_action`.
-        if self.pending_dialog_blocks() {
+        // earlier) — same owner-disabled guards as `menu_action`,
+        // including transport started while the prompt was up.
+        if self.pending_dialog_blocks() || self.transport_live {
             return;
         }
         let sel = self.selection.clone();
@@ -2966,8 +2976,8 @@ impl AppState {
     /// are skipped inside `shift_coordinates`). Same C# quirk as
     /// [`Self::bulk_set_delays`]: no `WasChanged`, selection retained.
     pub fn bulk_shift_coords(&mut self, is_x: bool, delta: i32) {
-        // Same owner-disabled guard as `bulk_set_delays`.
-        if self.pending_dialog_blocks() {
+        // Same owner-disabled guards as `bulk_set_delays`.
+        if self.pending_dialog_blocks() || self.transport_live {
             return;
         }
         let sel = self.selection.clone();
@@ -5499,6 +5509,36 @@ mod tests {
     }
 
     #[test]
+    fn paste_of_non_macro_text_keeps_multi_selection() {
+        // Clipboard text with no parseable command lines (plain text
+        // copied from another app) must be a no-op: the multi-selection
+        // replace path used to delete the selected rows and insert
+        // nothing, and even a single/no selection paste marked the
+        // document dirty and logged an empty undo entry.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[0, 2]);
+        let dirty_before = state.dirty();
+        state.set_clipboard_text("hello\nworld\r\n");
+        state.paste();
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 1\nDELAY : 2\nDELAY : 3\n"
+        );
+        assert_eq!(state.selection(), &[0, 2]);
+        assert_eq!(state.dirty(), dirty_before);
+        assert!(!state.undo_engine().undo_enabled());
+
+        // Whitespace-only clipboard into an empty macro: still a
+        // no-op, no dirty flag, no undo entry.
+        let mut empty = AppState::new();
+        empty.set_clipboard_text("  \r\n\t\n");
+        empty.paste();
+        assert!(names(&empty).is_empty());
+        assert!(!empty.dirty());
+        assert!(!empty.undo_engine().undo_enabled());
+    }
+
+    #[test]
     fn paste_tolerates_leading_bom_and_trailing_nuls() {
         // The read-back verify counts a BOM-prefixed / NUL-terminated
         // clipboard as landed (see `clipboard_copy_landed`), so paste
@@ -7785,6 +7825,14 @@ mod tests {
         assert!(matches!(state.edit_command(0), MenuOutcome::Unhandled));
         state.reorder_drag(2, true);
         assert_eq!(names(&state), vec!["DELAY", "DELAY", "DELAY"]);
+        // Bulk-edit apply callbacks (prompt opened before transport
+        // started) must not mutate rows mid-playback either.
+        state.bulk_set_delays(DelayResetMode::All, 99);
+        state.bulk_shift_coords(true, 7);
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 1\nDELAY : 2\nDELAY : 3\n"
+        );
         // begin_record can't even raise the overwrite confirm.
         assert!(matches!(
             state.begin_record(RecordMergeMode::Replace),
