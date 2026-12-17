@@ -10,6 +10,9 @@ use crate::command::{CommandContext, CommandKind, MacroCommand};
 /// like the EXIT LOOP scan. `None` for an unterminated REPEAT, whose body
 /// runs to the end of the list.
 pub(crate) fn matching_endrepeat(ctx: &CommandContext, repeat_index: usize) -> Option<usize> {
+    if let Some(end) = ctx.structure.and_then(|s| s.repeat_end(repeat_index)) {
+        return end;
+    }
     let mut depth = 0usize;
     for i in (repeat_index + 1)..ctx.commands.len() {
         match ctx.command_kind(i) {
@@ -44,6 +47,18 @@ fn repeaters_matched_before(
     ctx: &CommandContext,
     end_exclusive: usize,
 ) -> std::collections::HashSet<usize> {
+    if let Some(structure) = ctx.structure {
+        // One lookup per active repeater instead of probing every
+        // command between the outermost REPEAT and the target.
+        return ctx
+            .repeaters
+            .iter()
+            .filter_map(|r| match structure.repeat_end(r.command_index) {
+                Some(Some(end)) if end < end_exclusive => Some(r.command_index),
+                _ => None,
+            })
+            .collect();
+    }
     let wanted: std::collections::HashSet<usize> =
         ctx.repeaters.iter().map(|r| r.command_index).collect();
     let mut matched = std::collections::HashSet::new();
@@ -90,6 +105,24 @@ fn pop_repeaters_crossed_by_skip(ctx: &mut CommandContext, target: usize) {
     if ctx.repeaters.is_empty() {
         return;
     }
+    // Properly nested stack: matching ENDREPEATs do not increase
+    // toward the top, so crossed entries form a suffix and each is
+    // popped once over the whole playback — amortised O(1) per
+    // skip instead of rescanning every active repeater (quadratic
+    // across the ELSE/ENDIF skips of deeply nested structure).
+    if let (Some(structure), Some(top)) = (ctx.structure, ctx.repeaters.last()) {
+        if top.nested_prefix {
+            while let Some(top) = ctx.repeaters.last() {
+                match structure.repeat_end(top.command_index) {
+                    Some(Some(end)) if end <= target => {
+                        ctx.repeaters.pop();
+                    }
+                    _ => break,
+                }
+            }
+            return;
+        }
+    }
     let crossed = repeaters_matched_before(ctx, target.saturating_add(1));
     if !crossed.is_empty() {
         ctx.repeaters
@@ -100,6 +133,12 @@ fn pop_repeaters_crossed_by_skip(ctx: &mut CommandContext, target: usize) {
 /// `ElseCommand.SkipToENDIF`: scan forward counting nested IFs; the ENDIF
 /// at depth 0 terminates the skip (its index is the jump target).
 pub(crate) fn skip_to_endif(ctx: &mut CommandContext) -> usize {
+    if ctx.own_kind == CommandKind::Else {
+        if let Some(target) = ctx.structure.and_then(|s| s.skip_target(ctx.index)) {
+            pop_repeaters_crossed_by_skip(ctx, target);
+            return target;
+        }
+    }
     let mut depth = 0usize;
     let mut i = ctx.index;
     while i < ctx.commands.len().saturating_sub(1) {
@@ -123,6 +162,12 @@ pub(crate) fn skip_to_endif(ctx: &mut CommandContext) -> usize {
 /// the first depth-0 ELSE or ENDIF. Nested ELSEs are ignored; only ENDIF
 /// decrements the depth.
 pub(crate) fn skip_to_else_or_endif(ctx: &mut CommandContext) -> usize {
+    if ctx.own_kind == CommandKind::If {
+        if let Some(target) = ctx.structure.and_then(|s| s.skip_target(ctx.index)) {
+            pop_repeaters_crossed_by_skip(ctx, target);
+            return target;
+        }
+    }
     let mut depth = 0usize;
     let mut i = ctx.index;
     while i < ctx.commands.len().saturating_sub(1) {
@@ -277,9 +322,26 @@ impl MacroCommand for GotoCommand {
             // depth-counted scan per popped loop, which was quadratic
             // in the nesting depth inside this single call — stop,
             // checked between commands, could not interrupt it.
-            let matched_before = repeaters_matched_before(ctx, command_index);
+            // With the precomputed index each checked entry is one
+            // lookup; without it, one stack scan decides them all.
+            // Either way only entries from the top down to the first
+            // containing loop are examined.
+            let matched_before = match ctx.structure {
+                Some(_) => std::collections::HashSet::new(),
+                None => repeaters_matched_before(ctx, command_index),
+            };
+            let structure = ctx.structure;
             let leaves = |repeat_index: usize| {
-                command_index < repeat_index || matched_before.contains(&repeat_index)
+                if command_index < repeat_index {
+                    return true;
+                }
+                match structure {
+                    Some(structure) => matches!(
+                        structure.repeat_end(repeat_index),
+                        Some(Some(end)) if end < command_index
+                    ),
+                    None => matched_before.contains(&repeat_index),
+                }
             };
             // Pop innermost-first until a loop containing the target:
             // popping a loop also removes every sibling entry pushed
@@ -453,9 +515,15 @@ impl MacroCommand for EndRepeatCommand {
             Some(end) if end < ctx.index => {
                 // The innermost loop's ENDREPEAT is already behind
                 // us (crossing structure left the entry stale):
-                // drop it instead of iterating a dead loop.
-                let stale = ctx.repeaters[pos].command_index;
-                ctx.repeaters.retain(|r| r.command_index != stale);
+                // drop it instead of iterating a dead loop. A
+                // properly nested stack has no same-REPEAT sibling
+                // below, so popping the top is the whole removal.
+                if ctx.repeaters[pos].nested_prefix {
+                    ctx.repeaters.pop();
+                } else {
+                    let stale = ctx.repeaters[pos].command_index;
+                    ctx.repeaters.retain(|r| r.command_index != stale);
+                }
                 return None;
             }
             _ => return None,
@@ -469,9 +537,14 @@ impl MacroCommand for EndRepeatCommand {
         // RepeatCommand object — every live stack entry for the same
         // REPEAT observes it (a GOTO-re-entered REPEAT has multiple
         // entries for one command). Propagate to same-command siblings.
-        for r in ctx.repeaters.iter_mut() {
-            if r.command_index == command_index {
-                r.iteration = iteration;
+        // A properly nested stack holds each REPEAT once, so there
+        // is no sibling to propagate to — scanning the whole stack
+        // per ENDREPEAT is quadratic in the nesting depth.
+        if !ctx.repeaters[pos].nested_prefix {
+            for r in ctx.repeaters.iter_mut() {
+                if r.command_index == command_index {
+                    r.iteration = iteration;
+                }
             }
         }
         if jump {
@@ -660,6 +733,7 @@ mod tests {
             own_kind,
             own_mouse_event_code,
             compiled_runner: false,
+            structure: None,
         }
     }
 
@@ -1276,11 +1350,13 @@ mod tests {
                 command_index: 0,
                 repeat_count: 3,
                 iteration: 0,
+                nested_prefix: false,
             },
             RepeatState {
                 command_index: 0,
                 repeat_count: 3,
                 iteration: 0,
+                nested_prefix: false,
             },
         ];
         let host = MockHost;
@@ -1324,11 +1400,13 @@ mod tests {
                 command_index: 0,
                 repeat_count: 3,
                 iteration: 4,
+                nested_prefix: false,
             },
             RepeatState {
                 command_index: 0,
                 repeat_count: 3,
                 iteration: 4,
+                nested_prefix: false,
             },
         ];
         let host = MockHost;
@@ -1372,11 +1450,13 @@ mod tests {
                 command_index: 1,
                 repeat_count: 3,
                 iteration: 4,
+                nested_prefix: false,
             },
             RepeatState {
                 command_index: 1,
                 repeat_count: 3,
                 iteration: 4,
+                nested_prefix: false,
             },
         ];
         let host = MockHost;
@@ -1533,5 +1613,154 @@ mod tests {
             text: "a : b".into(),
         };
         assert_eq!(c.to_line(), "COMMENT : a : b");
+    }
+
+    #[test]
+    fn structure_index_matches_depth_counted_scans_on_malformed_structure() {
+        // The precomputed index must reproduce the original scans
+        // exactly on arbitrary (including malformed/crossing)
+        // structure, or playback semantics would drift.
+        use crate::command::StructureIndex;
+        let host = MockHost;
+        let settings = Settings::default();
+        let labels = HashMap::new();
+        let kinds_pool = [
+            CommandKind::Repeat,
+            CommandKind::EndRepeat,
+            CommandKind::If,
+            CommandKind::Else,
+            CommandKind::EndIf,
+            CommandKind::Other,
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _case in 0..300 {
+            let len = (next() % 24) as usize;
+            let kinds: Vec<CommandKind> = (0..len)
+                .map(|_| kinds_pool[(next() % kinds_pool.len() as u64) as usize])
+                .collect();
+            let commands: Vec<SharedCommand> = kinds.iter().map(|&k| cmd(k)).collect();
+            let index = StructureIndex::from_kinds(kinds.clone());
+            for i in 0..len {
+                let mut repeaters = Vec::new();
+                let mut playback = MockPlayback {
+                    stopped: AtomicBool::new(false),
+                    paused: AtomicBool::new(false),
+                };
+                let mut cx = ctx(i, &commands, &labels, &mut repeaters, &host, &mut playback, &settings);
+                match kinds[i] {
+                    CommandKind::Repeat => assert_eq!(
+                        index.repeat_end(i),
+                        Some(matching_endrepeat(&cx, i)),
+                        "repeat_end at {i} in {kinds:?}"
+                    ),
+                    CommandKind::Else => assert_eq!(
+                        index.skip_target(i),
+                        Some(skip_to_endif(&mut cx)),
+                        "else skip at {i} in {kinds:?}"
+                    ),
+                    CommandKind::If => assert_eq!(
+                        index.skip_target(i),
+                        Some(skip_to_else_or_endif(&mut cx)),
+                        "if skip at {i} in {kinds:?}"
+                    ),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deeply_nested_endrepeat_and_else_probe_linearly_with_index() {
+        // Regression: playback through extreme nesting was
+        // quadratic across commands — every ENDREPEAT rescanned
+        // its body for its matching REPEAT and every ELSE rescanned
+        // to its ENDIF. With the precomputed index both are O(1)
+        // probes per command.
+        use crate::command::StructureIndex;
+        const DEPTH: usize = 512;
+        let host = MockHost;
+        let settings = Settings::default();
+        let labels = HashMap::new();
+
+        // REPEAT xDEPTH, ENDREPEAT xDEPTH, count 1 each: executing
+        // every ENDREPEAT pops one repeater, probing O(DEPTH) total.
+        let probes = Arc::new(AtomicUsize::new(0));
+        let mut commands: Vec<SharedCommand> = (0..DEPTH)
+            .map(|_| counting_cmd(CommandKind::Repeat, &probes))
+            .collect();
+        commands.extend((0..DEPTH).map(|_| counting_cmd(CommandKind::EndRepeat, &probes)));
+        let index = StructureIndex::build(&commands);
+        let mut repeaters: Vec<RepeatState> = (0..DEPTH)
+            .map(|i| RepeatState {
+                nested_prefix: true,
+                ..RepeatState::new(i, 1)
+            })
+            .collect();
+        probes.store(0, Ordering::Relaxed);
+        for k in 0..DEPTH {
+            let mut playback = MockPlayback {
+                stopped: AtomicBool::new(false),
+                paused: AtomicBool::new(false),
+            };
+            let mut cx = ctx(
+                DEPTH + k,
+                &commands,
+                &labels,
+                &mut repeaters,
+                &host,
+                &mut playback,
+                &settings,
+            );
+            cx.structure = Some(&index);
+            assert_eq!(EndRepeatCommand.process(&mut cx), None);
+        }
+        assert!(repeaters.is_empty());
+        assert!(
+            probes.load(Ordering::Relaxed) <= 2 * DEPTH,
+            "endrepeat probes {} for depth {DEPTH}",
+            probes.load(Ordering::Relaxed)
+        );
+
+        // (IF ELSE) xDEPTH, ENDIF xDEPTH: the ELSE at depth k
+        // scans over every inner IF/ENDIF pair to its own ENDIF —
+        // quadratic across commands without the index.
+        let probes = Arc::new(AtomicUsize::new(0));
+        let mut commands: Vec<SharedCommand> = Vec::new();
+        for _ in 0..DEPTH {
+            commands.push(counting_cmd(CommandKind::If, &probes));
+            commands.push(counting_cmd(CommandKind::Else, &probes));
+        }
+        commands.extend((0..DEPTH).map(|_| counting_cmd(CommandKind::EndIf, &probes)));
+        let index = StructureIndex::build(&commands);
+        let mut repeaters: Vec<RepeatState> = Vec::new();
+        probes.store(0, Ordering::Relaxed);
+        for k in 0..DEPTH {
+            let mut playback = MockPlayback {
+                stopped: AtomicBool::new(false),
+                paused: AtomicBool::new(false),
+            };
+            let mut cx = ctx(
+                2 * k + 1,
+                &commands,
+                &labels,
+                &mut repeaters,
+                &host,
+                &mut playback,
+                &settings,
+            );
+            cx.structure = Some(&index);
+            assert_eq!(ElseCommand.process(&mut cx), Some(3 * DEPTH - 1 - k));
+        }
+        assert!(
+            probes.load(Ordering::Relaxed) <= 2 * DEPTH,
+            "else probes {} for depth {DEPTH}",
+            probes.load(Ordering::Relaxed)
+        );
     }
 }

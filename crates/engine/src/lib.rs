@@ -46,7 +46,7 @@ pub use collection::{
 pub use command::{
     escape_text, hotkey_string, is_integer, is_numeric, like, parse_integer, parse_numeric,
     parse_unsigned_integer, pause_execution, unescape_text, CommandContext, CommandKind, ItemColor,
-    MacroCommand, RepeatState, SharedCommand,
+    MacroCommand, RepeatState, SharedCommand, StructureIndex,
 };
 pub use host::{InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24};
 pub use license::{

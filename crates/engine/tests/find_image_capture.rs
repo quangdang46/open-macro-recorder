@@ -125,6 +125,7 @@ fn find_image_offscreen_region_still_parks_and_captures() {
         own_kind: CommandKind::FindImage,
         own_mouse_event_code: None,
         compiled_runner: false,
+        structure: None,
     };
     assert_eq!(cmd.process(&mut ctx), None);
 
@@ -162,6 +163,7 @@ fn find_image_offscreen_region_cursor_outside_still_captures() {
         own_kind: CommandKind::FindImage,
         own_mouse_event_code: None,
         compiled_runner: false,
+        structure: None,
     };
     assert_eq!(cmd.process(&mut ctx), None);
 
@@ -199,6 +201,7 @@ fn find_image_foreground_only_without_window_skips_capture() {
         own_kind: CommandKind::FindImage,
         own_mouse_event_code: None,
         compiled_runner: false,
+        structure: None,
     };
     assert_eq!(cmd.process(&mut ctx), None);
 

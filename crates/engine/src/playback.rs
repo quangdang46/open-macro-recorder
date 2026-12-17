@@ -70,6 +70,7 @@ use std::time::Duration;
 use crate::collection::MacroCommandsCollection;
 use crate::command::{
     hotkey_string, pause_execution, CommandContext, CommandKind, RepeatState, SharedCommand,
+    StructureIndex,
 };
 use crate::commands::flow::{skip_to_else_or_endif, skip_to_endif};
 use crate::host::{PlatformHost, PlaybackHost};
@@ -149,6 +150,10 @@ pub enum PlaybackEvent {
 #[derive(Clone)]
 struct LoadedCommands {
     commands: Vec<SharedCommand>,
+    /// REPEAT/IF matching for `commands`, built once at load so
+    /// structural commands do not rescan nested bodies per command
+    /// (quadratic in nesting depth across a playback).
+    structure: Arc<StructureIndex>,
     label_commands: HashMap<String, usize>,
     imported_commands_counter: usize,
 }
@@ -2075,6 +2080,7 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
                             own_kind,
                             own_mouse_event_code,
                             compiled_runner: this.compiled_runner.load(Ordering::Relaxed),
+                            structure: Some(&loaded.structure),
                         };
                         match catch_unwind(AssertUnwindSafe(|| cmd.process(&mut ctx))) {
                             Ok(jump) => Ok(jump),
@@ -2343,8 +2349,11 @@ impl PlaybackEngine {
     /// `MacroCommandsCollection`: snapshots the command list, the LABEL map
     /// and `ImportedCommandsCounter` (used for `last_cmd_played`).
     pub fn load_collection(&self, collection: &MacroCommandsCollection) {
+        let commands = collection.commands().to_vec();
+        let structure = Arc::new(StructureIndex::build(&commands));
         *self.shared.loaded_lock() = Some(LoadedCommands {
-            commands: collection.commands().to_vec(),
+            commands,
+            structure,
             label_commands: collection.label_commands().clone(),
             imported_commands_counter: collection.imported_commands_counter(),
         });
@@ -2368,8 +2377,10 @@ impl PlaybackEngine {
                 label_commands.entry(name).or_insert(index);
             }
         }
+        let structure = Arc::new(StructureIndex::build(&commands));
         *self.shared.loaded_lock() = Some(LoadedCommands {
             commands,
+            structure,
             label_commands,
             imported_commands_counter: 0,
         });

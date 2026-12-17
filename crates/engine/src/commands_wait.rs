@@ -104,16 +104,51 @@ impl MacroCommand for RepeatCommand {
         // start at 0. `EndRepeatCommand`/`GotoCommand`/`ExitLoopCommand`
         // propagate mutations back to same-`command_index` siblings to
         // emulate the sharing.
-        let sibling_iteration = ctx
+        // A properly nested stack is sorted by `command_index`, so
+        // the sibling lookup is a binary search; scanning the whole
+        // stack per REPEAT entry is quadratic in the nesting depth.
+        // Any other stack shape keeps the linear search.
+        let nested_stack = ctx
             .repeaters
-            .iter()
-            .find(|r| r.command_index == ctx.index)
-            .map(|r| r.iteration);
+            .last()
+            .map(|top| top.nested_prefix)
+            .unwrap_or(true);
+        let sibling_iteration = if nested_stack {
+            ctx.repeaters
+                .binary_search_by_key(&ctx.index, |r| r.command_index)
+                .ok()
+                .map(|pos| ctx.repeaters[pos].iteration)
+        } else {
+            ctx.repeaters
+                .iter()
+                .find(|r| r.command_index == ctx.index)
+                .map(|r| r.iteration)
+        };
         let iteration = sibling_iteration.unwrap_or(0);
+        // The pushed entry keeps the stack properly nested only
+        // when it sits strictly inside the current top loop (or the
+        // stack is empty) — verified against the precomputed
+        // matching ENDREPEATs. Without an index, or on any crossing
+        // shape, the flag stays off and consumers use general scans.
+        let nested_prefix = match (ctx.structure, ctx.repeaters.last()) {
+            (Some(_), None) => true,
+            (Some(structure), Some(top)) if top.nested_prefix && top.command_index < ctx.index => {
+                match (
+                    structure.repeat_end(top.command_index),
+                    structure.repeat_end(ctx.index),
+                ) {
+                    (Some(None), Some(_)) => true,
+                    (Some(Some(top_end)), Some(Some(end))) => end < top_end,
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
         ctx.repeaters.push(RepeatState {
             command_index: ctx.index,
             repeat_count: self.repeat_count,
             iteration,
+            nested_prefix,
         });
         // Resolved once per REPEAT execution — mirrors the specified assigning
         // RepeatCount inside ProcessCommand.
@@ -1012,6 +1047,7 @@ mod tests {
                 own_kind,
                 own_mouse_event_code,
                 compiled_runner: false,
+                structure: None,
             }
         }
     }
@@ -1042,6 +1078,7 @@ mod tests {
             command_index: 2,
             repeat_count: 3,
             iteration: 5,
+            nested_prefix: false,
         });
         let mut cmd = RepeatCommand::new();
         cmd.repeat_count = 7;
@@ -1053,6 +1090,52 @@ mod tests {
         assert_eq!(f.repeaters[1].iteration, 5);
         assert_eq!(f.repeaters[0].repeat_count, 7);
         assert_eq!(f.repeaters[1].repeat_count, 7);
+    }
+
+    #[test]
+    fn repeat_push_marks_properly_nested_stack_only_when_contained() {
+        // The nested-prefix flag gates the O(log n)/O(1) repeater
+        // fast paths, so it must be set exactly when the new loop
+        // is contained in the current top loop.
+        use crate::command::StructureIndex;
+        use crate::commands::flow::EndRepeatCommand;
+        let host = MockHost::new();
+        let settings = Settings::default();
+        let labels = HashMap::new();
+        // REPEAT REPEAT ENDREPEAT ENDREPEAT REPEAT ENDREPEAT:
+        // pushes at 0 then 1 are nested; a later push at 4 while
+        // both are live crosses the top loop and clears the flag.
+        let commands: Vec<SharedCommand> = vec![
+            Arc::new(Mutex::new(RepeatCommand::new())),
+            Arc::new(Mutex::new(RepeatCommand::new())),
+            Arc::new(Mutex::new(EndRepeatCommand)),
+            Arc::new(Mutex::new(EndRepeatCommand)),
+            Arc::new(Mutex::new(RepeatCommand::new())),
+            Arc::new(Mutex::new(EndRepeatCommand)),
+        ];
+        let structure = StructureIndex::build(&commands);
+        let mut repeaters: Vec<RepeatState> = Vec::new();
+        let mut playback = MockPlayback::new();
+        for index in [0usize, 1, 4] {
+            let mut cmd = RepeatCommand::new();
+            cmd.repeat_count = 2;
+            let mut cx = CommandContext {
+                index,
+                commands: &commands,
+                label_commands: &labels,
+                repeaters: &mut repeaters,
+                host: &host,
+                playback: &mut playback,
+                settings: &settings,
+                own_kind: CommandKind::Repeat,
+                own_mouse_event_code: None,
+                compiled_runner: false,
+                structure: Some(&structure),
+            };
+            assert!(cmd.process(&mut cx).is_none());
+        }
+        let flags: Vec<bool> = repeaters.iter().map(|r| r.nested_prefix).collect();
+        assert_eq!(flags, vec![true, true, false]);
     }
 
     #[test]
