@@ -191,6 +191,17 @@ struct GhostHotkey {
     /// that never re-registers (the specification field order;
     /// the specification `KeyCode` setter vs `Modifiers` auto-property).
     armed: Option<(i32, i32)>,
+    /// `armed` chord temporarily yielded to playback: a ghost whose
+    /// chord equals the abort/pause chord is unregistered for the
+    /// run (ghosts survive `UnregisterAllHotkeys`, so without this
+    /// the engine's abort/pause registration fails on the taken
+    /// chord and the ghost press queues a replay instead of
+    /// aborting/pausing) and re-registered by `playback_finished`.
+    /// While suspended the OS registration on `armed` — if any —
+    /// belongs to the engine, so teardown paths must not unregister
+    /// it. `armed` stays `Some` so `chord_held` keeps other entries
+    /// from stealing the chord mid-run.
+    suspended: bool,
 }
 
 impl Inner {
@@ -328,6 +339,9 @@ impl PlaybackHost for LauncherPlaybackHost {
     /// spawn a second mouse-poll generation.
     fn resume_play_wait_for_user(&mut self) {
         if let Some(inner) = self.inner() {
+            // Settings may have moved abort/pause onto an armed
+            // ghost chord while WAIT FOR USER owned the chords.
+            inner.suspend_ghosts_on_playback_chords();
             inner.engine.register_playback_hotkeys();
             self.push(UiRequest::PlaybackWaitUser { waiting: false });
         }
@@ -599,6 +613,20 @@ impl LauncherRuntime {
                 .unregister_hotkey(entry.vk, HotkeyModifiers(entry.modifier));
         } else if entry.registered || ghost_row.is_some() {
             let armed = entry.registered.then(|| (entry.vk, entry.modifier));
+            // Deleted mid-playback while armed on the abort/pause
+            // chord (only reachable if it grabbed the chord in a
+            // window where the engine had it unregistered): yield it
+            // like `suspend_ghosts_on_playback_chords` so the
+            // engine's re-arm is not shadowed.
+            let suspended = armed.is_some_and(|(vk, mods)| {
+                self.inner.playing.load(Ordering::SeqCst)
+                    && self.inner.playback_chord_collides(vk, mods)
+            });
+            if suspended {
+                if let Some((vk, mods)) = armed {
+                    self.inner.host.unregister_hotkey(vk, HotkeyModifiers(mods));
+                }
+            }
             self.inner
                 .ghosts
                 .lock()
@@ -607,6 +635,7 @@ impl LauncherRuntime {
                     ghost_row,
                     entry: entry.clone(),
                     armed,
+                    suspended,
                 });
         }
         self.remap_playing_indices(index, ghost_row);
@@ -879,6 +908,11 @@ impl LauncherRuntime {
                 self.inner.last_replay_index.load(Ordering::SeqCst),
                 Ordering::SeqCst,
             );
+            // Play-again re-registers abort/pause inside
+            // `Shared::start` while launcher hotkeys are armed
+            // again — a ghost on either chord must yield like at
+            // `replay` start, or abort/pause dies for the restart.
+            self.inner.suspend_ghosts_on_playback_chords();
         }
         // `pause_resume` -> `Shared::start` can panic; the pre-armed
         // flags must not latch — unlatch like `replay`'s panic arm.
@@ -897,6 +931,9 @@ impl LauncherRuntime {
             // cleared the flags, which is the same end state.
             self.inner.playing.store(false, Ordering::SeqCst);
             self.inner.playing_index.store(-1, Ordering::SeqCst);
+            // No run started, so no `playback_finished` will restore
+            // chords suspended above (a no-op if it already did).
+            self.inner.rearm_hotkeys();
         }
     }
 
@@ -966,6 +1003,9 @@ impl LauncherRuntime {
         // settings, so skip while it is up.
         let engine = &self.inner.engine;
         if self.is_playing() && !engine.is_stopped() && !engine.waiting_for_user() {
+            // The NEW abort/pause chord may land on an armed ghost
+            // chord — yield it first or the re-arm fails silently.
+            self.inner.suspend_ghosts_on_playback_chords();
             engine.register_playback_hotkeys();
             // A finish landing around the re-arm either unregisters
             // the tracked (new) chords in `playback_finished` or
@@ -973,6 +1013,7 @@ impl LauncherRuntime {
             // the latter so no chord stays armed on an idle engine.
             if !self.is_playing() || engine.is_stopped() {
                 engine.unregister_playback_hotkeys();
+                self.inner.rearm_hotkeys();
             }
         }
     }
@@ -1154,6 +1195,118 @@ impl Inner {
             .any(|g| g.entry.enabled && g.armed == Some((vk, mods)))
     }
 
+    /// Whether `vk`/`mods` is the engine's current abort or pause
+    /// chord (exact match; alias-VK/subset-matching collisions are
+    /// the documented platform residuals). Unbound chords (vk <= 0)
+    /// never collide.
+    fn playback_chord_collides(&self, vk: i32, mods: i32) -> bool {
+        if vk <= 0 {
+            return false;
+        }
+        let s = self.engine.settings();
+        (vk == s.abort_play_key && mods == s.abort_play_key_mod.0)
+            || (vk == s.pause_play_key && mods == s.pause_play_key_mod.0)
+    }
+
+    /// Yield every armed ghost chord that collides with the
+    /// abort/pause chords to the engine for the current run — see
+    /// [`GhostHotkey::suspended`]. Armed LIVE entries on those
+    /// chords yield too (Play-again restarts with launcher hotkeys
+    /// re-armed, and a mid-run Settings edit can move abort/pause
+    /// onto a live chord armed during playback): their
+    /// `registered` flag clears and `playback_finished`'s
+    /// `register_all` re-arms them. Call before any engine
+    /// (re-)registration of the playback chords (replay start,
+    /// Play-again, mid-run Settings re-arm, WAIT FOR USER resume).
+    /// Idempotent.
+    fn suspend_ghosts_on_playback_chords(&self) {
+        let mut chords: Vec<(i32, i32)> = {
+            let mut store = self.store_lock();
+            let mut out = Vec::new();
+            for e in store.entries.iter_mut() {
+                if e.registered && self.playback_chord_collides(e.vk, e.modifier) {
+                    e.registered = false;
+                    out.push((e.vk, e.modifier));
+                }
+            }
+            out
+        };
+        chords.extend({
+            let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for g in ghosts.iter_mut() {
+                if g.suspended || !g.entry.enabled {
+                    continue;
+                }
+                if let Some((vk, mods)) = g.armed {
+                    if self.playback_chord_collides(vk, mods) {
+                        g.suspended = true;
+                        out.push((vk, mods));
+                    }
+                }
+            }
+            out
+        });
+        for (vk, mods) in chords {
+            self.host.unregister_hotkey(vk, HotkeyModifiers(mods));
+        }
+    }
+
+    /// Re-register ghosts suspended by
+    /// [`Self::suspend_ghosts_on_playback_chords`] — the
+    /// `playback_finished` half of the yield, run after the engine
+    /// unregisters its abort/pause chords and before `register_all`
+    /// so a ghost keeps the priority over a live duplicate it held
+    /// before the run. A chord taken meanwhile (foreign app, live
+    /// entry) leaves the ghost unarmed, like a failed `Register`.
+    fn restore_suspended_ghosts(&self) {
+        loop {
+            let next = {
+                let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(pos) = ghosts.iter().position(|g| g.suspended) else {
+                    return;
+                };
+                let g = &mut ghosts[pos];
+                g.suspended = false;
+                // Take `armed` so `chord_held` below does not count
+                // this ghost as its own holder.
+                (pos, g.ghost_row, g.entry.enabled, g.armed.take())
+            };
+            let (pos, ghost_row, enabled, armed) = next;
+            let Some((vk, mods)) = armed else {
+                continue;
+            };
+            if !enabled || self.chord_held(vk, mods) {
+                continue;
+            }
+            let weak = self.weak();
+            let ok = self.host.try_register_hotkey(
+                vk,
+                HotkeyModifiers(mods),
+                Box::new(move || {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.hotkey_pressed(vk, mods);
+                    }
+                }),
+            );
+            if ok {
+                if let Some(g) = self
+                    .ghosts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(pos)
+                {
+                    // Only reclaim the slot if it is still the same
+                    // ghost and nothing re-armed or re-suspended it
+                    // while the OS call ran.
+                    if g.ghost_row == ghost_row && g.armed.is_none() && !g.suspended {
+                        g.armed = Some((vk, mods));
+                    }
+                }
+            }
+        }
+    }
+
     /// `Hotkey.Register` for the entry at `index` — skips empty chords,
     /// disabled entries and entries already registered; a chord held by
     /// another entry fails silently like C#'s `GetCanRegister` probe
@@ -1180,6 +1333,15 @@ impl Inner {
         // garbage modifier simply never matches a real chord.
         let (vk, mods) = (entry.vk, entry.modifier);
         if self.chord_held(vk, mods) {
+            return;
+        }
+        // A live entry armed mid-playback (checkbox, add, edit-dialog
+        // `RegisterAllHotkeys`) must not take the abort/pause chord:
+        // it would fail against the engine's registration anyway, or
+        // steal the chord in a window where the engine has it
+        // unregistered (WAIT FOR USER) and shadow the re-arm.
+        // `playback_finished`'s `register_all` arms it after the run.
+        if self.playing.load(Ordering::SeqCst) && self.playback_chord_collides(vk, mods) {
             return;
         }
         let weak = self.weak();
@@ -1290,7 +1452,12 @@ impl Inner {
     /// `catch_unwind`; a second panic must not propagate into the
     /// hotkey/UI thread swallow and latch state.
     fn rearm_hotkeys(&self) {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.register_all()));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // A run that never started / died in setup must not
+            // leave ghosts suspended behind a dead abort chord.
+            self.restore_suspended_ghosts();
+            self.register_all();
+        }));
     }
 
     /// `MacroHotkey.IsEnabled` setter on an orphan (ghost) entry — the
@@ -1319,7 +1486,7 @@ impl Inner {
     /// as a guard, so a disabled ghost can never replay even if a
     /// stale callback fires.
     fn set_ghost_enabled(&self, ghost_row: usize, enabled: bool) {
-        let (vk, mods, armed) = {
+        let (vk, mods, armed, suspended) = {
             let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
             let Some(g) = ghosts.iter_mut().find(|g| g.ghost_row == Some(ghost_row)) else {
                 return;
@@ -1336,7 +1503,7 @@ impl Inner {
             // identical to what the bin's ghost row shows.
             let vk = g.entry.vk;
             let mods = g.entry.modifier;
-            (vk, mods, g.armed.take())
+            (vk, mods, g.armed.take(), std::mem::take(&mut g.suspended))
         };
         if !enabled {
             // `UnregisterHotkey` frees the ARMED chord (`_id`-keyed in
@@ -1344,8 +1511,10 @@ impl Inner {
             // quirky edit) — and only when no OTHER holder keeps it
             // (defensive — `chord_held` should already guarantee
             // uniqueness, but a shared chord must not be killed for
-            // the other owner).
-            if let Some((avk, amods)) = armed {
+            // the other owner). A suspended ghost's chord is yielded
+            // to the engine — the OS registration is the engine's
+            // abort/pause, not the ghost's, so leave it alone.
+            if let Some((avk, amods)) = armed.filter(|_| !suspended) {
                 if !self.chord_held(avk, amods) {
                     // `armed` was already taken above; a panic here
                     // would drop the record while the OS registration
@@ -1375,6 +1544,23 @@ impl Inner {
         // which also heals the edit-time modifier skew. `try_register_hotkey`
         // re-checks at the OS level.
         if vk == 0 || self.chord_held(vk, mods) {
+            return;
+        }
+        // Enabled mid-playback on the abort/pause chord: don't arm
+        // against (or steal from) the engine — park as suspended
+        // and let `playback_finished` register it, so the checked
+        // box is not silently dead after the run.
+        if self.playing.load(Ordering::SeqCst) && self.playback_chord_collides(vk, mods) {
+            if let Some(g) = self
+                .ghosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter_mut()
+                .find(|g| g.ghost_row == Some(ghost_row))
+            {
+                g.armed = Some((vk, mods));
+                g.suspended = true;
+            }
             return;
         }
         let weak = self.weak();
@@ -1429,13 +1615,14 @@ impl Inner {
     /// sync with the bin's ghost row — is therefore the modifier set
     /// the re-registration uses.
     fn ghost_update(&self, ghost_row: usize, entry: &crate::launcher::HotkeyEntry) {
-        let (pos, armed, old_mods) = {
+        let (pos, armed, old_mods, suspended) = {
             let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
             let Some(pos) = ghosts.iter().position(|g| g.ghost_row == Some(ghost_row)) else {
                 return;
             };
             // `_hotkey.Registered` -> `Reregister` only acts when armed.
             let armed = ghosts[pos].armed.take();
+            let suspended = std::mem::take(&mut ghosts[pos].suspended);
             // Pre-edit `Modifiers` — the value `KeyCode`'s `Reregister`
             // still sees (see the doc comment above).
             let old_mods = ghosts[pos].entry.modifier;
@@ -1444,7 +1631,7 @@ impl Inner {
             g.entry.modifier = entry.modifier;
             g.entry.path = entry.path.clone();
             g.entry.enabled = entry.enabled;
-            (pos, armed, old_mods)
+            (pos, armed, old_mods, suspended)
         };
         let Some((avk, amods)) = armed else {
             // Never armed (`_registered` false) — `Reregister` is a
@@ -1457,8 +1644,10 @@ impl Inner {
         // including when the chord is unchanged (path-only edit),
         // which then re-registers below. Same `chord_held` guard as
         // `set_ghost_enabled`'s disable path: never tear down an OS
-        // registration another entry still claims.
-        if !self.chord_held(avk, amods) {
+        // registration another entry still claims. A suspended
+        // ghost's old chord is yielded to the engine — unregistering
+        // it would kill abort/pause, so skip the OS call.
+        if !suspended && !self.chord_held(avk, amods) {
             // `armed` was already taken above; a panic here would drop
             // the record while the OS registration is likely still
             // live — restore it, surface the fatal, and skip the
@@ -1489,6 +1678,21 @@ impl Inner {
         // (the old chord was already unregistered above — same end
         // state minus the dialog).
         if entry.is_empty() || self.chord_held(entry.vk, old_mods) {
+            return;
+        }
+        // Edited onto the abort/pause chord mid-playback: park as
+        // suspended instead of arming against/stealing from the
+        // engine; `playback_finished` registers it.
+        if self.playing.load(Ordering::SeqCst) && self.playback_chord_collides(entry.vk, old_mods) {
+            if let Some(g) = self
+                .ghosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(pos)
+            {
+                g.armed = Some((entry.vk, old_mods));
+                g.suspended = true;
+            }
             return;
         }
         let weak = self.weak();
@@ -1549,6 +1753,11 @@ impl Inner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(row, _)| *row != Some(ghost_row));
+        // A suspended ghost yielded its chord to the engine — the OS
+        // registration is abort/pause, not the ghost's to free.
+        if ghost.suspended {
+            return;
+        }
         let Some((avk, amods)) = ghost.armed else {
             return;
         };
@@ -1618,8 +1827,10 @@ impl Inner {
                 // `Replay` never fires — a disabled ghost must not
                 // replay even if its chord callback is still live. The
                 // callback fires on the ARMED chord, which can differ
-                // from the display chord after a quirky edit.
-                g.entry.enabled && g.armed == Some((vk, mods))
+                // from the display chord after a quirky edit. A
+                // suspended ghost yielded its chord to abort/pause —
+                // a stale callback must not queue a replay either.
+                g.entry.enabled && !g.suspended && g.armed == Some((vk, mods))
             })
             .map(|g| (g.ghost_row, g.entry.clone()));
         if let Some((ghost_row, entry)) = ghost {
@@ -1683,6 +1894,11 @@ impl Inner {
         // unlatches and re-arms best-effort.
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.unregister_all_registered();
+            // Ghosts survive `UnregisterAllHotkeys`; one armed on
+            // the abort/pause chord would shadow the engine's
+            // registration for the whole run — yield it until
+            // `playback_finished` restores it.
+            self.suspend_ghosts_on_playback_chords();
             self.load_collection(&entry.path)
         }));
         let collection = match loaded {
@@ -1828,6 +2044,10 @@ impl Inner {
         // Contain it, report it, and still attempt the re-arm.
         if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.engine.unregister_playback_hotkeys();
+            // Ghosts that yielded abort/pause for the run reclaim
+            // their chords before live entries re-arm, keeping the
+            // priority they held before playback.
+            self.restore_suspended_ghosts();
             self.register_all();
         })) {
             self.emit_fatal(crate::dialog_shell::panic_text(&*e));
@@ -2988,6 +3208,174 @@ mod tests {
             2,
             "autorepeated ghost presses queued extra replays"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sorted-mode ghost whose chord equals the playback abort
+    /// chord (Ctrl+Q by default) kept its OS registration through
+    /// `UnregisterAllHotkeys` (ghosts are not in the collection), so
+    /// the engine's abort registration failed on the taken chord:
+    /// pressing Ctrl+Q during playback queued the ghost macro
+    /// instead of aborting, and abort-by-hotkey was dead for the
+    /// whole run. The ghost must yield the chord for the run and
+    /// get it back when playback finishes.
+    #[test]
+    fn ghost_on_abort_chord_yields_to_playback_and_is_restored() {
+        let dir = std::env::temp_dir().join(format!("launcher-gabort-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("live.mcr");
+        std::fs::write(&live, "DELAY : 3000\n").unwrap();
+        let ghost = dir.join("ghost.mcr");
+        std::fs::write(&ghost, "DELAY : 300\n").unwrap();
+
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, &live.to_string_lossy(), true),
+            // Ctrl+Q — the default abort-play chord.
+            entry(0x51, 2, &ghost.to_string_lossy(), true),
+        ]);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(1, Some(GHOST_ROW_ID_BASE)).is_some());
+
+        assert!(rt.replay_index(0));
+        assert!(rt.is_playing());
+        // Ctrl+Q must abort the run, not queue the ghost macro.
+        assert!(host.press_registered_hotkey_chord(0x51, HotkeyModifiers(2)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while rt.is_playing() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!rt.is_playing(), "abort chord did not stop playback");
+        assert_eq!(
+            rt.playback_run_id(),
+            1,
+            "abort chord queued/replayed the ghost macro"
+        );
+
+        // Playback finished: the ghost owns Ctrl+Q again and replays.
+        assert!(host.press_registered_hotkey_chord(0x51, HotkeyModifiers(2)));
+        assert!(rt.is_playing());
+        assert_eq!(rt.playback_run_id(), 2);
+        wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Checking a ghost row's box DURING playback must not arm a
+    /// chord that collides with abort/pause (it would steal the
+    /// chord in any window where the engine has it unregistered,
+    /// e.g. WAIT FOR USER, and shadow the re-arm) — and the ghost
+    /// must still end up armed once playback finishes, not silently
+    /// dead behind a checked box.
+    #[test]
+    fn ghost_enabled_during_playback_on_abort_chord_arms_after_finish() {
+        let dir = std::env::temp_dir().join(format!("launcher-gabort2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("live.mcr");
+        std::fs::write(&live, "DELAY : 3000\n").unwrap();
+        let ghost = dir.join("ghost.mcr");
+        std::fs::write(&ghost, "DELAY : 300\n").unwrap();
+
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, &live.to_string_lossy(), true),
+            // Disabled Ctrl+Q entry -> unarmed ghost.
+            entry(0x51, 2, &ghost.to_string_lossy(), false),
+        ]);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(1, Some(GHOST_ROW_ID_BASE)).is_some());
+
+        assert!(rt.replay_index(0));
+        assert!(rt.is_playing());
+        rt.set_ghost_enabled(GHOST_ROW_ID_BASE, true);
+        // Abort still works and does not queue the ghost.
+        assert!(host.press_registered_hotkey_chord(0x51, HotkeyModifiers(2)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while rt.is_playing() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!rt.is_playing(), "abort chord did not stop playback");
+        assert_eq!(rt.playback_run_id(), 1);
+
+        // After the run the checked ghost is armed and replays.
+        assert!(host.press_registered_hotkey_chord(0x51, HotkeyModifiers(2)));
+        assert!(rt.is_playing());
+        assert_eq!(rt.playback_run_id(), 2);
+        wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Deleting a ghost row while its chord is yielded to playback
+    /// must not unregister the ENGINE's abort chord (the OS
+    /// registration on that chord is the engine's, not the ghost's).
+    #[test]
+    fn ghost_deleted_during_playback_does_not_kill_abort_chord() {
+        let dir = std::env::temp_dir().join(format!("launcher-gabort3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("live.mcr");
+        std::fs::write(&live, "DELAY : 3000\n").unwrap();
+        let ghost = dir.join("ghost.mcr");
+        std::fs::write(&ghost, "DELAY : 300\n").unwrap();
+
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, &live.to_string_lossy(), true),
+            entry(0x51, 2, &ghost.to_string_lossy(), true),
+        ]);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(1, Some(GHOST_ROW_ID_BASE)).is_some());
+
+        assert!(rt.replay_index(0));
+        assert!(rt.is_playing());
+        rt.remove_ghost(GHOST_ROW_ID_BASE);
+        // Abort chord still stops the run.
+        assert!(host.press_registered_hotkey_chord(0x51, HotkeyModifiers(2)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while rt.is_playing() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!rt.is_playing(), "abort chord died with the ghost row");
+        assert_eq!(rt.playback_run_id(), 1);
+        // Ghost gone: nothing owns Ctrl+Q after the run.
+        assert!(!host.press_registered_hotkey_chord(0x51, HotkeyModifiers(2)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Same shadow via a LIVE entry on the abort chord: normal
+    /// replay is safe (`UnregisterAllHotkeys` frees the chord), but
+    /// Play-again restarts with launcher hotkeys re-armed, so the
+    /// engine's abort registration failed and Ctrl+Q was dead for
+    /// the restarted run. The entry must yield for the restart and
+    /// re-arm when it finishes.
+    #[test]
+    fn live_entry_on_abort_chord_yields_on_play_again() {
+        let dir = std::env::temp_dir().join(format!("launcher-labort-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("live.mcr");
+        std::fs::write(&live, "DELAY : 800\n").unwrap();
+        let other = dir.join("other.mcr");
+        std::fs::write(&other, "DELAY : 300\n").unwrap();
+
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, &live.to_string_lossy(), true),
+            entry(0x51, 2, &other.to_string_lossy(), true),
+        ]);
+        rt.register_all();
+        assert!(rt.replay_index(0));
+        wait_until_stopped(&rt);
+        assert!(!rt.is_playing());
+
+        // Play-again: Ctrl+Q must abort the restart, not dispatch
+        // to the live entry (whose replay the playing guard drops).
+        rt.play_pause_toggle();
+        assert!(rt.is_playing());
+        assert!(host.press_registered_hotkey_chord(0x51, HotkeyModifiers(2)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while rt.is_playing() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!rt.is_playing(), "abort chord dead on Play-again restart");
+
+        // After the restart the live entry owns Ctrl+Q again.
+        assert!(host.press_registered_hotkey_chord(0x51, HotkeyModifiers(2)));
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
