@@ -747,10 +747,18 @@ impl MacroCommand for MouseCommand {
                 // cleanup could not release what it never saw),
                 // while a phantom entry for a button that never
                 // went down only costs a harmless extra button-up
-                // from that cleanup.
+                // from that cleanup. It is repeated AFTER the
+                // injection too: a stop landing between the first
+                // note and the injection drains the registry and
+                // releases before the button physically goes down,
+                // so without the second note the down lands past
+                // the cleanup untracked and stays stuck (the
+                // registry dedups, so the repeat is free normally).
                 ctx.playback
                     .note_injected_mouse_button(self.mouse_event_code);
                 ctx.host.send_mouse_button(self.mouse_event_code, 0);
+                ctx.playback
+                    .note_injected_mouse_button(self.mouse_event_code);
             }
             MouseEventCodes::LeftButtonUp
             | MouseEventCodes::RightButtonUp
@@ -794,14 +802,24 @@ impl MacroCommand for MouseCommand {
                 // then let the panic surface as the command error.
                 // If the release faults too, the down stays
                 // registered so the stop cleanup retries it.
+                // The down is re-noted right after it lands, for
+                // the stop-between-note-and-injection race (see
+                // the bare button-down arm above).
                 let host = ctx.host;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     host.send_mouse_button(down, 0);
-                    // `PauseExecution(80)` — form-less overload, no
-                    // stop check.
-                    pause_execution(80, 0, None);
-                    host.send_mouse_button(up, 0);
                 }));
+                if result.is_ok() {
+                    ctx.playback.note_injected_mouse_button(down);
+                }
+                let result = result.and_then(|()| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        // `PauseExecution(80)` — form-less overload, no
+                        // stop check.
+                        pause_execution(80, 0, None);
+                        host.send_mouse_button(up, 0);
+                    }))
+                });
                 match result {
                     Ok(()) => ctx.playback.note_injected_mouse_button(up),
                     Err(payload) => {
@@ -962,14 +980,22 @@ impl MacroCommand for KeyboardCommand {
         // down but before the note would leave it held and untracked
         // (the stop cleanup could not release what it never saw),
         // while a phantom entry for a key that never went down only
-        // costs a harmless extra KeyUp from that cleanup. KeyUp
-        // keeps the opposite order so a panicking release stays
-        // registered and the cleanup retries it.
+        // costs a harmless extra KeyUp from that cleanup. It is
+        // repeated AFTER the injection too: a stop landing between
+        // the first note and the injection drains the registry and
+        // releases before the key physically goes down, so without
+        // the second note the down lands past the cleanup untracked
+        // and stays stuck (the registry dedups, so the repeat is
+        // free normally). KeyUp keeps the opposite order so a
+        // panicking release stays registered and the cleanup
+        // retries it.
         match self.key_event_type {
             KeyboardEventType::KeyDown => {
                 ctx.playback
                     .note_injected_key(vk, KeyboardEventType::KeyDown);
                 ctx.host.send_key(vk, KeyboardEventType::KeyDown);
+                ctx.playback
+                    .note_injected_key(vk, KeyboardEventType::KeyDown);
             }
             KeyboardEventType::KeyUp => {
                 ctx.host.send_key(vk, KeyboardEventType::KeyUp);
@@ -983,12 +1009,23 @@ impl MacroCommand for KeyboardCommand {
                 // key held while playback continues with the next
                 // command: attempt the release once, contained,
                 // then let the panic surface as the command error.
+                // The down is re-noted right after it lands, for
+                // the stop-between-note-and-injection race (see
+                // the bare KeyDown arm above).
                 let host = ctx.host;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     host.send_key(vk, KeyboardEventType::KeyDown);
-                    pause_execution(100, 0, None);
-                    host.send_key(vk, KeyboardEventType::KeyUp);
                 }));
+                if result.is_ok() {
+                    ctx.playback
+                        .note_injected_key(vk, KeyboardEventType::KeyDown);
+                }
+                let result = result.and_then(|()| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        pause_execution(100, 0, None);
+                        host.send_key(vk, KeyboardEventType::KeyUp);
+                    }))
+                });
                 match result {
                     Ok(()) => ctx.playback.note_injected_key(vk, KeyboardEventType::KeyUp),
                     Err(payload) => {
@@ -2090,9 +2127,14 @@ mod tests {
                 "mouse:LeftButtonUp:0",
             ]
         );
+        // Down noted before AND after injection (stop-race guard);
+        // no up note, so the registry still holds the button.
         assert_eq!(
             playback.noted_buttons,
-            vec![MouseEventCodes::LeftButtonDown]
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonDown,
+            ]
         );
     }
 

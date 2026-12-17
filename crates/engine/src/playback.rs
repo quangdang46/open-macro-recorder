@@ -2696,6 +2696,10 @@ mod tests {
         /// whose first command is the wait, so this lands a pause
         /// between the entry freeze check and the wait claim.
         tick_hook: Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
+        /// One-shot hook run just BEFORE the next key/button Down is
+        /// recorded — lets a test land a `stop()` in the window
+        /// between the held-input registry note and the injection.
+        inject_hook: Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
     }
 
     impl TestHost {
@@ -2720,6 +2724,7 @@ mod tests {
                 ui_hook: Arc::new(Mutex::new(None)),
                 unregister_hook: Arc::new(Mutex::new(None)),
                 tick_hook: Arc::new(Mutex::new(None)),
+                inject_hook: Arc::new(Mutex::new(None)),
             }
         }
 
@@ -2803,9 +2808,27 @@ mod tests {
             *self.cursor.lock().unwrap() = Some((x, y));
         }
         fn send_key(&self, vk: i32, event: KeyboardEventType) {
+            if event == KeyboardEventType::KeyDown {
+                let hook = self.inject_hook.lock().unwrap().take();
+                if let Some(mut hook) = hook {
+                    hook();
+                }
+            }
             self.rec(format!("send_key:{vk}:{event:?}"));
         }
         fn send_mouse_button(&self, code: crate::primitives::MouseEventCodes, delta: i32) {
+            use crate::primitives::MouseEventCodes;
+            if matches!(
+                code,
+                MouseEventCodes::LeftButtonDown
+                    | MouseEventCodes::RightButtonDown
+                    | MouseEventCodes::MiddleButtonDown
+            ) {
+                let hook = self.inject_hook.lock().unwrap().take();
+                if let Some(mut hook) = hook {
+                    hook();
+                }
+            }
             self.rec(format!("send_mouse_button:{code:?}:{delta}"));
         }
         fn try_register_hotkey(
@@ -3722,6 +3745,55 @@ mod tests {
             "stop mid-drag left the button held: {:?}",
             f.host.calls("send_mouse_button:")
         );
+    }
+
+    #[test]
+    fn stop_between_registry_note_and_down_injection_still_releases() {
+        // The registry note goes out BEFORE a Down injection (so a
+        // panicking backend cannot leave it untracked), but a stop
+        // landing in that window drains the registry and sends the
+        // release BEFORE the Down physically lands — the Down then
+        // arrives after the cleanup, nothing tracks it, and the
+        // finish-tail drain finds an empty registry: the key/button
+        // stays stuck on the desktop. The Down must be re-noted
+        // after injection so the finish drain releases it.
+        use crate::primitives::MouseEventCodes;
+        for (commands, down, up) in [
+            (vec![kb(65)], "send_key:65:KeyDown", "send_key:65:KeyUp"),
+            (
+                vec![mouse(MouseEventCodes::LeftButtonDown)],
+                "send_mouse_button:LeftButtonDown:0",
+                "send_mouse_button:LeftButtonUp:0",
+            ),
+        ] {
+            let host = TestHost::new();
+            let engine = Arc::new(PlaybackEngine::new(
+                Box::new(host.clone()),
+                Box::new(host.clone()),
+                settings(),
+            ));
+            engine.load_commands(commands);
+            let weak = Arc::downgrade(&engine);
+            *host.inject_hook.lock().unwrap() = Some(Box::new(move || {
+                if let Some(engine) = weak.upgrade() {
+                    engine.stop();
+                }
+            }));
+            engine.start();
+            assert!(
+                wait_for(|| engine.is_stopped() && !engine.worker_alive(), 3000),
+                "worker did not finish after in-injection stop"
+            );
+            let log = host.calls("");
+            let down_pos = log
+                .iter()
+                .position(|e| e == down)
+                .unwrap_or_else(|| panic!("down never injected: {log:?}"));
+            assert!(
+                log[down_pos + 1..].iter().any(|e| e == up),
+                "no release after the down that landed past stop cleanup: {log:?}"
+            );
+        }
     }
 
     #[test]
