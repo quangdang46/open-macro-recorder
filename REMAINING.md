@@ -7,6 +7,20 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: ui bin 17/0, app play_payload/permission 7+2/0,
+  plus aarch64-apple-darwin ui and app/runner checks PASS on the
+  slices): a second GUI instance now forwards to the running
+  instance before any macOS permission prompt, so double-clicking
+  a macro while the app is open no longer burns the one-shot TCC
+  prompts (first and unguarded instances still prompt before the
+  UI); and a compiled runner now requests macOS permissions only
+  after payload validation and the playback lock, so a
+  lock-refused, corrupt or empty run exits without prompting and
+  the platform host is created lazily after the same checks.
+  Residuals: real macOS TCC prompt behaviour remains DOC-20, a
+  second instance still loads fonts/settings before forwarding,
+  and `payload_parses` remains as an unused-by-runner pub API.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: ui url_ 8/0, app headless/payload 17/0, plus
   aarch64-apple-darwin ui bin check PASS on the slice): the OPEN
   WEBSITE dialog now strips quoted/padded paste spelling before
