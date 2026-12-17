@@ -205,21 +205,77 @@ pub fn browse_initial_dir(path: &str) -> Option<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
 }
 
+/// Duplicate-chord rejection shared by the edit dialog and the
+/// enable checkbox, in the same voice as the Settings hotkey
+/// conflict messages.
+pub const DUPLICATE_CHORD_MESSAGE: &str =
+    "Sorry, you can't assign the same hotkey to another enabled launcher entry. \
+     Choose a different hotkey, or disable the other entry first.";
+
+/// Reject an edit that would arm a second enabled entry on a chord
+/// another enabled entry already holds: registration is
+/// first-wins, so one of the two would stay checked but silently
+/// never fire. Only a chord *change* into the conflict rejects —
+/// a stored duplicate whose chord the draft leaves exactly as-is
+/// stays saveable for unrelated edits, and a disabled entry (not
+/// armed; enabling it is where the conflict is refused) or an
+/// unbound draft chord never conflicts. Chords compare exactly as
+/// registration sees them: the draft's sanitized VK and
+/// Alt/Ctrl/Shift-masked modifiers against each other entry's
+/// stored VK/modifiers verbatim, so a Win-bit or garbage-modifier
+/// holder is a different (or never-registering) chord.
+pub fn validate_no_duplicate_chord<'a>(
+    current: &HotkeyEntry,
+    draft: &HotkeyDraft,
+    others: impl IntoIterator<Item = &'a HotkeyEntry>,
+) -> Result<(), &'static str> {
+    if !current.enabled {
+        return Ok(());
+    }
+    let vk = sanitize_hotkey_vk(draft.vk);
+    let modifier = draft.modifier & LAUNCHER_MOD_MASK;
+    if vk == 0 || (sanitize_hotkey_vk(current.vk) == vk && current.modifier == modifier) {
+        return Ok(());
+    }
+    if others.into_iter().any(|other| {
+        other.enabled && sanitize_hotkey_vk(other.vk) == vk && other.modifier == modifier
+    }) {
+        return Err(DUPLICATE_CHORD_MESSAGE);
+    }
+    Ok(())
+}
+
 /// `MacroHotkey.OpenForEditing` OK path end-to-end: validate the draft,
 /// then [`LauncherRuntime::update_entry`] (which unregisters the old
 /// chord and registers the new one — equivalent to C#'s
 /// UnregisterAll/RegisterAll around a single changed entry). Returns the
 /// validation error without touching the store, like a cancelled dialog.
+/// A chord change onto another enabled entry's chord (including an
+/// armed deleted-entry ghost, which keeps its OS registration)
+/// rejects with [`DUPLICATE_CHORD_MESSAGE`] — see
+/// [`validate_no_duplicate_chord`].
 pub fn commit_edit(
     runtime: &LauncherRuntime,
     index: usize,
     draft: &HotkeyDraft,
 ) -> Result<(), &'static str> {
-    let mut entry = match runtime.entries().get(index) {
+    let entries = runtime.entries();
+    let mut entry = match entries.get(index) {
         Some(entry) => entry.clone(),
         None => return Ok(()),
     };
     draft.commit(&mut entry)?;
+    let ghosts = runtime.armed_ghost_entries();
+    validate_no_duplicate_chord(
+        &entries[index],
+        draft,
+        entries
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .map(|(_, other)| other)
+            .chain(ghosts.iter()),
+    )?;
     runtime.update_entry(index, entry);
     Ok(())
 }
@@ -1748,6 +1804,121 @@ mod tests {
         assert_eq!(runtime.entries()[0].vk, 0x59);
         // out-of-range index is a no-op like a missing ListViewItem
         assert_eq!(commit_edit(&runtime, 99, &draft), Ok(()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_edit_rejects_duplicate_enabled_chord_but_allows_preexisting() {
+        // Registration is first-wins, so editing an enabled entry
+        // onto another enabled entry's chord would leave one of
+        // them silently dead. The edit must reject (dialog stays
+        // open) and leave the store untouched — unless the
+        // duplicate was already stored and the chord is untouched,
+        // so unrelated edits never wedge the dialog.
+        let dir = temp_dir("dup-chord");
+        let mcr = dir.join("ok.mcr");
+        fs::write(&mcr, "Keyboard : A : KeyDown\n").unwrap();
+        let path = mcr.to_string_lossy().to_string();
+        let make_runtime = |entries: Vec<HotkeyEntry>| {
+            let mut platform = MockHost::new();
+            platform.hotkey_registration_ok = true;
+            LauncherRuntime::with_hosts(
+                LauncherStore {
+                    entries,
+                    start_minimized: true,
+                },
+                Arc::new(platform),
+                Box::new(MockHost::new()),
+                Settings::default(),
+            )
+        };
+        let held = HotkeyEntry {
+            vk: 0x58, // X
+            modifier: MOD_CTRL,
+            path: path.clone(),
+            enabled: true,
+            registered: false,
+        };
+
+        // Enabled entry moved onto the held chord: reject, untouched.
+        let runtime = make_runtime(vec![
+            held.clone(),
+            HotkeyEntry {
+                vk: 0x59, // Y
+                ..held.clone()
+            },
+        ]);
+        let onto_held = HotkeyDraft {
+            path: path.clone(),
+            vk: 0x58,
+            modifier: MOD_CTRL,
+        };
+        assert_eq!(
+            commit_edit(&runtime, 1, &onto_held),
+            Err(DUPLICATE_CHORD_MESSAGE)
+        );
+        assert_eq!(runtime.entries()[1].vk, 0x59);
+
+        // Same key with different modifiers is a different chord.
+        let other_mods = HotkeyDraft {
+            modifier: MOD_ALT,
+            ..onto_held.clone()
+        };
+        assert_eq!(commit_edit(&runtime, 1, &other_mods), Ok(()));
+        assert_eq!(runtime.entries()[1].modifier, MOD_ALT);
+
+        // A disabled entry may take the held chord — it is not
+        // armed; enabling it is where the conflict is rejected.
+        let runtime = make_runtime(vec![
+            held.clone(),
+            HotkeyEntry {
+                vk: 0x59,
+                enabled: false,
+                ..held.clone()
+            },
+        ]);
+        assert_eq!(commit_edit(&runtime, 1, &onto_held), Ok(()));
+        assert_eq!(runtime.entries()[1].vk, 0x58);
+
+        // A disabled holder does not block an enabled entry.
+        let runtime = make_runtime(vec![
+            HotkeyEntry {
+                enabled: false,
+                ..held.clone()
+            },
+            HotkeyEntry {
+                vk: 0x59,
+                ..held.clone()
+            },
+        ]);
+        assert_eq!(commit_edit(&runtime, 1, &onto_held), Ok(()));
+
+        // Pre-existing stored duplicate, chord untouched: a
+        // path-only edit still saves. Moving that entry onto a
+        // third enabled entry's chord is a new conflict: reject.
+        let runtime = make_runtime(vec![
+            held.clone(),
+            held.clone(),
+            HotkeyEntry {
+                vk: 0x5A, // Z
+                ..held.clone()
+            },
+        ]);
+        let path_only = HotkeyDraft {
+            path: path.clone(),
+            vk: 0x58,
+            modifier: MOD_CTRL,
+        };
+        assert_eq!(commit_edit(&runtime, 1, &path_only), Ok(()));
+        let onto_third = HotkeyDraft {
+            vk: 0x5A,
+            ..path_only
+        };
+        assert_eq!(
+            commit_edit(&runtime, 1, &onto_third),
+            Err(DUPLICATE_CHORD_MESSAGE)
+        );
+        assert_eq!(runtime.entries()[1].vk, 0x58);
         let _ = fs::remove_dir_all(&dir);
     }
 

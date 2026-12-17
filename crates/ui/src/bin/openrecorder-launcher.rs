@@ -1020,21 +1020,30 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         window.on_row_toggled(move |row, enabled| {
             guard_ui_action(|| {
                 let Some(win) = weak.upgrade() else { return };
-                let mut st = state.borrow_mut();
-                if st.dialog_open {
-                    return;
-                }
-                // Negative row ids are ignored — `max(0)` would silently
-                // toggle row 0 instead.
-                let Some(row) = usize::try_from(row).ok() else {
-                    return;
-                };
-                if let Some(&idx) = st.view_order.get(row) {
-                    toggle_row_enabled(&mut st, idx, enabled);
+                let accepted = {
+                    let mut st = state.borrow_mut();
+                    if st.dialog_open {
+                        return;
+                    }
+                    // Negative row ids are ignored — `max(0)` would silently
+                    // toggle row 0 instead.
+                    let Some(row) = usize::try_from(row).ok() else {
+                        return;
+                    };
+                    let Some(&idx) = st.view_order.get(row) else {
+                        return;
+                    };
+                    let accepted = toggle_row_enabled(&mut st, idx, enabled);
                     // C# lstHotKeys_ItemChecked repaints the row via
                     // FormatListItem — refresh so the tick/enabled state
                     // shows without waiting for an unrelated refresh.
+                    // On a duplicate-chord refusal this also reverts
+                    // the checkbox before the notice below.
                     st.refresh_rows(&win);
+                    accepted
+                };
+                if !accepted {
+                    show_duplicate_chord_message();
                 }
             });
         });
@@ -1899,11 +1908,14 @@ fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
             .map(|e| e.enabled)
             .unwrap_or(true)
     };
-    {
+    let accepted = {
         let mut st = state.borrow_mut();
-        toggle_row_enabled(&mut st, idx, !enabled);
-    }
+        toggle_row_enabled(&mut st, idx, !enabled)
+    };
     state.borrow_mut().refresh_rows(window);
+    if !accepted {
+        show_duplicate_chord_message();
+    }
 }
 
 /// `ListView` incremental search (type-ahead): printable chars build a
@@ -2002,21 +2014,40 @@ fn type_ahead_target(texts: &[String], needle: &str, cur: usize) -> Option<usize
 /// bin-side snapshot (display) and the runtime ghost (OS chord +
 /// dispatch), like C#'s `IsEnabled` setter on the orphaned
 /// `MacroHotkey`. Before this, `set_enabled(ghost_id)` missed the
-/// store lookup and the checkbox silently reverted.
-fn toggle_row_enabled(st: &mut LauncherState, idx: usize, enabled: bool) {
+/// store lookup and the checkbox silently reverted. Returns `false`
+/// when enabling was refused as a duplicate chord (the entry stays
+/// disabled; the caller refreshes so the checkbox reverts, then
+/// shows [`launcher_dialogs::DUPLICATE_CHORD_MESSAGE`]).
+fn toggle_row_enabled(st: &mut LauncherState, idx: usize, enabled: bool) -> bool {
     if is_ghost_row(idx) {
         let slot = idx - GHOST_ROW_ID_BASE;
         // The runtime ghost is keyed by the row id (`ListViewItem.Tag`
         // identity) — chord fields can alias between ghost rows.
         if st.ghosts.get(slot).is_some() {
-            st.runtime.set_ghost_enabled(idx, enabled);
-            if let Some(g) = st.ghosts.get_mut(slot) {
-                g.enabled = enabled;
+            let accepted = st.runtime.set_ghost_enabled(idx, enabled);
+            if accepted {
+                if let Some(g) = st.ghosts.get_mut(slot) {
+                    g.enabled = enabled;
+                }
             }
+            accepted
+        } else {
+            true
         }
     } else {
-        st.runtime.set_enabled(idx, enabled);
+        st.runtime.set_enabled(idx, enabled)
     }
+}
+
+/// Duplicate-chord refusal notice for the enable checkbox — same
+/// single-arg MessageBox shape as the edit dialog's rejections.
+fn show_duplicate_chord_message() {
+    openrecorder_ui::dialog_shell::native_message_box(
+        "",
+        launcher_dialogs::DUPLICATE_CHORD_MESSAGE,
+        openrecorder_ui::dialog_shell::NativeMessageIcon::None,
+        openrecorder_ui::dialog_shell::NativeMessageButtons::Ok,
+    );
 }
 
 /// OS file drop onto the launcher: add an entry (no hotkey yet, like
@@ -2469,8 +2500,40 @@ fn edit_dialog_modal(
                             // snapshot would leave dispatch stale, and chord
                             // fields can alias between ghost rows).
                             let mut st = state.borrow_mut();
-                            let res = match st.ghosts.get_mut(slot) {
-                                Some(entry) => draft.commit(entry),
+                            let res = match st.ghosts.get(slot).cloned() {
+                                Some(current) => {
+                                    let mut edited = current.clone();
+                                    match draft.commit(&mut edited) {
+                                        Err(e) => Err(e),
+                                        Ok(()) => {
+                                            // Same duplicate-chord refusal as
+                                            // a live entry: an enabled ghost
+                                            // moved onto another enabled
+                                            // entry's chord would arm (or
+                                            // shadow) first-wins silently.
+                                            let live = runtime.entries();
+                                            match launcher_dialogs::validate_no_duplicate_chord(
+                                                &current,
+                                                &draft,
+                                                live.iter().chain(
+                                                    st.ghosts
+                                                        .iter()
+                                                        .enumerate()
+                                                        .filter(|(i, _)| *i != slot)
+                                                        .map(|(_, g)| g),
+                                                ),
+                                            ) {
+                                                Ok(()) => {
+                                                    if let Some(entry) = st.ghosts.get_mut(slot) {
+                                                        *entry = edited;
+                                                    }
+                                                    Ok(())
+                                                }
+                                                Err(e) => Err(e),
+                                            }
+                                        }
+                                    }
+                                }
                                 None => Ok(()),
                             };
                             if res.is_ok() {
@@ -2512,23 +2575,34 @@ fn edit_dialog_modal(
                             // invalid values stick on the entry (no re-register;
                             // hotkeys stay down until the dialog closes). For a
                             // ghost row the mutation sticks on the snapshot.
-                            match ghost_slot {
-                                Some(slot) => {
-                                    // The failed-OK field writes fire the
-                                    // same `Hotkey.Reregister` setters —
-                                    // rebind the runtime ghost too, not
-                                    // just the display snapshot.
-                                    let mut st = state.borrow_mut();
-                                    if let Some(entry) = st.ghosts.get_mut(slot) {
-                                        draft.apply_unchecked(entry);
-                                        runtime.ghost_update(index, entry);
+                            // A duplicate-chord refusal is the exception:
+                            // sticking the fields would store/arm exactly
+                            // the duplicate being refused, so nothing is
+                            // written and the dialog stays open to pick
+                            // a different hotkey.
+                            let duplicate = message == launcher_dialogs::DUPLICATE_CHORD_MESSAGE;
+                            if !duplicate {
+                                match ghost_slot {
+                                    Some(slot) => {
+                                        // The failed-OK field writes fire the
+                                        // same `Hotkey.Reregister` setters —
+                                        // rebind the runtime ghost too, not
+                                        // just the display snapshot.
+                                        let mut st = state.borrow_mut();
+                                        if let Some(entry) = st.ghosts.get_mut(slot) {
+                                            draft.apply_unchecked(entry);
+                                            runtime.ghost_update(index, entry);
+                                        }
                                     }
-                                }
-                                None => {
-                                    let mut mutated =
-                                        runtime.entries().get(index).cloned().unwrap_or_default();
-                                    draft.apply_unchecked(&mut mutated);
-                                    runtime.store_entry(index, mutated);
+                                    None => {
+                                        let mut mutated = runtime
+                                            .entries()
+                                            .get(index)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        draft.apply_unchecked(&mut mutated);
+                                        runtime.store_entry(index, mutated);
+                                    }
                                 }
                             }
                             // `MessageBox.Show("Please enter a valid path.")` —
@@ -2541,7 +2615,9 @@ fn edit_dialog_modal(
                                 openrecorder_ui::dialog_shell::NativeMessageIcon::None,
                                 openrecorder_ui::dialog_shell::NativeMessageButtons::Ok,
                             );
-                            form.invoke_focus_path();
+                            if !duplicate {
+                                form.invoke_focus_path();
+                            }
                         }
                     }
                 }));

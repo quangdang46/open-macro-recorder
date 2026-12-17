@@ -722,27 +722,80 @@ impl LauncherRuntime {
     /// `GetCanRegister` probe + `Register`), disabled unregisters it —
     /// but ONLY when `Hotkey.Registered` is set, so disabling a
     /// duplicate-chord entry that never registered is a no-op like C#.
-    pub fn set_enabled(&self, index: usize, enabled: bool) {
-        {
-            let mut store = self.inner.store_lock();
-            let Some(e) = store.entries.get_mut(index) else {
-                return;
+    ///
+    /// Returns `false` when enabling is refused because another
+    /// enabled entry (or an armed ghost) already holds the exact
+    /// chord: registration is first-wins, so the entry would stay
+    /// checked but silently never fire. The entry stays disabled
+    /// and the caller surfaces why. Only the disabled→enabled
+    /// transition is refused — an already-enabled stored duplicate
+    /// is never flipped off by a redundant enable.
+    pub fn set_enabled(&self, index: usize, enabled: bool) -> bool {
+        let transition = {
+            let store = self.inner.store_lock();
+            let Some(e) = store.entries.get(index) else {
+                return true;
             };
-            e.enabled = enabled;
+            if e.enabled == enabled {
+                None
+            } else {
+                let duplicate = enabled
+                    && e.vk != 0
+                    && store.entries.iter().enumerate().any(|(i, other)| {
+                        i != index
+                            && other.enabled
+                            && other.vk == e.vk
+                            && other.modifier == e.modifier
+                    });
+                Some((e.vk, e.modifier, duplicate))
+            }
+        };
+        if let Some((vk, modifier, duplicate)) = transition {
+            if duplicate || (enabled && vk != 0 && self.inner.chord_held(vk, modifier)) {
+                return false;
+            }
+            let mut store = self.inner.store_lock();
+            if let Some(e) = store.entries.get_mut(index) {
+                e.enabled = enabled;
+            }
         }
         if enabled {
             self.inner.register_entry_at(index);
         } else {
             self.inner.unregister_entry_at(index);
         }
+        true
     }
 
     /// Ghost-row checkbox (`lstHotKeys_ItemChecked` on an orphan row)
     /// — [`Inner::set_ghost_enabled`]. `ghost_row` is the row id
     /// (`GHOST_ROW_ID_BASE` + snapshot slot) — the `ListViewItem.Tag`
     /// identity, so ghosts sharing a display chord don't alias.
-    pub fn set_ghost_enabled(&self, ghost_row: usize, enabled: bool) {
-        self.inner.set_ghost_enabled(ghost_row, enabled);
+    /// Returns `false` when enabling is refused as a duplicate
+    /// chord, like [`Self::set_enabled`].
+    pub fn set_ghost_enabled(&self, ghost_row: usize, enabled: bool) -> bool {
+        self.inner.set_ghost_enabled(ghost_row, enabled)
+    }
+
+    /// Enabled ghosts currently holding an OS chord, as entries
+    /// carrying the ARMED chord — the holders an edit must not
+    /// duplicate even though they are absent from the store.
+    pub(crate) fn armed_ghost_entries(&self) -> Vec<crate::launcher::HotkeyEntry> {
+        self.inner
+            .ghosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|g| g.entry.enabled)
+            .filter_map(|g| {
+                g.armed.map(|(vk, modifier)| crate::launcher::HotkeyEntry {
+                    vk,
+                    modifier,
+                    enabled: true,
+                    ..g.entry.clone()
+                })
+            })
+            .collect()
     }
 
     /// Ghost-row hotkey-field commit — [`Inner::ghost_update`], the
@@ -1463,8 +1516,10 @@ impl Inner {
     /// `MacroHotkey.IsEnabled` setter on an orphan (ghost) entry — the
     /// deleted object's checkbox still flips its `Hotkey`: disabling
     /// unregisters the still-live OS hotkey (stopping
-    /// `_hotkey_Pressed` -> `Replay`), enabling registers it again
-    /// (`Hotkey.Register` fails silently on 1409 like a taken chord).
+    /// `_hotkey_Pressed` -> `Replay`), enabling registers it again —
+    /// unless another enabled entry already holds the chord, in
+    /// which case enabling is refused (`false`, stays disabled)
+    /// instead of leaving a checked-but-dead row.
     ///
     /// `ghost_row` identifies the runtime ghost by its ROW id — the
     /// bin's `GHOST_ROW_ID_BASE` + snapshot slot, i.e. the
@@ -1485,14 +1540,39 @@ impl Inner {
     /// `enabled` is also honoured inside `hotkey_pressed`/`chord_held`
     /// as a guard, so a disabled ghost can never replay even if a
     /// stale callback fires.
-    fn set_ghost_enabled(&self, ghost_row: usize, enabled: bool) {
+    fn set_ghost_enabled(&self, ghost_row: usize, enabled: bool) -> bool {
+        // Refuse a disabled→enabled transition onto a chord another
+        // enabled entry already holds (live store or armed holder):
+        // first-wins registration would leave the ghost checked but
+        // silently dead. Peek first so the refusal touches nothing;
+        // the caller surfaces why and the checkbox reverts.
+        if enabled {
+            let peek = {
+                let ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
+                ghosts
+                    .iter()
+                    .find(|g| g.ghost_row == Some(ghost_row))
+                    .map(|g| (g.entry.enabled, g.entry.vk, g.entry.modifier))
+            };
+            if let Some((false, vk, mods)) = peek {
+                let live_duplicate = vk != 0
+                    && self
+                        .store_lock()
+                        .entries
+                        .iter()
+                        .any(|other| other.enabled && other.vk == vk && other.modifier == mods);
+                if live_duplicate || (vk != 0 && self.chord_held(vk, mods)) {
+                    return false;
+                }
+            }
+        }
         let (vk, mods, armed, suspended) = {
             let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
             let Some(g) = ghosts.iter_mut().find(|g| g.ghost_row == Some(ghost_row)) else {
-                return;
+                return true;
             };
             if g.entry.enabled == enabled {
-                return;
+                return true;
             }
             g.entry.enabled = enabled;
             // The chord is released on disable; on enable `armed` is
@@ -1537,14 +1617,14 @@ impl Inner {
                     }
                 }
             }
-            return;
+            return true;
         }
         // `Hotkey.Register` via `GetCanRegister`: skip empty chords and
         // chords already held (1409) — at the CURRENT display chord,
         // which also heals the edit-time modifier skew. `try_register_hotkey`
         // re-checks at the OS level.
         if vk == 0 || self.chord_held(vk, mods) {
-            return;
+            return true;
         }
         // Enabled mid-playback on the abort/pause chord: don't arm
         // against (or steal from) the engine — park as suspended
@@ -1561,7 +1641,7 @@ impl Inner {
                 g.armed = Some((vk, mods));
                 g.suspended = true;
             }
-            return;
+            return true;
         }
         let weak = self.weak();
         let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1593,6 +1673,7 @@ impl Inner {
                 g.armed = Some((vk, mods));
             }
         }
+        true
     }
 
     /// `MacroHotkey.KeyCode`/`Modifiers` setters -> `Hotkey.Reregister`
@@ -2542,6 +2623,67 @@ mod tests {
     }
 
     #[test]
+    fn enabling_duplicate_chord_is_rejected_not_silently_dead() {
+        // Checking the box on an entry whose chord another enabled
+        // entry already holds used to leave it checked but never
+        // registered — silently dead. Enabling must refuse and
+        // leave the entry disabled so the checkbox reverts and the
+        // caller can say why.
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 2, "a.mcr", true),
+            entry(0x58, 2, "b.mcr", false),
+            entry(0x59, 2, "c.mcr", false),
+        ]);
+        rt.register_all();
+        assert_eq!(host.calls_named("try_register_hotkey").len(), 1);
+
+        assert!(!rt.set_enabled(1, true));
+        assert!(!rt.entries()[1].enabled, "duplicate enable must not stick");
+        assert_eq!(host.calls_named("try_register_hotkey").len(), 1);
+
+        // A different chord enables normally, and the duplicate
+        // enables once the holder is disabled.
+        assert!(rt.set_enabled(2, true));
+        assert!(rt.entries()[2].enabled);
+        assert!(rt.set_enabled(0, false));
+        assert!(rt.set_enabled(1, true));
+        assert!(rt.entries()[1].enabled);
+
+        // An already-enabled stored duplicate is not flipped off
+        // by a redundant enable — only the transition into the
+        // conflict is refused.
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, "a.mcr", true),
+            entry(0x58, 0, "b.mcr", true),
+        ]);
+        rt.register_all();
+        assert!(rt.set_enabled(1, true));
+        assert!(rt.entries()[1].enabled);
+        assert_eq!(host.calls_named("try_register_hotkey").len(), 1);
+
+        // Same refusal for a ghost row: enabling the orphan onto a
+        // live entry's chord leaves it disabled, so a later enable
+        // (once the chord frees) really registers instead of being
+        // a no-op on an already-"enabled" dead ghost.
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, "a.mcr", true),
+            entry(0x58, 0, "b.mcr", true),
+        ]);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(1, Some(GHOST_ROW_ID_BASE)).is_some());
+        assert!(rt.set_ghost_enabled(GHOST_ROW_ID_BASE, false));
+        assert!(!rt.set_ghost_enabled(GHOST_ROW_ID_BASE, true));
+        assert_eq!(host.calls_named("try_register_hotkey").len(), 1);
+        assert!(rt.set_enabled(0, false));
+        assert!(rt.set_ghost_enabled(GHOST_ROW_ID_BASE, true));
+        assert_eq!(
+            host.calls_named("try_register_hotkey").len(),
+            2,
+            "ghost enable after refusal must register once free"
+        );
+    }
+
+    #[test]
     fn rows_reflect_entries_and_playing() {
         let (rt, _host) = runtime_with(vec![entry(0x58, 2 | 4, "a.mcr", true)]);
         let rows = rt.rows();
@@ -2937,9 +3079,9 @@ mod tests {
         assert!(rt.is_playing());
         wait_until_stopped(&rt);
 
-        // Re-enabling the ghost while the chord is taken fails silently
-        // like C#'s 1409 — and the live entry keeps dispatching.
-        rt.set_ghost_enabled(GHOST_ROW_ID_BASE, true);
+        // Re-enabling the ghost while the chord is taken is refused
+        // (duplicate chord) — and the live entry keeps dispatching.
+        assert!(!rt.set_ghost_enabled(GHOST_ROW_ID_BASE, true));
         assert!(host.press_registered_hotkey(0x58));
         assert!(rt.is_playing());
         wait_until_stopped(&rt);
