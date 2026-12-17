@@ -430,6 +430,13 @@ impl PlaybackHost for PlaybackProxy<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .note_key(vk, event);
     }
+    fn held_injected_keys(&self) -> Vec<i32> {
+        self.shared
+            .held_input
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .held_keys()
+    }
     fn note_injected_mouse_button(&mut self, code: MouseEventCodes) {
         self.shared
             .held_input
@@ -491,6 +498,16 @@ impl HeldInput {
             }
             _ => {}
         }
+    }
+    /// Keys currently held, in press order (buttons excluded).
+    fn held_keys(&self) -> Vec<i32> {
+        self.held
+            .iter()
+            .filter_map(|h| match h {
+                Held::Key(vk) => Some(*vk),
+                Held::Button(_) => None,
+            })
+            .collect()
     }
     /// Drain in reverse press order (LIFO), like unwinding a chord.
     fn take_all(&mut self) -> Vec<Held> {
@@ -3666,6 +3683,22 @@ mod tests {
         f.engine.unregister_playback_hotkeys();
         assert!(f.host.has_call("time_end_period:2"));
         assert_eq!(f.host.calls("time_end_period:").len(), 1);
+    }
+
+    #[test]
+    fn held_keys_reports_press_order_without_buttons() {
+        // The paste chord reads this to suspend macro-held
+        // modifiers: press order, released keys gone, mouse
+        // buttons excluded, re-press moves to the end.
+        use crate::primitives::MouseEventCodes;
+        let mut held = HeldInput::default();
+        held.note_key(161, KeyboardEventType::KeyDown);
+        held.note_button(MouseEventCodes::LeftButtonDown);
+        held.note_key(164, KeyboardEventType::KeyDown);
+        held.note_key(161, KeyboardEventType::KeyUp);
+        assert_eq!(held.held_keys(), vec![164]);
+        held.note_key(161, KeyboardEventType::KeyDown);
+        assert_eq!(held.held_keys(), vec![164, 161]);
     }
 
     #[test]
