@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-17 (targeted tests green on
+  the merged head: engine recording/mapper 51/0, ui geometry
+  writeback 3/0): recording no longer captures an orphan mouse
+  button release — a button pressed before recording started (or
+  during pause) and released after start/resume is dropped like
+  the matching keyup already was, instead of teleporting the
+  cursor and firing a stray button-up on playback, while a button
+  held through pause still records its release; and Wayland
+  discrete wheel steps now accumulate fractional notches
+  (high-resolution wheels sending half-notches) instead of
+  rounding each step to a zero wheel delta. Also, closing the
+  app while its window is minimized no longer overwrites the
+  saved window geometry with the minimized frame — the stored
+  rect and maximized flag are kept, so the next launch restores
+  where the user left the window instead of a caption-sized
+  window in the corner. Residuals: an orphan release separated
+  from resume by another event is still recorded (mirrors the
+  pinned keyup-suppression limit), the minimized-frame behavior
+  still needs a real Windows check, and the Wayland portal path
+  remains DOC-20.
+- Two more audit slices merged 2026-12-17 (targeted tests green on
   the merged head: engine macos_pure 8/0, engine separator pin
   1/0, ui separator 9/0): macOS hotkey dispatch no longer lets a
   subset chord shadow a fuller one — among subset-matching chords
