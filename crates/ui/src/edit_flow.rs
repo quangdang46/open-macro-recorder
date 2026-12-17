@@ -4003,6 +4003,16 @@ impl AppState {
         if self.pending_dialog_blocks() {
             return MenuOutcome::Unhandled;
         }
+        // Same ordering for transport: `dispatch` refuses every action
+        // while record/play is live (owner hidden+disabled), so the
+        // dirty gate must not prompt first — a "Changes are not saved!"
+        // box mid-transport whose Yes then dispatches into the
+        // transport refusal reads as a discard that never happened.
+        // `tools.schedule` keeps its dispatch exemption (programmatic
+        // `/sched` launch); it is not a discard-gated id anyway.
+        if self.transport_live && action != "tools.schedule" {
+            return MenuOutcome::Unhandled;
+        }
         if self.dirty && requires_discard_confirm(action) {
             return MenuOutcome::ConfirmDiscard(action.to_string());
         }
@@ -4648,6 +4658,36 @@ mod tests {
         assert!(matches!(
             state.menu_action("edit.select-all"),
             MenuOutcome::Handled
+        ));
+    }
+
+    #[test]
+    fn dirty_gate_not_prompted_while_transport_live() {
+        // Record/play transport hides+disables the owner, so New/Open/
+        // recent are unreachable there — `dispatch` refuses them while
+        // `transport_live`. The dirty gate in `menu_action` must not
+        // preempt that refusal: prompting "Changes are not saved!"
+        // mid-transport (menu popup still open when a hotkey started
+        // playback, or a queued Ctrl+N landing before the hide tick)
+        // and then silently doing nothing on Yes reads as the discard
+        // having happened. Same ordering rule as the pending-dialog
+        // guard above the dirty gate.
+        let mut state = state_with_commands(&["DELAY : 100"]);
+        assert!(state.dirty());
+        state.set_transport_live(true);
+        for action in ["file.new", "file.open", "file.open-recent:/tmp/x.mcr"] {
+            assert!(
+                matches!(state.menu_action(action), MenuOutcome::Unhandled),
+                "{action} must be refused silently while transport is live"
+            );
+        }
+        assert_eq!(state.collection().len(), 1);
+        assert!(state.dirty());
+        // Transport over: the dirty gate prompts again as usual.
+        state.set_transport_live(false);
+        assert!(matches!(
+            state.menu_action("file.new"),
+            MenuOutcome::ConfirmDiscard(_)
         ));
     }
 
