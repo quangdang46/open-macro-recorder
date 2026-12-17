@@ -17,14 +17,16 @@
 //!
 //! spec-faithful quirks preserved:
 //! - `SaveCommand` trim/store split per form: COMMENT/LABEL/MESSAGE BOX/
-//!   IF MESSAGE store `Text.Trim()`; GOTO/PLAY MACRO/RAS/OPEN URL store
-//!   the control text VERBATIM (only the emptiness check trims); RUN
+//!   IF MESSAGE store `Text.Trim()`; GOTO/RAS store the control text
+//!   VERBATIM (only the emptiness check trims); PLAY MACRO/OPEN URL
+//!   strip a quoted/padded paste spelling before storing; RUN
 //!   CSHARP stores `Text.Trim()`; IF CLIPBOARD stores the raw text.
 //! - Single-line editors sanitize pasted CRLF on save
 //!   ([`single_line_text`]): Slint keeps the `\r`, and a stored raw
 //!   `\r` would split the `.mcr` line on reload.
-//! - OPEN URL rejects `Trim()==""` OR a missing `"http"` substring
-//!   (`IndexOf`, case-sensitive) but stores the untrimmed text.
+//! - OPEN URL rejects blank OR a missing `"http"` substring
+//!   (`IndexOf`, case-sensitive); a quoted/padded paste spelling
+//!   strips before storing (see `path_field_text`).
 //! - PLAY MACRO rejects blank paths and length > 256 with two
 //!   different MessageBox texts; a quoted/padded paste spelling
 //!   strips before storing (see `path_field_text`).
@@ -1583,19 +1585,23 @@ impl UrlDraft {
         Some(Self { url: f.url })
     }
 
-    /// `SaveCommand` — `Trim()==""` OR `IndexOf("http") < 0` rejected;
-    /// the URL stored VERBATIM.
+    /// `SaveCommand` — blank OR `IndexOf("http") < 0` rejected. A
+    /// quoted/padded paste spelling strips first
+    /// (`path_field_text`, the same rule playback unwraps for
+    /// macros already saved that way), so the stored URL is the
+    /// clean one instead of the dirty spelling showing in the
+    /// list/dialog; a quote inside the URL is data and stays.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Url(_))) {
             return Err(DialogReject::WrongCommand);
         }
-        if self.url.trim().is_empty() || !culture_contains(&self.url, "http") {
+        let url = path_field_text(&self.url);
+        if url.is_empty() || !culture_contains(&url, "http") {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_URL_MESSAGE,
                 focus: "url",
             });
         }
-        let url = single_line_text(&self.url);
         reject_last_field_separator(&url)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::Url(UrlDialogFields { url }));
         Ok(())
@@ -1610,26 +1616,26 @@ impl UrlDraft {
     /// `btnTest_Click` "Test launch": C# only blank-checks the textbox
     /// and calls `Process.Start(txPath.Text)` — the draft is NOT applied
     /// to the command and no `http` validation runs, so edits made in
-    /// the dialog never leak into the command on Test or Cancel.
+    /// the dialog never leak into the command on Test or Cancel. The
+    /// launched text is the same quoted/padded-cleaned spelling Save
+    /// would store, so Test opens what playback will open.
     pub fn test_launch(
         &self,
         _cmd: &SharedCommand,
         host: &dyn PlatformHost,
         hooks: &EditDialogHooks,
     ) -> Option<()> {
-        if self.url.trim().is_empty() {
+        let url = path_field_text(&self.url);
+        if url.is_empty() {
             return None;
         }
         // `Process.Start(url)` throws when no handler/browser exists;
         // the unchecked `open_url` discarded that, so a failed Test
         // launch silently did nothing. Surface it like the other
         // dialog errors (the dialog itself stays open).
-        if let Err(e) = host.open_url_checked(&self.url) {
+        if let Err(e) = host.open_url_checked(&url) {
             if let Some(notify) = &hooks.notify {
-                notify(NotifyRequest::error(format!(
-                    "Could not open {}: {e}",
-                    self.url
-                )));
+                notify(NotifyRequest::error(format!("Could not open {url}: {e}")));
             }
         }
         Some(())
@@ -4239,25 +4245,57 @@ mod tests {
     // -- OPEN URL ---------------------------------------------------------------
 
     #[test]
-    fn url_requires_http_and_stores_verbatim() {
+    fn url_requires_http_and_strips_quoted_padded_paste() {
         let cmd = shared(UrlCommand {
             url: "https://a.b".into(),
         });
         let d = UrlDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
         assert_eq!(d.url, "https://a.b");
 
-        // Verbatim store.
-        UrlDraft {
-            url: "  http://x  ".into(),
+        // Regression: a URL pasted with stray surrounding spaces or
+        // in a wrapping pair of double quotes was stored verbatim,
+        // so the dirty spelling showed in the list/dialog and had
+        // to be unwrapped again at playback. The paste artefacts
+        // strip before storing, like the path dialogs.
+        for (pasted, stored) in [
+            ("  http://x  ", "http://x"),
+            (
+                "\"https://example.com/path?q=1\"",
+                "https://example.com/path?q=1",
+            ),
+            ("  \" https://example.com \"  ", "https://example.com"),
+            // A clean URL is stored unchanged.
+            ("https://example.com/a?b=c#d", "https://example.com/a?b=c#d"),
+            // Single quotes are not a paste spelling: kept.
+            ("'https://example.com'", "'https://example.com'"),
+            // A quote inside the URL is data: kept, padding aside.
+            (
+                "  https://example.com/?q=\"x\"  ",
+                "https://example.com/?q=\"x\"",
+            ),
+            (
+                "\"https://example.com/?q=\"x\"\"",
+                "\"https://example.com/?q=\"x\"\"",
+            ),
+        ] {
+            UrlDraft { url: pasted.into() }.commit(&cmd).unwrap();
+            assert!(
+                matches!(
+                    fields(&cmd),
+                    EditDialogFields::Url(ref f) if f.url == stored
+                ),
+                "pasted {pasted:?} should store {stored:?}"
+            );
         }
-        .commit(&cmd)
-        .unwrap();
-        assert!(matches!(
-            fields(&cmd),
-            EditDialogFields::Url(ref f) if f.url == "  http://x  "
-        ));
 
-        for bad in ["", "   ", "ftp://x", "example.com"] {
+        for bad in [
+            "",
+            "   ",
+            "ftp://x",
+            "example.com",
+            "\"example.com\"",
+            "\"\"",
+        ] {
             assert_eq!(
                 UrlDraft { url: bad.into() }.commit(&cmd),
                 Err(DialogReject::MessageFocused {
@@ -4308,6 +4346,18 @@ mod tests {
         // Blank draft launches nothing.
         UrlDraft { url: "   ".into() }.test_launch(&cmd, &host, &hooks);
         assert_eq!(host.calls_named("open_url").len(), 2);
+
+        // A quoted/padded paste launches the clean URL, matching
+        // what Save stores; a quoted-empty draft is blank.
+        UrlDraft {
+            url: "  \"https://quoted.example\"  ".into(),
+        }
+        .test_launch(&cmd, &host, &hooks);
+        let calls = host.calls_named("open_url");
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2].args, "(\"https://quoted.example\")");
+        UrlDraft { url: "\"\"".into() }.test_launch(&cmd, &host, &hooks);
+        assert_eq!(host.calls_named("open_url").len(), 3);
 
         // The command was never mutated by Test launch.
         let stored_url = {
