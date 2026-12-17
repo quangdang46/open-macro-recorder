@@ -6002,12 +6002,15 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
     store.load();
     // Task names derive from the file's basename only, so scheduling
     // this macro would silently replace the schedule of a
-    // same-basename macro in another folder (one shared OS task).
-    // Confirm first, naming both files; declining registers nothing.
+    // same-basename macro in another folder (one shared OS task) —
+    // including, where the OS slot folds case, a basename differing
+    // only in letter case. Confirm first, naming both files;
+    // declining registers nothing.
     if let Some(other) = app::scheduler::colliding_schedule_entry(&store.all, &entry.file) {
         let replace = confirm_yes_no_titled(
             &format!(
-                "A schedule already exists for another macro with the same file name:\n\n{}\n\n\
+                "A schedule already exists for another macro with the same file name \
+                 (ignoring letter case):\n\n{}\n\n\
                  Only one schedule can exist per file name, so scheduling\n{}\n\
                  will replace that schedule.\n\nReplace it?",
                 other.file, entry.file

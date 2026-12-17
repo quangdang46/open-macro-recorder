@@ -619,7 +619,11 @@ impl ScheduledMacros {
         // tasks — the store is a port invention (the specified behaviour has no
         // list), so there is no C# upsert semantics to contradict.
         let new_task_name = task_name(entry);
-        match self.all.iter().position(|e| task_name(e) == new_task_name) {
+        match self
+            .all
+            .iter()
+            .position(|e| task_names_same_slot(&task_name(e), &new_task_name))
+        {
             Some(i) => {
                 self.all[i] = entry.clone();
                 // Drop any further duplicates of the same task name
@@ -630,7 +634,7 @@ impl ScheduledMacros {
                 // over this fresh registration on every startup.
                 let mut seen = false;
                 self.all.retain(|e| {
-                    if task_name(e) != new_task_name {
+                    if !task_names_same_slot(&task_name(e), &new_task_name) {
                         return true;
                     }
                     if seen {
@@ -757,7 +761,7 @@ impl ScheduledMacros {
             // store consistent until then.
             if self.all[i + 1..]
                 .iter()
-                .any(|later| task_name(later) == task_name(m))
+                .any(|later| task_names_same_slot(&task_name(later), &task_name(m)))
             {
                 continue;
             }
@@ -812,7 +816,7 @@ impl ScheduledMacros {
         let Some(spec) = self.platform_spec_key(m, env) else {
             return false; // no backend on this platform, nothing installed
         };
-        let marker = self.load_applied_markers().remove(&task_name(m));
+        let marker = self.applied_marker(&task_name(m));
         if let Some(marker) = &marker {
             // Already healed on an earlier start: stay handled (and
             // silent) until the entry/exe changes, which changes the
@@ -1000,7 +1004,8 @@ impl ScheduledMacros {
             self.remove_cron_marker(m);
         }
         let name = task_name(m);
-        self.all.retain(|e| task_name(e) != name);
+        self.all
+            .retain(|e| !task_names_same_slot(&task_name(e), &name));
         self.save()
     }
 
@@ -1209,10 +1214,15 @@ impl ScheduledMacros {
     }
 
     /// Generic sidecar write: record `spec` under `task`, preserving
-    /// every other entry verbatim (including wrong-typed ones).
+    /// every other entry verbatim (including wrong-typed ones). A
+    /// case-variant key for the same schedule slot (see
+    /// [`task_names_same_slot`]) is dropped first: left behind, its
+    /// stale fingerprint could later look "already applied" for a
+    /// re-added entry whose OS task was overwritten in between.
     fn record_applied_marker(&self, task: &str, spec: &str) {
         let path = self.applied_markers_path();
         let mut map = self.load_applied_markers_raw();
+        map.retain(|k, _| !task_names_same_slot(k, task));
         map.insert(
             task.to_string(),
             serde_json::Value::String(spec.to_string()),
@@ -1229,13 +1239,16 @@ impl ScheduledMacros {
         }
     }
 
-    /// Generic sidecar delete: drop `task`'s marker; remove the file
-    /// when the map empties so no empty sidecar lingers. Other
+    /// Generic sidecar delete: drop `task`'s marker (including a
+    /// case-variant key for the same schedule slot); remove the
+    /// file when the map empties so no empty sidecar lingers. Other
     /// entries (including wrong-typed ones) survive verbatim.
     fn remove_applied_marker(&self, task: &str) {
         let path = self.applied_markers_path();
         let mut map = self.load_applied_markers_raw();
-        if map.remove(task).is_none() {
+        let before = map.len();
+        map.retain(|k, _| !task_names_same_slot(k, task));
+        if map.len() == before {
             return;
         }
         if map.is_empty() {
@@ -1254,9 +1267,20 @@ impl ScheduledMacros {
     /// the SAME spec, and an expired tombstone must keep the gate
     /// closed so the healed entry is not re-applied (and re-fired).
     fn applied_spec_is_current(&self, task: &str, spec: &str) -> bool {
+        self.applied_marker(task)
+            .is_some_and(|k| marker_spec_part(&k) == spec)
+    }
+
+    /// The recorded marker for `task`'s schedule slot, matching a
+    /// case-variant key where the OS slot itself folds case (see
+    /// [`task_names_same_slot`]) — a store entry whose file was
+    /// renamed in case only must still find the boundary/fingerprint
+    /// recorded under the previous spelling.
+    fn applied_marker(&self, task: &str) -> Option<String> {
         self.load_applied_markers()
-            .get(task)
-            .is_some_and(|k| marker_spec_part(k) == spec)
+            .into_iter()
+            .find(|(k, _)| task_names_same_slot(k, task))
+            .map(|(_, v)| v)
     }
 
     /// Persist `m`'s current spec fingerprint under its task name —
@@ -1900,16 +1924,51 @@ pub fn task_name(m: &ScheduledMacro) -> String {
     format!("{file_name} - Macro")
 }
 
+/// Whether two task names occupy the same OS schedule slot. The
+/// task name itself ([`task_name`]) is never rewritten — only the
+/// comparison folds, and only where the OS key folds: on Windows
+/// the Task Scheduler task name (and the filesystem) is
+/// case-insensitive, so `X.mcr - Macro` and `x.mcr - Macro` are
+/// ONE task and the second `/create /f` overwrites the first; on
+/// macOS the default APFS volume is case-insensitive, so the two
+/// spellings name the same `<basename> - Macro.plist` file and the
+/// second write overwrites the first. On Linux the crontab marker
+/// ([`cron_marker`]) and the filesystem are case-sensitive, so
+/// `X.mcr` and `x.mcr` are two distinct, coexisting schedules and
+/// must NOT be merged or warned about. Unicode `to_lowercase`
+/// folding (like the Windows path comparison in this crate) can
+/// only differ from the OS case table on exotic code points,
+/// where erring toward "same slot" is the safe direction for an
+/// overwrite guard. Every slot-identity comparison — collision
+/// confirm, store upsert, `apply_all` dedup, `remove`, applied
+/// markers — goes through here so they cannot disagree.
+fn task_names_same_slot(a: &str, b: &str) -> bool {
+    task_names_same_slot_fold(a, b, cfg!(any(windows, target_os = "macos")))
+}
+
+/// [`task_names_same_slot`] with the platform fold made explicit,
+/// so both arms are unit-testable on any host.
+fn task_names_same_slot_fold(a: &str, b: &str, fold_case: bool) -> bool {
+    a == b || (fold_case && a.to_lowercase() == b.to_lowercase())
+}
+
 /// The stored entry that registering `macro_file_path` would silently
 /// replace: OS task names (and the store upsert key) derive from the
 /// file's basename only ([`task_name`]), so a same-basename macro in
 /// another folder shares one task/plist/cron block — registering it
-/// overwrites the other file's schedule with no trace. Callers must
-/// confirm with the user before [`ScheduledMacros::register`] when
-/// this returns `Some`. Re-scheduling the same file (exact path
-/// match, like the dialog prefill) edits its own entry and is not a
-/// collision. With duplicate entries (hand-edited store) the last
-/// one is the effective registration, so it is the one returned.
+/// overwrites the other file's schedule with no trace. Where the OS
+/// slot folds case ([`task_names_same_slot`]) a basename differing
+/// only in letter case (`X.mcr` vs `x.mcr`, same folder or another)
+/// collides the same way. Callers must confirm with the user before
+/// [`ScheduledMacros::register`] when this returns `Some`.
+/// Re-scheduling the same file (exact path match, like the dialog
+/// prefill) edits its own entry and is not a collision; a
+/// case-variant spelling of the same path still warns, because the
+/// exact-path prefill did not find the stored entry either, so an
+/// unchanged OK would otherwise replace its schedule with fresh
+/// defaults unannounced. With duplicate entries (hand-edited store)
+/// the last one is the effective registration, so it is the one
+/// returned.
 pub fn colliding_schedule_entry<'a>(
     entries: &'a [ScheduledMacro],
     macro_file_path: &str,
@@ -1922,7 +1981,7 @@ pub fn colliding_schedule_entry<'a>(
     entries
         .iter()
         .rev()
-        .find(|e| e.file != macro_file_path && task_name(e) == name)
+        .find(|e| e.file != macro_file_path && task_names_same_slot(&task_name(e), &name))
 }
 
 /// `Path.GetFileName` equivalent: substring after the last platform
@@ -5749,6 +5808,112 @@ mod tests {
             colliding_schedule_entry(&dup, "/b/x.mcr").unwrap().file,
             "/c/x.mcr"
         );
+    }
+
+    /// Case-variant basenames (`X.mcr` vs `x.mcr`): where the OS
+    /// schedule slot folds case (Windows Task Scheduler / NTFS,
+    /// macOS default APFS plist name) the two spellings are one
+    /// slot, so the collision confirm must fire (same folder or
+    /// another) and `register` must replace, not keep a phantom
+    /// pair flip-flopping at every `apply_all`. Where the slot is
+    /// case-sensitive (Linux cron marker + filesystem) they are
+    /// two distinct schedules: no warning, no merge. The fold
+    /// itself is pinned for both arms via the explicit-flag helper
+    /// so the Windows/macOS arm is covered on any host.
+    #[test]
+    fn case_variant_basename_shares_slot_only_where_os_folds_case() {
+        // Fold arm (Windows/macOS semantics).
+        assert!(task_names_same_slot_fold("X.mcr - Macro", "x.mcr - Macro", true));
+        assert!(task_names_same_slot_fold("X.MCR - Macro", "x.mcr - Macro", true));
+        assert!(!task_names_same_slot_fold("x.mcr - Macro", "y.mcr - Macro", true));
+        // Exact arm (Linux semantics).
+        assert!(task_names_same_slot_fold("x.mcr - Macro", "x.mcr - Macro", false));
+        assert!(!task_names_same_slot_fold("X.mcr - Macro", "x.mcr - Macro", false));
+
+        let entries = vec![file_entry("/a/X.mcr", Frequency::Daily)];
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            // Other folder, and same folder with a case-variant
+            // spelling (the exact-path prefill misses that entry,
+            // so the confirm is the only warning).
+            assert_eq!(
+                colliding_schedule_entry(&entries, "/b/x.mcr").unwrap().file,
+                "/a/X.mcr"
+            );
+            assert_eq!(
+                colliding_schedule_entry(&entries, "/a/x.mcr").unwrap().file,
+                "/a/X.mcr"
+            );
+            // Exact same path still edits its own entry silently.
+            assert!(colliding_schedule_entry(&entries, "/a/X.mcr").is_none());
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            assert!(colliding_schedule_entry(&entries, "/b/x.mcr").is_none());
+            assert!(colliding_schedule_entry(&entries, "/a/x.mcr").is_none());
+        }
+    }
+
+    /// `register` upsert + applied-marker keys follow the same
+    /// slot identity as the collision confirm: on case-folding
+    /// platforms scheduling `x.mcr` after `X.mcr` (confirmed by
+    /// the dialog) leaves ONE store entry and ONE marker under
+    /// the new spelling; on Linux both schedules coexist.
+    #[test]
+    fn case_variant_register_and_marker_follow_slot_identity() {
+        let dir = tmpdir("case_variant_slot");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("X.mcr");
+        let fb = dir.join("x.mcr");
+        fs::write(&fa, "DELAY : 1\n").unwrap();
+        // On a case-insensitive filesystem this is the same file;
+        // writing it again is harmless either way.
+        fs::write(&fb, "DELAY : 1\n").unwrap();
+        let pa = fa.to_string_lossy().into_owned();
+        let pb = fb.to_string_lossy().into_owned();
+
+        let env = test_env(Rec::default(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.register(&file_entry(&pa, Frequency::Daily), &env);
+        store.register(&file_entry(&pb, Frequency::Weekly), &env);
+
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            assert_eq!(store.all.len(), 1, "case-variant must not leave a phantom");
+            assert_eq!(store.all[0].file, pb);
+            assert_eq!(store.all[0].frequency, Frequency::Weekly);
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            assert_eq!(store.all.len(), 2, "Linux X.mcr/x.mcr are distinct schedules");
+        }
+
+        // Marker keys: recording under one spelling replaces /
+        // removes a case-variant key only where the slot folds.
+        store.record_applied_marker("X.mcr - Macro", "spec-x");
+        store.record_applied_marker("x.mcr - Macro", "spec-y");
+        let markers = store.load_applied_markers();
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            assert_eq!(markers.len(), 1, "{markers:?}");
+            assert_eq!(markers["x.mcr - Macro"], "spec-y");
+            assert_eq!(
+                store.applied_marker("X.mcr - Macro").as_deref(),
+                Some("spec-y")
+            );
+            store.remove_applied_marker("X.mcr - Macro");
+            assert!(store.load_applied_markers().is_empty());
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            assert_eq!(markers.len(), 2, "{markers:?}");
+            store.remove_applied_marker("X.mcr - Macro");
+            let markers = store.load_applied_markers();
+            assert_eq!(markers.len(), 1, "{markers:?}");
+            assert_eq!(markers["x.mcr - Macro"], "spec-y");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// F5 (macOS side — FIXED by b2q): both colliding files share the
