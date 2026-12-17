@@ -734,11 +734,26 @@ impl MacroCommand for MouseCommand {
 
         match self.mouse_event_code {
             MouseEventCodes::LeftButtonDown
-            | MouseEventCodes::LeftButtonUp
             | MouseEventCodes::RightButtonDown
+            | MouseEventCodes::MiddleButtonDown => {
+                // The held-input registry note goes out BEFORE a
+                // button-down injection: a backend panic after the
+                // button physically went down but before the note
+                // would leave it held and untracked (the stop
+                // cleanup could not release what it never saw),
+                // while a phantom entry for a button that never
+                // went down only costs a harmless extra button-up
+                // from that cleanup.
+                ctx.playback
+                    .note_injected_mouse_button(self.mouse_event_code);
+                ctx.host.send_mouse_button(self.mouse_event_code, 0);
+            }
+            MouseEventCodes::LeftButtonUp
             | MouseEventCodes::RightButtonUp
-            | MouseEventCodes::MiddleButtonDown
             | MouseEventCodes::MiddleButtonUp => {
+                // Opposite order for a release, so a panicking
+                // button-up stays registered and the stop cleanup
+                // retries it.
                 ctx.host.send_mouse_button(self.mouse_event_code, 0);
                 ctx.playback
                     .note_injected_mouse_button(self.mouse_event_code);
@@ -766,12 +781,36 @@ impl MacroCommand for MouseCommand {
                         MouseEventCodes::RightButtonUp,
                     ),
                 };
-                ctx.host.send_mouse_button(down, 0);
                 ctx.playback.note_injected_mouse_button(down);
-                // `PauseExecution(80)` — form-less overload, no stop check.
-                pause_execution(80, 0, None);
-                ctx.host.send_mouse_button(up, 0);
-                ctx.playback.note_injected_mouse_button(up);
+                // A panic anywhere in the click (backend fault on
+                // the down, or on the up itself) must not leave the
+                // button held while playback continues with the
+                // next command — that turns every later move into
+                // a drag: attempt the release once, contained,
+                // then let the panic surface as the command error.
+                // If the release faults too, the down stays
+                // registered so the stop cleanup retries it.
+                let host = ctx.host;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    host.send_mouse_button(down, 0);
+                    // `PauseExecution(80)` — form-less overload, no
+                    // stop check.
+                    pause_execution(80, 0, None);
+                    host.send_mouse_button(up, 0);
+                }));
+                match result {
+                    Ok(()) => ctx.playback.note_injected_mouse_button(up),
+                    Err(payload) => {
+                        let released =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                host.send_mouse_button(up, 0);
+                            }));
+                        if released.is_ok() {
+                            ctx.playback.note_injected_mouse_button(up);
+                        }
+                        std::panic::resume_unwind(payload);
+                    }
+                }
             }
             // Move only positions the cursor.
             _ => {}
@@ -1403,6 +1442,11 @@ mod tests {
         /// When set, `send_key` KeyDown panics after logging — a
         /// backend fault with the key already physically down.
         panic_on_key_down: AtomicBool,
+        /// When set, `send_mouse_button` panics after logging a
+        /// button-down / button-up — a backend fault with the button
+        /// already physically down / the release unconfirmed.
+        panic_on_mouse_down: AtomicBool,
+        panic_on_mouse_up: AtomicBool,
     }
 
     impl PlatformHost for MockHost {
@@ -1418,6 +1462,23 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("mouse:{}:{delta}", code.name()));
+            let is_down = matches!(
+                code,
+                MouseEventCodes::LeftButtonDown
+                    | MouseEventCodes::RightButtonDown
+                    | MouseEventCodes::MiddleButtonDown
+            );
+            let is_up = matches!(
+                code,
+                MouseEventCodes::LeftButtonUp
+                    | MouseEventCodes::RightButtonUp
+                    | MouseEventCodes::MiddleButtonUp
+            );
+            if (is_down && self.panic_on_mouse_down.load(Ordering::Relaxed))
+                || (is_up && self.panic_on_mouse_up.load(Ordering::Relaxed))
+            {
+                panic!("backend fault on mouse button");
+            }
         }
         fn mouse_buttons_swapped(&self) -> bool {
             self.swapped
@@ -1461,6 +1522,7 @@ mod tests {
         stopped: AtomicBool,
         prompt: String,
         noted_keys: Vec<(i32, KeyboardEventType)>,
+        noted_buttons: Vec<MouseEventCodes>,
     }
     impl PlaybackHost for MockPlayback {
         fn is_stopped(&self) -> bool {
@@ -1476,6 +1538,9 @@ mod tests {
         }
         fn note_injected_key(&mut self, vk: i32, event: KeyboardEventType) {
             self.noted_keys.push((vk, event));
+        }
+        fn note_injected_mouse_button(&mut self, code: MouseEventCodes) {
+            self.noted_buttons.push(code);
         }
     }
 
@@ -1509,6 +1574,8 @@ mod tests {
             swapped: false,
             clipboard: Mutex::new(None),
             panic_on_key_down: AtomicBool::new(false),
+            panic_on_mouse_down: AtomicBool::new(false),
+            panic_on_mouse_up: AtomicBool::new(false),
         }
     }
 
@@ -1517,6 +1584,7 @@ mod tests {
             stopped: AtomicBool::new(false),
             prompt: "entered".to_string(),
             noted_keys: Vec::new(),
+            noted_buttons: Vec::new(),
         }
     }
 
@@ -1867,6 +1935,89 @@ mod tests {
                 "mouse:LeftButtonDown:0",
                 "mouse:LeftButtonUp:0"
             ]
+        );
+    }
+
+    #[test]
+    fn mouse_click_panic_still_releases_button() {
+        // Backend fault after the button-down physically landed: the
+        // panic surfaces as the command error, but the button-up is
+        // attempted first and the held-input notes stay balanced —
+        // otherwise the button stays held (a phantom drag) while
+        // playback continues with the next command.
+        let commands = Vec::new();
+        let settings = Settings::default();
+        let host = mock_host();
+        host.panic_on_mouse_down.store(true, Ordering::Relaxed);
+        let mut playback = mock_playback();
+        let mut m = MouseCommand {
+            use_current_position_ignore_xy: true,
+            ..Default::default()
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(&mut m, 0, &commands, &host, &mut playback, &settings)
+        }));
+        assert!(r.is_err());
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec!["mouse:LeftButtonDown:0", "mouse:LeftButtonUp:0"]
+        );
+        assert_eq!(
+            playback.noted_buttons,
+            vec![
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
+            ]
+        );
+
+        // A bare button-down that panics stays registered (note goes
+        // out before injection), so the stop cleanup can release
+        // the physically-held button; no auto-release here, a drag
+        // may legitimately continue.
+        let host = mock_host();
+        host.panic_on_mouse_down.store(true, Ordering::Relaxed);
+        let mut playback = mock_playback();
+        let mut m = MouseCommand {
+            mouse_event_code: MouseEventCodes::LeftButtonDown,
+            use_current_position_ignore_xy: true,
+            ..Default::default()
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(&mut m, 0, &commands, &host, &mut playback, &settings)
+        }));
+        assert!(r.is_err());
+        assert_eq!(*host.events.lock().unwrap(), vec!["mouse:LeftButtonDown:0"]);
+        assert_eq!(
+            playback.noted_buttons,
+            vec![MouseEventCodes::LeftButtonDown]
+        );
+
+        // A click whose button-up panics retries the release once;
+        // when that also faults the down stays registered (no up
+        // note) so the stop cleanup retries it instead of the
+        // registry believing the button was released.
+        let host = mock_host();
+        host.panic_on_mouse_up.store(true, Ordering::Relaxed);
+        let mut playback = mock_playback();
+        let mut m = MouseCommand {
+            use_current_position_ignore_xy: true,
+            ..Default::default()
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(&mut m, 0, &commands, &host, &mut playback, &settings)
+        }));
+        assert!(r.is_err());
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec![
+                "mouse:LeftButtonDown:0",
+                "mouse:LeftButtonUp:0",
+                "mouse:LeftButtonUp:0",
+            ]
+        );
+        assert_eq!(
+            playback.noted_buttons,
+            vec![MouseEventCodes::LeftButtonDown]
         );
     }
 
