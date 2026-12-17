@@ -7,6 +7,22 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: ui paste/copy/cut/clipboard 24/0, engine
+  prompt_int 1/0, app int_answer 1/0): pasting clipboard text with
+  lone-CR line endings (a clipboard-manager rewrite the copy
+  read-back already accepts, so cut could delete lines that paste
+  then could not restore) now splits CR/CRLF/LF like the file
+  reader, and paste is capped at the same 1,000,000-command bound
+  as file parsing instead of bypassing it; and the REPEAT
+  prompt-for-count answer now parses with one numeric-field
+  grammar in the GUI, compiled runner and terminal prompt, so
+  `1,000`, `2.9` or an over-i32 magnitude no longer silently
+  revert to 1 outside the GUI. Residuals: paste has no byte cap
+  (one huge line still costs what the host clipboard allocated),
+  paste abort stays silent, paste-replacing a multi-selection is
+  two undo entries, and the UI keeps its own identical copy of
+  the numeric-field parser.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: ui launcher bin 17/0, ui undo_ 17/0): a second
   launcher instance now forwards before the chrome-theme probe, font
   registration walks, settings load and launcher store load, so it
