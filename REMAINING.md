@@ -6,6 +6,22 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-17 (targeted tests green on
+  the merged head: engine macos_pure 8/0, engine separator pin
+  1/0, ui separator 9/0): macOS hotkey dispatch no longer lets a
+  subset chord shadow a fuller one — among subset-matching chords
+  the one with the most modifiers wins (ties keep registration
+  order), so e.g. abort Ctrl+Q no longer silently kills Play/Pause
+  Ctrl+Shift+Q, and stored subset pairs need no migration; and
+  separator text is now consistent across single-field commands:
+  MESSAGE BOX / IF MESSAGE / RUN CSHARP rejoin the tail on load
+  like TYPE TEXT already did, and the SET CLIPBOARD prompt, TYPE
+  DATE, TYPE ENVIRONMENT, TYPE TEXT, MESSAGE BOX, IF MESSAGE and
+  RUN CSHARP dialogs accept " : " text the loader can represent
+  (only truly lossy shapes stay rejected). Residuals: equal-
+  specificity non-nested macOS chords stay first-registered-wins,
+  raw path/name/URL fields still cannot contain " : ", and real
+  Windows/macOS checks remain below.
 - One more audit slice merged 2026-12-17 (targeted tests green on
   the merged head: engine command_parsers 6/0, corpus_roundtrip
   7/0, mcr_roundtrip_losses 7/0), plus a flow-control audit that
