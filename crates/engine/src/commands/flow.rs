@@ -399,30 +399,51 @@ impl MacroCommand for GotoCommand {
     }
 }
 
-/// `ExitLoopCommand` — forward scan counting nested REPEAT/ENDREPEAT to
-/// find the matching ENDREPEAT, pops the repeater and jumps there.
-/// Unterminated loop returns `count - 1` (end of list).
+/// The EXIT LOOP target of the row at `ctx.index`: the first
+/// ENDREPEAT after it at depth 0 relative to that row, counting
+/// nested REPEAT/ENDREPEAT pairs in between. This is deliberately
+/// not the innermost active repeater's matching ENDREPEAT: reached
+/// by a jump into an inner body whose REPEAT never executed, the
+/// scan still lands on the inner ENDREPEAT, and outside any loop
+/// it lands on the first stray ENDREPEAT (or none, when every later
+/// ENDREPEAT belongs to a later REPEAT). Kept as the fallback for
+/// contexts without a precomputed structure index, whose
+/// `exit_loop_end` reproduces this scan in O(1) — the scan itself
+/// re-probes the whole loop body after the EXIT LOOP on every
+/// execution, which is quadratic when an outer loop re-enters a
+/// long-bodied inner loop whose EXIT LOOP sits near its top.
+fn exit_loop_target_scan(ctx: &CommandContext) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = ctx.index;
+    loop {
+        i += 1;
+        if i >= ctx.commands.len() {
+            return None;
+        }
+        match ctx.command_kind(i) {
+            Some(CommandKind::EndRepeat) => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            Some(CommandKind::Repeat) => depth += 1,
+            _ => {}
+        }
+    }
+}
+
+/// `ExitLoopCommand` — jumps to the ENDREPEAT its forward scan
+/// finds (see `exit_loop_target_scan`), popping every repeater
+/// whose loop that jump leaves. No such ENDREPEAT returns
+/// `count - 1` (end of list) without popping.
 pub struct ExitLoopCommand;
 
 impl MacroCommand for ExitLoopCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        let mut depth = 0usize;
-        let mut i = ctx.index;
-        let end = loop {
-            i += 1;
-            if i >= ctx.commands.len() {
-                break None;
-            }
-            match ctx.command_kind(i) {
-                Some(CommandKind::EndRepeat) => {
-                    if depth == 0 {
-                        break Some(i);
-                    }
-                    depth -= 1;
-                }
-                Some(CommandKind::Repeat) => depth += 1,
-                _ => {}
-            }
+        let end = match ctx.structure.and_then(|s| s.exit_loop_end(ctx.index)) {
+            Some(end) => end,
+            None => exit_loop_target_scan(ctx),
         };
         match end {
             Some(i) => {
@@ -1652,7 +1673,22 @@ mod tests {
                     stopped: AtomicBool::new(false),
                     paused: AtomicBool::new(false),
                 };
-                let mut cx = ctx(i, &commands, &labels, &mut repeaters, &host, &mut playback, &settings);
+                let mut cx = ctx(
+                    i,
+                    &commands,
+                    &labels,
+                    &mut repeaters,
+                    &host,
+                    &mut playback,
+                    &settings,
+                );
+                // EXIT LOOP has no dedicated kind, so its target is
+                // pinned for every row, not just EXIT LOOP rows.
+                assert_eq!(
+                    index.exit_loop_end(i),
+                    Some(exit_loop_target_scan(&cx)),
+                    "exit_loop_end at {i} in {kinds:?}"
+                );
                 match kinds[i] {
                     CommandKind::Repeat => assert_eq!(
                         index.repeat_end(i),
@@ -1762,5 +1798,159 @@ mod tests {
             "else probes {} for depth {DEPTH}",
             probes.load(Ordering::Relaxed)
         );
+    }
+
+    #[test]
+    fn exit_loop_with_index_probes_no_body_and_keeps_malformed_semantics() {
+        // Regression: EXIT LOOP forward-scanned to its ENDREPEAT on
+        // every execution, re-probing (locking) the whole loop body
+        // after it. An outer loop re-entering a long-bodied inner
+        // loop whose EXIT LOOP sits near its top therefore paid
+        // O(body) per outer iteration for a body that never runs,
+        // all inside one process() call the stop flag cannot
+        // interrupt. With the precomputed index it probes nothing.
+        use crate::command::StructureIndex;
+        const BODY: usize = 512;
+        let host = MockHost;
+        let settings = Settings::default();
+        let labels = HashMap::new();
+
+        // REPEAT, EXIT LOOP, BODY rows, ENDREPEAT: repeated
+        // executions (as an outer loop would cause) stay O(1).
+        let probes = Arc::new(AtomicUsize::new(0));
+        let mut commands = vec![
+            counting_cmd(CommandKind::Repeat, &probes),
+            counting_cmd(CommandKind::Other, &probes),
+        ];
+        commands.extend((0..BODY).map(|_| counting_cmd(CommandKind::Other, &probes)));
+        commands.push(counting_cmd(CommandKind::EndRepeat, &probes));
+        let last = commands.len() - 1;
+        let index = StructureIndex::build(&commands);
+        let mut repeaters: Vec<RepeatState> = Vec::new();
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
+        let mut cx = ctx(
+            1,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        cx.structure = Some(&index);
+        probes.store(0, Ordering::Relaxed);
+        for _ in 0..64 {
+            cx.repeaters.push(RepeatState {
+                nested_prefix: true,
+                ..RepeatState::new(0, 3)
+            });
+            assert_eq!(ExitLoopCommand.process(&mut cx), Some(last));
+            assert!(cx.repeaters.is_empty());
+        }
+        assert_eq!(probes.load(Ordering::Relaxed), 0);
+
+        // Malformed/crossing shapes keep the scan's semantics with
+        // the index: (kinds, EXIT LOOP row, active REPEAT rows)
+        // -> (jump target, surviving REPEAT rows).
+        let run = |kinds: &[CommandKind], at: usize, active: &[usize]| {
+            let commands: Vec<SharedCommand> = kinds.iter().map(|&k| cmd(k)).collect();
+            let index = StructureIndex::build(&commands);
+            let mut repeaters: Vec<RepeatState> = active
+                .iter()
+                .map(|&i| RepeatState {
+                    nested_prefix: true,
+                    ..RepeatState::new(i, 3)
+                })
+                .collect();
+            let mut playback = MockPlayback {
+                stopped: AtomicBool::new(false),
+                paused: AtomicBool::new(false),
+            };
+            let mut cx = ctx(
+                at,
+                &commands,
+                &labels,
+                &mut repeaters,
+                &host,
+                &mut playback,
+                &settings,
+            );
+            cx.structure = Some(&index);
+            let target = ExitLoopCommand.process(&mut cx);
+            let surviving: Vec<usize> = cx.repeaters.iter().map(|r| r.command_index).collect();
+            (target, surviving)
+        };
+        use CommandKind::{Else, EndIf, EndRepeat, If, Other, Repeat};
+        // Jumped into the inner body (inner REPEAT never executed):
+        // lands on the INNER ENDREPEAT and keeps the outer repeater,
+        // whose own ENDREPEAT is further ahead.
+        assert_eq!(
+            run(
+                &[Repeat, Repeat, Other, EndRepeat, Other, EndRepeat],
+                2,
+                &[0]
+            ),
+            (Some(3), vec![0])
+        );
+        // Nested pairs after the EXIT LOOP are skipped whole.
+        assert_eq!(
+            run(
+                &[Other, Repeat, Repeat, EndRepeat, EndRepeat, EndRepeat],
+                0,
+                &[1]
+            ),
+            (Some(5), vec![])
+        );
+        // Crossing IF structure is invisible to the scan.
+        assert_eq!(
+            run(&[Repeat, If, Other, EndIf, EndRepeat], 2, &[0]),
+            (Some(4), vec![])
+        );
+        assert_eq!(
+            run(&[If, Repeat, Other, EndRepeat, Else, EndIf], 2, &[1]),
+            (Some(3), vec![])
+        );
+        // Outside any loop with only a later matched pair ahead: no
+        // depth-0 ENDREPEAT, so it truncates to the last row and
+        // pops nothing (and does not panic on the empty stack).
+        assert_eq!(
+            run(&[Other, Repeat, Other, EndRepeat], 0, &[]),
+            (Some(3), vec![])
+        );
+        // Unterminated enclosing loop: same truncation, repeater kept.
+        assert_eq!(run(&[Repeat, Other, Other], 1, &[0]), (Some(2), vec![0]));
+    }
+
+    #[test]
+    #[should_panic(expected = "Stack empty.")]
+    fn exit_loop_stray_endrepeat_with_index_panics_on_empty_stack() {
+        // EXIT LOOP outside any loop but with a stray ENDREPEAT
+        // ahead finds that ENDREPEAT and then pops an empty stack —
+        // the index must not turn this into the truncation path.
+        use crate::command::StructureIndex;
+        let commands = vec![cmd(CommandKind::Other), cmd(CommandKind::EndRepeat)];
+        let index = StructureIndex::build(&commands);
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let host = MockHost;
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
+        let settings = Settings::default();
+        let mut cx = ctx(
+            0,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        cx.structure = Some(&index);
+        ExitLoopCommand.process(&mut cx);
     }
 }

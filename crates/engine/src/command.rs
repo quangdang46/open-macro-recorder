@@ -168,20 +168,26 @@ impl RepeatState {
     }
 }
 
-
 /// Precomputed structural matching for one loaded command list:
-/// each REPEAT's matching ENDREPEAT and each IF/ELSE skip target,
-/// built in one O(n) pass when the list is loaded for playback.
+/// each REPEAT's matching ENDREPEAT, each IF/ELSE skip target and
+/// each row's EXIT LOOP target, built in O(n) passes when the list
+/// is loaded for playback.
 ///
 /// The depth-counted scans these replace are linear per command,
 /// which makes playback through deeply nested REPEAT/IF structure
 /// quadratic in the depth across commands (each ENDREPEAT rescanned
-/// its whole body, each ELSE rescanned to its ENDIF). Targets here
-/// reproduce those scans exactly, including malformed structure:
-/// an unterminated REPEAT has no match, an IF skip stops at the
-/// first depth-0 ELSE or ENDIF, an ELSE skip at the ENDIF balancing
-/// the IFs after it (stray ELSEs included), and a skip with no
-/// terminator lands on the last command, like the capped scan.
+/// its whole body, each ELSE rescanned to its ENDIF, and an EXIT
+/// LOOP ahead of a long loop body rescanned that body on every
+/// outer iteration). Targets here reproduce those scans exactly,
+/// including malformed structure: an unterminated REPEAT has no
+/// match, an IF skip stops at the first depth-0 ELSE or ENDIF, an
+/// ELSE skip at the ENDIF balancing the IFs after it (stray ELSEs
+/// included), a skip with no terminator lands on the last command
+/// like the capped scan, and an EXIT LOOP target is the first
+/// ENDREPEAT after the row at depth 0 relative to that row — which
+/// is not always the innermost active loop's ENDREPEAT (a jump into
+/// an inner body, or an EXIT LOOP outside any loop, still scans
+/// from its own row).
 pub struct StructureIndex {
     kinds: Vec<CommandKind>,
     /// Matching ENDREPEAT per REPEAT row; `u32::MAX` elsewhere and
@@ -189,6 +195,11 @@ pub struct StructureIndex {
     repeat_end: Vec<u32>,
     /// Skip target per IF/ELSE row; `u32::MAX` elsewhere.
     skip_target: Vec<u32>,
+    /// EXIT LOOP target per row: the first ENDREPEAT after the row
+    /// at depth 0 relative to it; `u32::MAX` when there is none.
+    /// Stored for every row because EXIT LOOP has no dedicated
+    /// [`CommandKind`]; only `ExitLoopCommand` reads its own row.
+    exit_end: Vec<u32>,
 }
 
 impl StructureIndex {
@@ -256,10 +267,34 @@ impl StructureIndex {
                 }
             }
         }
+        // EXIT LOOP targets in one reverse pass. The stack holds
+        // the ENDREPEATs to the right that are still exposed at
+        // depth 0 for a scan starting just left of them: an
+        // ENDREPEAT exposes itself, and a REPEAT consumes the
+        // nearest exposed ENDREPEAT (a scan starting before the
+        // REPEAT counts it as nesting, so that ENDREPEAT only
+        // brings the depth back to 0). The scan from row `i` starts
+        // after `i`, so its target is the stack top before row `i`
+        // itself is folded in.
+        let mut exit_end = vec![u32::MAX; n];
+        let mut exposed_ends: Vec<usize> = Vec::new();
+        for i in (0..n).rev() {
+            if let Some(&end) = exposed_ends.last() {
+                exit_end[i] = end as u32;
+            }
+            match kinds[i] {
+                CommandKind::EndRepeat => exposed_ends.push(i),
+                CommandKind::Repeat => {
+                    exposed_ends.pop();
+                }
+                _ => {}
+            }
+        }
         Self {
             kinds,
             repeat_end,
             skip_target,
+            exit_end,
         }
     }
 
@@ -289,6 +324,17 @@ impl StructureIndex {
             }
             _ => None,
         }
+    }
+
+    /// EXIT LOOP target of the row at `index`: outer `None` when
+    /// the row is out of range (caller falls back to its scan),
+    /// inner `None` when no depth-0 ENDREPEAT follows the row.
+    pub fn exit_loop_end(&self, index: usize) -> Option<Option<usize>> {
+        let &end = self.exit_end.get(index)?;
+        Some(match end {
+            u32::MAX => None,
+            end => Some(end as usize),
+        })
     }
 }
 
