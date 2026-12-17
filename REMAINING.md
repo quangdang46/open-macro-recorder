@@ -6,6 +6,22 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-17 (targeted tests green on
+  the merged head: app scheduler 85/0, ui wait/settings 9/0): the
+  WAIT FOR USER dialog now rejects a resume chord changed to equal
+  the abort-playback chord (previously the chord resumed instead of
+  aborting for the whole wait), and a pre-existing stored hotkey
+  conflict no longer wedges Settings OK for unrelated edits in the
+  main or launcher dialog; and the scheduler backends were fixed so
+  the macOS launchd agent is actually reloaded after apply
+  (`launchctl load`, previously a bare `load` shell error left
+  schedules not running until next login) and a Linux crontab
+  managed block missing its end marker no longer deletes the user's
+  own jobs below it on upsert/remove. Residuals: two enabled
+  launcher entries on the same chord still register first-wins with
+  no UI status, and real launchctl/schtasks/cron-daemon checks
+  remain below.
+
 - Whole-repo user-facing audit batches have been landing continuously
   since the resume: commands, dialogs/flows, CLI/scheduler/compile,
   settings, platform backends, accessibility, tray, high-contrast
@@ -23,10 +39,7 @@ verified on the target platform.
   other WAIT commands) and counts chord/watch registration time
   inside its timeout. Residuals: a pause landing between the
   waiting-flag check and WAIT FOR USER arming can still set paused
-  mid-wait (needs engine ordering work), a resume chord equal to
-  the abort chord resumes instead of aborting (dialog does not
-  reject the duplicate), and real Windows/macOS checks remain
-  below.
+  mid-wait (needs engine ordering work), real Windows/macOS checks remain below.
 - Two more audit slices merged 2026-12-17 (targeted tests green on
   the merged head, engine mcr_parse 37/0 + ui dialogs_edit 168/0):
   a no-BOM UTF-16/32 macro whose payload is mostly characters above
