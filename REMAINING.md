@@ -87,6 +87,19 @@ verified on the target platform.
   16/0 on the merged head). Sleep-gap recording still differs by
   platform clock (Windows tick counts suspend, Linux/macOS
   monotonic excludes it).
+  WAIT commands freeze while playback is paused since 2026-12-17:
+  the deadline and the condition poll both hold (a pause during a
+  timed WAIT no longer lets it time out behind the Paused status,
+  and an indefinite WAIT no longer consumes its condition while
+  paused; stop still breaks the freeze promptly, WAIT FOR USER
+  unchanged, DELAY keeps its pinned boundary-pause semantics).
+  Mouse buttons release on backend panic since 2026-12-17, mirroring
+  the keyboard chord guards: a click that panics mid-press attempts
+  one contained release and otherwise stays registered for stop
+  cleanup, and a bare button-down registers before injecting so a
+  panic or stop race cannot leave it held untracked (engine
+  wait/mouse/pause 72/0 on the merged head; real-desktop pause and
+  panic checks above).
 - Unknown GUI arguments are usage errors since 2026-12-17: a
   typo'd flag, stray positional, second file, or empty argument
   exits 1 naming the argument instead of silently opening an
