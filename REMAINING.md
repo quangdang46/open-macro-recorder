@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: ui edit_flow 129/0, engine updown 1/0, ui
+  updown 4/0): paste now has a byte cap (the same 256 MiB bound
+  the macro file reader uses, checked before parsing, no full-text
+  clone) on top of the command cap, a paste abort (parse error
+  with line number, command cap, byte cap) shows a warning naming
+  the reason instead of silently doing nothing, and
+  paste-replacing a multi-selection is a single undo entry —
+  one undo removes the pasted rows and restores the replaced rows
+  at their original indices (a non-contiguous selection previously
+  came back as one mis-ordered block after two undos); and the
+  numeric up-down field grammar now lives once in the engine
+  (`parse_updown_decimal`, with `parse_updown_int` as its
+  truncating wrapper), deleting the identical UI copy so GUI,
+  runner and terminal parsing cannot drift, with every caller's
+  clamp range and fallback unchanged. Residuals: empty/non-macro
+  clipboard paste stays a silent no-op by design, the host
+  clipboard read itself still allocates before the cap applies
+  (Wayland portal already caps at 32 MiB), and undo does not
+  re-select restored rows (consistent with undo-delete).
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: ui paste/copy/cut/clipboard 24/0, engine
   prompt_int 1/0, app int_answer 1/0): pasting clipboard text with
   lone-CR line endings (a clipboard-manager rewrite the copy
