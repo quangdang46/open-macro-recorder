@@ -12,7 +12,9 @@
 //!   `CommandsChanged` (only real commands do).
 //! - The first `KeyUp` after start/resume is skipped when the command list
 //!   is empty or `just_resumed` is set (the hotkey that started recording
-//!   must not be captured).
+//!   must not be captured) — except the release of a key whose `KeyDown`
+//!   was recorded before the pause and is still held, which must pair
+//!   with that `KeyDown` instead of leaving the key down at playback.
 //! - `Stop` trims trailing `DELAY` commands (`RemoveLastDelays`).
 //! - `RecordingMouse.Create` precedence: mouse-offsets delta ('C' mode) →
 //!   foreground-window-relative ('R' mode, only inside the fg rect and only
@@ -612,6 +614,21 @@ impl Recorder {
         }));
     }
 
+    /// Whether the latest recorded event for `vk` is a KeyDown — i.e.
+    /// the key was pressed during recording and not yet released in
+    /// the recorded list. Scans the list itself (not a side set) so
+    /// trims and `clear()` are automatically reflected.
+    fn has_unmatched_key_down(&self, vk: i32) -> bool {
+        matches!(
+            self.commands
+                .iter()
+                .rev()
+                .filter_map(keyboard_info)
+                .find(|(code, _)| *code == vk),
+            Some((_, KeyboardEventType::KeyDown))
+        )
+    }
+
     fn on_key_event_inner(
         &mut self,
         vk: i32,
@@ -633,8 +650,24 @@ impl Recorder {
         // block, so a skipped keyup leaves it set (every keyup is dropped
         // until the next keydown/accepted event). The skip is gated on
         // `keyEventCode == 257`, so syskey-ups bypass it.
+        //
+        // One exception: a key whose KeyDown was recorded before the
+        // pause and is still held (its latest recorded event is that
+        // KeyDown — auto-repeat KeyDowns included). Dropping its
+        // release would leave the key — typically a modifier — down
+        // for every later command at playback. The resume chord is
+        // unaffected: its KeyDown happened while paused, so it has no
+        // unmatched recorded KeyDown and its KeyUp still drops. The
+        // held release also must not consume the suppression, or the
+        // resume chord's KeyUp (released after it) would record as an
+        // orphan.
+        let held_release = event == KeyboardEventType::KeyUp
+            && !is_sys
+            && self.just_resumed
+            && self.has_unmatched_key_down(vk);
         if event == KeyboardEventType::KeyUp
             && !is_sys
+            && !held_release
             && (self.just_resumed || self.commands.is_empty())
         {
             if clear_just_resumed_on_skip {
@@ -642,7 +675,9 @@ impl Recorder {
             }
             return;
         }
-        self.just_resumed = false;
+        if !held_release {
+            self.just_resumed = false;
+        }
         self.add_delay(host, hook_ms);
         self.add(shared(KeyboardCommand {
             key_code: vk,
@@ -1587,6 +1622,56 @@ mod tests {
         host.tick_ms = 24;
         rec.on_key_event(0x43, KeyboardEventType::KeyUp, &host, &settings);
         assert_eq!(rec.command_count(), before);
+    }
+
+    /// A key pressed before pause and released after resume must keep
+    /// its recorded KeyDown/KeyUp pair: the just-resumed suppression
+    /// exists for the resume chord (whose KeyDown happened while
+    /// paused and was never recorded), but applying it to a held
+    /// modifier leaves that modifier down for every later command at
+    /// playback. The held release must not consume the suppression
+    /// either — the resume chord's own KeyUp still drops.
+    #[test]
+    fn key_held_through_pause_records_its_release_after_resume() {
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(0xA0, KeyboardEventType::KeyDown, &host, &settings); // LSHIFT
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        host.tick_ms = 30;
+        rec.on_key_event(0x41, KeyboardEventType::KeyUp, &host, &settings);
+        rec.pause();
+        host.tick_ms = 100;
+        rec.resume(&host);
+        // Shift was held through the pause; its release pairs with the
+        // recorded KeyDown and must record.
+        host.tick_ms = 110;
+        rec.on_key_event(0xA0, KeyboardEventType::KeyUp, &host, &settings);
+        // Resume-chord key: KeyDown was never recorded, so its KeyUp
+        // is still suppressed.
+        host.tick_ms = 120;
+        rec.on_key_event(0x51, KeyboardEventType::KeyUp, &host, &settings);
+        host.tick_ms = 130;
+        rec.on_key_event(0x42, KeyboardEventType::KeyDown, &host, &settings);
+        host.tick_ms = 140;
+        rec.on_key_event(0x42, KeyboardEventType::KeyUp, &host, &settings);
+
+        let keys: Vec<(i32, KeyboardEventType)> = rec
+            .commands()
+            .iter()
+            .filter_map(|c| c.lock().unwrap().keyboard_key_info())
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (0xA0, KeyboardEventType::KeyDown),
+                (0x41, KeyboardEventType::KeyDown),
+                (0x41, KeyboardEventType::KeyUp),
+                (0xA0, KeyboardEventType::KeyUp),
+                (0x42, KeyboardEventType::KeyDown),
+                (0x42, KeyboardEventType::KeyUp),
+            ]
+        );
     }
 
     #[test]
