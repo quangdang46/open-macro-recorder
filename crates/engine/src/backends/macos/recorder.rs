@@ -24,10 +24,11 @@
 //!   `MouseEventCodes::Other(523/524)`, the inert `WM_XBUTTON*` codes
 //!   Windows records (W4-M1 — the reference implementation mapped every
 //!   `OtherMouse*` to `Middle`, making buttons 3+ live middle clicks)
-//! - `Scroll { delta_y, delta_x }` -> `Recorder::on_mouse_wheel` with
-//!   `WheelScroll { code: Wheel, raw_delta: delta_y,
-//!   units_per_notch: MACOS_SCROLL_UNITS_PER_NOTCH, use_current_position: true }`
-//!   (note the specified `Math.Round` vs truncating `wheel_delta_units` caveat on
+//! - `Scroll { delta_y, delta_x }` -> one `Recorder::on_mouse_wheel`
+//!   per nonzero axis (`Wheel` for `delta_y`, `HorizontalWheel` for
+//!   `delta_x`) with `units_per_notch: MACOS_SCROLL_UNITS_PER_NOTCH,
+//!   use_current_position: true` (note the specified `Math.Round` vs
+//!   truncating `wheel_delta_units` caveat on
 //!   [`MACOS_SCROLL_UNITS_PER_NOTCH`])
 //!
 //! Events injected by this process (playback) are filtered out via
@@ -106,12 +107,12 @@ pub enum RecordedInputEvent {
         x: i32,
         y: i32,
     },
-    /// Scroll wheel. `delta_y` is the raw
-    /// `kCGScrollWheelEventDeltaAxis1` value; convert with
-    /// `round(delta / MACOS_SCROLL_UNITS_PER_NOTCH)` and record with
-    /// `UseCurrentPositionIgnoreXY` semantics (`RecordScroll`).
-    /// Only Axis1 is read — horizontal scroll (Axis2) is never
-    /// recorded, matching the reference (`delta_x` is always 0).
+    /// Scroll wheel. `delta_y` / `delta_x` are the raw
+    /// `kCGScrollWheelEventDeltaAxis1` / `Axis2` values; convert each
+    /// with `round(delta / MACOS_SCROLL_UNITS_PER_NOTCH)` and record
+    /// with `UseCurrentPositionIgnoreXY` semantics — one wheel
+    /// command per nonzero axis (vertical `Wheel`, horizontal
+    /// `HorizontalWheel`).
     Scroll { delta_y: i32, delta_x: i32 },
     /// Keyboard event whose macOS keycode has no VK mapping
     /// (`mac_keycode_to_vk` returned `None`, including keycodes outside
@@ -319,18 +320,16 @@ fn convert_event(
             })
         }
         CGEventType::ScrollWheel => {
-            // Reference `MacInput.RecordScroll` reads ONLY
-            // `kCGScrollWheelEventDeltaAxis1` and returns when it is 0 —
-            // horizontal scroll (Axis2) is never recorded.
+            // Both axes: a purely horizontal scroll must record too
+            // (the consumer emits a HorizontalWheel command for
+            // `delta_x`), like the other platform recorders.
             let delta_y =
                 event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1);
-            if delta_y == 0 {
-                return None;
-            }
-            Some(RecordedInputEvent::Scroll {
-                delta_y: delta_y as i32,
-                delta_x: 0,
-            })
+            let delta_x =
+                event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2);
+            let (delta_y, delta_x) =
+                crate::backends::macos_pure::recorded_scroll_deltas(delta_y, delta_x)?;
+            Some(RecordedInputEvent::Scroll { delta_y, delta_x })
         }
         _ => None,
     }
