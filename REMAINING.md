@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: engine macos_pure 11/0, ui bin 18/0, plus an
+  aarch64-apple-darwin engine tests check PASS on the slice):
+  macOS volume/media keys are now received as aux-control
+  (system-defined) events — a hotkey bound to VolumeUp/
+  MediaPlayPause/etc. actually fires (press and release swallowed
+  only when a registered chord matches, otherwise the system
+  volume/media behaviour passes through untouched), recording
+  captures them as key commands, and WAIT FOR USER wakes on them,
+  instead of all three silently ignoring the physical keys; and a
+  second GUI instance now forwards to the running instance before
+  the chrome-theme probe, font registration walks and settings
+  load, so double-clicking a macro while the app is open forwards
+  fast, cannot panic on a missing display before forwarding, and
+  cannot clobber the running instance's settings via a stale
+  registry import. Residuals: whether the HID event tap receives
+  aux-control events, modifier flags on real aux events, and the
+  swallow behaviour against the volume HUD remain DOC-20; the
+  launcher still loads fonts/settings before its instance check;
+  MediaStop/brightness have no VK mapping and stay pass-through.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: ui bin 17/0, app play_payload/permission 7+2/0,
   plus aarch64-apple-darwin ui and app/runner checks PASS on the
   slices): a second GUI instance now forwards to the running
