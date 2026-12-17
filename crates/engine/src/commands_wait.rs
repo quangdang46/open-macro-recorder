@@ -315,6 +315,25 @@ impl MacroCommand for WaitForUserCommand {
         let return_flow = Arc::new(AtomicBool::new(false));
         let abort_macro = Arc::new(AtomicBool::new(false));
 
+        // Pause is disabled DURING the wait (the playback chords
+        // unregister below and `pause()` drops requests while
+        // waiting), but a pause landing just before this command
+        // starts — a strip click or pause-on-mouse racing the
+        // command boundary — leaves playback paused at entry.
+        // Freeze before arming the watch/chords, like the other
+        // WAIT commands: otherwise the timeout expires behind the
+        // "Paused" status and the click that resumes playback is
+        // itself consumed as the any-input resume signal. Stop
+        // breaks the freeze and the tail below still runs once.
+        while ctx.playback.is_paused() && !ctx.playback.is_stopped() {
+            ctx.pause(50, 0);
+        }
+        // Anchor the deadline at command entry (after the entry
+        // freeze): arming the watch/chords can block for seconds
+        // on a first-use event-tap spawn, and that setup time is
+        // part of the wait the user asked for — anchoring after
+        // registration made a short timeout last setup + timeout.
+        let start = ctx.host.tick_count();
         ctx.playback.pause_play_wait_for_user();
         // Drop stale deferred unregisters from a panicked previous wait
         // on this worker thread — they must not fire under a new owner.
@@ -392,7 +411,6 @@ impl MacroCommand for WaitForUserCommand {
         // `elapsed < timeout` false immediately (the parser already abs'd
         // file-loaded values; programmatic negatives exit like the specified).
         let timeout = self.pause_in_milliseconds;
-        let start = ctx.host.tick_count();
         while !return_flow.load(Ordering::SeqCst)
             && (timeout == 0 || ctx.host.tick_count() - start < timeout)
             && !ctx.playback.is_stopped()
@@ -841,6 +859,9 @@ mod tests {
         registered: Mutex<Vec<(i32, HotkeyModifiers)>>,
         unregistered: Mutex<Vec<(i32, HotkeyModifiers)>>,
         register_result: bool,
+        /// Artificial registration latency (a first-use event-tap
+        /// spawn can block for seconds on some backends).
+        register_delay_ms: u64,
         /// VK codes whose `on_press` fires synchronously on registration.
         fire_on_register: Vec<i32>,
         /// Synthetic input schedule (ms offsets from watch creation) for
@@ -867,6 +888,7 @@ mod tests {
                 registered: Mutex::new(Vec::new()),
                 unregistered: Mutex::new(Vec::new()),
                 register_result: true,
+                register_delay_ms: 0,
                 fire_on_register: Vec::new(),
                 poll_events: Mutex::new(Vec::new()),
                 watch_fired: Arc::new(AtomicBool::new(false)),
@@ -885,6 +907,9 @@ mod tests {
             mods: HotkeyModifiers,
             mut on_press: Box<dyn FnMut() + Send>,
         ) -> bool {
+            if self.register_delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(self.register_delay_ms));
+            }
             self.registered.lock().unwrap().push((vk, mods));
             if self.register_result && self.fire_on_register.contains(&vk) {
                 on_press();
@@ -1405,6 +1430,96 @@ mod tests {
         cmd.wait_for_anything = false;
         cmd.process(&mut f.ctx());
         assert_eq!(f.playback.stop_calls.get(), 1);
+        assert_eq!(f.playback.resume_wait_calls.get(), 1);
+    }
+
+    #[test]
+    fn wait_for_user_timeout_counts_registration_time() {
+        // The deadline must run from command entry, not from after
+        // the resume/abort chords register: a first-use event-tap
+        // spawn can block registration for seconds, and anchoring
+        // the timeout after it made a 400 ms wait last registration
+        // time + 400 ms.
+        let mut f = Fixture::new();
+        f.host.register_delay_ms = 150; // two chords -> ~300 ms setup
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false; // hotkey path; mock never fires it
+        cmd.pause_in_milliseconds = 400;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(350),
+            "timeout must be waited out, elapsed {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "registration time not counted toward timeout, elapsed {elapsed:?}"
+        );
+        assert_eq!(
+            crate::command::take_wait_user_pending_unregisters().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn wait_for_user_paused_at_entry_freezes_before_arming() {
+        // Pause is disabled DURING the wait, but a pause landing
+        // just before the command starts (strip click / pause-on-
+        // mouse racing the command boundary) left is_paused set at
+        // entry: the timeout then expired behind the "Paused"
+        // status and any input was consumed as the resume signal.
+        // Freeze before arming the watch/chords, like the other
+        // WAIT commands freeze their deadline and condition.
+        let mut f = Fixture::new();
+        f.playback.paused.store(true, Ordering::SeqCst);
+        let paused = Arc::clone(&f.playback.paused);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            paused.store(false, Ordering::SeqCst);
+        });
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false; // hotkey path; mock never fires it
+        cmd.pause_in_milliseconds = 400;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        flipper.join().unwrap();
+        // ~300 ms frozen + 400 ms of actual waiting; without the
+        // freeze this returns at ~400 ms, still paused.
+        assert!(
+            elapsed >= Duration::from_millis(600),
+            "wait ran while paused at entry: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_millis(1500), "elapsed {elapsed:?}");
+        assert_eq!(f.playback.pause_wait_calls.get(), 1);
+        assert_eq!(f.playback.resume_wait_calls.get(), 1);
+        assert_eq!(
+            crate::command::take_wait_user_pending_unregisters().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn wait_for_user_stop_breaks_entry_pause_freeze() {
+        // The entry freeze must not wedge stop: aborting while
+        // paused at entry exits promptly and still runs the
+        // pause/resume bracket exactly once.
+        let mut f = Fixture::new();
+        *f.host.poll_events.lock().unwrap() = vec![(60_000, PollEvent::KeyDown(0x41))];
+        f.playback.paused.store(true, Ordering::SeqCst);
+        let stopped = Arc::clone(&f.playback.stopped_flag);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            stopped.store(true, Ordering::SeqCst);
+        });
+        let mut cmd = WaitForUserCommand::new(); // any-input, unbounded
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        flipper.join().unwrap();
+        assert!(elapsed < Duration::from_millis(1000), "elapsed {elapsed:?}");
+        assert_eq!(f.playback.pause_wait_calls.get(), 1);
         assert_eq!(f.playback.resume_wait_calls.get(), 1);
     }
 
