@@ -28,7 +28,7 @@
 //! skips the overwrite confirmation for an existing `-o` output.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -141,8 +141,11 @@ fn confirm_overwrite<R: BufRead, W: Write>(
     {
         return false;
     }
+    // Bound the answer line: an endless stdin with no newline must
+    // decline, not grow the buffer without limit. Any real `y`/`yes`
+    // answer fits far inside the bound.
     let mut line = String::new();
-    match stdin.read_line(&mut line) {
+    match stdin.by_ref().take(8192).read_line(&mut line) {
         Ok(_) => matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
         Err(_) => false,
     }
@@ -455,7 +458,7 @@ fn run() -> Result<()> {
     // Bytes + `decode_csharp_bytes` (same StreamReader decode
     // `read_text_csharp` performs) — avoids `to_string_lossy` baking
     // U+FFFD into a non-UTF-8 input path before the open (zmp).
-    let bytes = std::fs::read(&input)
+    let bytes = app::read_macro_file_bytes(&input)
         .with_context(|| format!("cannot read {}", input.display()))?;
     let text = eng::mcr::decode_csharp_bytes(&bytes);
     let commands = eng::mcr::parse_commands(&text)
@@ -742,6 +745,28 @@ mod tests {
             &existing,
             false,
             &mut FailingReader,
+            &mut Vec::new()
+        ));
+
+        // Endless stdin with no newline declines instead of growing
+        // the answer buffer without limit.
+        struct EndlessReader;
+        impl io::Read for EndlessReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                buf.fill(b'x');
+                Ok(buf.len())
+            }
+        }
+        impl BufRead for EndlessReader {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                Ok(b"x")
+            }
+            fn consume(&mut self, _amt: usize) {}
+        }
+        assert!(!confirm_overwrite(
+            &existing,
+            false,
+            &mut EndlessReader,
             &mut Vec::new()
         ));
 

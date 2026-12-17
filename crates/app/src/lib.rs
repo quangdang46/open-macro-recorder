@@ -53,6 +53,122 @@ pub const RUNNER_TEMPLATE_MARKER: &[u8] = b"openrecorder-rs:openrecorder-run:run
 /// Byte length of the little-endian u64 payload length following the magic.
 const PAYLOAD_LEN_SIZE: usize = 8;
 
+/// Largest runner template [`compile_commands`] will load. The template
+/// is the `openrecorder-run` binary (tens of MB in release, ~400 MB in
+/// debug), so the bound sits well above any real build while still
+/// stopping a `--runner /dev/zero` (or any endless stream) from being
+/// read into RAM without limit.
+pub const MAX_RUNNER_TEMPLATE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Largest compiled-exe file the payload readers will load: a runner
+/// template (bounded above) plus a macro payload (bounded by the
+/// engine's [`eng::mcr::MAX_MACRO_FILE_BYTES`], the same cap the
+/// engine text reader applies to a plain `.mcr`).
+const MAX_PAYLOAD_FILE_BYTES: u64 = eng::mcr::MAX_MACRO_FILE_BYTES + MAX_RUNNER_TEMPLATE_BYTES;
+
+fn file_too_large(path: &Path, what: &str, cap: u64, known_len: Option<u64>) -> std::io::Error {
+    let size = match known_len {
+        Some(len) => format!("{len} bytes"),
+        None => format!("more than {cap} bytes"),
+    };
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "{what} is too large: {} ({size}, limit {cap} bytes)",
+            path.display()
+        ),
+    )
+}
+
+/// Read `path` whole, but never more than `cap` bytes into RAM: a
+/// regular file already known to exceed the cap fails from its
+/// metadata without being read, and any other source (a FIFO, a
+/// device such as `/dev/stdin` or `/dev/zero`, a file still growing)
+/// is cut off after `cap + 1` bytes and reported as too large.
+/// Oversize input is an error, never a silent truncation — playing or
+/// compiling only the head of a macro would run the wrong commands.
+///
+/// Unlike the engine text reader this deliberately does NOT reject
+/// FIFOs/devices up front: the CLI byte readers are how
+/// `--play /dev/stdin` and a piped macro keep working (a FIFO there
+/// blocks until its writer finishes, by design). The cap is what
+/// bounds them instead.
+fn read_bytes_capped(path: &Path, what: &str, cap: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    if let Ok(meta) = file.metadata() {
+        if meta.is_file() && meta.len() > cap {
+            return Err(file_too_large(path, what, cap, Some(meta.len())));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(file_too_large(path, what, cap, None));
+    }
+    Ok(bytes)
+}
+
+/// Read a plain macro file's bytes under the engine's macro-size cap
+/// ([`eng::mcr::MAX_MACRO_FILE_BYTES`]) — the compile-input twin of
+/// the engine text reader's bound, for callers that need the raw
+/// bytes (non-UTF-8 paths, BOM sniffing via `decode_csharp_bytes`).
+pub fn read_macro_file_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    read_macro_bytes_capped(path, eng::mcr::MAX_MACRO_FILE_BYTES)
+}
+
+/// [`read_macro_file_bytes`] with an explicit cap (the seam its tests
+/// use, so they need no huge file).
+fn read_macro_bytes_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
+    read_bytes_capped(path, "macro file", cap)
+}
+
+/// Read a runnable payload file's bytes (`--play <file>`,
+/// `openrecorder-run <file>`): plain macro / `.mcrpack` text under
+/// the engine macro cap, a compiled exe under
+/// [`MAX_PAYLOAD_FILE_BYTES`] (template + payload). The executable
+/// magic sniff is the same gate [`payload_from_bytes`] applies, so a
+/// text file can never claim the larger exe allowance.
+pub fn read_payload_file_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    read_payload_bytes_capped(path, eng::mcr::MAX_MACRO_FILE_BYTES, MAX_PAYLOAD_FILE_BYTES)
+}
+
+/// [`read_payload_file_bytes`] with explicit caps (test seam).
+fn read_payload_bytes_capped(path: &Path, text_cap: u64, exe_cap: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    // Sniff the executable magic first so the applicable cap is known
+    // before the body is read (a regular file over its cap then fails
+    // from metadata, unread). A short read at EOF just means a file
+    // under 4 bytes, which the magic gate treats as text anyway.
+    let mut prefix = [0u8; 4];
+    let mut prefix_len = 0;
+    while prefix_len < prefix.len() {
+        match file.read(&mut prefix[prefix_len..])? {
+            0 => break,
+            n => prefix_len += n,
+        }
+    }
+    let is_exe = is_executable_image(&prefix[..prefix_len]);
+    let (what, cap) = if is_exe {
+        ("compiled macro file", exe_cap)
+    } else {
+        ("macro file", text_cap)
+    };
+    if let Ok(meta) = file.metadata() {
+        if meta.is_file() && meta.len() > cap {
+            return Err(file_too_large(path, what, cap, Some(meta.len())));
+        }
+    }
+    let mut bytes = prefix[..prefix_len].to_vec();
+    let remaining = cap.saturating_add(1).saturating_sub(prefix_len as u64);
+    file.take(remaining).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(file_too_large(path, what, cap, None));
+    }
+    Ok(bytes)
+}
+
 /// Trial-build command cap — the specification truncates to the first
 /// 30 commands when unlicensed. [`compile_commands`] applies it only when
 /// `licensed == false` (the specified `verifyResult != OK` gate).
@@ -392,9 +508,12 @@ pub fn compile_macro(
     // `read_text_csharp(&path.to_string_lossy())`: a non-UTF-8 path
     // (legal on Unix, possible via WTF-8 on Windows) would otherwise
     // get U+FFFD baked into the path and fail to open the real file
-    // (zmp). `fs::read` takes the `Path` verbatim — no lossy hop.
-    let bytes = std::fs::read(input)
-        .with_context(|| format!("cannot read {}", input.display()))?;
+    // (zmp). The capped byte read takes the `Path` verbatim — no
+    // lossy hop — and bounds the input at the engine macro cap, so a
+    // huge file or endless stream fails clearly instead of OOMing
+    // before the parse cap can apply.
+    let bytes =
+        read_macro_file_bytes(input).with_context(|| format!("cannot read {}", input.display()))?;
     let text = eng::mcr::decode_csharp_bytes(&bytes);
     // `ReadCommandsFromFile` semantics (delay prefix honoured, first bad
     // line aborts) — the compile input is a `.mcr` document, not a
@@ -454,7 +573,12 @@ pub fn compile_commands(
     }
 
     let payload = eng::serialize_with_trailer(compiled, settings);
-    let template = std::fs::read(runner_template).with_context(|| {
+    let template = read_bytes_capped(
+        runner_template,
+        "runner template",
+        MAX_RUNNER_TEMPLATE_BYTES,
+    )
+    .with_context(|| {
         format!(
             "cannot read runner template {} — build the `openrecorder-run` binary first \
              or pass --runner",
@@ -1273,7 +1397,8 @@ fn play_payload_impl(
 /// extension selects [`PayloadSource::RawMcr`] (no trailer extraction);
 /// other textual payloads keep [`PayloadSource::RawMcrPack`].
 pub fn read_payload_file(path: &Path) -> Result<(String, PayloadSource)> {
-    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let bytes =
+        read_payload_file_bytes(path).with_context(|| format!("cannot read {}", path.display()))?;
     let (text, source) =
         payload_from_bytes(&bytes).with_context(|| format!("{}", path.display()))?;
     // A leading-dot `.mcr` file name has NO `Path::extension()` in
@@ -1984,6 +2109,134 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("foreign.exe"), "{msg}");
         assert!(msg.contains("No embedded macro found."), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capped_byte_reads_reject_oversize_instead_of_truncating() {
+        // The CLI byte readers must bound what they load: before the
+        // caps, `--play`, `openrecorder-run <file>` and both compile
+        // input reads used `fs::read`, so a huge file (or an endless
+        // stream — see the /dev/zero test) was pulled into RAM whole
+        // before the parse command cap could ever apply.
+        let dir = std::env::temp_dir().join(format!("or_capped_read_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Plain macro text: exactly at the cap reads, one byte over
+        // is a clear error — never a silently truncated macro.
+        let text = dir.join("t.mcr");
+        std::fs::write(&text, vec![b'x'; 100]).unwrap();
+        assert_eq!(read_macro_bytes_capped(&text, 100).unwrap().len(), 100);
+        let err = read_macro_bytes_capped(&text, 99).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("too large"), "{err}");
+        assert!(err.to_string().contains("limit 99 bytes"), "{err}");
+
+        // Payload reads: text gets the text cap even when the exe
+        // allowance is larger; executable magic gets the exe cap
+        // (template + payload) and is still bounded by it.
+        let err = read_payload_bytes_capped(&text, 10, 1_000).unwrap_err();
+        assert!(err.to_string().contains("limit 10 bytes"), "{err}");
+        let exe = dir.join("t.exe");
+        let mut exe_bytes = b"MZ".to_vec();
+        exe_bytes.extend_from_slice(&vec![0u8; 98]);
+        std::fs::write(&exe, &exe_bytes).unwrap();
+        assert_eq!(read_payload_bytes_capped(&exe, 10, 100).unwrap().len(), 100);
+        let err = read_payload_bytes_capped(&exe, 10, 99).unwrap_err();
+        assert!(err.to_string().contains("limit 99 bytes"), "{err}");
+
+        // A regular file over the REAL macro cap fails from metadata
+        // (sparse, so this neither writes nor reads 256 MiB), through
+        // every public entry point that reads macro bytes.
+        let huge = dir.join("huge.mcr");
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(eng::mcr::MAX_MACRO_FILE_BYTES + 1)
+            .unwrap();
+        let err = read_macro_file_bytes(&huge).unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+        let err = read_payload_file(&huge).unwrap_err();
+        assert!(format!("{err:#}").contains("too large"), "{err:#}");
+        let out = dir.join("huge.exe");
+        let err = compile_macro(
+            &huge,
+            &out,
+            &dir.join("no-runner"),
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("too large"), "{err:#}");
+        assert!(!out.exists(), "oversize compile must not write output");
+
+        // An oversize runner template is rejected the same way
+        // (sparse again: metadata check, no 512 MiB read).
+        let template = dir.join("runner-huge");
+        std::fs::File::create(&template)
+            .unwrap()
+            .set_len(MAX_RUNNER_TEMPLATE_BYTES + 1)
+            .unwrap();
+        let err = compile_commands(
+            &[],
+            &dir.join("o.exe"),
+            &template,
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("too large"), "{err:#}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Endless / streamed sources are bounded too, while an ordinary
+    /// FIFO macro still reads to EOF (the `--play /dev/stdin` path):
+    /// the cap replaces the engine reader's FIFO/device rejection on
+    /// the CLI byte-read paths.
+    #[cfg(unix)]
+    #[test]
+    fn capped_byte_reads_bound_streams_but_allow_fifo() {
+        // /dev/zero never EOFs: both readers stop at their cap with a
+        // clear error instead of growing until OOM.
+        let zero = Path::new("/dev/zero");
+        let err = read_macro_bytes_capped(zero, 1024).unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+        let err = read_payload_bytes_capped(zero, 1024, 4096).unwrap_err();
+        assert!(err.to_string().contains("limit 1024 bytes"), "{err}");
+
+        let dir = std::env::temp_dir().join(format!("or_capped_fifo_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("macro.mcr");
+        let _ = std::fs::remove_file(&fifo);
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+
+        // Ordinary FIFO macro: writer finishes, reader gets it all.
+        let writer_fifo = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            std::fs::write(&writer_fifo, "DELAY : 1\n").unwrap();
+        });
+        let bytes = read_payload_file_bytes(&fifo).unwrap();
+        writer.join().unwrap();
+        assert_eq!(bytes, b"DELAY : 1\n");
+
+        // Oversize FIFO stream: the reader errors at the cap instead
+        // of consuming the stream forever (the writer then gets a
+        // broken pipe, which it ignores).
+        let writer_fifo = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::File::create(&writer_fifo) {
+                let _ = f.write_all(&vec![b'x'; 1 << 20]);
+            }
+        });
+        let err = read_macro_bytes_capped(&fifo, 1024).unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+        writer.join().unwrap();
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

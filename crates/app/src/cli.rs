@@ -251,7 +251,7 @@ pub fn version_line(name: &str) -> String {
 /// argv would need `OsString`-typed APIs through the whole stack —
 /// out of scope; the FILE-CONTENT paths (`--play`, `compile_macro`,
 /// `openrecorder-compile`) no longer lossy-convert the path itself
-/// (they `fs::read` the `Path` verbatim + `decode_csharp_bytes`).
+/// (they read the `Path` verbatim, capped, + `decode_csharp_bytes`).
 pub fn env_args_lossy() -> impl Iterator<Item = String> {
     std::env::args_os().map(|a| a.to_string_lossy().into_owned())
 }
@@ -545,9 +545,13 @@ fn play_file_headless_platform(
     // `File.OpenText` semantics (BOM sniff + lone-\r line splitting).
     // Read bytes + `decode_csharp_bytes` rather than
     // `read_text_csharp(&path.to_string_lossy())` so a non-UTF-8 path
-    // doesn't get U+FFFD baked in before the open (zmp) — `fs::read`
-    // takes the `Path` verbatim and the decode is identical.
-    let bytes = match std::fs::read(path) {
+    // doesn't get U+FFFD baked in before the open (zmp) — the capped
+    // byte read takes the `Path` verbatim and the decode is identical.
+    // The cap (engine macro cap for text, template+payload for a
+    // compiled exe) bounds `--play /dev/stdin`, a FIFO, or a huge
+    // file: oversize input exits 1 with a clear error instead of
+    // being read into RAM without limit or silently truncated.
+    let bytes = match crate::read_payload_file_bytes(path) {
         Ok(bytes) => bytes,
         Err(e) => {
             openrecorder_engine::err_line!("openrecorder: cannot read {}: {e}", path.display());
@@ -1008,6 +1012,53 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("or_cli_test_missing_{}", std::process::id()));
         let missing = dir.join("does-not-exist.mcr");
         assert_eq!(play_file_headless(&missing), 1);
+    }
+
+    #[test]
+    fn headless_oversize_file_exits_1_without_playing() {
+        // A macro over the engine byte cap must fail clearly (exit 1,
+        // nothing played) instead of being read into RAM whole
+        // before the parse cap applies. Sparse file: the metadata
+        // check rejects it without a 256 MiB read.
+        let dir = std::env::temp_dir().join(format!("or_cli_test_huge_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let huge = dir.join("huge.mcr");
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(eng::mcr::MAX_MACRO_FILE_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            play_file_headless_with(&huge, Box::new(eng::HeadlessHost::new())),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--play` on an ordinary FIFO (the `/dev/stdin` shape) still
+    /// reads to EOF and plays — the byte cap bounds the stream, it
+    /// does not reject non-regular files like the engine reader.
+    #[cfg(unix)]
+    #[test]
+    fn headless_fifo_macro_plays_to_completion() {
+        let dir = std::env::temp_dir().join(format!("or_cli_test_fifo_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("macro.mcr");
+        let _ = std::fs::remove_file(&fifo);
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let writer_fifo = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            std::fs::write(&writer_fifo, "DELAY : 1\n").unwrap();
+        });
+        assert_eq!(
+            play_file_headless_with(&fifo, Box::new(eng::HeadlessHost::new())),
+            0
+        );
+        writer.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
