@@ -63,14 +63,19 @@
 //!     `PLAY MACRO`/`DELETE FILE`/`IF FILE EXISTS`/`COPY FILE`/`OPEN FILE`
 //!     paths and arguments, `TYPE DATE`, `TYPE ENVIRONMENT`, `OPEN
 //!     WEBSITE`, `RASCONNECT`, `REPEAT`/`SET CLIPBOARD` prompt text. Their
-//!     `" :: "` is literal (raw-field fixtures), so a value containing
-//!     `" : "` cannot be represented: it re-splits on save/reload,
-//!     truncating the value and shifting later fields. Escaping these
-//!     fields would change the meaning of existing files (a file named
-//!     `a :: b.txt` would load as `a : b.txt`), and joining trailing
-//!     fields on parse would break the extra-fields-ignored behaviour
-//!     of hand-edited files — so the format keeps the loss and the edit
-//!     dialogs reject `" : "` in these fields instead. A raw LAST field
+//!     `" :: "` is literal (raw-field fixtures). The raw TEXT fields
+//!     that are a command's last field (`TYPE DATE`, `TYPE
+//!     ENVIRONMENT`, `SET CLIPBOARD` prompt text, `RUN CSHARP` code)
+//!     re-join the split tail on load, so an interior `" : "` there
+//!     round-trips verbatim; the remaining raw fields (paths, names,
+//!     URLs, the middle-field `REPEAT` prompt) cannot represent
+//!     `" : "`: it re-splits on save/reload, truncating the value
+//!     and shifting later fields. Escaping those fields would change
+//!     the meaning of existing files (a file named `a :: b.txt` would
+//!     load as `a : b.txt`), and joining trailing fields on parse
+//!     would break the extra-fields-ignored behaviour of hand-edited
+//!     files — so the format keeps the loss there and the edit
+//!     dialogs reject `" : "` in those fields instead. A raw LAST field
 //!     of exactly `":"` is likewise unrepresentable (its line ends in
 //!     `" : :"`, the trailing strip leaves a dangling-colon keyword,
 //!     and the row vanishes); a lone `":"` in a middle field

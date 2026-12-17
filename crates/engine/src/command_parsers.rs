@@ -521,8 +521,13 @@ impl CommandParser for IfParser {
     fn build(&self, matched: MatchedLine<'_>) -> Result<SharedCommand, String> {
         let (keyword, fields) = fields(matched)?;
         Ok(match keyword {
+            // Single-text-field like TYPE TEXT: re-join the tail so
+            // authored text containing the raw " : " separator is
+            // shown in full instead of truncating at `fields[1]`.
+            // The escaped canonical form is a single field and
+            // parses exactly as before.
             "IF MESSAGE" => mcr::shared_command(IfMessageCommand {
-                message_text: crate::unescape_text(field(&fields, 1)?),
+                message_text: crate::unescape_text(&joined_tail(&fields)?),
             }),
             "IF FILE EXISTS" => mcr::shared_command(IfFileExistsCommand {
                 filename: field(&fields, 1)?.to_string(),
@@ -814,5 +819,51 @@ mod tests {
         // The canonical TYPE TEXT line is a fixed point.
         let canonical = round_trip("TYPE TEXT : hello : world");
         assert_eq!(round_trip(&canonical), canonical);
+    }
+
+    #[test]
+    fn single_text_field_separator_text_not_truncated() {
+        // MESSAGE BOX / IF MESSAGE are escaped single-text-field
+        // commands and RUN CSHARP's code is its only field, like
+        // TYPE TEXT: authored text containing the raw " : "
+        // separator (hand-edited/pasted macro text) must not be
+        // silently cut at the first separator. The escaped
+        // canonical form and plain lines parse exactly as before.
+        let round_trip = |line: &str| -> String {
+            let cmds =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        };
+        assert_eq!(
+            round_trip("MESSAGE BOX : hello : world"),
+            "MESSAGE BOX : hello :: world"
+        );
+        assert_eq!(
+            round_trip("IF MESSAGE : continue : yes?"),
+            "IF MESSAGE : continue :: yes?"
+        );
+        // Escaped and plain forms are unchanged.
+        assert_eq!(
+            round_trip("MESSAGE BOX : hello :: world"),
+            "MESSAGE BOX : hello :: world"
+        );
+        assert_eq!(round_trip("IF MESSAGE : plain"), "IF MESSAGE : plain");
+        // IF CLIPBOARD's compared text is a MIDDLE field, so it
+        // relies on escaping instead of re-joining: "a : b" is
+        // stored as "a :: b" and the flag fields stay in place.
+        assert_eq!(
+            round_trip("IF CLIPBOARD EQUALS : a :: b : 1 : 2"),
+            "IF CLIPBOARD EQUALS : a :: b : 1 : 2"
+        );
+        // Code is emitted raw (only line breaks escape), so a
+        // spaced ternary colon survives verbatim.
+        for line in [
+            "RUN CSHARP : var x = ok ? 1 : 2;",
+            "RUN CSHARP : var s = \"a :: b\";",
+        ] {
+            assert_eq!(round_trip(line), line, "`{line}`");
+        }
     }
 }

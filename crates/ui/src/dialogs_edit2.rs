@@ -84,7 +84,8 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
     multiline_text, notify_reject_focus, process_names_for_dialog, reject_caption_unrepresentable,
-    reject_escaped_field_unrepresentable, reject_field_separator, reject_last_field_separator,
+    reject_escaped_field_unrepresentable, reject_escaped_last_field_unrepresentable,
+    reject_field_separator, reject_last_field_separator, reject_rejoined_last_field_separator,
     reject_unmatchable_regex, single_line_text, window_titles_for_dialog, DialogReject,
     EditDialogHooks, FocusField, NotifyRequest,
 };
@@ -1151,14 +1152,16 @@ impl SetClipDraft {
             });
         }
         // The clip text itself is escaped on write, but the prompt
-        // text after it is a raw trailing field. Prompting clears
-        // the stored text, so only check it when it will be kept.
+        // text after it is a raw trailing field whose loader
+        // re-joins the split tail, so an interior " : " in the
+        // prompt round-trips. Prompting clears the stored text,
+        // so only check it when it will be kept.
         let text = multiline_text(self.clip_text.trim());
         if !self.prompt_for_value {
             reject_escaped_field_unrepresentable(&text)?;
         }
         let prompt_text = single_line_text(&self.prompt_text).trim().to_string();
-        reject_last_field_separator(&prompt_text)?;
+        reject_rejoined_last_field_separator(&prompt_text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::SetClipboard(
             openrecorder_engine::command::SetClipboardDialogFields {
                 text,
@@ -1290,7 +1293,7 @@ impl TypeTextDraft {
         // trailing " :", a literal " :: " or a literal "{#crlf#}"
         // would silently change (or drop the row) on save/reload.
         let stored = multiline_text(&self.text_value);
-        reject_escaped_field_unrepresentable(&stored)?;
+        reject_escaped_last_field_unrepresentable(&stored)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
             openrecorder_engine::command::PlainTextDialogFields { text: stored },
         ));
@@ -1348,7 +1351,9 @@ impl TypeDateDraft {
             });
         }
         let text = single_line_text(&self.format_text).trim().to_string();
-        reject_last_field_separator(&text)?;
+        // Raw last field, but the loader re-joins the tail, so a
+        // format like "HH : mm" round-trips.
+        reject_rejoined_last_field_separator(&text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
             openrecorder_engine::command::PlainTextDialogFields { text },
         ));
@@ -1410,7 +1415,8 @@ impl TypeEnvirDraft {
             });
         }
         let text = single_line_text(&self.var_name_text);
-        reject_last_field_separator(&text)?;
+        // Raw last field, but the loader re-joins the tail.
+        reject_rejoined_last_field_separator(&text)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
             openrecorder_engine::command::PlainTextDialogFields { text },
         ));
@@ -2242,19 +2248,26 @@ mod tests {
         };
         assert!(draft.commit(&cmd).is_err());
 
-        // SET CLIPBOARD text is escaped, but its prompt text is raw.
+        // SET CLIPBOARD prompt text, TYPE DATE format and TYPE
+        // ENVIRONMENT name are raw LAST fields whose loader
+        // re-joins the split tail, so an interior " : " is
+        // representable and must be accepted (and reload as-is);
+        // only a trailing " :" is still eaten by the loader strip.
         let cmd = shared(SetClipboardCommand::new("orig"));
         let draft = SetClipDraft {
             clip_text: "a : b".into(),
             prompt_for_value: true,
             prompt_text: "Enter : value".into(),
         };
-        assert!(draft.commit(&cmd).is_err());
+        draft.commit(&cmd).unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
         let draft = SetClipDraft {
-            prompt_text: "Enter value:".into(),
+            prompt_text: "Enter :".into(),
             ..draft
         };
-        draft.commit(&cmd).unwrap();
+        assert!(draft.commit(&cmd).is_err());
 
         let cmd = shared(TypeDateCommand {
             format_string: "yyyy".into(),
@@ -2262,11 +2275,12 @@ mod tests {
         let draft = TypeDateDraft {
             format_text: "HH : mm".into(),
         };
-        assert!(draft.commit(&cmd).is_err());
-        let draft = TypeDateDraft {
-            format_text: "HH':'mm".into(),
-        };
         draft.commit(&cmd).unwrap();
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), "TYPE DATE : HH : mm");
+        let draft = TypeDateDraft {
+            format_text: "HH :".into(),
+        };
+        assert!(draft.commit(&cmd).is_err());
 
         let cmd = shared(TypeEnvironmentCommand {
             var_name: "PATH".into(),
@@ -2274,7 +2288,11 @@ mod tests {
         let draft = TypeEnvirDraft {
             var_name_text: "A : B".into(),
         };
-        assert!(draft.commit(&cmd).is_err());
+        draft.commit(&cmd).unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "TYPE ENVIRONMENT : A : B"
+        );
     }
 
     #[test]
@@ -3255,26 +3273,18 @@ mod tests {
 
     #[test]
     fn type_text_rejects_unrepresentable_spellings() {
-        // TYPE TEXT is an escaped last field: " : " and line breaks
+        // TYPE TEXT is an escaped last field whose loader re-joins
+        // the tail: " : ", the overlapping " : : " and line breaks
         // round-trip, but a trailing " :" is stripped by the loader
-        // ("foo :" -> "foo", ":" drops the row), literal
-        // " :: " / "{#crlf#}" are read back as " : " / a line break,
-        // and the overlapping " : : " escapes to a field that still
-        // contains a separator, so it re-splits and truncates.
+        // ("foo :" -> "foo", ":" drops the row) and literal
+        // " :: " / "{#crlf#}" are read back as " : " / a line break.
         // The dialog must refuse those instead of letting save
         // silently corrupt the typed text; the command stays
         // untouched on every reject.
         let cmd = shared(TypeTextCommand {
             text: "orig".into(),
         });
-        for bad in [
-            "foo :",
-            ":",
-            "a :: b",
-            "a : : b",
-            "line1{#crlf#}line2",
-            "{#crlf#}",
-        ] {
+        for bad in ["foo :", ":", "a :: b", "line1{#crlf#}line2", "{#crlf#}"] {
             assert!(
                 matches!(
                     TypeTextDraft {
@@ -3297,6 +3307,7 @@ mod tests {
         // and astral-plane emoji.
         for ok in [
             "a : b",
+            "a : : b",
             "a : :: b",
             "foo : ",
             "a ::",
