@@ -38,6 +38,14 @@
 //!   the first file while dropping a second file or a typo'd flag is
 //!   how a scheduled job reports success for the wrong macro.
 //!   Anything else falls through to the interactive path.
+//! - Unknown arguments are a usage error ([`CliArgs::unknown_arg`]):
+//!   a typo'd flag (`--ply x.mcr`, `/A`), a non-`.mcr` first argument
+//!   (`notes.txt`, `X.MCR`), or a second positional used to be
+//!   silently dropped while the GUI opened empty — hanging a
+//!   scheduled job or exiting 0 via the second-instance forward.
+//!   `--` is accepted as the end-of-options separator before the
+//!   file (dash-leading names), and a leading macOS `-psn_…`
+//!   LaunchServices argument is skipped, never an error.
 //! - Second-instance forwarding: C# writes `LastOpenFile` (the `.mcr`
 //!   arg or `""`) to HKCU and broadcasts `WM_SHOWME`; the running
 //!   instance's `ShowMe()` only calls `OpenFile` — forwarded opens NEVER
@@ -88,7 +96,7 @@ impl CliArgs {
     /// [`CliArgs::file`] (first arg ends with `.mcr`, culture-aware).
     pub fn forwarded_file_arg(&self) -> Option<String> {
         self.file.as_ref()?;
-        let raw = self.raw.first()?;
+        let raw = self.raw.get(file_arg_index(&self.raw))?;
         if Path::new(raw).is_absolute() {
             return Some(raw.clone());
         }
@@ -142,6 +150,67 @@ impl CliArgs {
         };
         self.raw.len() > consumed
     }
+
+    /// First argument the interactive launch does not understand, if
+    /// any — a usage error the caller must report (exit 1) instead of
+    /// opening the GUI with the argument silently dropped. Covers a
+    /// typo'd flag (`--ply x.mcr`, `/A`), a non-`.mcr` file argument
+    /// (`notes.txt`, `X.MCR` — the suffix check is case-sensitive),
+    /// a second positional (`a.mcr b.mcr`, `/a x.mcr`), and an empty
+    /// argument (a shell variable that expanded away). The known
+    /// switches (`/a`, `/c`, `/sched`, `/restart-admin`) may appear
+    /// in any position, as may `-h`/`--help`/`-V`/`--version` after
+    /// the file (only the first argument triggers them — see
+    /// [`info_flag`]); after a `--` separator only the `.mcr` file
+    /// itself is allowed. `--play` forms return `None` here — the
+    /// headless checks above own those errors.
+    pub fn unknown_arg(&self) -> Option<&str> {
+        if self.headless_play.is_some() || self.headless_play_missing_file() {
+            return None;
+        }
+        let start = file_arg_index(&self.raw);
+        let after_separator = self.raw[..start].iter().any(|a| a == "--");
+        for (i, arg) in self.raw.iter().enumerate().skip(start) {
+            let a = arg.as_str();
+            if i == start && self.file.is_some() {
+                continue;
+            }
+            if !after_separator
+                && matches!(
+                    a,
+                    "/a" | "/c"
+                        | "/sched"
+                        | "/restart-admin"
+                        | "-h"
+                        | "--help"
+                        | "-V"
+                        | "--version"
+                )
+            {
+                continue;
+            }
+            return Some(a);
+        }
+        None
+    }
+}
+
+/// Index of the `.mcr` file argument in `raw`, skipping leading
+/// arguments that are not the file: the `--` end-of-options
+/// separator and a macOS `-psn_…` process-serial argument
+/// LaunchServices passes to bundled apps (rejecting or mistaking it
+/// for the file would break every Finder launch). A `-psn_…` name
+/// ending in `.mcr` is a real file, not the injected argument.
+fn file_arg_index(raw: &[String]) -> usize {
+    let mut i = 0;
+    while let Some(a) = raw.get(i).map(String::as_str) {
+        if a == "--" || (a.starts_with("-psn_") && !a.ends_with(".mcr")) {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
 }
 
 /// `--help`/`--version` as the FIRST argument (the `--play` position).
@@ -201,7 +270,7 @@ where
     // `Replace("\"", "")` happens at the LoadFile call site, so the raw arg
     // keeps its quotes for the EndsWith check.
     let file = raw
-        .first()
+        .get(file_arg_index(&raw))
         .filter(|a| eng::primitives::culture_ends_with(a, ".mcr"))
         .map(|a| a.replace('"', ""));
 
@@ -742,6 +811,71 @@ mod tests {
         assert!(!parse_cli_args(["--play"]).headless_play_extra_args());
         assert!(!parse_cli_args(["x.mcr", "/a", "/c"]).headless_play_extra_args());
         assert!(!parse_cli_args(Vec::<String>::new()).headless_play_extra_args());
+    }
+
+    #[test]
+    fn unknown_args_are_usage_errors_not_silent_gui_launches() {
+        // Typo'd flags, non-.mcr files and extra positionals used to
+        // be dropped while the GUI opened empty (hanging scheduled
+        // jobs / exiting 0 via the second-instance forward).
+        for (args, bad) in [
+            (vec!["--ply", "x.mcr"], "--ply"),
+            (vec!["--bogus"], "--bogus"),
+            (vec!["/A", "x.mcr"], "/A"),
+            (vec!["x.mcr", "/autoplay"], "/autoplay"),
+            (vec!["notes.txt"], "notes.txt"),
+            (vec!["X.MCR"], "X.MCR"),
+            (vec!["a.mcr", "b.mcr"], "b.mcr"),
+            (vec!["/a", "x.mcr"], "x.mcr"),
+            (vec![""], ""),
+            (vec!["x.mcr", ""], ""),
+            (vec!["--", "--help"], "--help"),
+            (vec!["--", "x.mcr", "/a"], "/a"),
+            (vec!["--", "notes.txt"], "notes.txt"),
+        ] {
+            assert_eq!(
+                parse_cli_args(args.clone()).unknown_arg(),
+                Some(bad),
+                "{args:?}"
+            );
+        }
+        // Everything documented stays accepted.
+        for args in [
+            vec![],
+            vec!["x.mcr"],
+            vec!["x.mcr", "/a", "/c"],
+            vec!["/sched"],
+            vec!["/a", "/c"],
+            vec!["x.mcr", "/sched", "/restart-admin"],
+            vec!["-odd.mcr"],
+            vec!["--", "-odd.mcr"],
+            vec!["--", "x.mcr"],
+            vec!["--"],
+            // Only the first argument triggers help/version; after
+            // the file they stay ignored (specified behaviour).
+            vec!["x.mcr", "--help"],
+            vec!["--help"],
+            vec!["--version"],
+            // macOS LaunchServices injects -psn_… into bundled apps.
+            vec!["-psn_0_12345"],
+            vec!["-psn_0_12345", "x.mcr", "/a"],
+            // --play errors are owned by the headless checks.
+            vec!["--play", "x.mcr", "--bogus"],
+            vec!["--play"],
+        ] {
+            assert_eq!(parse_cli_args(args.clone()).unknown_arg(), None, "{args:?}");
+        }
+        // The separator / -psn_ prefix still finds the file.
+        assert_eq!(
+            parse_cli_args(["--", "-odd.mcr"]).file.as_deref(),
+            Some("-odd.mcr")
+        );
+        assert_eq!(
+            parse_cli_args(["-psn_0_12345", "x.mcr"]).file.as_deref(),
+            Some("x.mcr")
+        );
+        let a = parse_cli_args(["--", "sub/rel.mcr"]);
+        assert!(a.forwarded_file_arg().unwrap().ends_with("rel.mcr"));
     }
 
     // ---------- gating matrix ----------

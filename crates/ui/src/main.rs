@@ -455,6 +455,24 @@ fn main_inner() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // Unknown arguments are a usage error, not a GUI launch with the
+    // argument silently dropped: a typo'd flag (`--ply x.mcr`, `/A`),
+    // a non-.mcr file, or a second positional otherwise opens an
+    // empty GUI — hanging a scheduled job or exiting 0 via the
+    // second-instance forward with nothing loaded or played.
+    if let Some(arg) = cli.unknown_arg() {
+        if arg.is_empty() {
+            openrecorder_engine::err_line!("openrecorder: empty argument");
+        } else {
+            openrecorder_engine::err_line!("openrecorder: unknown argument `{arg}`");
+        }
+        openrecorder_engine::err_line!(
+            "usage: openrecorder [file.mcr] [/a] [/c] [/sched]\n       \
+             openrecorder --play <file.mcr|file.mcrpack|file.exe>"
+        );
+        return ExitCode::FAILURE;
+    }
+
     // macOS TCC prompts (platform addition — Windows needs none): the
     // request_* helpers trigger the async system prompts; the app works
     // without them but RECORD/PLAY/screen commands silently fail.
