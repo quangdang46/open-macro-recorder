@@ -392,6 +392,15 @@ pub struct UndoAction {
     /// Empty when the caller has no live rows (empty parse/recording)
     /// — removal then falls back to payload matching.
     pub rows: Vec<Weak<Mutex<dyn MacroCommand>>>,
+    /// Original index of each deleted row, ascending, parallel to
+    /// the payload lines — [`UndoActionKind::DeleteCommands`] only,
+    /// empty for adds. A delete selection need not be contiguous
+    /// (e.g. only the IF and END IF rows), so undo must restore
+    /// each row at its own index; re-inserting the payload as one
+    /// block at `index` would strand the rows between them
+    /// outside their structure. Empty (entries logged without
+    /// positions) falls back to the block insert at `index`.
+    pub indices: Vec<usize>,
     /// Deleted half for [`UndoActionKind::ReplaceCommands`];
     /// `None` for plain add/delete entries.
     pub replaced: Option<ReplacedRows>,
@@ -448,6 +457,7 @@ impl UndoEngine {
                     .len()
                     .saturating_mul(std::mem::size_of::<Weak<Mutex<dyn MacroCommand>>>()),
             )
+            .saturating_add(action.indices.len().saturating_mul(size_of::<usize>()))
             .saturating_add(std::mem::size_of::<UndoAction>());
         if let Some(replaced) = &action.replaced {
             bytes = bytes
@@ -479,6 +489,26 @@ impl UndoEngine {
             index,
             commands_str,
             rows: rows.iter().map(Arc::downgrade).collect(),
+            indices: Vec::new(),
+            replaced: None,
+        });
+    }
+
+    /// Log a delete with the original index of every deleted row,
+    /// so undo restores a non-contiguous selection row-for-row at
+    /// its original positions instead of as one block.
+    pub fn log_delete(
+        &mut self,
+        indices: Vec<usize>,
+        commands_str: String,
+        rows: &[SharedCommand],
+    ) {
+        self.log_action(UndoAction {
+            kind: UndoActionKind::DeleteCommands,
+            index: indices.first().copied().unwrap_or(0),
+            commands_str,
+            rows: rows.iter().map(Arc::downgrade).collect(),
+            indices,
             replaced: None,
         });
     }
@@ -497,6 +527,7 @@ impl UndoEngine {
             index,
             commands_str,
             rows: rows.iter().map(Arc::downgrade).collect(),
+            indices: Vec::new(),
             replaced: Some(replaced),
         });
     }
@@ -1808,6 +1839,54 @@ impl AppState {
         true
     }
 
+    /// Re-insert deleted rows at their original indices —
+    /// ascending inserts into the surviving rows rebuild the exact
+    /// prior document, non-contiguous selection included.
+    /// Contiguous runs go in as one block so undoing a large
+    /// contiguous delete stays a single splice, not a per-row
+    /// memmove. With no recorded indices the payload goes in as
+    /// one block at `fallback`. Payload lines that failed to
+    /// re-parse drop out of `cmds`; any surplus restored rows go
+    /// in as one block at the first deleted index. Returns the
+    /// first restored index (for indent redraw / ensure-visible).
+    fn restore_deleted_rows(
+        &mut self,
+        cmds: &[SharedCommand],
+        indices: &[usize],
+        fallback: usize,
+    ) -> usize {
+        let first = indices.first().copied().unwrap_or(fallback);
+        if indices.is_empty() {
+            let at = fallback.min(self.collection.len());
+            indent_note_insert(&self.collection, at, cmds);
+            self.collection.insert_range_at(at, cmds.iter().cloned());
+            self.remap_after_insert(at, cmds.len());
+            return first;
+        }
+        let paired = cmds.len().min(indices.len());
+        let mut start = 0;
+        while start < paired {
+            let mut end = start;
+            while end + 1 < paired && indices[end + 1] == indices[end] + 1 {
+                end += 1;
+            }
+            let at = indices[start].min(self.collection.len());
+            let run = &cmds[start..=end];
+            indent_note_insert(&self.collection, at, run);
+            self.collection.insert_range_at(at, run.iter().cloned());
+            self.remap_after_insert(at, run.len());
+            start = end + 1;
+        }
+        if cmds.len() > indices.len() {
+            let extra = &cmds[indices.len()..];
+            let at = first.min(self.collection.len());
+            indent_note_insert(&self.collection, at, extra);
+            self.collection.insert_range_at(at, extra.iter().cloned());
+            self.remap_after_insert(at, extra.len());
+        }
+        first
+    }
+
     /// Port of `UndoEngine.Undo` + `MainForm.UndoBulkAdd`/`UndoDeleteAt`.
     /// Returns true when an action was applied.
     pub fn undo(&mut self) -> bool {
@@ -1829,15 +1908,16 @@ impl AppState {
                     self.dirty = true;
                 }
             }
-            // Undo of a delete = UndoBulkAdd: re-parse + insert at index.
+            // Undo of a delete = UndoBulkAdd: re-parse + restore
+            // each row at its original index (the selection may
+            // have been non-contiguous — a block insert at the
+            // first index would reorder the document).
             UndoActionKind::DeleteCommands => {
                 let cmds = Self::deserialize_commands(&action.commands_str);
-                let at = action.index.min(self.collection.len());
-                let n = cmds.len();
                 // `BulkAddCommands` builds fresh `ListViewItem`s
-                // (`IndentCount` = 0) then `RedrawListViewIndent(index)`.
-                indent_note_insert(&self.collection, at, &cmds);
-                self.collection.insert_range_at(at, cmds.iter().cloned());
+                // (`IndentCount` = 0) then `RedrawListViewIndent(index)`;
+                // surviving selection/focus shift past each insert.
+                let at = self.restore_deleted_rows(&cmds, &action.indices, action.index);
                 self.undo.set_rows(action_pos, &cmds);
                 // The restored rows are fresh Arcs — earlier entries
                 // logged against the originals (e.g. the paste that
@@ -1850,11 +1930,9 @@ impl AppState {
                     &action.commands_str,
                     &cmds,
                 );
-                // `BulkAddCommands` builds fresh `ListViewItem`s for the
-                // restored rows — they are NOT selected — while surviving
-                // selection/focus at or past the insert point shift by
-                // the inserted count.
-                self.remap_after_insert(at, n);
+                // Restored rows are fresh `ListViewItem`s — NOT
+                // selected; only surviving selection/focus shifted
+                // past each insert (in `restore_deleted_rows`).
                 indent_redraw_from(&self.collection, at);
                 // `BulkAddCommands` -> `EnsureVisible(index)` when the
                 // insert point isn't the last row.
@@ -1873,23 +1951,7 @@ impl AppState {
                 }
                 if let Some(replaced) = &action.replaced {
                     let cmds = Self::deserialize_commands(&replaced.commands_str);
-                    let first = replaced.indices.first().copied().unwrap_or(action.index);
-                    for (cmd, &idx) in cmds.iter().zip(replaced.indices.iter()) {
-                        let at = idx.min(self.collection.len());
-                        indent_note_insert(&self.collection, at, std::slice::from_ref(cmd));
-                        self.collection.insert_at(at, cmd.clone());
-                        self.remap_after_insert(at, 1);
-                    }
-                    // Payload lines that failed to re-parse drop
-                    // out of `cmds`; any surplus restored rows go
-                    // in as one block at the first deleted index.
-                    if cmds.len() > replaced.indices.len() {
-                        let extra = &cmds[replaced.indices.len()..];
-                        let at = first.min(self.collection.len());
-                        indent_note_insert(&self.collection, at, extra);
-                        self.collection.insert_range_at(at, extra.iter().cloned());
-                        self.remap_after_insert(at, extra.len());
-                    }
+                    let first = self.restore_deleted_rows(&cmds, &replaced.indices, action.index);
                     if !cmds.is_empty() {
                         self.dirty = true;
                     }
@@ -2746,17 +2808,16 @@ impl AppState {
         }
         let sel = self.selection.clone();
         if !skip_undo {
-            let payload_cmds: Vec<SharedCommand> = sel
+            // Pair each index with its row so a stale selection
+            // index cannot misalign indices and payload lines;
+            // undo restores every row at its original index (the
+            // selection need not be contiguous).
+            let (indices, payload_cmds): (Vec<usize>, Vec<SharedCommand>) = sel
                 .iter()
-                .filter_map(|&i| self.collection.get(i).cloned())
-                .collect();
+                .filter_map(|&i| self.collection.get(i).cloned().map(|cmd| (i, cmd)))
+                .unzip();
             let payload = Self::serialize_joined(&payload_cmds);
-            self.undo.log(
-                UndoActionKind::DeleteCommands,
-                sel[0],
-                payload,
-                &payload_cmds,
-            );
+            self.undo.log_delete(indices, payload, &payload_cmds);
         }
         // Batched removal: the per-row loop (indent-book member scan +
         // collection memmove/label scan + selection remap, each O(n))
@@ -5433,15 +5494,89 @@ mod tests {
         state.delete_selected(false);
         assert!(state.selection().is_empty());
         // A selection made after the delete survives the undo: the
-        // survivor (old row 1, now index 0) shifts past the 2 restored
-        // rows back to index 2; restored rows 0,1 stay unselected.
+        // survivor (old row 1, now index 0) shifts past the row
+        // restored before it (index 0) back to index 1 — the other
+        // restored row lands after it at index 2; both restored
+        // rows stay unselected.
         state.set_selection(&[0]);
         assert!(state.undo());
-        assert_eq!(state.selection(), &[2]);
+        assert_eq!(state.selection(), &[1]);
         // Redo re-deletes: the restored rows drop out and the surviving
         // selection shifts back to index 0.
         assert!(state.redo());
         assert_eq!(state.selection(), &[0]);
+    }
+
+    #[test]
+    fn undo_delete_noncontiguous_restores_if_else_structure() {
+        // Deleting only the IF and END IF rows (non-contiguous
+        // selection) leaves a stray ELSE; undo must restore each row
+        // at its original index, not re-insert both as one block at
+        // the first deleted index (which would strand the ELSE
+        // outside the IF and silently change which branch plays).
+        let mut state = state_with_commands(&[
+            "IF MESSAGE : q",
+            "COMMENT : then",
+            "ELSE",
+            "COMMENT : otherwise",
+            "ENDIF",
+            "COMMENT : tail",
+        ]);
+        state.set_selection(&[0, 4]);
+        state.delete_selected(false);
+        assert_eq!(names(&state), vec!["COMMENT", "ELSE", "COMMENT", "COMMENT"]);
+        assert!(state.undo());
+        assert_eq!(
+            names(&state),
+            vec![
+                "IF MESSAGE",
+                "COMMENT",
+                "ELSE",
+                "COMMENT",
+                "END IF",
+                "COMMENT"
+            ]
+        );
+        // Redo deletes exactly the restored IF/END IF rows again.
+        assert!(state.redo());
+        assert_eq!(names(&state), vec!["COMMENT", "ELSE", "COMMENT", "COMMENT"]);
+        // And a second undo still restores the exact structure.
+        assert!(state.undo());
+        assert_eq!(
+            names(&state),
+            vec![
+                "IF MESSAGE",
+                "COMMENT",
+                "ELSE",
+                "COMMENT",
+                "END IF",
+                "COMMENT"
+            ]
+        );
+    }
+
+    #[test]
+    fn undo_cut_noncontiguous_restores_original_positions() {
+        // Cut shares the delete path: undoing a cut of
+        // non-contiguous rows restores each at its original
+        // index, and redo removes exactly those rows again.
+        let mut state = state_with_commands(&[
+            "COMMENT : a",
+            "DELAY : 1",
+            "COMMENT : b",
+            "DELAY : 2",
+            "COMMENT : c",
+        ]);
+        state.set_selection(&[1, 3]);
+        state.cut();
+        assert_eq!(names(&state), vec!["COMMENT", "COMMENT", "COMMENT"]);
+        assert!(state.undo());
+        assert_eq!(
+            names(&state),
+            vec!["COMMENT", "DELAY", "COMMENT", "DELAY", "COMMENT"]
+        );
+        assert!(state.redo());
+        assert_eq!(names(&state), vec!["COMMENT", "COMMENT", "COMMENT"]);
     }
 
     #[test]
@@ -6465,10 +6600,10 @@ mod tests {
         state.set_selection(&[0, 2]);
         state.delete_selected(false);
         assert_eq!(state.collection().to_lines(), "COMMENT : mid\n");
-        // Undo the delete: both ELSE rows return (contiguous at
-        // the logged index, like the specified bulk add).
+        // Undo the delete: both ELSE rows return at their
+        // original indices, either side of the comment.
         assert!(state.undo());
-        assert_eq!(state.collection().to_lines(), "ELSE\nELSE\nCOMMENT : mid\n");
+        assert_eq!(state.collection().to_lines(), "ELSE\nCOMMENT : mid\nELSE\n");
         // Undo the second ELSE insert, the paste, and the first
         // ELSE insert — every row must go.
         assert!(state.undo());
