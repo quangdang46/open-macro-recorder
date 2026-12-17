@@ -215,16 +215,30 @@ impl MacroCommand for DeleteFileCommand {
         // links, so a dangling symlink or a symlink to a directory
         // silently survived even though `File.Delete` removes the
         // link. A real directory (not a link to one) stays a no-op.
-        if let Ok(md) = std::fs::symlink_metadata(path) {
-            if !md.is_dir() {
-                if let Err(e) = std::fs::remove_file(path) {
-                    // A directory symlink on Windows needs the
-                    // directory removal call; Unix unlinks it above.
-                    if !(md.file_type().is_symlink() && std::fs::remove_dir(path).is_ok()) {
-                        panic!("{e}");
+        // Only a genuinely missing entry is a silent no-op: any
+        // other stat failure (an unsearchable parent directory, a
+        // symlink loop in a parent component, an over-long name)
+        // means the delete did not happen, and swallowing it let
+        // playback continue against the stale file as if the
+        // command had succeeded.
+        match std::fs::symlink_metadata(path) {
+            Ok(md) => {
+                if !md.is_dir() {
+                    if let Err(e) = std::fs::remove_file(path) {
+                        // A directory symlink on Windows needs the
+                        // directory removal call; Unix unlinks it above.
+                        // NotFound is the entry vanishing between the
+                        // stat and the removal — already deleted.
+                        if e.kind() != std::io::ErrorKind::NotFound
+                            && !(md.file_type().is_symlink() && std::fs::remove_dir(path).is_ok())
+                        {
+                            panic!("{e}");
+                        }
                     }
                 }
             }
+            Err(e) if is_missing_path_error(&e) => {}
+            Err(e) => panic!("{e}"),
         }
         None
     }
@@ -253,6 +267,19 @@ impl MacroCommand for DeleteFileCommand {
             self.filename = f.filename.clone();
         }
     }
+}
+
+/// True when a stat failure only says "there is no such entry" —
+/// the path itself or a parent component is missing, or a parent
+/// component is a regular file, so the entry cannot exist. Every
+/// other failure (permission, symlink loop, over-long name) means
+/// the entry may well exist but could not be reached, which the
+/// file commands surface instead of silently skipping their work.
+fn is_missing_path_error(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 /// True when both paths resolve to the same existing file — via a
@@ -293,13 +320,27 @@ impl MacroCommand for CopyFileCommand {
         let to_resolved = crate::macro_path::resolve_for_write(&self.to_filename);
         let from = Path::new(from_resolved.as_ref());
         let to = Path::new(to_resolved.as_ref());
-        if self.from_filename != self.to_filename && from.is_file() && !same_existing_file(from, to)
-        {
-            // Atomic tmp+rename copy, not `fs::copy`: a full disk
-            // mid-copy must not truncate the old destination into a
-            // torn prefix, and the destination keeps its own
-            // permissions instead of inheriting the source's.
-            crate::settings_store::copy_file_atomic(from, to).unwrap_or_else(|e| panic!("{e}"));
+        if self.from_filename != self.to_filename {
+            // A missing source (or a non-file one) stays a silent
+            // no-op, but a source that cannot even be stat'ed for
+            // another reason — unsearchable parent, symlink loop —
+            // must surface like every other copy failure below:
+            // `is_file` folded that into the missing case, so the
+            // copy silently never happened and later commands ran
+            // against the stale destination.
+            match std::fs::metadata(from) {
+                Ok(md) if md.is_file() && !same_existing_file(from, to) => {
+                    // Atomic tmp+rename copy, not `fs::copy`: a full disk
+                    // mid-copy must not truncate the old destination into a
+                    // torn prefix, and the destination keeps its own
+                    // permissions instead of inheriting the source's.
+                    crate::settings_store::copy_file_atomic(from, to)
+                        .unwrap_or_else(|e| panic!("{e}"));
+                }
+                Ok(_) => {}
+                Err(e) if is_missing_path_error(&e) => {}
+                Err(e) => panic!("{e}"),
+            }
         }
         None
     }
@@ -1805,6 +1846,76 @@ mod tests {
         assert!(std::fs::symlink_metadata(dir.join("dirlink")).is_err());
         assert!(std::fs::symlink_metadata(dir.join("sub").join("dangling")).is_err());
         assert!(dir.join("realdir").is_dir(), "real directory must survive");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A path that cannot even be stat'ed for a reason other than
+    /// "it is not there" (here: a symlink loop in a parent
+    /// component; an unsearchable parent directory is the same
+    /// class) must surface as a playback error, not a silent
+    /// no-op: DELETE FILE reported success while deleting nothing,
+    /// and COPY FILE likewise skipped the copy, so later commands
+    /// ran against the stale file. A genuinely missing path (or
+    /// one under a regular file) stays a silent no-op.
+    #[cfg(unix)]
+    #[test]
+    fn delete_and_copy_surface_unstatable_path_errors() {
+        let dir = std::env::temp_dir().join(format!("misc-unstatable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
+        std::fs::write(dir.join("plain"), b"x").unwrap();
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        let looped = dir.join("loop").join("file.txt");
+
+        let del = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(
+                &mut DeleteFileCommand {
+                    filename: looped.to_string_lossy().into_owned(),
+                },
+                &host,
+                &mut pb,
+            );
+        }));
+        assert!(
+            del.is_err(),
+            "DELETE FILE through a symlink loop must error"
+        );
+
+        let dst = dir.join("dst.txt");
+        let cp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(
+                &mut CopyFileCommand {
+                    from_filename: looped.to_string_lossy().into_owned(),
+                    to_filename: dst.to_string_lossy().into_owned(),
+                },
+                &host,
+                &mut pb,
+            );
+        }));
+        assert!(cp.is_err(), "COPY FILE from a symlink loop must error");
+        assert!(!dst.exists(), "failed copy must not create the destination");
+
+        // Missing paths, and paths under a regular file, stay silent.
+        for name in [dir.join("missing.txt"), dir.join("plain").join("file.txt")] {
+            run(
+                &mut DeleteFileCommand {
+                    filename: name.to_string_lossy().into_owned(),
+                },
+                &host,
+                &mut pb,
+            );
+            run(
+                &mut CopyFileCommand {
+                    from_filename: name.to_string_lossy().into_owned(),
+                    to_filename: dst.to_string_lossy().into_owned(),
+                },
+                &host,
+                &mut pb,
+            );
+        }
+        assert!(!dst.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
