@@ -3009,34 +3009,25 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
         });
     }
     {
-        // `dateTimePicker1` validates its text on leave/Enter and
-        // reverts to the last valid value when it doesn't parse. The
-        // picker's `commit-edit` carries the raw buffer here; a good
-        // parse writes the five value properties (the picker's own
-        // sync then restores the canonical text), a bad one restores
-        // `first-run-edit-text` directly.
+        // The picker's `commit-edit` carries the raw buffer here; a
+        // good parse writes the five value properties (the picker's
+        // own sync then restores the canonical text). A bad parse
+        // leaves the buffer exactly as typed: restoring the old
+        // canonical text would make a following OK click silently
+        // schedule the old date (mouse-down on OK moves focus here
+        // first, so this commit runs before the click), instead of
+        // failing validation and keeping the dialog open like the
+        // Enter path. See `dialogs_misc::first_run_commit_value`.
         let weak = form.as_weak();
         form.on_first_run_commit(move |text| {
             crate::dialog_shell::guard_dialog_action(|| {
                 let Some(form) = weak.upgrade() else { return };
-                match dialogs_misc::FirstRunDateTime::parse(&text) {
-                    Some(dt) => {
-                        form.set_first_run_year(dt.year);
-                        form.set_first_run_month(dt.month as i32);
-                        form.set_first_run_day(dt.day as i32);
-                        form.set_first_run_hour(dt.hour as i32);
-                        form.set_first_run_minute(dt.minute as i32);
-                    }
-                    None => {
-                        let current = dialogs_misc::FirstRunDateTime {
-                            year: form.get_first_run_year(),
-                            month: form.get_first_run_month() as u32,
-                            day: form.get_first_run_day() as u32,
-                            hour: form.get_first_run_hour() as u32,
-                            minute: form.get_first_run_minute() as u32,
-                        };
-                        form.set_first_run_edit_text(current.format().into());
-                    }
+                if let Some(dt) = dialogs_misc::first_run_commit_value(&text) {
+                    form.set_first_run_year(dt.year);
+                    form.set_first_run_month(dt.month as i32);
+                    form.set_first_run_day(dt.day as i32);
+                    form.set_first_run_hour(dt.hour as i32);
+                    form.set_first_run_minute(dt.minute as i32);
                 }
             })
         });
@@ -7133,10 +7124,11 @@ mod tests {
     /// PENDING edit buffer verbatim (`resolve_first_run_text`) — a
     /// typed valid date is scheduled, typed garbage fails validation
     /// and keeps the dialog open. The scope's `ok` must therefore NOT
-    /// commit the typed buffer first: `commit-edit` on invalid text
-    /// restores the buffer to the old canonical value, so committing
-    /// before `root.ok()` would silently schedule the old date the
-    /// user just replaced with garbage/cleared text.
+    /// commit the typed buffer first: committing before `root.ok()`
+    /// must never let the old canonical value replace the garbage/
+    /// cleared text the user just typed (the focus-loss commit
+    /// likewise leaves invalid text in the buffer — see
+    /// `schedule_focus_loss_commit_keeps_invalid_picker_text_for_ok`).
     #[test]
     fn schedule_enter_validates_pending_picker_text_uncommitted() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
@@ -7146,6 +7138,29 @@ mod tests {
             !schedule.contains("commit-typed"),
             "misc_schedule ok handler must not commit-typed() before root.ok(): \
              invalid typed text would be reverted to the old date and scheduled"
+        );
+    }
+
+    /// Schedule mouse-OK path: pressing OK first moves focus to the
+    /// button (DlgButton focuses on mouse-down), so the picker's
+    /// focus-loss `commit-edit` runs BEFORE the OK click. That commit
+    /// must not restore the buffer to the old canonical value on a
+    /// parse failure — the OK handler would then read the restored
+    /// text, silently schedule the old date, and close, discarding
+    /// the invalid date the user typed (31/2, cleared field, 24:00)
+    /// with no warning. Leaving the typed text in the buffer makes
+    /// the click path fail validation exactly like the Enter path.
+    #[test]
+    fn schedule_focus_loss_commit_keeps_invalid_picker_text_for_ok() {
+        let shell = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dialog_shell.rs"),
+        )
+        .unwrap();
+        assert!(
+            !shell.contains(concat!("set_first_run_edit_text(", "current.format()")),
+            "focus-loss commit must not restore the old date into the \
+             picker buffer: a following OK click would silently \
+             schedule it instead of failing validation"
         );
     }
 

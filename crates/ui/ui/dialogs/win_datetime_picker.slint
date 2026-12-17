@@ -6,7 +6,8 @@
 // The value is kept as y/m/d/h/m ints, mirroring `dateTimePicker1.Value`
 //.
 // The text part is editable like the real control: it commits the
-// CustomFormat text on Enter/focus-loss and reverts invalid input; the
+// CustomFormat text on Enter/focus-loss (invalid input stays in the
+// buffer for the host's OK validation to reject); the
 // dropdown button (shown for Custom format without UpDown) opens a
 // MonthCalendar popup — ours does the same. `MinDate`/`MaxDate` stay at
 // the .NET defaults
@@ -291,8 +292,10 @@ export component WinDateTimePicker inherits Rectangle {
 
     // ---- editable text -----------------------------------------------------
     // the desktop UI `DateTimePicker` Custom format is a real editable field:
-    // the text part accepts typed input and commits on leave/Enter,
-    // reverting to the last valid value when the text doesn't parse
+    // the text part accepts typed input and commits on leave/Enter.
+    // Text that doesn't parse stays in the buffer (the host's OK
+    // validation rejects it) rather than reverting to the last valid
+    // value, which a following OK click would silently schedule
     // (ScheduleForm's dateTimePicker1 is a normal tab stop, TabIndex 4).
     // `edit-text` is the in-progress buffer; it resyncs from the value
     // properties whenever they change while the field is unfocused.
@@ -301,8 +304,9 @@ export component WinDateTimePicker inherits Rectangle {
 
     in-out property <string> edit-text: root.display-text;
     // Fired with the raw buffer on Enter and on focus loss; the host
-    // parses it and either writes the value properties (which resyncs
-    // `edit-text` via `sync-edit-text`) or restores `edit-text` itself.
+    // parses it and writes the value properties on success (which
+    // resyncs `edit-text` via `sync-edit-text`); on failure it leaves
+    // `edit-text` as typed for its OK validation to reject.
     callback commit-edit(string);
 
     function sync-edit-text() {
