@@ -2316,7 +2316,10 @@ fn vk_to_key(vk: i32) -> Option<Key> {
         },
         0x6A => Key::Multiply,
         0x6B => Key::Add,
-        0x6C => Key::Unicode(','), // VK_SEPARATOR (numpad comma)
+        // VK_SEPARATOR is the numpad comma key, not the main
+        // keyboard's comma: inject KP_Separator (enigo has no
+        // Separator variant on Linux), matching `vk_to_keysym`.
+        0x6C => Key::Other(0xFFAC),
         0x6D => Key::Subtract,
         0x6E => Key::Decimal,
         0x6F => Key::Divide,
@@ -6003,6 +6006,11 @@ mod tests {
             let ks = vk_to_keysym(vk).unwrap();
             assert_eq!(keysym_to_vk(ks), Some(vk), "vk {vk:#x}");
         }
+        // VK_SEPARATOR is the numpad comma key: X11 injection must
+        // send KP_Separator like the portal path, not the main
+        // keyboard's comma (a different physical key — and one
+        // whose meaning changes under a held Shift).
+        assert_eq!(vk_to_key(0x6C), Some(Key::Other(0xFFAC)));
         // Browser/launch VKs (166-172, 180-183) are named keys a
         // Windows-recorded macro can carry (`Keyboard : BrowserBack`)
         // and the keyboard dialog accepts them via keycode entry —
