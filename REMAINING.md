@@ -10,6 +10,21 @@ verified on the target platform.
   since the resume: commands, dialogs/flows, CLI/scheduler/compile,
   settings, platform backends, accessibility, tray, high-contrast
   palettes, UI scaling, and packaging (below).
+- One more audit slice merged 2026-12-17 (targeted tests green on
+  the merged head, ui launcher_runtime 33/0): a sorted-mode ghost
+  launcher entry (or a live entry) armed on the abort/pause chord
+  no longer shadows playback control — the chord is suspended
+  (OS registration yielded, armed state kept) before every engine
+  (re-)registration (replay, Play-again, mid-run Settings change,
+  WAIT FOR USER resume) and restored after the run, so Ctrl+Q
+  aborts instead of queueing the ghost macro; enabling/editing a
+  ghost onto a playback chord mid-run parks it until finish, and
+  deleting a suspended ghost cannot unregister the engine chord.
+  Exact-match chords only: alias-VK (X11/Wayland) and macOS
+  subset-matching can still shadow. The variable/clipboard-counter
+  command surface (INCREMENT/IF CLIPBOARD, REPEAT counter and
+  IF ITERATION, TYPE ENVIRONMENT, env expansion, PLAY MACRO scope)
+  was audited the same day with no bug found (engine 123/0).
 - Two more audit slices merged 2026-12-17 (targeted tests green on
   the merged head, ui launcher_dialogs+edit_flow 139/0): launcher
   Settings now rejects an abort-play chord equal to the stored
@@ -23,8 +38,7 @@ verified on the target platform.
   alive by a playback snapshot no longer strand or duplicate rows
   across undo/redo; large payload removal is one document scan
   instead of quadratic, and Ctrl+Shift+Z now redoes alongside
-  Ctrl+Y. Residuals: a sorted-mode ghost launcher entry armed
-  during playback can still shadow abort/pause, edit-dialog OK /
+  Ctrl+Y. Residuals: edit-dialog OK /
   move / drag-drop / bulk edits stay non-undoable by design, and
   the undo stack is uncapped (payload-proportional).
 - Two more audit slices merged 2026-12-17 (targeted tests green on
