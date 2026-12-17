@@ -55,7 +55,7 @@
 //!   (APP-3 unknown-status masking).
 //! - **Linux**: a marker-delimited block in the user's crontab
 //!   (`# openrecorder-begin/end: <task>`), installed via
-//!   `(crontab -l | sed .../d; printf ... ) | crontab -` — the cron
+//!   `(crontab -l | awk <block filter>; printf ... ) | crontab -` — the cron
 //!   analogue of the launchd plist / schtasks task. Daily/Weekly/
 //!   Monthly/OneTime map to one cron line; Hourly maps to an anchored
 //!   daily line-set when the interval divides the 24-hour day (the
@@ -70,7 +70,7 @@
 //!   (cron has no year field, so an unguarded 2099 pick would fire
 //!   next year) and self-delete after firing
 //!   (`; crontab -l | grep -vE ': <marker>$' | crontab -` — an
-//!   end-anchored filter, not the `sed` range, so the embedded marker
+//!   end-anchored filter, not the block filter, so the embedded marker
 //!   text cannot cut the range short), since a date-specific
 //!   cron line would otherwise re-fire every year. Like the Windows
 //!   backend, `apply_all` dedups through the `scheduled.applied.json`
@@ -105,7 +105,7 @@
 //!   `&`/`<`/`>` produced invalid XML that launchd refuses to load.
 //!   The specified behaviour the desktop UI product has no plist at all, so there is no
 //!   reference bug to preserve — escaping is the strict fix (xv3).
-//! - `launchctl` is invoked as `unload "<plist>" 2>/dev/null; load "<plist>"`
+//! - `launchctl` is invoked as `unload "<plist>" 2>/dev/null; launchctl load "<plist>"`
 //!   — the specified passes that whole string to `ProcessStartInfo.Arguments`
 //!   where no shell interprets it; our [`CommandRunner`] runs it through
 //!   `sh -c`/`cmd /c`, which is what the specified author clearly intended (the
@@ -1011,7 +1011,11 @@ impl ScheduledMacros {
     }
 
     /// `WriteLaunchd` — write the plist then
-    /// `launchctl unload "<p>" 2>/dev/null; load "<p>"`.
+    /// `launchctl unload "<p>" 2>/dev/null; launchctl load "<p>"`.
+    /// The binary name repeats after `;`: the runner prepends it
+    /// once (`launchctl <args>` under `sh -c`), so a bare `load`
+    /// second half is `load: not found` and the agent stays
+    /// unloaded until the next login.
     ///
     /// Unlike the specified (which lets `Directory.CreateDirectory`/
     /// `File.WriteAllText` throw), I/O errors are returned so
@@ -1065,8 +1069,10 @@ impl ScheduledMacros {
         // apply; rename keeps either the old or the new plist whole.
         eng::write_file_atomic(&path, plist.as_bytes())?;
         let p = sh_single_quote(&path.to_string_lossy());
-        env.runner
-            .run("launchctl", &format!("unload {p} 2>/dev/null; load {p}"));
+        env.runner.run(
+            "launchctl",
+            &format!("unload {p} 2>/dev/null; launchctl load {p}"),
+        );
         Ok(())
     }
 
@@ -1495,7 +1501,7 @@ fn plist_onetime_boundary(plist: &str) -> Option<NaiveDateTime> {
 /// installing or removing one schedule deleted the other's crontab
 /// block while the applied-spec sidecar still claimed both were
 /// installed — the overwritten schedule silently never fired again.
-/// [`cron_block_delete_exprs`] also deletes the legacy marker's
+/// [`cron_block_delete_filter`] also deletes the legacy marker's
 /// block so existing installs migrate instead of orphaning.
 pub fn cron_marker(m: &ScheduledMacro) -> String {
     let mut out = String::new();
@@ -1527,7 +1533,7 @@ fn cron_marker_legacy(m: &ScheduledMacro) -> String {
         .collect()
 }
 
-/// Escape a marker for a `sed`/`grep -E` pattern: the marker charset
+/// Escape a marker for a `grep -E` pattern: the marker charset
 /// is `[A-Za-z0-9._-]`, of which only `.` is a regex metacharacter
 /// outside a bracket expression — unescaped it would match any char,
 /// so `a.mcr`'s delete pattern also matched `aXmcr`'s block.
@@ -1535,25 +1541,51 @@ fn cron_marker_pattern(marker: &str) -> String {
     marker.replace('.', "\\.")
 }
 
-/// `sed` range-delete expressions removing `m`'s crontab block —
-/// both the current marker and the legacy one (migration). Patterns
-/// are end-anchored (`$`): unanchored, a marker that is a prefix of
-/// another entry's marker matched that entry's begin line and the
-/// range delete ate blocks in between.
-fn cron_block_delete_exprs(m: &ScheduledMacro) -> String {
+/// `awk` filter removing `m`'s crontab block — both the current
+/// marker and the legacy one (migration). Whole-line equality on
+/// the begin/end comments (markers are passed via `-v`, so no
+/// regex escaping is involved and a marker that is a prefix of
+/// another entry's cannot match its lines).
+///
+/// Deliberately NOT a `sed '/begin/,/end/d'` range delete: when
+/// the end line is missing (hand-edited crontab, truncated copy)
+/// a sed range runs to EOF, wiping every user job below the stray
+/// begin comment on the next upsert/remove. This filter buffers a
+/// candidate block and only drops it once its matching end line
+/// arrives; an unterminated block is flushed back verbatim at EOF
+/// (or when a second begin line shows the first was stray, with
+/// the complete block after it still removed). Preserving a
+/// hand-broken block may leave its job firing alongside the new
+/// one — recoverable, unlike silently deleted user jobs.
+fn cron_block_delete_filter(m: &ScheduledMacro) -> String {
     let mut markers = vec![cron_marker(m)];
     let legacy = cron_marker_legacy(m);
     if legacy != markers[0] {
         markers.push(legacy);
     }
-    markers
-        .iter()
-        .map(|marker| {
-            let pat = cron_marker_pattern(marker);
-            format!("-e '/# openrecorder-begin: {pat}$/,/# openrecorder-end: {pat}$/d'")
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut vars = String::new();
+    let mut begin_rules = String::new();
+    let mut end_conds = Vec::new();
+    for (i, marker) in markers.iter().enumerate() {
+        let n = i + 1;
+        vars.push_str(&format!(
+            " -v b{n}='# openrecorder-begin: {marker}' -v e{n}='# openrecorder-end: {marker}'"
+        ));
+        begin_rules.push_str(&format!(
+            "$0 == b{n} {{ flush(); skip = 1; cur = {n}; buf[++n] = $0; next }} "
+        ));
+        end_conds.push(format!("(cur == {n} && $0 == e{n})"));
+    }
+    // No double quotes anywhere (the upsert script must round-trip
+    // the default runner's naive quoting), and no string literals
+    // in the program at all — the marker lines arrive via `-v`.
+    format!(
+        "awk{vars} 'function flush(i) {{ for (i = 1; i <= n; i++) print buf[i]; \
+         delete buf; n = 0; skip = 0; cur = 0 }} {begin_rules}\
+         skip && ({}) {{ delete buf; n = 0; skip = 0; cur = 0; next }} \
+         skip {{ buf[++n] = $0; next }} {{ print }} END {{ flush() }}'",
+        end_conds.join(" || ")
+    )
 }
 
 /// The cron schedule fields (`minute hour dom month dow`) for `m` —
@@ -1711,8 +1743,8 @@ fn cron_schedule_exprs_at(
 /// literal `%` the shell's `date` format needs.
 ///
 /// The self-deletion is an end-anchored `grep -vE ': <marker>$'`,
-/// NOT the `sed '/begin/,/end/d'` range the upsert/remove scripts
-/// use: the cron line itself would contain the `# openrecorder-end:`
+/// NOT the block filter the upsert/remove scripts use: the cron
+/// line itself would contain the `# openrecorder-end:`
 /// text, and `sed` would treat that embedded text as the range end —
 /// deleting only through the cron line and orphaning the real end
 /// marker (caught by the stub-crontab fire simulation). A OneTime
@@ -1778,8 +1810,8 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
 
 /// The `sh -c` script installing `m`'s crontab block: read the current
 /// crontab (empty when none exists — `crontab -l` fails, stderr
-/// swallowed), delete any previous block for this task (the `sed`
-/// range delete makes the upsert idempotent and lets a re-registered
+/// swallowed), delete any previous block for this task (the block
+/// filter makes the upsert idempotent and lets a re-registered
 /// entry replace the old cadence), append the new block, pipe the
 /// result back into `crontab -`.
 ///
@@ -1838,20 +1870,20 @@ fn cron_upsert_script_at(
     lines.push(format!("# openrecorder-end: {marker}"));
     let quoted: Vec<String> = lines.iter().map(|l| sh_single_quote(l)).collect();
     Ok(format!(
-        "(crontab -l 2>/dev/null | sed {} | awk '{{print}}'; printf '%s\\n' {}) | crontab -",
-        cron_block_delete_exprs(m),
+        "(crontab -l 2>/dev/null | {} | awk '{{print}}'; printf '%s\\n' {}) | crontab -",
+        cron_block_delete_filter(m),
         quoted.join(" ")
     ))
 }
 
 /// The `sh -c` script removing `m`'s crontab block (used by
-/// [`ScheduledMacros::remove`]): same `sed` range delete, piped back
+/// [`ScheduledMacros::remove`]): same block filter, piped back
 /// into `crontab -`. Installing an empty crontab when the block was
 /// the only entry is harmless (Vixie cron treats it as "no crontab").
 pub fn cron_remove_script(m: &ScheduledMacro) -> String {
     format!(
-        "crontab -l 2>/dev/null | sed {} | crontab -",
-        cron_block_delete_exprs(m)
+        "crontab -l 2>/dev/null | {} | crontab -",
+        cron_block_delete_filter(m)
     )
 }
 
@@ -3681,12 +3713,43 @@ mod tests {
         let p = plist_path.to_string_lossy();
         assert!(calls[0]
             .1
-            .contains(&format!("unload '{p}' 2>/dev/null; load '{p}'")));
+            .contains(&format!("unload '{p}' 2>/dev/null; launchctl load '{p}'")));
 
         // Plist written with real ProgramArguments pointing at the exe.
         let plist = fs::read_to_string(&plist_path).unwrap();
         assert!(plist.contains("<string>/usr/local/bin/openrecorder</string>"));
         assert!(plist.contains(&mcr.to_string_lossy().into_owned()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_launchd_reloads_agent_with_launchctl_load() {
+        // The reload compound command runs under `sh -c` with the
+        // program name prepended ONCE (`launchctl <args>`), so the
+        // second half must repeat the binary: a bare `load '<plist>'`
+        // is `load: not found` (exit 127) in every POSIX shell, which
+        // left a newly written/changed agent unloaded — the schedule
+        // silently never fired until the next login, and editing an
+        // existing schedule unloaded the working agent for good.
+        // Not macOS-gated: `write_launchd` itself is platform-free
+        // (only `apply`'s dispatch is), so the pin runs everywhere.
+        let dir = tmpdir("launchd_reload");
+        let _ = fs::remove_dir_all(&dir);
+        let launchd = dir.join("LaunchAgents");
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd.clone());
+        let m = entry(Frequency::Daily);
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.write_launchd(&m, 14, 30, &env, None).unwrap();
+        let calls = rec.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, "launchctl");
+        let p = launchd.join("test.mcr - Macro.plist");
+        let p = p.to_string_lossy();
+        assert_eq!(
+            calls[0].1,
+            format!("unload '{p}' 2>/dev/null; launchctl load '{p}'")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4162,7 +4225,7 @@ mod tests {
         assert!(script.contains("/tmp/macros/test.mcr"), "{script}");
         assert!(script.contains("/a /c"), "{script}");
         assert!(
-            script.starts_with("(crontab -l 2>/dev/null | sed "),
+            script.starts_with("(crontab -l 2>/dev/null | awk "),
             "{script}"
         );
         assert!(script.ends_with(" | crontab -"), "{script}");
@@ -4345,6 +4408,105 @@ mod tests {
         assert_eq!(text.matches("openrecorder-begin").count(), 1, "{text}");
         let text = run_script(&cron_remove_script(&m));
         assert_eq!(text, "0 0 * * * /bin/true\n", "{text:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cron_upsert_remove_preserve_lines_after_unterminated_block() {
+        // A block whose end marker is missing (hand-edited crontab,
+        // truncated copy) must not take the rest of the file with
+        // it: the old `sed '/begin/,/end/d'` range delete runs to
+        // EOF when no end line exists, so one stray begin comment
+        // wiped every user job below it on the next upsert/remove.
+        // An unterminated block is preserved verbatim instead —
+        // duplicate firing from a hand-broken block is recoverable,
+        // silently deleted user jobs are not. A stray begin above a
+        // complete block likewise preserves the lines between them
+        // while the complete block is still replaced.
+        let dir = tmpdir("cron_unterminated");
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let cron_file = dir.join("crontab.txt");
+        let stub = bin.join("crontab");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = \"-l\" ]; then cat \"$CRON_FILE\" 2>/dev/null || exit 1; else cat > \"$CRON_FILE.tmp\" && mv \"$CRON_FILE.tmp\" \"$CRON_FILE\"; fi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let run_script = |script: &str| {
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let status = std::process::Command::new("sh")
+                .args(["-c", script])
+                .env("PATH", path)
+                .env("CRON_FILE", &cron_file)
+                .status()
+                .unwrap();
+            assert!(status.success(), "script failed: {script}");
+            fs::read_to_string(&cron_file).unwrap_or_default()
+        };
+        let m = entry(Frequency::Daily);
+        let marker = cron_marker(&m);
+
+        // Unterminated block, user jobs below it: upsert and remove
+        // both keep the user jobs.
+        fs::write(
+            &cron_file,
+            format!(
+                "# openrecorder-begin: {marker}\n\
+                 30 14 * * * '/bin/old'\n\
+                 0 0 * * * /usr/bin/user-backup\n\
+                 15 3 * * * /usr/bin/user-job2\n"
+            ),
+        )
+        .unwrap();
+        let text =
+            run_script(&cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).unwrap());
+        assert!(text.contains("0 0 * * * /usr/bin/user-backup\n"), "{text}");
+        assert!(text.contains("15 3 * * * /usr/bin/user-job2\n"), "{text}");
+        assert!(text.contains("'/tmp/macros/test.mcr'"), "{text}");
+
+        fs::write(
+            &cron_file,
+            format!(
+                "# openrecorder-begin: {marker}\n\
+                 0 0 * * * /usr/bin/user-backup\n"
+            ),
+        )
+        .unwrap();
+        let text = run_script(&cron_remove_script(&m));
+        assert!(text.contains("0 0 * * * /usr/bin/user-backup\n"), "{text}");
+
+        // Stray begin, user job, then a complete block: the user
+        // job survives and the complete (stale) block is replaced.
+        fs::write(
+            &cron_file,
+            format!(
+                "# openrecorder-begin: {marker}\n\
+                 0 0 * * * /usr/bin/user-backup\n\
+                 # openrecorder-begin: {marker}\n\
+                 30 14 * * * '/bin/old'\n\
+                 # openrecorder-end: {marker}\n\
+                 15 3 * * * /usr/bin/user-job2\n"
+            ),
+        )
+        .unwrap();
+        let text =
+            run_script(&cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).unwrap());
+        assert!(text.contains("0 0 * * * /usr/bin/user-backup\n"), "{text}");
+        assert!(text.contains("15 3 * * * /usr/bin/user-job2\n"), "{text}");
+        assert!(!text.contains("'/bin/old'"), "stale block replaced: {text}");
+        assert!(text.contains("'/tmp/macros/test.mcr'"), "{text}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4849,9 +5011,9 @@ mod tests {
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert_eq!(calls[1].0, "sh");
         assert!(
-            calls[1].1.contains(
-                r"crontab -l 2>/dev/null | sed -e '/# openrecorder-begin: test\.mcr_u20_-_u20_Macro$/,/# openrecorder-end: test\.mcr_u20_-_u20_Macro$/d' -e '/# openrecorder-begin: test\.mcr_-_Macro$/,/# openrecorder-end: test\.mcr_-_Macro$/d' | crontab -"
-            ),
+            calls[1].1.starts_with("crontab -l 2>/dev/null | awk ")
+                && calls[1].1.contains("test.mcr_u20_-_u20_Macro")
+                && calls[1].1.ends_with(" | crontab -"),
             "{}",
             calls[1].1
         );
