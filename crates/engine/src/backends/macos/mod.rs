@@ -1002,7 +1002,7 @@ impl PlatformHost for MacosHost {
     /// `OpenFile`: `open <file> <args>`; `run_as_admin` elevates
     /// through the administrator password prompt (see
     /// `open_file_checked`). The C# concatenated args into a shell
-    /// string; .NET splits it quote-aware.
+    /// string; it is split with Windows command-line quoting rules.
     fn open_file(&self, path: &str, arguments: &str, run_as_admin: bool) {
         // Like the Linux arm: playback swallows launch failure
         // (specified `try { } catch { }`), but keep it in the log
@@ -1817,9 +1817,10 @@ mod tests {
     use crate::primitives::Rect;
 
     #[test]
-    fn split_arguments_matches_dotnet_unix_parsing() {
-        // .NET `ParseArgumentsIntoList`: quotes group, `\"` is a literal
-        // quote, other backslashes are literal.
+    fn split_arguments_matches_windows_command_line_parsing() {
+        // Windows command-line rules: quotes group, `\"` is a literal
+        // quote, other backslashes are literal (backslash runs
+        // before a quote are pinned in `backends::tests`).
         assert_eq!(
             split_arguments(r#"--flag "a b" c\"d plain"#),
             vec!["--flag", "a b", "c\"d", "plain"]
@@ -1828,7 +1829,7 @@ mod tests {
         assert_eq!(split_arguments("  a   b  "), vec!["a", "b"]);
         // A lone trailing backslash stays literal.
         assert_eq!(split_arguments(r"a\"), vec!["a\\"]);
-        // .NET emits empty arguments for bare quote pairs.
+        // Empty arguments are emitted for bare quote pairs.
         assert_eq!(split_arguments(r#"a "" b"#), vec!["a", "", "b"]);
         assert_eq!(split_arguments(r#"""""#), vec![""]);
         // An unbalanced quote opens a group that runs to end-of-string.
