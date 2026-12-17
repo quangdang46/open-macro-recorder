@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-17 (targeted tests green on
+  the merged head: engine wait_for_user 20/0, ui launcher 82/0 on
+  rerun after one timing flake in
+  fresh_replay_drops_stale_strip_events_and_wait_requests, which
+  passed alone and in the rerun): the WAIT FOR USER pause-vs-arming
+  race is closed — a pause landing between the entry freeze check
+  and arming, or inside the arming bracket, no longer sets paused
+  mid-wait behind a "Paused" status while the timeout runs (pause
+  claim is now atomic with the waiting flag under a gate; a failed
+  claim re-freezes and re-anchors the deadline); and enabling or
+  editing a launcher entry onto a chord already held by another
+  enabled entry (or an armed deleted ghost) is now rejected with a
+  message instead of silently leaving the entry checked but dead,
+  while pre-existing stored duplicates do not wedge unrelated edits.
+  Residuals: stored duplicate pairs still register first-wins with
+  no startup surface, disabling the owner does not auto-promote a
+  duplicate until the next register_all, and real-GUI checks remain
+  below.
+- Two more audit slices merged 2026-12-17 (targeted tests green on
   the merged head: app scheduler 85/0, ui wait/settings 9/0): the
   WAIT FOR USER dialog now rejects a resume chord changed to equal
   the abort-playback chord (previously the chord resumed instead of
