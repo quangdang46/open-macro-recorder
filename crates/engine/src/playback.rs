@@ -1193,65 +1193,86 @@ impl Shared {
         // registrations — later guarded unregisters would skip them and
         // WAIT FOR USER's own abort chord could never take the key.
         // Skip chords still tracked as armed; unregister only a stale
-        // tracked chord that differs from the desired one.
-        let abort_registered =
-            self.rearm_playback_chord(&self.playback_abort_chord, abort_vk, abort_mods, {
-                let weak = weak.clone();
+        // tracked chord that differs from the desired one. Both
+        // unregisters run BEFORE either registration: a settings edit
+        // that swaps abort<->pause (or moves one onto the other's old
+        // chord while the other moves away) would otherwise register
+        // against a chord the sibling slot still holds, fail on every
+        // real backend, and leave that action silently dead.
+        let abort_pending =
+            self.prepare_playback_chord(&self.playback_abort_chord, abort_vk, abort_mods);
+        let pause_pending =
+            self.prepare_playback_chord(&self.playback_pause_chord, pause_vk, pause_mods);
+        let abort_registered = abort_pending.is_some_and(|(vk, mods)| {
+            let weak = weak.clone();
+            self.register_prepared_playback_chord(&self.playback_abort_chord, vk, mods, {
                 Box::new(move || {
                     if let Some(shared) = weak.upgrade() {
                         shared.stop();
                     }
                 })
-            });
-        let pause_registered = self.rearm_playback_chord(
-            &self.playback_pause_chord,
-            pause_vk,
-            pause_mods,
-            Box::new(move || {
-                if let Some(shared) = weak.upgrade() {
-                    Shared::pause_resume(&shared);
-                }
-            }),
-        );
+            })
+        });
+        let pause_registered = pause_pending.is_some_and(|(vk, mods)| {
+            self.register_prepared_playback_chord(
+                &self.playback_pause_chord,
+                vk,
+                mods,
+                Box::new(move || {
+                    if let Some(shared) = weak.upgrade() {
+                        Shared::pause_resume(&shared);
+                    }
+                }),
+            )
+        });
         abort_registered || pause_registered
     }
 
-    /// One chord of [`register_playback_hotkeys`](Self::register_playback_hotkeys):
-    /// keep an already-armed identical chord, drop a stale tracked one,
-    /// then register. `vk <= 0` leaves tracking untouched (the specified behaviour
-    /// only ever registers non-empty hotkeys, and a live registration
-    /// outlives a settings edit mid-playback).
+    /// Phase 1 of one chord's re-arm: drop the tracked registration
+    /// when it no longer matches the desired chord, and report the
+    /// chord phase 2 must register (`None` = nothing to register).
     ///
-    /// `<= 0` rather than `Hotkey.Empty`'s `keyCode == 0`: skipping
-    /// and attempting observably differ — with `== 0` a negative VK
+    /// `vk == 0` is an explicit unbind (the capture control's
+    /// Backspace/Delete clear, `Hotkey.Empty`): the live registration
+    /// is dropped like any other settings edit this re-arm applies
+    /// live, instead of leaving the old chord armed while the UI
+    /// shows "None". A NEGATIVE vk is corrupt/foreign data, not an
+    /// unbind: it leaves tracking untouched, since attempting it
     /// would unregister the tracked chord and then fail
-    /// `try_register_hotkey`, leaving NOTHING armed, while `<= 0` keeps
-    /// the live registration. The specified behaviour never hits this (its
-    /// `_hkAbort`/`_hkPause` KeyCodes freeze at PlaybackForm load, and
-    /// Settings is modal), and `<= 0` also avoids registering dead
-    /// entries on the macOS backend which accepts any VK.
-    ///
-    /// Returns `true` only when this call performed a registration —
-    /// `false` for the `vk <= 0` skip and the already-armed-identical
-    /// early return, so callers can tell "chords just (re)armed" apart
-    /// from "chords were already live".
-    fn rearm_playback_chord(
+    /// `try_register_hotkey`, leaving nothing armed (and registering
+    /// it would plant a dead entry on backends that accept any VK).
+    fn prepare_playback_chord(
+        &self,
+        slot: &Mutex<Option<(i32, HotkeyModifiers)>>,
+        vk: i32,
+        mods: HotkeyModifiers,
+    ) -> Option<(i32, HotkeyModifiers)> {
+        if vk < 0 {
+            return None;
+        }
+        let current = *self.playback_lock_chord(slot);
+        if vk > 0 && current == Some((vk, mods)) {
+            return None;
+        }
+        if let Some((ovk, omods)) = current {
+            *self.playback_lock_chord(slot) = None;
+            self.host.unregister_hotkey(ovk, omods);
+        }
+        (vk > 0).then_some((vk, mods))
+    }
+
+    /// Phase 2 of one chord's re-arm: register a chord
+    /// [`prepare_playback_chord`](Self::prepare_playback_chord)
+    /// cleared the way for. Returns `true` only when this call
+    /// performed a registration, so callers can tell "chords just
+    /// (re)armed" apart from "chords were already live".
+    fn register_prepared_playback_chord(
         &self,
         slot: &Mutex<Option<(i32, HotkeyModifiers)>>,
         vk: i32,
         mods: HotkeyModifiers,
         callback: Box<dyn Fn() + Send>,
     ) -> bool {
-        if vk <= 0 {
-            return false;
-        }
-        let current = *self.playback_lock_chord(slot);
-        if current == Some((vk, mods)) {
-            return false;
-        }
-        if let Some((ovk, omods)) = current {
-            self.host.unregister_hotkey(ovk, omods);
-        }
         let ok = self.host.try_register_hotkey(vk, mods, callback);
         *self.playback_lock_chord(slot) = if ok { Some((vk, mods)) } else { None };
         ok
@@ -2726,8 +2747,14 @@ mod tests {
             if self.panic_on_hotkey_register.load(Ordering::SeqCst) {
                 panic!("hotkey register boom");
             }
-            if self.hotkey_ok.load(Ordering::SeqCst) {
-                self.hotkeys.lock().unwrap().push((vk, mods, on_press));
+            // Real backends fail on an already-held chord
+            // (ERROR_HOTKEY_ALREADY_REGISTERED and equivalents);
+            // mirror that or rebind-order bugs stay invisible here.
+            let mut hotkeys = self.hotkeys.lock().unwrap();
+            if self.hotkey_ok.load(Ordering::SeqCst)
+                && !hotkeys.iter().any(|(k, m, _)| *k == vk && *m == mods)
+            {
+                hotkeys.push((vk, mods, on_press));
                 true
             } else {
                 false
@@ -3063,6 +3090,62 @@ mod tests {
         assert_eq!(f.host.calls("time_end_period:").len(), 1);
         f.engine.unregister_playback_hotkeys();
         assert_eq!(f.host.calls("time_end_period:").len(), 1);
+    }
+
+    #[test]
+    fn playback_hotkey_rebind_swap_and_unbind() {
+        // Settings can change while the playback chords stay armed
+        // (launcher Settings mid-run, strip restart after an edit).
+        // Swapping abort<->pause must re-arm BOTH: registering the
+        // new abort chord before unregistering the old pause chord
+        // fails on every real backend (chord already held), leaving
+        // abort silently dead for the rest of the run. Clearing a
+        // chord (vk == 0, the capture control's unbind) must likewise
+        // drop the live registration instead of leaving the old,
+        // now-undocumented chord armed.
+        let f = fixture(settings(), vec![kb(65)]);
+        let armed = |host: &TestHost| {
+            let mut chords: Vec<(i32, HotkeyModifiers)> = host
+                .hotkeys
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(vk, mods, _)| (*vk, *mods))
+                .collect();
+            chords.sort_by_key(|(vk, _)| *vk);
+            chords
+        };
+        f.engine.register_playback_hotkeys();
+        assert_eq!(
+            armed(&f.host),
+            vec![
+                (0x50, HotkeyModifiers::CONTROL), // pause P
+                (0x51, HotkeyModifiers::CONTROL), // abort Q
+            ]
+        );
+
+        let mut swapped = settings();
+        swapped.abort_play_key = 0x50;
+        swapped.pause_play_key = 0x51;
+        f.engine.set_settings(swapped.clone());
+        f.engine.register_playback_hotkeys();
+        assert_eq!(
+            armed(&f.host),
+            vec![
+                (0x50, HotkeyModifiers::CONTROL),
+                (0x51, HotkeyModifiers::CONTROL),
+            ],
+            "swapped abort/pause chords must both stay armed"
+        );
+
+        swapped.abort_play_key = 0;
+        f.engine.set_settings(swapped);
+        f.engine.register_playback_hotkeys();
+        assert_eq!(
+            armed(&f.host),
+            vec![(0x51, HotkeyModifiers::CONTROL)],
+            "unbinding abort must unregister its old chord, pause stays"
+        );
     }
 
     #[test]
