@@ -596,9 +596,49 @@ pub fn starts_minimized(store: &LauncherStore, args: &[String]) -> bool {
     store.start_minimized && !nominimize_arg(args)
 }
 
-/// `args[1] == "nominimize"` (ordinal, case-sensitive — `==`).
+/// Index of the first argument that is really the user's, skipping
+/// leading arguments that are not: the `--` end-of-options separator
+/// and a macOS `-psn_…` process-serial argument LaunchServices
+/// passes to bundled apps (rejecting it, or letting it shadow a
+/// following `nominimize`, would break Finder/`open --args` launches).
+fn launcher_arg_index(args: &[String]) -> usize {
+    let mut i = 0;
+    while let Some(a) = args.get(i).map(String::as_str) {
+        if a == "--" || a.starts_with("-psn_") {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// `args[1] == "nominimize"` (ordinal, case-sensitive — `==`), after
+/// any leading `--`/`-psn_…` (see [`launcher_arg_index`]).
 pub fn nominimize_arg(args: &[String]) -> bool {
-    args.first().map(String::as_str) == Some("nominimize")
+    args.get(launcher_arg_index(args)).map(String::as_str) == Some("nominimize")
+}
+
+/// First argument the launcher does not understand, if any — a usage
+/// error the caller must report (exit 1) instead of starting with
+/// the argument silently dropped. The only meaningful argument is a
+/// single `nominimize`; a typo (`nominimze`, `NoMinimize`,
+/// `--nominimize`), any other flag/positional, a second argument, or
+/// an empty argument used to be swallowed, so a mistyped launch
+/// script started minimised (or forwarded ShowMe and exited 0) with
+/// no sign anything was wrong. Leading `--`/`-psn_…` are skipped
+/// (see [`launcher_arg_index`]); `-h`/`--help`/`-V`/`--version` are
+/// only honoured as the very first argument by the caller, so they
+/// are unknown anywhere else.
+pub fn unknown_launcher_arg(args: &[String]) -> Option<&str> {
+    let start = launcher_arg_index(args);
+    for (i, arg) in args.iter().enumerate().skip(start) {
+        if i == start && arg == "nominimize" {
+            continue;
+        }
+        return Some(arg);
+    }
+    None
 }
 
 // ---------------- list model helpers (MainForm glue) ---------------------
@@ -980,6 +1020,55 @@ mod tests {
             ..Default::default()
         };
         assert!(!starts_minimized(&off, &[]));
+    }
+
+    #[test]
+    fn unknown_launcher_args_are_usage_errors_not_silent_starts() {
+        fn argv(parts: &[&str]) -> Vec<String> {
+            parts.iter().map(|s| s.to_string()).collect()
+        }
+        // Typo'd `nominimize`, other flags/positionals, extra and
+        // empty arguments used to be dropped while the launcher
+        // started (minimised, or forwarding ShowMe with exit 0).
+        for (args, bad) in [
+            (vec!["nominimze"], "nominimze"),
+            (vec!["NoMinimize"], "NoMinimize"),
+            (vec!["--nominimize"], "--nominimize"),
+            (vec!["/nominimize"], "/nominimize"),
+            (vec!["--bogus"], "--bogus"),
+            (vec!["x.mcr"], "x.mcr"),
+            (vec!["nominimize", "nominimize"], "nominimize"),
+            (vec!["nominimize", "extra"], "extra"),
+            (vec![""], ""),
+            (vec!["nominimize", ""], ""),
+            // Help/version only trigger as the first argument.
+            (vec!["nominimize", "--help"], "--help"),
+            (vec!["--", "--help"], "--help"),
+            (vec!["--", "nominimze"], "nominimze"),
+            (vec!["-psn_0_12345", "nominimze"], "nominimze"),
+        ] {
+            assert_eq!(unknown_launcher_arg(&argv(&args)), Some(bad), "{args:?}");
+        }
+        // Everything documented/OS-injected stays accepted.
+        for args in [
+            vec![],
+            vec!["nominimize"],
+            vec!["--"],
+            vec!["--", "nominimize"],
+            // macOS LaunchServices injects -psn_… into bundled apps.
+            vec!["-psn_0_12345"],
+            vec!["-psn_0_12345", "nominimize"],
+        ] {
+            assert_eq!(unknown_launcher_arg(&argv(&args)), None, "{args:?}");
+        }
+        // The separator / -psn_ prefix still lets `nominimize` count.
+        let store = LauncherStore::default();
+        assert!(!starts_minimized(&store, &argv(&["--", "nominimize"])));
+        assert!(!starts_minimized(
+            &store,
+            &argv(&["-psn_0_12345", "nominimize"])
+        ));
+        assert!(starts_minimized(&store, &argv(&["-psn_0_12345"])));
     }
 
     #[test]
