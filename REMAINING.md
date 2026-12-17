@@ -7,6 +7,21 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: ui launcher bin 17/0, ui undo_ 17/0): a second
+  launcher instance now forwards before the chrome-theme probe, font
+  registration walks, settings load and launcher store load, so it
+  cannot panic on a missing display before forwarding or clobber the
+  running instance's settings/launcher store via a stale registry
+  import (autostart healing still runs first, by design); and the
+  undo history is capped at 200 entries / 32 MiB of estimated
+  payload with oldest-first eviction, so a long session editing a
+  large macro (bulk delete/paste, embedded image payloads) no longer
+  grows RAM without bound — the newest entry is always kept, even if
+  it alone exceeds the byte budget. Residuals: real Windows
+  registry-import and headless second-launch behaviour remain
+  DOC-20; a single oversized undo entry is retained until the next
+  edit, and the dirty-check document snapshot is separate retention.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: engine macos_pure 11/0, ui bin 18/0, plus an
   aarch64-apple-darwin engine tests check PASS on the slice):
   macOS volume/media keys are now received as aux-control
@@ -23,8 +38,7 @@ verified on the target platform.
   cannot clobber the running instance's settings via a stale
   registry import. Residuals: whether the HID event tap receives
   aux-control events, modifier flags on real aux events, and the
-  swallow behaviour against the volume HUD remain DOC-20; the
-  launcher still loads fonts/settings before its instance check;
+  swallow behaviour against the volume HUD remain DOC-20;
   MediaStop/brightness have no VK mapping and stay pass-through.
 - Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: ui bin 17/0, app play_payload/permission 7+2/0,
