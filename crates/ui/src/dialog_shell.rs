@@ -5089,7 +5089,23 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
                 let outcome = ctx.state.borrow_mut().open_file(&name);
                 match outcome {
                     FileOutcome::Loaded { .. } => post_dialog_after_load(ctx),
-                    FileOutcome::NotFound => ctx.refresh.set(true),
+                    // A picked file that is missing (typed path in the
+                    // fallback picker, a directory, deleted between
+                    // pick and load) must not be a silent dead click —
+                    // same error surface as the recent-list open. The
+                    // document is untouched either way.
+                    FileOutcome::NotFound => {
+                        openrecorder_engine::err_line!(
+                            "openrecorder: cannot load {name}: not found"
+                        );
+                        message_dialog()
+                            .set_level(rfd::MessageLevel::Error)
+                            .set_description(format!(
+                                "Cannot load {name}:\nFile not found. It may have been moved or deleted."
+                            ))
+                            .show();
+                        ctx.refresh.set(true);
+                    }
                     FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                         // `ReadCommandsFromFile`/`File.ReadLines`
                         // throws out of `LoadFile` -> unhandled-exception
@@ -5147,7 +5163,21 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
                 let outcome = ctx.state.borrow_mut().import_file(&name);
                 match outcome {
                     FileOutcome::Loaded { .. } => post_dialog_after_import(ctx, &before),
-                    FileOutcome::NotFound => ctx.refresh.set(true),
+                    // Same silent-dead-click fix as PickOpenFile: a
+                    // picked import file that is missing surfaces the
+                    // not-found error instead of closing quietly.
+                    FileOutcome::NotFound => {
+                        openrecorder_engine::err_line!(
+                            "openrecorder: cannot import {name}: not found"
+                        );
+                        message_dialog()
+                            .set_level(rfd::MessageLevel::Error)
+                            .set_description(format!(
+                                "Cannot import {name}:\nFile not found. It may have been moved or deleted."
+                            ))
+                            .show();
+                        ctx.refresh.set(true);
+                    }
                     FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                         openrecorder_engine::err_line!("openrecorder: cannot import {name}: {e}");
                         message_dialog()
@@ -7178,6 +7208,45 @@ mod tests {
         );
     }
 
+
+    /// A file the user explicitly picked in the Open/Import picker
+    /// that turns out missing (typed path in the fallback picker, a
+    /// directory, deleted between pick and load) must surface the
+    /// same "Cannot load/import … File not found" error the recent
+    /// list and file-drop paths already show — a silent refresh-only
+    /// arm is a dead click: the dialog closes and nothing happens,
+    /// with the document (and its dirty state) left unexplained.
+    #[test]
+    fn picked_open_and_import_not_found_surface_error() {
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dialog_shell.rs"),
+        )
+        .unwrap();
+        for (arm, verb) in [
+            ("MenuOutcome::PickOpenFile =>", "Cannot load {name}:"),
+            ("MenuOutcome::PickImportFile =>", "Cannot import {name}:"),
+        ] {
+            let section = src
+                .split(arm)
+                .nth(1)
+                .unwrap_or_else(|| panic!("{arm} arm missing"))
+                .split("MenuOutcome::")
+                .next()
+                .unwrap();
+            assert!(
+                !section.contains("FileOutcome::NotFound => ctx.refresh.set(true)"),
+                "{arm} NotFound must not be a silent refresh"
+            );
+            assert!(
+                section.contains("File not found. It may have been moved or deleted."),
+                "{arm} NotFound must surface the not-found error"
+            );
+            assert!(
+                section.matches(verb).count() >= 2,
+                "{arm} must report NotFound with the same {verb:?} surface as read/parse errors"
+            );
+        }
+    }
 
     /// Dialog-failure audit (residual of the startup-gate batch):
     /// EVERY dialog create/show failure in the shell + edit3 pickers
