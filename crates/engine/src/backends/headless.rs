@@ -394,6 +394,17 @@ fn open_file_plan(
     if path.is_empty() {
         return OpenFilePlan::Direct(std::path::PathBuf::from(path));
     }
+    // A URL target (`https://…`, `file:///…`, `mailto:…`) goes to
+    // the scheme handler verbatim, like `ShellExecuteW` / `open`
+    // dispatch it. The separator branch below used to absolutise
+    // every `://` target against the cwd (`$cwd/https:/…`), so
+    // `OPEN FILE https://example.com` reported a missing local
+    // file and never opened — only the slash-free `mailto:` form
+    // survived. A literal relative file of that spelling sitting
+    // in the cwd still wins, like the other spelling translations.
+    if crate::macro_path::url_scheme(path).is_some() && !cwd.join(path).exists() {
+        return OpenFilePlan::XdgOpen(std::path::PathBuf::from(path));
+    }
     let p = std::path::Path::new(path);
     let candidate = if path.contains('/') {
         if p.is_absolute() {
@@ -426,25 +437,11 @@ fn open_file_plan(
         // and fails with a syntax error rather than reporting the
         // missing file (it has no `--` support), and the elevated
         // `pkexec xdg-open <target>` argv needs the same guard.
-        // A scheme target (`mailto:…`, the one URL form with no
-        // `/` to take the separator branch above) stays verbatim:
-        // `xdg-open` dispatches it to the scheme handler, while
-        // the absolutised spelling is just a missing file.
-        let is_scheme = path.split_once(':').is_some_and(|(scheme, _)| {
-            !scheme.is_empty()
-                && scheme
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-                && scheme
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic())
-        });
-        return OpenFilePlan::XdgOpen(if is_scheme {
-            p.to_path_buf()
-        } else {
-            cwd.join(p)
-        });
+        // A scheme target stays verbatim (handled above, before
+        // the separator branch): `xdg-open` dispatches it to the
+        // scheme handler, while the absolutised spelling is just
+        // a missing file.
+        return OpenFilePlan::XdgOpen(cwd.join(p));
     };
     let is_desktop_entry = candidate
         .extension()
@@ -739,28 +736,18 @@ fn resolve_associated_program(
     is_executable_file(&resolved).then(|| resolved.into_os_string())
 }
 
-/// The scheme of a bare scheme target (`mailto:…`) the plan kept
-/// verbatim, mirroring `open_file_plan`'s scheme test; `None`
-/// for anything path-shaped.
+/// The scheme of a URL target (`https://…`, `mailto:…`) the plan
+/// kept verbatim, mirroring `open_file_plan`'s scheme test; `None`
+/// for anything path-shaped. The `://` form must count too, or a
+/// URL carrying extra arguments never resolves its scheme handler
+/// and the arguments are dropped with the `xdg-open` fallback.
 #[cfg(target_os = "linux")]
 fn scheme_target(target: &std::path::Path) -> Option<String> {
     if target.is_absolute() {
         return None;
     }
     let text = target.to_str()?;
-    if text.contains('/') {
-        return None;
-    }
-    let (scheme, rest) = text.split_once(':')?;
-    (!rest.is_empty()
-        && scheme
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic())
-        && scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-    .then(|| scheme.to_ascii_lowercase())
+    crate::macro_path::url_scheme(text).map(|scheme| scheme.to_ascii_lowercase())
 }
 
 /// `file://` URI for an absolute path, percent-encoding every
@@ -1887,6 +1874,39 @@ mod tests {
             open_file_plan("mailto:someone@example.com", &dir, Some(&path_var)),
             OpenFilePlan::XdgOpen(std::path::PathBuf::from("mailto:someone@example.com"))
         );
+        // Regression: a hierarchical URL took the separator branch
+        // and was absolutised against the cwd (`$cwd/https:/…`),
+        // so `OPEN FILE https://…` reported a missing local file
+        // instead of dispatching to the scheme handler like the
+        // Windows/macOS arms. It stays verbatim, and the scheme
+        // resolves for associated-app argument forwarding.
+        for url in [
+            "https://example.com/path?q=1",
+            "file:///tmp/notes.txt",
+            "ftp://example.com/file",
+        ] {
+            assert_eq!(
+                open_file_plan(url, &dir, Some(&path_var)),
+                OpenFilePlan::XdgOpen(std::path::PathBuf::from(url)),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            scheme_target(std::path::Path::new("https://example.com/path")),
+            Some("https".to_string())
+        );
+        assert_eq!(
+            scheme_target(std::path::Path::new("mailto:someone@example.com")),
+            Some("mailto".to_string())
+        );
+        // A drive-letter spelling is a path, not a scheme: it
+        // absolutises (and reports missing) instead of dispatching
+        // to a `c` scheme handler.
+        assert_eq!(
+            open_file_plan("C:/tools/app.exe", &dir, Some(&path_var)),
+            OpenFilePlan::XdgOpen(dir.join("C:/tools/app.exe"))
+        );
+        assert_eq!(scheme_target(&dir.join("C:/tools/app.exe")), None);
         // The elevated argv carries the absolute target too, so
         // neither `pkexec` nor `xdg-open` sees an option.
         let missing = open_file_plan("-missing.txt", &dir, Some(&path_var));
