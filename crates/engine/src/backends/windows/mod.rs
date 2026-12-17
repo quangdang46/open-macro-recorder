@@ -546,13 +546,17 @@ impl PlatformHost for WindowsHost {
     /// verb -> `ShellExecuteW` with `lpVerb = NULL` (the shell's
     /// registered default verb, not the literal `"open"`).
     fn open_url(&self, url: &str) {
-        shell_execute(None, url, None, None);
+        // A quoted/padded URL (`"https://…"`) unwraps: the shell
+        // would look up the quoted spelling literally and miss.
+        let url = crate::macro_path::unquote_pasted_path(url);
+        shell_execute(None, &url, None, None);
     }
     /// OPEN WEBSITE error surface — `Process.Start(url)` throws
     /// `Win32Exception` when the shell can't launch; `ShellExecuteW`
     /// reports the same failure as a return code `<= 32` (`SE_ERR_*`).
     fn open_url_checked(&self, url: &str) -> Result<(), String> {
-        let rc = shell_execute(None, url, None, None);
+        let url = crate::macro_path::unquote_pasted_path(url);
+        let rc = shell_execute(None, &url, None, None);
         if rc <= 32 {
             Err(format!("ShellExecute failed ({rc})"))
         } else {
@@ -581,11 +585,15 @@ impl PlatformHost for WindowsHost {
         let cwd = std::env::current_dir()
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
+        // A quoted/padded target (`"C:\\dir\\app.exe"`) unwraps:
+        // a quote can never be part of a Windows file name, so the
+        // quoted spelling could only miss in the shell.
+        let path = crate::macro_path::resolve_existing(path);
         let rc = shell_execute(
             // `Some("runas")` only for admin — else NULL verb (the
             // shell's default verb, NOT the literal "open").
             pure::open_file_verb(run_as_admin),
-            path,
+            &path,
             Some(arguments),
             cwd.as_deref(),
         );

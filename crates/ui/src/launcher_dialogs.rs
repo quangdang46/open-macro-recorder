@@ -58,7 +58,7 @@ use openrecorder_engine::primitives::{canonical_hotkey_vk, HotkeyModifiers};
 use openrecorder_engine::settings::Settings;
 use openrecorder_engine::settings_store::{self, config_dir};
 
-use crate::dialogs_edit1::single_line_text;
+use crate::dialogs_edit1::path_field_text;
 use crate::launcher::{sanitize_hotkey_vk, HotkeyEntry, LauncherStore};
 use crate::launcher_runtime::LauncherRuntime;
 use crate::{LauncherEditHotkeyForm, LauncherSettingsForm};
@@ -140,9 +140,12 @@ impl HotkeyDraft {
     /// resolve to a same-named file elsewhere). Already-absolute
     /// spellings keep their exact form.
     pub fn commit(&self, entry: &mut HotkeyEntry) -> Result<(), &'static str> {
-        // Single-line tbPath: strip a pasted CR before the File.Exists
-        // check and the store (see `single_line_text`).
-        let path = single_line_text(&self.path);
+        // Single-line tbPath: strip a pasted CR, stray surrounding
+        // spaces and a quoted "copy as path" spelling before the
+        // File.Exists check and the store (see `path_field_text`) —
+        // the verbatim quoted spelling always failed validation
+        // even when the macro file was right there.
+        let path = path_field_text(&self.path);
         if !macro_path_valid(&path) {
             return Err(INVALID_PATH_MESSAGE);
         }
@@ -157,15 +160,15 @@ impl HotkeyDraft {
     /// `preventClosing` flag only cancels the *close*, the mutation
     /// already happened. No validation.
     pub fn apply_unchecked(&self, entry: &mut HotkeyEntry) {
-        entry.path = single_line_text(&self.path);
+        entry.path = path_field_text(&self.path);
         entry.vk = sanitize_hotkey_vk(self.vk);
         entry.modifier = self.modifier & LAUNCHER_MOD_MASK;
     }
 }
 
-/// `tbPath.Text.Trim() == "" || !File.Exists(tbPath.Text)` — note the
-/// `File.Exists` check sees the UNtrimmed text in C#, so a path with
-/// stray whitespace fails even when the trimmed name exists.
+/// Blank or not an existing file. Callers pass the
+/// `path_field_text`-normalised spelling, so a quoted/padded paste
+/// validates against the file it names.
 pub fn macro_path_valid(path: &str) -> bool {
     !path.trim().is_empty() && Path::new(path).is_file()
 }
@@ -196,10 +199,13 @@ fn stored_macro_path(path: &str) -> String {
 /// picker default (C# passes "" -> default location). Path separators
 /// are platform-native, matching `File.Exists`/`Path::is_file`.
 pub fn browse_initial_dir(path: &str) -> Option<PathBuf> {
+    // Seed from the unquoted spelling: a quoted/padded paste would
+    // otherwise seed the picker in a nonexistent quoted folder.
+    let path = path_field_text(path);
     if path.is_empty() {
         return None;
     }
-    Path::new(path)
+    Path::new(&path)
         .parent()
         .map(Path::to_path_buf)
         .filter(|p| !p.as_os_str().is_empty())
@@ -1692,13 +1698,16 @@ mod tests {
             modifier: 0,
         };
         assert_eq!(d.commit(&mut e), Err(INVALID_PATH_MESSAGE));
-        // trailing whitespace: trim passes but File.Exists(untrimmed) fails
+        // trailing whitespace strips before the existence check
+        // (a padded paste names the same file; rejecting it only
+        // punished the paste) and the trimmed spelling stores.
         let d = HotkeyDraft {
             path: format!("{good} "),
             vk: 1,
             modifier: 0,
         };
-        assert_eq!(d.commit(&mut e), Err(INVALID_PATH_MESSAGE));
+        assert_eq!(d.commit(&mut e), Ok(()));
+        assert_eq!(e.path, good);
 
         // valid path commits path/vk/modifier, keeps enabled
         let d = HotkeyDraft {
@@ -1765,11 +1774,39 @@ mod tests {
     }
 
     #[test]
+    fn commit_accepts_quoted_and_padded_macro_path() {
+        // Regression: a quoted "copy as path" paste (or stray
+        // surrounding spaces) failed validation even though the
+        // macro file existed, because the existence check saw the
+        // quoted spelling literally.
+        let dir = temp_dir("quoted");
+        let mcr = dir.join("ok.mcr");
+        fs::write(&mcr, "x").unwrap();
+        let p = mcr.to_string_lossy().to_string();
+        for spelling in [format!("\"{p}\""), format!("  {p}  ")] {
+            let mut e = entry();
+            let d = HotkeyDraft {
+                path: spelling,
+                vk: 0x59,
+                modifier: MOD_CTRL,
+            };
+            assert_eq!(d.commit(&mut e), Ok(()));
+            assert_eq!(e.path, p);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn browse_initial_dir_matches_getdirectoryname() {
         assert_eq!(browse_initial_dir(""), None);
         assert_eq!(browse_initial_dir("file.mcr"), None);
         assert_eq!(
             browse_initial_dir("/tmp/macros/a.mcr"),
+            Some(PathBuf::from("/tmp/macros"))
+        );
+        // A quoted/padded paste seeds from the unquoted folder.
+        assert_eq!(
+            browse_initial_dir(" \"/tmp/macros/a.mcr\" "),
             Some(PathBuf::from("/tmp/macros"))
         );
         // NOTE: separator semantics are platform-native like

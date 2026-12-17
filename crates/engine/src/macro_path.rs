@@ -33,6 +33,16 @@
 //! compiled runner), exactly like the specified `File.Exists` /
 //! `Process.Start`; nothing here anchors them to the `.mcr` folder.
 //!
+//! A path pasted in the quoted "copy as path" spelling
+//! (`"C:\\dir\\file.txt"`, quotes included) or with stray
+//! leading/trailing spaces is likewise normalised here (and by the
+//! edit dialogs before storing): only a quote pair wrapping the
+//! whole path, with no quote inside, strips, and the literal
+//! spelling still wins whenever it names a real entry, so a Unix
+//! file really named with surrounding quotes/spaces keeps working.
+//! On Windows a quote can never be part of a file name, so the
+//! quoted spelling could only ever miss there.
+//!
 //! Environment-variable spellings in `OPEN FILE` / `OPEN WEBSITE`
 //! targets and `OPEN FILE` arguments are the one exception, handled
 //! by [`expand_open_file_path`] and friends below: the specified
@@ -48,6 +58,36 @@
 
 use std::borrow::Cow;
 use std::path::Path;
+
+/// Strip the paste artefacts around a hand-typed/pasted path:
+/// stray leading/trailing whitespace and one pair of double quotes
+/// wrapping the whole path (the "copy as path" spelling), when the
+/// quoted text contains no further quote. A quote inside the name
+/// is data and stays. This is the pure spelling rule; callers that
+/// can check the filesystem keep a literal spelling that names a
+/// real entry (see [`resolve_existing`]).
+pub fn unquote_pasted_path(path: &str) -> Cow<'_, str> {
+    let trimmed = path.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if !inner.contains('"') {
+            return Cow::Owned(inner.trim().to_string());
+        }
+    }
+    if trimmed == path {
+        Cow::Borrowed(path)
+    } else {
+        Cow::Owned(trimmed.to_string())
+    }
+}
+
+/// True when `path` names a real filesystem entry, including a
+/// dangling symlink (which `Path::exists` reports as missing): the
+/// literal spelling of such an entry must win over any spelling
+/// translation below.
+fn literal_entry_exists(path: &str) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
 
 /// Resolve a path that is about to be read / opened / tested for
 /// existence.
@@ -65,48 +105,57 @@ pub(crate) fn resolve_for_write(path: &str) -> Cow<'_, str> {
     resolve(path, true)
 }
 
-#[cfg(windows)]
-fn resolve(path: &str, _for_write: bool) -> Cow<'_, str> {
-    Cow::Borrowed(path)
-}
-
-#[cfg(not(windows))]
 fn resolve(path: &str, for_write: bool) -> Cow<'_, str> {
-    if !path.contains('\\') || Path::new(path).exists() {
+    if literal_entry_exists(path) {
         return Cow::Borrowed(path);
     }
-    let translated = path.replace('\\', "/");
-    if for_write {
-        // A literal parent directory whose own name contains a
-        // backslash (`a\b\new.txt` under a real `a\b` folder) is
-        // a genuine Unix spelling; keep it. Any other write target
-        // translates even when the translated parent is missing, so
-        // the copy fails with DirectoryNotFound like the specified
-        // `File.Copy` instead of creating a literal backslash file.
-        // `Path::parent` cannot find that folder: on Unix the whole
-        // `lit\dir\new.txt` tail is one component, so the parent is
-        // the fixture directory. Scan every prefix ending at a
-        // separator instead — a prefix that really is a directory
-        // and whose final `/`-component contains a backslash is
-        // the literal folder (`lit\dir`, `a\b\c`, `/x/lit\dir`).
-        let literal_parent_is_backslash_dir = path.char_indices().any(|(at, ch)| {
-            if ch != '\\' && ch != '/' {
-                return false;
-            }
-            let prefix = &path[..at];
-            let final_component = prefix.rsplit('/').next().unwrap_or(prefix);
-            final_component.contains('\\') && Path::new(prefix).is_dir()
-        });
-        return if literal_parent_is_backslash_dir {
-            Cow::Borrowed(path)
-        } else {
-            Cow::Owned(translated)
-        };
+    // Quoted/padded paste spelling: the intended path is the
+    // unquoted one (the literal spelling named nothing above).
+    let candidate = unquote_pasted_path(path);
+    #[cfg(windows)]
+    {
+        let _ = for_write;
+        candidate
     }
-    if Path::new(&translated).exists() {
-        Cow::Owned(translated)
-    } else {
-        Cow::Borrowed(path)
+    #[cfg(not(windows))]
+    {
+        let base: &str = &candidate;
+        if !base.contains('\\') {
+            return candidate;
+        }
+        let translated = base.replace('\\', "/");
+        if for_write {
+            // A literal parent directory whose own name contains a
+            // backslash (`a\b\new.txt` under a real `a\b` folder) is
+            // a genuine Unix spelling; keep it. Any other write target
+            // translates even when the translated parent is missing, so
+            // the copy fails with DirectoryNotFound like the specified
+            // `File.Copy` instead of creating a literal backslash file.
+            // `Path::parent` cannot find that folder: on Unix the whole
+            // `lit\dir\new.txt` tail is one component, so the parent is
+            // the fixture directory. Scan every prefix ending at a
+            // separator instead — a prefix that really is a directory
+            // and whose final `/`-component contains a backslash is
+            // the literal folder (`lit\dir`, `a\b\c`, `/x/lit\dir`).
+            let literal_parent_is_backslash_dir = base.char_indices().any(|(at, ch)| {
+                if ch != '\\' && ch != '/' {
+                    return false;
+                }
+                let prefix = &base[..at];
+                let final_component = prefix.rsplit('/').next().unwrap_or(prefix);
+                final_component.contains('\\') && Path::new(prefix).is_dir()
+            });
+            return if literal_parent_is_backslash_dir {
+                candidate
+            } else {
+                Cow::Owned(translated)
+            };
+        }
+        if Path::new(&translated).exists() {
+            Cow::Owned(translated)
+        } else {
+            candidate
+        }
     }
 }
 
@@ -127,9 +176,14 @@ fn resolve(path: &str, for_write: bool) -> Cow<'_, str> {
 /// shell expands `%VAR%` and `$VAR`/`~` are literal there).
 #[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn expand_open_file_path(path: &str) -> Cow<'_, str> {
-    if Path::new(path).exists() {
+    if literal_entry_exists(path) {
         return Cow::Borrowed(path);
     }
+    // A quoted/padded target (`"%USERPROFILE%\notes.txt"`,
+    // `"https://…"`, `"notepad"`) unwraps before the scheme check
+    // and expansion below; the literal spelling named nothing.
+    let candidate = unquote_pasted_path(path);
+    let path: &str = &candidate;
     // A URL target (`https://…?a=$HOME`, `mailto:…?subject=%HOME%`)
     // is data for the scheme handler, not a path spelling: the
     // `$`/`%` in its query must not expand, exactly as
@@ -137,9 +191,12 @@ pub(crate) fn expand_open_file_path(path: &str) -> Cow<'_, str> {
     // `OPEN WEBSITE`. `OPEN FILE` reaches the same launchers with
     // the same targets, so it needs the same guard.
     if url_scheme(path).is_some() {
-        return Cow::Borrowed(path);
+        return candidate;
     }
-    expand_spellings(path, Tilde::LeadingOnly, &env_lookup)
+    match expand_spellings(path, Tilde::LeadingOnly, &env_lookup) {
+        Cow::Borrowed(_) => candidate,
+        Cow::Owned(expanded) => Cow::Owned(expanded),
+    }
 }
 
 /// The scheme of a URL-shaped launch target, or `None` for a path.
@@ -191,10 +248,21 @@ pub(crate) fn expand_open_file_arguments(arguments: &str) -> Cow<'_, str> {
 /// spellings to expand.
 #[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn expand_open_url(url: &str) -> Cow<'_, str> {
-    if url.contains("://") {
-        return Cow::Borrowed(url);
+    // A quoted URL (`"https://…"`) unwraps like a quoted path;
+    // a literal entry of that spelling still wins inside
+    // `expand_open_file_path`.
+    let candidate = if literal_entry_exists(url) {
+        Cow::Borrowed(url)
+    } else {
+        unquote_pasted_path(url)
+    };
+    if candidate.contains("://") {
+        return candidate;
     }
-    expand_open_file_path(url)
+    match expand_open_file_path(&candidate) {
+        Cow::Borrowed(_) => candidate,
+        Cow::Owned(expanded) => Cow::Owned(expanded),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -414,6 +482,53 @@ mod tests {
         let missing = format!("{}\\sub\\nope.txt", dir.display());
         assert_eq!(resolve_existing(&missing), missing);
         assert_eq!(resolve_existing("relative\\nope.txt"), "relative\\nope.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quoted_and_padded_paths_resolve_to_the_intended_file() {
+        // Regression: a path pasted in the "copy as path" spelling
+        // (`"C:\\dir\\file.txt"`, quotes included) or with stray
+        // leading/trailing spaces was stored verbatim by the edit
+        // dialogs and then missed at playback, silently. The
+        // unquoted/trimmed spelling is the intended file.
+        let dir = fixture("quoted");
+        let plain = dir.join("sub").join("file.txt");
+        let plain = plain.to_str().unwrap();
+        assert_eq!(resolve_existing(&format!("\"{plain}\"")), plain);
+        assert_eq!(resolve_existing(&format!("  {plain}  ")), plain);
+        assert_eq!(resolve_existing(&format!(" \"{plain}\" ")), plain);
+        // Windows-separator spelling inside the quotes still
+        // translates on Unix.
+        let win = format!("\"{}\\sub\\file.txt\"", dir.display());
+        assert_eq!(resolve_existing(&win), plain);
+        // A write target strips the same way instead of creating
+        // a literal quoted file name.
+        let dest = format!("\"{}/sub/new.txt\"", dir.display());
+        assert_eq!(
+            resolve_for_write(&dest),
+            format!("{}/sub/new.txt", dir.display())
+        );
+        // Only a quote pair wrapping the whole path strips: a
+        // quote inside the name is data and stays.
+        let inner = format!("\"{plain}\"x\"");
+        assert_eq!(resolve_existing(&inner), inner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn literal_quoted_or_padded_file_wins_over_stripping() {
+        // A Unix file really named with surrounding quotes/spaces
+        // keeps working: the literal spelling wins when it exists.
+        let dir = fixture("quoted-literal");
+        let quoted = dir.join("\"file.txt\"");
+        std::fs::write(&quoted, b"x").unwrap();
+        let quoted = quoted.to_str().unwrap();
+        assert_eq!(resolve_existing(quoted), quoted);
+        let padded = dir.join(" file.txt ");
+        std::fs::write(&padded, b"x").unwrap();
+        let padded = padded.to_str().unwrap();
+        assert_eq!(resolve_existing(padded), padded);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -660,6 +775,23 @@ mod expand_tests {
         // `\\"` ends it (the tilde after it expands).
         assert_eq!(args(r#""a\" ~/x""#), r#""a\" ~/x""#);
         assert_eq!(args(r#""a\\" ~/x"#), r#""a\\" /home/u/x"#);
+    }
+
+    #[test]
+    fn quoted_open_targets_unwrap_before_expansion() {
+        // Regression: `"%USERPROFILE%\notes.txt"` / `"https://…"`
+        // stored verbatim reached the Unix launchers with the
+        // quotes still on and missed silently.
+        assert_eq!(expand_open_file_path("\"$HOME/tool.sh\""), {
+            // HOME may differ in the test environment; compare via
+            // the unquoted spelling instead of a fixed value.
+            expand_open_file_path("$HOME/tool.sh").into_owned()
+        });
+        assert_eq!(
+            expand_open_url("\"https://example.com/?a=$HOME\""),
+            "https://example.com/?a=$HOME"
+        );
+        assert_eq!(expand_open_file_path(" \"notepad\" "), "notepad");
     }
 
     #[test]

@@ -19,7 +19,10 @@
 //! - Every `SaveCommand` stores the control text VERBATIM (no trim;
 //!   single-line fields strip a pasted CR — `single_line_text` in
 //!   `dialogs_edit1` — so save/reload can't split the `.mcr` line);
-//!   only the emptiness check trims. Exceptions: SET CLIPBOARD stores
+//!   only the emptiness check trims. Path fields are the exception:
+//!   a quoted "copy as path" spelling or stray surrounding spaces
+//!   strip via `path_field_text`, since the verbatim spelling only
+//!   ever missed at playback. Exceptions: SET CLIPBOARD stores
 //!   `Text.Trim()`/`PromptText.Trim()` and TYPE DATE stores
 //!   `FormatString.Trim()`.
 //! - `EditFileOpenForm` writes `Arguments = null` when the parameters
@@ -83,11 +86,11 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
-    multiline_text, notify_reject_focus, process_names_for_dialog, reject_caption_unrepresentable,
-    reject_escaped_field_unrepresentable, reject_escaped_last_field_unrepresentable,
-    reject_field_separator, reject_last_field_separator, reject_rejoined_last_field_separator,
-    reject_unmatchable_regex, single_line_text, window_titles_for_dialog, DialogReject,
-    EditDialogHooks, FocusField, NotifyRequest,
+    multiline_text, notify_reject_focus, path_field_text, process_names_for_dialog,
+    reject_caption_unrepresentable, reject_escaped_field_unrepresentable,
+    reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
+    reject_rejoined_last_field_separator, reject_unmatchable_regex, single_line_text,
+    window_titles_for_dialog, DialogReject, EditDialogHooks, FocusField, NotifyRequest,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
 /// (same C# base form).
@@ -367,7 +370,8 @@ impl FileOpenDraft {
         ) {
             return Err(DialogReject::WrongCommand);
         }
-        if self.path_text.trim().is_empty() {
+        let filename = path_field_text(&self.path_text);
+        if filename.is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_PATH_MESSAGE,
                 focus: "path",
@@ -378,7 +382,6 @@ impl FileOpenDraft {
         } else {
             single_line_text(&self.parameters_text)
         };
-        let filename = single_line_text(&self.path_text);
         reject_field_separator(&filename)?;
         reject_field_separator(&arguments)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::FileOpen(
@@ -471,7 +474,7 @@ impl CopyFileDraft {
         })
     }
 
-    /// `SaveCommand` — From checked before To; both store verbatim.
+    /// `SaveCommand` — From checked before To.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         if !matches!(
             cmd.edit_dialog_fields(),
@@ -479,20 +482,20 @@ impl CopyFileDraft {
         ) {
             return Err(DialogReject::WrongCommand);
         }
-        if self.from_text.trim().is_empty() {
+        let from_filename = path_field_text(&self.from_text);
+        if from_filename.is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_PATH_MESSAGE,
                 focus: "from",
             });
         }
-        if self.to_text.trim().is_empty() {
+        let to_filename = path_field_text(&self.to_text);
+        if to_filename.is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_PATH_MESSAGE,
                 focus: "to",
             });
         }
-        let from_filename = single_line_text(&self.from_text);
-        let to_filename = single_line_text(&self.to_text);
         reject_field_separator(&from_filename)?;
         reject_last_field_separator(&to_filename)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::CopyFile(
@@ -548,13 +551,13 @@ impl DelFileDraft {
         ) {
             return Err(DialogReject::WrongCommand);
         }
-        if self.path_text.trim().is_empty() {
+        let filename = path_field_text(&self.path_text);
+        if filename.is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_PATH_MESSAGE,
                 focus: "path",
             });
         }
-        let filename = single_line_text(&self.path_text);
         reject_last_field_separator(&filename)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::FilePath(
             openrecorder_engine::command::FilePathDialogFields { filename },
@@ -604,13 +607,13 @@ impl IfFileExistsDraft {
         ) {
             return Err(DialogReject::WrongCommand);
         }
-        if self.path_text.trim().is_empty() {
+        let filename = path_field_text(&self.path_text);
+        if filename.is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_PATH_MESSAGE,
                 focus: "path",
             });
         }
-        let filename = single_line_text(&self.path_text);
         reject_last_field_separator(&filename)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::FilePath(
             openrecorder_engine::command::FilePathDialogFields { filename },
@@ -2178,6 +2181,117 @@ mod tests {
     }
 
     #[test]
+    fn path_fields_strip_quoted_and_padded_paste_spelling() {
+        // Regression: a path pasted in the quoted "copy as path"
+        // spelling (or with stray surrounding spaces) was stored
+        // verbatim and then missed at playback, silently. Every
+        // path dialog stores the intended unquoted path; a quoted
+        // empty string is blank, and a quote inside the name (or in
+        // OPEN FILE arguments, where quoting is real syntax) stays.
+        let cmd = shared(FileOpenCommand {
+            filename: "orig".into(),
+            arguments: String::new(),
+            run_as_administrator: false,
+        });
+        FileOpenDraft {
+            path_text: "  \"C:\\my dir\\app.exe\"  ".into(),
+            parameters_text: "\"a b\"".into(),
+            run_as_admin: false,
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "OPEN FILE : C:\\my dir\\app.exe : \"a b\" : 0"
+        );
+        for blank in ["\"\"", "\"  \""] {
+            let draft = FileOpenDraft {
+                path_text: blank.into(),
+                ..Default::default()
+            };
+            assert!(matches!(
+                draft.commit(&cmd),
+                Err(DialogReject::MessageFocused { focus: "path", .. })
+            ));
+        }
+
+        let cmd = shared(CopyFileCommand {
+            from_filename: "a".into(),
+            to_filename: "b".into(),
+        });
+        CopyFileDraft {
+            from_text: "\"from dir\\a.txt\"".into(),
+            to_text: "  to dir\\b.txt  ".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "COPY FILE : from dir\\a.txt : to dir\\b.txt"
+        );
+
+        let cmd = shared(DeleteFileCommand {
+            filename: "orig".into(),
+        });
+        DelFileDraft {
+            path_text: "\"gone.txt\"".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "DELETE FILE : gone.txt"
+        );
+        // A quote inside the name is data, not paste wrapping.
+        DelFileDraft {
+            path_text: "\"a\"b.txt\"".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "DELETE FILE : \"a\"b.txt\""
+        );
+
+        let cmd = shared(IfFileExistsCommand {
+            filename: "orig".into(),
+        });
+        IfFileExistsDraft {
+            path_text: " \"dir\\*.txt\" ".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "IF FILE EXISTS : dir\\*.txt"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_field_keeps_literal_quoted_file_that_exists() {
+        // A Unix file really named with surrounding quotes wins
+        // verbatim over stripping, matching playback resolution.
+        let dir = std::env::temp_dir().join(format!("or_edit2_quoted_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let literal = dir.join("\"keep.txt\"");
+        std::fs::write(&literal, b"x").unwrap();
+        let cmd = shared(DeleteFileCommand {
+            filename: "orig".into(),
+        });
+        DelFileDraft {
+            path_text: literal.to_string_lossy().into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            format!("DELETE FILE : {}", literal.display())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn raw_fields_reject_field_separator() {
         // Raw `.mcr` fields store " :: " literally, so a typed
         // " : " would re-split on save/reload and truncate/shift.
@@ -2496,14 +2610,11 @@ mod tests {
         let d = DelFileDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
         assert_eq!(d.path_text, "x.txt");
         (DelFileDraft {
-            path_text: " y.txt ".into(), // verbatim incl. spaces
+            path_text: " y.txt ".into(), // stray padding strips
         })
         .commit(&cmd)
         .unwrap();
-        assert_eq!(
-            lock_command(&cmd).unwrap().to_line(),
-            "DELETE FILE :  y.txt "
-        );
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), "DELETE FILE : y.txt");
     }
 
     // -- IF FILE EXISTS ------------------------------------------------------

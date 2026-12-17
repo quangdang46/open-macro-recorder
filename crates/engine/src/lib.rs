@@ -52,6 +52,7 @@ pub use host::{InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCapt
 pub use license::{
     serial_expiration_date, trial_days_left, verify_credentials, VerifyResult, PUBLIC_KEY_XML,
 };
+pub use macro_path::unquote_pasted_path;
 pub use mcr_write::{
     apply_compiled_exe_trailer, compiled_exe_trailer_line, extract_compiled_exe_trailer,
     parse_compiled_exe_trailer, serialize_commands, serialize_commands_with_delay_prefixes,

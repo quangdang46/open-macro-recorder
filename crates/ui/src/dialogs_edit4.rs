@@ -25,8 +25,9 @@
 //!   `\r` would split the `.mcr` line on reload.
 //! - OPEN URL rejects `Trim()==""` OR a missing `"http"` substring
 //!   (`IndexOf`, case-sensitive) but stores the untrimmed text.
-//! - PLAY MACRO rejects blank paths and `Trim().Length > 256` with two
-//!   different MessageBox texts; the stored filename is verbatim.
+//! - PLAY MACRO rejects blank paths and length > 256 with two
+//!   different MessageBox texts; a quoted/padded paste spelling
+//!   strips before storing (see `path_field_text`).
 //! - REPEAT writes all six serialized fields; the mode setters zero
 //!   `RepeatCount` when a dynamic mode is enabled (engine accessor
 //!   reproduces the specified property order). Load maps the three flags onto
@@ -89,11 +90,10 @@ use slint::ComponentHandle;
 
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
-    arm_prevent_form_close, multiline_text, notify_reject_focus,
+    arm_prevent_form_close, multiline_text, notify_reject_focus, path_field_text,
     reject_escaped_field_unrepresentable, reject_escaped_last_field_unrepresentable,
     reject_field_separator, reject_last_field_separator, reject_rejoined_last_field_separator,
-    single_line_text, DialogOutcome, DialogReject, EditDialogHooks,
-    FocusField, NotifyRequest,
+    single_line_text, DialogOutcome, DialogReject, EditDialogHooks, FocusField, NotifyRequest,
 };
 use crate::dialogs_edit2::{
     lock_command, notify_reject, string_model, INVALID_PATH_MESSAGE, INVALID_TEXT_MESSAGE,
@@ -966,8 +966,11 @@ impl PlayMacroDraft {
         Some(Self { path: f.filename })
     }
 
-    /// `SaveCommand` — blank path rejected, then `Trim().Length > 256`
-    /// rejected with the long-path text; the path stored VERBATIM.
+    /// `SaveCommand` — blank path rejected, then length > 256
+    /// rejected with the long-path text. A quoted "copy as path"
+    /// spelling / stray surrounding spaces strip first
+    /// (`path_field_text`), so the length gate measures the path
+    /// that will actually be stored and played.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         if !matches!(
             cmd.edit_dialog_fields(),
@@ -975,22 +978,22 @@ impl PlayMacroDraft {
         ) {
             return Err(DialogReject::WrongCommand);
         }
-        if self.path.trim().is_empty() {
+        let filename = path_field_text(&self.path);
+        if filename.is_empty() {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_PATH_MESSAGE,
                 focus: "path",
             });
         }
-        // `Trim().Length` counts UTF-16 code units —
+        // The length gate counts UTF-16 code units —
         // `encode_utf16().count()` matches exactly (a `chars().count()`
         // would under-count non-BMP text).
-        if self.path.trim().encode_utf16().count() > PLAY_MACRO_PATH_MAX {
+        if filename.encode_utf16().count() > PLAY_MACRO_PATH_MAX {
             return Err(DialogReject::MessageFocused {
                 text: PLAY_MACRO_PATH_TOO_LONG_MESSAGE,
                 focus: "path",
             });
         }
-        let filename = single_line_text(&self.path);
         reject_last_field_separator(&filename)?;
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlayMacro(PlayMacroDialogFields {
             filename,
@@ -3806,16 +3809,29 @@ mod tests {
         let d = PlayMacroDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
         assert_eq!(d.path, "a.mcr");
 
-        // Verbatim store (no trim).
+        // Stray padding and a quoted "copy as path" spelling strip:
+        // stored verbatim, both missed at playback.
         PlayMacroDraft {
-            path: "  dir\\b.mcr  ".into(),
+            path: "  \"dir\\b.mcr\"  ".into(),
         }
         .commit(&cmd)
         .unwrap();
         assert!(matches!(
             fields(&cmd),
-            EditDialogFields::PlayMacro(ref f) if f.filename == "  dir\\b.mcr  "
+            EditDialogFields::PlayMacro(ref f) if f.filename == "dir\\b.mcr"
         ));
+        // A quoted empty path is blank, not a two-character name.
+        assert!(matches!(
+            PlayMacroDraft {
+                path: "\"\"".into()
+            }
+            .commit(&cmd),
+            Err(DialogReject::MessageFocused { focus: "path", .. })
+        ));
+        // The length gate measures the stored (unquoted) path: a
+        // 256-char path in quotes is accepted.
+        let quoted_max = format!("\"{}\"", "a".repeat(256));
+        PlayMacroDraft { path: quoted_max }.commit(&cmd).unwrap();
 
         assert_eq!(
             PlayMacroDraft { path: "   ".into() }.commit(&cmd),

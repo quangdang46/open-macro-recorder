@@ -204,8 +204,11 @@ impl MacroCommand for DeleteFileCommand {
         // spelling when only it names an entry. The literal spelling
         // still wins whenever it names one.
         #[cfg(not(windows))]
-        if std::fs::symlink_metadata(resolved.as_ref()).is_err() && self.filename.contains('\\') {
-            let translated = self.filename.replace('\\', "/");
+        if std::fs::symlink_metadata(resolved.as_ref()).is_err() && resolved.contains('\\') {
+            // Translate the resolved spelling, not the raw field:
+            // a quoted `"sub\\dangling"` resolves to the unquoted
+            // backslash spelling first.
+            let translated = resolved.replace('\\', "/");
             if std::fs::symlink_metadata(&translated).is_ok() {
                 resolved = std::borrow::Cow::Owned(translated);
             }
