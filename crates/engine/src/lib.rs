@@ -45,7 +45,7 @@ pub use collection::{
 };
 pub use command::{
     escape_text, hotkey_string, is_integer, is_numeric, like, parse_integer, parse_numeric,
-    parse_updown_int,
+    parse_updown_decimal, parse_updown_int,
     parse_unsigned_integer, pause_execution, unescape_text, CommandContext, CommandKind, ItemColor,
     MacroCommand, RepeatState, SharedCommand, StructureIndex,
 };

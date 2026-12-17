@@ -249,7 +249,7 @@ fn updown_value(text: &str, min: i32, max: i32, field: &'static str) -> Result<i
 /// (type garbage, uncheck `cbRectangle`, OK). Parseable values
 /// round-trip through the widened coordinate range.
 fn updown_value_lenient(text: &str, min: i32, max: i32, fallback: i32) -> i32 {
-    match crate::dialogs_edit1::parse_updown_decimal(text) {
+    match openrecorder_engine::parse_updown_decimal(text) {
         Some(v) => v.trunc().clamp(min as f64, max as f64) as i32,
         None => fallback,
     }

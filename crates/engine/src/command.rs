@@ -1255,20 +1255,19 @@ pub fn parse_numeric(s: &str) -> Option<f64> {
     cleaned.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
-/// Text typed into an integer numeric-up-down field (the REPEAT
-/// prompt-for-count field, Min=0 / Max=100000), parsed the way the
-/// GUI prompt parses it and clamped into `min..=max`: leading/
-/// trailing white (the `IsWhite` set only), a leading OR trailing
-/// sign, `,` group separators, and an optional fractional part
-/// truncated toward zero. Exponent/`NaN`/`Infinity` spellings are
-/// junk here even though [`parse_numeric`] accepts them, and a
-/// magnitude past the field's decimal range
+/// Text typed into a numeric-up-down field, parsed the way the GUI
+/// fields parse it (`decimal.Parse` with `NumberStyles.Number`,
+/// en-US pin): leading/trailing white (the `IsWhite` set only), a
+/// leading OR trailing sign, `,` group separators, and an optional
+/// fractional part. Exponent/`NaN`/`Infinity`/parentheses spellings
+/// are junk here even though [`parse_numeric`] accepts some of
+/// them, and a magnitude past the field's decimal range
 /// (79228162514264337593543950335) is invalid rather than clamped —
 /// the caller keeps its previous/default value, exactly like the
-/// GUI field reverting. Every prompt host (GUI, compiled runner,
-/// terminal) must resolve the same typed count the same way, so
-/// they share this one grammar instead of each parsing `i32`.
-pub fn parse_updown_int(text: &str, min: i32, max: i32) -> Option<i32> {
+/// GUI field reverting. This is the one grammar every numeric
+/// field and prompt host (GUI dialogs, compiled runner, terminal)
+/// shares; callers only add their own truncate/clamp/fallback.
+pub fn parse_updown_decimal(text: &str) -> Option<f64> {
     let t = text.trim_matches(is_dotnet_white);
     let (t, trailing) = match t.strip_suffix(['+', '-']) {
         Some(rest) => (rest, Some(t.as_bytes()[t.len() - 1])),
@@ -1299,7 +1298,10 @@ pub fn parse_updown_int(text: &str, min: i32, max: i32) -> Option<i32> {
     }
     // Decimal-range bound checked on the digit string, not the f64:
     // one f64 ulp at 7.9e28 is ~1.8e13, so an f64 comparison would
-    // accept values far past the bound as equal to it.
+    // accept values far past the bound as equal to it. A long
+    // mantissa is fine either way — leading zeros, a zero fraction
+    // past the bound, or a tiny fraction with hundreds of digits
+    // never overflow by length alone.
     const DECIMAL_MAX_DIGITS: &str = "79228162514264337593543950335";
     let cleaned: String = t.chars().filter(|&c| c != ',').collect();
     let (int_part, frac_part) = match cleaned.split_once('.') {
@@ -1320,8 +1322,14 @@ pub fn parse_updown_int(text: &str, min: i32, max: i32) -> Option<i32> {
     }
     let magnitude: f64 = cleaned.parse().ok()?;
     let v = if neg { -magnitude } else { magnitude };
-    v.is_finite()
-        .then(|| v.trunc().clamp(min as f64, max as f64) as i32)
+    v.is_finite().then_some(v)
+}
+
+/// [`parse_updown_decimal`] read back as an integer field value:
+/// truncated toward zero and clamped into `min..=max` (the REPEAT
+/// prompt-for-count field is Min=0 / Max=100000 in every host).
+pub fn parse_updown_int(text: &str, min: i32, max: i32) -> Option<i32> {
+    parse_updown_decimal(text).map(|v| v.trunc().clamp(min as f64, max as f64) as i32)
 }
 
 /// Escape a text payload for `to_line()` — the chain used by
@@ -2033,6 +2041,86 @@ mod tests {
         assert_eq!(parse_unsigned_integer(&"9".repeat(200)), None);
         assert_eq!(parse_unsigned_integer("\u{A0}5"), None);
         assert_eq!(parse_unsigned_integer("5\0"), Some(5));
+    }
+
+    /// The one numeric-up-down grammar shared by the GUI fields,
+    /// the compiled runner and the terminal prompt
+    /// (`decimal.Parse` / `NumberStyles.Number`, en-US pin). These
+    /// pins moved here with the implementation when the UI crate's
+    /// identical copy was deleted — a grammar change must land
+    /// here once, not drift between hosts.
+    #[test]
+    fn updown_decimal_grammar_and_overflow() {
+        // Past decimal.MaxValue (~7.9e28) the parse overflows and
+        // the field keeps its old value: reject like other invalid
+        // text instead of clamping a huge magnitude to the Maximum.
+        assert_eq!(parse_updown_decimal(&"9".repeat(400)), None);
+        assert_eq!(parse_updown_decimal(&format!("-{}", "9".repeat(400))), None);
+        assert_eq!(parse_updown_decimal("100000000000000000000000000000"), None);
+        // The bound is exact, not f64-rounded: MaxValue parses,
+        // MaxValue+1 (the same f64) rejects; leading zeros, group
+        // separators and a zero fraction don't change the bound,
+        // any nonzero fraction digit past it overflows.
+        assert!(parse_updown_decimal("79228162514264337593543950335").is_some());
+        assert_eq!(parse_updown_decimal("79228162514264337593543950336"), None);
+        assert_eq!(parse_updown_decimal("-79228162514264337593543950336"), None);
+        assert!(parse_updown_decimal("00079228162514264337593543950335").is_some());
+        assert!(parse_updown_decimal(
+            "79,228,162,514,264,337,593,543,950,335.000000000000000000000000000000"
+        )
+        .is_some());
+        assert_eq!(
+            parse_updown_decimal("79228162514264337593543950335.000000000000000000000000000001"),
+            None
+        );
+        assert_eq!(parse_updown_decimal(&"1".repeat(60)), None);
+        assert_eq!(parse_updown_decimal("1,234.5"), Some(1234.5));
+
+        // Group separator before any digit / after the point,
+        // exponent, NaN/inf, parentheses and currency are junk.
+        for bad in [
+            ",500", "-,5", "+,5", ",.5", "1.234,5", "1e3", "NaN", "inf", "(5)", "$5",
+        ] {
+            assert_eq!(parse_updown_decimal(bad), None, "input {bad:?}");
+        }
+        // Separators after a digit (even doubled / trailing / right
+        // before the point) parse.
+        assert_eq!(parse_updown_decimal("500,"), Some(500.0));
+        assert_eq!(parse_updown_decimal("1,,000"), Some(1000.0));
+        assert_eq!(parse_updown_decimal("1,.5"), Some(1.5));
+        // `AllowTrailingSign` is part of `NumberStyles.Number`; a
+        // sign at both ends (or doubled) is junk.
+        assert_eq!(parse_updown_decimal("5-"), Some(-5.0));
+        assert_eq!(parse_updown_decimal("1,234.5-"), Some(-1234.5));
+        assert_eq!(parse_updown_decimal("5+"), Some(5.0));
+        for bad in ["-5-", "+5+", "-5+", "+", "-", "-+", "5--"] {
+            assert_eq!(parse_updown_decimal(bad), None, "input {bad:?}");
+        }
+        // Only .NET white (space, \t..=\r) is trimmed; NBSP and
+        // other Unicode spaces are junk, not padding. Non-ASCII
+        // digits/signs stay junk under the en-US pin.
+        assert_eq!(parse_updown_decimal(" \t-2.5\r\n"), Some(-2.5));
+        assert_eq!(parse_updown_decimal("\u{A0}5\u{A0}"), None);
+        assert_eq!(parse_updown_decimal("\u{2003}5"), None);
+        assert_eq!(parse_updown_decimal("５"), None);
+        assert_eq!(parse_updown_decimal("\u{2212}5"), None);
+        // "-0" keeps its sign in the parsed value.
+        for text in ["-0", "0-", "-0.0", "-0.000"] {
+            let v = parse_updown_decimal(text).unwrap();
+            assert_eq!(v, 0.0, "input {text:?}");
+            assert!(v.is_sign_negative(), "input {text:?}");
+        }
+
+        // Integer read-back truncates toward zero and clamps into
+        // the caller's range; invalid text stays `None` so each
+        // host applies its own keep-previous/default rule.
+        assert_eq!(parse_updown_int("2.9", 0, 100_000), Some(2));
+        assert_eq!(parse_updown_int("-2.9", -100, 100), Some(-2));
+        assert_eq!(parse_updown_int("1,000", 0, 100_000), Some(1_000));
+        assert_eq!(parse_updown_int("9999999999", 0, 100_000), Some(100_000));
+        assert_eq!(parse_updown_int("-5", 0, 100_000), Some(0));
+        assert_eq!(parse_updown_int("abc", 0, 100_000), None);
+        assert_eq!(parse_updown_int("", 0, 100_000), None);
     }
 
     #[test]
