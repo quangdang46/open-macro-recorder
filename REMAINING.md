@@ -682,6 +682,16 @@ evidence from the named platform before it is marked done.
   EXISTS dialog Test button routes through checked evaluation
   so a window-enumeration failure shows the could-not-test
   error instead of unwinding through the UI callback.
+  macOS recording keeps horizontal scroll since 2026-12-17
+  (the tap read only axis 1 and dropped pure-horizontal and
+  the horizontal part of diagonal scrolls; both axes now
+  recorded with sign preserved and clamped, cross-check for
+  aarch64-apple-darwin passes, real-Mac recording still
+  DOC-20), and the FIND PIXEL / IF PIXEL FOUND dialog no
+  longer rejects single-column/row search rectangles that
+  playback scans inclusively (only inverted rects are
+  rejected; ui pixel_search 10/0, engine wheel/mouse 38/0
+  on the merged head).
 
 ## Hard platform limits (documented, not bugs)
 
