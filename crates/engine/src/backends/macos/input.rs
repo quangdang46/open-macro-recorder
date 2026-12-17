@@ -313,6 +313,15 @@ pub fn vk_to_mac_keycode(vk: i32) -> Option<u16> {
         // unmapped rather than aliasing Command/Control.
         0x0C => 0x47, // VK_CLEAR -> kVK_ANSI_KeypadClear
         0x13 => 0x72, // VK_PAUSE -> kVK_Help
+        // VK_HELP is that same physical Help key by its own name;
+        // without this arm a Help key command (reachable by name in
+        // the key table) was silently dropped on playback while
+        // Pause/Insert injected the key fine.
+        0x2F => 0x72, // VK_HELP -> kVK_Help
+        // VK_KANA (Kana/Hangul toggle): JIS keyboards carry a
+        // dedicated Kana key; recording it already had a VK
+        // identity on the other backends, playback dropped it here.
+        0x15 => 0x68, // VK_KANA -> kVK_JIS_Kana
         // Digits 0-9 (VK 0x30..=0x39).
         0x30 => 0x1D,
         0x31 => 0x12,
@@ -337,9 +346,10 @@ pub fn vk_to_mac_keycode(vk: i32) -> Option<u16> {
         0x69 => 0x5C,
         0x6A => 0x43, // Multiply -> kVK_ANSI_KeypadMultiply (was wrongly 0x5D = JIS Yen)
         0x6B => 0x45, // Add -> kVK_ANSI_KeypadPlus
-        // 0x6C VK_SEPARATOR: Windows "Break"/separator key has no macOS
-        // equivalent — unmapped rather than aliasing a real key.
-        0x6C => return None,
+        // VK_SEPARATOR is the numpad comma key (not a "Break" key):
+        // JIS keypads carry it as kVK_JIS_KeypadComma, the same
+        // physical key the Linux backend injects as KP_Separator.
+        0x6C => 0x5F, // Separator -> kVK_JIS_KeypadComma
         0x6D => 0x4E, // Subtract -> kVK_ANSI_KeypadMinus
         0x6E => 0x41, // Decimal -> kVK_ANSI_KeypadDecimal
         0x6F => 0x4B, // Divide -> kVK_ANSI_KeypadDivide
@@ -460,6 +470,19 @@ pub fn mac_keycode_to_vk(keycode: u16) -> Option<i32> {
         0x41 => 0x6E, // kVK_ANSI_KeypadDecimal -> VK_DECIMAL
         0x47 => 0x0C, // kVK_ANSI_KeypadClear -> VK_CLEAR
         0x4C => 0x0D, // kVK_ANSI_KeypadEnter -> VK_RETURN (no distinct VK)
+        // Keypad "=" has no distinct VK; the Linux tables record
+        // KP_Equal as VK_OEM_PLUS, so do the same instead of
+        // dropping the key from recordings/hotkeys entirely.
+        0x51 => 0xBB, // kVK_ANSI_KeypadEqual -> VK_OEM_PLUS
+        0x5F => 0x6C, // kVK_JIS_KeypadComma -> VK_SEPARATOR
+        0x68 => 0x15, // kVK_JIS_Kana -> VK_KANA
+        // Legacy volume keycodes: physical volume keys normally
+        // arrive as aux-control events, but a keyboard/driver that
+        // delivers them as key events should still record (and
+        // match hotkeys) as the volume VKs playback injects.
+        0x48 => 0xAF, // kVK_VolumeUp -> VK_VOLUME_UP
+        0x49 => 0xAE, // kVK_VolumeDown -> VK_VOLUME_DOWN
+        0x4A => 0xAD, // kVK_Mute -> VK_VOLUME_MUTE
         // Letters.
         0x00 => 0x41, // A
         0x01 => 0x53, // S
@@ -949,8 +972,8 @@ mod tests {
         assert_eq!(vk_to_mac_keycode(0x6D), Some(0x4E)); // Subtract
         assert_eq!(vk_to_mac_keycode(0x6E), Some(0x41)); // Decimal
         assert_eq!(vk_to_mac_keycode(0x6F), Some(0x4B)); // Divide
-        assert_eq!(vk_to_mac_keycode(0x6C), None); // Separator: no macOS equiv
-                                                   // F17..F20.
+        assert_eq!(vk_to_mac_keycode(0x6C), Some(0x5F)); // Separator -> JIS KeypadComma
+                                                         // F17..F20.
         assert_eq!(vk_to_mac_keycode(0x80), Some(0x40)); // F17
         assert_eq!(vk_to_mac_keycode(0x81), Some(0x4F)); // F18
         assert_eq!(vk_to_mac_keycode(0x82), Some(0x50)); // F19
@@ -994,5 +1017,26 @@ mod tests {
         assert_eq!(vk_to_nx_keytype(0xB3), Some(16)); // play/pause
         assert_eq!(vk_to_nx_keytype(0xB2), None); // stop: no NX equivalent
         assert_eq!(vk_to_nx_keytype(0x41), None); // 'A' is a keycode, not media
+    }
+
+    #[test]
+    fn help_separator_kana_and_keypad_equal_keys() {
+        // Playback: these VKs have a real physical macOS key and
+        // must not be silently dropped.
+        assert_eq!(vk_to_mac_keycode(0x2F), Some(0x72)); // Help -> kVK_Help
+        assert_eq!(vk_to_mac_keycode(0x6C), Some(0x5F)); // Separator -> JIS KeypadComma
+        assert_eq!(vk_to_mac_keycode(0x15), Some(0x68)); // Kana -> JIS Kana
+                                                         // Recording/hotkey reverse direction round-trips Separator
+                                                         // and Kana; the Help key keeps Pause as its canonical
+                                                         // recording identity (Insert/Pause/Help share the key).
+        assert_eq!(mac_keycode_to_vk(0x5F), Some(0x6C));
+        assert_eq!(mac_keycode_to_vk(0x68), Some(0x15));
+        assert_eq!(mac_keycode_to_vk(0x72), Some(0x13));
+        // Keypad "=" records as OEM_PLUS (Linux KP_Equal parity);
+        // legacy volume keycodes record as the volume VKs.
+        assert_eq!(mac_keycode_to_vk(0x51), Some(0xBB));
+        assert_eq!(mac_keycode_to_vk(0x48), Some(0xAF));
+        assert_eq!(mac_keycode_to_vk(0x49), Some(0xAE));
+        assert_eq!(mac_keycode_to_vk(0x4A), Some(0xAD));
     }
 }
