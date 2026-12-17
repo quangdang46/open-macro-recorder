@@ -11,10 +11,12 @@
 //! ```
 //!
 //! Key arguments accept a Windows VK code or a key name understood by
-//! `vk_by_key_name` (e.g. `--abortkey Q --abortkeymod 2`). Numeric VK
-//! codes must fit the `u16` range the backends consume (`vk as u16`
-//! truncates in the SendInput/hotkey paths); negative values are legal
-//! — the engine's `vk <= 0` guard skips registration, failing closed.
+//! `vk_by_key_name` (e.g. `--abortkey Q --abortkeymod 2`). A VK code
+//! is a byte (0..=255): the runner's trailer parser drops anything
+//! above 255 to unbound, so larger values are rejected here instead
+//! of compiling into a hotkey that can never fire; negative values
+//! are legal — the engine's `vk <= 0` guard skips registration,
+//! failing closed.
 //! Long options also accept the `--name=value` form.
 //! Defaults come from `CompiledExeSettings::default()` (Q+Ctrl abort,
 //! P+Ctrl pause).
@@ -54,7 +56,7 @@ const USAGE: &str = "usage: openrecorder-compile <input.mcr> -o <output.exe> \
      [--pausekey <vk|name>] [--pausekeymod <n>] \
      [--hideplaybox[=true|false]] [--blockinput[=true|false]] \
      [--licensed[=true|false]] [--force]\n\
-     (long options also accept --name=value; VK codes must be within -65535..=65535)";
+     (long options also accept --name=value; VK codes must be within -65535..=255)";
 
 fn parse_key(value: &str) -> Result<i32> {
     // `.NET int.TryParse` accepts surrounding whitespace — trim so
@@ -70,15 +72,15 @@ fn parse_key(value: &str) -> Result<i32> {
             bail!("unrecognised key `{value}` — pass a VK code or a key name")
         }
     };
-    // The specified behaviour stores whatever `(Keys)` int it is given verbatim in
-    // the compiled-exe trailer, but the runner's backends consume VK
-    // codes as `u16` (`vk as u16` truncates in the SendInput and hotkey
-    // paths) — an out-of-range value would silently wrap onto a
-    // different key. Reject it here instead. Negatives stay legal:
+    // A VK code is a byte: the runner's trailer parser sanitizes
+    // anything above 255 to unbound (0), so accepting e.g. `300`
+    // (or `KeyCode300`) here would compile "successfully" into an
+    // exe whose abort/pause hotkey silently never fires. Reject it
+    // at compile time instead. Negatives stay legal:
     // `PlaybackEngine` skips `vk <= 0` registration, so `-1` fails
-    // closed rather than wrapping.
-    if !(-0xFFFF..=0xFFFF).contains(&vk) {
-        bail!("VK code {vk} out of range — expected -65535..=65535");
+    // closed as an explicit unbind.
+    if !(-0xFFFF..=0xFF).contains(&vk) {
+        bail!("VK code {vk} out of range — expected -65535..=255");
     }
     Ok(vk)
 }
@@ -869,6 +871,29 @@ mod tests {
         inline.push(&output);
         let a = args_of(parse_args_from(&[input, inline], fresh_args()).unwrap());
         assert_eq!(a.output.unwrap().as_os_str().as_bytes(), b"out-\xfe.exe");
+    }
+
+    #[test]
+    fn vk_above_byte_range_rejected_not_silently_unbound() {
+        // A VK is a byte code: the runner's trailer parser drops
+        // values above 255 to unbound (0), so accepting `--abortkey
+        // 300` here compiled "successfully" into an exe whose abort
+        // hotkey could never fire. Reject at compile time instead;
+        // the byte boundary and the negative fail-closed form stay
+        // legal.
+        for bad in ["256", "300", "65535", "KeyCode300"] {
+            let err = parse(&["in.mcr", "-o", "out.exe", "--abortkey", bad]).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("out of range"),
+                "{bad}: {err:#}"
+            );
+        }
+        let err = parse(&["in.mcr", "-o", "out.exe", "--pausekey", "256"]).unwrap_err();
+        assert!(format!("{err:#}").contains("out of range"), "{err:#}");
+        let a = args_of(parse(&["in.mcr", "-o", "out.exe", "--abortkey", "255"]).unwrap());
+        assert_eq!(a.settings.abort_play_key, 255);
+        let a = args_of(parse(&["in.mcr", "-o", "out.exe", "--abortkey", "-1"]).unwrap());
+        assert_eq!(a.settings.abort_play_key, -1);
     }
 
     #[test]
