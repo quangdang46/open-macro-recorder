@@ -11,6 +11,23 @@ verified on the target platform.
   settings, platform backends, accessibility, tray, high-contrast
   palettes, UI scaling, and packaging (below).
 - Two more audit slices merged 2026-12-17 (targeted tests green on
+  the merged head, ui launcher_dialogs+edit_flow 139/0): launcher
+  Settings now rejects an abort-play chord equal to the stored
+  Play/Pause chord before persisting anything (same message as the
+  main Settings; previously the abort registration silently won and
+  pause/resume-by-hotkey died for every launcher playback), and an
+  out-of-range abort VK seeds/commits as unbound instead of garbage.
+  Undo/redo row re-pointing now matches restored rows by allocation
+  identity instead of serialized text, so identical rows (ELSE/
+  DELAY/ENDIF repeats), an unrelated identical paste, or a row kept
+  alive by a playback snapshot no longer strand or duplicate rows
+  across undo/redo; large payload removal is one document scan
+  instead of quadratic, and Ctrl+Shift+Z now redoes alongside
+  Ctrl+Y. Residuals: a sorted-mode ghost launcher entry armed
+  during playback can still shadow abort/pause, edit-dialog OK /
+  move / drag-drop / bulk edits stay non-undoable by design, and
+  the undo stack is uncapped (payload-proportional).
+- Two more audit slices merged 2026-12-17 (targeted tests green on
   the merged head, engine settings_store+playback 133/0): a lone
   surrogate `\u` escape in a JSON store (settings/recent/license/
   launcher/scheduler) no longer resets every field to defaults —
