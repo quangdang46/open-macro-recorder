@@ -424,6 +424,12 @@ impl CommandContext<'_> {
     pub fn pause(&self, milliseconds: i32, randomize_ms: i32) {
         pause_execution(milliseconds, randomize_ms, Some(&*self.playback));
     }
+
+    /// [`Self::pause`] with the deadline frozen while playback is
+    /// paused — for DELAY, whose whole purpose is the wait itself.
+    pub fn pause_frozen(&self, milliseconds: i32, randomize_ms: i32) {
+        pause_execution_frozen(milliseconds, randomize_ms, Some(&*self.playback));
+    }
 }
 
 /// Port of the abstract `MacroCommand` class. Object-safe; the 48 concrete
@@ -1304,24 +1310,62 @@ fn randomized_pause_ms(milliseconds: i32, randomize_ms: i32) -> i32 {
 /// any human-perceptible threshold. No pump is implemented because there
 /// is no UI-thread message queue on this thread to service.
 pub fn pause_execution(milliseconds: i32, randomize_ms: i32, playback: Option<&dyn PlaybackHost>) {
+    pause_execution_inner(milliseconds, randomize_ms, playback, false);
+}
+
+/// [`pause_execution`] with the deadline frozen while playback is
+/// paused. Pause only parks the worker at command boundaries, so a
+/// plain DELAY kept counting down behind the "Paused" status:
+/// resuming before it ended made the pause a no-op, and resuming
+/// after it fired the next command immediately. Only unpaused time
+/// counts here; stop still breaks the freeze. Deliberately NOT the
+/// behaviour of every `pause_execution`: the short gaps inside the
+/// paste chord / clipboard dance must finish promptly even when a
+/// pause lands in them (a modifier or a cleared clipboard must not
+/// be held for the whole pause), and the WAIT loops freeze their
+/// own deadlines around their slices.
+pub fn pause_execution_frozen(
+    milliseconds: i32,
+    randomize_ms: i32,
+    playback: Option<&dyn PlaybackHost>,
+) {
+    pause_execution_inner(milliseconds, randomize_ms, playback, true);
+}
+
+fn pause_execution_inner(
+    milliseconds: i32,
+    randomize_ms: i32,
+    playback: Option<&dyn PlaybackHost>,
+    freeze_while_paused: bool,
+) {
     let ms = randomized_pause_ms(milliseconds, randomize_ms);
     if ms <= 2 {
         return;
     }
     let stopped = |p: Option<&dyn PlaybackHost>| p.is_some_and(|p| p.is_stopped());
+    let paused =
+        |p: Option<&dyn PlaybackHost>| freeze_while_paused && p.is_some_and(|p| p.is_paused());
     // Anchor to a `Duration` deadline and sleep the exact remaining
     // time (capped at 50 ms for stop latency). Computing the remainder
     // from whole elapsed milliseconds truncated the fractional part,
     // adding up to ~1 ms of overshoot to every pause — drift that
-    // accumulates across the DELAYs of a REPEAT loop.
+    // accumulates across the DELAYs of a REPEAT loop. A frozen span
+    // shifts the anchor by the time spent paused, so only unpaused
+    // time counts toward the target.
     let target = Duration::from_millis(ms as u64);
-    let start = Instant::now();
+    let mut start = Instant::now();
     while let Some(remaining) = target.checked_sub(start.elapsed()) {
         if remaining.is_zero() {
             break;
         }
         if stopped(playback) {
             return;
+        }
+        if paused(playback) {
+            let pause_start = Instant::now();
+            std::thread::sleep(Duration::from_millis(50));
+            start += pause_start.elapsed();
+            continue;
         }
         std::thread::sleep(remaining.min(Duration::from_millis(50)));
         if stopped(playback) {

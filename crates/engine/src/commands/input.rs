@@ -577,7 +577,11 @@ impl MacroCommand for DelayCommand {
         };
         let chunks = delay_pause_chunks(scaled);
         for (i, chunk) in chunks.iter().enumerate() {
-            ctx.pause(*chunk, if i == 0 { randomize_ms } else { 0 });
+            // Frozen while paused: the wait IS the command, so a
+            // pause landing mid-DELAY must preserve the remaining
+            // time instead of expiring behind the "Paused" status
+            // (same freeze the WAIT deadlines already have).
+            ctx.pause_frozen(*chunk, if i == 0 { randomize_ms } else { 0 });
         }
         None
     }
@@ -1519,7 +1523,11 @@ mod tests {
     }
 
     struct MockPlayback {
-        stopped: AtomicBool,
+        stopped: Arc<AtomicBool>,
+        /// Thread-flippable pause flag for the DELAY freeze test (the
+        /// command runs on the test thread, so a helper thread flips
+        /// this mid-delay, like the engine pause hotkey would).
+        paused: Arc<AtomicBool>,
         prompt: String,
         noted_keys: Vec<(i32, KeyboardEventType)>,
         noted_buttons: Vec<MouseEventCodes>,
@@ -1527,6 +1535,9 @@ mod tests {
     impl PlaybackHost for MockPlayback {
         fn is_stopped(&self) -> bool {
             self.stopped.load(Ordering::Relaxed)
+        }
+        fn is_paused(&self) -> bool {
+            self.paused.load(Ordering::SeqCst)
         }
         fn pause_playback(&mut self) {}
         fn resume_playback(&mut self) {}
@@ -1581,7 +1592,8 @@ mod tests {
 
     fn mock_playback() -> MockPlayback {
         MockPlayback {
-            stopped: AtomicBool::new(false),
+            stopped: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
             prompt: "entered".to_string(),
             noted_keys: Vec::new(),
             noted_buttons: Vec::new(),
@@ -1797,6 +1809,69 @@ mod tests {
         run(&mut d, 1, &commands, &host, &mut playback, &settings);
         // Quirk: coefficient forced to 1.0 -> ~29ms instead of ~8ms.
         assert!(start.elapsed() >= Duration::from_millis(25));
+    }
+
+    #[test]
+    fn delay_freezes_while_playback_paused() {
+        // Pause only parks the worker at command boundaries, so a
+        // DELAY whose deadline kept running while paused expired
+        // behind the "Paused" status: resuming before the delay
+        // ended made the pause a no-op (the next command fired at
+        // the original time), and resuming after it fired the next
+        // command immediately. Like the WAIT freeze, only unpaused
+        // time must count toward the delay; stop still breaks it.
+        let settings = Settings::default();
+        let commands: Vec<_> = Vec::new();
+        let host = mock_host();
+        let mut playback = mock_playback();
+        let paused = Arc::clone(&playback.paused);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            paused.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(600));
+            paused.store(false, Ordering::SeqCst);
+        });
+        let mut d = DelayCommand {
+            pause_in_milliseconds: 400,
+            randomize: false,
+            randomize_milliseconds: 0,
+        };
+        let start = std::time::Instant::now();
+        run(&mut d, 0, &commands, &host, &mut playback, &settings);
+        let elapsed = start.elapsed();
+        flipper.join().unwrap();
+        // 400 ms of unpaused delay + ~600 ms paused; without the
+        // freeze this returns at ~400 ms, long before resume.
+        assert!(
+            elapsed >= Duration::from_millis(800),
+            "delay expired during pause: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_millis(2500), "elapsed {elapsed:?}");
+
+        // Stop breaks the freeze: a paused hour-long delay returns
+        // promptly once stopped (stop also clears the pause flag in
+        // the engine; here the flag stays set to prove stop alone
+        // is enough).
+        let mut playback = mock_playback();
+        playback.paused.store(true, Ordering::SeqCst);
+        let stopped = Arc::clone(&playback.stopped);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            stopped.store(true, Ordering::SeqCst);
+        });
+        let mut d = DelayCommand {
+            pause_in_milliseconds: 60_000,
+            randomize: false,
+            randomize_milliseconds: 0,
+        };
+        let start = std::time::Instant::now();
+        run(&mut d, 0, &commands, &host, &mut playback, &settings);
+        let elapsed = start.elapsed();
+        flipper.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "stop did not break the paused delay: {elapsed:?}"
+        );
     }
 
     #[test]

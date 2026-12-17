@@ -3408,8 +3408,11 @@ mod tests {
         // Pause while the DELAY is still sleeping.
         std::thread::sleep(Duration::from_millis(120));
         f.engine.pause();
-        // Worker finishes the in-flight delay, sees is_paused, exits.
-        assert!(wait_for(|| !f.engine.worker_alive(), 3000));
+        // The DELAY deadline freezes while paused (only unpaused
+        // time counts), so the worker stays alive inside it instead
+        // of the delay expiring behind the "Paused" status.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(f.engine.worker_alive());
         assert!(f.engine.is_paused());
         // Pause released the input block.
         let blocks = f.host.calls("block_input:");
@@ -3885,8 +3888,9 @@ mod tests {
 
         assert!(wait_for(|| f.engine.is_paused(), 3000));
         mover_thread.join().unwrap();
-        // Worker exits at the next command boundary (after the delay).
-        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        // The DELAY freezes while paused; the worker stays alive in
+        // it and resume continues the remaining delay.
+        assert!(f.engine.worker_alive());
         f.engine.resume();
         assert!(wait_for(
             || f.engine.is_stopped() && !f.engine.worker_alive(),
@@ -4205,8 +4209,9 @@ mod tests {
         // pause_play_key = 0x50 (P) with CONTROL.
         assert!(f.host.press_hotkey(0x50));
         assert!(wait_for(|| f.engine.is_paused(), 2000));
-        // Wait for the worker to exit at the command boundary.
-        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        // The DELAY freezes while paused; the worker stays alive in
+        // it and the second press resumes the remaining delay.
+        assert!(f.engine.worker_alive());
         // Second press resumes (PauseResume -> Resume).
         assert!(f.host.press_hotkey(0x50));
         assert!(wait_for(
