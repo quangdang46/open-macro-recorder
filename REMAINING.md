@@ -10,6 +10,23 @@ verified on the target platform.
   since the resume: commands, dialogs/flows, CLI/scheduler/compile,
   settings, platform backends, accessibility, tray, high-contrast
   palettes, UI scaling, and packaging (below).
+- Two more audit slices merged 2026-12-17 (targeted tests green on
+  the merged head, ui schedule/dirty-gate/picker 9/0): the Schedule
+  dialog now prefills the macro's existing schedule (exact-path
+  match, last entry wins; weekly/monthly day fields round-trip)
+  instead of always opening on fresh defaults that OK silently
+  wrote over the stored entry, exact-hour intervals are enterable
+  (minutes spin reaches 0) and a zero interval is rejected with
+  the dialog kept open instead of being clamped to 1 minute; and
+  New/Open/recent no longer show the unsaved-changes prompt while
+  recording/playback is live (Yes used to re-dispatch into a silent
+  transport refusal), while an Open/Import picker path that does
+  not exist now surfaces the same not-found error as recent/drop
+  instead of closing silently. Residuals: no UI to delete a
+  schedule (OS scheduler only, by design), same-basename macros in
+  different folders still overwrite each other's schedule entry
+  without a confirm, hand-edited intervals over 23h clamp on
+  prefill, and real-desktop dialog checks remain below.
 - One more audit slice merged 2026-12-17 (targeted tests green on
   the merged head, ui launcher_runtime 33/0): a sorted-mode ghost
   launcher entry (or a live entry) armed on the abort/pause chord
