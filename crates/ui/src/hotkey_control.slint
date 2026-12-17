@@ -256,13 +256,21 @@ export component HotkeyControl inherits Rectangle {
                     root.set-override(
                         root.mods-keys-name(root.mods-keys) + " + Invalid key");
                 }
-                if (root.vk-code == 16 || root.vk-code == 17 || root.vk-code == 18) {
+                if (root.vk-code == 16 || root.vk-code == 17 || root.vk-code == 18
+                    || root.vk-code == 165) {
                     // Pressing a modifier key alone: drop it from the chord but
                     // keep showing the held modifiers like the specified behaviour
                     // (`_hotkey = 0`, then Text = mods + " + " + "None").
+                    // AltGr (VK_RMENU 165) is a modifier too: without this arm
+                    // a bare AltGr press committed a real "RMenu" (or
+                    // "Control, Alt + RMenu") chord, so OK bound the action
+                    // to AltGr alone and key-release never cleared it.
+                    // AltGr may report no Ctrl/Alt modifier bits, hence the
+                    // bare "None" label when no modifiers are held.
                     root.vk-code = 0;
-                    root.set-override(
-                        root.mods-keys-name(root.mods-keys) + " + None");
+                    root.set-override(root.mods-keys == 0
+                        ? "None"
+                        : root.mods-keys-name(root.mods-keys) + " + None");
                 }
             }
 

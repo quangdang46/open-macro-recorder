@@ -1177,6 +1177,27 @@ mod tests {
         assert_eq!(slint_key_char_vk('5'), None);
     }
 
+    /// Modifier-only capture must drop AltGr (VK_RMENU 165) like the
+    /// generic Shift/Control/Menu VKs: `vk_for_text` maps AltGr to 165,
+    /// so if the Slint control's drop arm omits it, a bare AltGr press
+    /// commits a real "RMenu" chord and OK binds the action to AltGr
+    /// alone (key-release only clears an empty chord). The capture
+    /// logic lives in `hotkey_control.slint`, so pin its drop condition
+    /// by source scan (the established pattern for Slint-only logic).
+    #[test]
+    fn altgr_only_capture_is_dropped_like_other_modifiers() {
+        assert_eq!(vk_for_text("AltGr"), 165);
+        let slint = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/hotkey_control.slint"),
+        )
+        .unwrap();
+        assert!(
+            slint.contains("root.vk-code == 165"),
+            "hotkey_control.slint modifier-only drop arm must include \
+             VK_RMENU (165), or AltGr alone commits as a chord"
+        );
+    }
+
     /// `push_keys_converter_name`/`menu_label` alias spellings — the
     /// `KeysConverter.ConvertToString` names differ from BOTH
     /// `Keys.ToString` (`key_name`) and the Slint `Key` names. Spot-check
