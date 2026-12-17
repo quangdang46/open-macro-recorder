@@ -140,11 +140,18 @@ pub fn create_playback_host() -> Box<dyn PlaybackHost> {
     Box::new(host)
 }
 
-/// .NET on Unix splits `ProcessStartInfo.Arguments` itself
-/// (`ParseArgumentsIntoList`): whitespace separates, `"` groups, `\"` is a
-/// literal quote, other backslashes are literal. An argument is emitted
-/// even when it ends up empty (`a "" b` -> `["a", "", "b"]`), and an
-/// unbalanced quote carries `inQuotes` into the next argument.
+/// Split an `OPEN FILE` arguments string the way the Windows
+/// command-line rules the string is authored under parse it
+/// (`CommandLineToArgvW`): whitespace separates, `"` groups, and a
+/// run of backslashes before a quote halves — an odd run leaves
+/// one literal quote (`\"` included), an even run leaves the
+/// quote as the group delimiter, so a quoted path ending in a
+/// backslash (`"C:\My Dir\\" --flag`) closes where its author
+/// closed it instead of swallowing the following arguments.
+/// Backslashes not before a quote are literal. An argument is
+/// emitted even when it ends up empty (`a "" b` ->
+/// `["a", "", "b"]`), and an unbalanced quote carries the group
+/// to the end of the string.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub(crate) fn split_arguments(args: &str) -> Vec<String> {
     let chars: Vec<char> = args.chars().collect();
@@ -161,15 +168,34 @@ pub(crate) fn split_arguments(args: &str) -> Vec<String> {
         let mut cur = String::new();
         while i < chars.len() && (in_quotes || !chars[i].is_whitespace()) {
             let c = chars[i];
-            if c == '"' {
+            if c == '\\' {
+                // Consume the whole run at once: only a run that
+                // ends at a quote is an escape, and its parity
+                // decides whether that quote is literal or the
+                // group delimiter.
+                let start = i;
+                while i < chars.len() && chars[i] == '\\' {
+                    i += 1;
+                }
+                let run = i - start;
+                if i < chars.len() && chars[i] == '"' {
+                    cur.extend(std::iter::repeat_n('\\', run / 2));
+                    if run % 2 == 1 {
+                        cur.push('"');
+                    } else {
+                        in_quotes = !in_quotes;
+                    }
+                    i += 1;
+                } else {
+                    cur.extend(std::iter::repeat_n('\\', run));
+                }
+            } else if c == '"' {
                 in_quotes = !in_quotes;
-            } else if c == '\\' && i + 1 < chars.len() && chars[i + 1] == '"' {
-                cur.push('"');
                 i += 1;
             } else {
                 cur.push(c);
+                i += 1;
             }
-            i += 1;
         }
         out.push(cur);
     }
@@ -404,6 +430,29 @@ mod tests {
             pixel_rgb_from_located_capture(&cap(10, 20, vec![0x12, 0x34]), 10, 20),
             None
         );
+    }
+
+    #[test]
+    fn split_arguments_backslash_runs_before_a_quote_follow_windows_rules() {
+        // Regression: a quoted Windows path ending in a backslash
+        // is written with the backslash doubled before the closing
+        // quote (`"C:\My Dir\\" --flag`). Treating the second
+        // backslash + quote as an escaped quote left the group
+        // open, so every following argument was swallowed into
+        // the path argument on Linux/macOS while the same macro
+        // split correctly on Windows. A run of backslashes before
+        // a quote halves; an odd run leaves one literal quote, an
+        // even run leaves the quote as the group delimiter.
+        assert_eq!(
+            split_arguments(r#""C:\My Dir\\" --flag"#),
+            vec![r"C:\My Dir\", "--flag"]
+        );
+        assert_eq!(split_arguments(r#"a\\\"b c"#), vec![r#"a\"b"#, "c"]);
+        assert_eq!(split_arguments(r#"a\\\\"b c" d"#), vec![r"a\\b c", "d"]);
+        // Backslashes not before a quote stay literal, and a
+        // single `\"` is still a literal quote.
+        assert_eq!(split_arguments(r"a\\b c\"), vec![r"a\\b", r"c\"]);
+        assert_eq!(split_arguments(r#"c\"d plain"#), vec![r#"c"d"#, "plain"]);
     }
 
     #[test]

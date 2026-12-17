@@ -278,7 +278,15 @@ fn expand_spellings<'a>(
     while i < bytes.len() {
         match bytes[i] {
             b'"' => {
-                in_quotes = !in_quotes;
+                // Same backslash rules as the argument split that
+                // runs after expansion: a quote preceded by an odd
+                // run of backslashes is a literal quote and does
+                // not end the quoted span, an even run (`\\"`, the
+                // quoted-path-ending-in-a-backslash spelling) does.
+                let backslashes = input[..i].bytes().rev().take_while(|b| *b == b'\\').count();
+                if backslashes % 2 == 0 {
+                    in_quotes = !in_quotes;
+                }
                 i += 1;
             }
             b'~' if !in_quotes
@@ -646,6 +654,12 @@ mod expand_tests {
         assert_eq!(args("cost $5 100% ~"), "cost $5 100% /home/u");
         assert_eq!(args(""), "");
         assert_eq!(args("--flag \"a b\""), "--flag \"a b\"");
+        // Quote tracking follows the same backslash rules as the
+        // argument split: `\"` is a literal quote and does not end
+        // the quoted span (the tilde after it stays quoted), while
+        // `\\"` ends it (the tilde after it expands).
+        assert_eq!(args(r#""a\" ~/x""#), r#""a\" ~/x""#);
+        assert_eq!(args(r#""a\\" ~/x"#), r#""a\\" /home/u/x"#);
     }
 
     #[test]

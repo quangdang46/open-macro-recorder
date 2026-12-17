@@ -500,7 +500,7 @@ fn spawn_open_file_direct(
 #[derive(Debug, PartialEq, Eq)]
 enum OpenFileLaunch {
     /// Spawn the program directly (macro arguments forwarded,
-    /// split quote-aware like .NET's `ParseArgumentsIntoList`).
+    /// split with the Windows command-line quoting rules).
     Direct(Vec<std::ffi::OsString>),
     /// Spawn the document's associated application directly, extra
     /// arguments forwarded — `xdg-open` has no way to pass them on.
