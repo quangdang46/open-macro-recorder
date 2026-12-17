@@ -60,8 +60,19 @@ verified on the target platform.
   O(N) pass, O(1) lookup, scan kept as no-index fallback;
   property test vs the scan on every row of 300 random
   structures; engine flow 26/0 on the merged head). Residual:
-  crossing/GOTO re-entry stacks keep linear scans, and app CLI
-  byte reads rely on the parse cap rather than their own cap.
+  crossing/GOTO re-entry stacks keep linear scans. App CLI byte
+  reads are bounded at the engine caps since 2026-12-17
+  (`--play`/runner/compile inputs and the runner template fail
+  clearly over cap instead of reading unbounded files, devices or
+  FIFOs into memory; ordinary FIFO/`/dev/stdin` macros still play
+  to EOF; app capped 2/0 on the merged head). Recording gaps
+  longer than one DELAY field (~24.8 days, e.g. idle or a
+  suspend-counting tick clock) now split into consecutive DELAY
+  chunks instead of clamping away the remainder, and scaled
+  playback delays chunk likewise (2026-12-17; recording_flow
+  16/0 on the merged head). Sleep-gap recording still differs by
+  platform clock (Windows tick counts suspend, Linux/macOS
+  monotonic excludes it).
 - Unknown GUI arguments are usage errors since 2026-12-17: a
   typo'd flag, stray positional, second file, or empty argument
   exits 1 naming the argument instead of silently opening an
