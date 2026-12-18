@@ -108,7 +108,12 @@ pub fn post_mouse_move(x: i32, y: i32, kind: MacMoveKind, click_state: i64) -> b
     true
 }
 
-/// Post a mouse button (or move) event at the CURRENT cursor position.
+/// Post a mouse button (or move) event at `pos` — the cursor
+/// position the caller just queried, so the posted point and the
+/// click-state tracker's anchor are the same reading. Querying
+/// again here could disagree with the tracker (cursor moved
+/// between the two reads) and hid a failed query behind a silent
+/// `false` the caller ignored.
 /// `delta` is in WHEEL_DELTA (120) units; wheel deltas are converted
 /// to scroll lines (`round(delta / 120 * 3)`). `click_state` is the
 /// multi-click count from the host's `MacMouseTracker` — the window
@@ -116,11 +121,13 @@ pub fn post_mouse_move(x: i32, y: i32, kind: MacMoveKind, click_state: i64) -> b
 /// second rapid click would still report a click count of 1 and
 /// never register as a double-click. `HorizontalWheel` scrolls the
 /// horizontal axis (`wheel2`).
-pub fn post_mouse_button(code: MouseEventCodes, delta: i32, click_state: Option<i64>) -> bool {
+pub fn post_mouse_button(
+    code: MouseEventCodes,
+    delta: i32,
+    click_state: Option<i64>,
+    pos: (i32, i32),
+) -> bool {
     let Some(source) = event_source() else {
-        return false;
-    };
-    let Some(pos) = cursor_pos() else {
         return false;
     };
     let point = CGPoint::new(pos.0 as f64, pos.1 as f64);
