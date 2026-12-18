@@ -3285,19 +3285,23 @@ fn clean_recent_files(mut files: Vec<String>) -> Vec<String> {
     // A hand-edited list can repeat a path; duplicates waste menu
     // slots and break `add_recent_file`'s uniqueness assumption.
     // Keep the first (most recent) occurrence. Equivalent spellings
-    // (`/macros/./a.mcr` vs `/macros/a.mcr`) count as repeats — the
-    // same file must not hold two of the five slots. Stop scanning
+    // (`/macros/./a.mcr` vs `/macros/a.mcr`, or a symlinked alias of
+    // an existing file) count as repeats — the same file must not
+    // hold two of the five slots. Stop scanning
     // once the cap is full: the result is exactly the first
     // `MAX_RECENT_FILES` unique entries, and deduping a huge
     // hand-edited/sync-duplicated list first was quadratic (5k
     // unique entries took ~14s of startup, 50k minutes).
     let mut deduped: Vec<String> = Vec::with_capacity(MAX_RECENT_FILES);
+    let mut deduped_keys: Vec<RecentPathKey> = Vec::with_capacity(MAX_RECENT_FILES);
     for f in files {
         if deduped.len() >= MAX_RECENT_FILES {
             break;
         }
-        if !deduped.iter().any(|s| same_recent_path(s, &f)) {
+        let key = recent_path_key(&f);
+        if !deduped_keys.contains(&key) {
             deduped.push(f);
+            deduped_keys.push(key);
         }
     }
     deduped
@@ -3328,21 +3332,34 @@ pub fn save_recent_files_to(path: &Path, files: &[String]) -> io::Result<()> {
     write_json_atomic(path, &json)
 }
 
-/// Whether two Recent spellings name the same file lexically:
-/// component-wise equality ignoring `.` segments and doubled
+/// Identity key for a Recent spelling. An existing file keys by its
+/// canonical path, so the same macro reached through a symlinked
+/// directory or file name, a `..` segment, or a case-variant spelling
+/// on a case-insensitive filesystem is one entry, not two of the five
+/// slots. A missing file cannot be canonicalized, so it keys
+/// lexically: component-wise, ignoring `.` segments and doubled
 /// separators (`Path::components` already collapses both, except a
-/// leading `./`). `..` is NOT collapsed — resolving it lexically
-/// would be wrong across symlinks — and case is significant, so
-/// `A.mcr`/`a.mcr` stay distinct entries like the specified
-/// string comparison.
-fn same_recent_path(a: &str, b: &str) -> bool {
-    fn components(p: &str) -> Vec<std::path::Component<'_>> {
+/// leading `./`); `..` is kept (collapsing it lexically would be
+/// wrong across symlinks) and case stays significant, so two missing
+/// `A.mcr`/`a.mcr` spellings remain distinct entries like the
+/// specified string comparison.
+#[derive(PartialEq, Eq)]
+enum RecentPathKey {
+    Canonical(PathBuf),
+    Lexical(Vec<std::ffi::OsString>),
+}
+
+fn recent_path_key(p: &str) -> RecentPathKey {
+    if let Ok(canonical) = fs::canonicalize(p) {
+        return RecentPathKey::Canonical(canonical);
+    }
+    RecentPathKey::Lexical(
         Path::new(p)
             .components()
             .filter(|c| *c != std::path::Component::CurDir)
-            .collect()
-    }
-    components(a) == components(b)
+            .map(|c| c.as_os_str().to_os_string())
+            .collect(),
+    )
 }
 
 /// Port of `MainForm.AddRecent`'s `MoveToTop` quirk — NOT a true MRU:
@@ -3351,7 +3368,13 @@ fn same_recent_path(a: &str, b: &str) -> bool {
 /// - absent: appended at the end, or — when the list is full — the last
 ///   entry is dropped and the path inserted at index 0.
 pub fn add_recent_file(files: &mut Vec<String>, path: &str) {
-    match files.iter().position(|f| same_recent_path(f, path)) {
+    // A blank path is never a real macro file; recording one would
+    // surface a phantom blank menu row until the next load cleans it.
+    if path.trim().is_empty() {
+        return;
+    }
+    let key = recent_path_key(path);
+    match files.iter().position(|f| recent_path_key(f) == key) {
         Some(0) => {}
         Some(idx) => files.swap(0, idx),
         None => {
@@ -3363,6 +3386,10 @@ pub fn add_recent_file(files: &mut Vec<String>, path: &str) {
             }
         }
     }
+    // The cap is a list invariant, not just a load-time cleanup: an
+    // over-cap list handed in by a caller must not keep extra entries
+    // the menu would show but the next load would silently drop.
+    files.truncate(MAX_RECENT_FILES);
 }
 
 /// Convenience: load, record `path`, save. I/O errors are swallowed like
@@ -4377,6 +4404,69 @@ mod tests {
         let mut files = vec!["/macros/x.mcr".to_string(), "/macros/./a.mcr".to_string()];
         add_recent_file(&mut files, "/macros/a.mcr");
         assert_eq!(files, ["/macros/./a.mcr", "/macros/x.mcr"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recent_files_dedupe_symlink_and_dotdot_spellings() {
+        // The same existing file reached through a symlinked
+        // directory, a symlinked file name, or a `..` segment is
+        // still one file: it must not hold two of the five Recent
+        // slots, and re-opening it under another spelling swaps the
+        // existing entry to the front instead of appending a
+        // duplicate (which also left a second dead entry behind
+        // when the file was later deleted and one spelling pruned).
+        let store = temp_file("recent-dedupe-symlink");
+        let dir = store.parent().unwrap().to_path_buf();
+        let real_dir = dir.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let real = real_dir.join("a.mcr");
+        fs::write(&real, "DELAY : 1\n").unwrap();
+        fs::create_dir_all(real_dir.join("sub")).unwrap();
+        let link_dir = dir.join("linkdir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let link_file = dir.join("alias.mcr");
+        std::os::unix::fs::symlink(&real, &link_file).unwrap();
+        let via_link_dir = link_dir.join("a.mcr").to_string_lossy().into_owned();
+        let via_link_file = link_file.to_string_lossy().into_owned();
+        let via_dotdot = real_dir
+            .join("sub")
+            .join("..")
+            .join("a.mcr")
+            .to_string_lossy()
+            .into_owned();
+        let real_s = real.to_string_lossy().into_owned();
+
+        // Load-time cleaning keeps only the first spelling.
+        let json = serde_json::to_string(&vec![
+            via_link_dir.clone(),
+            real_s.clone(),
+            via_link_file.clone(),
+            via_dotdot.clone(),
+        ])
+        .unwrap();
+        fs::write(&store, json).unwrap();
+        assert_eq!(load_recent_files_from(&store), [via_link_dir.clone()]);
+
+        // Recording another spelling swaps the existing entry.
+        let mut files = vec!["/macros/x.mcr".to_string(), via_link_dir.clone()];
+        add_recent_file(&mut files, &real_s);
+        assert_eq!(files, [via_link_dir, "/macros/x.mcr".to_string()]);
+    }
+
+    #[test]
+    fn add_recent_file_ignores_blank_and_enforces_cap() {
+        // A blank path must never become a phantom menu row, and the
+        // list invariant (at most MAX_RECENT_FILES entries) holds
+        // even if the caller hands over an over-cap list.
+        let mut files: Vec<String> = (0..MAX_RECENT_FILES + 2)
+            .map(|i| format!("/m{i}.mcr"))
+            .collect();
+        add_recent_file(&mut files, "   ");
+        assert_eq!(files.len(), MAX_RECENT_FILES + 2);
+        add_recent_file(&mut files, "/new.mcr");
+        assert_eq!(files.len(), MAX_RECENT_FILES);
+        assert_eq!(files[0], "/new.mcr");
     }
 
     #[test]
