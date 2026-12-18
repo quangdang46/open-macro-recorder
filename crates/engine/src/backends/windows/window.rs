@@ -19,7 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::backends::windows_pure::{
-    build_matcher, show_cmd_to_window_state, window_state_show_cmd, TitleMatcher,
+    build_matcher, show_cmd_to_window_state, window_op_failure_warning, window_state_show_cmd,
+    TitleMatcher,
 };
 use crate::primitives::Rect;
 
@@ -346,20 +347,41 @@ pub fn find_window_by_title(title: &str, treat_as_regex: bool) -> Option<HWND> {
     }
 }
 
-/// `CloseWindowByTitle` — `PostMessage(WM_CLOSE)`.
-pub fn close_window_by_title(title: &str, treat_as_regex: bool) {
-    if let Some(hwnd) = find_window_by_title(title, treat_as_regex) {
-        // SAFETY: posting to a valid top-level window handle.
-        unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-        }
+/// `CloseWindowByTitle` — `PostMessage(WM_CLOSE)`. Returns the
+/// failure message when the window was found but the post was
+/// refused (UIPI: an elevated target rejects messages from a
+/// non-elevated macro) so the caller can warn once instead of
+/// playback silently continuing against a window that never
+/// closed. A not-found title is `None` — a silent no-op on every
+/// backend.
+pub fn close_window_by_title(title: &str, treat_as_regex: bool) -> Option<String> {
+    let hwnd = find_window_by_title(title, treat_as_regex)?;
+    // SAFETY: posting to a valid top-level window handle.
+    match unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+        Ok(()) => None,
+        Err(e) => Some(window_op_failure_warning(
+            "close window",
+            title,
+            &e.to_string(),
+        )),
     }
 }
 
-/// `SwitchToWndByCaption` — `WinApi.SwitchToWindow`.
-pub fn switch_to_window_by_title(title: &str, treat_as_regex: bool) {
-    if let Some(hwnd) = find_window_by_title(title, treat_as_regex) {
-        switch_to_window(hwnd);
+/// `SwitchToWndByCaption` — `WinApi.SwitchToWindow`. Returns the
+/// failure message when the window was found but never became the
+/// foreground window (foreground lock, elevated target), so the
+/// following keystrokes are not silently typed into the wrong
+/// window. A not-found title is `None`, like CLOSE.
+pub fn switch_to_window_by_title(title: &str, treat_as_regex: bool) -> Option<String> {
+    let hwnd = find_window_by_title(title, treat_as_regex)?;
+    if switch_to_window(hwnd) {
+        None
+    } else {
+        Some(window_op_failure_warning(
+            "switch to window",
+            title,
+            "the window did not become the foreground window",
+        ))
     }
 }
 
@@ -375,7 +397,11 @@ pub fn switch_to_window_by_title(title: &str, treat_as_regex: bool) {
 ///    foreground-lock-timeout SPI_GET/SPI_SET calls the specified issued
 ///    (with NULL pvParam, implemented verbatim — the GET is a no-op and the
 ///    SETs write timeout 0 / "restore" 0, exactly as the specified behaviour).
-fn switch_to_window(hwnd: HWND) {
+/// Returns whether the target actually ended up foreground — the
+/// individual `SetForegroundWindow` results are not decisive (the
+/// specified sequence retries through several mechanisms), the
+/// final foreground window is.
+fn switch_to_window(hwnd: HWND) -> bool {
     // SAFETY: `hwnd` is a live top-level window from EnumDesktopWindows; all
     // calls below are plain Win32 window-manager operations on it.
     unsafe {
@@ -410,6 +436,7 @@ fn switch_to_window(hwnd: HWND) {
             let _ = SetForegroundWindow(hwnd);
             let _ = SystemParametersInfoW(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, None, SPIF_SENDCHANGE);
         }
+        GetForegroundWindow() == hwnd
     }
 }
 
@@ -425,7 +452,17 @@ fn switch_to_window(hwnd: HWND) {
 /// resize leg re-enumerates and may last-match a DIFFERENT same-titled
 /// window — reproduced here: `rect.is_some()` is exactly the State==0
 /// gate (the command layer only passes `Some` for state 0).
-pub fn set_window_rect_by_title(title: &str, treat_as_regex: bool, state: i32, rect: Option<Rect>) {
+/// Returns the failure message when the rect leg's `SetWindowPos`
+/// was refused (UIPI/elevated target), for the caller's one-time
+/// warning. The state leg's `ShowWindow` returns the PREVIOUS
+/// visibility, not success, so it has no failure to report; a
+/// not-found title is `None`, like CLOSE/SWITCH.
+pub fn set_window_rect_by_title(
+    title: &str,
+    treat_as_regex: bool,
+    state: i32,
+    rect: Option<Rect>,
+) -> Option<String> {
     // Pass 1 (`SetWindowStateWindowByCaption`): a `None` here only skips
     // the `ShowWindow` — C# still falls through to `ResizeWindowByCaption`,
     // whose own `GetHWndByCaption` is pass 2 below (w8-window-ops F1: it
@@ -444,12 +481,10 @@ pub fn set_window_rect_by_title(title: &str, treat_as_regex: bool, state: i32, r
     }
     if let Some(r) = rect {
         // Second `EnumDesktopWindows` pass — see the doc comment.
-        let Some(hwnd) = find_window_by_title(title, treat_as_regex) else {
-            return;
-        };
+        let hwnd = find_window_by_title(title, treat_as_regex)?;
         // SAFETY: valid window handle.
-        unsafe {
-            let _ = SetWindowPos(
+        if let Err(e) = unsafe {
+            SetWindowPos(
                 hwnd,
                 None,
                 r.left,
@@ -457,9 +492,16 @@ pub fn set_window_rect_by_title(title: &str, treat_as_regex: bool, state: i32, r
                 r.width(),
                 r.height(),
                 SWP_SHOWWINDOW,
-            );
+            )
+        } {
+            return Some(window_op_failure_warning(
+                "move window",
+                title,
+                &e.to_string(),
+            ));
         }
     }
+    None
 }
 
 /// `WinApi.GetHWndByCaption` + `GetWindowState` + `GetWndPosition` —

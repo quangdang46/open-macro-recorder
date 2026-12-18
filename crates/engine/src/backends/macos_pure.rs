@@ -298,6 +298,22 @@ pub fn apple_script_failure_message(
     }
 }
 
+/// Failure message for one bounded helper-tool run (the lock
+/// command's `CGSession -suspend`), or `None` when it succeeded.
+/// `status` is `(success, display)` of the exit status, `None`
+/// when the run did not finish (spawn failure — e.g. the tool is
+/// absent on this macOS version — or the bounded wait killed it).
+/// Pure so the wording is testable off macOS; the caller queues it
+/// as a one-time backend warning, since a silently unlocked
+/// workstation must not pass as locked.
+pub fn tool_failure_message(what: &str, status: Option<(bool, &str)>) -> Option<String> {
+    match status {
+        Some((true, _)) => None,
+        Some((false, display)) => Some(format!("{what} failed: exited with {display}")),
+        None => Some(format!("{what} failed: did not finish")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,6 +591,22 @@ mod tests {
         assert_eq!(
             apple_script_failure_message("switch to window", None, b"").as_deref(),
             Some("switch to window failed: osascript did not finish")
+        );
+    }
+
+    #[test]
+    fn tool_failure_message_covers_success_exit_and_timeout() {
+        assert_eq!(
+            tool_failure_message("lock workstation", Some((true, "exit status: 0"))),
+            None
+        );
+        assert_eq!(
+            tool_failure_message("lock workstation", Some((false, "exit status: 1"))).as_deref(),
+            Some("lock workstation failed: exited with exit status: 1")
+        );
+        assert_eq!(
+            tool_failure_message("lock workstation", None).as_deref(),
+            Some("lock workstation failed: did not finish")
         );
     }
 }
