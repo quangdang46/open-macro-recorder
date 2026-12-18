@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: engine pure 57/0, ui blocking_dialog_latch 1/0,
+  plus windows-gnu and aarch64-apple-darwin engine --tests
+  cross-checks on the slice): SHUTDOWN/RESTART/LOG OFF and LOCK
+  failures on Windows/macOS and Windows CLOSE/SWITCH/MOVE WINDOW
+  refusals (e.g. an elevated target) no longer vanish to stderr or
+  `let _ =` while playback continues as if they worked — each
+  queues a warn-once backend warning like OPEN FILE/keep-awake;
+  and the recorder now latches native blocking prompts, so the
+  50 ms shell tick cannot stack a second prompt or replace the
+  document (forwarded open, drop, file-watch reload, playback
+  finish, record adopt) underneath an unanswered dirty-exit,
+  discard or Save-As prompt — nested dialogs resolve to the safe
+  cancel answer and document drains defer until the prompt
+  closes. Residuals: Linux shutdown/lock/VPN still panic-surface
+  where Windows/macOS warn, Linux X11 clipboard warning is one
+  global stderr-only once, file-watch reload does not mention
+  unsaved changes, cancelling the Save-As picker after Yes on the
+  exit prompt still exits (pinned), and real Windows/macOS
+  modal-loop timing remains DOC-20.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: engine pure lib 54/0, plus windows-gnu and
   aarch64-apple-darwin engine --tests cross-checks pass on the
   slices): Windows OPEN FILE failures (missing file, no
