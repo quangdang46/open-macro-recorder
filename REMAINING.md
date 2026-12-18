@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head bb01a0f: engine collection 31/0, playback_semantics
+  play_macro/pause 6/0, app compile_ 20/0 + compile_run e2e 2/0, ui
+  settings_playbacks_negative 1/0 under Xvfb): compile-to-EXE now
+  rejects abort and pause on the same hotkey chord (including alias
+  VKs and chords that only collide after modifier masking, from CLI
+  flags or hand-edited settings) instead of embedding a pause hotkey
+  that can never fire because the runner arms abort first; typing a
+  negative or sub-one fraction in Settings "Number of playbacks" is
+  rejected instead of clamping to the 0 = infinite sentinel (explicit
+  0 still means infinite, a stored negative seeds as 1); and PLAY
+  MACRO was audited clean (children inline at build time, cycle guard
+  by canonical path incl. symlink/`./` spellings, depth/budget caps,
+  pause/stop/breakpoint and shared clipboard-counter state pinned by
+  new tests, plus a stale pause-resume test that still expected the
+  worker to exit while parked in a frozen DELAY was repaired).
+  Residuals: `-o` naming the running compiler/GUI binary is guarded
+  only by the overwrite prompt/`--force`, launcher Settings can
+  partially commit before an autostart-registration failure (the
+  error names what was already saved), a Settings validation error
+  does not switch to the tab holding the bad field, PLAY MACRO child
+  errors stay silent and relative paths resolve against cwd (both
+  parity), and real-desktop compile/settings behaviour remains
+  DOC-20.
+- Three more audit slices merged 2026-12-19 (targeted tests green on
   the merged head 2de5320: engine nmcli/needle_decode 7/0, ui
   backend_warning 3/0 under Xvfb): the nmcli already-active probe
   after a failed VPN activation now polls stop and kills/reaps the
