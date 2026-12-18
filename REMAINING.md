@@ -1069,6 +1069,24 @@ evidence from the named platform before it is marked done.
   load, and case-variant spellings of a since-deleted file on
   Windows remain DOC-20.
 
+- Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: engine wait/warning 6/0, app apply_all 8/0, ui
+  schedule 10/0; cross-checks for aarch64-apple-darwin and
+  x86_64-pc-windows-gnu pass): WAIT FOR CURSOR on hosts that cannot
+  query the wait cursor, WAIT FOR USER when the any-input watch is
+  unavailable, and OPEN FILE failures on macOS/Linux now queue a
+  warn-once GUI warning instead of stderr only (headless warning
+  dedup is per key per process); and scheduler startup heal now
+  logs every non-applied entry with its reason, while the schedule
+  dialog's final validation gate shows the error and stays open
+  instead of closing as if it had registered. Residuals: Linux
+  clipboard/X11-capture/enigo warnings still share one stderr-only
+  Once, unmatchable IF WINDOW regexes log per execution without a
+  GUI warning, macOS send_key failures are silent, startup-heal
+  warnings are log-only by design, schedule prefill matches exact
+  paths only (a differently-spelled symlink can duplicate a task),
+  and real-desktop warning display remains DOC-20.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
