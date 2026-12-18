@@ -852,6 +852,61 @@ fn garbage_settings_values(text: &str, settings: &Settings) -> SettingsDocument 
         .collect()
 }
 
+/// Coerce the unambiguous numeric spellings a hand editor or sync
+/// tool can emit for a known field, so they load as the value they
+/// denote instead of failing the probe below and falling back to
+/// the field default: an integral float for an integer field
+/// (`RecordKey: 0.0` is an unbound hotkey, not the default chord;
+/// `NumberOfPlaybacks: 7.0` is 7, not 1) and a numeric 0/1 for a
+/// boolean field (`EnableKeyboardRecording: 0` is off — dropping
+/// it to the `true` default would record the keyboard the user
+/// turned off; the launcher store coerces the same spellings).
+/// Anything ambiguous passes through untouched and keeps the
+/// per-field fallback: non-integral or out-of-i32 floats, strings
+/// (pinned: `WindowHeight: "700"` stays unset), booleans in
+/// numeric fields, and unknown keys.
+fn coerce_numeric_spelling(
+    key: &str,
+    value: serde_json::Value,
+    defaults: &SettingsDocument,
+) -> serde_json::Value {
+    let is_bool_field = defaults.get(key).is_some_and(|d| d.is_boolean());
+    let is_int_field = defaults.get(key).is_some_and(|d| d.is_number())
+        || matches!(
+            key,
+            "WindowTop" | "WindowLeft" | "WindowWidth" | "WindowHeight"
+        );
+    if is_bool_field {
+        if let Some(n) = value.as_i64() {
+            return serde_json::json!(n != 0);
+        }
+        if let Some(n) = value.as_u64() {
+            return serde_json::json!(n != 0);
+        }
+        if let Some(n) = value.as_f64() {
+            if n.is_finite() && n.fract() == 0.0 {
+                return serde_json::json!(n != 0.0);
+            }
+        }
+    } else if is_int_field {
+        if let Some(n) = value.as_f64() {
+            // Plain integers already pass the probe; only the
+            // float spelling needs rewriting. `as_i64` is `None`
+            // for a float even when integral.
+            if value.as_i64().is_none()
+                && value.as_u64().is_none()
+                && n.is_finite()
+                && n.fract() == 0.0
+                && n >= i32::MIN as f64
+                && n <= i32::MAX as f64
+            {
+                return serde_json::json!(n as i64);
+            }
+        }
+    }
+    value
+}
+
 /// W4-M8: per-field tolerant document parse. `Settings.Load` reads
 /// each registry value independently (`GetValue` per key), so one bad
 /// value only affects that setting — this implementation's previous whole-document
@@ -871,6 +926,11 @@ fn parse_settings_lenient(text: &str) -> Settings {
     let Some(serde_json::Value::Object(map)) = parse_store_value(text) else {
         return Settings::default();
     };
+    // Field kinds for the numeric-spelling coercion below, taken
+    // from the serialized defaults so a future field is covered
+    // automatically. The `Window*` geometry keys are absent there
+    // (unset sentinel omitted) and are integers.
+    let defaults = settings_to_json_map(&Settings::default()).unwrap_or_default();
     let mut clean = serde_json::Map::with_capacity(map.len());
     for (key, value) in map {
         // `UiScalePercent` is this implementation's own accessibility
@@ -888,7 +948,7 @@ fn parse_settings_lenient(text: &str) -> Settings {
                 _ => value,
             }
         } else {
-            value
+            coerce_numeric_spelling(&key, value, &defaults)
         };
         let mut probe = serde_json::Map::new();
         probe.insert(key.clone(), value.clone());
@@ -938,8 +998,11 @@ fn normalize_stored_window_origin(text: &str, settings: &mut Settings) {
         // Only a stored -1 is rewritten; every other value (including
         // other negatives and absent keys) keeps what the lenient parse
         // produced — identical to [`stored_window_origin`] on the
-        // registry path.
-        if map.get(key).and_then(serde_json::Value::as_i64) == Some(-1) {
+        // registry path. The `-1.0` float spelling counts as stored
+        // -1 too (the lenient parse coerces it to the integer), so
+        // compare through `as_f64`, which covers both spellings and
+        // still rejects strings.
+        if map.get(key).and_then(serde_json::Value::as_f64) == Some(-1.0) {
             *slot = stored_window_origin(Some(-1));
         }
     }
@@ -4430,6 +4493,64 @@ mod tests {
         // ...good fields survive.
         assert_eq!(s.number_of_playbacks, 42);
         assert!(s.pause_on_mouse);
+    }
+
+    /// Unambiguous numeric spellings a hand editor or sync tool can
+    /// emit must load as the value they denote, not the field
+    /// default: an integral float for an integer field (`0.0` for an
+    /// unbound hotkey used to re-arm the default chord, `7.0`
+    /// playbacks reset to 1) and a numeric 0/1 for a boolean field
+    /// (`EnableKeyboardRecording: 0` used to load as the `true`
+    /// default, recording the keyboard the user turned off). The
+    /// launcher store already coerces the same spellings. Genuinely
+    /// ambiguous values keep the per-field fallback: non-integral
+    /// floats, strings, and booleans in numeric fields.
+    #[test]
+    fn numeric_spellings_coerce_instead_of_defaulting() {
+        let path = temp_file("lenient-numeric-spellings");
+        fs::write(
+            &path,
+            br#"{"EnableKeyboardRecording":0,"BlockInputOnPlayback":1,"SpyMode":0.0,"PauseOnMouse":2,"RecordKey":0.0,"NumberOfPlaybacks":7.0,"PlaybackSpeed":9.0,"PausePlayKeyMod":0.0,"WindowWidth":900.0,"WindowTop":-1.0}"#,
+        )
+        .unwrap();
+        let mut s = load_settings_from(&path);
+        assert!(!s.enable_keyboard_recording);
+        assert!(s.block_input_on_playback);
+        assert!(!s.spy_mode);
+        assert!(s.pause_on_mouse);
+        assert_eq!(s.record_key, 0);
+        assert_eq!(s.number_of_playbacks, 7);
+        assert_eq!(s.playback_speed, 9);
+        assert_eq!(s.pause_play_key_mod, HotkeyModifiers::NONE);
+        assert_eq!(s.window_width, 900);
+        // A stored -1.0 origin is a stored -1, not the unset
+        // sentinel: it normalizes to 0 like the integer spelling.
+        assert_eq!(s.window_top, 0);
+
+        // The next save heals the spellings to canonical JSON types.
+        s.hide_play_wnd = true;
+        save_settings_to(&path, &s).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["EnableKeyboardRecording"], serde_json::json!(false));
+        assert_eq!(doc["BlockInputOnPlayback"], serde_json::json!(true));
+        assert_eq!(doc["RecordKey"], serde_json::json!(0));
+        assert_eq!(doc["NumberOfPlaybacks"], serde_json::json!(7));
+        assert_eq!(doc["WindowWidth"], serde_json::json!(900));
+        assert_eq!(doc["WindowTop"], serde_json::json!(0));
+
+        // Ambiguous spellings still fall back per field.
+        fs::write(
+            &path,
+            br#"{"PlaybackSpeed":5.5,"SpyMode":"yes","WindowHeight":"700","AbortPlayKeyMod":true,"NumberOfPlaybacks":42}"#,
+        )
+        .unwrap();
+        let s = load_settings_from(&path);
+        assert_eq!(s.playback_speed, 5);
+        assert!(!s.spy_mode);
+        assert_eq!(s.window_height, -1);
+        assert_eq!(s.abort_play_key_mod, HotkeyModifiers::CONTROL);
+        assert_eq!(s.number_of_playbacks, 42);
     }
 
     /// W4-M8: `null` and wrong-typed bools/modifiers are per-field too;
