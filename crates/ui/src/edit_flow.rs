@@ -2000,10 +2000,11 @@ impl AppState {
         self.selection = sel;
     }
 
-    /// Removal-only undo/redo (undo of an add/insert/paste, redo
-    /// of a delete/cut) brings no rows back to re-select, and the
-    /// removed rows usually were the selection — leaving it empty
-    /// made the next edit/copy/delete/play-from-cursor silently
+    /// A removal that brings no rows back to re-select — direct
+    /// delete/cut, or removal-only undo/redo (undo of an
+    /// add/insert/paste, redo of a delete/cut) — usually removed
+    /// the selection itself; leaving it empty made the next
+    /// edit/copy/delete/play-from-cursor silently
     /// act on nothing. Like a conventional editor, select the
     /// neighbour that slid into the first removal position
     /// (clamped to the new last row), anchor/focus on it; an
@@ -3076,7 +3077,13 @@ impl AppState {
     }
 
     /// `DeleteSelected` — logs `DeleteCommands` (unless `skip_undo`),
-    /// removes the rows descending, marks dirty, clears the list view.
+    /// removes the rows, marks dirty, and selects the neighbour at
+    /// the first removal position (see
+    /// [`Self::select_neighbour_after_removal`]), the same landing
+    /// spot removal-only undo/redo uses. The `skip_undo`
+    /// paste-replace caller selects the pasted rows itself, so it
+    /// skips the neighbour step (which would also queue a stale
+    /// ensure-visible for a row the paste is about to shift).
     pub fn delete_selected(&mut self, skip_undo: bool) {
         // Reachable via the Delete key (`command-delete-request`), which
         // bypasses menu dispatch — same owner-disabled guards as
@@ -3115,6 +3122,9 @@ impl AppState {
         indent_note_remove_indices(&self.collection, &sel, &removed);
         self.collection.remove_indices(&sel);
         self.remap_after_remove_indices(&sel);
+        if !skip_undo && !removed.is_empty() {
+            self.select_neighbour_after_removal(sel[0]);
+        }
         self.dirty = true;
         indent_redraw_from(&self.collection, sel[0]);
     }
@@ -5767,12 +5777,16 @@ mod tests {
     }
 
     #[test]
-    fn delete_selected_logs_undo_and_clears_selection() {
+    fn delete_selected_logs_undo_and_selects_neighbour() {
         let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
         state.set_selection(&[0, 2]);
         state.delete_selected(false);
         assert_eq!(names(&state), vec!["DELAY"]);
-        assert!(state.selection().is_empty());
+        // The survivor slid into the first removal position and
+        // becomes the selection, anchor/focus on it.
+        assert_eq!(state.selection(), &[0]);
+        assert_eq!(state.selection_anchor, Some(0));
+        assert_eq!(state.current_index(), Some(0));
         assert!(state.dirty());
         // Undo restores both deleted commands at index 0.
         assert!(state.undo());
@@ -6088,6 +6102,59 @@ mod tests {
     }
 
     #[test]
+    fn delete_and_cut_select_neighbour_at_first_removal_position() {
+        // Direct delete/cut must land where removal-only undo/redo
+        // does: the neighbour that slid into the first removal
+        // position (clamped to the new last row), anchor/focus on
+        // it — not an empty selection the next edit/copy/delete/
+        // play-from-cursor silently acts on nothing through.
+        // Middle, contiguous.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3", "DELAY : 4"]);
+        state.set_selection(&[1, 2]);
+        state.set_current_index(Some(2));
+        state.delete_selected(false);
+        assert_eq!(delay_values(&state), vec![1, 4]);
+        assert_eq!(state.selection(), &[1]);
+        assert_eq!(state.selection_anchor, Some(1));
+        assert_eq!(state.current_index(), Some(1));
+        assert!(state.dirty());
+        // Undo still restores the deleted rows selected; redo
+        // removes them and re-selects the same neighbour.
+        assert!(state.undo());
+        assert_eq!(state.selection(), &[1, 2]);
+        assert!(state.redo());
+        assert_eq!(state.selection(), &[1]);
+
+        // Non-contiguous: neighbour at the FIRST removal position.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3", "DELAY : 4"]);
+        state.set_selection(&[0, 2]);
+        state.delete_selected(false);
+        assert_eq!(delay_values(&state), vec![2, 4]);
+        assert_eq!(state.selection(), &[0]);
+        assert_eq!(state.selection_anchor, Some(0));
+        assert_eq!(state.current_index(), Some(0));
+
+        // Deleting through the end clamps to the new last row.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[1, 2]);
+        state.cut();
+        assert_eq!(delay_values(&state), vec![1]);
+        assert_eq!(state.selection(), &[0]);
+        assert_eq!(state.selection_anchor, Some(0));
+        assert_eq!(state.current_index(), Some(0));
+
+        // Deleting everything leaves no selection/anchor/focus.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
+        state.set_selection(&[0, 1]);
+        state.set_current_index(Some(1));
+        state.delete_selected(false);
+        assert!(state.collection().is_empty());
+        assert!(state.selection().is_empty());
+        assert_eq!(state.selection_anchor, None);
+        assert_eq!(state.current_index(), None);
+    }
+
+    #[test]
     fn removal_only_undo_keeps_surviving_selection_and_refills_focus() {
         // When part of the selection survives a removal-only undo,
         // it stays selected (no neighbour override); only the
@@ -6112,11 +6179,10 @@ mod tests {
         let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
         state.set_selection(&[0, 2]);
         state.delete_selected(false);
-        assert!(state.selection().is_empty());
-        // Select the survivor after the delete; undo still lands
-        // the selection on the restored rows at their original
-        // (non-contiguous) indices, anchor/focus on the first one.
-        state.set_selection(&[0]);
+        // Direct delete selects the neighbour survivor; undo still
+        // lands the selection on the restored rows at their
+        // original (non-contiguous) indices, anchor/focus first.
+        assert_eq!(state.selection(), &[0]);
         assert!(state.undo());
         assert_eq!(state.selection(), &[0, 2]);
         assert_eq!(state.selection_anchor, Some(0));
@@ -6141,7 +6207,8 @@ mod tests {
         let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
         state.set_selection(&[2]);
         state.delete_selected(false);
-        assert!(state.selection().is_empty());
+        // Neighbour clamps to the new last row.
+        assert_eq!(state.selection(), &[1]);
         assert!(state.undo());
         assert_eq!(state.selection(), &[2]);
         assert_eq!(state.selection_anchor, Some(2));
