@@ -28,7 +28,9 @@
 //!   selection, paste/insert/move re-select explicitly, and
 //!   undo/redo re-select the rows they bring back (anchor/focus on
 //!   the first restored row) so the next edit acts on them.
-//! - Move up/down is NOT undoable and does NOT set `_dirty` (C# quirk).
+//! - Move up/down and drag-drop reorders ARE undoable and set
+//!   `_dirty` (deliberate deviation: a silent, unlogged reorder
+//!   was discarded on close and Ctrl+Z undid an earlier edit).
 //! - Paste joins the clipboard text with `"\r\n"` per command on copy and
 //!   parses each trimmed line with `CreateFromCommandString`.
 //! - `AddRecent`'s MoveToTop SWAPS slots 0 and idx (settings_store port).
@@ -70,8 +72,9 @@ use openrecorder_engine::PlatformHost;
 
 use crate::command_list::{
     click_selection, indent_apply_insert_rule, indent_note_clear, indent_note_insert,
-    indent_note_move, indent_note_move_selected, indent_note_remove, indent_note_remove_indices,
-    indent_note_remove_range, indent_note_replace, indent_redraw_from, marquee_selection,
+    indent_note_move, indent_note_move_many, indent_note_move_selected, indent_note_remove,
+    indent_note_remove_indices, indent_note_remove_range, indent_note_replace, indent_redraw_from,
+    marquee_selection,
 };
 
 // ---------------------------------------------------------------------------
@@ -356,6 +359,13 @@ pub enum UndoActionKind {
     /// positions, redo replays both halves. One entry, so one
     /// undo restores the exact prior document.
     ReplaceCommands,
+    /// Rows were reordered in place (Move up/down, drag-drop) —
+    /// undo returns each moved row to its original index, redo
+    /// re-applies the post-move indices. Deliberate deviation: a
+    /// reorder used to log nothing and leave `_dirty` clear, so
+    /// closing discarded it with no save prompt and Ctrl+Z skipped
+    /// past it to undo (delete) an earlier edit instead.
+    MoveCommands,
 }
 
 /// The deleted half of a [`UndoActionKind::ReplaceCommands`] entry:
@@ -406,6 +416,11 @@ pub struct UndoAction {
     /// Deleted half for [`UndoActionKind::ReplaceCommands`];
     /// `None` for plain add/delete entries.
     pub replaced: Option<ReplacedRows>,
+    /// Post-move index of each row in `rows`, parallel to
+    /// `indices` (the pre-move indices) —
+    /// [`UndoActionKind::MoveCommands`] only, empty otherwise.
+    /// `rows` holds the moved rows' identities in pre-move order.
+    pub move_to: Vec<usize>,
 }
 
 /// History caps for `UndoEngine`. Entries are fine-grained (only the
@@ -460,6 +475,7 @@ impl UndoEngine {
                     .saturating_mul(std::mem::size_of::<Weak<Mutex<dyn MacroCommand>>>()),
             )
             .saturating_add(action.indices.len().saturating_mul(size_of::<usize>()))
+            .saturating_add(action.move_to.len().saturating_mul(size_of::<usize>()))
             .saturating_add(std::mem::size_of::<UndoAction>());
         if let Some(replaced) = &action.replaced {
             bytes = bytes
@@ -493,6 +509,7 @@ impl UndoEngine {
             rows: rows.iter().map(Arc::downgrade).collect(),
             indices: Vec::new(),
             replaced: None,
+            move_to: Vec::new(),
         });
     }
 
@@ -512,6 +529,7 @@ impl UndoEngine {
             rows: rows.iter().map(Arc::downgrade).collect(),
             indices,
             replaced: None,
+            move_to: Vec::new(),
         });
     }
 
@@ -531,6 +549,24 @@ impl UndoEngine {
             rows: rows.iter().map(Arc::downgrade).collect(),
             indices: Vec::new(),
             replaced: Some(replaced),
+            move_to: Vec::new(),
+        });
+    }
+
+    /// Log an in-place reorder: the moved rows with the index each
+    /// occupied before (`from`) and after (`to`) the move, both in
+    /// pre-move order. Undo/redo re-place the rows by identity, so
+    /// an edit-dialog `Arc` swap in between is followed via
+    /// [`Self::replace_row`] like every other entry kind.
+    pub fn log_move(&mut self, rows: &[SharedCommand], from: Vec<usize>, to: Vec<usize>) {
+        self.log_action(UndoAction {
+            kind: UndoActionKind::MoveCommands,
+            index: from.first().copied().unwrap_or(0),
+            commands_str: String::new(),
+            rows: rows.iter().map(Arc::downgrade).collect(),
+            indices: from,
+            replaced: None,
+            move_to: to,
         });
     }
 
@@ -1928,6 +1964,54 @@ impl AppState {
         self.selection = sel;
     }
 
+    /// Undo/redo of a reorder: extract the moved rows (by
+    /// identity) and re-insert each at its target index. Unmoved
+    /// rows keep their relative order and fill the gaps, so this
+    /// rebuilds the exact arrangement — including a
+    /// non-contiguous drag selection. Rows that left the document
+    /// (identity no longer resolves) are skipped rather than
+    /// disturbing a neighbour. The moved rows become the
+    /// selection, anchor/focus on the first, like a restore.
+    fn apply_logged_move(&mut self, action: &UndoAction, targets: &[usize]) {
+        // Resolve every moved row's live position first: extracting
+        // them all and re-inserting at the targets ascending
+        // rebuilds the exact arrangement (sequential single-row
+        // moves land wrong when targets interleave with current
+        // positions, e.g. a non-contiguous drag redo).
+        let mut pairs: Vec<(usize, usize, SharedCommand)> = action
+            .rows
+            .iter()
+            .zip(targets)
+            .filter_map(|(row, &target)| {
+                let cmd = row.upgrade()?;
+                let pos = self.collection.position_of(&cmd)?;
+                Some((pos, target, cmd))
+            })
+            .collect();
+        if pairs.is_empty() {
+            return;
+        }
+        let placed: Vec<usize> = pairs.iter().map(|&(_, target, _)| target).collect();
+        if pairs.iter().all(|&(pos, target, _)| pos == target) {
+            self.select_restored_rows(&placed);
+            return;
+        }
+        // Stored indents travel with their rows, as in drag-drop.
+        let moves: Vec<(usize, usize)> = pairs
+            .iter()
+            .map(|&(pos, target, _)| (pos, target))
+            .collect();
+        indent_note_move_many(&self.collection, &moves);
+        let positions: Vec<usize> = pairs.iter().map(|&(pos, _, _)| pos).collect();
+        self.collection.remove_indices(&positions);
+        pairs.sort_by_key(|&(_, target, _)| target);
+        for (_, target, cmd) in pairs {
+            self.collection.insert_at(target, cmd);
+        }
+        self.dirty = true;
+        self.select_restored_rows(&placed);
+    }
+
     /// Port of `UndoEngine.Undo` + `MainForm.UndoBulkAdd`/`UndoDeleteAt`.
     /// Returns true when an action was applied.
     pub fn undo(&mut self) -> bool {
@@ -2010,6 +2094,12 @@ impl AppState {
                         self.pending_ensure_visible = Some(first);
                     }
                 }
+            }
+            // Undo of a reorder: moved rows return to their
+            // pre-move indices.
+            UndoActionKind::MoveCommands => {
+                let targets = action.indices.clone();
+                self.apply_logged_move(&action, &targets);
             }
         }
         self.refresh_dirty_after_undo_redo();
@@ -2099,6 +2189,12 @@ impl AppState {
                 if at < self.collection.len().saturating_sub(1) {
                     self.pending_ensure_visible = Some(at);
                 }
+            }
+            // Redo of a reorder: moved rows return to their
+            // post-move indices.
+            UndoActionKind::MoveCommands => {
+                let targets = action.move_to.clone();
+                self.apply_logged_move(&action, &targets);
             }
         }
         self.refresh_dirty_after_undo_redo();
@@ -2890,8 +2986,11 @@ impl AppState {
     }
 
     /// `MoveSelected(delta)` — swaps the continuous selected block with
-    /// its neighbour. NOT undoable and does NOT set `_dirty` in the specified.
-    /// Non-continuous selections get the error message.
+    /// its neighbour. Non-continuous selections get the error message.
+    /// Deliberate deviation: the reorder is logged for undo and
+    /// marks the document dirty (see
+    /// [`UndoActionKind::MoveCommands`]) — otherwise closing
+    /// discarded it silently and Ctrl+Z undid an earlier edit.
     pub fn move_selected(&mut self, delta: i32) -> MenuOutcome {
         // Menu dispatch already guards, but the guard is cheap and
         // keeps the specified ShowDialog-modal invariant for any future
@@ -2923,6 +3022,13 @@ impl AppState {
             return MenuOutcome::Handled;
         };
         let insert_at = if delta < 0 { last } else { first };
+        // Moved-block identities for the undo entry, captured
+        // before the swap (the neighbour is not part of it —
+        // re-placing the block alone rebuilds the prior order).
+        let block: Vec<SharedCommand> = sel
+            .iter()
+            .filter_map(|&i| self.collection.get(i).cloned())
+            .collect();
         // `MoveSelected` re-`Insert`s the neighbour as a NEW
         // `ListViewItem` — `IndentCount` resets to 0 (never copied) —
         // and NEVER calls `RedrawListViewIndent`, so every stored indent
@@ -2964,6 +3070,8 @@ impl AppState {
         };
         self.selection_anchor = shift(self.selection_anchor).or(Some(nf));
         self.current = shift(self.current);
+        self.undo.log_move(&block, sel, (nf..=nl).collect());
+        self.dirty = true;
         MenuOutcome::Handled
     }
 
@@ -2979,7 +3087,10 @@ impl AppState {
     ///   removed — net effect is a move, but the per-item index math
     ///   (`val.Index >= num ? num + j : num + 1`) is replayed literally,
     ///   including the `num2 == val.Index` early-out.
-    /// - Does NOT set `_dirty` and is NOT undoable (the specified bypasses both).
+    /// - Deliberate deviation: a drop that actually changes the
+    ///   order is logged for undo and marks the document dirty
+    ///   (see [`UndoActionKind::MoveCommands`]); a self-drop that
+    ///   changes nothing logs nothing and stays clean.
     /// - Afterwards the moved rows stay selected, first one focused.
     pub fn reorder_drag(&mut self, row: i32, after: bool) {
         // Drag-drop bypasses menu dispatch — same owner-disabled guards
@@ -3007,6 +3118,11 @@ impl AppState {
             .selection
             .iter()
             .filter_map(|&i| self.collection.get(i).cloned())
+            .collect();
+        // Pre-drag index of each selected row, for the undo entry.
+        let before: Vec<usize> = items
+            .iter()
+            .filter_map(|c| self.collection.position_of(c))
             .collect();
         // `moved` collects the Arc of every item actually relocated;
         // positions are resolved AFTER the loop because later iterations
@@ -3064,6 +3180,17 @@ impl AppState {
         // A self-drop moves nothing: FocusedItem stays untouched.
         if let Some(c) = moved.first() {
             self.current = self.collection.position_of(c);
+        }
+        // Log only a real reorder: every selected row back at its
+        // pre-drag index (self-drop, drop inside the selection
+        // span) is not a document change.
+        let after: Vec<usize> = items
+            .iter()
+            .filter_map(|c| self.collection.position_of(c))
+            .collect();
+        if after.len() == before.len() && after != before {
+            self.undo.log_move(&items, before, after);
+            self.dirty = true;
         }
     }
 
@@ -5499,7 +5626,6 @@ mod tests {
     fn move_selected_swaps_block_and_reselects() {
         let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3", "DELAY : 4"]);
         state.set_selection(&[1, 2]);
-        let dirty_before = state.dirty();
         assert!(matches!(state.move_selected(-1), MenuOutcome::Handled));
         // Block [1,2] moved above row 0.
         let delays: Vec<i32> = state
@@ -5510,8 +5636,8 @@ mod tests {
             .collect();
         assert_eq!(delays, vec![2, 3, 1, 4]);
         assert_eq!(state.selection(), &[0, 1]);
-        // C# quirk: move does not touch _dirty.
-        assert_eq!(state.dirty(), dirty_before);
+        // A reorder is a document change (dirty + undoable).
+        assert!(state.dirty());
         // Non-continuous selection -> error message.
         state.set_selection(&[0, 2]);
         assert!(matches!(state.move_selected(1), MenuOutcome::Notify(_)));
@@ -5521,7 +5647,6 @@ mod tests {
     fn reorder_drag_single_item_down() {
         let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3", "DELAY : 4"]);
         state.set_selection(&[0]);
-        let dirty_before = state.dirty();
         // Drop row 2, AppearsAfterItem -> num=3, >sel[0] -> num=2;
         // val.Index 0 < num -> insert at num+1=3 pre-removal = idx 2 after.
         state.reorder_drag(2, true);
@@ -5533,8 +5658,8 @@ mod tests {
             .collect();
         assert_eq!(delays, vec![2, 3, 1, 4]);
         assert_eq!(state.selection(), &[2]);
-        // C# quirk: DragDrop does not touch _dirty.
-        assert_eq!(state.dirty(), dirty_before);
+        // A reorder is a document change (dirty + undoable).
+        assert!(state.dirty());
     }
 
     #[test]
@@ -5567,6 +5692,99 @@ mod tests {
             .collect();
         assert_eq!(delays, vec![1, 4, 2, 3]);
         assert_eq!(state.selection(), &[2, 3]);
+    }
+
+    /// Mark `state` as just-saved: clean flag + matching snapshot, so
+    /// dirty assertions measure the operation under test alone.
+    fn mark_saved(state: &mut AppState) {
+        state.dirty = false;
+        state.saved_text = AppState::serialize_commands(state.collection.commands());
+    }
+
+    fn delay_values(state: &AppState) -> Vec<i32> {
+        state
+            .collection()
+            .commands()
+            .iter()
+            .map(|c| c.lock().unwrap().delay_milliseconds().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn move_selected_marks_dirty_and_undo_redo_restore_order() {
+        // A reorder is a document change: closing without a save
+        // prompt silently discarded it, and Ctrl+Z skipped past the
+        // move to undo an earlier edit instead.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        mark_saved(&mut state);
+        state.set_selection(&[0]);
+        let _ = state.move_selected(1);
+        assert_eq!(delay_values(&state), vec![2, 1, 3]);
+        assert!(state.dirty());
+        assert!(state.undo());
+        assert_eq!(delay_values(&state), vec![1, 2, 3]);
+        assert_eq!(state.selection(), &[0]);
+        // Back at the saved content: clean again.
+        assert!(!state.dirty());
+        assert!(state.redo());
+        assert_eq!(delay_values(&state), vec![2, 1, 3]);
+        assert_eq!(state.selection(), &[1]);
+        assert!(state.dirty());
+    }
+
+    #[test]
+    fn reorder_drag_noncontiguous_marks_dirty_and_undo_restores() {
+        let mut state = state_with_commands(&[
+            "DELAY : 1",
+            "DELAY : 2",
+            "DELAY : 3",
+            "DELAY : 4",
+            "DELAY : 5",
+        ]);
+        mark_saved(&mut state);
+        state.set_selection(&[0, 2]);
+        state.reorder_drag(4, true);
+        assert_eq!(delay_values(&state), vec![2, 4, 5, 1, 3]);
+        assert_eq!(state.selection(), &[3, 4]);
+        assert!(state.dirty());
+        assert!(state.undo());
+        assert_eq!(delay_values(&state), vec![1, 2, 3, 4, 5]);
+        assert_eq!(state.selection(), &[0, 2]);
+        assert!(!state.dirty());
+        assert!(state.redo());
+        assert_eq!(delay_values(&state), vec![2, 4, 5, 1, 3]);
+        assert_eq!(state.selection(), &[3, 4]);
+    }
+
+    #[test]
+    fn undo_after_move_unmoves_instead_of_undoing_earlier_insert() {
+        // Insert a row, move it up, Ctrl+Z: the undo must reverse
+        // the move, not delete the just-inserted row.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
+        let _ = state.insert_command("ENDIF"); // appended at 2, selected
+        assert_eq!(names(&state), vec!["DELAY", "DELAY", "END IF"]);
+        let _ = state.move_selected(-1);
+        assert_eq!(names(&state), vec!["DELAY", "END IF", "DELAY"]);
+        assert!(state.undo());
+        assert_eq!(names(&state), vec!["DELAY", "DELAY", "END IF"]);
+        // Only the next undo reaches the insert.
+        assert!(state.undo());
+        assert_eq!(names(&state), vec!["DELAY", "DELAY"]);
+    }
+
+    #[test]
+    fn move_and_drag_noops_stay_clean_and_unlogged() {
+        // Boundary move and self-drop change nothing: no dirty flag,
+        // no undo entry for Ctrl+Z to trip over.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        mark_saved(&mut state);
+        state.set_selection(&[0]);
+        let _ = state.move_selected(-1);
+        state.reorder_drag(0, false);
+        state.reorder_drag(0, true);
+        assert_eq!(delay_values(&state), vec![1, 2, 3]);
+        assert!(!state.dirty());
+        assert!(!state.undo_engine().undo_enabled());
     }
 
     #[test]
@@ -6614,9 +6832,10 @@ mod tests {
 
     #[test]
     fn undo_of_add_after_move_removes_inserted_row_not_neighbour() {
-        // Move is not undoable, so the logged add index goes stale:
-        // undo must remove the inserted ELSE (now at index 1), not
-        // the innocent DELAY that slid into the logged index 2.
+        // The move is its own undo entry: the first undo un-moves
+        // the ELSE, the second reaches the logged add and removes
+        // the inserted row — never the innocent DELAY that slid
+        // into the logged index while the ELSE was moved.
         let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
         state.set_selection(&[1]);
         state.set_current_index(Some(1));
@@ -6627,21 +6846,32 @@ mod tests {
             state.collection().to_lines(),
             "DELAY : 1\nELSE\nDELAY : 2\n"
         );
-        assert!(state.undo());
+        assert!(state.undo()); // un-move
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 1\nDELAY : 2\nELSE\n"
+        );
+        assert!(state.undo()); // undo the insert
         assert_eq!(state.collection().to_lines(), "DELAY : 1\nDELAY : 2\n");
-        // Redo re-inserts at the logged index.
+        // Redo re-inserts at the logged index, then re-applies the move.
         assert!(state.redo());
         assert_eq!(
             state.collection().to_lines(),
             "DELAY : 1\nDELAY : 2\nELSE\n"
         );
+        assert!(state.redo());
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 1\nELSE\nDELAY : 2\n"
+        );
     }
 
     #[test]
-    fn redo_of_delete_after_move_removes_restored_row_not_neighbour() {
-        // Same stale-index hazard on the redo side: the restored
-        // COMMENT was moved after the undo, so redo must delete it
-        // at its new position, not the DELAY at the logged index.
+    fn move_after_undo_clears_redo_and_is_itself_undoable() {
+        // Moving the restored COMMENT is a new logged action, so
+        // the pending redo of its delete is truncated (standard
+        // undo semantics) instead of deleting the row at a stale
+        // index; the move itself undo/redoes cleanly.
         let mut state = state_with_commands(&["DELAY : 1", "COMMENT : b", "DELAY : 3"]);
         state.set_selection(&[1]);
         state.delete_selected(false);
@@ -6652,8 +6882,17 @@ mod tests {
             state.collection().to_lines(),
             "DELAY : 1\nDELAY : 3\nCOMMENT : b\n"
         );
-        assert!(state.redo());
-        assert_eq!(state.collection().to_lines(), "DELAY : 1\nDELAY : 3\n");
+        assert!(!state.redo());
+        assert!(state.undo()); // un-move
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 1\nCOMMENT : b\nDELAY : 3\n"
+        );
+        assert!(state.redo()); // re-move
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 1\nDELAY : 3\nCOMMENT : b\n"
+        );
     }
 
     #[test]
