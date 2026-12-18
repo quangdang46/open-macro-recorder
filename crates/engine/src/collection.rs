@@ -918,6 +918,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The cycle guard keys on the canonicalised path, so a macro that
+    /// reaches itself through a symlink or a `./` spelling is still a
+    /// cycle: the inner PLAY MACRO row is kept, not re-inlined.
+    #[cfg(unix)]
+    #[test]
+    fn play_macro_cycle_through_symlink_or_dot_spelling_terminates() {
+        let dir =
+            std::env::temp_dir().join(format!("or-coll-playmacro-cycle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.mcr");
+        let link = dir.join("link.mcr");
+        std::fs::write(
+            &a,
+            format!("PLAY MACRO : {}\nLABEL : in-a\n", link.display()),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let b = dir.join("b.mcr");
+        std::fs::write(
+            &b,
+            format!("PLAY MACRO : {}/./b.mcr\nLABEL : in-b\n", dir.display()),
+        )
+        .unwrap();
+
+        for (path, label) in [(&a, "in-a#ext1"), (&b, "in-b#ext1")] {
+            let c = playback_collection(vec![play(&path.to_string_lossy())]);
+            // PLAY row, the kept inner PLAY row, then the label: the
+            // self-reference was not expanded a second time.
+            assert_eq!(c.len(), 3, "{}", path.display());
+            assert_eq!(c.label_index(label), Some(2));
+            assert_eq!(c.imported_commands_counter(), 2);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A PLAY MACRO naming a directory or an empty filename inlines
+    /// nothing (the read fails, like a missing file) and does not
+    /// disturb the rows around it; each still bumps the `#ext`
+    /// counter, so the next good child's labels start at #ext3.
+    #[test]
+    fn play_macro_directory_or_empty_path_inlines_nothing() {
+        let dir =
+            std::env::temp_dir().join(format!("or-coll-playmacro-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("good.mcr"), "LABEL : inner\n").unwrap();
+
+        let c = playback_collection(vec![
+            play(&dir.to_string_lossy()),
+            play(""),
+            play(&dir.join("good.mcr").to_string_lossy()),
+        ]);
+
+        assert_eq!(c.len(), 4);
+        assert_eq!(c.label_index("inner#ext3"), Some(3));
+        assert_eq!(c.imported_commands_counter(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn nested_play_macro_splits_label_goto_suffixes() {
         // C# evaluates `"#ext" + _nestedPlayMacroCounter` per item inside

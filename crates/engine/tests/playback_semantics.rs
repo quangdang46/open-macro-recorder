@@ -657,6 +657,144 @@ fn play_macro_inlines_child_commands() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Build an engine whose parent macro is `PLAY MACRO : <child>` followed
+/// by a B keypress, with `child_text` as the child file's contents.
+/// Inlining flattens the child into the one playback list, so transport
+/// control (pause/stop) and shared state (the clipboard counter) must
+/// behave inside the child region exactly as in the parent.
+fn play_macro_fixture(tag: &str, child_text: &str) -> (Rig, PlaybackEngine, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "openrecorder-playmacro-{tag}-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let child = dir.join("child.mcr");
+    std::fs::write(&child, child_text).unwrap();
+
+    let mut collection = MacroCommandsCollection::new();
+    collection.set_parser(FileMacroParser::new(|text: &str| {
+        openrecorder_engine::mcr::parse_commands(text).unwrap_or_default()
+    }));
+    collection.add(sc(PlayMacroCommand {
+        filename: child.to_string_lossy().to_string(),
+    }));
+    collection.add(key(66)); // parent tail: B
+
+    let rig = Rig::new();
+    let engine = PlaybackEngine::new(
+        Box::new(rig.clone()),
+        Box::new(rig.clone()),
+        Settings::default(),
+    );
+    engine.load_collection(&collection);
+    (rig, engine, dir)
+}
+
+/// Pausing while a child macro's DELAY is in flight parks playback
+/// inside the child region; resuming runs the rest of the child and
+/// then the parent tail, in order, with nothing skipped or repeated.
+#[test]
+fn play_macro_pause_and_resume_inside_child() {
+    let (rig, engine, dir) = play_macro_fixture("pause", "DELAY : 2000\nKeyboard : A : KeyDown\n");
+    engine.start();
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(rig.press_hotkey(0x50)); // pause_play_key = P
+    assert!(wait_for(|| engine.is_paused(), 2000));
+    // Parked inside the child: the DELAY deadline freezes while
+    // paused, so neither the child's A nor the parent's B runs
+    // behind the Paused status.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(engine.is_paused());
+    assert!(rig.send_keys().is_empty(), "{:?}", rig.send_keys());
+
+    assert!(rig.press_hotkey(0x50)); // resume
+    assert!(wait_for(
+        || engine.is_stopped() && !engine.worker_alive(),
+        5000
+    ));
+    assert_eq!(
+        rig.send_keys(),
+        with_stop_cleanup(vec![
+            "(vk=65, KeyDown)".to_string(),
+            "(vk=66, KeyDown)".to_string()
+        ])
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stopping while a child macro is mid-DELAY ends the whole playback:
+/// the rest of the child and the parent tail never run.
+#[test]
+fn play_macro_stop_inside_child_skips_parent_tail() {
+    let (rig, engine, dir) = play_macro_fixture(
+        "stop",
+        "Keyboard : A : KeyDown\nDELAY : 5000\nKeyboard : C : KeyDown\n",
+    );
+    engine.start();
+    // Wait until the child's first key landed, so the stop is issued
+    // from inside the child region, not before it.
+    assert!(wait_for(
+        || rig.send_keys().iter().any(|k| k.contains("vk=65")),
+        3000
+    ));
+    engine.stop();
+    assert!(wait_for(|| !engine.worker_alive(), 3000));
+    let downs: Vec<String> = rig
+        .send_keys()
+        .into_iter()
+        .filter(|k| k.contains("KeyDown"))
+        .collect();
+    assert_eq!(downs, vec!["(vk=65, KeyDown)".to_string()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A BREAKPOINT inside the child stops the whole playback, parent
+/// tail included — there is no separate child run to stop.
+#[test]
+fn play_macro_breakpoint_in_child_stops_whole_playback() {
+    let (rig, engine, dir) = play_macro_fixture(
+        "breakpoint",
+        "Keyboard : A : KeyDown\nBREAKPOINT\nKeyboard : C : KeyDown\n",
+    );
+    let engine = Arc::new(engine);
+    let engine2 = engine.clone();
+    rig.set_on_stop_playback(move || engine2.stop());
+    engine.start();
+    assert!(wait_for(
+        || engine.is_stopped() && !engine.worker_alive(),
+        3000
+    ));
+    let downs: Vec<String> = rig
+        .send_keys()
+        .into_iter()
+        .filter(|k| k.contains("KeyDown"))
+        .collect();
+    assert_eq!(downs, vec!["(vk=65, KeyDown)".to_string()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// There is no per-macro variable scope: the clipboard counter is the
+/// shared state, visible in both directions — the child increments
+/// the value the parent preset, and the parent sees the result after
+/// the child returns.
+#[test]
+fn play_macro_child_shares_clipboard_counter_with_parent() {
+    let (rig, engine, dir) = play_macro_fixture("clipboard", "INCREMENT CLIPBOARD : 1\n");
+    rig.set_clipboard("41");
+    engine.start();
+    assert!(wait_for(
+        || engine.is_stopped() && !engine.worker_alive(),
+        3000
+    ));
+    assert_eq!(rig.clipboard.lock().unwrap().as_deref(), Some("42"));
+    // The parent tail still ran after the child.
+    assert_eq!(
+        rig.send_keys(),
+        with_stop_cleanup(vec!["(vk=66, KeyDown)".to_string()])
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------- REPEAT count sources ----------
 
 /// Clipboard-sourced repeat count: `clipboard_number_repeats` reads the
@@ -854,13 +992,16 @@ fn pause_resume_via_hotkey_continues_at_cursor() {
     std::thread::sleep(Duration::from_millis(60));
     assert!(f.rig.press_hotkey(0x50)); // pause_play_key = P
     assert!(wait_for(|| f.engine.is_paused(), 2000));
-    // Worker exits at the next boundary (after the in-flight DELAY).
-    assert!(wait_for(|| !f.engine.worker_alive(), 8000));
+    // The in-flight DELAY freezes while paused: the worker parks
+    // inside it and no key fires behind the Paused status.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(f.engine.is_paused());
+    assert!(f.rig.send_keys().is_empty(), "{:?}", f.rig.send_keys());
 
     assert!(f.rig.press_hotkey(0x50)); // pause_resume -> resume
     assert!(wait_for(
         || f.engine.is_stopped() && !f.engine.worker_alive(),
-        3000
+        5000
     ));
     assert_eq!(
         f.rig.send_keys(),
