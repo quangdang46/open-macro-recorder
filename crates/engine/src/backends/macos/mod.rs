@@ -432,7 +432,15 @@ impl PlatformHost for MacosHost {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .move_event();
-        input::post_mouse_move(x, y, kind, click_state);
+        // The warp already landed the cursor, but a failed motion
+        // post means hover/drag never reaches the target app —
+        // warn once like the mouse-button/key arms instead of
+        // discarding the result.
+        if let Some((key, msg)) = crate::backends::macos_pure::mouse_move_post_warning(
+            input::post_mouse_move(x, y, kind, click_state),
+        ) {
+            self.queue_backend_warning(key, msg.to_string());
+        }
     }
 
     fn get_cursor_pos(&self) -> Option<(i32, i32)> {
@@ -964,6 +972,7 @@ impl PlatformHost for MacosHost {
     }
 
     fn close_window_by_title(&self, title: &str, treat_as_regex: bool) {
+        self.warn_invalid_window_pattern("CLOSE WINDOW", title, treat_as_regex);
         // Port of MacOSBackend.CloseWindow: activate owner, Cmd+W.
         let Some(w) = find_window(title, treat_as_regex) else {
             return;
@@ -995,6 +1004,7 @@ impl PlatformHost for MacosHost {
     }
 
     fn switch_to_window_by_title(&self, title: &str, treat_as_regex: bool) {
+        self.warn_invalid_window_pattern("SWITCH TO WINDOW", title, treat_as_regex);
         // Port of MacOSBackend.SwitchToWindow.
         if let Some(w) = find_window(title, treat_as_regex) {
             if !w.owner.is_empty() {
@@ -1031,6 +1041,7 @@ impl PlatformHost for MacosHost {
         state: i32,
         rect: Option<Rect>,
     ) {
+        self.warn_invalid_window_pattern("MOVE WINDOW", title, treat_as_regex);
         let Some(w) = find_window(title, treat_as_regex) else {
             return;
         };
@@ -1602,6 +1613,23 @@ fn run_apple_script(script: &str, what: &str) -> Option<String> {
 }
 
 impl MacosHost {
+    /// Queue the warn-once GUI warning for a window-op title
+    /// pattern that is invalid as a regular expression in every
+    /// engine. `find_window` matches nothing for it, so the
+    /// command no-ops; without this the typo'd pattern was
+    /// indistinguishable from "window not open" on this backend.
+    /// The unevaluatable-syntax case is already warned by the
+    /// command layer and is not repeated here.
+    fn warn_invalid_window_pattern(&self, command: &str, title: &str, treat_as_regex: bool) {
+        if let Some((key, msg)) = crate::backends::macos_pure::invalid_window_pattern_warning(
+            command,
+            title,
+            treat_as_regex,
+        ) {
+            self.queue_backend_warning(&key, msg);
+        }
+    }
+
     /// Window-operation script (close/switch/move and their
     /// activate/raise/restore legs). Failures used to be discarded
     /// entirely, so a denied Automation permission or a vanished
@@ -2111,6 +2139,30 @@ mod tests {
         assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
         assert!(warnings[0].contains("could not be posted"), "{warnings:?}");
         assert!(host.take_backend_warnings().is_empty());
+    }
+
+    #[test]
+    fn invalid_window_pattern_queues_warn_once_per_command() {
+        // A pattern invalid in every engine matches nothing, so
+        // CLOSE/SWITCH/MOVE no-op; that used to be silent here.
+        // Now each command queues one warn-once GUI warning and
+        // repeats of the same command+pattern stay deduplicated.
+        let host = MacosHost::new();
+        host.close_window_by_title("([", true);
+        host.close_window_by_title("([", true);
+        host.switch_to_window_by_title("([", true);
+        host.set_window_rect_by_title("([", true, 0, None);
+        // Valid pattern and the non-regex arm stay silent.
+        host.close_window_by_title("zzz-no-such-window-.*", true);
+        host.close_window_by_title("([", false);
+        let warnings = host.take_backend_warnings();
+        assert_eq!(warnings.len(), 3, "warnings: {warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .all(|w| w.contains("not a valid regular expression")),
+            "{warnings:?}"
+        );
     }
 
     #[test]

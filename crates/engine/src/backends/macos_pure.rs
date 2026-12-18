@@ -314,6 +314,57 @@ pub fn tool_failure_message(what: &str, status: Option<(bool, &str)>) -> Option<
     }
 }
 
+/// Warn-once `(key, message)` for a failed mouse-motion post, or
+/// `None` when the event posted. The cursor warp that precedes the
+/// post still lands the cursor, so playback semantics are
+/// unchanged — but hover/drag motion never reaches the target app,
+/// and discarding the result made that degradation silent while
+/// the mouse-button and key arms already warn. Pure so the
+/// decision is testable off macOS; the caller queues it through
+/// the backend-warning queue, whose key dedup keeps a move loop
+/// from spamming one warning per step.
+pub fn mouse_move_post_warning(posted: bool) -> Option<(&'static str, &'static str)> {
+    if posted {
+        None
+    } else {
+        Some((
+            "macos-mouse-move-post-failed",
+            "Mouse move event could not be posted (event creation \
+             failed); hover/drag motion was skipped",
+        ))
+    }
+}
+
+/// Warn-once `(key, message)` for a CLOSE/SWITCH/MOVE WINDOW title
+/// pattern that is invalid as a regular expression in every
+/// engine, or `None` otherwise. Such a pattern can never match, so
+/// the command no-ops — on this backend that used to happen
+/// silently, looking exactly like "window not open" forever. Only
+/// the invalid case: a pattern using syntax no engine here can
+/// evaluate already gets the command layer's warn-once warning, so
+/// warning here too would double-report it. Key and wording match
+/// that command-layer warning so both surfaces dedup and read the
+/// same. Pure so the decision is testable off macOS.
+pub fn invalid_window_pattern_warning(
+    command: &str,
+    pattern: &str,
+    treat_as_regex: bool,
+) -> Option<(String, String)> {
+    if !treat_as_regex {
+        return None;
+    }
+    match crate::dotnet_regex::compile_user_regex(pattern, true) {
+        crate::dotnet_regex::UserRegex::Invalid(e) => Some((
+            format!("unmatchable-window-regex:{command}:{pattern}"),
+            format!(
+                "{command} pattern is not a valid regular expression ({e}); \
+                 treating as no match"
+            ),
+        )),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,6 +658,39 @@ mod tests {
         assert_eq!(
             tool_failure_message("lock workstation", None).as_deref(),
             Some("lock workstation failed: did not finish")
+        );
+    }
+
+    #[test]
+    fn mouse_move_post_failure_warns_once_by_key() {
+        assert_eq!(mouse_move_post_warning(true), None);
+        let (key, msg) = mouse_move_post_warning(false).expect("failure warns");
+        assert_eq!(key, "macos-mouse-move-post-failed");
+        assert!(msg.contains("could not be posted"), "{msg}");
+    }
+
+    #[test]
+    fn invalid_window_pattern_warns_per_command_and_pattern() {
+        // Invalid in every engine: warn, keyed like the command
+        // layer's unmatchable-pattern warning.
+        let (key, msg) =
+            invalid_window_pattern_warning("CLOSE WINDOW", "([", true).expect("invalid warns");
+        assert_eq!(key, "unmatchable-window-regex:CLOSE WINDOW:([");
+        assert!(msg.contains("not a valid regular expression"), "{msg}");
+        assert!(msg.contains("treating as no match"), "{msg}");
+        // A different command is a different warning, not suppressed
+        // by the first.
+        let (key2, _) =
+            invalid_window_pattern_warning("MOVE WINDOW", "([", true).expect("invalid warns");
+        assert_ne!(key, key2);
+        // Valid pattern and the non-regex arm stay silent.
+        assert_eq!(
+            invalid_window_pattern_warning("CLOSE WINDOW", "note.*", true),
+            None
+        );
+        assert_eq!(
+            invalid_window_pattern_warning("CLOSE WINDOW", "([", false),
+            None
         );
     }
 }
