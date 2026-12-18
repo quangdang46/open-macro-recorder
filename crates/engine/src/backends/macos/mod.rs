@@ -1331,6 +1331,10 @@ impl PlatformHost for MacosHost {
 
     /// Port of MacOSBackend.Shutdown: 2 -> restart, 0 -> log out, else shut down.
     fn shutdown_system(&self, code: i32) {
+        self.shutdown_system_stoppable(code, &|| false);
+    }
+
+    fn shutdown_system_stoppable(&self, code: i32, is_stopped: &dyn Fn() -> bool) {
         let event = match code {
             2 => "restart",
             0 => "log out",
@@ -1342,10 +1346,18 @@ impl PlatformHost for MacosHost {
         // machine were going down. Queue the first failure for the
         // GUI, like the window-operation scripts; playback itself
         // continues.
-        if let Some(msg) = run_apple_script(
+        // Stoppable wait: a stop at entry fires nothing, and a
+        // stop during the script wait abandons it without the
+        // failure warning — the request already issued is left
+        // to the OS.
+        if let Some(msg) = run_apple_script_stoppable(
             &format!("tell application \"System Events\" to {event}"),
             "shutdown",
+            is_stopped,
         ) {
+            if is_stopped() {
+                return;
+            }
             self.queue_backend_warning(
                 "macos-shutdown-failed",
                 format!(
@@ -1359,14 +1371,22 @@ impl PlatformHost for MacosHost {
 
     /// `LockWorkStation` -> CGSession -suspend.
     fn lock_workstation(&self) {
+        self.lock_workstation_stoppable(&|| false);
+    }
+
+    fn lock_workstation_stoppable(&self, is_stopped: &dyn Fn() -> bool) {
         // Same stderr-only trap as shutdown above, with a security
         // flavour: the user walks away believing the workstation
         // locked. Queue the first failure for the GUI once.
-        if let Some(msg) = run_tool(
+        if let Some(msg) = run_tool_stoppable(
             "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession",
             &["-suspend"],
             "lock workstation",
+            is_stopped,
         ) {
+            if is_stopped() {
+                return;
+            }
             self.queue_backend_warning(
                 "macos-lock-failed",
                 format!("{msg} — the workstation is NOT locked; playback continues"),
@@ -1387,15 +1407,28 @@ impl PlatformHost for MacosHost {
     /// A failure is a playback error: the following commands must
     /// not run believing the VPN is up.
     fn connect_vpn(&self, name: &str) {
+        self.connect_vpn_stoppable(name, &|| false);
+    }
+
+    fn connect_vpn_stoppable(&self, name: &str, is_stopped: &dyn Fn() -> bool) {
+        // Stoppable waits: a stop at entry dials nothing, and a
+        // stop during the up-to-65 s activation abandons the wait
+        // silently — no playback error for an abort the user
+        // asked for. The activation already issued is left to
+        // settle; killing `scutil` would not retract it.
+        if is_stopped() {
+            return;
+        }
         let deadline = std::time::Instant::now() + Duration::from_secs(65);
         let mut cmd = Command::new("/usr/sbin/scutil");
         cmd.args(crate::backends::macos_connect_vpn_argv(name))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        match output_with_timeout(cmd, Duration::from_secs(65)) {
+        match output_with_timeout_stoppable(cmd, Duration::from_secs(65), is_stopped) {
             Some(out) if out.status.success() => {}
             Some(out) => panic!("scutil exited with {} connecting to {name:?}", out.status),
+            None if is_stopped() => return,
             None => panic!("scutil did not finish connecting to {name:?}"),
         }
         // Poll the status word. `Disconnected` only counts as
@@ -1405,12 +1438,15 @@ impl PlatformHost for MacosHost {
         let started = std::time::Instant::now();
         let mut seen_connecting = false;
         loop {
+            if is_stopped() {
+                return;
+            }
             let mut cmd = Command::new("/usr/sbin/scutil");
             cmd.args(crate::backends::macos_connect_vpn_status_argv(name))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            match output_with_timeout(cmd, Duration::from_secs(5)) {
+            match output_with_timeout_stoppable(cmd, Duration::from_secs(5), is_stopped) {
                 Some(out) if out.status.success() => {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     match crate::backends::macos_scutil_status_word(&stdout) {
@@ -1442,6 +1478,7 @@ impl PlatformHost for MacosHost {
                         }
                     }
                 }
+                None if is_stopped() => return,
                 None => panic!("scutil --nc status did not finish for {name:?}"),
             }
             if std::time::Instant::now() >= deadline {
@@ -1635,12 +1672,24 @@ fn quote(s: &str) -> String {
 /// is piped (and discarded) so a script result cannot leak onto
 /// the app's stdout; stderr is piped for the failure detail.
 fn run_apple_script(script: &str, what: &str) -> Option<String> {
+    run_apple_script_stoppable(script, what, &|| false)
+}
+
+/// [`run_apple_script`] polling the playback stop flag: a stop at
+/// entry spawns nothing, and a stop mid-wait abandons it. Both
+/// read as the `None`-output failure message, so callers passing
+/// a real stop flag must re-check it before warning.
+fn run_apple_script_stoppable(
+    script: &str,
+    what: &str,
+    is_stopped: &dyn Fn() -> bool,
+) -> Option<String> {
     let mut cmd = Command::new("/usr/bin/osascript");
     cmd.arg("-e").arg(script);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    match output_with_timeout(cmd, Duration::from_secs(3)) {
+    match output_with_timeout_stoppable(cmd, Duration::from_secs(3), is_stopped) {
         Some(out) => crate::backends::macos_pure::apple_script_failure_message(
             what,
             Some((out.status.success(), &out.status.to_string())),
@@ -1819,9 +1868,20 @@ fn window_state_script(owner: &str, name: &str, state: i32) -> String {
 /// so the caller can queue it for the GUI: stderr alone is
 /// invisible there.
 fn run_tool(exe: &str, args: &[&str], what: &str) -> Option<String> {
+    run_tool_stoppable(exe, args, what, &|| false)
+}
+
+/// [`run_tool`] polling the playback stop flag — see
+/// [`run_apple_script_stoppable`].
+fn run_tool_stoppable(
+    exe: &str,
+    args: &[&str],
+    what: &str,
+    is_stopped: &dyn Fn() -> bool,
+) -> Option<String> {
     let mut cmd = Command::new(exe);
     cmd.args(args);
-    match output_with_timeout(cmd, Duration::from_secs(5)) {
+    match output_with_timeout_stoppable(cmd, Duration::from_secs(5), is_stopped) {
         Some(out) => crate::backends::macos_pure::tool_failure_message(
             what,
             Some((out.status.success(), &out.status.to_string())),
