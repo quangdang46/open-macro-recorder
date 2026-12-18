@@ -710,6 +710,10 @@ impl PlatformHost for MockHost {
         self.wait_cursor
     }
 
+    fn wait_cursor_supported(&self) -> bool {
+        true
+    }
+
     fn open_url(&self, url: &str) {
         self.record("open_url", format!("({url:?})"));
     }

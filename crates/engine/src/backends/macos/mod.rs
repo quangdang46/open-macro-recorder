@@ -1011,7 +1011,10 @@ impl PlatformHost for MacosHost {
 
     // ---- misc ----
 
-    /// `IsWaitCursor = () => false`.
+    /// `IsWaitCursor = () => false` — macOS has no public API for
+    /// another app's busy cursor, so WAIT FOR CURSOR cannot work
+    /// here; `wait_cursor_supported` stays at its `false` default
+    /// and the command warns once instead of silently no-oping.
     fn is_wait_cursor(&self) -> bool {
         false
     }

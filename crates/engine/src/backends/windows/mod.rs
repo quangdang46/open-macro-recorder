@@ -542,6 +542,10 @@ impl PlatformHost for WindowsHost {
     fn is_wait_cursor(&self) -> bool {
         is_wait_cursor()
     }
+    fn wait_cursor_supported(&self) -> bool {
+        // `GetCursorInfo` + `IDC_WAIT` comparison above.
+        true
+    }
     /// `Process.Start(url)` — `UseShellExecute=true` with NO explicit
     /// verb -> `ShellExecuteW` with `lpVerb = NULL` (the shell's
     /// registered default verb, not the literal `"open"`).

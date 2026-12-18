@@ -807,6 +807,24 @@ impl WaitForCursorCommand {
 
 impl MacroCommand for WaitForCursorCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        if !ctx.playback.is_stopped() && !ctx.host.wait_cursor_supported() {
+            // The host has no wait-cursor query (macOS, Wayland-native,
+            // headless): `is_wait_cursor` reads false forever, so the
+            // loop below would return on its first poll and the macro
+            // would race ahead while the target app is still busy —
+            // a silent no-op indistinguishable from "cursor already
+            // idle". Warn once per process, like WAIT FOR USER on a
+            // host that cannot watch input; the wait itself stays a
+            // no-op rather than hanging on a signal that cannot fire.
+            static WARNED_NO_WAIT_CURSOR: AtomicBool = AtomicBool::new(false);
+            if !WARNED_NO_WAIT_CURSOR.swap(true, Ordering::SeqCst) {
+                crate::err_line!(
+                    "WAIT FOR CURSOR: this host cannot query the wait cursor — \
+                     the command is a no-op here; use WAIT FOR WINDOW or a DELAY instead"
+                );
+            }
+            return None;
+        }
         loop {
             if ctx.playback.is_stopped() {
                 return None;
@@ -869,6 +887,7 @@ mod tests {
         last_process_name: Mutex<String>,
         last_process_regex: AtomicBool,
         wait_cursor_remaining: AtomicUsize,
+        wait_cursor_supported: AtomicBool,
         watch_any_input_calls: AtomicUsize,
         registered: Mutex<Vec<(i32, HotkeyModifiers)>>,
         unregistered: Mutex<Vec<(i32, HotkeyModifiers)>>,
@@ -898,6 +917,7 @@ mod tests {
                 last_process_name: Mutex::new(String::new()),
                 last_process_regex: AtomicBool::new(false),
                 wait_cursor_remaining: AtomicUsize::new(0),
+                wait_cursor_supported: AtomicBool::new(true),
                 watch_any_input_calls: AtomicUsize::new(0),
                 registered: Mutex::new(Vec::new()),
                 unregistered: Mutex::new(Vec::new()),
@@ -972,6 +992,10 @@ mod tests {
             self.wait_cursor_remaining
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
+        }
+
+        fn wait_cursor_supported(&self) -> bool {
+            self.wait_cursor_supported.load(Ordering::SeqCst)
         }
     }
 
@@ -1721,6 +1745,35 @@ mod tests {
         let start2 = Instant::now();
         cmd2.process(&mut f2.ctx());
         assert!(start2.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn wait_for_cursor_unsupported_host_warns_and_does_not_poll() {
+        // A host with no wait-cursor query (macOS, Wayland-native,
+        // headless) reports `is_wait_cursor() == false` forever, so
+        // the command used to no-op silently and the macro raced
+        // ahead while the target app was still busy — indistinguishable
+        // from "cursor already idle". It must warn once and return
+        // without polling the meaningless predicate.
+        let mut f = Fixture::new();
+        f.host.wait_cursor_supported.store(false, Ordering::SeqCst);
+        // Even a predicate that would say "wait" must not be polled:
+        // on a real unsupported host it can never say so, and the
+        // wait must not sit out poll slices on a fake signal.
+        f.host.wait_cursor_remaining.store(3, Ordering::SeqCst);
+        let mut cmd = WaitForCursorCommand::new();
+        let start = Instant::now();
+        assert!(cmd.process(&mut f.ctx()).is_none());
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "unsupported host must return immediately, took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            f.host.wait_cursor_remaining.load(Ordering::SeqCst),
+            3,
+            "unsupported host must not be polled"
+        );
     }
 
     // ---- WAIT FOR USER any-input poll blind spot (reproducing tests) ----
