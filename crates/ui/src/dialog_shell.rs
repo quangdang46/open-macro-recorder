@@ -1172,37 +1172,46 @@ fn open_url_reported(host: &dyn eng::PlatformHost, url: &str) {
 /// TextEdit on macOS, `$VISUAL`/`$EDITOR` then common GUI editors
 /// on other Unix. No `xdg-open` fallback for the same reason.
 fn text_editor_candidates(
-    path: &str,
+    path: &Path,
     visual: Option<&str>,
     editor: Option<&str>,
-) -> Vec<(String, Vec<String>)> {
+) -> Vec<(String, Vec<std::ffi::OsString>)> {
     #[cfg(windows)]
     {
         let _ = (visual, editor);
-        vec![("notepad.exe".into(), vec![path.to_string()])]
+        vec![("notepad.exe".into(), vec![path.as_os_str().to_os_string()])]
     }
     #[cfg(target_os = "macos")]
     {
         let _ = (visual, editor);
         vec![(
             "open".into(),
-            vec!["-a".into(), "TextEdit".into(), path.to_string()],
+            vec![
+                "-a".into(),
+                "TextEdit".into(),
+                path.as_os_str().to_os_string(),
+            ],
         )]
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         // A dash-leading relative path would read as an editor flag.
-        let arg = if path.starts_with('-') {
-            format!("./{path}")
+        // Byte-wise so a non-UTF-8 name passes to the editor verbatim.
+        let arg: std::ffi::OsString = if path.as_os_str().as_encoded_bytes().first() == Some(&b'-')
+        {
+            let mut prefixed = std::ffi::OsString::from("./");
+            prefixed.push(path.as_os_str());
+            prefixed
         } else {
-            path.to_string()
+            path.as_os_str().to_os_string()
         };
-        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        let mut out: Vec<(String, Vec<std::ffi::OsString>)> = Vec::new();
         for env in [visual, editor].into_iter().flatten() {
             // Simple whitespace split (`code --wait`); no shell quoting.
             let mut parts = env.split_whitespace();
             if let Some(program) = parts.next() {
-                let mut args: Vec<String> = parts.map(str::to_string).collect();
+                let mut args: Vec<std::ffi::OsString> =
+                    parts.map(std::ffi::OsString::from).collect();
                 args.push(arg.clone());
                 out.push((program.to_string(), args));
             }
@@ -1226,8 +1235,8 @@ fn text_editor_candidates(
 /// spawns, naming the path — never fail silently, never fall back
 /// to the `.mcr` association (which is this app).
 fn edit_in_text_editor_or_report(
-    path: &str,
-    mut spawn: impl FnMut(&str, &[String]) -> std::io::Result<()>,
+    path: &Path,
+    mut spawn: impl FnMut(&str, &[std::ffi::OsString]) -> std::io::Result<()>,
     report: impl FnOnce(String),
 ) -> bool {
     let visual = std::env::var("VISUAL").ok();
@@ -1241,13 +1250,14 @@ fn edit_in_text_editor_or_report(
         }
     }
     report(format!(
-        "Could not open {path} in a text editor: {}",
+        "Could not open {} in a text editor: {}",
+        path.display(),
         last_err.map_or_else(|| "no editor found".to_string(), |e| e.to_string())
     ));
     false
 }
 
-fn edit_in_text_editor_reported(path: &str) {
+fn edit_in_text_editor_reported(path: &Path) {
     edit_in_text_editor_or_report(
         path,
         |program, args| {
@@ -3128,14 +3138,35 @@ fn open_settings_dialog(ctx: &ShellCtx) {
 /// lives in one place. Port of `shedulerToolStripMenuItem_Click` ->
 /// `ScheduleForm.ShowDialog` -> `SchedulerDialog` OK.
 fn open_schedule_dialog(ctx: &ShellCtx) {
-    let file_path = ctx.state.borrow().file_path().map(str::to_string);
+    // The scheduler store and the generated task command lines are
+    // `String`-typed: scheduling a non-UTF-8 macro path would
+    // record (and later play) a U+FFFD-mangled namesake. Refuse
+    // visibly instead.
+    if ctx
+        .state
+        .borrow()
+        .file_path()
+        .is_some_and(|p| p.to_str().is_none())
+    {
+        message_dialog()
+            .set_title("Error")
+            .set_level(rfd::MessageLevel::Error)
+            .set_description("Cannot schedule a macro whose file name is not valid UTF-8.")
+            .show();
+        return;
+    }
+    let file_path = ctx
+        .state
+        .borrow()
+        .file_path()
+        .and_then(|p| p.to_str().map(str::to_string));
     // `shedulerToolStripMenuItem_Click`: non-admin relaunches elevated as
     // `" <file>" /sched` and exits (`Environment.Exit(0)`) — the elevated
     // instance then opens the scheduler itself. Windows-only in C#.
     #[cfg(windows)]
     if !ctx.state.borrow().is_admin {
         if let Some(f) = &file_path {
-            restart_elevated(ctx, Some(f.as_str()), true);
+            restart_elevated(ctx, Some(Path::new(f)), true);
         }
         return;
     }
@@ -3361,9 +3392,9 @@ fn launch_hotkey_launcher(ctx: &ShellCtx) {
 /// with exe bytes. `ensure_output_differs` also folds `./`/`..`
 /// spellings and symlinked parents. An unsaved document (`None`)
 /// has no source file to protect.
-fn compile_output_rejection(output: &Path, source: Option<&str>) -> Option<String> {
+fn compile_output_rejection(output: &Path, source: Option<&Path>) -> Option<String> {
     let source = source?;
-    app::ensure_output_differs(Path::new(source), output)
+    app::ensure_output_differs(source, output)
         .err()
         .map(|e| format!("{e:#}"))
 }
@@ -4311,7 +4342,7 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
                 if ctx2.state.borrow().dirty() && !confirm_discard_open() {
                     return;
                 }
-                match ctx2.state.borrow_mut().open_recent_file(&path) {
+                match ctx2.state.borrow_mut().open_recent_file(Path::new(&path)) {
                     FileOutcome::Loaded { .. } => post_dialog_after_load(&ctx2),
                     FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                         // Same error surface as the recent-menu open.
@@ -5345,7 +5376,7 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             // rather than silently dropping the pick (or showing a
             // "Cannot load" dialog for a U+FFFD-mangled path).
             if let Some(name) = pick_utf8_path(pick_open_file, report_non_utf8_picked_path) {
-                let outcome = ctx.state.borrow_mut().open_file(&name);
+                let outcome = ctx.state.borrow_mut().open_file(Path::new(&name));
                 match outcome {
                     FileOutcome::Loaded { .. } => post_dialog_after_load(ctx),
                     // A picked file that is missing (typed path in the
@@ -5397,7 +5428,7 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             if let Some(name) = pick_utf8_path(pick_save_file, report_non_utf8_picked_path) {
                 // `SaveAS` tail — rewrites `Text` (drops the license
                 // suffix) before `SaveFile` writes the bytes.
-                match ctx.state.borrow_mut().save_as_file(&name) {
+                match ctx.state.borrow_mut().save_as_file(Path::new(&name)) {
                     Ok(()) => post_dialog(ctx),
                     // Reference `SaveFile` catch -> `MessageBox.Show(ex.Message,
                     // "Error")`; the specified behaviour crashes (no try/catch). Surface
@@ -5419,7 +5450,7 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
                 // recording started while the picker was up, only
                 // the imported rows may join its merge base.
                 let before = document_command_ptrs(&ctx.state);
-                let outcome = ctx.state.borrow_mut().import_file(&name);
+                let outcome = ctx.state.borrow_mut().import_file(Path::new(&name));
                 match outcome {
                     FileOutcome::Loaded { .. } => post_dialog_after_import(ctx, &before),
                     // Same silent-dead-click fix as PickOpenFile: a
@@ -5597,7 +5628,7 @@ fn save_for_close(ctx: &ShellCtx) -> SaveForClose {
     let (named, empty) = {
         let state = ctx.state.borrow();
         (
-            state.file_path().map(str::to_string),
+            state.file_path().map(Path::to_path_buf),
             state.collection().is_empty(),
         )
     };
@@ -5607,7 +5638,7 @@ fn save_for_close(ctx: &ShellCtx) -> SaveForClose {
         // same "Error" dialog the manual save path uses instead of
         // silently losing the write.
         if let Err(e) = ctx.state.borrow_mut().save_file(&path) {
-            openrecorder_engine::err_line!("openrecorder: cannot save {path}: {e}");
+            openrecorder_engine::err_line!("openrecorder: cannot save {}: {e}", path.display());
             message_dialog()
                 .set_level(rfd::MessageLevel::Error)
                 .set_title("Error")
@@ -5625,7 +5656,7 @@ fn save_for_close(ctx: &ShellCtx) -> SaveForClose {
         match pick_utf8_path(pick_save_file, report_non_utf8_picked_path) {
             None => SaveForClose::PickerCancelled,
             Some(name) => {
-                if let Err(e) = ctx.state.borrow_mut().save_as_file(&name) {
+                if let Err(e) = ctx.state.borrow_mut().save_as_file(Path::new(&name)) {
                     openrecorder_engine::err_line!("openrecorder: cannot save {name}: {e}");
                     message_dialog()
                         .set_level(rfd::MessageLevel::Error)
@@ -5777,7 +5808,7 @@ pub fn close_app(ctx: &ShellCtx, window: &slint::Window, autoclose: bool) -> boo
     if !confirm_app_close(ctx) {
         return false;
     }
-    if app::cli::env_args_lossy().count() == 1 || !autoclose {
+    if std::env::args_os().count() == 1 || !autoclose {
         // `is_maximized()` is unreliable on borderless NSWindows — OR it
         // with the Slint-side `window-maximized` flag. `ctx.window` is
         // the `MainWindow` weak and `close_app` only ever persists the
@@ -6074,7 +6105,7 @@ fn finish_handoff(ctx: &ShellCtx, elevated: bool, success: bool) {
 /// helper reports the auth verdict (see [`spawn_handoff`]). The
 /// elevated instance gets `/restart-admin` so it waits for this
 /// instance's single-instance lock instead of forwarding to it.
-fn restart_elevated(ctx: &ShellCtx, file: Option<&str>, sched: bool) {
+fn restart_elevated(ctx: &ShellCtx, file: Option<&Path>, sched: bool) {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -6097,7 +6128,7 @@ fn restart_elevated(ctx: &ShellCtx, file: Option<&str>, sched: bool) {
             let ps_quote = |s: &str| s.replace('\'', "''");
             let exe = ps_quote(&exe.display().to_string());
             let mut arguments = match file {
-                Some(f) => format!(" \"{f}\""),
+                Some(f) => format!(" \"{}\"", f.display()),
                 None => String::new(),
             };
             if sched {
@@ -6133,7 +6164,7 @@ fn restart_elevated(ctx: &ShellCtx, file: Option<&str>, sched: bool) {
             let mut inner = format!("nohup {}", sh_quote(&exe.display().to_string()));
             if let Some(f) = file {
                 inner.push(' ');
-                inner.push_str(&sh_quote(f));
+                inner.push_str(&sh_quote(&f.to_string_lossy()));
             }
             if sched {
                 inner.push_str(" /sched");
@@ -6204,8 +6235,8 @@ fn restart_as_admin(ctx: &ShellCtx) {
         .state
         .borrow()
         .file_path()
-        .filter(|p| *p != "Untitled")
-        .map(str::to_string);
+        .filter(|p| *p != Path::new("Untitled"))
+        .map(Path::to_path_buf);
     restart_elevated(ctx, file.as_deref(), false);
 }
 
@@ -6782,7 +6813,8 @@ mod tests {
     /// in order, and report (naming the path) only if none spawns.
     #[test]
     fn edit_in_notepad_spawns_text_editor_not_association() {
-        let candidates = text_editor_candidates("/tmp/macro.mcr", Some("code --wait"), None);
+        let candidates =
+            text_editor_candidates(Path::new("/tmp/macro.mcr"), Some("code --wait"), None);
         assert!(!candidates.is_empty());
         for (program, args) in &candidates {
             assert_ne!(program, "xdg-open", "association points at this app");
@@ -6798,11 +6830,7 @@ mod tests {
             candidates[0],
             (
                 "open".to_string(),
-                vec![
-                    "-a".to_string(),
-                    "TextEdit".to_string(),
-                    "/tmp/macro.mcr".to_string()
-                ]
+                vec!["-a".into(), "TextEdit".into(), "/tmp/macro.mcr".into()]
             )
         );
         #[cfg(not(any(windows, target_os = "macos")))]
@@ -6810,7 +6838,7 @@ mod tests {
             candidates[0],
             (
                 "code".to_string(),
-                vec!["--wait".to_string(), "/tmp/macro.mcr".to_string()]
+                vec!["--wait".into(), "/tmp/macro.mcr".into()]
             ),
             "$VISUAL wins and splits on whitespace"
         );
@@ -6822,7 +6850,7 @@ mod tests {
         let mut attempts = 0;
         let mut reported = Vec::new();
         assert!(edit_in_text_editor_or_report(
-            "/tmp/macro.mcr",
+            Path::new("/tmp/macro.mcr"),
             |_, _| {
                 attempts += 1;
                 if fail_first && attempts == 1 {
@@ -6839,7 +6867,7 @@ mod tests {
         // Nothing spawns: one report naming the path.
         let mut reported = Vec::new();
         assert!(!edit_in_text_editor_or_report(
-            "/tmp/macro.mcr",
+            Path::new("/tmp/macro.mcr"),
             |_, _| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
             |msg| reported.push(msg),
         ));
@@ -7091,7 +7119,7 @@ mod tests {
     /// document with no source path) compiles as before.
     #[test]
     fn compile_dialog_rejects_output_naming_open_macro() {
-        let source = Some("/tmp/macros/foo.mcr");
+        let source = Some(Path::new("/tmp/macros/foo.mcr"));
         assert!(compile_output_rejection(Path::new("/tmp/macros/foo.mcr"), source).is_some());
         assert!(
             compile_output_rejection(Path::new("/tmp/macros/./foo.mcr"), source).is_some()

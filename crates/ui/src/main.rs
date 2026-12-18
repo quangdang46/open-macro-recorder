@@ -458,11 +458,14 @@ fn main_inner() -> ExitCode {
     // a headless `--play` from cron/systemd (no DISPLAY) died in font
     // registration before ever reaching the playback branch, and the
     // panic net in `main` masked it as exit 0.
-    let cli = app::cli::parse_cli_args(app::cli::env_args_lossy().skip(1));
+    // `args_os`, not the lossy variant: the `--play` file and the
+    // GUI `.mcr` argument may be non-UTF-8 (legal on Unix) and
+    // must open byte-for-byte.
+    let cli = app::cli::parse_cli_args(std::env::args_os().skip(1));
 
     // `--help`/`--version` first arg: print and exit instead of
     // launching the GUI (headless that panicked and exited 0).
-    match app::cli::info_flag(cli.raw.first().map(String::as_str)) {
+    match app::cli::info_flag(cli.raw.first().map(std::ffi::OsString::as_os_str)) {
         Some(app::cli::InfoFlag::Help) => {
             openrecorder_engine::out_line!(
                 "usage: openrecorder [file.mcr] [/a] [/c] [/sched]\n       \
@@ -506,7 +509,11 @@ fn main_inner() -> ExitCode {
         if arg.is_empty() {
             openrecorder_engine::err_line!("openrecorder: empty argument");
         } else {
-            openrecorder_engine::err_line!("openrecorder: unknown argument `{arg}`");
+            // Diagnostic only: lossy rendering is fine here.
+            openrecorder_engine::err_line!(
+                "openrecorder: unknown argument `{}`",
+                arg.to_string_lossy()
+            );
         }
         openrecorder_engine::err_line!(
             "usage: openrecorder [file.mcr] [/a] [/c] [/sched]\n       \
@@ -528,11 +535,17 @@ fn main_inner() -> ExitCode {
     if let Some(path) = &cli.headless_play {
         // `Environment.GetCommandLineArgs` strips ONE surrounding
         // quote pair per arg — mirror that, not `trim_matches` (which
-        // would eat literal quote chars inside the name).
-        let path = path
-            .strip_prefix('"')
-            .and_then(|p| p.strip_suffix('"'))
-            .unwrap_or(path);
+        // would eat literal quote chars inside the name). Byte-wise
+        // so a non-UTF-8 path stays verbatim.
+        let bytes = path.as_encoded_bytes();
+        let path: &std::ffi::OsStr =
+            if bytes.len() >= 2 && bytes.first() == Some(&b'"') && bytes.last() == Some(&b'"') {
+                // SAFETY: stripping ASCII bytes at both ends of a
+                // validly encoded OsStr keeps it validly encoded.
+                unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&bytes[1..bytes.len() - 1]) }
+            } else {
+                path
+            };
         return ExitCode::from(app::cli::play_file_headless_with_before_playback(
             Path::new(path),
             request_macos_permissions,
@@ -745,7 +758,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let _ = eng::trial_days_left(ui::dialogs_misc::TRIAL_LENGTH_DAYS);
     }
     if let Some(file) = &launch.file {
-        match state.open_file_startup(file) {
+        match state.open_file_startup(Path::new(file)) {
             // `LoadFile` returns silently on a missing file.
             FileOutcome::Loaded { .. } | FileOutcome::NotFound => {}
             FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
@@ -777,7 +790,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // `PlaybackForm.StopPlayback`: `Settings.AutoCloseShellOpen &&
     // Environment.GetCommandLineArgs().Length > 1` — `Length > 1` counts
     // argv[0], so any user argument (`/sched`, `/c`, `/a`, a file) arms it.
-    recorder.set_launched_with_args(app::cli::env_args_lossy().count() > 1);
+    recorder.set_launched_with_args(std::env::args_os().count() > 1);
     // C# cut/copy/paste go through the OS clipboard (`Clipboard.Clear` /
     // `ClipboardHelper.SetClipboardValue` / `Clipboard.GetText`).
     state
@@ -2192,7 +2205,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         }
                     }
                     if reload {
-                        let current = ctx.state.borrow().file_path().map(str::to_string);
+                        let current = ctx.state.borrow().file_path().map(Path::to_path_buf);
                         if let Some(path) = current {
                             // `LoadFile` -> `ReadCommandsFromFile` throws
                             // out of the FSW handler into the unhandled-
@@ -2207,11 +2220,12 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                                 }
                                 FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                                     openrecorder_engine::err_line!(
-                                        "openrecorder: cannot reload {path}: {e}"
+                                        "openrecorder: cannot reload {}: {e}",
+                                        path.display()
                                     );
                                     dialog_shell::message_dialog()
                                         .set_level(rfd::MessageLevel::Error)
-                                        .set_description(format!("Cannot load {path}:\n{e}"))
+                                        .set_description(format!("Cannot load {}:\n{e}", path.display()))
                                         .show();
                                 }
                                 FileOutcome::NotFound => {}
@@ -3034,10 +3048,13 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
                 // path; surface it like every other open path instead of
                 // dropping it silently.
                 FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
-                    openrecorder_engine::err_line!("openrecorder: cannot load {path}: {e}");
+                    openrecorder_engine::err_line!(
+                        "openrecorder: cannot load {}: {e}",
+                        path.display()
+                    );
                     dialog_shell::message_dialog()
                         .set_level(rfd::MessageLevel::Error)
-                        .set_description(format!("Cannot load {path}:\n{e}"))
+                        .set_description(format!("Cannot load {}:\n{e}", path.display()))
                         .show();
                 }
                 FileOutcome::NotFound => {}
@@ -3088,8 +3105,9 @@ fn handle_file_drop(
         }
         return;
     };
-    // `plan_main_drop` already rejected non-UTF-8 names.
-    let path = path.to_str().unwrap_or_default().to_string();
+    // `plan_main_drop` already rejected non-UTF-8 names, so the
+    // display rendering below is exact.
+    let path_display = path.display().to_string();
     let proceed = !ctx.state.borrow().dirty() || dialog_shell::confirm_discard_open();
     if !proceed {
         // The user kept their unsaved document; the other paths in
@@ -3108,8 +3126,8 @@ fn handle_file_drop(
             }
         }
         FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
-            openrecorder_engine::err_line!("openrecorder: cannot load {path}: {e}");
-            let mut text = format!("Cannot load {path}:\n{e}");
+            openrecorder_engine::err_line!("openrecorder: cannot load {path_display}: {e}");
+            let mut text = format!("Cannot load {path_display}:\n{e}");
             if !plan.notices.is_empty() {
                 text.push('\n');
                 text.push_str(&ui::file_drop::notices_text(&plan.notices));
@@ -3122,7 +3140,7 @@ fn handle_file_drop(
         // Deleted between the drop and the tick drain — say so
         // instead of the silent `LoadFile` no-op.
         FileOutcome::NotFound => {
-            let mut text = format!("{path} could not be found and was not opened.");
+            let mut text = format!("{path_display} could not be found and was not opened.");
             if !plan.notices.is_empty() {
                 text.push('\n');
                 text.push_str(&ui::file_drop::notices_text(&plan.notices));

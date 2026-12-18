@@ -480,13 +480,23 @@ impl Drop for SingleInstanceGuard {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShowMeRequest {
     /// `.mcr` path to open, or `None`/empty for a plain "bring to front".
-    pub path: Option<String>,
+    pub path: Option<PathBuf>,
     /// `/a` or AutoPlayShellOpen — start playback immediately.
     pub autoplay: bool,
     /// `/c` or AutoCloseShellOpen — close after playback finishes.
     pub autoclose: bool,
     /// `/sched` — open the scheduler dialog.
     pub scheduler: bool,
+}
+
+/// Rebuild a path from its `as_encoded_bytes` form (the wire
+/// carries exactly those bytes, so a non-UTF-8 Unix name survives
+/// the forward byte-for-byte).
+fn path_buf_from_encoded_bytes(bytes: &[u8]) -> PathBuf {
+    // SAFETY: the bytes came from `OsStr::as_encoded_bytes` on the
+    // sending side (same machine, same encoding), so they are
+    // validly encoded by construction.
+    PathBuf::from(unsafe { std::ffi::OsString::from_encoded_bytes_unchecked(bytes.to_vec()) })
 }
 
 impl ShowMeRequest {
@@ -496,9 +506,8 @@ impl ShowMeRequest {
     ///   first line, comma-separated flag tokens on the second. This is
     ///   what every pre-v2 peer speaks, so it is kept whenever the path
     ///   cannot corrupt it.
-    /// - **v2** (only when `path` contains `'\n'` or `'\r'`, which the
-    ///   legacy layout cannot represent — `str::lines` would split the
-    ///   path or strip a trailing `\r`):
+    /// - **v2** (when `path` contains `'\n'`/`'\r'` or is not valid
+    ///   UTF-8, which the legacy layout cannot represent verbatim):
     ///   `"openrecorder-instance-v2\n" flags "\n" path_len "\n" path_bytes` where `path_len`
     ///   is the decimal UTF-8 byte length of `path` and `path_bytes` is
     ///   the exact tail of the message. The path is last so it needs no
@@ -517,7 +526,8 @@ impl ShowMeRequest {
     /// layout: `send_request` requires the greeting first and
     /// pre-greeting servers never send one.
     fn encode(&self) -> Vec<u8> {
-        let path = self.path.as_deref().unwrap_or("");
+        let path: &Path = self.path.as_deref().unwrap_or(Path::new(""));
+        let path_bytes = path.as_os_str().as_encoded_bytes();
         let mut flags = Vec::new();
         if self.autoplay {
             flags.push("autoplay");
@@ -529,24 +539,33 @@ impl ShowMeRequest {
             flags.push("scheduler");
         }
         let flags = flags.join(",");
-        if path.contains(['\n', '\r']) {
-            let mut out = Vec::with_capacity(3 + flags.len() + 1 + 20 + 1 + path.len());
+        // v2 whenever the legacy line layout cannot carry the path
+        // verbatim: embedded newline/CR, or non-UTF-8 bytes (legal
+        // on Unix) that a lossy decode would mangle with U+FFFD
+        // into a different file name.
+        if path_bytes.contains(&b'\n') || path_bytes.contains(&b'\r') || path.to_str().is_none() {
+            let mut out = Vec::with_capacity(3 + flags.len() + 1 + 20 + 1 + path_bytes.len());
             out.extend_from_slice(b"openrecorder-instance-v2\n");
             out.extend_from_slice(flags.as_bytes());
             out.push(b'\n');
-            out.extend_from_slice(path.len().to_string().as_bytes());
+            out.extend_from_slice(path_bytes.len().to_string().as_bytes());
             out.push(b'\n');
-            out.extend_from_slice(path.as_bytes());
+            out.extend_from_slice(path_bytes);
             out
         } else {
-            format!("{path}\n{flags}\n").into_bytes()
+            let mut out = Vec::with_capacity(path_bytes.len() + 1 + flags.len() + 1);
+            out.extend_from_slice(path_bytes);
+            out.push(b'\n');
+            out.extend_from_slice(flags.as_bytes());
+            out.push(b'\n');
+            out
         }
     }
 
     /// Decode either wire layout. Operates on raw bytes: the v2
     /// `path_len` counts bytes, so a `from_utf8_lossy` pass BEFORE
     /// parsing could shift offsets when the payload holds invalid
-    /// UTF-8. Only the extracted path is lossy-decoded.
+    /// UTF-8. The extracted path bytes are kept verbatim.
     fn decode(buf: &[u8]) -> Self {
         if buf.starts_with(b"openrecorder-instance-v2\n") {
             // A v2-marked buffer that fails strict decode is treated as
@@ -554,21 +573,24 @@ impl ShowMeRequest {
             // header line would surface as a bogus `.mcr` path.
             return Self::decode_v2(buf).unwrap_or_default();
         }
-        let text = String::from_utf8_lossy(buf);
-        let mut lines = text.lines();
-        // C# splits the request on '\n' and takes the path verbatim —
-        // no whitespace trimming; only an empty first line means "no path".
-        let path = lines.next().unwrap_or("");
-        let flags = lines.next().unwrap_or("");
+        // Byte-wise, like v2: a legacy peer's path line is taken
+        // verbatim (an old build only ever sent UTF-8, but nothing
+        // here needs to lossy-decode it either).
+        let mut lines = buf.split(|b| *b == b'\n');
+        let path = lines.next().unwrap_or(b"");
+        // `str::lines` stripped a trailing `\r` (CRLF peers).
+        let path = path.strip_suffix(b"\r").unwrap_or(path);
+        let flags = lines.next().unwrap_or(b"");
+        let flags = flags.strip_suffix(b"\r").unwrap_or(flags);
         ShowMeRequest {
             path: if path.is_empty() {
                 None
             } else {
-                Some(path.to_string())
+                Some(path_buf_from_encoded_bytes(path))
             },
-            autoplay: flags.split(',').any(|f| f == "autoplay"),
-            autoclose: flags.split(',').any(|f| f == "autoclose"),
-            scheduler: flags.split(',').any(|f| f == "scheduler"),
+            autoplay: flags.split(|b| *b == b',').any(|f| f == b"autoplay"),
+            autoclose: flags.split(|b| *b == b',').any(|f| f == b"autoclose"),
+            scheduler: flags.split(|b| *b == b',').any(|f| f == b"scheduler"),
         }
     }
 
@@ -595,7 +617,7 @@ impl ShowMeRequest {
             path: if path_bytes.is_empty() {
                 None
             } else {
-                Some(String::from_utf8_lossy(path_bytes).into_owned())
+                Some(path_buf_from_encoded_bytes(path_bytes))
             },
             autoplay: flags.split(|b| *b == b',').any(|f| f == b"autoplay"),
             autoclose: flags.split(|b| *b == b',').any(|f| f == b"autoclose"),
@@ -1327,7 +1349,12 @@ mod win32 {
             // is that raw arg (or absent -> `""`), except a relative
             // spelling arrives absolutized against the forwarding
             // process's cwd so the receiver opens the same file.
-            write_last_open_file(request.path.as_deref().unwrap_or(""));
+            write_last_open_file(
+                &request
+                    .path
+                    .as_deref()
+                    .map_or_else(String::new, |p| p.to_string_lossy().into_owned()),
+            );
         }
         let name = match kind {
             InstanceKind::Recorder => "WM_SHOWME",
@@ -1365,7 +1392,7 @@ mod win32 {
         fn make_request(&self) -> ShowMeRequest {
             match self.kind {
                 InstanceKind::Recorder => ShowMeRequest {
-                    path: read_last_open_file(),
+                    path: read_last_open_file().map(std::path::PathBuf::from),
                     ..ShowMeRequest::default()
                 },
                 InstanceKind::Launcher => ShowMeRequest::default(),
@@ -1782,7 +1809,7 @@ mod tests {
         .unwrap();
 
         let got = rx.recv_timeout(StdDuration::from_secs(2)).unwrap();
-        assert_eq!(got.path.as_deref(), Some("/tmp/macro.mcr"));
+        assert_eq!(got.path.as_deref(), Some(Path::new("/tmp/macro.mcr")));
         assert!(got.autoplay);
         assert!(!got.autoclose);
         assert!(got.scheduler);
@@ -1854,11 +1881,31 @@ mod tests {
         assert!(weird.encode().starts_with(b"openrecorder-instance-v2\n"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn show_me_non_utf8_path_roundtrips_verbatim() {
+        use std::os::unix::ffi::OsStringExt;
+        let path = PathBuf::from(std::ffi::OsString::from_vec(
+            b"/tmp/bad-\xff-name.mcr".to_vec(),
+        ));
+        let req = ShowMeRequest {
+            path: Some(path.clone()),
+            autoplay: true,
+            ..ShowMeRequest::default()
+        };
+        let decoded = ShowMeRequest::decode(&req.encode());
+        assert_eq!(decoded.path, Some(path));
+        assert!(decoded.autoplay);
+    }
+
     #[test]
     fn decode_accepts_legacy_layout() {
         // What a pre-v2 client still sends: `path\nflags\n`.
         let decoded = ShowMeRequest::decode(b"C:\\macros\\x.mcr\nautoplay,scheduler\n");
-        assert_eq!(decoded.path.as_deref(), Some("C:\\macros\\x.mcr"));
+        assert_eq!(
+            decoded.path.as_deref(),
+            Some(Path::new("C:\\macros\\x.mcr"))
+        );
         assert!(decoded.autoplay && decoded.scheduler && !decoded.autoclose);
     }
 
@@ -1895,7 +1942,7 @@ mod tests {
             )
             .unwrap();
             let got = rx.recv_timeout(StdDuration::from_secs(2)).unwrap();
-            assert_eq!(got.path.as_deref(), Some(path));
+            assert_eq!(got.path.as_deref(), Some(Path::new(path)));
             assert!(got.autoclose && !got.autoplay && !got.scheduler);
             server.shutdown();
         }
@@ -1961,14 +2008,17 @@ mod tests {
             Err(_) => return, // legacy port busy — a real instance owns it
         };
         let req = ShowMeRequest {
-            path: Some("C:\\legacy\\fallback.mcr".to_string()),
+            path: Some(PathBuf::from("C:\\legacy\\fallback.mcr")),
             autoplay: false,
             autoclose: false,
             scheduler: false,
         };
         forward_to_instance(InstanceKind::Recorder, &req).unwrap();
         let got = rx.recv_timeout(StdDuration::from_secs(2)).unwrap();
-        assert_eq!(got.path.as_deref(), Some("C:\\legacy\\fallback.mcr"));
+        assert_eq!(
+            got.path.as_deref(),
+            Some(Path::new("C:\\legacy\\fallback.mcr"))
+        );
         server.shutdown();
     }
 
@@ -2129,7 +2179,7 @@ mod tests {
             listener.local_addr().unwrap()
         }; // listener dropped — nothing listens on `addr` now.
         let oversized = ShowMeRequest {
-            path: Some("x".repeat((MAX_REQUEST_BYTES + 1) as usize)),
+            path: Some(PathBuf::from("x".repeat((MAX_REQUEST_BYTES + 1) as usize))),
             ..ShowMeRequest::default()
         };
         let err = send_request(addr, &oversized).unwrap_err();
@@ -2175,7 +2225,7 @@ mod tests {
         let received = rx.recv_timeout(StdDuration::from_secs(10)).unwrap();
         assert_eq!(
             ShowMeRequest::decode(&received).path.as_deref(),
-            Some("/tmp/dribble.mcr")
+            Some(Path::new("/tmp/dribble.mcr"))
         );
         server.join().unwrap();
     }
@@ -2227,7 +2277,10 @@ mod tests {
         );
 
         let got = rx.recv_timeout(StdDuration::from_secs(2)).unwrap();
-        assert_eq!(got.path.as_deref(), Some("/tmp/behind-stalled.mcr"));
+        assert_eq!(
+            got.path.as_deref(),
+            Some(Path::new("/tmp/behind-stalled.mcr"))
+        );
 
         drop(stalled);
         server.shutdown();
@@ -2353,13 +2406,16 @@ mod tests {
             .unwrap()
         });
         let req = ShowMeRequest {
-            path: Some("/tmp/startup-race.mcr".to_string()),
+            path: Some(PathBuf::from("/tmp/startup-race.mcr")),
             ..ShowMeRequest::default()
         };
         forward_to_instance(InstanceKind::Launcher, &req)
             .expect("forward must survive the first instance still starting");
         let got = rx.recv_timeout(StdDuration::from_secs(2)).unwrap();
-        assert_eq!(got.path.as_deref(), Some("/tmp/startup-race.mcr"));
+        assert_eq!(
+            got.path.as_deref(),
+            Some(Path::new("/tmp/startup-race.mcr"))
+        );
         binder.join().unwrap().shutdown();
     }
 

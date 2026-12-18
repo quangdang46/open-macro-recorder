@@ -36,6 +36,7 @@
 //! - `AddRecent`'s MoveToTop SWAPS slots 0 and idx (settings_store port).
 
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use openrecorder_engine::clipboard;
@@ -976,7 +977,7 @@ pub enum MenuOutcome {
     /// `Process.Start(url)` — help.contents / help.online-support.
     OpenUrl(String),
     /// `Process.Start(file)` — edit.in-notepad (path included).
-    OpenExternal(String),
+    OpenExternal(PathBuf),
     /// `tools.restart-admin` — relaunch elevated (app concern).
     RestartAsAdmin,
     /// `tools.bind-hotkeys` — `ShowHotkeyBind`: launch the sibling
@@ -1065,7 +1066,12 @@ pub struct AppState {
         Option<SharedCommand>,
     )>,
     undo: UndoEngine,
-    file_path: Option<String>,
+    /// Current document path, byte-exact: a non-UTF-8 name from
+    /// argv (legal on Unix) must save back to the same file, not
+    /// to a U+FFFD-mangled namesake. Display surfaces lossy-render
+    /// it; Recent/scheduler stores are `String`-typed and skip /
+    /// refuse non-UTF-8 instead of recording a wrong path.
+    file_path: Option<PathBuf>,
     /// Whether the window title was explicitly set — C# starts at the
     /// designer text `"Macro Recorder"` and only `NewFile`/`LoadFile`/
     /// `SaveAs` rewrite it to `"OpenMacroRecorder - …"`.
@@ -1412,7 +1418,7 @@ impl AppState {
         &mut self.settings
     }
 
-    pub fn file_path(&self) -> Option<&str> {
+    pub fn file_path(&self) -> Option<&Path> {
         self.file_path.as_deref()
     }
 
@@ -1745,7 +1751,11 @@ impl AppState {
             is_admin: self.is_admin,
             is_licensed: self.is_licensed,
             recent_files: self.recent_files.clone(),
-            file_path: self.file_path.clone().unwrap_or_default(),
+            file_path: self
+                .file_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             title_set: self.title_set,
             title_license_suffix: self.title_license_suffix,
             title_suffix: self.license_title_suffix.clone(),
@@ -3834,7 +3844,7 @@ impl AppState {
     /// resolved against the CWD like the specified `CurrentDirectory` quirk
     /// (Unix absolute paths are exempt — they contain no `:` either but
     /// are already absolute).
-    pub fn open_file(&mut self, path: &str) -> FileOutcome {
+    pub fn open_file(&mut self, path: &Path) -> FileOutcome {
         // NO modality guard — `LoadFile` has none in the specified. `WM_SHOWME`
         // is dispatched inside whatever nested message loop is active,
         // including a command edit/insert form's `ShowDialog`
@@ -3871,7 +3881,7 @@ impl AppState {
     /// `ImportMacro`/`LoadFile(path, insert: true)` — inserts after the
     /// first selected row, or at index 0 with no selection (C# quirk:
     /// NOT the end). Logs `AddCommands`, marks dirty.
-    pub fn import_file(&mut self, path: &str) -> FileOutcome {
+    pub fn import_file(&mut self, path: &Path) -> FileOutcome {
         // Same modal guard as `insert_command` — a pending edit/insert
         // dialog must not see its rows shift under it.
         if self.pending_dialog_blocks() {
@@ -3884,13 +3894,13 @@ impl AppState {
     /// license check's `Text += _titleSuffix`, so
     /// this title KEEPS the license suffix. Every later `NewFile`/
     /// `LoadFile`/`SaveAs` drops it permanently.
-    pub fn open_file_startup(&mut self, path: &str) -> FileOutcome {
+    pub fn open_file_startup(&mut self, path: &Path) -> FileOutcome {
         let outcome = self.open_file(path);
         self.title_license_suffix = true;
         outcome
     }
 
-    fn load_file(&mut self, path: &str, insert: bool) -> FileOutcome {
+    fn load_file(&mut self, path: &Path, insert: bool) -> FileOutcome {
         let resolved = resolve_path(path);
         // `File.Exists` returns false on ANY error — missing file,
         // EACCES, ENAMETOOLONG, ELOOP, AND directories — so the open is
@@ -3904,7 +3914,7 @@ impl AppState {
             Ok(_) => {}
             Err(_) => return FileOutcome::NotFound,
         }
-        let text = match mcr::read_text_csharp(&resolved) {
+        let text = match mcr::read_text_csharp_path(&resolved) {
             Ok(text) => text,
             Err(e) => {
                 // `AddRecent` runs before the read attempt — an IO
@@ -3948,7 +3958,7 @@ impl AppState {
             // holds exactly what was just read; if it changed again
             // during the load, the queued prompt must still fire.
             if let Some(w) = &self.file_watch {
-                if w.watched_path() == crate::file_watch::canon(std::path::Path::new(&resolved)) {
+                if w.watched_path() == crate::file_watch::canon(&resolved) {
                     // Raw snapshot that still decodes to exactly what
                     // was loaded: queued prompts are stale, and a
                     // late duplicate event for this same change must
@@ -3961,7 +3971,7 @@ impl AppState {
                     {
                         if mcr::decode_csharp_bytes(&raw) == text {
                             w.clear_pending();
-                            w.note_known_content(std::path::Path::new(&resolved), &raw);
+                            w.note_known_content(&resolved, &raw);
                         }
                     }
                 }
@@ -4051,7 +4061,7 @@ impl AppState {
     /// suffix the last `Text` rewrite left (the startup `_titleSuffix`
     /// survives). Only `SaveAS`/`NewFile`/`LoadFile` rewrite `Text`;
     /// see [`AppState::save_as_file`] for the SaveAs tail.
-    pub fn save_file(&mut self, path: &str) -> io::Result<()> {
+    pub fn save_file(&mut self, path: &Path) -> io::Result<()> {
         // `StreamWriter.WriteLine` emits `Environment.NewLine` — CRLF
         // on Windows, LF on macOS/Linux — as the per-command TERMINATOR
         // only: a `'\n'` embedded inside a `to_line()` payload (raw
@@ -4073,7 +4083,7 @@ impl AppState {
         // the watcher first so its suppression covers this write.
         self.sync_file_watch(path);
         if let Some(w) = &self.file_watch {
-            w.begin_self_write(std::path::Path::new(path), text.as_bytes());
+            w.begin_self_write(path, text.as_bytes());
         }
         // Atomic tmp+rename (symlink/permission-preserving) instead of
         // the truncating `fs::write`: a crash or full disk mid-save
@@ -4081,7 +4091,7 @@ impl AppState {
         // watcher suppression above is content-keyed, so the rename
         // echo is dropped the same way.
         let written =
-            openrecorder_engine::write_file_atomic(std::path::Path::new(path), text.as_bytes());
+            openrecorder_engine::write_file_atomic(path, text.as_bytes());
         if let Some(w) = &self.file_watch {
             w.end_self_write();
         }
@@ -4093,7 +4103,7 @@ impl AppState {
         // Only while the file still holds exactly what was written;
         // a change landing after the write must still prompt.
         if let Some(w) = &self.file_watch {
-            if w.watched_path() == crate::file_watch::canon(std::path::Path::new(path))
+            if w.watched_path() == crate::file_watch::canon(path)
                 && std::fs::read(path)
                     .map(|cur| cur == text.as_bytes())
                     .unwrap_or(false)
@@ -4114,7 +4124,7 @@ impl AppState {
     /// startup `_titleSuffix` — BEFORE calling `SaveFile`. C# sets the
     /// title even when the subsequent write fails, so the flag clears
     /// up front here too.
-    pub fn save_as_file(&mut self, path: &str) -> io::Result<()> {
+    pub fn save_as_file(&mut self, path: &Path) -> io::Result<()> {
         // The native picker returns an absolute `FileName`, but the
         // typed-path fallback passes whatever was typed — absolutize
         // like `open_file`'s `resolve_path` so `_strCurrentFile` (and
@@ -4129,7 +4139,7 @@ impl AppState {
 
     /// `InitFileSystemWatcher` — (re)arm on `path`; a watcher already on
     /// the same file is kept. No-op for paths with no watchable parent.
-    fn sync_file_watch(&mut self, path: &str) {
+    fn sync_file_watch(&mut self, path: &Path) {
         // Resolve like `FileWatch::canon` — canonicalize, else
         // canonicalize the PARENT and re-append the name. `absolute()`
         // alone does NOT resolve symlinks, so for a not-yet-existing
@@ -4138,7 +4148,7 @@ impl AppState {
         // `save_file` attempt while the file stayed missing.
         let abs = std::fs::canonicalize(path)
             .or_else(|_| std::path::absolute(path).map(|p| crate::file_watch::canon(&p)))
-            .unwrap_or_else(|_| std::path::PathBuf::from(path));
+            .unwrap_or_else(|_| path.to_path_buf());
         let current = self
             .file_watch
             .as_ref()
@@ -4229,7 +4239,13 @@ impl AppState {
     /// `settings_store::add_recent_file`, persisted when `AppState::load`
     /// was used. A failed write is logged (w9-exceptions F2), not
     /// swallowed: `RecentFiles.SaveToRegistry` throws.
-    fn record_recent(&mut self, path: &str) {
+    fn record_recent(&mut self, path: &Path) {
+        // Recent entries persist as JSON strings: a non-UTF-8 path
+        // cannot round-trip, and recording its lossy rendering
+        // would make Recent open a different file. Skip it.
+        let Some(path) = path.to_str() else {
+            return;
+        };
         settings_store::add_recent_file(&mut self.recent_files, path);
         if self.persist_recent {
             if let Err(e) = settings_store::save_recent_files(&self.recent_files) {
@@ -4247,7 +4263,7 @@ impl AppState {
     /// prunes — a directory or permission error keeps the entry (the
     /// file may come back, e.g. an unmounted drive). Deliberate
     /// divergence from the specified silent `File.Exists` no-op.
-    pub fn open_recent_file(&mut self, path: &str) -> FileOutcome {
+    pub fn open_recent_file(&mut self, path: &Path) -> FileOutcome {
         let outcome = self.open_file(path);
         if matches!(outcome, FileOutcome::NotFound)
             && matches!(
@@ -4255,7 +4271,7 @@ impl AppState {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound
             )
         {
-            self.recent_files.retain(|f| f != path);
+            self.recent_files.retain(|f| Path::new(f) != path);
             if self.persist_recent {
                 if let Err(e) = settings_store::save_recent_files(&self.recent_files) {
                     openrecorder_engine::err_line!(
@@ -4907,7 +4923,7 @@ impl AppState {
         }
         // `file.open-recent:<path>` carries its payload in the id.
         if let Some(path) = action.strip_prefix("file.open-recent:") {
-            return match self.open_recent_file(path) {
+            return match self.open_recent_file(Path::new(path)) {
                 FileOutcome::Loaded { .. } => MenuOutcome::Handled,
                 // `LoadFile` lets read/parse exceptions escape as an
                 // unhandled crash; this implementation surfaces the same error
@@ -5147,26 +5163,25 @@ fn requires_discard_confirm(action: &str) -> bool {
 
 /// Absolutize a save path for `_strCurrentFile` storage — lexical
 /// only (no symlink resolution, so the title keeps the spelling the
-/// user picked). Falls back to the raw path when absolutizing fails
-/// or the result is not valid UTF-8 (a non-UTF-8 cwd): a lossy
-/// spelling would point at a different file.
-fn absolutize_path(path: &str) -> String {
+/// user picked). Falls back to the raw path when absolutizing
+/// fails. Byte-exact: a non-UTF-8 path (or cwd) keeps its name
+/// instead of a lossy spelling pointing at a different file.
+fn absolutize_path(path: &Path) -> PathBuf {
     match std::path::absolute(path) {
-        Ok(abs) => match abs.to_str() {
-            Some(s) => s.to_string(),
-            None => path.to_string(),
-        },
-        Err(_) => path.to_string(),
+        Ok(abs) => abs,
+        Err(_) => path.to_path_buf(),
     }
 }
 
 /// `LoadFile` path handling: colon-less paths resolve against
 /// `Environment.CurrentDirectory` via `Path.Combine`.
-fn resolve_path(path: &str) -> String {
+fn resolve_path(path: &Path) -> PathBuf {
     // `LoadFile`: `filename.IndexOf(":") == -1` is the ONLY combine
     // trigger; `Path.Combine` still returns a rooted second argument
     // unchanged, which `Path::join` mirrors (absolute `path` wins).
-    if !path.contains(':') {
+    // The colon check is byte-wise so a non-UTF-8 name classifies
+    // without lossy conversion.
+    if !path.as_os_str().as_encoded_bytes().contains(&b':') {
         // `Path.Combine(CurrentDirectory, path)` absolutizes; go
         // through `absolutize_path` instead of a raw `cwd.join` so
         // `./a.mcr` / `sub//a.mcr` store the same clean spelling
@@ -5181,13 +5196,13 @@ fn resolve_path(path: &str) -> String {
     // verbatim. That assumption breaks wherever a colon-bearing path
     // is still relative — a Unix file name containing `:` (`sub/a:b.mcr`
     // is legal there), a Windows drive-relative `C:rel.mcr`, or a
-    // root-relative `\rel.mcr`. Storing that spelling as
+    // root-relative `\\rel.mcr`. Storing that spelling as
     // `_strCurrentFile`/Recent leaves title, scheduler and
     // edit-in-notepad carrying a cwd-relative path (the Save As
     // relative-storage bug class), so absolutize anything that is
     // not already absolute. Absolute spellings keep their exact form.
-    if std::path::Path::new(path).is_absolute() {
-        path.to_string()
+    if path.is_absolute() {
+        path.to_path_buf()
     } else {
         absolutize_path(path)
     }
@@ -6336,7 +6351,7 @@ mod tests {
         std::fs::write(&path, "DELAY : 9\nDELAY : 8\n").unwrap();
         let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
         state.set_selection(&[1]);
-        let outcome = state.import_file(path.to_str().unwrap());
+        let outcome = state.import_file(&path);
         assert!(matches!(outcome, FileOutcome::Loaded { count: 2 }));
         // Insert lands after sel[0]=1 -> new rows at 2,3; row 1 stays put.
         assert_eq!(state.selection(), &[1]);
@@ -7704,6 +7719,42 @@ mod tests {
         assert_eq!(state.collection().len(), total);
     }
 
+    /// A non-UTF-8 macro path from argv (legal on Unix) opens and
+    /// saves byte-for-byte: the lossy argv used to open the
+    /// U+FFFD-mangled namesake instead, and a lossy `file_path`
+    /// would save back over that namesake. Recent (JSON strings)
+    /// skips the path rather than recording the mangled name.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_path_opens_and_saves_verbatim() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = std::env::temp_dir().join(format!("orr-ef-nonutf8-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let name = std::ffi::OsString::from_vec(b"bad-\xff-name.mcr".to_vec());
+        let path = dir.join(&name);
+        let mangled = dir.join("bad-\u{fffd}-name.mcr");
+        fs::write(&path, "DELAY : 5\n").unwrap();
+        fs::write(&mangled, "DELAY : 9\n").unwrap();
+        let mut state = AppState::new();
+        assert!(matches!(
+            state.open_file_startup(&path),
+            FileOutcome::Loaded { count: 1 }
+        ));
+        assert_eq!(state.file_path(), Some(path.as_path()));
+        assert!(
+            state.recent_files().iter().all(|f| !f.contains('\u{fffd}')),
+            "recent recorded a mangled name: {:?}",
+            state.recent_files()
+        );
+        // Edit + save: bytes land in the verbatim file only.
+        state.set_clipboard_text("DELAY : 7\n");
+        let _ = state.paste();
+        assert!(matches!(state.save(), MenuOutcome::Handled));
+        assert!(fs::read_to_string(&path).unwrap().contains("DELAY : 7"));
+        assert_eq!(fs::read_to_string(&mangled).unwrap(), "DELAY : 9\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn undo_redo_dirty_tracks_saved_content() {
         let dir = std::env::temp_dir().join(format!("orr-ef-{}", std::process::id()));
@@ -7712,7 +7763,7 @@ mod tests {
         fs::write(&path, "DELAY : 5\n").unwrap();
         let mut state = AppState::new();
         assert!(matches!(
-            state.open_file(path.to_str().unwrap()),
+            state.open_file(&path),
             FileOutcome::Loaded { .. }
         ));
         assert!(!state.dirty());
@@ -7744,7 +7795,7 @@ mod tests {
         fs::write(&path, "DELAY : 5\n").unwrap();
         let mut state = AppState::new();
         assert!(matches!(
-            state.open_file(&path_str),
+            state.open_file(Path::new(&path_str)),
             FileOutcome::Loaded { .. }
         ));
 
@@ -7752,7 +7803,7 @@ mod tests {
         state.set_clipboard_text("DELAY : 9\n");
         let _ = state.paste();
         assert!(state.dirty());
-        state.save_file(&path_str).unwrap();
+        state.save_file(Path::new(&path_str)).unwrap();
         assert!(!state.dirty());
         assert!(state.undo());
         assert!(state.dirty(), "undo past save must prompt on close");
@@ -7763,7 +7814,7 @@ mod tests {
         // deletes it again -> back to the saved content, clean.
         state.set_selection(&[0]);
         state.delete_selected(false);
-        state.save_file(&path_str).unwrap();
+        state.save_file(Path::new(&path_str)).unwrap();
         assert!(!state.dirty());
         assert!(state.undo());
         assert!(state.dirty());
@@ -7786,7 +7837,7 @@ mod tests {
 
         let mut state = AppState::new();
         let _ = state.insert_command("ELSE"); // non-editable: logged
-        state.save_file(&path_str).unwrap();
+        state.save_file(Path::new(&path_str)).unwrap();
         assert!(!state.dirty());
         assert!(state.undo()); // removes the saved ELSE
         assert!(state.collection().is_empty());
@@ -7794,12 +7845,12 @@ mod tests {
 
         // Redo re-adds, save again, then delete/undo/save/redo.
         assert!(state.redo());
-        state.save_file(&path_str).unwrap();
+        state.save_file(Path::new(&path_str)).unwrap();
         assert!(!state.dirty());
         state.set_selection(&[0]);
         state.delete_selected(false);
         assert!(state.undo()); // ELSE restored
-        state.save_file(&path_str).unwrap();
+        state.save_file(Path::new(&path_str)).unwrap();
         assert!(!state.dirty());
         assert!(state.redo()); // deletes the saved ELSE again
         assert!(state.collection().is_empty());
@@ -7842,7 +7893,7 @@ mod tests {
         state.on_marquee_started();
         state.on_selection_changed(usize::MAX, false, false); // sentinel
         assert!(matches!(
-            state.open_file(other.to_str().unwrap()),
+            state.open_file(&other),
             FileOutcome::Loaded { .. }
         ));
         state.on_marquee_cancelled();
@@ -7867,9 +7918,9 @@ mod tests {
         assert!(matches!(state.save(), MenuOutcome::PickSaveFile));
         assert!(matches!(state.save_as(), MenuOutcome::PickSaveFile));
         // save_file writes + sets path + clears dirty.
-        state.save_file(&path_str).unwrap();
+        state.save_file(Path::new(&path_str)).unwrap();
         assert!(!state.dirty());
-        assert_eq!(state.file_path(), Some(path_str.as_str()));
+        assert_eq!(state.file_path(), Some(Path::new(&path_str)));
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("DELAY"));
         // `StreamWriter.WriteLine` -> `Environment.NewLine`.
@@ -7887,16 +7938,16 @@ mod tests {
         // Open into a fresh state.
         let mut state2 = AppState::new();
         assert!(matches!(
-            state2.open_file(&path_str),
+            state2.open_file(Path::new(&path_str)),
             FileOutcome::Loaded { count: 1 }
         ));
         assert_eq!(names(&state2), vec!["DELAY"]);
         assert!(!state2.dirty());
-        assert_eq!(state2.file_path(), Some(path_str.as_str()));
+        assert_eq!(state2.file_path(), Some(Path::new(&path_str)));
 
         // Missing file -> NotFound, state untouched.
         assert!(matches!(
-            state2.open_file("/nonexistent/dir/x.mcr"),
+            state2.open_file(Path::new("/nonexistent/dir/x.mcr")),
             FileOutcome::NotFound
         ));
         assert_eq!(state2.collection().len(), 1);
@@ -7914,7 +7965,7 @@ mod tests {
         let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
         state.set_selection(&[0]);
         assert!(matches!(
-            state.import_file(&inc_str),
+            state.import_file(Path::new(&inc_str)),
             FileOutcome::Loaded { count: 1 }
         ));
         assert_eq!(names(&state), vec!["DELAY", "COMMENT", "DELAY"]);
@@ -7926,7 +7977,7 @@ mod tests {
         // No selection -> inserts at index 0 (C# quirk, not the end).
         let mut state2 = state_with_commands(&["DELAY : 1"]);
         state2.select_none();
-        let _ = state2.import_file(&inc_str);
+        let _ = state2.import_file(Path::new(&inc_str));
         assert_eq!(names(&state2), vec!["COMMENT", "DELAY"]);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -7961,7 +8012,7 @@ mod tests {
         // The forwarded open must NOT be dropped as NotFound — C#
         // `LoadFile` runs inside the modal's nested message loop.
         assert!(matches!(
-            state.open_file(&other_str),
+            state.open_file(Path::new(&other_str)),
             FileOutcome::Loaded { count: 1 }
         ));
         assert_eq!(names(&state), vec!["COMMENT"]);
@@ -7996,7 +8047,7 @@ mod tests {
         // `Items.Clear()` removes the phantom `ListViewItem` too —
         // the still-open insert form's OK does NOT re-add it.
         assert!(matches!(
-            state.open_file(&other_str),
+            state.open_file(Path::new(&other_str)),
             FileOutcome::Loaded { count: 2 }
         ));
         assert_eq!(names(&state), vec!["COMMENT", "DELAY"]);
@@ -8029,7 +8080,7 @@ mod tests {
         state.modal_dialog_opened();
         assert!(state.pending_dialog_blocks());
         assert!(matches!(
-            state.open_file(&other_str),
+            state.open_file(Path::new(&other_str)),
             FileOutcome::Loaded { count: 1 }
         ));
         assert_eq!(names(&state), vec!["COMMENT"]);
@@ -8052,7 +8103,7 @@ mod tests {
         ));
         let dialog_id = state.pending_dialog_id();
         assert!(matches!(
-            state.open_file("/nonexistent/dir/x.mcr"),
+            state.open_file(Path::new("/nonexistent/dir/x.mcr")),
             FileOutcome::NotFound
         ));
         assert_eq!(state.pending_dialog_id(), dialog_id);
@@ -8111,23 +8162,23 @@ mod tests {
 
         // Open: index 0 — fires only when the file has more than 1 row.
         let mut opened = AppState::new();
-        let _ = opened.open_file(&inc_str);
+        let _ = opened.open_file(Path::new(&inc_str));
         assert_eq!(opened.take_ensure_visible(), None);
         let two = dir.join("two.mcr");
         fs::write(&two, "COMMENT : a\nCOMMENT : b\n").unwrap();
-        let _ = opened.open_file(two.to_str().unwrap());
+        let _ = opened.open_file(&two);
         assert_eq!(opened.take_ensure_visible(), Some(0));
 
         // Import after selection row 0 of 2 -> index 1, final len 3.
         let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
         state.set_selection(&[0]);
-        let _ = state.import_file(&inc_str);
+        let _ = state.import_file(Path::new(&inc_str));
         assert_eq!(state.take_ensure_visible(), Some(1));
 
         // Import after the last row -> index == final len - 1 -> skip.
         let mut state2 = state_with_commands(&["DELAY : 1"]);
         state2.set_selection(&[0]);
-        let _ = state2.import_file(&inc_str);
+        let _ = state2.import_file(Path::new(&inc_str));
         assert_eq!(state2.take_ensure_visible(), None);
 
         // Paste uses the same insert-point rule.
@@ -8149,11 +8200,11 @@ mod tests {
     fn recent_files_swap_quirk_in_memory() {
         let mut state = AppState::new();
         for p in ["a", "b", "c"] {
-            state.record_recent(p);
+            state.record_recent(Path::new(p));
         }
         assert_eq!(state.recent_files(), &["a", "b", "c"]);
         // Re-record "c": swap slots 0 and 2.
-        state.record_recent("c");
+        state.record_recent(Path::new("c"));
         assert_eq!(state.recent_files(), &["c", "b", "a"]);
         state.clear_recent_files();
         assert!(state.recent_files().is_empty());
@@ -8162,8 +8213,8 @@ mod tests {
     #[test]
     fn open_recent_missing_file_notifies_and_prunes_entry() {
         let mut state = AppState::new();
-        state.record_recent("/nonexistent/dir/gone.mcr");
-        state.record_recent("/nonexistent/dir/other.mcr");
+        state.record_recent(Path::new("/nonexistent/dir/gone.mcr"));
+        state.record_recent(Path::new("/nonexistent/dir/other.mcr"));
         // Picking a recent entry whose file was deleted/moved must not
         // be a silent dead click: surface the failure and drop the
         // stale entry so it stops occupying one of the five slots.
@@ -8533,7 +8584,7 @@ mod tests {
 
         // Startup argv load keeps the suffix.
         assert!(matches!(
-            state.open_file_startup(file.to_str().unwrap()),
+            state.open_file_startup(&file),
             FileOutcome::Loaded { .. }
         ));
         let ms = state.menu_state();
@@ -8542,11 +8593,11 @@ mod tests {
         // A later Open drops it permanently.
         let file2 = dir.join("b.mcr");
         std::fs::write(&file2, "DELAY : 2\n").unwrap();
-        state.open_file(file2.to_str().unwrap());
+        state.open_file(&file2);
         assert!(!state.menu_state().title_license_suffix);
 
         // New also drops it (and stays dropped).
-        state.open_file_startup(file.to_str().unwrap());
+        state.open_file_startup(&file);
         assert!(state.menu_state().title_license_suffix);
         state.new_macro();
         let ms = state.menu_state();
@@ -8567,18 +8618,18 @@ mod tests {
 
         let mut state = AppState::new();
         assert!(matches!(
-            state.open_file_startup(file.to_str().unwrap()),
+            state.open_file_startup(&file),
             FileOutcome::Loaded { .. }
         ));
         assert!(state.menu_state().title_license_suffix);
 
         // Plain `Save` (named file -> `save_file`) keeps the suffix.
-        state.save_file(file.to_str().unwrap()).unwrap();
+        state.save_file(&file).unwrap();
         assert!(state.menu_state().title_license_suffix);
 
         // `SaveAS` to a new path drops it permanently.
         let file2 = dir.join("b.mcr");
-        state.save_as_file(file2.to_str().unwrap()).unwrap();
+        state.save_as_file(&file2).unwrap();
         assert!(!state.menu_state().title_license_suffix);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -8593,7 +8644,7 @@ mod tests {
         // in Recent) — title/scheduler/edit-in-notepad then carried a
         // cwd-relative spelling that breaks outside this process's
         // cwd, the same bug class the Save As absolutize fixed.
-        let resolved = resolve_path("sub/a:b.mcr");
+        let resolved = resolve_path(Path::new("sub/a:b.mcr"));
         assert!(
             std::path::Path::new(&resolved).is_absolute(),
             "resolved relative path {resolved:?}"
@@ -8602,7 +8653,7 @@ mod tests {
         // An already-absolute colon path keeps its exact spelling.
         let abs = std::env::temp_dir().join("a:b.mcr");
         let abs_str = abs.to_str().unwrap();
-        assert_eq!(resolve_path(abs_str), abs_str);
+        assert_eq!(resolve_path(Path::new(abs_str)), abs);
     }
 
     #[test]
@@ -8611,9 +8662,17 @@ mod tests {
         // store `<cwd>/./a.mcr` as `_strCurrentFile` and in Recent —
         // a second, uglier entry for the same file next to the clean
         // spelling the picker produces, wasting one of five slots.
-        assert_eq!(resolve_path("./a.mcr"), resolve_path("a.mcr"));
-        assert_eq!(resolve_path("sub//a.mcr"), resolve_path("sub/a.mcr"));
-        assert!(!resolve_path("./a.mcr").contains("/./"));
+        assert_eq!(
+            resolve_path(Path::new("./a.mcr")),
+            resolve_path(Path::new("a.mcr"))
+        );
+        assert_eq!(
+            resolve_path(Path::new("sub//a.mcr")),
+            resolve_path(Path::new("sub/a.mcr"))
+        );
+        assert!(!resolve_path(Path::new("./a.mcr"))
+            .to_string_lossy()
+            .contains("/./"));
     }
 
     #[test]
@@ -8627,8 +8686,8 @@ mod tests {
         // outside this process's cwd.
         let name = format!("orw-rel-save-{}.mcr", std::process::id());
         let mut state = state_with_commands(&["DELAY : 1"]);
-        let result = state.save_as_file(&name);
-        let stored = state.file_path().map(str::to_string);
+        let result = state.save_as_file(Path::new(&name));
+        let stored = state.file_path().map(|p| p.to_string_lossy().into_owned());
         let dirty = state.dirty();
         // Clean up before asserting so a failure leaves no litter in
         // the crate directory (the test cwd).
@@ -8659,13 +8718,13 @@ mod tests {
         let mut state = state_with_commands(&["DELAY : 1"]);
 
         // Parent missing: the write fails and no watcher could arm.
-        assert!(state.save_file(&path_str).is_err());
+        assert!(state.save_file(Path::new(&path_str)).is_err());
         assert!(state.file_watch.is_none(), "watcher armed without parent");
 
         // Parent appears; the next Save arms the watcher and an
         // external modify queues a reload prompt.
         std::fs::create_dir_all(&dir).unwrap();
-        state.save_file(&path_str).unwrap();
+        state.save_file(Path::new(&path_str)).unwrap();
         assert!(state.file_watch.is_some(), "arm not retried on next save");
         let _ = state.take_file_watch_events();
         std::fs::write(&path, "DELAY : 9\n").unwrap();
@@ -8703,7 +8762,7 @@ mod tests {
 
             let mut state = AppState::new();
             assert!(matches!(
-                state.open_file(&path_str),
+                state.open_file(Path::new(&path_str)),
                 FileOutcome::Loaded { .. }
             ));
             let _ = state.take_file_watch_events();
@@ -8734,12 +8793,12 @@ mod tests {
             if reload {
                 // User reopens the same file: fresh content loaded.
                 assert!(matches!(
-                    state.open_file(&path_str),
+                    state.open_file(Path::new(&path_str)),
                     FileOutcome::Loaded { .. }
                 ));
             } else {
                 // User saves over the external change.
-                state.save_file(&path_str).unwrap();
+                state.save_file(Path::new(&path_str)).unwrap();
             }
             assert!(
                 state.take_file_watch_events().is_empty(),
@@ -8787,7 +8846,7 @@ mod tests {
 
         let mut state = AppState::new();
         assert!(matches!(
-            state.open_file(&path_str),
+            state.open_file(Path::new(&path_str)),
             FileOutcome::Loaded { .. }
         ));
         let _ = state.take_file_watch_events();
@@ -8798,7 +8857,7 @@ mod tests {
 
         // Save writes into the recreated directory and must re-arm
         // the watcher onto it.
-        state.save_file(&path_str).unwrap();
+        state.save_file(Path::new(&path_str)).unwrap();
         let _ = state.take_file_watch_events();
 
         std::fs::write(&path, "DELAY : 9\n").unwrap();
@@ -9071,7 +9130,7 @@ mod tests {
             MenuOutcome::Notify(_)
         )); // untitled
         let mut state = state_with_commands(&["DELAY : 1"]);
-        state.file_path = Some("/tmp/x.mcr".to_string());
+        state.file_path = Some(PathBuf::from("/tmp/x.mcr"));
         state.touch();
         assert!(matches!(
             state.menu_action("tools.schedule"),
@@ -9081,9 +9140,9 @@ mod tests {
             state.menu_action("edit.in-notepad"),
             MenuOutcome::Notify(_)
         ));
-        let _ = state.save_file("/tmp/x.mcr");
+        let _ = state.save_file(Path::new("/tmp/x.mcr"));
         match state.edit_in_notepad() {
-            MenuOutcome::OpenExternal(p) => assert_eq!(p, "/tmp/x.mcr"),
+            MenuOutcome::OpenExternal(p) => assert_eq!(p, PathBuf::from("/tmp/x.mcr")),
             _ => panic!("expected OpenExternal"),
         }
         // URLs.
@@ -9112,7 +9171,7 @@ mod tests {
         // prompt and reopens the on-disk file — dispatching it with
         // unsaved changes would silently discard them.
         let mut state = state_with_commands(&["DELAY : 1"]);
-        state.file_path = Some("/tmp/x.mcr".to_string());
+        state.file_path = Some(PathBuf::from("/tmp/x.mcr"));
         state.touch();
         assert!(matches!(
             state.menu_action("tools.restart-admin"),
@@ -9509,14 +9568,14 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let mut state = AppState::new();
         assert!(matches!(
-            state.open_file(dir.to_str().unwrap()),
+            state.open_file(&dir),
             FileOutcome::NotFound
         ));
         assert!(state.collection().is_empty());
         // import_file shares the same probe.
         let mut state2 = state_with_commands(&["DELAY : 1"]);
         assert!(matches!(
-            state2.import_file(dir.to_str().unwrap()),
+            state2.import_file(&dir),
             FileOutcome::NotFound
         ));
         assert_eq!(names(&state2), vec!["DELAY"]);
