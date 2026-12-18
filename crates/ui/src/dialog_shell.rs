@@ -2035,11 +2035,17 @@ fn pick_save_path(
     }
 }
 
-/// Pick loop for the `String`-typed file API: a non-UTF-8 name can't
-/// round-trip (a U+FFFD-mangled path would open/save the wrong file),
-/// so report the rejection and re-show the picker instead of silently
-/// dropping the pick — the user just chose that file and deserves to
-/// know why nothing happened. `None` = picker cancelled.
+/// Pick loop for the remaining `String`-typed destinations (edit-dialog
+/// browse fields and the PLAY MACRO browse, whose result is written
+/// back into the `.mcr` as text): a non-UTF-8 name can't round-trip
+/// (a U+FFFD-mangled path would name the wrong file), so report the
+/// rejection and re-show the picker instead of silently dropping the
+/// pick — the user just chose that file and deserves to know why
+/// nothing happened. `None` = picker cancelled. The document
+/// Open/Save As/Import pickers do NOT use this: `open_file` /
+/// `save_as_file` / `import_file` take `&Path`, so those picks pass
+/// through verbatim (Recent skips and the scheduler refuses non-UTF-8
+/// names at their own String-store boundaries).
 fn pick_utf8_path(
     mut pick: impl FnMut() -> Option<PathBuf>,
     mut report: impl FnMut(&Path),
@@ -2053,10 +2059,13 @@ fn pick_utf8_path(
     }
 }
 
-/// The non-UTF-8 pick rejection shown by every picker site (also the
-/// launcher's browse button, which keeps its field unchanged).
+/// The non-UTF-8 pick rejection shown by the `String`-typed picker
+/// sites (edit-dialog browse, PLAY MACRO browse, and the launcher's
+/// browse button, which keeps its field unchanged).
 pub fn report_non_utf8_picked_path(path: &Path) {
-    openrecorder_engine::err_line!("openrecorder: picked path {path:?} is not valid UTF-8; cannot use it");
+    openrecorder_engine::err_line!(
+        "openrecorder: picked path {path:?} is not valid UTF-8; cannot use it"
+    );
     message_dialog()
         .set_level(rfd::MessageLevel::Error)
         .set_description(
@@ -5371,12 +5380,12 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             }
         }
         MenuOutcome::PickOpenFile => {
-            // Non-UTF-8 names can't round-trip through the
-            // `String`-typed file API — report and re-show the picker
-            // rather than silently dropping the pick (or showing a
-            // "Cannot load" dialog for a U+FFFD-mangled path).
-            if let Some(name) = pick_utf8_path(pick_open_file, report_non_utf8_picked_path) {
-                let outcome = ctx.state.borrow_mut().open_file(Path::new(&name));
+            // `open_file` takes `&Path`: a non-UTF-8 pick (legal on
+            // Unix) opens verbatim, like the argv path. Only the
+            // error text below renders it lossily, for display.
+            if let Some(path) = pick_open_file() {
+                let name = path.display();
+                let outcome = ctx.state.borrow_mut().open_file(&path);
                 match outcome {
                     FileOutcome::Loaded { .. } => post_dialog_after_load(ctx),
                     // A picked file that is missing (typed path in the
@@ -5422,13 +5431,14 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             ctx.refresh.set(true);
         }
         MenuOutcome::PickSaveFile => {
-            // Same non-UTF-8 guard — `save_as_file` would otherwise
-            // create a NEW file under the U+FFFD-mangled name; report
-            // and re-show the picker instead of silently not saving.
-            if let Some(name) = pick_utf8_path(pick_save_file, report_non_utf8_picked_path) {
+            // `save_as_file` takes `&Path`: a non-UTF-8 pick saves
+            // under exactly the chosen name, never a U+FFFD-mangled
+            // namesake.
+            if let Some(path) = pick_save_file() {
+                let name = path.display();
                 // `SaveAS` tail — rewrites `Text` (drops the license
                 // suffix) before `SaveFile` writes the bytes.
-                match ctx.state.borrow_mut().save_as_file(Path::new(&name)) {
+                match ctx.state.borrow_mut().save_as_file(&path) {
                     Ok(()) => post_dialog(ctx),
                     // Reference `SaveFile` catch -> `MessageBox.Show(ex.Message,
                     // "Error")`; the specified behaviour crashes (no try/catch). Surface
@@ -5445,12 +5455,14 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             }
         }
         MenuOutcome::PickImportFile => {
-            if let Some(name) = pick_utf8_path(pick_open_file, report_non_utf8_picked_path) {
+            // Verbatim `&Path` pick, like PickOpenFile.
+            if let Some(path) = pick_open_file() {
+                let name = path.display();
                 // Snapshot row identities first: if a Replace
                 // recording started while the picker was up, only
                 // the imported rows may join its merge base.
                 let before = document_command_ptrs(&ctx.state);
-                let outcome = ctx.state.borrow_mut().import_file(Path::new(&name));
+                let outcome = ctx.state.borrow_mut().import_file(&path);
                 match outcome {
                     FileOutcome::Loaded { .. } => post_dialog_after_import(ctx, &before),
                     // Same silent-dead-click fix as PickOpenFile: a
@@ -5649,15 +5661,18 @@ fn save_for_close(ctx: &ShellCtx) -> SaveForClose {
         SaveForClose::Saved
     } else if !empty {
         // Untitled `Save()` routes through `SaveAS` — the picked
-        // path rewrites `Text`, dropping the license suffix.
-        // A non-UTF-8 pick is reported and the picker re-shown; only
-        // an actual picker cancel reaches `PickerCancelled`, which
+        // path rewrites `Text`, dropping the license suffix. The
+        // pick is verbatim (`&Path`), non-UTF-8 included; only an
+        // actual picker cancel reaches `PickerCancelled`, which
         // aborts the close with the document intact.
-        match pick_utf8_path(pick_save_file, report_non_utf8_picked_path) {
+        match pick_save_file() {
             None => SaveForClose::PickerCancelled,
-            Some(name) => {
-                if let Err(e) = ctx.state.borrow_mut().save_as_file(Path::new(&name)) {
-                    openrecorder_engine::err_line!("openrecorder: cannot save {name}: {e}");
+            Some(path) => {
+                if let Err(e) = ctx.state.borrow_mut().save_as_file(&path) {
+                    openrecorder_engine::err_line!(
+                        "openrecorder: cannot save {}: {e}",
+                        path.display()
+                    );
                     message_dialog()
                         .set_level(rfd::MessageLevel::Error)
                         .set_title("Error")
@@ -6991,10 +7006,11 @@ mod tests {
     }
 
     /// File-ops audit: a non-UTF-8 picked path used to be skipped
-    /// silently (eprintln only) on the Open/Save As/Import/save-on-close
-    /// paths — the picker just vanished. The pick must report the
-    /// rejection and re-show the picker, like the browse picker already
-    /// did; cancelling the re-shown picker is a plain cancel.
+    /// silently (eprintln only) at the `String`-typed browse sites —
+    /// the picker just vanished. The pick must report the rejection
+    /// and re-show the picker; cancelling the re-shown picker is a
+    /// plain cancel. (The document Open/Save As/Import pickers no
+    /// longer reject at all: they pass the `PathBuf` verbatim.)
     #[cfg(unix)]
     #[test]
     fn non_utf8_pick_reports_and_repicks() {

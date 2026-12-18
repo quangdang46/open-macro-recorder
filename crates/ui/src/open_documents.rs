@@ -28,7 +28,7 @@ use std::sync::{Mutex, OnceLock};
 
 /// One open-documents delivery: the local paths it resolved to, plus
 /// a notice for every entry that did not resolve (non-local URL,
-/// non-UTF-8 name, unresolvable alias). Skipped entries must reach
+/// unresolvable alias). Skipped entries must reach
 /// the user as notices — silently dropping them would read as the
 /// double-click doing nothing.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -149,11 +149,14 @@ pub fn classify_open_document_urls(urls: &[Option<String>]) -> OpenDocumentsBatc
 }
 
 /// Convert a `file:` URL string (as `NSURL.absoluteString` spells it)
-/// to a filesystem path. Percent-escapes are decoded as UTF-8;
-/// anything that is not a local `file:` URL — another scheme, a
-/// non-localhost host, a relative URL, invalid UTF-8 after decoding,
-/// or an embedded NUL — yields `None` so the caller can skip that
-/// entry instead of opening a mangled path.
+/// to a filesystem path. Percent-escapes decode to raw bytes, kept
+/// verbatim on Unix (a non-UTF-8 name is legal there and the document
+/// layer takes `&Path`); anything that is not a local `file:` URL —
+/// another scheme, a non-localhost host, a relative URL, or an
+/// embedded NUL — yields `None` so the caller can skip that entry
+/// instead of opening a mangled path. Off Unix the decoded bytes
+/// must additionally be valid UTF-8, as there is no byte-path form
+/// to keep them in.
 pub fn file_url_to_path(url: &str) -> Option<PathBuf> {
     // URL schemes and host names are case-insensitive; `NSURL`
     // normally lower-cases both, but do not depend on it.
@@ -196,11 +199,18 @@ pub fn file_url_to_path(url: &str) -> Option<PathBuf> {
             i += 1;
         }
     }
-    let text = String::from_utf8(decoded).ok()?;
-    if text.is_empty() || text.contains('\0') {
+    if decoded.is_empty() || decoded.contains(&0) {
         return None;
     }
-    Some(PathBuf::from(text))
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(decoded).ok().map(PathBuf::from)
+    }
 }
 
 /// Register the `kAEOpenDocuments` handler. Idempotent; call once,
@@ -370,7 +380,7 @@ mod tests {
             Some("file:///tmp/a.mcr".to_string()),
             Some("file://otherhost/share/b.mcr".to_string()),
             None,
-            Some("file:///tmp/invalid%ff.mcr".to_string()),
+            Some("file:///tmp/bad%zz.mcr".to_string()),
         ]);
         assert_eq!(batch.paths, vec![PathBuf::from("/tmp/a.mcr")]);
         assert_eq!(batch.skipped.len(), 3, "{:?}", batch.skipped);
@@ -380,10 +390,22 @@ mod tests {
             batch.skipped
         );
         assert!(batch.skipped[1].contains("could not be resolved"));
-        assert!(
-            batch.skipped[2].contains("invalid%ff"),
-            "{:?}",
-            batch.skipped
+        assert!(batch.skipped[2].contains("bad%zz"), "{:?}", batch.skipped);
+    }
+
+    /// Percent-escapes that decode to non-UTF-8 bytes stay verbatim
+    /// on Unix: the name is legal there and the document layer takes
+    /// `&Path`, so the Finder open must not be refused (or mangled).
+    #[cfg(unix)]
+    #[test]
+    fn file_url_percent_decodes_non_utf8_verbatim() {
+        use std::os::unix::ffi::OsStringExt;
+        let expected = PathBuf::from(std::ffi::OsString::from_vec(
+            b"/tmp/bad-\xff-name.mcr".to_vec(),
+        ));
+        assert_eq!(
+            file_url_to_path("file:///tmp/bad-%ff-name.mcr"),
+            Some(expected)
         );
     }
 
@@ -447,7 +469,6 @@ mod tests {
             "file:///tmp/bad%zz.mcr",
             "file:///tmp/bad%2.mcr",
             "file:///tmp/nul%00.mcr",
-            "file:///tmp/invalid%ff.mcr",
             "",
         ] {
             assert_eq!(file_url_to_path(url), None, "{url}");
