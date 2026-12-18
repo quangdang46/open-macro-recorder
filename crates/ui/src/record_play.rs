@@ -2869,16 +2869,19 @@ impl RecorderApp {
         self.take_ui_requests_presented(true)
     }
 
-    /// [`Self::take_ui_requests`] for a shell whose window may not
-    /// have been presented yet (launched minimized, or still behind
-    /// a startup gate). While `window_presented` is false, backend
-    /// warnings stay queued in the host instead of popping a
-    /// floating dialog before the user has seen the window: the
-    /// stderr line was already logged when the warning was raised,
-    /// and the first drain after presentation surfaces each warning
-    /// exactly once (the seen-set below is only touched on that
-    /// drain). Playback UI requests and the live-recording portal
-    /// error still drain — those belong to a run the user started.
+    /// [`Self::take_ui_requests`] for a shell whose window is not
+    /// currently presented: launched minimized or behind a startup
+    /// gate, minimized/hidden again after having been shown, or
+    /// covered by a modal dialog. While `window_presented` is
+    /// false, backend warnings stay queued in the host instead of
+    /// popping a floating dialog with no window context (or
+    /// stacking over the modal): the stderr line was already
+    /// logged when the warning was raised, and the first drain
+    /// after the window is presented again surfaces each queued
+    /// warning exactly once, in raise order (the seen-set below
+    /// is only touched on that drain). Playback UI requests and
+    /// the live-recording portal error still drain — those belong
+    /// to a run the user started.
     pub fn take_ui_requests_presented(&self, window_presented: bool) -> Vec<UiRequest> {
         // Surface one-time backend degradation warnings (Wayland
         // portal consent denial / session loss / hotkey bind
@@ -4506,12 +4509,14 @@ mod tests {
     }
 
     #[test]
-    fn backend_warning_defers_until_window_presented() {
+    fn backend_warning_defers_while_window_not_presented() {
         // Launched minimized (or still behind a startup gate): the
         // session diagnostic raised at host creation must not pop
         // a dialog before the main window is seen, must not be
         // consumed while deferring, and must surface exactly once
-        // (dialog + status) on the first presented drain.
+        // (dialog + status) on the first presented drain. The same
+        // deferral applies when the window is minimized/hidden
+        // again after having been shown.
         let (app, host) = test_app();
         let _ = app.take_ui_requests_presented(false);
         host.push_backend_warning("Wayland-native session: hotkeys are no-ops");
@@ -4544,6 +4549,48 @@ mod tests {
                 .iter()
                 .any(|r| matches!(r, UiRequest::ShowMessageTitled { .. })),
             "warning dialog repeated after presentation"
+        );
+
+        // Minimized/hidden again after presentation: new warnings
+        // defer instead of floating a dialog with no window
+        // context, while playback requests still drain; the
+        // restore drain surfaces them once, in raise order.
+        host.push_backend_warning("portal session lost");
+        host.push_backend_warning("hotkey bind failed");
+        app.queue_ui_request(UiRequest::PlaybackWaitUser { waiting: true });
+        let requests = app.take_ui_requests_presented(false);
+        assert!(
+            !requests
+                .iter()
+                .any(|r| matches!(r, UiRequest::ShowMessageTitled { .. })),
+            "warning dialog queued while minimized after presentation"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|r| matches!(r, UiRequest::PlaybackWaitUser { waiting: true })),
+            "playback request must still drain while minimized"
+        );
+        assert!(app.take_ui_requests_presented(false).is_empty());
+
+        let requests = app.take_ui_requests_presented(true);
+        let warnings: Vec<&str> = requests
+            .iter()
+            .filter_map(|r| match r {
+                UiRequest::ShowMessageTitled { text, title } if title == "Warning" => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            warnings,
+            vec!["portal session lost", "hotkey bind failed"],
+            "warnings deferred while minimized must surface once, in order, on restore"
+        );
+        assert!(
+            app.take_ui_requests_presented(true).is_empty(),
+            "warning dialog repeated after restore"
         );
     }
 

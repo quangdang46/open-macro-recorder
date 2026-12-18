@@ -1298,10 +1298,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let _ = window.hide();
     }
     // Backend warnings raised at host creation (the Linux session
-    // diagnostic) must not pop a dialog while the launcher starts
-    // hidden in the tray: they stay queued until the window has
-    // been presented once (see `drain_ui_requests_presented`).
-    let window_presented_initial = !minimized || !have_tray;
+    // diagnostic) must not pop a dialog while the launcher is
+    // hidden in the tray: they stay queued until the window is
+    // presented (see the tick's `window_presented` below).
 
     // ---- tick: tray events + runtime commands + playing diff ------------------
     // OS file drag-and-drop onto the launcher (`file_drop`): dropping
@@ -1322,11 +1321,6 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         // cadence for a transient startup tray failure (see
         // `tray_creation_retry_due`).
         let mut tray_retry_ticks = 0u32;
-        // One-shot latch: has the launcher window been presented
-        // (shown, not tray-hidden/minimized, no modal dialog
-        // covering the restore) at least once? Gates the backend
-        // warning dialog drain below.
-        let mut window_presented = window_presented_initial;
         let last_caption_theme = std::cell::Cell::new(strips::chrome_theme());
         let tick = slint::Timer::default();
         tick.start(slint::TimerMode::Repeated, TICK, move || {
@@ -1476,23 +1470,26 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     state.borrow_mut().refresh_rows(&win);
                 }
 
-                // First presentation (initial show, tray/ShowMe
-                // restore earlier in this same tick, or taskbar
-                // un-minimize) releases any backend warnings queued
-                // while start-minimized to the tray — they surface
-                // in this tick's drain, once, instead of floating
-                // over a window the user had never seen. A restore
-                // landing while a modal dialog is up does not count:
-                // `show_window` skips the actual show then, and the
-                // warning must not stack over that dialog.
-                if !window_presented
-                    && !win.get_hidden()
+                // Backend warnings dialog only while the launcher
+                // window is currently presented — shown, not
+                // tray-hidden/minimized, no modal dialog covering
+                // it (see `drain_ui_requests_presented`). Queued
+                // warnings surface in the first presented tick's
+                // drain, once, instead of floating over a hidden
+                // window with no context. Recomputed every tick
+                // (after this tick's tray/ShowMe restore and
+                // minimize-to-tray conversion above), so
+                // minimizing or tray-hiding after the window was
+                // shown defers just like start-minimized does. A
+                // restore landing while a modal dialog is up does
+                // not count: `show_window` skips the actual show
+                // then, and the warning must not stack over that
+                // dialog.
+                let window_presented = !win.get_hidden()
+                    && win.window().is_visible()
                     && !state.borrow().dialog_open
                     && !win.window().is_minimized()
-                    && !strips::native_window_minimized(win.window())
-                {
-                    window_presented = true;
-                }
+                    && !strips::native_window_minimized(win.window());
 
                 // PlaybackForm strip: drain engine events into
                 // `PlaybackStripState`, then show/hide + push on change —
