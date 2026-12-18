@@ -1275,3 +1275,84 @@ Keyboard : C : KeyDown
     );
     assert!(f.rig.messages().is_empty());
 }
+
+/// A stray ELSE with no ENDIF anywhere after it: the skip finds no
+/// terminator and lands on the last command, so the rest of the
+/// macro (B) is silently skipped — the same capped-scan truncation
+/// as a false IF without ENDIF. No error, no hang.
+#[test]
+fn stray_else_without_endif_truncates_rest() {
+    let f = fixture(
+        "\
+Keyboard : A : KeyDown
+ELSE
+Keyboard : B : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// A stray ENDIF (no enclosing IF) is a plain no-op.
+#[test]
+fn stray_endif_is_noop() {
+    let f = fixture(
+        "\
+Keyboard : A : KeyDown
+ENDIF
+Keyboard : B : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(66)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// Crossing structure, REPEAT opened inside an IF whose ELSE sits
+/// before the ENDREPEAT. True: A runs once, then ELSE skips to the
+/// ENDIF past the ENDREPEAT, popping the repeater — the loop does
+/// not iterate and B never runs. False: the IF skip lands in the
+/// else body, B runs once and the ENDREPEAT closes no active loop.
+#[test]
+fn crossing_repeat_inside_if_endrepeat_after_else() {
+    let text = "\
+IF PROCESS EXISTS : some_process
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+ELSE
+Keyboard : B : KeyDown
+ENDREPEAT
+ENDIF
+Keyboard : C : KeyDown
+";
+    let f = fixture(text);
+    f.rig.process_exists_result.store(true, Ordering::SeqCst);
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(67)]));
+    assert!(f.rig.messages().is_empty());
+
+    let f = fixture(text);
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(66), key(67)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// EXIT LOOP inside a REPEAT with no ENDREPEAT: the forward scan
+/// finds no terminator and returns the last index, so the rest of
+/// the body (B) is skipped and playback ends. No error, no hang —
+/// the body does not repeat despite the count of 2.
+#[test]
+fn exit_loop_inside_unterminated_repeat_skips_rest_of_body() {
+    let f = fixture(
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+EXIT LOOP
+Keyboard : B : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65)]));
+    assert!(f.rig.messages().is_empty());
+}

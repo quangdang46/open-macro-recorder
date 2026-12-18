@@ -463,13 +463,21 @@ impl MacroCommand for ExitLoopCommand {
         };
         match end {
             Some(i) => {
-                // `RepeatersStack.Pop()` throws InvalidOperationException
-                // on an empty stack — an unhandled worker exception that
-                // kills the process (PlaybackForm has no try/catch).
-                // Rust deliberately survives: the panic routes through the
-                // engine's catch_unwind -> ShowMessage -> continue path.
+                // No active repeater (EXIT LOOP outside any loop, or
+                // reached by jumping into a loop body whose REPEAT
+                // never executed): popping the empty stack is an
+                // error. Report it and continue at the next command
+                // — the outcome the engine's panic catch produced
+                // when this panicked — without panicking: a caught
+                // panic still prints to stderr, and direct process()
+                // callers have no catch. Same pattern as the
+                // unevaluatable IF conditions.
                 if ctx.repeaters.is_empty() {
-                    panic!("Stack empty.");
+                    ctx.playback.show_message(&format!(
+                        "Error executing command '{}':\nStack empty.",
+                        self.command_name()
+                    ));
+                    return None;
                 }
                 // Pop every repeater whose loop this jump leaves
                 // (matching ENDREPEAT at or before the landing row).
@@ -1941,20 +1949,42 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Stack empty.")]
-    fn exit_loop_stray_endrepeat_with_index_panics_on_empty_stack() {
+    fn exit_loop_stray_endrepeat_with_index_reports_error_on_empty_stack() {
         // EXIT LOOP outside any loop but with a stray ENDREPEAT
-        // ahead finds that ENDREPEAT and then pops an empty stack —
-        // the index must not turn this into the truncation path.
+        // ahead finds that ENDREPEAT while no repeater is active
+        // (also reached by jumping into a loop body whose REPEAT
+        // never executed). Playback must report the error and
+        // continue at the next command — the same user-visible
+        // outcome the engine's panic catch produced — without
+        // panicking: a caught panic still prints to stderr, and
+        // direct process() callers have no catch at all. The index
+        // must not turn this into the truncation path either.
         use crate::command::StructureIndex;
+
+        struct RecordingPlayback {
+            messages: Mutex<Vec<String>>,
+        }
+        impl PlaybackHost for RecordingPlayback {
+            fn is_stopped(&self) -> bool {
+                false
+            }
+            fn pause_playback(&mut self) {}
+            fn resume_playback(&mut self) {}
+            fn stop_playback(&mut self) {}
+            fn pause_play_wait_for_user(&mut self) {}
+            fn resume_play_wait_for_user(&mut self) {}
+            fn show_message(&self, text: &str) {
+                self.messages.lock().unwrap().push(text.to_string());
+            }
+        }
+
         let commands = vec![cmd(CommandKind::Other), cmd(CommandKind::EndRepeat)];
         let index = StructureIndex::build(&commands);
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
         let host = MockHost;
-        let mut playback = MockPlayback {
-            stopped: AtomicBool::new(false),
-            paused: AtomicBool::new(false),
+        let mut playback = RecordingPlayback {
+            messages: Mutex::new(Vec::new()),
         };
         let settings = Settings::default();
         let mut cx = ctx(
@@ -1967,7 +1997,12 @@ mod tests {
             &settings,
         );
         cx.structure = Some(&index);
-        ExitLoopCommand.process(&mut cx);
+        assert_eq!(ExitLoopCommand.process(&mut cx), None);
+        assert!(repeaters.is_empty());
+        assert_eq!(
+            playback.messages.lock().unwrap().as_slice(),
+            ["Error executing command 'EXIT LOOP':\nStack empty."]
+        );
     }
 
     /// Deterministic LCG for the property tests below.
@@ -2146,8 +2181,8 @@ mod tests {
                     &settings,
                 );
                 cx.structure = Some(&index);
-                // EXIT LOOP on an empty stack panics; playback
-                // catches it and continues at the next command.
+                // EXIT LOOP on an empty stack reports an error and
+                // continues at the next command (no jump).
                 let jump = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     match kinds[pc] {
                         Repeat => {
