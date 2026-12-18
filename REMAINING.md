@@ -7,6 +7,21 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: engine wait_ 40/0, ui settings 15/0): WAIT FOR
+  CURSOR now warns once per process on hosts that cannot query the
+  wait cursor (macOS, Wayland-native, headless, X11 without
+  XFixes) instead of silently returning at the first poll as if
+  the cursor were idle, and suggests WAIT FOR WINDOW or a DELAY;
+  and clicking a Settings tab header now moves focus to the tab
+  strip, so Esc/Enter/arrow keys keep working instead of focus
+  being lost entirely when the page holding the focused control
+  is hidden. Residuals: the WAIT FOR CURSOR warning goes to
+  stderr like the WAIT FOR USER no-watch warning, not the GUI
+  warning queue, and the command stays a no-op where no API
+  exists; other tabbed dialogs may share the header-click focus
+  pattern (not yet checked); real-desktop GUI behaviour remains
+  DOC-20.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: ui find_/type_ahead/record-strip 30/0): Find
   repeat no longer resumes from a stale byte offset after the
   document was replaced (open/new/record-adopt clears the resume
