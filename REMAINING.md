@@ -6,6 +6,29 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head 232eb09: engine misc/launcher 33/0, ui
+  copy/save-pick/compile-dialog 6/0 under Xvfb; slice-level
+  aarch64-apple-darwin and x86_64-pc-windows-gnu engine
+  cross-checks): save picks are now validated before the
+  overwrite confirmation — COPY FILE "To" rejects a non-UTF-8
+  existing target (and compile-to-EXE rejects output naming the
+  open macro) with a re-pick/abort instead of asking "replace
+  it?" first and only then refusing the path; and OPEN FILE /
+  OPEN WEBSITE now observe stop — a stop landing before the
+  command no longer launches anything, and the Linux/macOS
+  launcher and association-query waits poll stop and abandon
+  promptly instead of holding playback finish for up to ~5 s
+  (the spawned launcher is detached, never killed; elevation
+  prompts stay deliberate). The rest of the long-command
+  pause/stop surface audited already correct or deliberate
+  (pause parks at command boundaries). Residuals: native save
+  panels still ask overwrite inside the picker before the app
+  sees the path, RUN CSHARP's post-exit pipe drain (up to ~2-4 s
+  if a grandchild holds the pipe) does not poll stop, capture
+  host calls and modal elevation prompts are not interruptible
+  from the engine, and real-desktop picker/launcher behaviour
+  remains DOC-20.
 - Four more audit slices merged 2026-12-19 (targeted tests green on
   the merged head e53773f: engine first_screen/warning 21/0+1
   ignored, ui edit_browse/launcher/non_utf8 96/0 under Xvfb):
