@@ -586,11 +586,32 @@ impl PlatformHost for WindowsHost {
 
     /// `IfProcessExistsCommand.FindProcessByName` via Toolhelp32 snapshot.
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
-        process::process_exists(name, treat_as_regex)
+        // Playback (WAIT FOR PROCESS polls this): queue the
+        // warn-once GUI warning for an unevaluatable pattern
+        // instead of the stderr-only log.
+        process::process_exists_warned(name, treat_as_regex, &|pattern, what| {
+            self.queue_backend_warning(
+                &crate::backends::process_match::unsupported_process_pattern_key(pattern),
+                crate::backends::process_match::unsupported_process_pattern_warning(what),
+            );
+        })
     }
     /// `btnTest_Click` variant — `None` on the specified throw paths.
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
         process::process_exists_checked(name, treat_as_regex)
+    }
+    /// IF PROCESS EXISTS playback: checked matching, GUI warning.
+    fn process_exists_checked_for_playback(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+    ) -> Option<bool> {
+        process::process_exists_checked_warned(name, treat_as_regex, &|pattern, what| {
+            self.queue_backend_warning(
+                &crate::backends::process_match::unsupported_process_pattern_key(pattern),
+                crate::backends::process_match::unsupported_process_pattern_warning(what),
+            );
+        })
     }
     /// `Process.GetProcesses().Select(p => p.ProcessName)` — EditWaitProcessForm.
     fn process_names(&self) -> Vec<String> {

@@ -504,7 +504,20 @@ impl PlatformHost for MacosHost {
 
     fn send_key(&self, vk: i32, event: KeyboardEventType) {
         self.stamp_injected();
-        input::post_key(vk, event);
+        if !input::post_key(vk, event) {
+            // Unmapped VK or event-creation failure: the key never
+            // landed, but playback carried on as if it had — the
+            // same silent drop the mouse-button arm already warns
+            // about. Warn once per host, not per key in a loop.
+            self.queue_backend_warning(
+                "macos-key-post-failed",
+                format!(
+                    "Key event (VK 0x{vk:02X}) could not be posted \
+                     (unmapped key or event creation failed); the key \
+                     was skipped"
+                ),
+            );
+        }
     }
 
     /// macOS paste chord is Cmd+V, not Ctrl+V: VK_LWIN maps to
@@ -1059,12 +1072,34 @@ impl PlatformHost for MacosHost {
     /// macOS gets the same coverage; the engine-level command is
     /// cross-platform so this implementation implements it for real).
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
-        process::process_exists(name, treat_as_regex)
+        // Playback (WAIT FOR PROCESS polls this): queue the
+        // warn-once GUI warning for an unevaluatable pattern
+        // instead of the stderr-only log.
+        process::process_exists_warned(name, treat_as_regex, &|pattern, what| {
+            self.queue_backend_warning(
+                &crate::backends::process_match::unsupported_process_pattern_key(pattern),
+                crate::backends::process_match::unsupported_process_pattern_warning(what),
+            );
+        })
     }
 
     /// `btnTest_Click` variant — `None` on the specified throw paths.
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
         process::process_exists_checked(name, treat_as_regex)
+    }
+
+    /// IF PROCESS EXISTS playback: checked matching, GUI warning.
+    fn process_exists_checked_for_playback(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+    ) -> Option<bool> {
+        process::process_exists_checked_warned(name, treat_as_regex, &|pattern, what| {
+            self.queue_backend_warning(
+                &crate::backends::process_match::unsupported_process_pattern_key(pattern),
+                crate::backends::process_match::unsupported_process_pattern_warning(what),
+            );
+        })
     }
 
     /// `Process.GetProcesses().Select(p => p.ProcessName)` — EditWaitProcessForm.
@@ -2060,6 +2095,22 @@ mod tests {
         assert_eq!(split_arguments(r#"""""#), vec![""]);
         // An unbalanced quote opens a group that runs to end-of-string.
         assert_eq!(split_arguments(r#"a "b c"#), vec!["a", "b c"]);
+    }
+
+    #[test]
+    fn send_key_failure_queues_warn_once() {
+        // An unmapped VK posts nothing; that used to be discarded
+        // silently while playback continued as if the key landed.
+        // Now the first failure queues the warn-once GUI warning
+        // and repeats stay deduplicated. 0xFF has no macOS keycode
+        // and no media-key mapping, so nothing is injected.
+        let host = MacosHost::new();
+        host.send_key(0xFF, crate::primitives::KeyboardEventType::KeyDown);
+        host.send_key(0xFF, crate::primitives::KeyboardEventType::KeyUp);
+        let warnings = host.take_backend_warnings();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("could not be posted"), "{warnings:?}");
+        assert!(host.take_backend_warnings().is_empty());
     }
 
     #[test]

@@ -492,6 +492,13 @@ pub struct CloseWindowCommand {
 
 impl MacroCommand for CloseWindowCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        if self.treat_as_regex {
+            crate::commands_if::warn_unsupported_window_regex(
+                ctx.host,
+                &self.window_caption,
+                "CLOSE WINDOW",
+            );
+        }
         ctx.host
             .close_window_by_title(&self.window_caption, self.treat_as_regex);
         None
@@ -537,6 +544,13 @@ pub struct SwitchToWindowCommand {
 
 impl MacroCommand for SwitchToWindowCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        if self.treat_as_regex {
+            crate::commands_if::warn_unsupported_window_regex(
+                ctx.host,
+                &self.window_caption,
+                "SWITCH TO WINDOW",
+            );
+        }
         ctx.host
             .switch_to_window_by_title(&self.window_caption, self.treat_as_regex);
         None
@@ -643,6 +657,13 @@ impl MacroCommand for MoveWindowCommand {
         } else {
             None
         };
+        if self.treat_as_regex {
+            crate::commands_if::warn_unsupported_window_regex(
+                ctx.host,
+                &self.window_caption,
+                "MOVE WINDOW",
+            );
+        }
         ctx.host.set_window_rect_by_title(
             &self.window_caption,
             self.treat_as_regex,
@@ -1260,6 +1281,7 @@ mod tests {
         pub opened_files: Mutex<Vec<(String, String, bool)>>,
         pub vpn: Mutex<Vec<String>>,
         pub window_ops: Mutex<Vec<String>>,
+        pub backend_warnings: Mutex<Vec<(String, String)>>,
     }
 
     impl MockHost {
@@ -1362,6 +1384,12 @@ mod tests {
                 .unwrap()
                 .push(format!("move:{title}:state={state}:rect={rect:?}"));
         }
+        fn queue_backend_warning(&self, key: &str, msg: String) {
+            self.backend_warnings
+                .lock()
+                .unwrap()
+                .push((key.to_string(), msg));
+        }
     }
 
     impl MockHost {
@@ -1378,6 +1406,7 @@ mod tests {
                 opened_files: Mutex::new(Vec::new()),
                 vpn: Mutex::new(Vec::new()),
                 window_ops: Mutex::new(Vec::new()),
+                backend_warnings: Mutex::new(Vec::new()),
             }
         }
         /// Fill the capture buffer with a solid `0xRRGGBB` color.
@@ -1755,6 +1784,85 @@ mod tests {
             *host.window_ops.lock().unwrap(),
             ["close:A : B".to_string(), "switch:N".to_string()]
         );
+    }
+
+    #[test]
+    fn window_ops_unsupported_regex_queue_warn_once_key() {
+        // CLOSE/SWITCH/MOVE with a pattern no engine here can
+        // evaluate used to log to stderr per execution in the
+        // backend find_window (twice for MOVE, never on macOS).
+        // The command layer now queues the warn-once GUI warning
+        // under a per-command+pattern key — the host dedupes by
+        // key, so repeats carry the identical key — while the op
+        // still dispatches (backend no-match) and valid/literal
+        // captions queue nothing.
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        let pat = "(?(a|b)c|d)Notepad";
+        for _ in 0..2 {
+            run(
+                &mut CloseWindowCommand {
+                    window_caption: pat.into(),
+                    treat_as_regex: true,
+                },
+                &host,
+                &mut pb,
+            );
+        }
+        run(
+            &mut SwitchToWindowCommand {
+                window_caption: pat.into(),
+                treat_as_regex: true,
+            },
+            &host,
+            &mut pb,
+        );
+        run(
+            &mut MoveWindowCommand {
+                window_caption: pat.into(),
+                treat_as_regex: true,
+                state: 0,
+                rect: Rect::new(0, 0, 10, 10),
+            },
+            &host,
+            &mut pb,
+        );
+        // Valid regex and literal mode: no warning.
+        run(
+            &mut CloseWindowCommand {
+                window_caption: "Note.*".into(),
+                treat_as_regex: true,
+            },
+            &host,
+            &mut pb,
+        );
+        run(
+            &mut CloseWindowCommand {
+                window_caption: pat.into(),
+                treat_as_regex: false,
+            },
+            &host,
+            &mut pb,
+        );
+        let warnings = host.backend_warnings.lock().unwrap();
+        let keys: Vec<&str> = warnings.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                format!("unmatchable-window-regex:CLOSE WINDOW:{pat}"),
+                format!("unmatchable-window-regex:CLOSE WINDOW:{pat}"),
+                format!("unmatchable-window-regex:SWITCH TO WINDOW:{pat}"),
+                format!("unmatchable-window-regex:MOVE WINDOW:{pat}"),
+            ]
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+        );
+        assert!(warnings
+            .iter()
+            .all(|(_, m)| m.contains("treating as no match")));
+        // Every op still dispatched to the host.
+        assert_eq!(host.window_ops.lock().unwrap().len(), 6);
     }
 
     #[test]

@@ -352,12 +352,43 @@ pub(crate) fn warn_unmatchable_window_regex(
     window_name: &str,
     command: &str,
 ) -> bool {
+    warn_window_regex(host, window_name, command, true)
+}
+
+/// Playback warning for CLOSE/SWITCH/MOVE WINDOW patterns using
+/// .NET-only syntax no engine here can evaluate: the backends'
+/// `find_window` used to log that to stderr on EVERY execution
+/// (twice for MOVE's two enumeration passes; macOS not at all), so
+/// a GUI user saw a silent no-op and a headless loop spammed. Queue
+/// the same warn-once GUI warning as IF WINDOW instead. Only the
+/// unsupported case: an invalid-in-both pattern keeps its existing
+/// surface (the Windows/Linux backends panic into the playback
+/// error dialog), so warning here too would double-report it.
+pub(crate) fn warn_unsupported_window_regex(
+    host: &dyn crate::host::PlatformHost,
+    window_name: &str,
+    command: &str,
+) -> bool {
+    warn_window_regex(Some(host), window_name, command, false)
+}
+
+fn warn_window_regex(
+    host: Option<&dyn crate::host::PlatformHost>,
+    window_name: &str,
+    command: &str,
+    include_invalid: bool,
+) -> bool {
     let msg = if let Some(what) = crate::dotnet_regex::unsupported_dotnet_syntax(window_name) {
         format!(
             "{command} pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
         )
-    } else if let UserRegex::Invalid(e) = compile_user_regex(window_name, true) {
-        format!("{command} pattern is not a valid regular expression ({e}); treating as no match")
+    } else if include_invalid {
+        match compile_user_regex(window_name, true) {
+            UserRegex::Invalid(e) => format!(
+                "{command} pattern is not a valid regular expression ({e}); treating as no match"
+            ),
+            _ => return false,
+        }
     } else {
         return false;
     };
@@ -644,9 +675,12 @@ impl MacroCommand for IfProcessExistsCommand {
         // inside the IF body as if the condition were true (same rule as
         // IF ITERATION MOD 0). WAIT FOR PROCESS keeps the unchecked
         // matcher and its error-and-continue behaviour.
+        // The playback variant, not the btnTest checked one: an
+        // unsupported pattern queues the warn-once GUI warning
+        // instead of the stderr-only log the dialog Test path keeps.
         let ok = match ctx
             .host
-            .process_exists_checked(&self.process_name, self.treat_as_regex)
+            .process_exists_checked_for_playback(&self.process_name, self.treat_as_regex)
         {
             Some(ok) => ok,
             None => {
@@ -1359,6 +1393,7 @@ mod tests {
         window_exists: bool,
         process_exists: bool,
         process_invalid_regex: bool,
+        process_playback_calls: Mutex<usize>,
         pixel: Option<u32>,
         capture: Option<ScreenCaptureRgb24>,
         fg_rect: Option<Rect>,
@@ -1397,6 +1432,10 @@ mod tests {
             } else {
                 Some(self.process_exists)
             }
+        }
+        fn process_exists_checked_for_playback(&self, name: &str, re: bool) -> Option<bool> {
+            *self.process_playback_calls.lock().unwrap() += 1;
+            self.process_exists_checked(name, re)
         }
         fn get_pixel_rgb(&self, _x: i32, _y: i32) -> Option<u32> {
             self.pixel
@@ -2789,5 +2828,9 @@ mod tests {
             &settings,
         );
         assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+        // Playback goes through the GUI-warning variant, not the
+        // btnTest checked one (unsupported patterns queue warn-once
+        // there instead of logging stderr-only).
+        assert_eq!(*host.process_playback_calls.lock().unwrap(), 1);
     }
 }
