@@ -999,7 +999,7 @@ impl InstanceServer {
             // `LastOpenFile` at startup so a stale hand-off from a dead
             // second instance can't replay on the next WM_SHOWME.
             if kind == InstanceKind::Recorder {
-                win32::write_last_open_file("");
+                win32::write_last_open_file(Path::new(""));
             }
             match win32::BroadcastListener::start(kind, handler) {
                 Ok(listener) => server.broadcast = Some(listener),
@@ -1210,9 +1210,47 @@ fn handle_client(mut stream: TcpStream, on_request: &impl Fn(ShowMeRequest)) -> 
 // falls back to the Win32 broadcast when no port peer answers — which
 // is exactly the specified behaviour-vs-port case.
 
+/// Encode wide units as a NUL-terminated `REG_SZ` payload.
+///
+/// The units are carried verbatim, never through a `String`: a
+/// Windows file name may contain unpaired surrogates (legal on
+/// NTFS, held by `OsString` as WTF-8), and a lossy conversion
+/// would bake U+FFFD into the registry, so the receiving instance
+/// would look for a different file than the one that was opened.
+/// Kept outside the Windows module so the round-trip is testable
+/// on every platform.
+#[cfg(any(windows, test))]
+fn reg_sz_bytes_from_wide_units(units: impl IntoIterator<Item = u16>) -> Vec<u8> {
+    units
+        .into_iter()
+        .chain(Some(0))
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+/// Decode a `REG_SZ` payload back to its wide units, verbatim.
+/// Trailing NUL terminators are stripped (values written by older
+/// builds are plain UTF-16 text with one terminator and read back
+/// exactly as before); a missing terminator and a stray odd
+/// trailing byte are tolerated.
+#[cfg(any(windows, test))]
+fn wide_units_from_reg_sz_bytes(bytes: &[u8]) -> Vec<u16> {
+    let mut units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    while units.last() == Some(&0) {
+        units.pop();
+    }
+    units
+}
+
 #[cfg(windows)]
 mod win32 {
+    use std::ffi::OsString;
     use std::io;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
     use std::sync::mpsc::{channel, Sender};
     use std::thread::JoinHandle;
     use std::time::Duration;
@@ -1230,7 +1268,10 @@ mod win32 {
         WM_CLOSE, WM_DESTROY, WM_NCCREATE, WNDCLASSW, WNDCLASS_STYLES, WS_OVERLAPPED,
     };
 
-    use super::{dispatch_request, AcquireError, InstanceKind, RequestHandler, ShowMeRequest};
+    use super::{
+        dispatch_request, reg_sz_bytes_from_wide_units, wide_units_from_reg_sz_bytes, AcquireError,
+        InstanceKind, RequestHandler, ShowMeRequest,
+    };
 
     /// `HKCU\Software\OpenMacroRecorder` — same subkey
     /// `settings_store` uses for the E1 import/export.
@@ -1312,29 +1353,44 @@ mod win32 {
 
     // ---------------- LastOpenFile registry hand-off ----------------
 
-    /// `Registry.CurrentUser.CreateSubKey(...).SetValue("LastOpenFile",
-    /// value)` — C# writes a REG_SZ; an empty string clears the slot
-    /// (the first-instance startup clear in `Program.Main`).
-    pub fn write_last_open_file(value: &str) {
+    /// Write the hand-off path as a `REG_SZ`, an empty path
+    /// clearing the slot (the first-instance startup clear). The
+    /// path's wide units go to the registry verbatim via
+    /// `encode_wide`, so a name holding unpaired surrogates
+    /// survives the hand-off instead of being mangled to U+FFFD.
+    pub fn write_last_open_file(value: &Path) {
         let Ok((key, _)) =
             winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(REGISTRY_SUBKEY)
         else {
             return;
         };
-        let _ = key.set_value(LAST_OPEN_FILE, &value.to_string());
+        let raw = winreg::RegValue {
+            bytes: reg_sz_bytes_from_wide_units(value.as_os_str().encode_wide()),
+            vtype: winreg::enums::REG_SZ,
+        };
+        let _ = key.set_raw_value(LAST_OPEN_FILE, &raw);
     }
 
-    /// `MainForm.ShowMe`'s `GetValue("LastOpenFile", "")` read —
-    /// `None` for missing/empty (`string.IsNullOrEmpty` -> no open).
-    fn read_last_open_file() -> Option<String> {
+    /// Read the hand-off path back — `None` for a missing, empty,
+    /// or non-string value (no open, plain bring-to-front). The
+    /// stored units are rebuilt with `OsString::from_wide`, never
+    /// through a lossy `String`, so unpaired surrogates in the
+    /// name reach the receiver intact. Plain-text values written
+    /// by older builds are ordinary UTF-16 `REG_SZ` and read back
+    /// unchanged.
+    fn read_last_open_file() -> Option<PathBuf> {
         let key = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
             .open_subkey(REGISTRY_SUBKEY)
             .ok()?;
-        let value: String = key.get_value(LAST_OPEN_FILE).unwrap_or_default();
-        if value.is_empty() {
+        let raw = key.get_raw_value(LAST_OPEN_FILE).ok()?;
+        if raw.vtype != winreg::enums::REG_SZ && raw.vtype != winreg::enums::REG_EXPAND_SZ {
+            return None;
+        }
+        let units = wide_units_from_reg_sz_bytes(&raw.bytes);
+        if units.is_empty() {
             None
         } else {
-            Some(value)
+            Some(PathBuf::from(OsString::from_wide(&units)))
         }
     }
 
@@ -1349,12 +1405,7 @@ mod win32 {
             // is that raw arg (or absent -> `""`), except a relative
             // spelling arrives absolutized against the forwarding
             // process's cwd so the receiver opens the same file.
-            write_last_open_file(
-                &request
-                    .path
-                    .as_deref()
-                    .map_or_else(String::new, |p| p.to_string_lossy().into_owned()),
-            );
+            write_last_open_file(request.path.as_deref().unwrap_or(Path::new("")));
         }
         let name = match kind {
             InstanceKind::Recorder => "WM_SHOWME",
@@ -1392,7 +1443,7 @@ mod win32 {
         fn make_request(&self) -> ShowMeRequest {
             match self.kind {
                 InstanceKind::Recorder => ShowMeRequest {
-                    path: read_last_open_file().map(std::path::PathBuf::from),
+                    path: read_last_open_file(),
                     ..ShowMeRequest::default()
                 },
                 InstanceKind::Launcher => ShowMeRequest::default(),
@@ -2435,5 +2486,59 @@ mod tests {
         assert_eq!(port_scope_for(&real), port_scope_for(&link));
         assert_eq!(port_scope_for(&real), port_scope_for(&real.join(".")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The registry hand-off must carry a path's wide units
+    /// verbatim: a Windows name may hold unpaired surrogates, and
+    /// a lossy `String` round-trip would replace them with
+    /// U+FFFD, pointing the receiving instance at another file.
+    #[test]
+    fn last_open_file_wide_units_round_trip_unpaired_surrogates() {
+        // `C:\bad-<lone high>x<lone low>.mcr`
+        let units: Vec<u16> = vec![
+            b'C' as u16,
+            b':' as u16,
+            b'\\' as u16,
+            b'b' as u16,
+            b'a' as u16,
+            b'd' as u16,
+            b'-' as u16,
+            0xD800,
+            b'x' as u16,
+            0xDC00,
+            b'.' as u16,
+            b'm' as u16,
+            b'c' as u16,
+            b'r' as u16,
+        ];
+        let bytes = reg_sz_bytes_from_wide_units(units.iter().copied());
+        assert_eq!(&bytes[bytes.len() - 2..], &[0, 0], "NUL terminator");
+        let back = wide_units_from_reg_sz_bytes(&bytes);
+        assert_eq!(back, units);
+        assert!(!back.contains(&0xFFFD), "no replacement characters");
+    }
+
+    /// Values written by older builds are plain UTF-16 text with
+    /// a NUL terminator and must read back unchanged; the empty
+    /// startup clear and unterminated/odd-length payloads decode
+    /// the same way the previous `String` read treated them.
+    #[test]
+    fn last_open_file_wide_units_read_legacy_plain_text() {
+        let plain: Vec<u16> = r"C:\macros\a.mcr".encode_utf16().collect();
+        let bytes = reg_sz_bytes_from_wide_units(plain.iter().copied());
+        assert_eq!(wide_units_from_reg_sz_bytes(&bytes), plain);
+        // No terminator at all.
+        assert_eq!(
+            wide_units_from_reg_sz_bytes(&bytes[..bytes.len() - 2]),
+            plain
+        );
+        // Extra terminators and a stray odd trailing byte.
+        let mut padded = bytes.clone();
+        padded.extend_from_slice(&[0, 0, 0x41]);
+        assert_eq!(wide_units_from_reg_sz_bytes(&padded), plain);
+        // The startup clear: empty in, empty out.
+        assert_eq!(reg_sz_bytes_from_wide_units([]), vec![0, 0]);
+        assert!(wide_units_from_reg_sz_bytes(&[0, 0]).is_empty());
+        assert!(wide_units_from_reg_sz_bytes(&[]).is_empty());
     }
 }
