@@ -16,9 +16,10 @@ use crate::commands::flow::skip_to_else_or_endif;
 use crate::dotnet_regex::{compile_user_regex, fancy_is_match, UserRegex};
 use crate::primitives::{ClipboardCompareType, Rect};
 use crate::screen_match::{
-    capture_with_cursor_park_located, decode_needle_cached, established_screen_bounds, find_pixel,
-    get_bitmap_as_base64, get_pixel_color, is_decodable_image, search_bitmap_in_capture,
-    set_cursor_to_match,
+    capture_with_cursor_park_located, capture_with_cursor_park_located_stoppable,
+    decode_needle_cached, established_screen_bounds, established_screen_bounds_stoppable,
+    find_pixel, find_pixel_stoppable, get_bitmap_as_base64, get_pixel_color,
+    get_pixel_color_stoppable, is_decodable_image, search_bitmap_in_capture, set_cursor_to_match,
 };
 
 /// Shared `IfMacroCommand.ProcessCommand`: `None` (continue) when the
@@ -843,7 +844,13 @@ impl MacroCommand for IfPixelColorCommand {
         // `GetPixelUintColor` never fails: `GetPixel` returns
         // CLR_INVALID (0xFFFFFFFF), swapped to 0x00FF00FF — so a failed
         // read still feeds the NOTEquals comparison.
-        let c = get_pixel_color(self.x, self.y, ctx.host).unwrap_or(0x00FF00FF);
+        let c = get_pixel_color_stoppable(self.x, self.y, ctx.host, Some(&*ctx.playback))
+            .unwrap_or(0x00FF00FF);
+        if ctx.playback.is_stopped() {
+            // Aborted before/during the read: no branch jump, the
+            // playback boundary finishes the run.
+            return None;
+        }
         let flag = self.color == c;
         if_process(if self.not_equals { !flag } else { flag }, ctx)
     }
@@ -921,14 +928,18 @@ pub struct IfPixelFoundCommand {
 
 impl MacroCommand for IfPixelFoundCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        let ok = find_pixel(
+        let ok = find_pixel_stoppable(
             self.color,
             self.foreground_window_only,
             self.search_in_rect,
             self.rectangle_to_search_in,
             ctx.host,
+            Some(&*ctx.playback),
         )
         .is_some();
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         if_process(ok, ctx)
     }
     fn command_name(&self) -> &'static str {
@@ -1055,6 +1066,9 @@ impl IfImageCommand {
 impl MacroCommand for IfImageCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         let result = self.evaluate(ctx);
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         if_process(result, ctx)
     }
     fn command_name(&self) -> &'static str {
@@ -1130,10 +1144,12 @@ impl IfImageCommand {
         // open-recorder-rs-0uv; negative origins included on macOS).
         let region = self
             .search_region
-            .unwrap_or_else(|| established_screen_bounds(ctx.host));
+            .unwrap_or_else(|| established_screen_bounds_stoppable(ctx.host, Some(&*ctx.playback)));
         // Origin-aware capture (bead open-recorder-rs-74h) + cached needle
         // decode (bead open-recorder-rs-fci) — same rationale as FIND IMAGE.
-        let Some(cap) = capture_with_cursor_park_located(region, ctx.host) else {
+        let Some(cap) =
+            capture_with_cursor_park_located_stoppable(region, ctx.host, Some(&*ctx.playback))
+        else {
             return self.not_found;
         };
         let Some(bytes) = &self.image_bytes else {
@@ -1422,6 +1438,10 @@ mod tests {
         /// `(key, message)` pairs queued via `queue_backend_warning`,
         /// deduplicated by key like the real GUI backends.
         backend_warnings: Mutex<Vec<(String, String)>>,
+        capture_calls: std::sync::atomic::AtomicUsize,
+        pixel_calls: std::sync::atomic::AtomicUsize,
+        cursor: Mutex<Option<(i32, i32)>>,
+        set_cursor_calls: Mutex<Vec<(i32, i32)>>,
     }
 
     impl PlatformHost for MockHost {
@@ -1458,10 +1478,19 @@ mod tests {
             self.process_exists_checked(name, re)
         }
         fn get_pixel_rgb(&self, _x: i32, _y: i32) -> Option<u32> {
+            self.pixel_calls.fetch_add(1, Ordering::SeqCst);
             self.pixel
         }
         fn capture_screen_rgb24(&self, _rect: Rect) -> Option<ScreenCaptureRgb24> {
+            self.capture_calls.fetch_add(1, Ordering::SeqCst);
             self.capture.clone()
+        }
+        fn get_cursor_pos(&self) -> Option<(i32, i32)> {
+            *self.cursor.lock().unwrap()
+        }
+        fn set_cursor_pos(&self, x: i32, y: i32) {
+            *self.cursor.lock().unwrap() = Some((x, y));
+            self.set_cursor_calls.lock().unwrap().push((x, y));
         }
         fn get_foreground_window_rect(&self) -> Option<Rect> {
             self.fg_rect
@@ -2155,6 +2184,95 @@ mod tests {
             &settings,
         );
         assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+    }
+
+    #[test]
+    fn screen_ifs_stopped_before_capture_never_capture_or_branch() {
+        // Stop observed at command entry must not start a capture
+        // (Wayland-native first capture can pop portal consent and
+        // block seconds for a frame) and must not take the IF branch
+        // jump — playback is ending, the next boundary finishes.
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let settings = Settings::default();
+        let rgb = vec![0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF];
+        let host = MockHost {
+            width: 2,
+            height: 2,
+            pixel: Some(0xFF0000),
+            capture: Some(ScreenCaptureRgb24 {
+                width: 2,
+                height: 2,
+                rgb24: rgb,
+            }),
+            ..Default::default()
+        };
+        *host.cursor.lock().unwrap() = Some((0, 0));
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(true),
+            confirm: false,
+        };
+
+        // IF PIXEL COLOR (would match): no host pixel read.
+        let mut repeaters = Vec::new();
+        let mut c = IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 0,
+            y: 0,
+            color: 0xFF0000,
+            not_equals: false,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+        assert_eq!(host.pixel_calls.load(Ordering::SeqCst), 0);
+
+        // IF PIXEL FOUND (absent colour would jump to ELSE): no
+        // capture, no jump.
+        let mut repeaters = Vec::new();
+        let mut c = IfPixelFoundCommand {
+            color: 0x123456,
+            foreground_window_only: false,
+            search_in_rect: false,
+            rectangle_to_search_in: Rect::EMPTY,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+        assert_eq!(host.capture_calls.load(Ordering::SeqCst), 0);
+
+        // IF IMAGE (not_found would jump): no park, no capture, no jump.
+        let mut repeaters = Vec::new();
+        let mut c = IfImageCommand {
+            image_bytes: None,
+            position_mouse_to_img: true,
+            similarity: 0,
+            not_found: true,
+            search_region: None,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+        assert_eq!(host.capture_calls.load(Ordering::SeqCst), 0);
+        assert!(host.set_cursor_calls.lock().unwrap().is_empty());
     }
 
     #[test]
