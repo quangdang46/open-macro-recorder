@@ -974,6 +974,20 @@ evidence from the named platform before it is marked done.
   launcher bin 3/0 on the merged head; real GNOME/KDE watcher
   death/return and macOS status-item checks remain DOC-20).
 
+- Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: ui launcher bin 18/0, engine recent 9/0): the
+  launcher exit prompt (tray Exit / forwarded Exit / caption X) no
+  longer latches the window shut if saving or the native confirm
+  prompt panics, and a second Exit arriving during the first
+  prompt's nested modal loop no longer stacks a second save/confirm;
+  and Recent Files now dedupes symlink and `..` spellings of the
+  same macro by canonical path (existing files only), ignores blank
+  paths, and enforces the 5-entry cap even for over-cap caller
+  lists. Residuals: real tray behaviour on Windows/macOS, a dead
+  network-share Recent entry possibly slowing canonicalisation at
+  load, and case-variant spellings of a since-deleted file on
+  Windows remain DOC-20.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
