@@ -494,6 +494,16 @@ pub(crate) struct Inner {
     /// `with_record_starting` scopes and concurrent hotkey-thread calls
     /// can overlap before the lifecycle mutex serializes them.
     record_starting: AtomicU64,
+    /// Depth counter for playback-start critical sections
+    /// (`start_playback` and the strip Play-again restart) — the
+    /// playback twin of `record_starting`. An OS close of the
+    /// playback strip landing inside one must keep the strip
+    /// shown: stopping then is unreliable (the engine slot /
+    /// dismissed flag are reset mid-start and `engine.start()`
+    /// still runs), and hiding would strand the newborn run with
+    /// no stop/pause control (the shell tick's shown-latch never
+    /// re-shows the strip).
+    playback_starting: AtomicU64,
     /// Replace-mode overwrite confirmation in flight
     /// (`(mode, at_index)` like `_recordMode`/`_pendingRecordAt`).
     pending_record_confirm: Mutex<Option<(RecordMergeMode, Option<usize>)>>,
@@ -663,6 +673,26 @@ impl Inner {
         self.record_starting.fetch_add(1, Ordering::SeqCst);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         self.record_starting.fetch_sub(1, Ordering::SeqCst);
+        match result {
+            Ok(r) => r,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    /// `true` while a playback start (fresh `start_playback` or a
+    /// strip Play-again restart) is between entry and return.
+    fn playback_start_in_progress(&self) -> bool {
+        self.playback_starting.load(Ordering::SeqCst) > 0
+    }
+
+    /// Run `f` inside a `playback_starting` scope; the depth is
+    /// dropped on every exit and a panic is resumed after the drop
+    /// so it can't wedge strip closes forever. Scopes nest safely
+    /// (counter).
+    fn with_playback_starting<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.playback_starting.fetch_add(1, Ordering::SeqCst);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        self.playback_starting.fetch_sub(1, Ordering::SeqCst);
         match result {
             Ok(r) => r,
             Err(payload) => std::panic::resume_unwind(payload),
@@ -2015,9 +2045,25 @@ impl Inner {
         self.start_playback(PlayMode::PlayAllThenRecord, plays, commands, 0);
     }
 
+    /// `StartPlayback` entry — the whole start runs inside a
+    /// `playback_starting` scope so an OS close of the playback
+    /// strip landing mid-start keeps the strip shown instead of
+    /// stranding the newborn run (see the field docs).
+    fn start_playback(
+        &self,
+        mode: PlayMode,
+        plays: i32,
+        commands: Vec<SharedCommand>,
+        start_index: usize,
+    ) {
+        self.with_playback_starting(|| {
+            self.start_playback_inner(mode, plays, commands, start_index)
+        })
+    }
+
     /// `StartPlayback` core: snapshot plays, build the engine, wire events,
     /// hand off hotkeys, start, hide the main window.
-    fn start_playback(
+    fn start_playback_inner(
         &self,
         mode: PlayMode,
         plays: i32,
@@ -2159,9 +2205,14 @@ impl Inner {
     /// Playback strip pause/play button — `tbtnPlayPause_Click` ->
     /// `PauseResume` (restarts after finish, like the specified).
     fn play_pause_toggle_inner(&self) {
-        if let Some(engine) = self.engine() {
-            engine.pause_resume();
-        }
+        // On a stopped engine this RESTARTS playback (strip
+        // Play-again) — a start like any other for the strip
+        // OS-close guard.
+        self.with_playback_starting(|| {
+            if let Some(engine) = self.engine() {
+                engine.pause_resume();
+            }
+        })
     }
 
     /// Playback strip abort button — `_engine.Stop()`.
@@ -2486,6 +2537,7 @@ impl RecorderApp {
             portal_recording_warned: AtomicBool::new(false),
             record_lifecycle: Mutex::new(()),
             record_starting: AtomicU64::new(0),
+            playback_starting: AtomicU64::new(0),
             pending_record_confirm: Mutex::new(None),
             record_mode: Mutex::new(RecordMergeMode::Replace),
             pending_record_at: Mutex::new(None),
@@ -3103,6 +3155,28 @@ impl RecorderApp {
         self.play_stop();
         self.inner.run_pending_playback_finish();
     }
+
+    /// OS close request on the playback strip window (Alt+F4 / WM
+    /// close — reachable once the strip holds focus, e.g. after a
+    /// Pause click on Linux). The strip's own Close button runs
+    /// [`Self::playback_strip_close`], but letting the window hide
+    /// on its own would strand the run: playback continues (or
+    /// stays paused / in WAIT FOR USER) with the main window
+    /// hidden and the shell tick's shown-latch never re-shows the
+    /// strip, leaving no stop/pause control. Closing the strip is
+    /// the Close button, so stop playback the same way. Returns
+    /// whether the window may hide — `false` while a start is
+    /// still in flight (stopping then is unreliable and hiding
+    /// would strand the newborn run; the strip stays up and the
+    /// user can close/stop again), including a start that began
+    /// while this close was stopping the previous run.
+    pub fn playback_strip_close_requested(&self) -> bool {
+        if self.inner.playback_start_in_progress() {
+            return false;
+        }
+        self.playback_strip_close();
+        !self.inner.playback_start_in_progress()
+    }
 }
 
 impl Default for RecorderApp {
@@ -3712,6 +3786,72 @@ mod tests {
         app.play_all();
         assert!(app.playback_strip_visible());
         assert!(wait_for(|| app.playback_state().finished));
+    }
+
+    #[test]
+    fn playback_strip_os_close_stops_playback_and_allows_hide() {
+        // The strip's Close button stops playback, but an OS close
+        // (Alt+F4 / WM close once the strip holds focus, e.g.
+        // after clicking Pause on Linux) had no handler: the
+        // window hid while the run continued — or stayed paused /
+        // in WAIT FOR USER — with the main window hidden and no
+        // stop control left, because the shell tick's shown-latch
+        // never re-shows the strip. Closing the strip must stop
+        // playback exactly like the Close button.
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(400));
+            c.add(key_cmd(0x41));
+        });
+        // A close landing while a start is still in flight must
+        // keep the window shown and stop nothing.
+        app.inner.with_playback_starting(|| {
+            assert!(!app.playback_strip_close_requested());
+        });
+        assert!(!app.is_playing());
+
+        // Live run: close stops it and may hide at once; the
+        // finish tail restores the main window.
+        app.play_all();
+        assert!(app.playback_strip_visible());
+        assert!(app.playback_strip_close_requested());
+        assert!(!app.playback_strip_visible());
+        assert!(wait_for(|| app.playback_state().finished));
+        assert!(wait_for(|| app.main_window_visible()));
+        assert!(app.last_playback_result().is_some());
+        assert!(!app.is_playing());
+
+        // A close request with no live run (stale, after the
+        // finish) still allows the hide.
+        assert!(app.playback_strip_close_requested());
+
+        // Paused run: close-stop finishes it too (the parked
+        // worker must not strand the strip/main window).
+        app.play_all();
+        std::thread::sleep(Duration::from_millis(60)); // inside the delay
+        app.play_pause_toggle();
+        assert!(app.inner.engine().unwrap().is_paused());
+        assert!(app.playback_strip_close_requested());
+        assert!(wait_for(|| app.playback_state().finished));
+        assert!(wait_for(|| app.main_window_visible()));
+        assert!(!app.is_playing());
+
+        // WAIT FOR USER: pause is disabled in the wait, so the
+        // OS close is a real exit path — it must end the wait.
+        app.with_collection_mut(|c| {
+            c.clear();
+            for cmd in mcr::parse_commands("WAIT FOR USER : 88 : 3 : 1 : 0\n").unwrap() {
+                c.add(cmd);
+            }
+        });
+        app.play_all();
+        assert!(wait_for(|| {
+            app.inner.engine().is_some_and(|e| e.waiting_for_user())
+        }));
+        assert!(app.playback_strip_close_requested());
+        assert!(wait_for(|| app.playback_state().finished));
+        assert!(wait_for(|| app.main_window_visible()));
+        assert!(!app.is_playing());
     }
 
     #[test]

@@ -710,6 +710,22 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 let runtime = state.borrow().runtime.clone();
                 strip.on_close_strip(move || guard_ui_action(|| runtime.playback_strip_close()));
             }
+            {
+                // OS close (Alt+F4 / WM close once the strip holds
+                // focus): the default hide would strand the live
+                // run — or a paused / WAIT FOR USER one — with no
+                // stop control, because the tick's shown-latch
+                // never re-shows the strip. Closing the strip
+                // stops playback instead; keep it up while a
+                // start is still in flight.
+                let runtime = state.borrow().runtime.clone();
+                strip.window().on_close_requested(move || {
+                    match guard_ui_callback(|| runtime.playback_strip_close_requested()) {
+                        Some(true) => slint::CloseRequestResponse::HideWindow,
+                        _ => slint::CloseRequestResponse::KeepWindowShown,
+                    }
+                });
+            }
             strips::install_strip_chrome(&strip);
             apply_strip_hc!(&strip, strips::chrome_theme());
             let _ = strip.hide();
