@@ -3159,6 +3159,41 @@ mod tests {
     }
 
     #[test]
+    fn playback_strip_registers_os_close_handler() {
+        // Alt+F4 / WM close reaches the playback strip once it
+        // holds focus, and Slint's default response hides the
+        // window — stranding a live/paused/waiting run with no
+        // stop control, since the tick's shown-latch never
+        // re-shows it. The stop-first behaviour lives in
+        // `LauncherRuntime::playback_strip_close_requested`
+        // (unit-tested there); this pins the wiring that routes
+        // the OS close into it, since a dropped registration
+        // would silently restore the stranding and no headless
+        // test can create the Slint window to observe it.
+        // Needles are assembled so this test's own source does
+        // not match.
+        let src = include_str!("openrecorder-launcher.rs");
+        let registration = concat!("strip.window().", "on_close_requested");
+        assert_eq!(
+            src.matches(registration).count(),
+            1,
+            "the playback strip must register an OS-close handler"
+        );
+        let call = format!(
+            "guard_ui_callback(|| runtime.{}())",
+            "playback_strip_close_requested"
+        );
+        assert!(src.contains(&call), "OS close must be wired, guarded");
+        // Only an explicit `true` (run stopped, nothing starting)
+        // may hide; a refusal or a panicking callback keeps the
+        // strip — and its stop control — shown.
+        let hide = concat!("Some(true) => slint::CloseRequestResponse::", "HideWindow");
+        let keep = concat!("_ => slint::CloseRequestResponse::", "KeepWindowShown");
+        assert!(src.contains(hide), "strip hide mapping");
+        assert!(src.contains(keep), "strip keep-shown mapping");
+    }
+
+    #[test]
     fn space_extends_live_type_ahead_only() {
         // Mid-search Space searches ("ctrl + f9"); standalone or
         // expired-buffer Space keeps toggling the checkbox.
