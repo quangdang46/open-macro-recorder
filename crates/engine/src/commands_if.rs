@@ -212,7 +212,27 @@ impl IfFileExistsCommand {
             }));
         }
         let resolved = crate::macro_path::resolve_existing(&self.filename);
-        Ok(Path::new(resolved.as_ref()).is_file())
+        // Only a genuinely missing entry is `false`: `is_file`
+        // folded every other stat failure (an unsearchable parent
+        // directory, a symlink loop in a parent component, an
+        // over-long name) into the missing case, so playback
+        // silently took the ELSE branch as if the file were absent
+        // — while the wildcard branch above and COPY/DELETE FILE
+        // surface the same failures. A directory or a dangling
+        // symlink stays `false` (metadata follows the link, so a
+        // dangling one is NotFound).
+        match std::fs::metadata(resolved.as_ref()) {
+            Ok(md) => Ok(md.is_file()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     fn evaluate(&self) -> bool {
@@ -2752,6 +2772,42 @@ mod tests {
             format!("{}\\*.txt", dir.display()),
             #[cfg(unix)]
             dir.join("dangling.txt").display().to_string(),
+        ] {
+            let c = IfFileExistsCommand { filename };
+            assert_eq!(c.evaluate_result(), Ok(false), "{}", c.filename);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A plain (non-wildcard) path that cannot even be stat'ed for
+    /// a reason other than "it is not there" (here: a symlink loop
+    /// in a parent component) must be an evaluation error — the
+    /// playback error message plus the ELSE branch — not a silent
+    /// `false`: `is_file` folded that into the missing case, so the
+    /// macro took the ELSE branch as if the file were absent, while
+    /// the wildcard branch and COPY/DELETE FILE surface the same
+    /// failure. Genuinely missing paths, and paths under a regular
+    /// file, stay `false`.
+    #[cfg(unix)]
+    #[test]
+    fn file_exists_unstatable_plain_path_errors() {
+        let dir = std::env::temp_dir().join(format!("or-if-unstatable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
+        std::fs::write(dir.join("plain"), b"x").unwrap();
+
+        let looped = IfFileExistsCommand {
+            filename: dir.join("loop").join("file.txt").display().to_string(),
+        };
+        assert!(
+            looped.evaluate_result().is_err(),
+            "IF FILE EXISTS through a symlink loop must error"
+        );
+
+        for filename in [
+            dir.join("missing.txt").display().to_string(),
+            dir.join("plain").join("file.txt").display().to_string(),
         ] {
             let c = IfFileExistsCommand { filename };
             assert_eq!(c.evaluate_result(), Ok(false), "{}", c.filename);
