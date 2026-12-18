@@ -96,15 +96,17 @@ pub fn decode_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
 /// side effects), so aborting mid-decode only has to make the
 /// caller skip its capture/branch, which the `None` result
 /// already does. The strict library decode is a single call
-/// with no poll point inside it, so it is gated before it
-/// starts and a stop landing during it is observed by the
-/// caller right after; the lenient fallbacks below poll stop
-/// between fallbacks and inside their row/record loops, so a
-/// large metafile or truncated-raster needle does not hold
-/// playback finish for its whole decode after abort. A
-/// completed strict decode may still be returned after stop
-/// landed during it — the needle-cache layer discards it for
-/// the stopped run.
+/// with no poll point inside it, so on the playback path it
+/// runs on a worker thread while this thread polls stop (see
+/// [`strict_decode_stoppable`]): a stop landing during it
+/// abandons the worker — it finishes on its own and its
+/// result is discarded, never cached — instead of holding
+/// playback finish for the whole decode of a large needle.
+/// The lenient fallbacks below poll stop between fallbacks
+/// and inside their row/record loops. A strict decode that
+/// completed before stop was observed may still be returned
+/// after stop landed — the needle-cache layer discards it
+/// for the stopped run.
 pub(crate) fn decode_to_rgb24_stoppable(
     encoded: &[u8],
     playback: Option<&dyn crate::host::PlaybackHost>,
@@ -112,14 +114,12 @@ pub(crate) fn decode_to_rgb24_stoppable(
     if encoded.is_empty() || playback_stopped(playback) {
         return None;
     }
-    if let Ok(img) = image::load_from_memory(encoded) {
-        let rgb = img.to_rgb8();
-        let (width, height) = (rgb.width() as i32, rgb.height() as i32);
-        return Some(Rgb24Image {
-            width,
-            height,
-            rgb24: rgb.into_raw(),
-        });
+    match strict_decode_stoppable(encoded, playback) {
+        StrictDecode::Decoded(img) => return Some(img),
+        // Abandoned after stop: no fallback may run either —
+        // the caller must skip its capture/branch now.
+        StrictDecode::Aborted => return None,
+        StrictDecode::Failed => {}
     }
     if playback_stopped(playback) {
         return None;
@@ -146,6 +146,160 @@ pub(crate) fn decode_to_rgb24_stoppable(
                 decode_metafile_to_rgb24(encoded, playback)
             }
         })
+}
+
+/// Outcome of the strict library decode step.
+enum StrictDecode {
+    Decoded(Rgb24Image),
+    /// The library rejected the payload; lenient fallbacks may
+    /// still accept it.
+    Failed,
+    /// Stop landed while the decode was running (or while
+    /// waiting for a worker slot) and the decode was
+    /// abandoned; its eventual result is discarded.
+    Aborted,
+}
+
+/// The strict decode itself: one uninterruptible library call
+/// plus the RGB conversion (also O(pixels) for a large
+/// needle). There is no needle size/pixel cap upstream — a
+/// few-hundred-KB PNG can expand to ~100M pixels under the
+/// library's allocation limit and decode for seconds — so
+/// this must not run on the playback thread when stop has to
+/// stay prompt.
+fn strict_decode(encoded: &[u8]) -> Option<Rgb24Image> {
+    let img = image::load_from_memory(encoded).ok()?;
+    let rgb = img.to_rgb8();
+    let (width, height) = (rgb.width() as i32, rgb.height() as i32);
+    Some(Rgb24Image {
+        width,
+        height,
+        rgb24: rgb.into_raw(),
+    })
+}
+
+/// Cap on strict-decode worker threads alive at once. Playback
+/// is single-threaded, so concurrency only arises from a
+/// worker abandoned after stop still finishing while the next
+/// run (or a nested embedded-image decode) starts another;
+/// the cap keeps repeated start/stop cycles from stacking
+/// unbounded decodes, each holding up to the library's
+/// allocation limit. Slot holders never wait on a slot
+/// themselves, so waiting for one cannot deadlock.
+const STRICT_DECODE_MAX_WORKERS: usize = 2;
+
+static STRICT_DECODE_WORKERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// RAII worker slot, released when the decode finishes —
+/// including for an abandoned worker, which owns its slot
+/// until it actually ends.
+struct StrictDecodeSlot;
+
+impl StrictDecodeSlot {
+    fn try_acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut current = STRICT_DECODE_WORKERS.load(SeqCst);
+        loop {
+            if current >= STRICT_DECODE_MAX_WORKERS {
+                return None;
+            }
+            match STRICT_DECODE_WORKERS.compare_exchange_weak(current, current + 1, SeqCst, SeqCst)
+            {
+                Ok(_) => return Some(Self),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for StrictDecodeSlot {
+    fn drop(&mut self) {
+        STRICT_DECODE_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// [`strict_decode`] observing playback stop. Without a
+/// playback host (dialog test evaluation, parse validation)
+/// there is no stop to observe, so it runs inline exactly as
+/// before. With one, the decode runs on a worker thread and
+/// this thread polls stop while waiting: stop abandons the
+/// worker (detached; it ends on its own, its result is
+/// discarded and never cached) and returns promptly, while
+/// a decode that finishes first yields exactly the inline
+/// result. A panic in the worker propagates to this thread,
+/// as an inline decode panic would, instead of hanging or
+/// being swallowed as a decode failure.
+fn strict_decode_stoppable(
+    encoded: &[u8],
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> StrictDecode {
+    let Some(playback) = playback else {
+        return match strict_decode(encoded) {
+            Some(img) => StrictDecode::Decoded(img),
+            None => StrictDecode::Failed,
+        };
+    };
+    // Wait for a worker slot, still observing stop: if every
+    // slot is held by abandoned decodes, this run must not
+    // spawn another, and a stop must not wait for them.
+    let slot = loop {
+        if playback.is_stopped() {
+            return StrictDecode::Aborted;
+        }
+        if let Some(slot) = StrictDecodeSlot::try_acquire() {
+            break slot;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owned = encoded.to_vec();
+    let worker = std::thread::Builder::new()
+        .name("needle-decode".to_string())
+        .spawn(move || {
+            let decoded = strict_decode(&owned);
+            // Free the slot before sending: the decode is
+            // done, only delivery remains.
+            drop(slot);
+            // A dropped receiver means this run stopped and
+            // abandoned the decode; discard the result.
+            let _ = tx.send(decoded);
+        });
+    let worker = match worker {
+        Ok(worker) => worker,
+        // Thread creation failed (resource exhaustion): fall
+        // back to the inline decode rather than failing a
+        // needle that would have decoded. The slot was moved
+        // into the closure and is released with it.
+        Err(_) => {
+            return match strict_decode(encoded) {
+                Some(img) => StrictDecode::Decoded(img),
+                None => StrictDecode::Failed,
+            }
+        }
+    };
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+            Ok(Some(img)) => return StrictDecode::Decoded(img),
+            Ok(None) => return StrictDecode::Failed,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if playback.is_stopped() {
+                    // Abandon: detach the worker (dropping the
+                    // handle and receiver) and return now.
+                    return StrictDecode::Aborted;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                // The sender vanished without sending: the
+                // worker panicked. Propagate the panic as an
+                // inline decode would have.
+                match worker.join() {
+                    Ok(()) => return StrictDecode::Failed,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
+            }
+        }
+    }
 }
 
 /// Whether `bytes` decode to an image under the same lenient rules as
@@ -21145,8 +21299,9 @@ pub(crate) fn decode_needle_cached(encoded: &[u8]) -> Option<Arc<Rgb24Image>> {
 /// [`decode_to_rgb24_stoppable`]). A stop already landed
 /// returns `None` without even hashing the payload for the
 /// cache lookup, so the caller skips its capture/branch. An
-/// aborted decode is never cached as a failure — the next run
-/// without stop must decode the same payload — while a decode
+/// aborted decode (including an abandoned strict decode) is
+/// never cached as a failure — the next run without stop
+/// must decode the same payload — while a decode
 /// that completed before stop was observed is cached and only
 /// discarded for this run.
 pub(crate) fn decode_needle_cached_stoppable(
@@ -22828,6 +22983,21 @@ mod tests {
         fn resume_play_wait_for_user(&mut self) {}
     }
 
+    /// Playback stub reporting stopped once a deadline passes,
+    /// for decodes whose poll points are time-based waits
+    /// rather than a countable loop.
+    struct StopAt(std::time::Instant);
+    impl crate::host::PlaybackHost for StopAt {
+        fn is_stopped(&self) -> bool {
+            std::time::Instant::now() >= self.0
+        }
+        fn pause_playback(&mut self) {}
+        fn resume_playback(&mut self) {}
+        fn stop_playback(&mut self) {}
+        fn pause_play_wait_for_user(&mut self) {}
+        fn resume_play_wait_for_user(&mut self) {}
+    }
+
     #[test]
     fn find_pixel_scan_polls_stop() {
         // Match sits in the last row: a stop landing after the
@@ -23587,10 +23757,11 @@ mod tests {
         assert!(decode_to_rgb24_stoppable(&bmp, Some(&stop)).is_none());
     }
 
-    /// The strict library decode is a single call that cannot
-    /// poll internally; a stop landing during it discards the
-    /// result for this run (no capture/branch follows) but the
-    /// completed decode is still cached for the next run.
+    /// A stop landing around the strict library decode
+    /// discards the result for this run (no capture/branch
+    /// follows); the next run still decodes the payload —
+    /// from the cache when the decode completed before stop
+    /// was observed, or fresh when it was abandoned.
     #[test]
     fn needle_decode_stop_during_strict_decode_discards_but_caches() {
         let mut rgb = image::RgbImage::new(5, 1);
@@ -23609,9 +23780,48 @@ mod tests {
             from: 2,
         };
         assert!(decode_needle_cached_stoppable(&png, Some(&stop)).is_none());
-        let decoded =
-            decode_needle_cached_stoppable(&png, None).expect("completed decode was not cached");
+        let decoded = decode_needle_cached_stoppable(&png, None)
+            .expect("next run did not decode the payload");
         assert_eq!((decoded.width, decoded.height), (5, 1));
+    }
+
+    /// A stop landing while the strict library decode of a
+    /// large needle is still running returns promptly instead
+    /// of holding playback for the whole decode, and the
+    /// abandoned decode is not cached as a failure: the next
+    /// run decodes the same payload successfully.
+    #[test]
+    fn needle_decode_stop_during_large_strict_decode_returns_promptly() {
+        // 3200x3200 solid PNG: tiny on disk, but the strict
+        // decode expands ~10M pixels, so it runs far longer
+        // than the stop deadline below.
+        let rgb = image::RgbImage::from_pixel(3200, 3200, image::Rgb([11, 22, 33]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut buf, ImageFormat::Png)
+            .unwrap();
+        let png = buf.into_inner();
+        // Baseline full-decode time on this machine (direct
+        // decode does not populate the needle cache).
+        let started = std::time::Instant::now();
+        let baseline = decode_to_rgb24(&png).expect("baseline decode");
+        let baseline_elapsed = started.elapsed();
+        assert_eq!((baseline.width, baseline.height), (3200, 3200));
+        drop(baseline);
+        let stop = StopAt(std::time::Instant::now() + std::time::Duration::from_millis(40));
+        let started = std::time::Instant::now();
+        assert!(decode_needle_cached_stoppable(&png, Some(&stop)).is_none());
+        let stopped_elapsed = started.elapsed();
+        assert!(
+            stopped_elapsed < baseline_elapsed / 2,
+            "stop during strict decode took {stopped_elapsed:?}, \
+             full decode takes {baseline_elapsed:?}"
+        );
+        // The abandoned decode did not poison the cache.
+        let decoded = decode_needle_cached_stoppable(&png, None)
+            .expect("abandoned decode poisoned the needle cache");
+        assert_eq!((decoded.width, decoded.height), (3200, 3200));
+        assert_eq!(&decoded.rgb24[..3], &[11, 22, 33]);
     }
 
     /// A stretched dest rect scales the embedded DIB (nearest
