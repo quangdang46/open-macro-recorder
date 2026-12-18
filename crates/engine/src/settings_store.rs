@@ -45,7 +45,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -1674,6 +1674,7 @@ fn write_bytes_in_place_with_cap(
 /// Copy the `[start, end)` region of `source` onto the same offsets
 /// of `file`, returning the bytes actually copied (fewer when the
 /// source shrank after its length was measured).
+#[cfg(test)]
 fn copy_file_region(
     source: &mut fs::File,
     file: &mut fs::File,
@@ -1685,6 +1686,61 @@ fn copy_file_region(
     io::copy(&mut Read::by_ref(source).take(end - start), file)
 }
 
+/// Stream `source` into `file` in bounded chunks, polling
+/// `is_stopped` between chunks: a multi-GB COPY FILE (or one on a
+/// slow network mount) used to run to completion — overwriting the
+/// destination — long after the user pressed stop, because a
+/// single `io::copy` never re-checks anything. On stop, sets
+/// `aborted` and fails with `Interrupted`, so the caller's normal
+/// failure path (tmp removal / snapshot rollback) leaves the old
+/// destination intact and the copy is never reported as done. A
+/// single chunk's read/write can still block on a hung mount;
+/// that is the filesystem's bound, not ours to invent.
+fn copy_stream_stoppable(
+    source: &mut impl Read,
+    file: &mut impl Write,
+    is_stopped: &dyn Fn() -> bool,
+    aborted: &AtomicBool,
+) -> io::Result<u64> {
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        if is_stopped() {
+            aborted.store(true, Ordering::SeqCst);
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "copy aborted: playback stopped",
+            ));
+        }
+        let n = source.read(&mut buf)?;
+        if n == 0 {
+            return Ok(total);
+        }
+        file.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+}
+
+/// Region copy polling the playback stop flag between chunks —
+/// see [`copy_stream_stoppable`].
+fn copy_file_region_stoppable(
+    source: &mut fs::File,
+    file: &mut fs::File,
+    start: u64,
+    end: u64,
+    is_stopped: &dyn Fn() -> bool,
+    aborted: &AtomicBool,
+) -> io::Result<u64> {
+    source.seek(SeekFrom::Start(start))?;
+    file.seek(SeekFrom::Start(start))?;
+    copy_stream_stoppable(
+        &mut Read::by_ref(source).take(end - start),
+        file,
+        is_stopped,
+        aborted,
+    )
+}
+
 /// [`write_bytes_in_place`] streaming from `from` (COPY FILE's
 /// in-place fallback), with the same growth-first order and
 /// snapshot rollback: a source that dies mid-copy or an ENOSPC the
@@ -1693,12 +1749,37 @@ fn copy_file_region(
 /// the source's permissions onto the destination — a private 0600
 /// destination must not widen to the source's 0644 just because the
 /// tmp+rename path was unavailable.
+#[cfg(test)]
 fn copy_in_place(from: &Path, to: &Path, new_len: Option<u64>) -> io::Result<()> {
     copy_in_place_with(from, to, new_len, &mut copy_file_region)
 }
 
+/// In-place copy polling the playback stop flag between
+/// chunks; a stop aborts through the same snapshot rollback as a
+/// mid-copy IO failure, so the old destination is restored whole
+/// instead of left as a torn prefix the macro then runs against.
+fn copy_in_place_stoppable(
+    from: &Path,
+    to: &Path,
+    new_len: Option<u64>,
+    is_stopped: &dyn Fn() -> bool,
+    aborted: &AtomicBool,
+) -> io::Result<()> {
+    copy_in_place_with_cap_stoppable(
+        from,
+        to,
+        new_len,
+        &mut |source, file, start, end| {
+            copy_file_region_stoppable(source, file, start, end, is_stopped, aborted)
+        },
+        IN_PLACE_BACKUP_CAP,
+        Some((is_stopped, aborted)),
+    )
+}
+
 /// [`copy_in_place`] with the region copier injected, so tests can
 /// fail a copy halfway (ENOSPC / dying source) without a full disk.
+#[cfg(test)]
 fn copy_in_place_with(
     from: &Path,
     to: &Path,
@@ -1710,12 +1791,27 @@ fn copy_in_place_with(
 
 /// [`copy_in_place_with`] with the in-memory snapshot cap injected,
 /// like [`write_bytes_in_place_with_cap`].
+#[cfg(test)]
 fn copy_in_place_with_cap(
     from: &Path,
     to: &Path,
     new_len: Option<u64>,
     copy_region: &mut dyn FnMut(&mut fs::File, &mut fs::File, u64, u64) -> io::Result<u64>,
     backup_cap: u64,
+) -> io::Result<()> {
+    copy_in_place_with_cap_stoppable(from, to, new_len, copy_region, backup_cap, None)
+}
+
+/// [`copy_in_place_with_cap`] with the playback stop flag for the
+/// streaming branches that bypass `copy_region` (unknown-length
+/// source, source that grew after measuring).
+fn copy_in_place_with_cap_stoppable(
+    from: &Path,
+    to: &Path,
+    new_len: Option<u64>,
+    copy_region: &mut dyn FnMut(&mut fs::File, &mut fs::File, u64, u64) -> io::Result<u64>,
+    backup_cap: u64,
+    stop: Option<(&dyn Fn() -> bool, &AtomicBool)>,
 ) -> io::Result<()> {
     // Open the source before touching the destination: a missing or
     // unreadable source must leave the destination whole.
@@ -1739,7 +1835,12 @@ fn copy_in_place_with_cap(
         // still snapshot-rolled-back on failure.
         let copied = file
             .seek(SeekFrom::Start(0))
-            .and_then(|_| io::copy(&mut source, &mut file))
+            .and_then(|_| match stop {
+                Some((is_stopped, aborted)) => {
+                    copy_stream_stoppable(&mut source, &mut file, is_stopped, aborted)
+                }
+                None => io::copy(&mut source, &mut file),
+            })
             .and_then(|copied| file.set_len(copied).map(|()| copied))
             .and_then(|_| file.sync_all());
         if let Err(e) = copied {
@@ -1773,7 +1874,12 @@ fn copy_in_place_with_cap(
         if prefix_copied == prefix_len && tail_copied == source_len - prefix_len {
             source.seek(SeekFrom::Start(source_len))?;
             file.seek(SeekFrom::Start(source_len))?;
-            extra_copied = io::copy(&mut source, &mut file)?;
+            extra_copied = match stop {
+                Some((is_stopped, aborted)) => {
+                    copy_stream_stoppable(&mut source, &mut file, is_stopped, aborted)?
+                }
+                None => io::copy(&mut source, &mut file)?,
+            };
         }
         let total = if prefix_copied < prefix_len {
             prefix_copied
@@ -2498,13 +2604,33 @@ fn same_existing_file(a: &Path, b: &Path) -> bool {
 /// itself (same spelling, symlink back to the source, hard link)
 /// is a no-op.
 pub fn copy_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
+    copy_file_atomic_stoppable(from, to, &|| false).map(|_| ())
+}
+
+/// [`copy_file_atomic`] polling the playback stop flag between
+/// chunks (COPY FILE during playback). `Ok(true)` is a completed
+/// copy; `Ok(false)` is a stop abort — the destination keeps its
+/// old bytes (tmp removed, or the in-place snapshot rolled back)
+/// and no partial copy is left where a later command could mistake
+/// it for the finished file. A stop already set at entry copies
+/// nothing. Real IO failures stay `Err` even when they race a stop
+/// that our own chunk check did not raise.
+pub fn copy_file_atomic_stoppable(
+    from: &Path,
+    to: &Path,
+    is_stopped: &dyn Fn() -> bool,
+) -> io::Result<bool> {
+    if is_stopped() {
+        return Ok(false);
+    }
+    let aborted = AtomicBool::new(false);
     let source = fs::File::open(from)?;
     // Copying a file onto itself (same spelling, symlink back to
     // the source, or a hard link) is a no-op: the destination
     // already holds exactly the source bytes, and the in-place
     // hard-link fallback below would truncate them away.
     if same_existing_file(from, to) {
-        return Ok(());
+        return Ok(true);
     }
     let source_md = source.metadata().ok();
     #[cfg(unix)]
@@ -2520,7 +2646,7 @@ pub fn copy_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
     let fresh_permissions = source_md.as_ref().map(|md| md.permissions());
     let mut source = Some(source);
     let new_len = source_md.as_ref().map(|md| md.len());
-    write_file_atomic_core(
+    let result = write_file_atomic_core(
         to,
         new_file_mode,
         fresh_permissions.as_ref(),
@@ -2530,12 +2656,20 @@ pub fn copy_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
             let mut src = source
                 .take()
                 .expect("copy content writer runs at most once");
-            io::copy(&mut src, file)?;
+            copy_stream_stoppable(&mut src, file, is_stopped, &aborted)?;
             Ok(())
         },
-        &mut |effective| copy_in_place(from, effective, new_len),
+        &mut |effective| copy_in_place_stoppable(from, effective, new_len, is_stopped, &aborted),
         &mut |tmp, effective| fs::rename(tmp, effective),
-    )
+    );
+    match result {
+        Ok(()) => Ok(true),
+        // Only our own chunk check turns a failure into a silent
+        // stop abort; a real IO error that merely races a stop
+        // still surfaces.
+        Err(_) if aborted.load(Ordering::SeqCst) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// [`write_file_atomic`] core with the tmp-file opener injected, so
@@ -6639,7 +6773,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn copy_file_atomic_same_file_is_noop() {
-        let dir = temp_file("copy-atomic-same").parent().unwrap().to_path_buf();
+        let dir = temp_file("copy-atomic-same")
+            .parent()
+            .unwrap()
+            .to_path_buf();
         let src = dir.join("src.bin");
         fs::write(&src, b"payload").unwrap();
         copy_file_atomic(&src, &src).unwrap();
@@ -6655,6 +6792,70 @@ mod tests {
         std::os::unix::fs::symlink(&src, &link).unwrap();
         copy_file_atomic(&src, &link).unwrap();
         assert_eq!(fs::read(&src).unwrap(), b"payload");
+    }
+
+    /// A stop landing mid-copy aborts promptly instead of running
+    /// to completion and overwriting the destination after the
+    /// abort: the old destination stays byte-for-byte intact, no
+    /// tmp litter remains, and the abort reports as not-completed
+    /// rather than success or an IO error. The hard-linked
+    /// destination takes the in-place fallback, where the abort
+    /// must roll back through the snapshot instead of leaving a
+    /// torn prefix.
+    #[test]
+    fn copy_file_atomic_stoppable_aborts_mid_copy() {
+        use std::sync::atomic::AtomicUsize;
+        let dir = temp_file("copy-atomic-stop")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let src = dir.join("src.bin");
+        // Several chunks, so the abort lands genuinely mid-stream.
+        fs::write(&src, vec![b'n'; 2 * 1024 * 1024]).unwrap();
+        let dst = dir.join("dst.bin");
+        fs::write(&dst, b"old destination").unwrap();
+
+        // Entry check + a couple of chunk checks pass, then stop.
+        let checks = AtomicUsize::new(0);
+        let completed =
+            copy_file_atomic_stoppable(&src, &dst, &|| checks.fetch_add(1, Ordering::SeqCst) >= 3)
+                .unwrap();
+        assert!(!completed, "stopped copy must not report completion");
+        assert_eq!(fs::read(&dst).unwrap(), b"old destination");
+        let litter: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(litter.is_empty(), "tmp litter after abort: {litter:?}");
+
+        // A stop already set at entry copies nothing at all.
+        let completed = copy_file_atomic_stoppable(&src, &dst, &|| true).unwrap();
+        assert!(!completed);
+        assert_eq!(fs::read(&dst).unwrap(), b"old destination");
+
+        // Unstopped, the same copy completes.
+        let completed = copy_file_atomic_stoppable(&src, &dst, &|| false).unwrap();
+        assert!(completed);
+        assert_eq!(fs::read(&dst).unwrap().len(), 2 * 1024 * 1024);
+
+        // Hard-linked destination: in-place fallback + rollback.
+        #[cfg(unix)]
+        {
+            let linked = dir.join("linked.bin");
+            let alias = dir.join("alias.bin");
+            fs::write(&linked, b"linked old content").unwrap();
+            fs::hard_link(&linked, &alias).unwrap();
+            let checks = AtomicUsize::new(0);
+            let completed = copy_file_atomic_stoppable(&src, &linked, &|| {
+                checks.fetch_add(1, Ordering::SeqCst) >= 3
+            })
+            .unwrap();
+            assert!(!completed);
+            assert_eq!(fs::read(&linked).unwrap(), b"linked old content");
+            assert_eq!(fs::read(&alias).unwrap(), b"linked old content");
+        }
     }
 
     /// An existing FIFO at the destination must be refused, not
@@ -6675,25 +6876,16 @@ mod tests {
 
         let err = write_file_atomic(&fifo, b"clobber").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert!(fs::symlink_metadata(&fifo)
-            .unwrap()
-            .file_type()
-            .is_fifo());
+        assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
 
         let src = dir.join("src.bin");
         fs::write(&src, b"payload").unwrap();
         let err = copy_file_atomic(&src, &fifo).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert!(fs::symlink_metadata(&fifo)
-            .unwrap()
-            .file_type()
-            .is_fifo());
+        assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
 
         let err = write_json_atomic(&fifo, "{}").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert!(fs::symlink_metadata(&fifo)
-            .unwrap()
-            .file_type()
-            .is_fifo());
+        assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
     }
 }

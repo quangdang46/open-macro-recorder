@@ -527,10 +527,13 @@ impl LinuxHost {
     fn shutdown_system_with(
         &self,
         code: i32,
-        run: impl Fn(&[&str], std::time::Duration) -> Result<(), String>,
+        is_stopped: &dyn Fn() -> bool,
+        run: impl Fn(&[&str], std::time::Duration, &dyn Fn() -> bool) -> SystemCommandOutcome,
     ) {
         if let Some(argv) = shutdown_argv(code) {
-            if let Err(e) = run(argv, std::time::Duration::from_secs(30)) {
+            if let SystemCommandOutcome::Done(Err(e)) =
+                run(argv, std::time::Duration::from_secs(30), is_stopped)
+            {
                 self.log_and_queue_first_warning(
                     "shutdown-failed",
                     shutdown_failure_warning(code, &e),
@@ -544,11 +547,13 @@ impl LinuxHost {
     /// so the warning says so plainly.
     fn lock_workstation_with(
         &self,
-        run: impl Fn(&[&str], std::time::Duration) -> Result<(), String>,
+        is_stopped: &dyn Fn() -> bool,
+        run: impl Fn(&[&str], std::time::Duration, &dyn Fn() -> bool) -> SystemCommandOutcome,
     ) {
-        if let Err(e) = run(
+        if let SystemCommandOutcome::Done(Err(e)) = run(
             &["loginctl", "lock-session"],
             std::time::Duration::from_secs(10),
+            is_stopped,
         ) {
             self.log_and_queue_first_warning("lock-failed", lock_failure_warning(&e));
         }
@@ -2665,11 +2670,46 @@ fn is_wait_cursor_name(name: &[u8]) -> bool {
 /// line), or a timeout are all `Err`. The old fire-and-forget spawn
 /// discarded the exit status, so a refused shutdown/lock or a
 /// failed VPN activation looked exactly like success to the macro.
+#[cfg(test)]
 fn run_system_command(argv: &[&str], timeout: std::time::Duration) -> Result<(), String> {
+    match run_system_command_stoppable(argv, timeout, &|| false) {
+        SystemCommandOutcome::Done(result) => result,
+        // The stop flag above never fires.
+        SystemCommandOutcome::Stopped => Ok(()),
+    }
+}
+
+/// Outcome of [`run_system_command_stoppable`]: the tool ran to a
+/// verdict, or playback stopped and the wait was abandoned.
+#[derive(Debug, PartialEq, Eq)]
+enum SystemCommandOutcome {
+    Done(Result<(), String>),
+    Stopped,
+}
+
+/// [`run_system_command`] polling the playback stop flag: these
+/// waits run 10-65 s (lock, shutdown, VPN activation), and a stop
+/// used to be invisible until the tool finished — the strip sat
+/// in "playing" and the abort took effect up to a minute late. A
+/// stop already set at entry spawns nothing. A stop mid-wait
+/// abandons the wait and detaches a reaper: the helper is NOT
+/// killed, because the request it carries (poweroff, lock, VPN
+/// activation) was already issued to the system and killing the
+/// client would not retract it — the same outcome as the launcher
+/// waits. Callers treat `Stopped` as silent success: no warning
+/// or playback error for an abort the user asked for.
+fn run_system_command_stoppable(
+    argv: &[&str],
+    timeout: std::time::Duration,
+    is_stopped: &dyn Fn() -> bool,
+) -> SystemCommandOutcome {
+    if is_stopped() {
+        return SystemCommandOutcome::Stopped;
+    }
     let Some((prog, args)) = argv.split_first() else {
-        return Ok(());
+        return SystemCommandOutcome::Done(Ok(()));
     };
-    let mut child = std::process::Command::new(prog)
+    let child = std::process::Command::new(prog)
         .args(args)
         .stdin(std::process::Stdio::null())
         // Stdout is never read — piping it without draining
@@ -2679,8 +2719,13 @@ fn run_system_command(argv: &[&str], timeout: std::time::Duration) -> Result<(),
         // line is kept for the error message.
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to run {prog}: {e}"))?;
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(e) => {
+            return SystemCommandOutcome::Done(Err(format!("failed to run {prog}: {e}")));
+        }
+    };
     // The drain thread sends the first non-empty line as soon as
     // it sees it, then keeps draining. Returning it via `join`
     // instead would wait for pipe EOF — which a grandchild that
@@ -2707,7 +2752,7 @@ fn run_system_command(argv: &[&str], timeout: std::time::Duration) -> Result<(),
         match child.try_wait() {
             Ok(Some(status)) => {
                 if status.success() {
-                    return Ok(());
+                    return SystemCommandOutcome::Done(Ok(()));
                 }
                 // Bounded grace for a first line still in flight;
                 // a closed pipe disconnects immediately, and a
@@ -2716,11 +2761,19 @@ fn run_system_command(argv: &[&str], timeout: std::time::Duration) -> Result<(),
                 let detail = stderr_first_line
                     .and_then(|rx| rx.recv_timeout(std::time::Duration::from_millis(500)).ok())
                     .unwrap_or_default();
-                return Err(if detail.is_empty() {
+                return SystemCommandOutcome::Done(Err(if detail.is_empty() {
                     format!("{prog} exited with {status}")
                 } else {
                     format!("{prog} exited with {status}: {detail}")
+                }));
+            }
+            Ok(None) if is_stopped() => {
+                // Abandon the wait, reap in the background; the
+                // helper itself is left alone (see the fn doc).
+                std::thread::spawn(move || {
+                    let _ = child.wait();
                 });
+                return SystemCommandOutcome::Stopped;
             }
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2728,9 +2781,13 @@ fn run_system_command(argv: &[&str], timeout: std::time::Duration) -> Result<(),
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("{prog} did not finish within {timeout:?}"));
+                return SystemCommandOutcome::Done(Err(format!(
+                    "{prog} did not finish within {timeout:?}"
+                )));
             }
-            Err(e) => return Err(format!("failed to run {prog}: {e}")),
+            Err(e) => {
+                return SystemCommandOutcome::Done(Err(format!("failed to run {prog}: {e}")));
+            }
         }
     }
 }
@@ -5456,22 +5513,41 @@ impl PlatformHost for LinuxHost {
         }
     }
     fn shutdown_system(&self, code: i32) {
-        self.shutdown_system_with(code, run_system_command);
+        self.shutdown_system_stoppable(code, &|| false);
+    }
+    fn shutdown_system_stoppable(&self, code: i32, is_stopped: &dyn Fn() -> bool) {
+        self.shutdown_system_with(code, is_stopped, run_system_command_stoppable);
     }
     fn lock_workstation(&self) {
-        self.lock_workstation_with(run_system_command);
+        self.lock_workstation_stoppable(&|| false);
+    }
+    fn lock_workstation_stoppable(&self, is_stopped: &dyn Fn() -> bool) {
+        self.lock_workstation_with(is_stopped, run_system_command_stoppable);
     }
     fn connect_vpn(&self, name: &str) {
+        self.connect_vpn_stoppable(name, &|| false);
+    }
+    fn connect_vpn_stoppable(&self, name: &str, is_stopped: &dyn Fn() -> bool) {
         // NetworkManager is the Linux analogue of the RAS phonebook.
         // Like the Windows dial dialog this blocks until activation
         // completes or fails (`--wait` bounds it), and a failure is
         // a playback error — the following commands must not run
         // believing the VPN is up. `id` keeps a connection name
         // starting with `-` from being parsed as an option.
-        if let Err(e) = run_system_command(
+        // Stoppable wait: a stop during the up-to-65 s activation
+        // abandons it silently — no already-active probe and no
+        // playback error for an abort the user asked for. The
+        // activation already issued to NetworkManager is left to
+        // settle on its own; killing the `nmcli` client would not
+        // retract it.
+        if let SystemCommandOutcome::Done(Err(e)) = run_system_command_stoppable(
             &["nmcli", "--wait", "60", "connection", "up", "id", name],
             std::time::Duration::from_secs(65),
+            is_stopped,
         ) {
+            if is_stopped() {
+                return;
+            }
             // Already-active is success, not failure: `nmcli
             // connection up` errors ("Connection ... is already
             // active") when the VPN is already up — autoconnect, a
@@ -5494,7 +5570,7 @@ impl PlatformHost for LinuxHost {
             )
             .map(|out| nmcli_active_connections_contain(&out, name))
             .unwrap_or(false);
-            if !already_active {
+            if !already_active && !is_stopped() {
                 panic!("{e}");
             }
         }
@@ -6301,6 +6377,34 @@ mod tests {
     }
 
     #[test]
+    fn system_command_wait_abandons_promptly_on_stop() {
+        // SHUTDOWN/LOCK/VPN waits run 10-65 s; a stop mid-wait must
+        // take effect promptly instead of at the tool's finish.
+        let start = std::time::Instant::now();
+        let outcome = run_system_command_stoppable(
+            &["/bin/sh", "-c", "sleep 30"],
+            std::time::Duration::from_secs(65),
+            &|| start.elapsed() > std::time::Duration::from_millis(150),
+        );
+        assert_eq!(outcome, SystemCommandOutcome::Stopped);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "stop took {:?} to abandon the wait",
+            start.elapsed()
+        );
+        // A stop already set at entry spawns nothing and returns
+        // at once, even for a tool that would run long.
+        let start = std::time::Instant::now();
+        let outcome = run_system_command_stoppable(
+            &["/bin/sh", "-c", "sleep 30"],
+            std::time::Duration::from_secs(65),
+            &|| true,
+        );
+        assert_eq!(outcome, SystemCommandOutcome::Stopped);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
     fn system_command_drains_output_instead_of_deadlocking_on_full_pipe() {
         // Regression: stdout/stderr were piped but only read after
         // exit, so a tool writing more than the pipe buffer
@@ -6403,15 +6507,17 @@ mod tests {
         // be suppressed by an earlier refused shutdown, while
         // the repeated lock refusal dialogs only once).
         let host = LinuxHost::new();
-        let refuse = |_: &[&str], _: std::time::Duration| {
-            Err("systemctl exited with exit status: 1: Access denied".to_string())
+        let refuse = |_: &[&str], _: std::time::Duration, _: &dyn Fn() -> bool| {
+            SystemCommandOutcome::Done(Err(
+                "systemctl exited with exit status: 1: Access denied".to_string()
+            ))
         };
-        host.shutdown_system_with(1, refuse);
-        host.shutdown_system_with(2, refuse);
-        host.lock_workstation_with(refuse);
-        host.lock_workstation_with(refuse);
+        host.shutdown_system_with(1, &|| false, refuse);
+        host.shutdown_system_with(2, &|| false, refuse);
+        host.lock_workstation_with(&|| false, refuse);
+        host.lock_workstation_with(&|| false, refuse);
         // Unknown codes stay a no-op and never invoke the runner.
-        host.shutdown_system_with(3, |_, _| panic!("runner must not run"));
+        host.shutdown_system_with(3, &|| false, |_, _, _| panic!("runner must not run"));
         let warnings = drain_warnings(&host);
         assert_eq!(warnings.len(), 3, "warnings: {warnings:?}");
         assert!(

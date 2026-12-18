@@ -351,7 +351,7 @@ pub struct CopyFileCommand {
 }
 
 impl MacroCommand for CopyFileCommand {
-    fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         let from_resolved = crate::macro_path::resolve_existing(&self.from_filename);
         let to_resolved = crate::macro_path::resolve_for_write(&self.to_filename);
         let from = Path::new(from_resolved.as_ref());
@@ -370,8 +370,14 @@ impl MacroCommand for CopyFileCommand {
                     // mid-copy must not truncate the old destination into a
                     // torn prefix, and the destination keeps its own
                     // permissions instead of inheriting the source's.
-                    crate::settings_store::copy_file_atomic(from, to)
-                        .unwrap_or_else(|e| panic!("{e}"));
+                    // Stoppable form: a large copy polls the stop flag
+                    // between chunks — a stop aborts it with the old
+                    // destination intact (never a partial file counted
+                    // as copied) instead of overwriting after the abort.
+                    crate::settings_store::copy_file_atomic_stoppable(from, to, &|| {
+                        ctx.playback.is_stopped()
+                    })
+                    .unwrap_or_else(|e| panic!("{e}"));
                 }
                 Ok(_) => {}
                 Err(e) if is_missing_path_error(&e) => {}
@@ -433,12 +439,23 @@ impl Default for ShutdownCommand {
 
 impl MacroCommand for ShutdownCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Stoppable forms: a stop landing after the worker's
+        // boundary check must not power the machine off, and the
+        // helper-process wait (seconds on Linux/macOS) abandons
+        // promptly on stop instead of holding playback finish.
+        let is_stopped = || ctx.playback.is_stopped();
         // ShutdownType discriminants: 1=ShutDown 2=Reboot 3=LogOff 4=Lock.
         match self.shut_type {
-            x if x == ShutdownType::LogOff as i32 => ctx.host.shutdown_system(0),
-            x if x == ShutdownType::Reboot as i32 => ctx.host.shutdown_system(2),
-            x if x == ShutdownType::ShutDown as i32 => ctx.host.shutdown_system(1),
-            x if x == ShutdownType::Lock as i32 => ctx.host.lock_workstation(),
+            x if x == ShutdownType::LogOff as i32 => {
+                ctx.host.shutdown_system_stoppable(0, &is_stopped)
+            }
+            x if x == ShutdownType::Reboot as i32 => {
+                ctx.host.shutdown_system_stoppable(2, &is_stopped)
+            }
+            x if x == ShutdownType::ShutDown as i32 => {
+                ctx.host.shutdown_system_stoppable(1, &is_stopped)
+            }
+            x if x == ShutdownType::Lock as i32 => ctx.host.lock_workstation_stoppable(&is_stopped),
             _ => {}
         }
         None
@@ -485,7 +502,12 @@ pub struct RasCommand {
 
 impl MacroCommand for RasCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        ctx.host.connect_vpn(&self.connection_name);
+        // Stoppable form: no dial after an abort, and the ~65 s
+        // activation wait abandons promptly (and silently) on
+        // stop instead of holding playback — or surfacing a
+        // playback error for an abort the user asked for.
+        ctx.host
+            .connect_vpn_stoppable(&self.connection_name, &|| ctx.playback.is_stopped());
         None
     }
     fn command_name(&self) -> &'static str {
@@ -1822,6 +1844,52 @@ mod tests {
         run(&mut f, &host, &mut pb);
         assert!(host.opened_urls.lock().unwrap().is_empty());
         assert!(host.opened_files.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn shutdown_and_vpn_do_not_fire_after_stop() {
+        // Same boundary race as OPEN URL/FILE, with worse side
+        // effects: a stop landing just before SHUTDOWN must not
+        // power the machine off, and a stop before DIAL-UP/VPN
+        // must not start a dial the user just aborted.
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        pb.stopped.store(true, Ordering::SeqCst);
+        for code in [1, 2, 3, 4] {
+            let mut c = ShutdownCommand { shut_type: code };
+            run(&mut c, &host, &mut pb);
+        }
+        let mut r = RasCommand {
+            connection_name: "VPN".into(),
+        };
+        run(&mut r, &host, &mut pb);
+        assert!(host.shutdown_codes.lock().unwrap().is_empty());
+        assert!(!host.locked.load(Ordering::SeqCst));
+        assert!(host.vpn.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn copy_file_does_not_overwrite_after_stop() {
+        // A stop landing just before COPY FILE must leave the
+        // destination untouched instead of overwriting it after
+        // the abort.
+        let dir = std::env::temp_dir().join(format!("misc-copy-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.bin");
+        let dst = dir.join("dst.bin");
+        std::fs::write(&src, b"new content").unwrap();
+        std::fs::write(&dst, b"old content").unwrap();
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        pb.stopped.store(true, Ordering::SeqCst);
+        let mut cp = CopyFileCommand {
+            from_filename: src.to_string_lossy().into_owned(),
+            to_filename: dst.to_string_lossy().into_owned(),
+        };
+        run(&mut cp, &host, &mut pb);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"old content");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

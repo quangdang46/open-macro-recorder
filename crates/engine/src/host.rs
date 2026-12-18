@@ -506,6 +506,28 @@ pub trait PlatformHost: Send + Sync {
     /// 1=shutdown 2=reboot 0=logout (specified ShutdownSystem codes).
     fn shutdown_system(&self, _code: i32) {}
     fn lock_workstation(&self) {}
+    /// Playback `SHUTDOWN` with the stop flag — see
+    /// [`open_url_checked_stoppable`](Self::open_url_checked_stoppable).
+    /// A stop already set at entry fires nothing: the boundary race
+    /// must not power the machine off after the user aborted.
+    /// Backends whose shutdown request waits on a helper process
+    /// (Linux `systemctl`, macOS `osascript`) abandon that wait
+    /// promptly on stop; the request already issued is left to the
+    /// OS, exactly as at the wait deadline. The default keeps the
+    /// plain call for hosts whose request cannot be polled
+    /// (Windows `ExitWindowsEx` returns at once).
+    fn shutdown_system_stoppable(&self, code: i32, is_stopped: &dyn Fn() -> bool) {
+        if !is_stopped() {
+            self.shutdown_system(code);
+        }
+    }
+    /// Playback `SHUTDOWN` (Lock) with the stop flag — see
+    /// [`shutdown_system_stoppable`](Self::shutdown_system_stoppable).
+    fn lock_workstation_stoppable(&self, is_stopped: &dyn Fn() -> bool) {
+        if !is_stopped() {
+            self.lock_workstation();
+        }
+    }
     /// Millisecond tick count; only deltas are meaningful. Defaults to a
     /// monotonic `Instant` clock — epoch millis can step backward on an
     /// NTP correction, which would corrupt recorded DELAYs on hosts that
@@ -542,6 +564,21 @@ pub trait PlatformHost: Send + Sync {
     }
     /// Connect a dial-up/VPN entry by name (RASConnect command).
     fn connect_vpn(&self, _name: &str) {}
+    /// Playback `DIAL-UP/VPN` with the stop flag — see
+    /// [`shutdown_system_stoppable`](Self::shutdown_system_stoppable).
+    /// Activation waits run to ~65 s on Linux/macOS; a stop during
+    /// the wait abandons it promptly and silently (no playback
+    /// error for an abort the user asked for), leaving the dial
+    /// already issued to the OS — abandoning the wait does not
+    /// cancel an activation the system has accepted, and killing
+    /// the helper client would not either. The default keeps the
+    /// plain call for hosts whose dial cannot be polled (the
+    /// Windows dial dialog is modal and carries its own cancel).
+    fn connect_vpn_stoppable(&self, name: &str, is_stopped: &dyn Fn() -> bool) {
+        if !is_stopped() {
+            self.connect_vpn(name);
+        }
+    }
     /// Drain one-time backend degradation warnings (e.g. a Wayland
     /// portal consent denial that turned input/capture/hotkeys
     /// into no-ops). The GUI polls this on its tick and surfaces
