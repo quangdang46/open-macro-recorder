@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head 2de5320: engine nmcli/needle_decode 7/0, ui
+  backend_warning 3/0 under Xvfb): the nmcli already-active probe
+  after a failed VPN activation now polls stop and kills/reaps the
+  read-only helper instead of holding playback for up to ~10 s
+  (no-stop verdict/timeout/failure semantics unchanged; the
+  action-issuing helpers still detach, never killed); backend
+  warning dialogs now defer whenever the recorder or launcher
+  window is minimized, tray-hidden, hidden for transport or covered
+  by a modal dialog — not only before first presentation — and
+  drain once, in raise order, on the next restore/show/dialog-close
+  tick (playback prompts and live-recording portal errors still
+  drain while minimized); and strict library needle decode
+  (FIND IMAGE / IF IMAGE) runs on a capped worker thread (max two
+  concurrent, slot wait also polls stop) so stop abandons it
+  promptly instead of waiting out one uninterruptible call —
+  abandoned results are discarded, never cached as failures, and
+  worker panics propagate as before. Residuals: an abandoned
+  decode worker lingers until the library call finishes (bounded
+  by the decoder allocation limit) and a later run re-decodes from
+  scratch, a single COPY FILE chunk read/write on a hung mount and
+  its final sync/rename still do not poll stop, Windows RasDialDlg
+  stays modal, and real-desktop tray/minimize/VPN behaviour
+  remains DOC-20.
+- Three more audit slices merged 2026-12-19 (targeted tests green on
   the merged head 74a9154: engine needle/copy/shutdown 11/0, ui
   backend_warning 3/0 under Xvfb; slice-level engine decode 189/0
   and aarch64-apple-darwin/x86_64-pc-windows-gnu cross-checks):
