@@ -1853,13 +1853,6 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // undrained queue stays put so the next tick retries.
         let finish_in_progress = Cell::new(false);
         let mut window_visible: Option<bool> = None;
-        // One-shot latch: has the main window been presented
-        // (visible, not minimized) at least once? Backend warnings
-        // raised at host creation stay queued until then instead
-        // of popping a dialog before the window is seen (see
-        // `take_ui_requests_presented`); once presented, later
-        // hide/minimize cycles keep the existing behaviour.
-        let mut main_window_presented = false;
         let mut hide_ticks = 0u32;
         let mut strip_hide_ticks = 0u32;
         let mut playback_hide_ticks = 0u32;
@@ -2245,17 +2238,26 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     refresh.set(true);
                 }
 
-                // First presentation releases backend warnings
-                // queued at host creation; a launch the window
-                // manager starts minimized defers them to the
-                // restore tick instead of floating a dialog first.
-                if !main_window_presented
+                // Backend warnings dialog only while the main
+                // window is currently presented — visible, not
+                // minimized, no modal sheet covering it (see
+                // `take_ui_requests_presented`). A launch the
+                // window manager starts minimized, a later
+                // minimize, the transport hide during
+                // recording/playback (`main_window_visible` flips
+                // before this tick applies the actual hide below),
+                // and an open Welcome/edit dialog all defer the
+                // dialog to the restore/close tick instead of
+                // floating it with no window context or stacking
+                // it over the modal. Recomputed every tick, so a
+                // minimize after the window was shown defers just
+                // like start-minimized does.
+                let main_window_presented = recorder.main_window_visible()
                     && win.window().is_visible()
                     && !win.window().is_minimized()
                     && !ui::strips::native_window_minimized(win.window())
-                {
-                    main_window_presented = true;
-                }
+                    && !dialog_shell::welcome_dialog_open()
+                    && !ctx.state.borrow_mut().pending_dialog_blocks();
 
                 // Playback-host UI requests — real dialogs via dialog_shell
                 // (incl. the duplicate-LABEL `ShowMessage` from the playback
