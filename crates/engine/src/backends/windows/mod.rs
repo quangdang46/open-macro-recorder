@@ -79,29 +79,56 @@ struct KeepAwakeState {
 }
 
 impl KeepAwakeState {
-    fn acquire(&mut self) {
+    /// Acquire on the 0→1 transition (retrying on a later acquire if
+    /// an earlier attempt failed). Returns `true` when the execution
+    /// state is actually held. Both failure modes used to be
+    /// discarded — a refused thread spawn and a
+    /// `SetThreadExecutionState` returning 0 — so a long macro could
+    /// sleep/lock mid-run while the user believed it was inhibited;
+    /// the caller warns once instead, like the Linux arm.
+    fn acquire(&mut self) -> bool {
         self.count += 1;
-        if self.count > 1 {
-            return;
+        if self.release.is_some() {
+            return true;
         }
         let (tx, rx) = mpsc::channel::<()>();
+        let (result_tx, result_rx) = mpsc::channel::<bool>();
         let spawned = std::thread::Builder::new()
             .name("openrecorder-keep-awake".into())
             .spawn(move || {
                 // SAFETY: plain Win32 call on this dedicated thread.
-                unsafe {
+                let previous = unsafe {
                     SetThreadExecutionState(
                         ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED,
-                    );
+                    )
+                };
+                let ok = pure::execution_state_set_ok(previous.0);
+                // Report synchronously so `acquire` can warn on
+                // failure instead of assuming the state is held.
+                let _ = result_tx.send(ok);
+                if !ok {
+                    return;
                 }
                 let _ = rx.recv();
-                // SAFETY: same thread that set the state.
+                // SAFETY: same thread that set the state. The clear
+                // result is not reported: thread exit drops the
+                // per-thread state anyway.
                 unsafe {
                     SetThreadExecutionState(ES_CONTINUOUS);
                 }
             });
-        if spawned.is_ok() {
-            self.release = Some(tx);
+        if spawned.is_err() {
+            return false;
+        }
+        match result_rx.recv() {
+            Ok(true) => {
+                self.release = Some(tx);
+                true
+            }
+            // The call failed (or the thread died before reporting):
+            // nothing is held, and `release` stays `None` so a later
+            // acquire retries instead of counting a phantom hold.
+            _ => false,
         }
     }
 
@@ -557,36 +584,53 @@ impl PlatformHost for WindowsHost {
     /// verb -> `ShellExecuteW` with `lpVerb = NULL` (the shell's
     /// registered default verb, not the literal `"open"`).
     fn open_url(&self, url: &str) {
-        // A quoted/padded URL (`"https://…"`) unwraps: the shell
-        // would look up the quoted spelling literally and miss.
-        let url = crate::macro_path::unquote_pasted_path(url);
-        shell_execute(None, &url, None, None);
+        // Like `open_file` below: the unchecked form keeps the
+        // failure in the log (the checked form is what playback/UI
+        // report from), matching the Linux/macOS arms.
+        if let Err(e) = self.open_url_checked(url) {
+            crate::err_line!("openrecorder: warning: could not open {url}: {e}");
+        }
     }
     /// OPEN WEBSITE error surface — `Process.Start(url)` throws
     /// `Win32Exception` when the shell can't launch; `ShellExecuteW`
     /// reports the same failure as a return code `<= 32` (`SE_ERR_*`).
     fn open_url_checked(&self, url: &str) -> Result<(), String> {
         let url = crate::macro_path::unquote_pasted_path(url);
-        let rc = shell_execute(None, &url, None, None);
-        if rc <= 32 {
-            Err(format!("ShellExecute failed ({rc})"))
-        } else {
-            Ok(())
-        }
+        pure::shell_execute_result(shell_execute(None, &url, None, None))
     }
     /// `Process.Start(file, args, UseShellExecute, WorkingDirectory=cwd,
     /// Verb="runas" when admin)` -> `ShellExecuteW`. `FileOpenCommand`
     /// leaves `ProcessStartInfo.Verb` EMPTY for the non-admin path, so
     /// .NET passes `lpVerb = NULL` (default verb) — NOT `"open"`.
     fn open_file(&self, path: &str, arguments: &str, run_as_admin: bool) {
-        let _ = self.open_file_checked(path, arguments, run_as_admin);
+        // Playback `OPEN FILE` swallows launch failure (the command
+        // counts as executed), but the failure must not pass
+        // silently while the macro carries on against a window that
+        // never opened — unlike `OPEN URL`, which reports. Log every
+        // failure like the Linux/macOS arms, and queue the first one
+        // for the GUI: stderr alone is invisible in the GUI app.
+        if let Err(e) = self.open_file_checked(path, arguments, run_as_admin) {
+            let msg = pure::open_file_failure_warning(path, &e);
+            let key = "open-file-failed";
+            let already_warned = self
+                .warned_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(key);
+            if already_warned {
+                crate::err_line!("openrecorder: warning: {msg}");
+            } else {
+                // Logs to stderr and queues for the GUI, once.
+                self.queue_backend_warning(key, msg);
+            }
+        }
     }
     /// UI Test launch / edit-in-editor error surface, like
     /// `open_url_checked`: `Process.Start(file)` throws
     /// `Win32Exception` when the shell can't launch (missing file,
     /// no association, declined UAC); `ShellExecuteW` reports the
-    /// same failure as a return code `<= 32` (`SE_ERR_*`), which the
-    /// unchecked form discarded.
+    /// same failure as a return code `<= 32` (`SE_ERR_*`); the
+    /// unchecked form logs/queues it instead of discarding it.
     fn open_file_checked(
         &self,
         path: &str,
@@ -600,19 +644,14 @@ impl PlatformHost for WindowsHost {
         // a quote can never be part of a Windows file name, so the
         // quoted spelling could only miss in the shell.
         let path = crate::macro_path::resolve_existing(path);
-        let rc = shell_execute(
+        pure::shell_execute_result(shell_execute(
             // `Some("runas")` only for admin — else NULL verb (the
             // shell's default verb, NOT the literal "open").
             pure::open_file_verb(run_as_admin),
             &path,
             Some(arguments),
             cwd.as_deref(),
-        );
-        if rc <= 32 {
-            Err(format!("ShellExecute failed ({rc})"))
-        } else {
-            Ok(())
-        }
+        ))
     }
     /// `ShutdownCommand.DoExitWin` — enable `SeShutdownPrivilege`
     /// (AdjustTokenPrivileges) then `ExitWindowsEx(flg, 0xFFFFFFFF)`.
@@ -651,7 +690,16 @@ impl PlatformHost for WindowsHost {
     fn set_keep_awake(&self, awake: bool) {
         let mut state = self.keep_awake.lock().unwrap_or_else(|e| e.into_inner());
         if awake {
-            state.acquire();
+            if !state.acquire() {
+                drop(state);
+                self.queue_backend_warning(
+                    "keep-awake",
+                    "could not inhibit idle sleep/screensaver \
+                     (SetThreadExecutionState failed); a long macro may \
+                     be interrupted by sleep or screen lock"
+                        .to_string(),
+                );
+            }
         } else {
             state.release();
         }

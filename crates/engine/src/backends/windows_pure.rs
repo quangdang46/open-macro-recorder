@@ -251,6 +251,37 @@ pub fn open_file_verb(run_as_admin: bool) -> Option<&'static str> {
     }
 }
 
+/// Interpret `ShellExecuteW`'s return value: `<= 32` is a `SE_ERR_*`
+/// failure code (missing file, no association, declined UAC), anything
+/// above is the launched instance handle. Shared by the checked
+/// `open_url`/`open_file` arms so neither can drift into treating a
+/// failure code as success.
+pub fn shell_execute_result(rc: isize) -> Result<(), String> {
+    if rc <= 32 {
+        Err(format!("ShellExecute failed ({rc})"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Warning text for a failed playback `OPEN FILE`. Playback swallows
+/// the launch failure itself (the command counts as executed), so
+/// this message — logged every time and queued once for the GUI —
+/// is the only trace that the target never opened; it must name the
+/// target, like the Linux/macOS arms' log line.
+pub fn open_file_failure_warning(path: &str, error: &str) -> String {
+    format!("could not open {path}: {error}")
+}
+
+/// Interpret `SetThreadExecutionState`'s return value: it returns
+/// the PREVIOUS execution-state flags, and `0` when the call fails.
+/// A previous state is never legitimately `0` (a thread that never
+/// set anything still reports `ES_CONTINUOUS`), so `0` unambiguously
+/// means the keep-awake request was not applied.
+pub fn execution_state_set_ok(previous: u32) -> bool {
+    previous != 0
+}
+
 /// `IDC_WAIT` as a MAKEINTRESOURCE value (32514) — `is_wait_cursor`
 /// compares `CURSORINFO.hCursor` against `LoadCursorW(NULL, 32514)`.
 pub const IDC_WAIT_RESOURCE: usize = 32514;
@@ -1120,6 +1151,40 @@ mod tests {
         // the literal "open".
         assert_eq!(open_file_verb(false), None);
         assert_eq!(open_file_verb(true), Some("runas"));
+    }
+
+    #[test]
+    fn shell_execute_result_treats_32_and_below_as_failure() {
+        // SE_ERR_* codes: 0 out of memory, 2 file not found,
+        // 5 access denied (declined UAC), 31 no association,
+        // 32 DLL not found — all failures, code kept in the message.
+        for rc in [0isize, 2, 5, 31, 32, -1] {
+            let err = shell_execute_result(rc).unwrap_err();
+            assert!(err.contains(&rc.to_string()), "{err}");
+        }
+        // Above 32 is the instance handle: success.
+        assert!(shell_execute_result(33).is_ok());
+        assert!(shell_execute_result(isize::MAX).is_ok());
+    }
+
+    #[test]
+    fn open_file_failure_warning_names_target_and_error() {
+        assert_eq!(
+            open_file_failure_warning(r"C:\missing\app.exe", "ShellExecute failed (2)"),
+            r"could not open C:\missing\app.exe: ShellExecute failed (2)"
+        );
+    }
+
+    #[test]
+    fn execution_state_set_ok_rejects_zero_previous_state() {
+        // 0 is the documented failure return.
+        assert!(!execution_state_set_ok(0));
+        // ES_CONTINUOUS alone (thread never set anything) and the
+        // keep-awake combo are real previous states: success.
+        assert!(execution_state_set_ok(0x8000_0000));
+        assert!(execution_state_set_ok(
+            0x8000_0000 | 0x0000_0001 | 0x0000_0002
+        ));
     }
 
     #[test]
