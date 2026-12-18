@@ -3066,9 +3066,10 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
                                 create_scheduled_task(&spec, form.get_macro_file_path().as_ref())
                             }));
                         // `false` = the user declined replacing a
-                        // same-basename macro's schedule; keep the
-                        // dialog open so they can Cancel or adjust
-                        // instead of losing the form.
+                        // same-basename macro's schedule, or the
+                        // final validation gate rejected the spec;
+                        // keep the dialog open so they can Cancel
+                        // or adjust instead of losing the form.
                         if matches!(created, Ok(false)) {
                             return;
                         }
@@ -3085,20 +3086,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
                         // C#'s DateTimePicker can't emit an invalid date; our
                         // text field can — surface the failure instead of
                         // silently swallowing it (dialog stays open).
-                        let detail = match e {
-                            dialogs_misc::ScheduleError::MissingMacroFile => {
-                                "no macro file selected".to_string()
-                            }
-                            dialogs_misc::ScheduleError::InvalidFirstRun => {
-                                "first run must be yyyy-MM-dd  HH:mm".to_string()
-                            }
-                            dialogs_misc::ScheduleError::InvalidNumber(field) => {
-                                format!("Invalid number in \"{field}\".")
-                            }
-                            dialogs_misc::ScheduleError::InvalidInterval => {
-                                "The interval must be at least 1 minute.".to_string()
-                            }
-                        };
+                        let detail = dialogs_misc::schedule_error_detail(e);
                         message_dialog()
                             .set_title("Schedule")
                             .set_description(&detail)
@@ -6114,9 +6102,10 @@ fn scheduler_frequency(f: dialogs_misc::ScheduleFrequency) -> app::scheduler::Fr
 /// [`app::scheduler::ScheduledMacro`] entry (the `SchedulerDialog`
 /// OK-click mapping), then `register` it — upsert into `scheduled.json`
 /// by task name (the file's basename) and apply the OS backend.
-/// Returns `false` only when the user declines replacing a
-/// same-basename macro's schedule, so the caller keeps the dialog
-/// open; every other outcome closes it as before.
+/// Returns `false` when the user declines replacing a
+/// same-basename macro's schedule or the final validation gate
+/// rejects the spec, so the caller keeps the dialog open; every
+/// other outcome closes it as before.
 fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &str) -> bool {
     use app::scheduler::{ApplyOutcome, ScheduledMacro, ScheduledMacros, SchedulerEnv};
 
@@ -6126,8 +6115,19 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
     // file name that never exists when it fires.
     let macro_file_path = &crate::dialogs_edit1::path_field_text(macro_file_path);
     if let Err(e) = spec.validate(macro_file_path) {
+        // Reachable when the stripped path spelling collapses to
+        // nothing (or a future caller hands over an invalid spec):
+        // surface it and keep the dialog open like the draft-parse
+        // rejection — returning `true` here closed the dialog
+        // exactly like a successful schedule while registering
+        // nothing.
         openrecorder_engine::err_line!("openrecorder: cannot schedule macro: {e:?}");
-        return true;
+        message_dialog()
+            .set_title("Schedule")
+            .set_description(dialogs_misc::schedule_error_detail(e))
+            .set_level(rfd::MessageLevel::Warning)
+            .show();
+        return false;
     }
     let fr = spec.first_run;
     let entry = ScheduledMacro::at_first_run(
