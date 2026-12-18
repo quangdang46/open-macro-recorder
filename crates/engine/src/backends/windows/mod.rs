@@ -186,6 +186,27 @@ impl WindowsHost {
     fn touch_injected(&self) {
         self.last_injected_ms.store(tick_count(), Ordering::Relaxed);
     }
+
+    /// CLOSE/SWITCH/MOVE WINDOW failure surface: the window was
+    /// found but the OS refused the operation (an elevated target
+    /// rejecting a non-elevated macro, the foreground lock). The
+    /// results used to be discarded entirely, so playback carried
+    /// on against a window that never closed/switched/moved.
+    /// Queue a one-time backend warning (GUI + stderr), shared
+    /// across the three ops so one elevation mismatch warns once —
+    /// the macOS arm's `macos-window-ops` pattern. A merely
+    /// not-found title stays a silent no-op, like every backend.
+    fn warn_window_op_failure(&self, failure: Option<String>) {
+        if let Some(msg) = failure {
+            self.queue_backend_warning(
+                "windows-window-ops",
+                format!(
+                    "{msg} — the target window may be running elevated; \
+                     run this app elevated too, or close/switch/move it manually"
+                ),
+            );
+        }
+    }
 }
 
 impl Default for WindowsHost {
@@ -537,10 +558,10 @@ impl PlatformHost for WindowsHost {
         window::window_exists(title, treat_as_regex)
     }
     fn close_window_by_title(&self, title: &str, treat_as_regex: bool) {
-        window::close_window_by_title(title, treat_as_regex);
+        self.warn_window_op_failure(window::close_window_by_title(title, treat_as_regex));
     }
     fn switch_to_window_by_title(&self, title: &str, treat_as_regex: bool) {
-        window::switch_to_window_by_title(title, treat_as_regex);
+        self.warn_window_op_failure(window::switch_to_window_by_title(title, treat_as_regex));
     }
     fn set_window_rect_by_title(
         &self,
@@ -549,7 +570,12 @@ impl PlatformHost for WindowsHost {
         state: i32,
         rect: Option<Rect>,
     ) {
-        window::set_window_rect_by_title(title, treat_as_regex, state, rect);
+        self.warn_window_op_failure(window::set_window_rect_by_title(
+            title,
+            treat_as_regex,
+            state,
+            rect,
+        ));
     }
     /// `WinApi.GetHWndByCaption` + `GetWindowState` + `GetWndPosition`.
     fn window_info_by_title(&self, caption: &str) -> Option<(i32, Rect)> {
@@ -665,14 +691,25 @@ impl PlatformHost for WindowsHost {
         enable_shutdown_privilege();
         // SAFETY: plain Win32 call; dwReason uint.MaxValue like the specified.
         if let Err(e) = unsafe { ExitWindowsEx(flags, SHUTDOWN_REASON(u32::MAX)) } {
-            crate::err_line!("openrecorder: warning: shutdown failed: {e}");
+            // A refused shutdown (privilege not held, policy) used
+            // to reach stderr only — invisible in the GUI app —
+            // while playback carried on as if the machine were
+            // going down. Queue the first failure for the GUI,
+            // like OPEN FILE; playback itself continues.
+            self.queue_backend_warning(
+                "shutdown-failed",
+                pure::shutdown_failure_warning(code, &e.to_string()),
+            );
         }
     }
     /// `LockWorkStation()`.
     fn lock_workstation(&self) {
         // SAFETY: plain Win32 call.
         if let Err(e) = unsafe { LockWorkStation() } {
-            crate::err_line!("openrecorder: warning: lock workstation failed: {e}");
+            // Same stderr-only trap as shutdown above, with a
+            // security flavour: the user walks away believing the
+            // workstation locked. Queue it for the GUI once.
+            self.queue_backend_warning("lock-failed", pure::lock_failure_warning(&e.to_string()));
         }
     }
     /// `GetTickCount64` — only deltas are meaningful.

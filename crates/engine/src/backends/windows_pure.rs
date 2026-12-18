@@ -273,6 +273,38 @@ pub fn open_file_failure_warning(path: &str, error: &str) -> String {
     format!("could not open {path}: {error}")
 }
 
+/// Warning text for a refused `ExitWindowsEx` (SHUTDOWN command).
+/// Playback carries on after the failure, so this message — queued
+/// once for the GUI, since stderr is invisible there — is the only
+/// trace that the machine is NOT shutting down / restarting /
+/// logging off; it must name which action was refused. Host codes
+/// match `shutdown_exit_flags`: 0=LogOff, 2=Reboot, else ShutDown.
+pub fn shutdown_failure_warning(code: i32, error: &str) -> String {
+    let action = match code {
+        0 => "log off",
+        2 => "restart",
+        _ => "shut down",
+    };
+    format!("could not {action}: {error} — playback continues")
+}
+
+/// Warning text for a refused `LockWorkStation` (SHUTDOWN : Lock).
+/// A silently unlocked workstation is a security surprise, so the
+/// failure is queued once for the GUI like the shutdown arm.
+pub fn lock_failure_warning(error: &str) -> String {
+    format!("could not lock the workstation: {error} — playback continues")
+}
+
+/// Warning text for a failed CLOSE/SWITCH/MOVE WINDOW operation:
+/// the window was found but the OS refused the operation (an
+/// elevated target window rejecting `PostMessage`/`SetWindowPos`
+/// from a non-elevated macro, or the foreground lock keeping
+/// SWITCH from landing). Queued once for the GUI; `detail` carries
+/// the OS error or the foreground outcome.
+pub fn window_op_failure_warning(op: &str, title: &str, detail: &str) -> String {
+    format!("{op} {title:?} failed: {detail}")
+}
+
 /// Interpret `SetThreadExecutionState`'s return value: it returns
 /// the PREVIOUS execution-state flags, and `0` when the call fails.
 /// A previous state is never legitimately `0` (a thread that never
@@ -1172,6 +1204,36 @@ mod tests {
         assert_eq!(
             open_file_failure_warning(r"C:\missing\app.exe", "ShellExecute failed (2)"),
             r"could not open C:\missing\app.exe: ShellExecute failed (2)"
+        );
+    }
+
+    #[test]
+    fn shutdown_and_lock_failure_warnings_name_the_refused_action() {
+        // Host codes 0/2/else map to log off / restart / shut down,
+        // the same arms `shutdown_exit_flags` encodes.
+        assert_eq!(
+            shutdown_failure_warning(0, "Access is denied. (0x80070005)"),
+            "could not log off: Access is denied. (0x80070005) — playback continues"
+        );
+        assert_eq!(
+            shutdown_failure_warning(2, "Access is denied. (0x80070005)"),
+            "could not restart: Access is denied. (0x80070005) — playback continues"
+        );
+        assert_eq!(
+            shutdown_failure_warning(1, "Access is denied. (0x80070005)"),
+            "could not shut down: Access is denied. (0x80070005) — playback continues"
+        );
+        assert_eq!(
+            lock_failure_warning("Access is denied. (0x80070005)"),
+            "could not lock the workstation: Access is denied. (0x80070005) — playback continues"
+        );
+    }
+
+    #[test]
+    fn window_op_failure_warning_names_op_title_and_detail() {
+        assert_eq!(
+            window_op_failure_warning("close window", "Admin Console", "Access is denied."),
+            "close window \"Admin Console\" failed: Access is denied."
         );
     }
 

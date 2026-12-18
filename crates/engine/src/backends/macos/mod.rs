@@ -1239,18 +1239,42 @@ impl PlatformHost for MacosHost {
             0 => "log out",
             _ => "shut down",
         };
-        apple_script_checked(
+        // A refused Apple Event (Automation permission denied, an
+        // app vetoing logout) used to reach stderr only — invisible
+        // in the GUI app — while playback carried on as if the
+        // machine were going down. Queue the first failure for the
+        // GUI, like the window-operation scripts; playback itself
+        // continues.
+        if let Some(msg) = run_apple_script(
             &format!("tell application \"System Events\" to {event}"),
             "shutdown",
-        );
+        ) {
+            self.queue_backend_warning(
+                "macos-shutdown-failed",
+                format!(
+                    "{msg} — the {event} did not happen; shutdown commands need \
+                     Automation permission for System Events (System Settings \
+                     > Privacy & Security > Automation)"
+                ),
+            );
+        }
     }
 
     /// `LockWorkStation` -> CGSession -suspend.
     fn lock_workstation(&self) {
-        run_tool(
+        // Same stderr-only trap as shutdown above, with a security
+        // flavour: the user walks away believing the workstation
+        // locked. Queue the first failure for the GUI once.
+        if let Some(msg) = run_tool(
             "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession",
             &["-suspend"],
-        );
+            "lock workstation",
+        ) {
+            self.queue_backend_warning(
+                "macos-lock-failed",
+                format!("{msg} — the workstation is NOT locked; playback continues"),
+            );
+        }
     }
 
     /// `ConnectVpn` -> `scutil --nc start <name>`, then poll
@@ -1527,16 +1551,6 @@ fn run_apple_script(script: &str, what: &str) -> Option<String> {
     }
 }
 
-/// Like [`run_apple_script`] but reports failure on stderr — for
-/// the shutdown command, where a refused Apple Event (automation
-/// permission denied, an app vetoing logout) must not pass as
-/// success.
-fn apple_script_checked(script: &str, what: &str) {
-    if let Some(msg) = run_apple_script(script, what) {
-        crate::err_line!("openrecorder: warning: {msg}");
-    }
-}
-
 impl MacosHost {
     /// Window-operation script (close/switch/move and their
     /// activate/raise/restore legs). Failures used to be discarded
@@ -1654,19 +1668,19 @@ fn window_state_script(owner: &str, name: &str, state: i32) -> String {
 }
 
 /// `Run` waits `WaitForExit(5000)` — same bounded-wait contract.
-/// Only used for the unchecked open/lock paths, where the
-/// specified behaviour also discarded the result; the checked
-/// variants (`open_url_checked`, `connect_vpn`) surface failures
-/// themselves instead of relying on this log line.
-fn run_tool(exe: &str, args: &[&str]) {
+/// Returns the failure message (see
+/// `macos_pure::tool_failure_message`) instead of only logging it,
+/// so the caller can queue it for the GUI: stderr alone is
+/// invisible there.
+fn run_tool(exe: &str, args: &[&str], what: &str) -> Option<String> {
     let mut cmd = Command::new(exe);
     cmd.args(args);
     match output_with_timeout(cmd, Duration::from_secs(5)) {
-        Some(out) if out.status.success() => {}
-        Some(out) => {
-            crate::err_line!("openrecorder: warning: {exe} exited with {}", out.status)
-        }
-        None => crate::err_line!("openrecorder: warning: {exe} did not finish"),
+        Some(out) => crate::backends::macos_pure::tool_failure_message(
+            what,
+            Some((out.status.success(), &out.status.to_string())),
+        ),
+        None => crate::backends::macos_pure::tool_failure_message(what, None),
     }
 }
 
