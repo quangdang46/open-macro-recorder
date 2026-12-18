@@ -1799,14 +1799,18 @@ fn click_selection(
         }
         (BTreeSet::from([idx]), anchor)
     } else if ctrl {
-        // the desktop UI Ctrl+click toggles selection WITHOUT moving the
-        // anchor — a following Shift+click still ranges from the last
-        // plain-clicked item.
+        // Ctrl+click toggles selection AND moves the anchor to the
+        // clicked row — it starts a new range, so a following
+        // Shift+click/Shift+arrow ranges from here, not from a stale
+        // plain-click anchor (or no anchor, when Ctrl+click is the
+        // first interaction). The anchor doubles as the focused item
+        // for Space/arrow/type-ahead, which is also the clicked row.
+        // Same rule as the recorder's `command_list::click_selection`.
         let mut selection = selection.clone();
         if !selection.remove(&idx) {
             selection.insert(idx);
         }
-        (selection, anchor)
+        (selection, Some(idx))
     } else {
         (BTreeSet::from([idx]), Some(idx))
     }
@@ -3370,13 +3374,43 @@ mod tests {
             assert_eq!(anchor, Some(2));
         }
         // Row clicks still behave: plain replaces + anchors, Ctrl
-        // toggles without moving the anchor.
+        // toggles + anchors on the clicked row (here entry 2, which
+        // was already the anchor).
         let (sel, anchor) = click_selection(&view_order, &selection, Some(2), 2, false, false);
         assert_eq!(sel, BTreeSet::from([1]));
         assert_eq!(anchor, Some(1));
         let (sel, anchor) = click_selection(&view_order, &selection, Some(2), 0, true, false);
         assert_eq!(sel, BTreeSet::from([0]));
         assert_eq!(anchor, Some(2));
+    }
+
+    /// Ctrl+click starts a new range: it moves the anchor (selection
+    /// mark / focused item) to the clicked row, like the recorder's
+    /// command list — otherwise a following Shift+click ranges from a
+    /// stale anchor (or, when Ctrl+click is the first interaction,
+    /// from no anchor at all and selects only the Shift-clicked row),
+    /// and Space/arrow/type-ahead fall back to the smallest selected
+    /// entry id instead of the row the user last clicked. Sorted view
+    /// rows show entries [2, 0, 1, 3].
+    #[test]
+    fn ctrl_click_anchors_following_shift_range() {
+        let view_order = vec![2, 0, 1, 3];
+        // Ctrl+click as the first interaction anchors on entry 0...
+        let (sel, anchor) = click_selection(&view_order, &BTreeSet::new(), None, 1, true, false);
+        assert_eq!(sel, BTreeSet::from([0]));
+        assert_eq!(anchor, Some(0));
+        // ...so Shift+click on the last row selects rows 1..=3.
+        let (sel, anchor) = click_selection(&view_order, &sel, anchor, 3, false, true);
+        assert_eq!(sel, BTreeSet::from([0, 1, 3]));
+        assert_eq!(anchor, Some(0));
+        // A Ctrl+click after a plain click re-anchors too: the range
+        // runs from the Ctrl-clicked row, not the plain-clicked one.
+        let (sel, anchor) = click_selection(&view_order, &BTreeSet::new(), None, 0, false, false);
+        let (sel, anchor) = click_selection(&view_order, &sel, anchor, 2, true, false);
+        assert_eq!(sel, BTreeSet::from([1, 2]));
+        assert_eq!(anchor, Some(1));
+        let (sel, _) = click_selection(&view_order, &sel, anchor, 3, false, true);
+        assert_eq!(sel, BTreeSet::from([1, 3]));
     }
 
     /// Marquee (selection rectangle) drag from the empty client area —
