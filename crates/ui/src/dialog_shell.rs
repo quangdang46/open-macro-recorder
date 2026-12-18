@@ -8034,7 +8034,9 @@ mod tests {
     /// [min-value, max-value] before rounding into the int
     /// value (a huge AT number must not overflow the
     /// conversion), and the reported value falls back to the
-    /// last valid clamped value while the text does not parse.
+    /// last valid clamped value while the text does not parse
+    /// in range (typed text now stays verbatim until OK, so an
+    /// out-of-range buffer must not report past the maximum).
     #[test]
     fn spinbox_accepts_set_value_and_reports_numeric_value() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -8058,7 +8060,9 @@ mod tests {
             "if (root.enabled && v.is-float()) {",
             "root.value = Math.round(min(max(v.to-float(),",
             "root.min-value), root.max-value));",
-            "accessible-value: root.text.is-float() ? root.text",
+            "accessible-value: root.text.is-float()",
+            "&& root.text.to-float() >= root.min-value",
+            "&& root.text.to-float() <= root.max-value ? root.text",
             ": root.value.to-string-unlocalized();",
         ] {
             assert!(spin.contains(needle), "WinSpinInt missing: {needle}");

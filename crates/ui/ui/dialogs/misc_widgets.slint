@@ -6,11 +6,13 @@ import { WinKeyScope, WinFocusRect, TextEditContextMenu } from "../edit_dialog_b
 
 // ---------------------------------------------------------------------------
 // NumericUpDown approximation: sunken edit field + up/down spinner buttons.
-// `value` is clamped to [min-value, max-value] and mirrored into `text`;
-// typed input stays verbatim in `text`. Dialogs MUST bind `text` (not only
-// `value`) and let Rust parse/reject it on OK: text that is not a plain
-// float ("", "abc", "1,000") never syncs into `value`, so reading `value`
-// alone would silently apply the previous number (U2/E1).
+// `value` is clamped to [min-value, max-value]; spinner/arrow/wheel and
+// programmatic `value` writes mirror into `text`, but typed input stays
+// verbatim in `text` until OK. Dialogs MUST bind `text` (not only
+// `value`) and let Rust parse/reject/clamp it on OK: text that is not a
+// plain in-range float ("", "abc", "1,000", "1e3", a prefix still below
+// Minimum) never syncs into `value`, so reading `value` alone would
+// silently apply the previous number (U2/E1).
 // ---------------------------------------------------------------------------
 export component WinSpinInt inherits Rectangle {
     // Windows high-contrast client palette (system colours via
@@ -40,16 +42,40 @@ export component WinSpinInt inherits Rectangle {
     // Themed NumericUpDown: ~#7a7a7a border like an Edit control.
     border-color: root.high-contrast ? root.hc-border : (root.enabled ? #7a7a7a : #a0a0a0);
 
+    // True while a `changed text` sync below is waiting for its
+    // `changed value` to run: that sync must not rewrite the buffer
+    // the user is typing in. Consumed (reset) by `changed value`;
+    // the sync only assigns when the truncated value actually
+    // differs, so the consuming change always fires.
+    private property <bool> syncing-from-text: false;
     changed value => {
         root.value = min(max(root.value, root.min-value), root.max-value);
-        root.text = root.value.to-string-unlocalized();
+        if (!root.syncing-from-text) {
+            root.text = root.value.to-string-unlocalized();
+        }
+        root.syncing-from-text = false;
     }
     // Keep `value` in sync whenever `text` changes — including programmatic
     // writes from the Rust glue — so the spinner buttons step from the
-    // displayed number like a real NumericUpDown.
+    // displayed number like a real NumericUpDown. Only an in-range
+    // float syncs, and the buffer is never rewritten here: syncing
+    // every float prefix through the clamp rewrote the first
+    // keystroke of "150" to "50" at Minimum=50 (no in-range scale
+    // could be typed), converted "1e3"/"NaN"/"inf" into a number
+    // OK would accept instead of rejecting, and erased a typed
+    // fraction. Out-of-range/garbage text stays verbatim for the
+    // OK parser to clamp or reject, like the Schedule first-run
+    // buffer. NaN fails both range comparisons, ±inf one of them.
     changed text => {
         if (root.text.is-float()) {
-            root.value = root.text.to-float();
+            let v = root.text.to-float();
+            if (v >= root.min-value && v <= root.max-value) {
+                let iv = v >= 0 ? Math.floor(v) : Math.ceil(v);
+                if (iv != root.value) {
+                    root.syncing-from-text = true;
+                    root.value = iv;
+                }
+            }
         }
     }
 
@@ -160,11 +186,14 @@ export component WinSpinInt inherits Rectangle {
         field := TextInput {
             accessible-role: spinbox;
             accessible-label: root.field-label;
-            // Typed garbage/empty text stays verbatim in `text`
-            // (rejected on OK), but a spinbox's RangeValue must
-            // stay numeric: report the last valid clamped `value`
-            // until the text parses again.
-            accessible-value: root.text.is-float() ? root.text
+            // Typed garbage/empty/out-of-range text stays verbatim
+            // in `text` (rejected/clamped on OK), but a spinbox's
+            // RangeValue must stay numeric and inside
+            // [minimum, maximum]: report the last valid clamped
+            // `value` until the text parses in range again.
+            accessible-value: root.text.is-float()
+                && root.text.to-float() >= root.min-value
+                && root.text.to-float() <= root.max-value ? root.text
                 : root.value.to-string-unlocalized();
             accessible-value-minimum: root.min-value;
             accessible-value-maximum: root.max-value;
