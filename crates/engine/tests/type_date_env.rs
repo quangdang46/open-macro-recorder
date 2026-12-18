@@ -197,12 +197,12 @@ fn type_environment_unset_var_types_general_date() {
 
 #[test]
 fn type_environment_invalid_format_panics_like_format_exception() {
-    // Runner mode: a format with an unknown specifier letter throws
-    // .NET FormatException — surfaced as a Rust panic that playback's
-    // catch_unwind turns into the same "execution error" path as TYPE
-    // DATE's invalid formats. 'q' is neither a standard specifier nor a
-    // valid custom one. App mode types the raw value without parsing.
-    let _bad = EnvVar::set("OPENREC_ITEST_BAD", "HH q");
+    // Runner mode: an invalid format (eight 'f' fraction specifiers;
+    // .NET allows at most seven) throws FormatException — surfaced as
+    // a Rust panic that playback's catch_unwind turns into the same
+    // "execution error" path as TYPE DATE's invalid formats. App mode
+    // types the raw value without parsing.
+    let _bad = EnvVar::set("OPENREC_ITEST_BAD", "ffffffff");
     let mut cmd = TypeEnvironmentCommand {
         var_name: "OPENREC_ITEST_BAD".to_string(),
     };
@@ -214,7 +214,7 @@ fn type_environment_invalid_format_panics_like_format_exception() {
         var_name: "OPENREC_ITEST_BAD".to_string(),
     };
     let text = typed_text(&mut cmd).expect("clipboard text");
-    assert_eq!(text, "HH q");
+    assert_eq!(text, "ffffffff");
 }
 
 #[test]
