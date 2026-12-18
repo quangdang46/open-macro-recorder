@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: ui edit_flow 135/0, engine settings_store 81/0):
+  paste now selects exactly the pasted rows (plain, append and
+  replace; anchor/current on the first pasted row) instead of
+  leaving the old selection or none, and cancelling an insert
+  dialog restores the pre-insert selection and anchor on the same
+  rows instead of dropping/shifting them across the pending row,
+  so the next copy/delete/edit acts on the rows the user sees;
+  and the settings store now loads unambiguous numeric spellings
+  as the values they denote (bool fields written 0/1, int fields
+  written as integral floats such as an unbound hotkey 0.0)
+  instead of silently reverting those fields to their defaults —
+  which could re-enable keyboard recording the user had turned
+  off or re-arm a hotkey the user had unbound — with the next
+  save healing the spelling to the canonical JSON type.
+  Residuals: removal-only undo/redo still leaves the selection
+  empty rather than picking a neighbour, string-number settings
+  spellings still fall back to defaults by pinned policy, and
+  real-desktop GUI click-through remains DOC-20.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: ui edit_flow + spin + schedule 142/0): undo/redo
   now re-selects exactly the rows it brings back (undo delete/cut
   and paste-replace, redo add/replace, anchor/current on the first
