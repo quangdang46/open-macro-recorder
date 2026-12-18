@@ -24,8 +24,8 @@
 //! - The 9 non-editable command types (`CommandEdit.NonEditable`) insert
 //!   raw — no dialog, but still select + undo-log like an OK'd insert.
 //! - `RefreshGrid` clears the ListView selection on whole-list
-//!   rebuilds (new/open/record-adopt); delete/paste shift the
-//!   surviving selection, insert/move re-select explicitly, and
+//!   rebuilds (new/open/record-adopt); delete shifts the surviving
+//!   selection, paste/insert/move re-select explicitly, and
 //!   undo/redo re-select the rows they bring back (anchor/focus on
 //!   the first restored row) so the next edit acts on them.
 //! - Move up/down is NOT undoable and does NOT set `_dirty` (C# quirk).
@@ -2239,6 +2239,12 @@ impl AppState {
         // `AddNewCommandToList` tail sets it on OK (see finish_insert).
         indent_note_insert(&self.collection, at, std::slice::from_ref(&command));
         self.collection.insert_at(at, command.clone());
+        // Selection/anchor/focus keep pointing at the same rows,
+        // shifted past the pending row — without this they pointed
+        // one row early while the dialog was open, and Cancel's
+        // shift-back then dropped/shifted the selection onto the
+        // wrong rows. OK re-selects the new row explicitly.
+        self.remap_after_insert(at, 1);
         self.dirty = true;
 
         let kind = {
@@ -2544,15 +2550,16 @@ impl AppState {
                 // still runs `RedrawListViewIndent` (handled below).
                 indent_note_remove(&self.collection, pos, &command);
                 self.collection.remove_at(pos);
-                // The removed row simply isn't re-selected; later rows
-                // shift down one (RefreshGrid cleared everything anyway).
+                // The selection was shifted past the pending row at
+                // insert time, so shifting back here restores it onto
+                // exactly the pre-insert rows (anchor included).
                 self.selection.retain(|&i| i != pos);
                 for i in self.selection.iter_mut() {
                     if *i > pos {
                         *i -= 1;
                     }
                 }
-                self.selection_anchor = None;
+                Self::remap_slot_remove(&mut self.selection_anchor, pos, pos + 1, 1);
                 self.current = self.current.and_then(|c| {
                     let shifted = if c > pos { c - 1 } else { c };
                     (shifted < self.collection.len()).then_some(shifted)
@@ -3305,10 +3312,14 @@ impl AppState {
                 .log(UndoActionKind::AddCommands, ins_at, payload, &parsed),
         }
         indent_redraw_from(&self.collection, ins_at);
-        // `BulkAddCommands` preserves surviving `ListViewItem` selection
-        // and focus — they shift past the insert (the deleted selection
-        // is already gone).
-        self.remap_after_insert(ins_at, parsed.len());
+        // The pasted rows become the selection (anchor/focus on the
+        // first), like redo of this same paste and like insert/move:
+        // leaving the pre-paste selection in place made the next
+        // copy/delete/edit act on that old row instead of on what
+        // was just pasted (and an append-paste left no selection).
+        self.selection = (ins_at..ins_at + parsed.len()).collect();
+        self.selection_anchor = Some(ins_at);
+        self.current = Some(ins_at);
         // `BulkAddCommands(list, num)` -> `EnsureVisible(num)` when the
         // insert point isn't the last row.
         if ins_at < self.collection.len().saturating_sub(1) {
@@ -5236,6 +5247,35 @@ mod tests {
     }
 
     #[test]
+    fn editable_insert_cancel_restores_selection_on_same_rows() {
+        // Focus is on row 0, the selection/anchor on rows 1 and 2.
+        // The pending insert lands at index 1; cancelling it must
+        // leave the selection on the SAME rows (1 and 2) — the
+        // un-remapped indices used to drop row 1's selection (it
+        // equalled the insert point) and shift row 2's onto row 1,
+        // so the next copy/delete acted on the wrong row.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[1, 2]);
+        state.selection_anchor = Some(1);
+        state.set_current_index(Some(0));
+        let outcome = state.insert_command("CommentCommand");
+        assert!(matches!(outcome, MenuOutcome::ShowEditDialog { .. }));
+        // While the dialog is pending the selection still points at
+        // the original rows, now shifted past the pending row.
+        assert_eq!(state.selection(), &[2, 3]);
+        assert_eq!(state.selection_anchor, Some(2));
+        assert_eq!(state.current_index(), Some(0));
+        assert!(matches!(state.cancel_dialog(), MenuOutcome::Handled));
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 1\nDELAY : 2\nDELAY : 3\n"
+        );
+        assert_eq!(state.selection(), &[1, 2]);
+        assert_eq!(state.selection_anchor, Some(1));
+        assert_eq!(state.current_index(), Some(0));
+    }
+
+    #[test]
     fn editable_insert_confirm_selects_and_logs_undo() {
         let mut state = AppState::new();
         let _ = state.insert_command("DelayCommand");
@@ -6301,6 +6341,51 @@ mod tests {
             state.collection().to_lines(),
             "DELAY : 1\nDELAY : 2\nDELAY : 3\nDELAY : 4\n"
         );
+    }
+
+    #[test]
+    fn paste_selects_the_pasted_rows() {
+        // Plain paste (single selection): the pasted rows become the
+        // selection with anchor/focus on the first one, like redo of
+        // the same paste — otherwise the next copy/delete/edit acts
+        // on the row that was selected before the paste, not on what
+        // was just pasted.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[0]);
+        state.selection_anchor = Some(0);
+        state.set_current_index(Some(0));
+        state.set_clipboard_text("COMMENT : a\nCOMMENT : b\n");
+        state.paste();
+        assert_eq!(
+            state.collection().to_lines(),
+            "DELAY : 1\nCOMMENT : a\nCOMMENT : b\nDELAY : 2\nDELAY : 3\n"
+        );
+        assert_eq!(state.selection(), &[1, 2]);
+        assert_eq!(state.selection_anchor, Some(1));
+        assert_eq!(state.current_index(), Some(1));
+
+        // No selection: paste appends and still selects the new rows
+        // instead of leaving the selection empty.
+        let mut appended = state_with_commands(&["DELAY : 1"]);
+        appended.set_clipboard_text("COMMENT : a\n");
+        appended.paste();
+        assert_eq!(appended.selection(), &[1]);
+        assert_eq!(appended.selection_anchor, Some(1));
+        assert_eq!(appended.current_index(), Some(1));
+
+        // Paste over a multi-selection (replace): the pasted rows are
+        // selected too, not nothing.
+        let mut replaced = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        replaced.set_selection(&[0, 2]);
+        replaced.set_clipboard_text("COMMENT : a\nCOMMENT : b\n");
+        replaced.paste();
+        assert_eq!(
+            replaced.collection().to_lines(),
+            "COMMENT : a\nCOMMENT : b\nDELAY : 2\n"
+        );
+        assert_eq!(replaced.selection(), &[0, 1]);
+        assert_eq!(replaced.selection_anchor, Some(0));
+        assert_eq!(replaced.current_index(), Some(0));
     }
 
     #[test]
