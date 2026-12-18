@@ -2792,26 +2792,53 @@ fn run_system_command_stoppable(
     }
 }
 
-/// Like [`run_system_command`], but returns the tool's stdout.
-/// Stdout is drained on a thread from spawn (a listing larger than
-/// the ~64 KiB pipe buffer must not deadlock the tool until the
-/// timeout), and collecting it after exit is bounded by a grace
-/// period so a grandchild holding the pipe open cannot hang the
-/// caller past the tool's own exit.
-fn run_system_command_capture(
+/// Outcome of [`run_system_command_capture_stoppable`]: the tool
+/// ran to a verdict, or playback stopped and the probe was
+/// abandoned.
+#[derive(Debug, PartialEq, Eq)]
+enum SystemCommandCaptureOutcome {
+    Done(Result<String, String>),
+    Stopped,
+}
+
+/// Like [`run_system_command_stoppable`], but returns the tool's
+/// stdout. Stdout is drained on a thread from spawn (a listing
+/// larger than the ~64 KiB pipe buffer must not deadlock the tool
+/// until the timeout), and collecting it after exit is bounded by
+/// a grace period so a grandchild holding the pipe open cannot
+/// hang the caller past the tool's own exit.
+///
+/// This is for read-only queries (the `nmcli connection show
+/// --active` already-active probe): unlike the action-issuing
+/// waits in [`run_system_command_stoppable`], nothing has been
+/// requested from the system, so a stop mid-wait kills and reaps
+/// the helper instead of detaching it — abandoning it would leave
+/// a hung query process behind for no benefit. A stop already set
+/// at entry spawns nothing. Without a stop the timeout, exit and
+/// stdout semantics are exactly the plain capture's.
+fn run_system_command_capture_stoppable(
     argv: &[&str],
     timeout: std::time::Duration,
-) -> Result<String, String> {
+    is_stopped: &dyn Fn() -> bool,
+) -> SystemCommandCaptureOutcome {
+    if is_stopped() {
+        return SystemCommandCaptureOutcome::Stopped;
+    }
     let Some((prog, args)) = argv.split_first() else {
-        return Ok(String::new());
+        return SystemCommandCaptureOutcome::Done(Ok(String::new()));
     };
-    let mut child = std::process::Command::new(prog)
+    let mut child = match std::process::Command::new(prog)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map_err(|e| format!("failed to run {prog}: {e}"))?;
+    {
+        Ok(child) => child,
+        Err(e) => {
+            return SystemCommandCaptureOutcome::Done(Err(format!("failed to run {prog}: {e}")));
+        }
+    };
     let stdout_rx = child.stdout.take().map(|mut stdout| {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
         std::thread::spawn(move || {
@@ -2826,22 +2853,87 @@ fn run_system_command_capture(
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
-                let buf = stdout_rx
-                    .and_then(|rx| rx.recv_timeout(std::time::Duration::from_millis(500)).ok())
-                    .unwrap_or_default();
-                return Ok(String::from_utf8_lossy(&buf).into_owned());
+                // Bounded grace for output still in flight (see
+                // the fn doc), polling stop so even that grace
+                // does not delay an abort: the tool has exited,
+                // there is nothing left to kill or to act on.
+                let grace_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(500);
+                let buf = loop {
+                    let Some(rx) = &stdout_rx else {
+                        break Vec::new();
+                    };
+                    match rx.recv_timeout(std::time::Duration::from_millis(10)) {
+                        Ok(buf) => break buf,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            break Vec::new();
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if is_stopped() {
+                                return SystemCommandCaptureOutcome::Stopped;
+                            }
+                            if std::time::Instant::now() >= grace_deadline {
+                                break Vec::new();
+                            }
+                        }
+                    }
+                };
+                return SystemCommandCaptureOutcome::Done(Ok(
+                    String::from_utf8_lossy(&buf).into_owned()
+                ));
             }
-            Ok(Some(status)) => return Err(format!("{prog} exited with {status}")),
+            Ok(Some(status)) => {
+                return SystemCommandCaptureOutcome::Done(Err(format!(
+                    "{prog} exited with {status}"
+                )));
+            }
+            Ok(None) if is_stopped() => {
+                // Read-only probe: kill and reap rather than
+                // detach (see the fn doc). Killing also closes
+                // stdout, so the drain thread ends.
+                let _ = child.kill();
+                let _ = child.wait();
+                return SystemCommandCaptureOutcome::Stopped;
+            }
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("{prog} did not finish within {timeout:?}"));
+                return SystemCommandCaptureOutcome::Done(Err(format!(
+                    "{prog} did not finish within {timeout:?}"
+                )));
             }
-            Err(e) => return Err(format!("failed to run {prog}: {e}")),
+            Err(e) => {
+                return SystemCommandCaptureOutcome::Done(Err(format!(
+                    "failed to run {prog}: {e}"
+                )));
+            }
         }
+    }
+}
+
+/// Is `name` already an active connection, per the read-only
+/// `nmcli connection show --active` probe (`argv`/`timeout` are
+/// parameters so tests can substitute a fake helper)? `None`
+/// means playback stopped during the probe: the caller must
+/// abandon the command silently rather than act on a verdict
+/// that never arrived. A failed/timed-out probe reads as
+/// not-active, as before.
+fn nmcli_already_active_stoppable(
+    argv: &[&str],
+    timeout: std::time::Duration,
+    name: &str,
+    is_stopped: &dyn Fn() -> bool,
+) -> Option<bool> {
+    match run_system_command_capture_stoppable(argv, timeout, is_stopped) {
+        SystemCommandCaptureOutcome::Stopped => None,
+        SystemCommandCaptureOutcome::Done(result) => Some(
+            result
+                .map(|out| nmcli_active_connections_contain(&out, name))
+                .unwrap_or(false),
+        ),
     }
 }
 
@@ -5556,7 +5648,13 @@ impl PlatformHost for LinuxHost {
             // as connected. The macro's goal (VPN up) is met, so
             // only report the error when the connection is not in
             // fact active now.
-            let already_active = run_system_command_capture(
+            // The probe itself polls stop too: it can block for
+            // its full 10 s on a wedged NetworkManager, and a
+            // stop during it must end playback promptly instead
+            // of waiting the probe out. It is read-only, so the
+            // helper is killed, and `None` (stopped) abandons
+            // the command with no error and no further action.
+            let already_active = nmcli_already_active_stoppable(
                 &[
                     "nmcli",
                     "-t",
@@ -5567,11 +5665,14 @@ impl PlatformHost for LinuxHost {
                     "--active",
                 ],
                 std::time::Duration::from_secs(10),
-            )
-            .map(|out| nmcli_active_connections_contain(&out, name))
-            .unwrap_or(false);
-            if !already_active && !is_stopped() {
-                panic!("{e}");
+                name,
+                is_stopped,
+            );
+            match already_active {
+                None => return,
+                Some(true) => {}
+                Some(false) if !is_stopped() => panic!("{e}"),
+                Some(false) => {}
             }
         }
     }
@@ -6481,6 +6582,117 @@ mod tests {
             "no-separator",
             "Office VPN"
         ));
+    }
+
+    #[test]
+    fn nmcli_probe_abandons_promptly_on_stop_and_kills_helper() {
+        // Regression: the already-active probe after a failed
+        // `nmcli connection up` blocked for its full 10 s timeout
+        // without polling stop (stop was only checked before and
+        // after it), so pressing stop during the probe left
+        // playback hanging until the probe finished. A stop
+        // mid-probe must return promptly with no verdict (`None`,
+        // so the caller takes no further action), and the
+        // read-only helper must be killed/reaped, not detached.
+        let pid_file =
+            std::env::temp_dir().join(format!("openrecorder-nmcli-probe-{}", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        let script = format!("echo $$ > {}; exec sleep 30", pid_file.display());
+        let start = std::time::Instant::now();
+        let verdict = nmcli_already_active_stoppable(
+            &["/bin/sh", "-c", &script],
+            std::time::Duration::from_secs(10),
+            "Office VPN",
+            &|| start.elapsed() > std::time::Duration::from_millis(200),
+        );
+        assert_eq!(verdict, None, "stop mid-probe must yield no verdict");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "stop took {:?} to abandon the probe",
+            start.elapsed()
+        );
+        // The helper was killed and reaped, not left running.
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("fake probe should have recorded its pid")
+            .trim()
+            .parse()
+            .expect("pid file should hold a pid");
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "probe helper {pid} still running after stop"
+        );
+        let _ = std::fs::remove_file(&pid_file);
+
+        // A stop already set at entry spawns nothing.
+        let marker = std::env::temp_dir().join(format!(
+            "openrecorder-nmcli-probe-entry-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let script = format!("touch {}; exec sleep 30", marker.display());
+        let start = std::time::Instant::now();
+        let verdict = nmcli_already_active_stoppable(
+            &["/bin/sh", "-c", &script],
+            std::time::Duration::from_secs(10),
+            "Office VPN",
+            &|| true,
+        );
+        assert_eq!(verdict, None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        assert!(!marker.exists(), "probe spawned despite stop at entry");
+    }
+
+    #[test]
+    fn nmcli_probe_without_stop_keeps_verdict_and_failure_semantics() {
+        // No stop: the probe's listing decides, exactly as
+        // before the stop polling was added.
+        let listing = "echo 'Office VPN:11111111-2222-3333-4444-555555555555'; \
+                       echo 'Wired connection 1:99999999-8888-7777-6666-555555555555'";
+        assert_eq!(
+            nmcli_already_active_stoppable(
+                &["/bin/sh", "-c", listing],
+                std::time::Duration::from_secs(10),
+                "Office VPN",
+                &|| false,
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            nmcli_already_active_stoppable(
+                &["/bin/sh", "-c", listing],
+                std::time::Duration::from_secs(10),
+                "Corp VPN",
+                &|| false,
+            ),
+            Some(false)
+        );
+        // A failed or hung probe still reads as not-active (the
+        // caller then reports the original activation error),
+        // and the timeout still bounds a hung helper.
+        assert_eq!(
+            nmcli_already_active_stoppable(
+                &["/bin/sh", "-c", "exit 3"],
+                std::time::Duration::from_secs(10),
+                "Office VPN",
+                &|| false,
+            ),
+            Some(false)
+        );
+        let start = std::time::Instant::now();
+        assert_eq!(
+            nmcli_already_active_stoppable(
+                &["/bin/sh", "-c", "exec sleep 30"],
+                std::time::Duration::from_millis(150),
+                "Office VPN",
+                &|| false,
+            ),
+            Some(false)
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "hung probe not bounded by its timeout: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
