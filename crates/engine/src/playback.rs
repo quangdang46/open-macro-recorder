@@ -2745,7 +2745,7 @@ mod tests {
         /// that cannot block physical input (macOS, Wayland-native).
         block_input_ok: Arc<AtomicBool>,
         backend_warnings: Arc<Mutex<Vec<String>>>,
-        warned_keys: Arc<Mutex<std::collections::HashSet<String>>>,
+        warning_gate: Arc<Mutex<crate::host::WarningGate>>,
     }
 
     impl TestHost {
@@ -2773,7 +2773,7 @@ mod tests {
                 inject_hook: Arc::new(Mutex::new(None)),
                 block_input_ok: Arc::new(AtomicBool::new(true)),
                 backend_warnings: Arc::new(Mutex::new(Vec::new())),
-                warned_keys: Arc::new(Mutex::new(std::collections::HashSet::new())),
+                warning_gate: Arc::new(Mutex::new(crate::host::WarningGate::default())),
             }
         }
 
@@ -2977,13 +2977,25 @@ mod tests {
             self.block_input_ok.load(Ordering::SeqCst)
         }
         fn queue_backend_warning(&self, key: &str, msg: String) {
-            // Dedup by key for the host's lifetime, like the real
-            // backends — draining must not resurrect the warning.
-            if self.warned_keys.lock().unwrap().insert(key.to_string()) {
-                self.backend_warnings
-                    .lock()
-                    .unwrap()
-                    .push(format!("{key}: {msg}"));
+            // Dedup by kind+subject and cap dialogs for the
+            // host's lifetime, like the real backends — draining
+            // must not resurrect the warning.
+            match self.warning_gate.lock().unwrap().claim(key, &msg) {
+                crate::host::WarningClaim::Show => {
+                    self.backend_warnings
+                        .lock()
+                        .unwrap()
+                        .push(format!("{key}: {msg}"));
+                }
+                crate::host::WarningClaim::Duplicate => {}
+                crate::host::WarningClaim::Capped { summary } => {
+                    if let Some(summary) = summary {
+                        self.backend_warnings
+                            .lock()
+                            .unwrap()
+                            .push(format!("{key}: {summary}"));
+                    }
+                }
             }
         }
         fn take_backend_warnings(&self) -> Vec<String> {

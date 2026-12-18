@@ -1036,7 +1036,7 @@ mod tests {
 
         fn queue_backend_warning(&self, key: &str, msg: String) {
             let mut warnings = self.backend_warnings.lock().unwrap();
-            if !warnings.iter().any(|(k, _)| k == key) {
+            if !warnings.iter().any(|(k, m)| k == key && m == &msg) {
                 warnings.push((key.to_string(), msg));
             }
         }
