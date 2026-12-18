@@ -1086,6 +1086,31 @@ evidence from the named platform before it is marked done.
   warnings are log-only by design, schedule prefill matches exact
   paths only (a differently-spelled symlink can duplicate a task),
   and real-desktop warning display remains DOC-20.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: engine warning/if_window 16/0, app scheduler
+  92/0, ui existing_schedule_spec 2/0; slice cross-checks for
+  x86_64-pc-windows-gnu and aarch64-apple-darwin pass, plus an
+  Xvfb run queueing all three Linux warnings): Linux clipboard,
+  X11-capture and enigo connect failures no longer share one
+  stderr-only Once — each queues its own warn-once GUI warning,
+  so whichever fails first cannot swallow the others for the
+  whole process; an unmatchable IF WINDOW EXISTS / IN FOCUS /
+  WAIT FOR WINDOW regex now warns once per pattern through the
+  GUI queue instead of logging on every execution (branch
+  semantics unchanged, dialog test paths stay stderr-deduped);
+  and the schedule dialog, collision check, register upsert and
+  apply_all now recognise the same macro file under a symlink,
+  `./`/`../` or case-variant spelling, so re-scheduling through
+  another spelling prefills and replaces the existing task
+  (removing the displaced OS registration) instead of creating
+  a second task that runs the macro twice. Residuals: the Linux
+  session diagnostic and block-input re-grab warnings stay
+  stderr-only, backend find_window unsupported-regex still logs
+  per CLOSE/SWITCH/MOVE, IF PROCESS EXISTS unsupported patterns
+  stay stderr-only, macOS send_key failures are silent, a
+  pre-existing duplicate OS task is only removed on
+  re-register, hardlinks share one schedule, and real-desktop
+  warning display remains DOC-20.
 
 ## Hard platform limits (documented, not bugs)
 
