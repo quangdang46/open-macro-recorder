@@ -6,6 +6,35 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Four more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head e53773f: engine first_screen/warning 21/0+1
+  ignored, ui edit_browse/launcher/non_utf8 96/0 under Xvfb):
+  backend warnings now deduplicate per subject within a kind
+  (kind + normalized message via a shared WarningGate, dialogs
+  capped at five per kind and twenty-five total with a log-only
+  summary past the cap; exact repeats in a loop still warn once,
+  capped warnings still log); the launcher keeps non-UTF-8 macro
+  paths verbatim end to end (HotkeyEntry.path is a PathBuf,
+  UTF-8 paths keep the historical plain-string JSON form,
+  non-UTF-8 use a platform-tagged unit array, browse/drop/edit
+  carry the verbatim path behind the lossy field text, display
+  stays lossy); the 300 ms first-screen delay now observes
+  stop/pause in ≤50 ms slices instead of sleeping through them
+  (stop no longer waits it out, pause parks before the screen
+  command instead of running it while Paused; the rest of the
+  DELAY/WAIT/REPEAT stop-pause surface audited already correct);
+  and the edit-dialog browse residual closed as stale — all six
+  String-typed path fields (OPEN FILE, COPY FILE From/To, DELETE
+  FILE, IF FILE EXISTS, PLAY MACRO) already reject a non-UTF-8
+  pick with a clear message and re-pick, never baking U+FFFD
+  into the field, now pinned by tests. Residuals: those six
+  commands cannot reference a non-UTF-8 file at all (command
+  model and macro format are UTF-8 strings — a format/model
+  decision, rejection is explicit), COPY FILE To asks overwrite
+  confirmation before the UTF-8 rejection, pause during RUN
+  CSHARP / TYPE TEXT clipboard dance / modal prompts still takes
+  effect only at the next command boundary (deliberate), and
+  real-desktop picker/launcher/warning behaviour remains DOC-20.
 - Two more audit slices merged 2026-12-19 (targeted tests green on
   the merged head 675f7db: engine single_instance 33/0, ui
   non-UTF8/file_url/drop 16/0 under Xvfb; slice-level
