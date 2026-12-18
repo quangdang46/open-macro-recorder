@@ -1997,17 +1997,23 @@ fn save_pick_is_directory_like(path: &Path) -> bool {
 
 /// Save-picker loop shared by Save As / Compile to EXE / COPY FILE
 /// browse: pick, append `default_ext` when the name has no extension
-/// (`DefaultExt` compatibility — see [`dotnet_has_extension`]), then
-/// run the overwrite confirm on that final path. `None` = cancelled
-/// (or the confirm prompt could not run). A directory-like pick
+/// (`DefaultExt` compatibility — see [`dotnet_has_extension`]), run
+/// the caller's certain-rejection check (`validate`) on that final
+/// path, and only then the overwrite confirm. `None` = cancelled
+/// (or a prompt could not run). A directory-like pick
 /// (see [`save_pick_is_directory_like`]) re-shows the picker, like
 /// the overwrite prompt's "No" — checked both on the raw pick and
 /// on the final path, so typing `foo` when `foo.exe` is an existing
 /// directory also re-prompts instead of confirming an overwrite of
-/// a directory.
+/// a directory. `validate` runs before `confirm` so a pick that is
+/// certainly unusable (a non-UTF-8 COPY FILE target, a compile
+/// output naming the open macro) is rejected without first asking
+/// the user to confirm replacing the existing file: `Repick`
+/// re-shows the picker after reporting, `Abort` cancels outright.
 fn pick_save_path(
     mut pick: impl FnMut() -> Option<PathBuf>,
     default_ext: Option<&str>,
+    mut validate: impl FnMut(&Path) -> OverwriteAnswer,
     mut confirm: impl FnMut(&Path) -> OverwriteAnswer,
 ) -> Option<PathBuf> {
     loop {
@@ -2026,6 +2032,11 @@ fn pick_save_path(
         };
         if path.is_dir() {
             continue;
+        }
+        match validate(&path) {
+            OverwriteAnswer::Proceed => {}
+            OverwriteAnswer::Repick => continue,
+            OverwriteAnswer::Abort => return None,
         }
         match confirm(&path) {
             OverwriteAnswer::Proceed => return Some(path),
@@ -2248,6 +2259,9 @@ fn pick_save_file() -> Option<PathBuf> {
     pick_save_path(
         || save_file_dialog(&[("Macro files", &["mcr"])], None, None, "Save As"),
         Some("mcr"),
+        // The document path is kept verbatim, non-UTF-8 included —
+        // no certain rejection beyond the directory-like check.
+        |_| OverwriteAnswer::Proceed,
         confirm_save_overwrite,
     )
 }
@@ -2256,15 +2270,10 @@ fn pick_browse_file(target: BrowseTarget) -> Option<String> {
     pick_browse_file_with(
         target,
         || pick_file_dialog(&[], None, None, "Open"),
-        // `btnBrowseTo` on COPY FILE is a SaveFileDialog in C# —
-        // `OverwritePrompt` applies here too (no DefaultExt).
-        || {
-            pick_save_path(
-                || save_file_dialog(&[], None, None, "Save As"),
-                None,
-                confirm_save_overwrite,
-            )
-        },
+        // The COPY FILE "To" browse is a save dialog — the overwrite
+        // prompt applies here too (no default extension).
+        || save_file_dialog(&[], None, None, "Save As"),
+        confirm_save_overwrite,
         report_non_utf8_picked_path,
     )
 }
@@ -2274,24 +2283,43 @@ fn pick_browse_file(target: BrowseTarget) -> Option<String> {
 /// dialog. The picked path lands in a `String` command field that is
 /// written back into the `.mcr` verbatim — a non-UTF-8 name would
 /// bake U+FFFD into the file (our model is UTF-8 `String`
-/// end-to-end, documented residual BD44), so every target, the
-/// save-dialog `CopyFileTo` included, goes through `pick_utf8_path`:
-/// reject loudly and re-show the picker, never fill the field with a
-/// lossy spelling. `None` (cancel, including cancel after a
-/// rejection) leaves the field untouched at the call site.
+/// end-to-end, documented residual BD44), so every target rejects a
+/// non-UTF-8 pick loudly and re-shows the picker, never filling the
+/// field with a lossy spelling. For the save-dialog `CopyFileTo`
+/// target the rejection runs inside `pick_save_path` as its
+/// `validate` step, before the overwrite confirm: picking an
+/// existing non-UTF-8 file must not ask "replace it?" first and
+/// only then report the path unusable. `None` (cancel, including
+/// cancel after a rejection) leaves the field untouched at the
+/// call site.
 fn pick_browse_file_with(
     target: BrowseTarget,
     mut open_pick: impl FnMut() -> Option<PathBuf>,
     mut save_pick: impl FnMut() -> Option<PathBuf>,
-    report: impl FnMut(&Path),
+    mut confirm: impl FnMut(&Path) -> OverwriteAnswer,
+    report: impl Fn(&Path),
 ) -> Option<String> {
-    pick_utf8_path(
-        || match target {
-            BrowseTarget::CopyFileTo => save_pick(),
-            _ => open_pick(),
-        },
-        report,
-    )
+    match target {
+        BrowseTarget::CopyFileTo => pick_utf8_path(
+            || {
+                pick_save_path(
+                    &mut save_pick,
+                    None,
+                    |path| {
+                        if path.to_str().is_some() {
+                            OverwriteAnswer::Proceed
+                        } else {
+                            report(path);
+                            OverwriteAnswer::Repick
+                        }
+                    },
+                    &mut confirm,
+                )
+            },
+            &report,
+        ),
+        _ => pick_utf8_path(&mut open_pick, &report),
+    }
 }
 
 /// PLAY MACRO browse: same `String`-field guard as
@@ -3444,28 +3472,33 @@ fn compile_output_rejection(output: &Path, source: Option<&Path>) -> Option<Stri
 /// trial-cap reminder when unlicensed (>30 commands), then
 /// `"Build successful"`/`"Build complete"`.
 fn compile_to_exe(ctx: &ShellCtx) {
-    // `saveFileDialog1.DefaultExt = "exe"` appends the extension when
-    // the typed name has none; the overwrite confirm runs on that
-    // final path, a "No" re-shows the picker, Cancel returns silently
-    // (C# `fileName == ""`).
+    // The save dialog's default extension appends `exe` when the
+    // typed name has none; the overwrite confirm runs on that final
+    // path, a "No" re-shows the picker, Cancel returns silently.
+    // Refusing to compile over the open macro's own source file (see
+    // `compile_output_rejection`) is the picker's `validate` step, so
+    // that certain rejection is reported — same Error surface as a
+    // failed build, nothing written yet — without first asking the
+    // user to confirm replacing the source file.
+    let source = ctx.state.borrow().file_path().map(Path::to_path_buf);
     let Some(output) = pick_save_path(
         || save_file_dialog(&[("EXE files", &["exe"])], None, None, "Save As"),
         Some("exe"),
+        |path| match compile_output_rejection(path, source.as_deref()) {
+            Some(msg) => {
+                message_dialog()
+                    .set_title("Error")
+                    .set_description(msg)
+                    .set_level(rfd::MessageLevel::Error)
+                    .show();
+                OverwriteAnswer::Abort
+            }
+            None => OverwriteAnswer::Proceed,
+        },
         confirm_save_overwrite,
     ) else {
         return;
     };
-    // Refuse to compile over the open macro's own source file (see
-    // `compile_output_rejection`) — same Error surface as a failed
-    // build, and nothing has been written yet.
-    if let Some(msg) = compile_output_rejection(&output, ctx.state.borrow().file_path()) {
-        message_dialog()
-            .set_title("Error")
-            .set_description(msg)
-            .set_level(rfd::MessageLevel::Error)
-            .show();
-        return;
-    }
 
     let (commands, compile_settings) = {
         let state = ctx.state.borrow();
@@ -7107,6 +7140,7 @@ mod tests {
                     save_calls.set(save_calls.get() + 1);
                     save_picks.next().flatten()
                 },
+                |_| OverwriteAnswer::Proceed,
                 |_| reports.set(reports.get() + 1),
             );
             assert_eq!(picked.as_deref(), Some("/tmp/good.bin"), "{target:?}");
@@ -7127,6 +7161,7 @@ mod tests {
                 target,
                 || open_picks.next().flatten(),
                 || save_picks.next().flatten(),
+                |_| OverwriteAnswer::Proceed,
                 |_| reports.set(reports.get() + 1),
             );
             assert_eq!(picked, None, "{target:?}");
@@ -7142,6 +7177,71 @@ mod tests {
         );
         assert_eq!(picked.as_deref(), Some("/tmp/good.mcr"));
         assert_eq!(reports.get(), 1);
+    }
+
+    /// COPY FILE browse "To" ordering audit: the save-dialog target
+    /// ran the overwrite confirm inside `pick_save_path` and only
+    /// afterwards rejected a non-UTF-8 pick in `pick_utf8_path`, so
+    /// picking an existing non-UTF-8 file asked "replace it?" first
+    /// and told the user the path was unusable only after they said
+    /// yes. The certain rejection must run before the confirm: the
+    /// confirm never sees the non-UTF-8 pick, while a UTF-8 pick
+    /// still goes through the overwrite confirm as before.
+    #[cfg(unix)]
+    #[test]
+    fn copy_file_to_rejects_non_utf8_before_overwrite_confirm() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/bad-\xff.bin".to_vec()));
+        let good = PathBuf::from("/tmp/good.bin");
+        let mut save_picks = vec![Some(bad.clone()), Some(good.clone())].into_iter();
+        let confirmed: std::cell::RefCell<Vec<PathBuf>> = std::cell::RefCell::new(Vec::new());
+        let reports = Cell::new(0);
+        let picked = pick_browse_file_with(
+            BrowseTarget::CopyFileTo,
+            || panic!("CopyFileTo must not use the open picker"),
+            || save_picks.next().flatten(),
+            |path| {
+                confirmed.borrow_mut().push(path.to_path_buf());
+                OverwriteAnswer::Proceed
+            },
+            |_| reports.set(reports.get() + 1),
+        );
+        assert_eq!(picked.as_deref(), Some("/tmp/good.bin"));
+        assert_eq!(reports.get(), 1);
+        // The overwrite confirm only ever sees the usable pick.
+        assert_eq!(confirmed.into_inner(), vec![good]);
+
+        // A UTF-8 pick still goes through the overwrite confirm: a
+        // "No" there re-shows the picker exactly as before.
+        let mut save_picks = vec![
+            Some(PathBuf::from("/tmp/existing.bin")),
+            Some(PathBuf::from("/tmp/other.bin")),
+        ]
+        .into_iter();
+        let confirmed: std::cell::RefCell<Vec<PathBuf>> = std::cell::RefCell::new(Vec::new());
+        let picked = pick_browse_file_with(
+            BrowseTarget::CopyFileTo,
+            || panic!("CopyFileTo must not use the open picker"),
+            || save_picks.next().flatten(),
+            |path| {
+                let mut seen = confirmed.borrow_mut();
+                seen.push(path.to_path_buf());
+                if seen.len() == 1 {
+                    OverwriteAnswer::Repick
+                } else {
+                    OverwriteAnswer::Proceed
+                }
+            },
+            |_| panic!("UTF-8 picks must not be reported"),
+        );
+        assert_eq!(picked.as_deref(), Some("/tmp/other.bin"));
+        assert_eq!(
+            confirmed.into_inner(),
+            vec![
+                PathBuf::from("/tmp/existing.bin"),
+                PathBuf::from("/tmp/other.bin")
+            ]
+        );
     }
 
     /// File-ops audit: the fallback (typed-path) save prompt checked
@@ -7161,6 +7261,7 @@ mod tests {
         let picked = pick_save_path(
             || picks.next().flatten(),
             Some("mcr"),
+            |_| OverwriteAnswer::Proceed,
             |path| {
                 confirmed.push(path.to_path_buf());
                 if confirmed.len() == 1 {
@@ -7181,7 +7282,45 @@ mod tests {
         let picked = pick_save_path(
             || Some(PathBuf::from("/tmp/foo")),
             Some("exe"),
+            |_| OverwriteAnswer::Proceed,
             |_| OverwriteAnswer::Abort,
+        );
+        assert_eq!(picked, None);
+
+        // A certain rejection (`validate`) runs before the overwrite
+        // confirm: neither a Repick nor an Abort verdict may let the
+        // confirm see the rejected final path. This is the ordering
+        // the COPY FILE non-UTF-8 target and the compile-output
+        // source check rely on.
+        let mut picks = vec![
+            Some(PathBuf::from("/tmp/rejected")),
+            Some(PathBuf::from("/tmp/accepted")),
+        ]
+        .into_iter();
+        let mut confirmed: Vec<PathBuf> = Vec::new();
+        let picked = pick_save_path(
+            || picks.next().flatten(),
+            Some("exe"),
+            |path| {
+                if path == Path::new("/tmp/rejected.exe") {
+                    OverwriteAnswer::Repick
+                } else {
+                    OverwriteAnswer::Proceed
+                }
+            },
+            |path| {
+                confirmed.push(path.to_path_buf());
+                OverwriteAnswer::Proceed
+            },
+        );
+        assert_eq!(picked, Some(PathBuf::from("/tmp/accepted.exe")));
+        assert_eq!(confirmed, vec![PathBuf::from("/tmp/accepted.exe")]);
+
+        let picked = pick_save_path(
+            || Some(PathBuf::from("/tmp/rejected")),
+            Some("exe"),
+            |_| OverwriteAnswer::Abort,
+            |_| panic!("confirm must not run for a rejected pick"),
         );
         assert_eq!(picked, None);
     }
@@ -7220,6 +7359,7 @@ mod tests {
         let picked = pick_save_path(
             || picks.next().flatten(),
             Some("exe"),
+            |_| OverwriteAnswer::Proceed,
             |path| {
                 confirmed.push(path.to_path_buf());
                 OverwriteAnswer::Proceed
