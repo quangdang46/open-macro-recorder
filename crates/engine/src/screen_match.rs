@@ -88,7 +88,28 @@ impl From<&ScreenCaptureRgb24> for Rgb24Image {
 /// whose only drawing operations blit embedded DIBs (see
 /// [`decode_metafile_to_rgb24`]).
 pub fn decode_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
-    if encoded.is_empty() {
+    decode_to_rgb24_stoppable(encoded, None)
+}
+
+/// [`decode_to_rgb24`] that observes playback stop, for the
+/// FIND IMAGE / IF IMAGE needle decode: decoding is pure (no
+/// side effects), so aborting mid-decode only has to make the
+/// caller skip its capture/branch, which the `None` result
+/// already does. The strict library decode is a single call
+/// with no poll point inside it, so it is gated before it
+/// starts and a stop landing during it is observed by the
+/// caller right after; the lenient fallbacks below poll stop
+/// between fallbacks and inside their row/record loops, so a
+/// large metafile or truncated-raster needle does not hold
+/// playback finish for its whole decode after abort. A
+/// completed strict decode may still be returned after stop
+/// landed during it — the needle-cache layer discards it for
+/// the stopped run.
+pub(crate) fn decode_to_rgb24_stoppable(
+    encoded: &[u8],
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Option<Rgb24Image> {
+    if encoded.is_empty() || playback_stopped(playback) {
         return None;
     }
     if let Ok(img) = image::load_from_memory(encoded) {
@@ -100,10 +121,31 @@ pub fn decode_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             rgb24: rgb.into_raw(),
         });
     }
-    decode_ico_to_rgb24(encoded)
-        .or_else(|| decode_png_lenient(encoded))
-        .or_else(|| decode_bmp_lenient(encoded))
-        .or_else(|| decode_metafile_to_rgb24(encoded))
+    if playback_stopped(playback) {
+        return None;
+    }
+    decode_ico_to_rgb24(encoded, playback)
+        .or_else(|| {
+            if playback_stopped(playback) {
+                None
+            } else {
+                decode_png_lenient(encoded, playback)
+            }
+        })
+        .or_else(|| {
+            if playback_stopped(playback) {
+                None
+            } else {
+                decode_bmp_lenient(encoded, playback)
+            }
+        })
+        .or_else(|| {
+            if playback_stopped(playback) {
+                None
+            } else {
+                decode_metafile_to_rgb24(encoded, playback)
+            }
+        })
 }
 
 /// Whether `bytes` decode to an image under the same lenient rules as
@@ -122,7 +164,10 @@ pub fn is_decodable_image(bytes: &[u8]) -> bool {
 /// [`decode_to_rgb24`]. BMP entries are bare DIBs (no `BM` file header,
 /// height doubled to cover the AND mask) — halve the height and hand
 /// them to the lenient BMP decoder.
-fn decode_ico_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
+fn decode_ico_to_rgb24(
+    encoded: &[u8],
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Option<Rgb24Image> {
     if encoded.len() < 6 {
         return None;
     }
@@ -162,7 +207,7 @@ fn decode_ico_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     }
     let (_, _, bytes) = best?;
     if bytes.starts_with(b"\x89PNG") {
-        return decode_to_rgb24(bytes);
+        return decode_to_rgb24_stoppable(bytes, playback);
     }
     // Bare DIB: header size 40/108/124 at offset 0, height doubled.
     if bytes.len() >= 40 {
@@ -171,7 +216,7 @@ fn decode_ico_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             let height = i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
             let mut dib = bytes.to_vec();
             dib[8..12].copy_from_slice(&(height / 2).to_le_bytes());
-            return decode_bmp_lenient_dib(&dib);
+            return decode_bmp_lenient_dib(&dib, playback);
         }
     }
     None
@@ -187,9 +232,12 @@ const LENIENT_BMP_MAX_PIXELS: i64 = 1 << 25;
 /// buffer decode as black, matching GDI+ loading a header-valid
 /// bitmap and zero-filling unread rows. Returns `None` when the bytes
 /// are not a BMP at all, so the caller keeps the strict failure.
-fn decode_bmp_lenient(encoded: &[u8]) -> Option<Rgb24Image> {
+fn decode_bmp_lenient(
+    encoded: &[u8],
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Option<Rgb24Image> {
     if encoded.starts_with(b"BM") && encoded.len() >= 14 {
-        decode_bmp_lenient_dib(&encoded[14..])
+        decode_bmp_lenient_dib(&encoded[14..], playback)
     } else {
         None
     }
@@ -286,11 +334,18 @@ fn pal_indices_palette(
         .collect()
 }
 
-fn decode_bmp_lenient_dib(dib: &[u8]) -> Option<Rgb24Image> {
-    decode_bmp_lenient_dib_pal(dib, DibPal::Rgb)
+fn decode_bmp_lenient_dib(
+    dib: &[u8],
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Option<Rgb24Image> {
+    decode_bmp_lenient_dib_pal(dib, DibPal::Rgb, playback)
 }
 
-fn decode_bmp_lenient_dib_pal(dib: &[u8], pal: DibPal) -> Option<Rgb24Image> {
+fn decode_bmp_lenient_dib_pal(
+    dib: &[u8],
+    pal: DibPal,
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Option<Rgb24Image> {
     if dib.len() < 4 {
         return None;
     }
@@ -393,6 +448,12 @@ fn decode_bmp_lenient_dib_pal(dib: &[u8], pal: DibPal) -> Option<Rgb24Image> {
     let (r_mask, g_mask, b_mask) = bitfield_masks(dib, header_size, compression, bpp);
     let mut rgb24 = vec![0u8; (width * height * 3) as usize];
     for y in 0..height {
+        // Row-batch stop poll (plus the in-row poll below for
+        // very wide rasters): aborting a needle decode is
+        // side-effect free, the partial raster is discarded.
+        if y % 64 == 0 && playback_stopped(playback) {
+            return None;
+        }
         // Bottom-up files store the bottom row first.
         let file_row = if top_down { y } else { height - 1 - y };
         let row_off = data_start as i64 + file_row * row_bytes;
@@ -408,6 +469,9 @@ fn decode_bmp_lenient_dib_pal(dib: &[u8], pal: DibPal) -> Option<Rgb24Image> {
         // Byte reader that yields 0 past the end of a truncated row.
         let byte = |o: usize| row.get(o).copied().unwrap_or(0);
         for x in 0..width {
+            if x & 0xFFFF == 0xFFFF && playback_stopped(playback) {
+                return None;
+            }
             let (r, g, b) = match bpp {
                 24 => {
                     let o = (x * 3) as usize;
@@ -493,7 +557,10 @@ fn decode_bmp_lenient_dib_pal(dib: &[u8], pal: DibPal) -> Option<Rgb24Image> {
 /// a header with no pixel data at all stays a decode failure (the
 /// fuzz-72 truncated-header payload must keep aborting the parse;
 /// whether GDI+ accepts a zero-row PNG is unverified, DOC-20).
-fn decode_png_lenient(encoded: &[u8]) -> Option<Rgb24Image> {
+fn decode_png_lenient(
+    encoded: &[u8],
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Option<Rgb24Image> {
     if !encoded.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
     }
@@ -516,6 +583,9 @@ fn decode_png_lenient(encoded: &[u8]) -> Option<Rgb24Image> {
     let mut rows = 0usize;
     let mut y = 0usize;
     loop {
+        if rows % 64 == 0 && playback_stopped(playback) {
+            return None;
+        }
         match reader.next_interlaced_row() {
             Ok(Some(row)) => {
                 rows += 1;
@@ -548,7 +618,14 @@ fn decode_png_lenient(encoded: &[u8]) -> Option<Rgb24Image> {
         return None;
     }
     let mut rgb24 = vec![0u8; width as usize * height as usize * 3];
-    for (src, dst) in pixels.chunks_exact(samples).zip(rgb24.chunks_exact_mut(3)) {
+    for (i, (src, dst)) in pixels
+        .chunks_exact(samples)
+        .zip(rgb24.chunks_exact_mut(3))
+        .enumerate()
+    {
+        if i % 65536 == 0 && playback_stopped(playback) {
+            return None;
+        }
         match samples {
             1 | 2 => dst.fill(src[0]),           // gray (+alpha dropped)
             _ => dst.copy_from_slice(&src[..3]), // rgb (+alpha dropped)
@@ -858,19 +935,23 @@ fn rd_i32(b: &[u8], off: usize) -> Option<i32> {
 /// Decode a bare DIB (BITMAPINFO + bits) extracted from a metafile
 /// record. `BI_JPEG`/`BI_PNG` compression (allowed in EMF bitmap
 /// records) carries a JPEG/PNG stream instead of pixels.
-fn decode_metafile_dib(dib: &[u8], pal: DibPal) -> Option<Rgb24Image> {
+fn decode_metafile_dib(
+    dib: &[u8],
+    pal: DibPal,
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Option<Rgb24Image> {
     if dib.len() >= 40 {
         let header_size = rd_u32(dib, 0)? as usize;
         let compression = rd_u32(dib, 16)?;
         if matches!(compression, 4 | 5) && matches!(header_size, 40 | 108 | 124) {
             let stream = dib.get(header_size..)?;
             if stream.starts_with(b"\x89PNG") || stream.starts_with(b"\xFF\xD8") {
-                return decode_to_rgb24(stream);
+                return decode_to_rgb24_stoppable(stream, playback);
             }
             return None;
         }
     }
-    decode_bmp_lenient_dib_pal(dib, pal)
+    decode_bmp_lenient_dib_pal(dib, pal, playback)
 }
 
 /// Byte length of BITMAPINFO (header + masks + palette) for the
@@ -936,6 +1017,7 @@ fn decode_emf_dib(
     off_bits: u32,
     cb_bits: u32,
     pal: DibPal,
+    playback: Option<&dyn crate::host::PlaybackHost>,
 ) -> Option<Rgb24Image> {
     if cb_bmi == 0 || cb_bits == 0 {
         return None; // no source bitmap (pattern-only ROP form)
@@ -945,7 +1027,7 @@ fn decode_emf_dib(
     if bmi.len() >= 40 && matches!(rd_u32(bmi, 16)?, 4 | 5) {
         // BI_JPEG / BI_PNG: the bits buffer is the encoded stream.
         if bits.starts_with(b"\x89PNG") || bits.starts_with(b"\xFF\xD8") {
-            return decode_to_rgb24(bits);
+            return decode_to_rgb24_stoppable(bits, playback);
         }
         return None;
     }
@@ -954,7 +1036,7 @@ fn decode_emf_dib(
     dib.extend_from_slice(&bmi[..bmi.len().min(info_len)]);
     dib.resize(info_len, 0); // short palette reads black, as lenient BMP
     dib.extend_from_slice(bits);
-    decode_bmp_lenient_dib_pal(&dib, pal)
+    decode_bmp_lenient_dib_pal(&dib, pal, playback)
 }
 
 /// A SetDIBitsToDevice scanline band: the decoded bits buffer,
@@ -1031,6 +1113,7 @@ fn decode_emf_dib_band(
     pal: DibPal,
     start_scan: u32,
     scans: u32,
+    playback: Option<&dyn crate::host::PlaybackHost>,
 ) -> Option<Option<MetafileBandDib>> {
     if cb_bmi == 0 || cb_bits == 0 {
         return None;
@@ -1041,7 +1124,7 @@ fn decode_emf_dib_band(
         if start_scan != 0 || (scans as i64) < full_height {
             return None; // partial band of an encoded stream
         }
-        let img = decode_emf_dib(record, off_bmi, cb_bmi, off_bits, cb_bits, pal)?;
+        let img = decode_emf_dib(record, off_bmi, cb_bmi, off_bits, cb_bits, pal, playback)?;
         let height = img.height as i64;
         return Some(Some(MetafileBandDib {
             img,
@@ -1062,7 +1145,7 @@ fn decode_emf_dib_band(
     dib.resize(info_len, 0); // short palette reads black, as lenient BMP
     patch_dib_height(&mut dib, scans, top_down);
     dib.extend_from_slice(bits);
-    let img = decode_bmp_lenient_dib_pal(&dib, pal)?;
+    let img = decode_bmp_lenient_dib_pal(&dib, pal, playback)?;
     Some(Some(MetafileBandDib {
         img,
         full_height,
@@ -1081,6 +1164,7 @@ fn decode_wmf_dib_band(
     pal: DibPal,
     start_scan: i64,
     scans: i64,
+    playback: Option<&dyn crate::host::PlaybackHost>,
 ) -> Option<Option<MetafileBandDib>> {
     if start_scan < 0 || scans < 0 {
         return None;
@@ -1090,7 +1174,7 @@ fn decode_wmf_dib_band(
         if start_scan != 0 || scans < full_height {
             return None; // partial band of an encoded stream
         }
-        let img = decode_metafile_dib(dib, pal)?;
+        let img = decode_metafile_dib(dib, pal, playback)?;
         let height = img.height as i64;
         return Some(Some(MetafileBandDib {
             img,
@@ -1105,7 +1189,7 @@ fn decode_wmf_dib_band(
     };
     let mut owned = dib.to_vec();
     patch_dib_height(&mut owned, scans, top_down);
-    let img = decode_metafile_dib(&owned, pal)?;
+    let img = decode_metafile_dib(&owned, pal, playback)?;
     Some(Some(MetafileBandDib {
         img,
         full_height,
@@ -1169,6 +1253,7 @@ fn decode_emf_mask(
     off_bits: u32,
     cb_bits: u32,
     org: (i64, i64),
+    playback: Option<&dyn crate::host::PlaybackHost>,
 ) -> Option<Option<MetafileMask>> {
     if cb_bmi == 0 && cb_bits == 0 {
         return Some(None);
@@ -1197,6 +1282,9 @@ fn decode_emf_mask(
     }
     let mut out = vec![0u8; (width * height) as usize];
     for row in 0..height {
+        if row % 64 == 0 && playback_stopped(playback) {
+            return None;
+        }
         let src_row = if bottom_up { height - 1 - row } else { row } as usize;
         let line = &bits[src_row * stride..];
         for col in 0..width {
@@ -1224,6 +1312,7 @@ fn decode_emf_dib_alpha(
     cb_bmi: u32,
     off_bits: u32,
     cb_bits: u32,
+    playback: Option<&dyn crate::host::PlaybackHost>,
 ) -> Option<Vec<u8>> {
     let bmi = record.get(off_bmi as usize..(off_bmi as usize).checked_add(cb_bmi as usize)?)?;
     let bits = record.get(off_bits as usize..(off_bits as usize).checked_add(cb_bits as usize)?)?;
@@ -1251,6 +1340,9 @@ fn decode_emf_dib_alpha(
     let stride = (width * 4) as usize;
     let mut alpha = vec![0u8; (width * height) as usize];
     for row in 0..height {
+        if row % 64 == 0 && playback_stopped(playback) {
+            return None;
+        }
         let src_row = if height_signed < 0 {
             row
         } else {
@@ -1470,11 +1562,14 @@ fn metafile_affine_stretch_pixel(
 /// judged on the pre-fill canvas, then the area paints
 /// with the brush snapshot (hatched/pattern phase from the
 /// brush origin, as shape fills do).
+/// Returns `false` when playback stop aborted the fill
+/// mid-way (the canvas is discarded by the caller).
 fn flood_fill_metafile(
     flood: &MetafileFlood,
     rgb24: &mut [u8],
     (cx, cy, cw, ch): (i64, i64, i64, i64),
-) {
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> bool {
     let inside = |x: i64, y: i64| x >= cx && y >= cy && x < cx + cw && y < cy + ch;
     let eligible = |rgb24: &[u8], x: i64, y: i64| {
         if !inside(x, y) {
@@ -1494,12 +1589,17 @@ fn flood_fill_metafile(
         }
     };
     if !eligible(rgb24, flood.start.0, flood.start.1) {
-        return;
+        return true;
     }
     let mut visited = vec![false; (cw * ch) as usize];
     let mut stack = vec![flood.start];
     visited[((flood.start.1 - cy) * cw + (flood.start.0 - cx)) as usize] = true;
+    let mut pops = 0usize;
     while let Some((x, y)) = stack.pop() {
+        pops += 1;
+        if pops % 65536 == 0 && playback_stopped(playback) {
+            return false;
+        }
         for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
             if inside(nx, ny) {
                 let i = ((ny - cy) * cw + (nx - cx)) as usize;
@@ -1511,6 +1611,9 @@ fn flood_fill_metafile(
         }
     }
     for (i, &hit) in visited.iter().enumerate() {
+        if i % 65536 == 0 && playback_stopped(playback) {
+            return false;
+        }
         if !hit {
             continue;
         }
@@ -1532,6 +1635,7 @@ fn flood_fill_metafile(
             }
         }
     }
+    true
 }
 
 /// Gradient fill (EMR_GRADIENTFILL) over the canvas as
@@ -1546,9 +1650,13 @@ fn gradient_fill_metafile(
     gradient: &MetafileGradient,
     rgb24: &mut [u8],
     (cx, cy, cw, ch): (i64, i64, i64, i64),
+    playback: Option<&dyn crate::host::PlaybackHost>,
 ) -> Option<()> {
     let mut work: i128 = 0;
     for (pts, cols) in &gradient.tris {
+        if playback_stopped(playback) {
+            return None;
+        }
         let (x0, x1) = (
             pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min),
             pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max),
@@ -1574,6 +1682,9 @@ fn gradient_fill_metafile(
             continue; // degenerate triangle
         }
         for dy in dy0..dy1 {
+            if (dy - dy0) % 64 == 0 && playback_stopped(playback) {
+                return None;
+            }
             for dx in dx0..dx1 {
                 if let Some(clip) = &gradient.clip {
                     if !clip_contains(clip, dx, dy) {
@@ -1617,6 +1728,7 @@ fn composite_metafile_draws(
     draws: Vec<MetafileDraw>,
     canvas: Option<(i64, i64, i64, i64)>,
     expand_canvas: bool,
+    playback: Option<&dyn crate::host::PlaybackHost>,
 ) -> Option<Rgb24Image> {
     if draws.is_empty() {
         return None;
@@ -1680,17 +1792,27 @@ fn composite_metafile_draws(
     }
     let mut rgb24 = vec![0u8; (cw * ch * 3) as usize];
     for draw in &mut norm {
+        // Per-draw stop poll: compositing is the second phase
+        // of a metafile decode, after the record loop, and a
+        // many-draw needle must not rasterize every draw after
+        // abort. A single shape draw remains one rasterization
+        // bounded by the canvas pixel cap.
+        if playback_stopped(playback) {
+            return None;
+        }
         let b = match draw {
             MetafileDraw::Shape(shape) => {
                 rasterize_metafile_shape(shape, &mut rgb24, (cx, cy, cw, ch))?;
                 continue;
             }
             MetafileDraw::Flood(flood) => {
-                flood_fill_metafile(flood, &mut rgb24, (cx, cy, cw, ch));
+                if !flood_fill_metafile(flood, &mut rgb24, (cx, cy, cw, ch), playback) {
+                    return None;
+                }
                 continue;
             }
             MetafileDraw::Gradient(gradient) => {
-                gradient_fill_metafile(gradient, &mut rgb24, (cx, cy, cw, ch))?;
+                gradient_fill_metafile(gradient, &mut rgb24, (cx, cy, cw, ch), playback)?;
                 continue;
             }
             MetafileDraw::Blit(b) => {
@@ -1764,6 +1886,9 @@ fn composite_metafile_draws(
             }
         }
         for dy in dy0..dy1 {
+            if (dy - dy0) % 64 == 0 && playback_stopped(playback) {
+                return None;
+            }
             for dx in dx0..dx1 {
                 if let Some(clip) = &b.clip {
                     if !clip_contains(clip, dx, dy) {
@@ -3120,7 +3245,12 @@ fn mono_pattern_image(
 /// `Unsupported`, failing only if actually drawn with. The
 /// mono form reads the raw 1bpp bits (its colour table does
 /// not decide the paint; text/bk colours do).
-fn emf_pattern_brush(rec: &[u8], mono: bool, palette: Option<&MetafilePalette>) -> MetafileBrush {
+fn emf_pattern_brush(
+    rec: &[u8],
+    mono: bool,
+    palette: Option<&MetafilePalette>,
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> MetafileBrush {
     let unsupported = MetafileBrush::Unsupported;
     let (Some(usage), Some(off_bmi), Some(cb_bmi), Some(off_bits), Some(cb_bits)) = (
         rd_u32(rec, 12),
@@ -3140,7 +3270,7 @@ fn emf_pattern_brush(rec: &[u8], mono: bool, palette: Option<&MetafilePalette>) 
             2 => DibPal::PalIndices(palette),
             _ => DibPal::Rgb,
         };
-        return match decode_emf_dib(rec, off_bmi, cb_bmi, off_bits, cb_bits, pal) {
+        return match decode_emf_dib(rec, off_bmi, cb_bmi, off_bits, cb_bits, pal, playback) {
             Some(img) => MetafileBrush::Pattern {
                 img: Arc::new(img),
                 mono: false,
@@ -3210,6 +3340,7 @@ fn ext_pen_pattern_brush(
     brush_style: u32,
     colorref: u32,
     palette: Option<&MetafilePalette>,
+    playback: Option<&dyn crate::host::PlaybackHost>,
 ) -> MetafileBrush {
     let unsupported = MetafileBrush::Unsupported;
     let (Some(off_bmi), Some(cb_bmi), Some(off_bits), Some(cb_bits)) = (
@@ -3242,7 +3373,8 @@ fn ext_pen_pattern_brush(
     } else {
         DibPal::Rgb
     };
-    let Some(mut img) = decode_emf_dib(rec, off_bmi, cb_bmi, off_bits, cb_bits, pal) else {
+    let Some(mut img) = decode_emf_dib(rec, off_bmi, cb_bmi, off_bits, cb_bits, pal, playback)
+    else {
         return unsupported;
     };
     if matches!(brush_style, 7 | 8) && (img.width > 8 || img.height > 8) {
@@ -11090,9 +11222,18 @@ impl MetafileMapping {
 /// image (AC27 residual). A malformed/truncated tail after at
 /// least one complete drawing operation is tolerated, matching
 /// the lenient BMP/PNG paths.
-fn decode_metafile_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
+fn decode_metafile_to_rgb24(
+    encoded: &[u8],
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Option<Rgb24Image> {
     let _depth = metafile_depth_guard()?;
-    decode_emf_to_rgb24(encoded).or_else(|| decode_wmf_to_rgb24(encoded))
+    decode_emf_to_rgb24(encoded, playback).or_else(|| {
+        if playback_stopped(playback) {
+            None
+        } else {
+            decode_wmf_to_rgb24(encoded, playback)
+        }
+    })
 }
 
 /// Concurrent metafile decode frames on this thread. An
@@ -11252,7 +11393,11 @@ fn emf_empty_text_rects(rec: &[u8], kind: u32) -> Option<Vec<(i64, i64, i64, i64
 /// degenerate OutputRect, or a malformed format table
 /// (count, alignment, offset/size outside the record)
 /// still fails the decode cleanly.
-fn emf_multiformats_draw(data: &[u8], state: &MetafileState) -> Option<Option<MetafileDraw>> {
+fn emf_multiformats_draw(
+    data: &[u8],
+    state: &MetafileState,
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Option<Option<MetafileDraw>> {
     const MAX_MULTIFORMAT_BYTES: usize = 1 << 26;
     let rect = (
         rd_i32(data, 8)? as i64,
@@ -11302,7 +11447,7 @@ fn emf_multiformats_draw(data: &[u8], state: &MetafileState) -> Option<Option<Me
         return Some(None);
     };
     let _depth = metafile_depth_guard()?;
-    let img = decode_emf_to_rgb24(embedded)?;
+    let img = decode_emf_to_rgb24(embedded, playback)?;
     if img.width <= 0
         || img.height <= 0
         || img.width as i64 * img.height as i64 > LENIENT_BMP_MAX_PIXELS
@@ -14302,7 +14447,10 @@ impl EmfPlusState {
     /// exactly the alignment padding, present or
     /// absent) returns `None`, stored
     /// unsupported and failing cleanly if the brush is used.
-    fn texture_brush(data: &[u8]) -> Option<EmfPlusBrush> {
+    fn texture_brush(
+        data: &[u8],
+        playback: Option<&dyn crate::host::PlaybackHost>,
+    ) -> Option<EmfPlusBrush> {
         let flags = rd_u32(data, 8)?;
         // Relevant flags (MS-EMFPLUS 2.2.2.45):
         // BrushDataTransform 0x02, BrushDataIsGammaCorrected
@@ -14335,7 +14483,7 @@ impl EmfPlusState {
         } else {
             None
         };
-        let (pixels, width, height) = Self::emf_plus_image(data, off)?;
+        let (pixels, width, height) = Self::emf_plus_image(data, off, playback)?;
         Some(EmfPlusBrush::Texture {
             wrap,
             transform,
@@ -14385,18 +14533,22 @@ impl EmfPlusState {
     /// absent) returns `None`. The PixelFormat
     /// reserved X bits (22-31) are ignored, as
     /// MS-EMFPLUS 2.2.2.2 requires.
-    fn emf_plus_image(data: &[u8], off: usize) -> Option<(Arc<Vec<u8>>, i64, i64)> {
+    fn emf_plus_image(
+        data: &[u8],
+        off: usize,
+        playback: Option<&dyn crate::host::PlaybackHost>,
+    ) -> Option<(Arc<Vec<u8>>, i64, i64)> {
         if !emf_plus_version_ok(data, off) {
             return None;
         }
         match rd_u32(data, off + 4)? {
             1 => {}
-            2 => return Self::emf_plus_metafile_image(data.get(off + 8..)?),
+            2 => return Self::emf_plus_metafile_image(data.get(off + 8..)?, playback),
             _ => return None,
         }
         match rd_u32(data, off + 24)? {
             0 => {}
-            1 => return Self::emf_plus_compressed_image(data.get(off + 28..)?),
+            1 => return Self::emf_plus_compressed_image(data.get(off + 28..)?, playback),
             _ => return None,
         }
         let width = rd_i32(data, off + 8)? as i64;
@@ -14510,7 +14662,10 @@ impl EmfPlusState {
     /// padding included: the CompressedImageData array,
     /// MS-EMFPLUS 2.2.2.10, has no size field) are ignored
     /// by the codec, as Image.FromStream ignores them.
-    fn emf_plus_compressed_image(bytes: &[u8]) -> Option<(Arc<Vec<u8>>, i64, i64)> {
+    fn emf_plus_compressed_image(
+        bytes: &[u8],
+        playback: Option<&dyn crate::host::PlaybackHost>,
+    ) -> Option<(Arc<Vec<u8>>, i64, i64)> {
         let format = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             ImageFormat::Png
         } else if bytes.starts_with(&[0xFF, 0xD8]) {
@@ -14539,7 +14694,8 @@ impl EmfPlusState {
                 return None;
             }
         }
-        let img = decode_png_lenient(bytes).or_else(|| decode_bmp_lenient(bytes))?;
+        let img =
+            decode_png_lenient(bytes, playback).or_else(|| decode_bmp_lenient(bytes, playback))?;
         let (width, height) = (img.width as i64, img.height as i64);
         if width <= 0 || height <= 0 || width * height > LENIENT_BMP_MAX_PIXELS {
             return None;
@@ -14570,7 +14726,10 @@ impl EmfPlusState {
     /// metafile decode here. (Both callers place the
     /// image at a dword-aligned offset in the object
     /// data, so the padding is computed from here.)
-    fn emf_plus_metafile_image(data: &[u8]) -> Option<(Arc<Vec<u8>>, i64, i64)> {
+    fn emf_plus_metafile_image(
+        data: &[u8],
+        playback: Option<&dyn crate::host::PlaybackHost>,
+    ) -> Option<(Arc<Vec<u8>>, i64, i64)> {
         const MAX_METAFILE_IMAGE_BYTES: usize = 1 << 26;
         let mtype = rd_u32(data, 0)?;
         let size = rd_u32(data, 4)? as usize;
@@ -14584,8 +14743,8 @@ impl EmfPlusState {
         }
         let _depth = metafile_depth_guard()?;
         let img = match mtype {
-            1 | 2 => decode_wmf_to_rgb24(bytes)?,
-            3..=5 => decode_emf_to_rgb24(bytes)?,
+            1 | 2 => decode_wmf_to_rgb24(bytes, playback)?,
+            3..=5 => decode_emf_to_rgb24(bytes, playback)?,
             _ => return None,
         };
         let (width, height) = (img.width as i64, img.height as i64);
@@ -15109,11 +15268,14 @@ impl EmfPlusState {
     /// data to end exactly. An unknown type, a brush
     /// truncated before its BrushType, or a malformed
     /// BrushData returns `None`.
-    fn parse_brush(data: &[u8]) -> Option<EmfPlusBrush> {
+    fn parse_brush(
+        data: &[u8],
+        playback: Option<&dyn crate::host::PlaybackHost>,
+    ) -> Option<EmfPlusBrush> {
         match rd_u32(data, 4)? {
             0 if data.len() == 12 => Some(EmfPlusBrush::Solid(emf_plus_argb(rd_u32(data, 8)?))),
             1 => Self::hatch_brush(data),
-            2 => Self::texture_brush(data),
+            2 => Self::texture_brush(data, playback),
             3 => Self::path_gradient_brush(data),
             4 => Self::linear_gradient_brush(data),
             _ => None,
@@ -15217,7 +15379,11 @@ impl EmfPlusState {
     /// limit, an odd custom pattern, an unknown or
     /// malformed embedded brush — returns `None`, stored
     /// unsupported and failing cleanly if the pen is used.
-    fn pen_object(&self, data: &[u8]) -> Option<EmfPlusObject> {
+    fn pen_object(
+        &self,
+        data: &[u8],
+        playback: Option<&dyn crate::host::PlaybackHost>,
+    ) -> Option<EmfPlusObject> {
         // EmfPlusPen Type (MS-EMFPLUS 2.2.1.7) MUST be
         // zero; any other value is unsupported, inert
         // until used like the malformations below.
@@ -15732,7 +15898,7 @@ impl EmfPlusState {
         // trailing BrushData leaves the pen unsupported.
         let mut embedded = vec![0u8; 4];
         embedded.extend_from_slice(data.get(off..)?);
-        let brush = Self::parse_brush(&embedded)?;
+        let brush = Self::parse_brush(&embedded, playback)?;
         Some(EmfPlusObject::Pen {
             brush,
             width,
@@ -15753,7 +15919,12 @@ impl EmfPlusState {
         })
     }
 
-    fn object(&mut self, object_type: u32, data: &[u8]) -> Option<EmfPlusObject> {
+    fn object(
+        &mut self,
+        object_type: u32,
+        data: &[u8],
+        playback: Option<&dyn crate::host::PlaybackHost>,
+    ) -> Option<EmfPlusObject> {
         // Every graphics object (MS-EMFPLUS 2.2.1) starts
         // with an EmfPlusGraphicsVersion. A malformed
         // version -- including data too short to hold one
@@ -15777,14 +15948,16 @@ impl EmfPlusState {
             // before its BrushType is unsupported like
             // any other brush malformation, inert until
             // used, not a decode failure.
-            1 => Self::parse_brush(data)
+            1 => Self::parse_brush(data, playback)
                 .map(EmfPlusObject::Brush)
                 .unwrap_or(EmfPlusObject::Unsupported),
             // EmfPlusPen (see pen_object): an embedded
             // brush of any reproduced BrushType, dashed
             // LineStyle / custom dash pattern, other
             // optional data only at GDI+ defaults.
-            2 => self.pen_object(data).unwrap_or(EmfPlusObject::Unsupported),
+            2 => self
+                .pen_object(data, playback)
+                .unwrap_or(EmfPlusObject::Unsupported),
             // EmfPlusPath (2.2.1.6, see parse_path): a
             // malformed path is unsupported, inert until a
             // FillPath/DrawPath/SetClipPath names it.
@@ -15818,7 +15991,7 @@ impl EmfPlusState {
             // compressed) or metafile subset shared with
             // the texture brush; anything outside it stays
             // unsupported and fails cleanly if drawn.
-            5 => match Self::emf_plus_image(data, 0) {
+            5 => match Self::emf_plus_image(data, 0, playback) {
                 Some((pixels, width, height)) => EmfPlusObject::Image {
                     pixels,
                     width,
@@ -15953,7 +16126,12 @@ impl EmfPlusState {
 
     /// Play one EMR_GDICOMMENT EMF+ payload (the bytes after
     /// the "EMF+" identifier), appending draws in order.
-    fn play(&mut self, data: &[u8], draws: &mut Vec<MetafileDraw>) -> Option<()> {
+    fn play(
+        &mut self,
+        data: &[u8],
+        draws: &mut Vec<MetafileDraw>,
+        playback: Option<&dyn crate::host::PlaybackHost>,
+    ) -> Option<()> {
         // EMR_COMMENT_EMFPLUS (MS-EMF 2.3.3.2) holds one
         // or more EMF+ records after the identifier, so
         // an empty payload is malformed framing, not an
@@ -15966,6 +16144,11 @@ impl EmfPlusState {
         self.gdi_play = false;
         let mut off = 0usize;
         while off < data.len() {
+            // Per-record stop poll, like the EMF/WMF loops: one
+            // comment can carry many EMF+ records.
+            if playback_stopped(playback) {
+                return None;
+            }
             let rec = data.get(off..)?;
             if rec.len() < 12 {
                 return None;
@@ -16137,11 +16320,11 @@ impl EmfPlusState {
                         }
                         if entry.3.len() == total {
                             let (_, _, _, bytes) = self.pending.take()?;
-                            let object = self.object(object_type, &bytes)?;
+                            let object = self.object(object_type, &bytes, playback)?;
                             self.objects[id] = Some(object);
                         }
                     } else {
-                        let object = self.object(object_type, body)?;
+                        let object = self.object(object_type, body, playback)?;
                         self.objects[id] = Some(object);
                     }
                 }
@@ -17714,7 +17897,10 @@ impl EmfPlusState {
     }
 }
 
-fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
+fn decode_emf_to_rgb24(
+    encoded: &[u8],
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Option<Rgb24Image> {
     if encoded.len() < 88 || rd_u32(encoded, 0)? != 1 {
         return None;
     }
@@ -17762,6 +17948,12 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     let mut group_depth = 0usize;
     let mut off = header_size;
     while off + 8 <= encoded.len() {
+        // Per-record stop poll: a needle with many records
+        // aborts here instead of playing every record (and
+        // then compositing) after the user stopped playback.
+        if playback_stopped(playback) {
+            return None;
+        }
         let kind = rd_u32(encoded, off)?;
         let size = rd_u32(encoded, off + 4)? as usize;
         if size < 8 || off.checked_add(size).is_none_or(|end| end > encoded.len()) {
@@ -18158,6 +18350,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         rec,
                         kind == 93,
                         state.dc.palette.as_deref(),
+                        playback,
                     )),
                 )?;
             }
@@ -18264,7 +18457,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     2 if !geometric && hatch == 8 => Some(Some(MetafileBrush::SolidText)),
                     2 if !geometric && hatch == 10 => Some(Some(MetafileBrush::SolidBk)),
                     3 | 5 | 6 | 7 | 8 | 9 if geometric => {
-                        match ext_pen_pattern_brush(rec, brush_style, colorref, palette) {
+                        match ext_pen_pattern_brush(rec, brush_style, colorref, palette, playback) {
                             MetafileBrush::Unsupported => None,
                             brush => Some(Some(brush)),
                         }
@@ -19205,7 +19398,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 let data_len = rd_u32(rec, 8)? as usize;
                 let data = rec.get(12..12usize.checked_add(data_len)?)?;
                 if data.starts_with(b"EMF+") {
-                    emf_plus.play(&data[4..], &mut draws)?;
+                    emf_plus.play(&data[4..], &mut draws, playback)?;
                 }
                 if rd_u32(data, 0) == Some(0x4349_4447) {
                     match rd_u32(data, 4) {
@@ -19224,7 +19417,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                             group_depth = group_depth.checked_sub(1)?;
                         }
                         Some(0x4000_0004) => {
-                            if let Some(draw) = emf_multiformats_draw(data, &state)? {
+                            if let Some(draw) = emf_multiformats_draw(data, &state, playback)? {
                                 draws.push(draw);
                             }
                         }
@@ -19440,6 +19633,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     rd_u32(rec, 92)?,
                     rd_u32(rec, 96)?,
                     pal,
+                    playback,
                 ) {
                     Some(img) => img,
                     None if matches!(op, MetafileOp::Rop(rop) if !metafile_rop_needs_source(rop)) => {
@@ -19454,6 +19648,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         rd_u32(rec, 88)?,
                         rd_u32(rec, 92)?,
                         rd_u32(rec, 96)?,
+                        playback,
                     )?;
                     if plane.len() != img.width as usize * img.height as usize {
                         return None;
@@ -19585,6 +19780,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     rd_u32(rec, base + 12)?,
                     rd_u32(rec, base + 16)?,
                     pal,
+                    playback,
                 ) {
                     Some(img) => img,
                     None if matches!(op, MetafileOp::Rop4(rop4)
@@ -19606,6 +19802,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         rd_i32(rec, base + 20)? as i64,
                         rd_i32(rec, base + 24)? as i64,
                     ),
+                    playback,
                 )?;
                 // GDI fails the blit when the mask rectangle does
                 // not cover the dest (MaskBlt) / source (PlgBlt)
@@ -19670,6 +19867,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     pal,
                     rd_u32(rec, 68)?,
                     rd_u32(rec, 72)?,
+                    playback,
                 )?;
                 if let Some(band) = band {
                     if let Some((src, dest)) = dib_band_geometry(
@@ -19718,6 +19916,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     rd_u32(rec, 56)?,
                     rd_u32(rec, 60)?,
                     pal,
+                    playback,
                 ) {
                     Some(img) => img,
                     None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
@@ -19764,7 +19963,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
         // without its end.
         return None;
     }
-    composite_metafile_draws(draws, Some(canvas), false)
+    composite_metafile_draws(draws, Some(canvas), false, playback)
 }
 
 /// META_CREATEREGION params: a Region Object — 22-byte header
@@ -19823,7 +20022,10 @@ fn wmf_region_object(rec: &[u8]) -> MetafileObject {
     }
 }
 
-fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
+fn decode_wmf_to_rgb24(
+    encoded: &[u8],
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Option<Rgb24Image> {
     // Optional 22-byte placeable header (key 0x9AC6CDD7), then the
     // 18-byte standard header: type, header size (9 WORDs), version.
     let placeable = rd_u32(encoded, 0) == Some(0x9AC6_CDD7);
@@ -19877,6 +20079,9 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     let mut draws: Vec<MetafileDraw> = Vec::new();
     let mut off = header_off + 18;
     while off + 6 <= encoded.len() {
+        if playback_stopped(playback) {
+            return None;
+        }
         let size_words = rd_u32(encoded, off)? as usize;
         let function = rd_u16(encoded, off + 4)?;
         let size = size_words.checked_mul(2)?;
@@ -20092,7 +20297,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                                 state.wmf_dib_pal(usage as u32)
                             };
                             let dib = pal
-                                .and_then(|pal| decode_metafile_dib(target, pal))
+                                .and_then(|pal| decode_metafile_dib(target, pal, playback))
                                 .map(|img| (img, false));
                             let decoded = dib.or_else(|| {
                                 (style == 3)
@@ -20513,7 +20718,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 if !metafile_rop_supported(rop) {
                     return None;
                 }
-                let img = match decode_metafile_dib(&rec[28..], pal) {
+                let img = match decode_metafile_dib(&rec[28..], pal, playback) {
                     Some(img) => img,
                     None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
                     None => return None,
@@ -20556,7 +20761,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 let without_dib = rec.len() == 28;
                 if !(without_dib && metafile_rop_needs_source(rop)) {
                     let img = match (rec.len() > 28)
-                        .then(|| decode_metafile_dib(&rec[26..], DibPal::Rgb))
+                        .then(|| decode_metafile_dib(&rec[26..], DibPal::Rgb, playback))
                         .flatten()
                     {
                         Some(img) => img,
@@ -20606,7 +20811,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 let without_dib = rec.len() == 24;
                 if !(without_dib && metafile_rop_needs_source(rop)) {
                     let img = match (rec.len() > 24)
-                        .then(|| decode_metafile_dib(&rec[22..], DibPal::Rgb))
+                        .then(|| decode_metafile_dib(&rec[22..], DibPal::Rgb, playback))
                         .flatten()
                     {
                         Some(img) => img,
@@ -20755,7 +20960,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 if cx <= 0 || cy <= 0 {
                     return None;
                 }
-                let band = decode_wmf_dib_band(&rec[24..], pal, p(2)?, p(1)?)?;
+                let band = decode_wmf_dib_band(&rec[24..], pal, p(2)?, p(1)?, playback)?;
                 if let Some(band) = band {
                     if let Some((src, dest)) =
                         dib_band_geometry(&band, p(8)?, p(7)?, p(4)?, p(3)?, cx, cy)
@@ -20815,7 +21020,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     // outside it grows the canvas, leniently, instead of
     // clipping as GDI+ would). Bare WMF has no frame, so the
     // canvas is the union of the drawing bounds.
-    composite_metafile_draws(draws, frame_canvas, true)
+    composite_metafile_draws(draws, frame_canvas, true, playback)
 }
 
 /// Read `count` palette entries of `entry_size` bytes starting at
@@ -20933,6 +21138,24 @@ fn needle_cache() -> &'static Mutex<std::collections::HashMap<Vec<u8>, Option<Ar
 
 /// [`decode_to_rgb24`] with the per-payload cache described above.
 pub(crate) fn decode_needle_cached(encoded: &[u8]) -> Option<Arc<Rgb24Image>> {
+    decode_needle_cached_stoppable(encoded, None)
+}
+
+/// [`decode_needle_cached`] that observes playback stop (see
+/// [`decode_to_rgb24_stoppable`]). A stop already landed
+/// returns `None` without even hashing the payload for the
+/// cache lookup, so the caller skips its capture/branch. An
+/// aborted decode is never cached as a failure — the next run
+/// without stop must decode the same payload — while a decode
+/// that completed before stop was observed is cached and only
+/// discarded for this run.
+pub(crate) fn decode_needle_cached_stoppable(
+    encoded: &[u8],
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Option<Arc<Rgb24Image>> {
+    if playback_stopped(playback) {
+        return None;
+    }
     // Recover from poisoning instead of `unwrap()`: the decode below
     // runs while the lock is held, so a panic inside it (hostile
     // needle bytes) would otherwise poison the cache and make every
@@ -20942,11 +21165,19 @@ pub(crate) fn decode_needle_cached(encoded: &[u8]) -> Option<Arc<Rgb24Image>> {
     if let Some(hit) = map.get(encoded) {
         return hit.clone();
     }
-    let decoded = decode_to_rgb24(encoded).map(Arc::new);
+    let decoded = decode_to_rgb24_stoppable(encoded, playback).map(Arc::new);
+    if decoded.is_none() && playback_stopped(playback) {
+        // Aborted (or stop landed over a genuine failure):
+        // do not cache, so a later run retries the decode.
+        return None;
+    }
     if map.len() >= NEEDLE_CACHE_CAP {
         map.clear();
     }
     map.insert(encoded.to_vec(), decoded.clone());
+    if playback_stopped(playback) {
+        return None;
+    }
     decoded
 }
 
@@ -23275,6 +23506,112 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (2, 1));
         assert_eq!(decoded.rgb24, vec![10, 20, 30, 200, 100, 50]);
         assert!(is_decodable_image(&wmf));
+    }
+
+    /// Needle decode observes playback stop: a metafile needle
+    /// with many records must abort mid-record-loop when stop
+    /// lands instead of rasterizing to completion before the
+    /// caller can skip the capture/branch, and the aborted
+    /// decode must not poison the needle cache with a failure —
+    /// the next run without stop decodes the same payload.
+    #[test]
+    fn needle_decode_polls_stop_in_metafile_records_and_does_not_cache_abort() {
+        let mut records = Vec::new();
+        for _ in 0..64 {
+            // META_SETSTRETCHBLTMODE: inert state record.
+            records.extend(wmf_record(0x0107, &1u16.to_le_bytes()));
+        }
+        records.extend(wmf_stretch_dib(&dib_2x1(), 2, 1));
+        let wmf = wrap_wmf(&records);
+        // No-stop baseline decodes (direct decode does not
+        // populate the needle cache).
+        assert!(decode_to_rgb24(&wmf).is_some());
+        // Stop lands well past the entry/fallback polls, inside
+        // the record loop: abort at that poll, not after all
+        // 65 records plus compositing.
+        let stop = StopFromPoll {
+            polls: std::sync::atomic::AtomicUsize::new(0),
+            from: 32,
+        };
+        assert!(decode_needle_cached_stoppable(&wmf, Some(&stop)).is_none());
+        // 32 polls to the stop, the poll that observed it, and
+        // the cache layer's post-abort check — no further
+        // record/composite polls after abort.
+        assert_eq!(
+            stop.polls.load(std::sync::atomic::Ordering::SeqCst),
+            34,
+            "decode kept polling past the stop instead of aborting"
+        );
+        // The abort was not cached as a decode failure.
+        let decoded = decode_needle_cached_stoppable(&wmf, None)
+            .expect("aborted decode poisoned the needle cache");
+        assert_eq!(decoded.rgb24, vec![10, 20, 30, 200, 100, 50]);
+        // A stop already landed returns None even on a cache hit,
+        // so the caller never proceeds to capture/branch.
+        let stop = StopFromPoll {
+            polls: std::sync::atomic::AtomicUsize::new(0),
+            from: 0,
+        };
+        assert!(decode_needle_cached_stoppable(&wmf, Some(&stop)).is_none());
+    }
+
+    /// The lenient BMP fallback polls stop between row batches:
+    /// a tall truncated BMP (strict decode fails, lenient rows
+    /// read black) aborts instead of walking every row after
+    /// stop lands.
+    #[test]
+    fn needle_decode_polls_stop_in_lenient_bmp_rows() {
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&54u32.to_le_bytes()); // file size
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        bmp.extend_from_slice(&54u32.to_le_bytes()); // data offset
+        bmp.extend_from_slice(&40u32.to_le_bytes()); // header size
+        bmp.extend_from_slice(&2i32.to_le_bytes()); // width
+        bmp.extend_from_slice(&512i32.to_le_bytes()); // height
+        bmp.extend_from_slice(&1u16.to_le_bytes()); // planes
+        bmp.extend_from_slice(&24u16.to_le_bytes()); // bpp
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // image size
+        bmp.extend_from_slice(&0i32.to_le_bytes()); // x ppm
+        bmp.extend_from_slice(&0i32.to_le_bytes()); // y ppm
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // colors used
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // important colors
+        // No raster at all: lenient decode yields black rows.
+        let decoded = decode_to_rgb24(&bmp).expect("lenient BMP baseline");
+        assert_eq!((decoded.width, decoded.height), (2, 512));
+        let stop = StopFromPoll {
+            polls: std::sync::atomic::AtomicUsize::new(0),
+            from: 8,
+        };
+        assert!(decode_to_rgb24_stoppable(&bmp, Some(&stop)).is_none());
+    }
+
+    /// The strict library decode is a single call that cannot
+    /// poll internally; a stop landing during it discards the
+    /// result for this run (no capture/branch follows) but the
+    /// completed decode is still cached for the next run.
+    #[test]
+    fn needle_decode_stop_during_strict_decode_discards_but_caches() {
+        let mut rgb = image::RgbImage::new(5, 1);
+        for (i, px) in rgb.pixels_mut().enumerate() {
+            *px = image::Rgb([11 + i as u8, 22, 33]);
+        }
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut buf, ImageFormat::Png)
+            .unwrap();
+        let png = buf.into_inner();
+        // Polls 0/1 are the entry checks; stop is reported from
+        // the post-decode check on.
+        let stop = StopFromPoll {
+            polls: std::sync::atomic::AtomicUsize::new(0),
+            from: 2,
+        };
+        assert!(decode_needle_cached_stoppable(&png, Some(&stop)).is_none());
+        let decoded =
+            decode_needle_cached_stoppable(&png, None).expect("completed decode was not cached");
+        assert_eq!((decoded.width, decoded.height), (5, 1));
     }
 
     /// A stretched dest rect scales the embedded DIB (nearest

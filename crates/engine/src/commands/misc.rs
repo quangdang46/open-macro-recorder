@@ -17,9 +17,9 @@ use crate::command::{
 use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{Rect, ShutdownType};
 use crate::screen_match::{
-    capture_with_cursor_park_located_stoppable, decode_needle_cached, find_pixel_stoppable,
-    get_bitmap_as_base64, image_search_region_raw_stoppable, is_decodable_image,
-    search_bitmap_in_capture, set_cursor_to_match,
+    capture_with_cursor_park_located_stoppable, decode_needle_cached_stoppable,
+    find_pixel_stoppable, get_bitmap_as_base64, image_search_region_raw_stoppable,
+    is_decodable_image, search_bitmap_in_capture, set_cursor_to_match,
 };
 
 /// Window-title escape used by CLOSE/SWITCH/MOVE WINDOW — only `" : "` is
@@ -910,7 +910,10 @@ impl MacroCommand for FindImageCommand {
         // Cached needle decode (bead open-recorder-rs-fci): the specified ctor
         // decodes `ImageToFind` once; `decode_needle_cached` keys the
         // RGB24 decode by payload bytes.
-        let small = decode_needle_cached(bytes)?;
+        // Stoppable decode: stop landing mid-decode (large
+        // metafile/raster needle) aborts here, before any
+        // region/cursor-park/capture side effect.
+        let small = decode_needle_cached_stoppable(bytes, Some(&*ctx.playback))?;
         // Region per `FindImageCommand.ProcessCommand`: foreground-window
         // rect or explicit region/full screen. The UNCLAMPED rect is what
         // C# hands to `GetScreenshotFromRect` — the cursor-park check, the
