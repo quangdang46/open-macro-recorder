@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: engine mouse_ lib 30/0, ui launcher bin 20/0):
+  a relative-to-current-cursor mouse move on a host that cannot
+  query the cursor (Wayland portal before first injection,
+  headless, query failure) no longer anchors at (0,0) and jumps
+  to the screen corner — the move is skipped with a warn-once
+  backend warning and any button event still lands at the real
+  cursor; and right-clicking an already-selected launcher row now
+  moves the selection anchor (selection unchanged, matching the
+  recorder command list), so a following Shift+click/arrow, Space
+  or type-ahead starts from the right-clicked row instead of a
+  stale anchor that could make Delete/Play act on unintended
+  entries. The launcher type-ahead no-anchor residual was stale
+  (already fixed in 85a620d). Residuals: Windows open_file still
+  swallows its error (OPEN URL does not), macOS AppleScript window
+  ops and macOS/Windows set_keep_awake failures stay silent,
+  macOS send_mouse_button can still anchor at (0,0) when the
+  cursor query fails, and real-desktop GUI behaviour remains
+  DOC-20.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: engine playback 58/0, ui launcher bin 19/0):
   "Block keyboard/mouse input during playback" no longer silently
   no-ops where the host cannot block physical input (macOS always,
