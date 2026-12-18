@@ -2745,7 +2745,7 @@ mod tests {
         /// that cannot block physical input (macOS, Wayland-native).
         block_input_ok: Arc<AtomicBool>,
         backend_warnings: Arc<Mutex<Vec<String>>>,
-        warned_keys: Arc<Mutex<std::collections::HashSet<&'static str>>>,
+        warned_keys: Arc<Mutex<std::collections::HashSet<String>>>,
     }
 
     impl TestHost {
@@ -2976,10 +2976,10 @@ mod tests {
             self.rec(format!("block_input:{block}"));
             self.block_input_ok.load(Ordering::SeqCst)
         }
-        fn queue_backend_warning(&self, key: &'static str, msg: String) {
+        fn queue_backend_warning(&self, key: &str, msg: String) {
             // Dedup by key for the host's lifetime, like the real
             // backends — draining must not resurrect the warning.
-            if self.warned_keys.lock().unwrap().insert(key) {
+            if self.warned_keys.lock().unwrap().insert(key.to_string()) {
                 self.backend_warnings
                     .lock()
                     .unwrap()

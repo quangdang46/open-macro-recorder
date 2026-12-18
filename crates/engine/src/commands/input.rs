@@ -1504,7 +1504,7 @@ mod tests {
         panic_on_mouse_down: AtomicBool,
         panic_on_mouse_up: AtomicBool,
         /// `(key, message)` pairs from `queue_backend_warning`.
-        warnings: Mutex<Vec<(&'static str, String)>>,
+        warnings: Mutex<Vec<(String, String)>>,
     }
 
     impl PlatformHost for MockHost {
@@ -1574,8 +1574,8 @@ mod tests {
         fn get_foreground_window_rect(&self) -> Option<Rect> {
             self.fg_rect
         }
-        fn queue_backend_warning(&self, key: &'static str, msg: String) {
-            self.warnings.lock().unwrap().push((key, msg));
+        fn queue_backend_warning(&self, key: &str, msg: String) {
+            self.warnings.lock().unwrap().push((key.to_string(), msg));
         }
     }
 

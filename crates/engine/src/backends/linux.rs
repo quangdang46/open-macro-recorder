@@ -263,7 +263,7 @@ pub struct LinuxHost {
     /// dedupes per failure kind — surface once, never spam a
     /// FIND PIXEL poll or an injection loop.
     backend_warnings: Mutex<Vec<String>>,
-    warned_keys: Mutex<std::collections::HashSet<&'static str>>,
+    warned_keys: Mutex<std::collections::HashSet<String>>,
     last_injected_ms: AtomicI64,
     /// Keysym the current VK_RMENU press went out as (X11 path), so
     /// the matching release targets the same physical key even if
@@ -383,10 +383,10 @@ impl LinuxHost {
 
     /// Log `msg` to stderr AND queue it for the GUI, once per
     /// `key` for this host's lifetime.
-    fn warn_backend(&self, key: &'static str, msg: String) {
+    fn warn_backend(&self, key: &str, msg: String) {
         {
             let mut keys = self.warned_keys.lock().unwrap_or_else(|e| e.into_inner());
-            if !keys.insert(key) {
+            if !keys.insert(key.to_string()) {
                 return;
             }
         }
@@ -425,9 +425,19 @@ impl LinuxHost {
             // Failure is not cached (see the field doc): retry on
             // the next command so a transiently absent X server
             // does not kill injection for the process's lifetime.
-            *slot = connect_enigo().map(Some);
-            if slot.is_none() {
-                return None;
+            // The warning is queued for the GUI under its own key:
+            // it used to share one stderr-only `Once` with the
+            // clipboard and X11-capture failures, so whichever
+            // failed first suppressed the other two for the whole
+            // process and a GUI user saw none of them.
+            match connect_enigo() {
+                Ok(enigo) => *slot = Some(Some(enigo)),
+                Err(warning) => {
+                    if let Some(msg) = warning {
+                        self.warn_backend("x11-input-unavailable", msg);
+                    }
+                    return None;
+                }
             }
         }
         slot.as_mut().and_then(|o| o.as_mut()).map(f)
@@ -444,11 +454,15 @@ impl LinuxHost {
                     // XWayland socket not ready at first use) must
                     // not kill the clipboard for the process's
                     // lifetime — the next command retries. The
-                    // warning still fires only once.
-                    warn_once(&format!(
-                        "openrecorder: warning: Linux clipboard unavailable ({e}) — \
-                         clipboard commands will be no-ops"
-                    ));
+                    // warning still fires only once per host (and
+                    // reaches the GUI queue, not stderr alone).
+                    self.warn_backend(
+                        "clipboard-unavailable",
+                        format!(
+                            "Linux clipboard unavailable ({e}) — \
+                             clipboard commands will be no-ops"
+                        ),
+                    );
                     return None;
                 }
             }
@@ -576,10 +590,16 @@ impl LinuxHost {
         let mut slot = self.x11.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             // Failure is not cached (see the field doc), matching
-            // `with_enigo`/`with_clipboard`.
-            *slot = connect_x11().map(Some);
-            if slot.is_none() {
-                return None;
+            // `with_enigo`/`with_clipboard`. The connect warning
+            // queues for the GUI under its own key, like theirs.
+            match connect_x11() {
+                Ok(capture) => *slot = Some(Some(capture)),
+                Err(warning) => {
+                    if let Some(msg) = warning {
+                        self.warn_backend("x11-capture-unavailable", msg);
+                    }
+                    return None;
+                }
             }
         }
         slot.as_ref().and_then(|o| o.as_ref()).map(f)
@@ -926,10 +946,13 @@ fn intern_atoms(conn: &RustConnection) -> Option<Atoms> {
     })
 }
 
-fn connect_x11() -> Option<X11Capture> {
+/// `Err(Some(msg))` = `DISPLAY` is set but connecting failed; the
+/// caller queues `msg` as a GUI warning. `Err(None)` = no
+/// `DISPLAY` at all, already covered by the session diagnostic.
+fn connect_x11() -> Result<X11Capture, Option<String>> {
     if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
         warn_session_once();
-        return None;
+        return Err(None);
     }
     match x11rb::connect(None) {
         Ok((conn, screen_num)) => {
@@ -942,21 +965,18 @@ fn connect_x11() -> Option<X11Capture> {
                     .and_then(|c| c.reply().ok())
                     .is_some()
             };
-            Some(X11Capture {
+            Ok(X11Capture {
                 conn,
                 screen_num,
                 atoms,
                 xfixes,
             })
         }
-        Err(e) => {
-            warn_once(&format!(
-                "openrecorder: warning: cannot connect to X11 display ({e}){} — \
-                 Linux screen-capture commands will be no-ops",
-                xwayland_hint()
-            ));
-            None
-        }
+        Err(e) => Err(Some(format!(
+            "cannot connect to X11 display ({e}){} — \
+             Linux screen-capture commands will be no-ops",
+            xwayland_hint()
+        ))),
     }
 }
 
@@ -1887,11 +1907,6 @@ impl Default for LinuxHost {
     }
 }
 
-fn warn_once(msg: &str) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| crate::err_line!("{msg}"));
-}
-
 /// What kind of graphical session this process is in, as far as the
 /// X11-only Linux backend is concerned. The distinction that matters
 /// most is [`LinuxSession::WaylandXWayland`]: `DISPLAY` is set and
@@ -1999,9 +2014,9 @@ pub fn linux_session_diagnostic(session: LinuxSession) -> Option<&'static str> {
 }
 
 /// Print [`linux_session_diagnostic`] for the live session, once
-/// per process. Deliberately a separate `Once` from [`warn_once`]:
-/// a clipboard or connect failure must not suppress the session
-/// diagnostic, nor the other way round.
+/// per process. Deliberately its own `Once`: a clipboard or
+/// connect failure (queued per kind via `warn_backend`) must not
+/// suppress the session diagnostic, nor the other way round.
 /// Suffix for connect-failure warnings when `DISPLAY` was supposed
 /// to be XWayland — the usual cause is the compositor's XWayland
 /// having exited, which the raw connect error does not suggest.
@@ -2202,24 +2217,22 @@ pub fn linux_x11_primary_working_area() -> Option<(i32, i32, i32, i32)> {
     ))
 }
 
-fn connect_enigo() -> Option<Enigo> {
+/// Same error contract as [`connect_x11`].
+fn connect_enigo() -> Result<Enigo, Option<String>> {
     if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
         warn_session_once();
-        return None;
+        return Err(None);
     }
     match Enigo::new(&Settings::default()) {
         Ok(e) => {
             warn_session_once();
-            Some(e)
+            Ok(e)
         }
-        Err(e) => {
-            warn_once(&format!(
-                "openrecorder: warning: cannot connect to X11 display ({e:?}){} — \
-                 Linux input injection, cursor and screen-size commands will be no-ops",
-                xwayland_hint()
-            ));
-            None
-        }
+        Err(e) => Err(Some(format!(
+            "cannot connect to X11 display ({e:?}){} — \
+             Linux input injection, cursor and screen-size commands will be no-ops",
+            xwayland_hint()
+        ))),
     }
 }
 
@@ -4131,7 +4144,7 @@ impl Drop for LinuxInputWatch {
 }
 
 impl PlatformHost for LinuxHost {
-    fn queue_backend_warning(&self, key: &'static str, msg: String) {
+    fn queue_backend_warning(&self, key: &str, msg: String) {
         self.warn_backend(key, msg);
     }
     fn take_backend_warnings(&self) -> Vec<String> {
@@ -6639,6 +6652,46 @@ mod tests {
             Some("recovered-clipboard")
         );
         host.clipboard_clear();
+    }
+
+    /// Clipboard, X11-capture and enigo connect failures each queue
+    /// their own GUI warning: they used to share one stderr-only
+    /// `Once`, so whichever failed first suppressed the other two
+    /// for the whole process. Mutates `DISPLAY`, so run it alone
+    /// under Xvfb like the recovery tests below.
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run); mutates DISPLAY, run alone"]
+    fn linux_connect_failures_queue_separate_gui_warnings() {
+        let real_display = std::env::var_os("DISPLAY").expect("DISPLAY required");
+        std::env::set_var("DISPLAY", ":9876");
+        let host = LinuxHost::new();
+        // Clipboard first — the old shared `Once` then swallowed
+        // the capture and input warnings below.
+        assert_eq!(host.clipboard_get_text(), None);
+        assert!(host
+            .capture_screen_rgb24_located(Rect::new(0, 0, 10, 10))
+            .is_none());
+        assert_eq!(host.get_cursor_pos(), None);
+        // Repeats retry the connect but must not re-warn.
+        assert_eq!(host.clipboard_get_text(), None);
+        assert!(host
+            .capture_screen_rgb24_located(Rect::new(0, 0, 10, 10))
+            .is_none());
+        assert_eq!(host.get_cursor_pos(), None);
+        std::env::set_var("DISPLAY", &real_display);
+        let warnings = host.take_backend_warnings();
+        assert_eq!(warnings.len(), 3, "warnings: {warnings:?}");
+        for needle in [
+            "Linux clipboard unavailable",
+            "Linux screen-capture commands will be no-ops",
+            "Linux input injection, cursor and screen-size commands will be no-ops",
+        ] {
+            assert!(
+                warnings.iter().any(|w| w.contains(needle)),
+                "missing {needle:?} in {warnings:?}"
+            );
+        }
+        assert!(host.take_backend_warnings().is_empty());
     }
 
     /// Same transient-failure recovery for the injector (enigo),

@@ -329,29 +329,66 @@ impl MacroCommand for IfClipboardCommand {
     }
 }
 
-/// Log why a window-title regex can never match. The backend
+/// Warn why a window-title regex can never match. The backend
 /// predicate itself stays silent-false for both cases (the specified
 /// `catch { match = false }`), but a typo'd pattern otherwise looks
-/// exactly like "window not open" forever — IF WINDOW IN FOCUS and
-/// IF PROCESS EXISTS already report their invalid patterns, so this
-/// one at least leaves a log line. Branch behaviour is unchanged.
-/// Returns whether the pattern is unmatchable (for tests). Callers
-/// that poll (WAIT FOR WINDOW) must call this ONCE before the loop,
-/// not per poll.
-pub(crate) fn log_unmatchable_window_regex(window_name: &str, command: &str) -> bool {
-    if let Some(what) = crate::dotnet_regex::unsupported_dotnet_syntax(window_name) {
-        crate::err_line!(
-            "openrecorder: {command} pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
-        );
-        true
+/// exactly like "window not open" forever. Branch behaviour is
+/// unchanged. Returns whether the pattern is unmatchable (for
+/// tests). Callers that poll (WAIT FOR WINDOW) must call this ONCE
+/// before the loop, not per poll.
+///
+/// Playback callers pass their host: the warning queues for the GUI
+/// (stderr alone is invisible there) deduplicated by a key carrying
+/// the command + pattern, so a command in a loop warns once per
+/// distinct pattern instead of logging on every execution, and a
+/// second bad pattern is not suppressed by the first. Edit-dialog
+/// Test callers pass `None`: the user is already looking at the
+/// dialog's result, so a queued warning dialog would stack on it —
+/// they get the same once-per-pattern line on stderr instead
+/// (capped, like the IF PROCESS EXISTS log, so endless distinct
+/// patterns cannot grow the set without bound).
+pub(crate) fn warn_unmatchable_window_regex(
+    host: Option<&dyn crate::host::PlatformHost>,
+    window_name: &str,
+    command: &str,
+) -> bool {
+    let msg = if let Some(what) = crate::dotnet_regex::unsupported_dotnet_syntax(window_name) {
+        format!(
+            "{command} pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
+        )
     } else if let UserRegex::Invalid(e) = compile_user_regex(window_name, true) {
-        crate::err_line!(
-            "openrecorder: {command} pattern is not a valid regular expression ({e}); treating as no match"
-        );
-        true
+        format!("{command} pattern is not a valid regular expression ({e}); treating as no match")
     } else {
-        false
+        return false;
+    };
+    match host {
+        Some(host) => host.queue_backend_warning(
+            &format!("unmatchable-window-regex:{command}:{window_name}"),
+            msg,
+        ),
+        None => {
+            static LOGGED: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashSet<String>>,
+            > = std::sync::OnceLock::new();
+            let logged = LOGGED.get_or_init(|| std::sync::Mutex::new(Default::default()));
+            let key = format!("{command}:{window_name}");
+            let owed = {
+                let mut logged = logged.lock().unwrap_or_else(|e| e.into_inner());
+                if logged.contains(&key) {
+                    false
+                } else {
+                    if logged.len() < 128 {
+                        logged.insert(key);
+                    }
+                    true
+                }
+            };
+            if owed {
+                crate::err_line!("openrecorder: {msg}");
+            }
+        }
     }
+    true
 }
 
 // ---------- IF WINDOW EXISTS ----------
@@ -365,10 +402,10 @@ pub struct IfWindowExistsCommand {
 impl MacroCommand for IfWindowExistsCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         // .NET-only syntax (AC20) and invalid patterns both return
-        // no-match from every backend; this only adds the log line —
+        // no-match from every backend; this only adds the warning —
         // the silent `false` stops being silent.
         if self.treat_as_regex {
-            log_unmatchable_window_regex(&self.window_name, "IF WINDOW EXISTS");
+            warn_unmatchable_window_regex(Some(ctx.host), &self.window_name, "IF WINDOW EXISTS");
         }
         let ok = ctx
             .host
@@ -451,10 +488,9 @@ impl IfWindowInFocusCommand {
                 UserRegex::Ready(re) => re.is_match(&title),
                 UserRegex::Fancy(re) => fancy_is_match(&re, &title),
                 UserRegex::Balancing(re) => re.is_match(&title),
-                UserRegex::UnsupportedDotNet(what) => {
-                    crate::err_line!(
-                        "openrecorder: IF WINDOW IN FOCUS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
-                    );
+                UserRegex::UnsupportedDotNet(_what) => {
+                    // btnTest path: stderr-only, once per pattern.
+                    warn_unmatchable_window_regex(None, &self.window_name, "IF WINDOW IN FOCUS");
                     false
                 }
                 UserRegex::Invalid(_) => false,
@@ -487,10 +523,8 @@ impl IfWindowInFocusCommand {
                 UserRegex::Ready(re) => Some(re.is_match(&title)),
                 UserRegex::Fancy(re) => Some(fancy_is_match(&re, &title)),
                 UserRegex::Balancing(re) => Some(re.is_match(&title)),
-                UserRegex::UnsupportedDotNet(what) => {
-                    crate::err_line!(
-                        "openrecorder: IF WINDOW IN FOCUS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
-                    );
+                UserRegex::UnsupportedDotNet(_what) => {
+                    warn_unmatchable_window_regex(None, &self.window_name, "IF WINDOW IN FOCUS");
                     Some(false)
                 }
                 UserRegex::Invalid(_) => None,
@@ -524,9 +558,14 @@ impl MacroCommand for IfWindowInFocusCommand {
                             return if_process(fancy_is_match(&re, &title), ctx)
                         }
                         UserRegex::Balancing(re) => return if_process(re.is_match(&title), ctx),
-                        UserRegex::UnsupportedDotNet(what) => {
-                            crate::err_line!(
-                                "openrecorder: IF WINDOW IN FOCUS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
+                        UserRegex::UnsupportedDotNet(_what) => {
+                            // Queue for the GUI, once per pattern —
+                            // stderr per execution was invisible in
+                            // the GUI and spammed headless loops.
+                            warn_unmatchable_window_regex(
+                                Some(ctx.host),
+                                &self.window_name,
+                                "IF WINDOW IN FOCUS",
                             );
                             return Some(skip_to_else_or_endif(ctx));
                         }
@@ -1235,7 +1274,9 @@ impl IfWindowExistsCommand {
     /// `Host.WindowExists(name, regex)`.
     pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
         if self.treat_as_regex {
-            log_unmatchable_window_regex(&self.window_name, "IF WINDOW EXISTS");
+            // btnTest: stderr-only (see the helper) — no warning
+            // dialog stacked on the edit dialog.
+            warn_unmatchable_window_regex(None, &self.window_name, "IF WINDOW EXISTS");
         }
         host.window_exists(&self.window_name, self.treat_as_regex)
     }
@@ -1323,6 +1364,9 @@ mod tests {
         fg_rect: Option<Rect>,
         width: i32,
         height: i32,
+        /// `(key, message)` pairs queued via `queue_backend_warning`,
+        /// deduplicated by key like the real GUI backends.
+        backend_warnings: Mutex<Vec<(String, String)>>,
     }
 
     impl PlatformHost for MockHost {
@@ -1334,6 +1378,12 @@ mod tests {
         }
         fn window_exists(&self, _title: &str, _re: bool) -> bool {
             self.window_exists
+        }
+        fn queue_backend_warning(&self, key: &str, msg: String) {
+            let mut warnings = self.backend_warnings.lock().unwrap();
+            if !warnings.iter().any(|(k, _)| k == key) {
+                warnings.push((key.to_string(), msg));
+            }
         }
         fn process_exists(&self, _name: &str, _re: bool) -> bool {
             // Mirror the real backends: an invalid regex panics in the
@@ -2126,8 +2176,8 @@ mod tests {
         // no-match (the specified `catch { match = false }`), so
         // playback takes the ELSE branch and the Test button reports
         // Some(false) — never a panic into the IF body. The process
-        // path now also logs the invalid pattern (previously silent,
-        // unlike IF WINDOW IN FOCUS / IF PROCESS EXISTS).
+        // path also warns about the invalid pattern (previously
+        // silent, unlike IF WINDOW IN FOCUS / IF PROCESS EXISTS).
         let commands = if_layout(); // [IF, ELSE, ENDIF]; else = Some(1)
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
@@ -2145,6 +2195,24 @@ mod tests {
             treat_as_regex: true,
         };
         assert_eq!(c.eval_condition_checked(&host), Some(false));
+        // btnTest must not queue a GUI warning (it would stack on
+        // the edit dialog); playback queues it once per pattern —
+        // a loop re-executing the IF must not warn per execution,
+        // and a second distinct bad pattern must not be suppressed
+        // by the first.
+        assert!(host.backend_warnings.lock().unwrap().is_empty());
+        for _ in 0..2 {
+            let parts = base_parts(
+                &commands,
+                &labels,
+                &mut repeaters,
+                &host,
+                &mut playback,
+                &settings,
+            );
+            assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+        }
+        c.window_name = "(".into();
         let parts = base_parts(
             &commands,
             &labels,
@@ -2154,6 +2222,14 @@ mod tests {
             &settings,
         );
         assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+        let warnings = host.backend_warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 2, "warnings: {warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .all(|(_, m)| m.contains("IF WINDOW EXISTS pattern is not a valid")),
+            "warnings: {warnings:?}"
+        );
     }
 
     #[test]
