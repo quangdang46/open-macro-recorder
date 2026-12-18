@@ -78,8 +78,16 @@ pub const MACRO_FILE_DEFAULT_EXT: &str = "openFileDialog1";
 /// logic is testable without a Slint runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HotkeyDraft {
-    /// `tbPath.Text` — the `.mcr` path verbatim (may be relative).
+    /// `tbPath.Text` — the `.mcr` path text (may be relative). For a
+    /// non-UTF-8 entry/pick this is the lossy display spelling; the
+    /// verbatim path rides in [`HotkeyDraft::verbatim_path`].
     pub path: String,
+    /// The verbatim path behind `path` when the text cannot hold it:
+    /// seeded from a non-UTF-8 entry on load and from the browse
+    /// picker's chosen file. Honoured only while `path` still shows
+    /// its lossy spelling — once the user edits the text, the typed
+    /// spelling wins and this is ignored.
+    pub verbatim_path: Option<PathBuf>,
     /// `hotkeyControl1.Hotkey` — Windows VK code, 0 = "None".
     pub vk: i32,
     /// `hotkeyControl1.HotkeyModifiersNative` — Alt=1 Ctrl=2 Shift=4.
@@ -96,7 +104,8 @@ impl HotkeyDraft {
     /// bit is masked off like the specified `HotkeyModifiersNative` setter.
     pub fn from_entry(entry: &HotkeyEntry) -> Self {
         Self {
-            path: entry.path.clone(),
+            path: entry.path_display(),
+            verbatim_path: entry.path.to_str().is_none().then(|| entry.path.clone()),
             // A garbage VK displayed as "None"/"?" yet committed
             // back verbatim; seed it unbound so display and commit
             // agree (load already sanitizes — this covers entries
@@ -110,6 +119,7 @@ impl HotkeyDraft {
     pub fn from_form(form: &LauncherEditHotkeyForm) -> Self {
         Self {
             path: form.get_path_text().to_string(),
+            verbatim_path: None,
             vk: form.get_hotkey_vk(),
             modifier: form.get_hotkey_mods(),
         }
@@ -127,6 +137,23 @@ impl HotkeyDraft {
         Self::from_entry(entry).apply_to_form(form);
     }
 
+    /// The path this draft actually names: the verbatim entry/pick
+    /// while the field still shows its lossy spelling, else the
+    /// typed text with single-line-field normalisation (strip a
+    /// pasted CR, stray surrounding spaces and a quoted "copy as
+    /// path" spelling — see `path_field_text`; the verbatim quoted
+    /// spelling always failed validation even when the macro file
+    /// was right there).
+    fn effective_path(&self) -> PathBuf {
+        let text = path_field_text(&self.path);
+        if let Some(verbatim) = &self.verbatim_path {
+            if text == verbatim.to_string_lossy() {
+                return verbatim.clone();
+            }
+        }
+        PathBuf::from(text)
+    }
+
     /// `btnOK_Click` validation + write-back. Returns
     /// [`INVALID_PATH_MESSAGE`] (the verbatim MessageBox text) when the
     /// path is blank or the file does not exist — the caller keeps the
@@ -140,13 +167,8 @@ impl HotkeyDraft {
     /// resolve to a same-named file elsewhere). Already-absolute
     /// spellings keep their exact form.
     pub fn commit(&self, entry: &mut HotkeyEntry) -> Result<(), &'static str> {
-        // Single-line tbPath: strip a pasted CR, stray surrounding
-        // spaces and a quoted "copy as path" spelling before the
-        // File.Exists check and the store (see `path_field_text`) —
-        // the verbatim quoted spelling always failed validation
-        // even when the macro file was right there.
-        let path = path_field_text(&self.path);
-        if !macro_path_valid(&path) {
+        let path = self.effective_path();
+        if !macro_path_valid_path(&path) {
             return Err(INVALID_PATH_MESSAGE);
         }
         entry.path = stored_macro_path(&path);
@@ -160,7 +182,7 @@ impl HotkeyDraft {
     /// `preventClosing` flag only cancels the *close*, the mutation
     /// already happened. No validation.
     pub fn apply_unchecked(&self, entry: &mut HotkeyEntry) {
-        entry.path = path_field_text(&self.path);
+        entry.path = self.effective_path();
         entry.vk = sanitize_hotkey_vk(self.vk);
         entry.modifier = self.modifier & LAUNCHER_MOD_MASK;
     }
@@ -170,7 +192,15 @@ impl HotkeyDraft {
 /// `path_field_text`-normalised spelling, so a quoted/padded paste
 /// validates against the file it names.
 pub fn macro_path_valid(path: &str) -> bool {
-    !path.trim().is_empty() && Path::new(path).is_file()
+    macro_path_valid_path(Path::new(path))
+}
+
+/// [`macro_path_valid`] for a verbatim (possibly non-UTF-8) path:
+/// blank (empty or whitespace-only spelling) or not an existing
+/// file. The whitespace check goes through the lossy spelling —
+/// a name made only of non-UTF-8 bytes is not blank.
+fn macro_path_valid_path(path: &Path) -> bool {
+    !path.to_string_lossy().trim().is_empty() && path.is_file()
 }
 
 /// Spelling persisted for a validated macro path: absolutize a
@@ -178,19 +208,14 @@ pub fn macro_path_valid(path: &str) -> bool {
 /// resolution, so the stored spelling stays the one the user typed,
 /// pinned to this cwd — same approach as `edit_flow`'s
 /// `absolutize_path` for `_strCurrentFile`). Absolute paths keep
-/// their exact form; on absolutize failure or a non-UTF-8 cwd the
-/// raw spelling is kept rather than a lossy one pointing elsewhere.
-fn stored_macro_path(path: &str) -> String {
-    if Path::new(path).is_absolute() {
-        return path.to_string();
+/// their exact form; on absolutize failure the raw spelling is
+/// kept. Verbatim throughout — a non-UTF-8 name or cwd no longer
+/// forces the raw (cwd-dependent) spelling.
+fn stored_macro_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
     }
-    match std::path::absolute(path) {
-        Ok(abs) => match abs.to_str() {
-            Some(s) => s.to_string(),
-            None => path.to_string(),
-        },
-        Err(_) => path.to_string(),
-    }
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// `btnBrowse_Click`: `OpenFileDialog.InitialDirectory =
@@ -1547,7 +1572,7 @@ mod tests {
         HotkeyEntry {
             vk: 0x58,
             modifier: MOD_CTRL | MOD_ALT,
-            path: String::new(),
+            path: PathBuf::new(),
             enabled: true,
             registered: false,
         }
@@ -1592,18 +1617,20 @@ mod tests {
             path: pasted,
             vk: 1,
             modifier: 0,
+            verbatim_path: None,
         };
         let mut e = entry();
         assert_eq!(d.commit(&mut e), Ok(()));
-        assert_eq!(e.path, mcr.to_string_lossy());
+        assert_eq!(e.path, mcr);
         // Failed-OK mutation must not persist a raw CR either.
         let d = HotkeyDraft {
             path: "no\r such.mcr".into(),
             vk: 1,
             modifier: 0,
+            verbatim_path: None,
         };
         d.apply_unchecked(&mut e);
-        assert_eq!(e.path, "no such.mcr");
+        assert_eq!(e.path, Path::new("no such.mcr"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1625,6 +1652,7 @@ mod tests {
             path: String::new(),
             vk: 0x59,
             modifier: MOD_SHIFT | MOD_WIN,
+            verbatim_path: None,
         };
         // path invalid -> commit fails before writing anything
         assert!(d.commit(&mut target).is_err());
@@ -1654,6 +1682,7 @@ mod tests {
                 path: good.clone(),
                 vk: garbage,
                 modifier: MOD_CTRL,
+                verbatim_path: None,
             };
             let mut target = entry();
             assert_eq!(d.commit(&mut target), Ok(()), "commit {garbage}");
@@ -1681,6 +1710,7 @@ mod tests {
                 path: bad.into(),
                 vk: 1,
                 modifier: 0,
+                verbatim_path: None,
             };
             assert_eq!(d.commit(&mut e), Err(INVALID_PATH_MESSAGE));
         }
@@ -1689,6 +1719,7 @@ mod tests {
             path: dir.join("nope.mcr").to_string_lossy().into(),
             vk: 1,
             modifier: 0,
+            verbatim_path: None,
         };
         assert_eq!(d.commit(&mut e), Err(INVALID_PATH_MESSAGE));
         // directory is not a file (File.Exists == false for dirs)
@@ -1696,6 +1727,7 @@ mod tests {
             path: dir.to_string_lossy().into(),
             vk: 1,
             modifier: 0,
+            verbatim_path: None,
         };
         assert_eq!(d.commit(&mut e), Err(INVALID_PATH_MESSAGE));
         // trailing whitespace strips before the existence check
@@ -1705,6 +1737,7 @@ mod tests {
             path: format!("{good} "),
             vk: 1,
             modifier: 0,
+            verbatim_path: None,
         };
         assert_eq!(d.commit(&mut e), Ok(()));
         assert_eq!(e.path, good);
@@ -1714,6 +1747,7 @@ mod tests {
             path: good.clone(),
             vk: 0x59,
             modifier: MOD_SHIFT | MOD_WIN,
+            verbatim_path: None,
         };
         e.enabled = false;
         assert_eq!(d.commit(&mut e), Ok(()));
@@ -1744,6 +1778,7 @@ mod tests {
             path: format!("./{name}"),
             vk: 0x59,
             modifier: MOD_CTRL,
+            verbatim_path: None,
         };
         let result = d.commit(&mut e);
         let stored = e.path.clone();
@@ -1752,13 +1787,10 @@ mod tests {
         let _ = fs::remove_file(&name);
         assert_eq!(result, Ok(()));
         assert!(
-            Path::new(&stored).is_absolute(),
+            stored.is_absolute(),
             "commit stored relative path {stored:?}"
         );
-        assert_eq!(
-            stored,
-            std::path::absolute(&name).unwrap().to_string_lossy()
-        );
+        assert_eq!(stored, std::path::absolute(&name).unwrap());
     }
 
     #[test]
@@ -1789,10 +1821,63 @@ mod tests {
                 path: spelling,
                 vk: 0x59,
                 modifier: MOD_CTRL,
+                verbatim_path: None,
             };
             assert_eq!(d.commit(&mut e), Ok(()));
             assert_eq!(e.path, p);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Browse pick / existing entry with a non-UTF-8 name: the field
+    /// shows the lossy spelling, but OK (and the failed-OK unchecked
+    /// assignment) stores the verbatim file while the text is
+    /// untouched; editing the text makes the typed spelling win.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_browse_and_edit_commit_verbatim() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = temp_dir("nonutf8");
+        let bad = dir.join(std::ffi::OsString::from_vec(b"bad-\xff.mcr".to_vec()));
+        fs::write(&bad, "x").unwrap();
+
+        // Browse: lossy text + verbatim pick.
+        let mut e = entry();
+        let d = HotkeyDraft {
+            path: bad.to_string_lossy().into_owned(),
+            verbatim_path: Some(bad.clone()),
+            vk: 0x59,
+            modifier: MOD_CTRL,
+        };
+        assert_eq!(d.commit(&mut e), Ok(()));
+        assert_eq!(e.path, bad);
+        assert!(e.macro_file_exists());
+
+        // Editing the existing entry (hotkey-only change): the draft
+        // seeds lossy text + verbatim path and commits it back.
+        let seeded = HotkeyDraft::from_entry(&e);
+        assert_eq!(seeded.path, bad.to_string_lossy());
+        assert_eq!(seeded.verbatim_path.as_deref(), Some(bad.as_path()));
+        let mut e2 = entry();
+        assert_eq!(seeded.commit(&mut e2), Ok(()));
+        assert_eq!(e2.path, bad);
+
+        // Failed-OK unchecked assignment keeps the verbatim path too.
+        let mut e3 = entry();
+        seeded.apply_unchecked(&mut e3);
+        assert_eq!(e3.path, bad);
+
+        // Once the user edits the text, the typed spelling wins —
+        // the stale verbatim pick must not resurrect.
+        let plain = dir.join("plain.mcr");
+        fs::write(&plain, "x").unwrap();
+        let edited = HotkeyDraft {
+            path: plain.to_string_lossy().into_owned(),
+            ..seeded
+        };
+        let mut e4 = entry();
+        assert_eq!(edited.commit(&mut e4), Ok(()));
+        assert_eq!(e4.path, plain);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1837,6 +1922,7 @@ mod tests {
             path: mcr.to_string_lossy().into(),
             vk: 0x59,
             modifier: MOD_CTRL,
+            verbatim_path: None,
         };
         assert_eq!(commit_edit(&runtime, 0, &draft), Ok(()));
         let entries = runtime.entries();
@@ -1849,6 +1935,7 @@ mod tests {
             path: "".into(),
             vk: 0x5A,
             modifier: 0,
+            verbatim_path: None,
         };
         assert_eq!(commit_edit(&runtime, 0, &bad), Err(INVALID_PATH_MESSAGE));
         assert_eq!(runtime.entries()[0].vk, 0x59);
@@ -1885,7 +1972,7 @@ mod tests {
         let held = HotkeyEntry {
             vk: 0x58, // X
             modifier: MOD_CTRL,
-            path: path.clone(),
+            path: PathBuf::from(&path),
             enabled: true,
             registered: false,
         };
@@ -1902,6 +1989,7 @@ mod tests {
             path: path.clone(),
             vk: 0x58,
             modifier: MOD_CTRL,
+            verbatim_path: None,
         };
         assert_eq!(
             commit_edit(&runtime, 1, &onto_held),
@@ -1958,6 +2046,7 @@ mod tests {
             path: path.clone(),
             vk: 0x58,
             modifier: MOD_CTRL,
+            verbatim_path: None,
         };
         assert_eq!(commit_edit(&runtime, 1, &path_only), Ok(()));
         let onto_third = HotkeyDraft {
@@ -2176,6 +2265,7 @@ mod tests {
             path: "a.mcr".into(),
             vk: 0xA2, // left Control — same key
             modifier: MOD_CTRL,
+            verbatim_path: None,
         };
         assert_eq!(
             validate_no_duplicate_chord(&current, &onto_alias, [&holder]),

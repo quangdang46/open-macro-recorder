@@ -3643,7 +3643,28 @@ fn import_windows_registry_settings() -> Option<Settings> {
 
 /// One `Hotkey{n}` row as read by the launcher's
 /// `LoadHotkeysFromRegistry` — `(key VK, modifiers, path, enabled)`.
-pub type LauncherHotkeyRow = (i32, i32, String, bool);
+/// The path is a `PathBuf`, not a `String`: a Windows file name may
+/// hold unpaired surrogates, and the registry round-trip below moves
+/// raw `REG_SZ` wide units so such a name survives verbatim instead
+/// of baking in U+FFFD (same treatment as the `LastOpenFile`
+/// hand-off in `single_instance`).
+pub type LauncherHotkeyRow = (i32, i32, PathBuf, bool);
+
+/// One `Hotkey{n}path` registry value as a verbatim path: raw
+/// `REG_SZ`/`REG_EXPAND_SZ` wide units rebuilt with
+/// `OsString::from_wide` (unpaired surrogates intact); anything else
+/// (missing, DWORD, …) is the empty path.
+#[cfg(windows)]
+fn reg_path_value(key: &winreg::RegKey, name: &str) -> PathBuf {
+    let Ok(raw) = key.get_raw_value(name) else {
+        return PathBuf::new();
+    };
+    if raw.vtype != winreg::enums::REG_SZ && raw.vtype != winreg::enums::REG_EXPAND_SZ {
+        return PathBuf::new();
+    }
+    let units = crate::single_instance::wide_units_from_reg_sz_bytes(&raw.bytes);
+    PathBuf::from(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&units))
+}
 
 /// `MacroHotkeyCollection.LoadHotkeysFromRegistry` — reads
 /// `Hotkey{n}key/modifier/path/enabled` under the same HKCU key until
@@ -3666,12 +3687,12 @@ pub fn import_windows_launcher_hotkeys() -> Option<Vec<LauncherHotkeyRow>> {
         // `GetValue(name, -1)` + `Convert.ToInt32` — missing or
         // non-numeric modifier lands as -1 (all modifier bits set).
         let modifier = reg_i32(&key, &format!("Hotkey{num}modifier"), -1);
-        // Tolerant divergence: `GetValue(name)` + `.ToString()` keeps
-        // non-string values (e.g. a DWORD path); `get_value::<String>`
-        // drops them to "" — garbage-in edge only.
-        let path = key
-            .get_value::<String, _>(&format!("Hotkey{num}path"))
-            .unwrap_or_default();
+        // Raw `REG_SZ` units, never through a lossy `String`, so a
+        // path with unpaired surrogates imports verbatim. Missing or
+        // non-string values (e.g. a DWORD path — `GetValue(name)` +
+        // `.ToString()` would keep those; garbage-in edge only) drop
+        // to the empty path.
+        let path = reg_path_value(&key, &format!("Hotkey{num}path"));
         let enabled = reg_i32(&key, &format!("Hotkey{num}enabled"), 1) == 1;
         rows.push((vk, modifier, path, enabled));
     }
@@ -3705,7 +3726,15 @@ pub fn export_windows_launcher_hotkeys(rows: &[LauncherHotkeyRow]) {
         // are non-negative in practice (`as u32` preserves the bits).
         let _ = key.set_value(format!("Hotkey{n}key"), &(*vk as u32));
         let _ = key.set_value(format!("Hotkey{n}modifier"), &(*mods as u32));
-        let _ = key.set_value(format!("Hotkey{n}path"), path);
+        // `SetValue(name, string)` infers REG_SZ; write the raw wide
+        // units so unpaired surrogates in the name survive verbatim.
+        let raw = winreg::RegValue {
+            bytes: crate::single_instance::reg_sz_bytes_from_wide_units(
+                std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()),
+            ),
+            vtype: winreg::enums::REG_SZ,
+        };
+        let _ = key.set_raw_value(format!("Hotkey{n}path"), &raw);
         let _ = key.set_value(format!("Hotkey{n}enabled"), &(*enabled as u32));
     }
 }

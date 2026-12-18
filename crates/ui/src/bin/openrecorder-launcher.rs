@@ -205,7 +205,7 @@ impl LauncherState {
                 let e = row_entry(&entries, ghosts, id).cloned().unwrap_or_default();
                 LauncherRow {
                     hotkey: e.hotkey_display().into(),
-                    macro_path: e.path.as_str().into(),
+                    macro_path: e.path_display().into(),
                     enabled: e.enabled,
                     selected: self.selection.contains(&id),
                     playing: playing == Some(id),
@@ -1726,18 +1726,27 @@ fn sorted_row_order(
         let present: std::collections::BTreeSet<usize> = order.iter().copied().collect();
         order.extend((0..entries.len()).filter(|i| !hidden.contains(i) && !present.contains(i)));
     }
-    let keys: Vec<String> = order
+    // Display text is the sort key (ListViewSorter compares
+    // SubItems text); the path's encoded bytes ride along as a
+    // tie-break so two names differing only in non-UTF-8 bytes —
+    // identical lossy display — order deterministically instead of
+    // by prior view position.
+    let keys: Vec<(String, Vec<u8>)> = order
         .iter()
         .map(|&id| {
             let e = row_entry(entries, ghosts, id);
             match (col, e) {
-                (1, Some(e)) => e.path.to_lowercase(),
-                (_, Some(e)) => e.hotkey_display().to_lowercase(),
-                _ => String::new(),
+                (1, Some(e)) => (
+                    e.path_display().to_lowercase(),
+                    e.path.as_os_str().as_encoded_bytes().to_vec(),
+                ),
+                (_, Some(e)) => (e.hotkey_display().to_lowercase(), Vec::new()),
+                _ => (String::new(), Vec::new()),
             }
         })
         .collect();
-    let mut indexed: Vec<(usize, &String)> = order.iter().copied().zip(keys.iter()).collect();
+    let mut indexed: Vec<(usize, &(String, Vec<u8>))> =
+        order.iter().copied().zip(keys.iter()).collect();
     indexed.sort_by(|(_, a), (_, b)| {
         let ord = a.cmp(b);
         if ascending {
@@ -2232,7 +2241,7 @@ fn handle_launcher_file_drop(
         notice("Close the open dialog before dropping macro files onto the launcher.".to_string());
         return;
     }
-    let existing: Vec<String> = state
+    let existing: Vec<std::path::PathBuf> = state
         .borrow()
         .runtime
         .entries()
@@ -2244,9 +2253,10 @@ fn handle_launcher_file_drop(
         let mut st = state.borrow_mut();
         let mut added = Vec::new();
         for path in &plan.add {
-            // `plan_launcher_drop` already rejected non-UTF-8 names.
+            // Verbatim, non-UTF-8 names included: the entry store
+            // is `PathBuf`-typed and replays the file dropped.
             let entry = HotkeyEntry {
-                path: path.to_str().unwrap_or_default().to_string(),
+                path: path.clone(),
                 ..HotkeyEntry::default()
             };
             added.push(st.runtime.add_entry(entry));
@@ -2581,6 +2591,15 @@ fn open_edit_dialog(
             .unwrap_or_default()
     };
     launcher_dialogs::HotkeyDraft::load_entry(&entry, &form);
+    // The verbatim path behind the (possibly lossy) field text: the
+    // entry's own non-UTF-8 path until Browse replaces it with the
+    // picked file. The draft honours it only while the field still
+    // shows its lossy spelling, so a hotkey-only edit of a non-UTF-8
+    // entry — or a non-UTF-8 pick — commits the file actually named
+    // instead of the U+FFFD display text.
+    let verbatim_path = Rc::new(RefCell::new(
+        entry.path.to_str().is_none().then(|| entry.path.clone()),
+    ));
 
     // `MacroHotkey.OpenForEditing`: `UnregisterAllHotkeys()` before
     // `ShowDialog`, `RegisterAllHotkeys()` after — hotkeys must not fire
@@ -2593,7 +2612,15 @@ fn open_edit_dialog(
     // stays usable.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         state.borrow().runtime.unregister_all();
-        edit_dialog_modal(state, &form, index, is_new, ghost_slot, &window_weak)
+        edit_dialog_modal(
+            state,
+            &form,
+            index,
+            is_new,
+            ghost_slot,
+            &window_weak,
+            &verbatim_path,
+        )
     }));
     if let Err(payload) = result {
         recover_edit_dialog_open_failure(state, index, is_new, &window_weak);
@@ -2629,11 +2656,13 @@ fn edit_dialog_modal(
     is_new: bool,
     ghost_slot: Option<usize>,
     window_weak: &slint::Weak<LauncherWindow>,
+    verbatim_path: &Rc<RefCell<Option<std::path::PathBuf>>>,
 ) {
     {
         let weak = form.as_weak();
         let state = Rc::clone(state);
         let window_weak = window_weak.clone();
+        let verbatim_path = Rc::clone(verbatim_path);
         form.on_ok(move || {
             guard_ui_action(|| {
                 let Some(form) = weak.upgrade() else { return };
@@ -2645,7 +2674,8 @@ fn edit_dialog_modal(
                 // recovery below unlatches, re-arms and hides before
                 // the outer guard surfaces the ExceptionForm.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let draft = launcher_dialogs::HotkeyDraft::from_form(&form);
+                    let mut draft = launcher_dialogs::HotkeyDraft::from_form(&form);
+                    draft.verbatim_path = verbatim_path.borrow().clone();
                     // Ghost row: `commit_edit` writes the store — a ghost
                     // has no store slot, so commit onto the snapshot like
                     // C#'s `EditedMacroHotkey` field writes + `FormatListItem`.
@@ -2822,29 +2852,34 @@ fn edit_dialog_modal(
     }
     {
         let weak = form.as_weak();
+        let verbatim_path = Rc::clone(verbatim_path);
         form.on_browse(move || {
             guard_ui_action(|| {
                 // `btnBrowse_Click`: InitialDirectory =
                 // GetDirectoryName(tbPath.Text), filter "Macro files|*.mcr".
+                // When the field still shows a verbatim path's lossy
+                // spelling, seed from that path's real directory.
                 let Some(form) = weak.upgrade() else { return };
-                let dir = launcher_dialogs::browse_initial_dir(form.get_path_text().as_ref());
+                let text = form.get_path_text();
+                let dir = verbatim_path
+                    .borrow()
+                    .as_ref()
+                    .filter(|v| text.as_str() == v.to_string_lossy())
+                    .and_then(|v| v.parent().map(std::path::Path::to_path_buf))
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .or_else(|| launcher_dialogs::browse_initial_dir(text.as_ref()));
                 if let Some(path) = openrecorder_ui::dialog_shell::pick_file_dialog(
                     &[("Macro files", &["mcr"])],
                     dir.as_deref(),
                     Some(launcher_dialogs::MACRO_FILE_DEFAULT_EXT),
                     "Open",
                 ) {
-                    // `path_text` feeds `File.OpenText` on OK — a
-                    // non-UTF-8 name would mangle to U+FFFD and fail to
-                    // open anyway; keep the field unchanged instead of
-                    // writing a path that can't resolve (String-typed
-                    // residual, internal notes BD44) — but say so,
-                    // instead of the pick silently doing nothing.
-                    if let Some(s) = path.to_str() {
-                        form.set_path_text(s.into());
-                    } else {
-                        openrecorder_ui::dialog_shell::report_non_utf8_picked_path(&path);
-                    }
+                    // The field shows the lossy spelling; the picked
+                    // file itself rides verbatim into the draft, so
+                    // OK stores (and replay opens) the file actually
+                    // picked, non-UTF-8 name included.
+                    form.set_path_text(path.to_string_lossy().into_owned().into());
+                    *verbatim_path.borrow_mut() = Some(path);
                 }
             });
         });
@@ -3164,7 +3199,7 @@ mod tests {
         HotkeyEntry {
             vk,
             modifier: 0,
-            path: path.to_string(),
+            path: path.into(),
             enabled: true,
             registered: false,
         }
@@ -3337,7 +3372,7 @@ mod tests {
         // The ghost snapshot resolves display fields like a live row.
         let entries: Vec<HotkeyEntry> = vec![entry(0x59, "b.mcr")];
         let e = row_entry(&entries, &ghosts, view_order[0]).unwrap();
-        assert_eq!(e.path, "ghost.mcr");
+        assert_eq!(e.path, std::path::Path::new("ghost.mcr"));
         assert_eq!(e.vk, 0x58);
     }
 

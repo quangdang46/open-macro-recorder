@@ -1676,10 +1676,10 @@ impl Inner {
         {
             let store = self.store_lock();
             for e in store.entries.iter().filter(|e| e.enabled && e.vk != 0) {
-                let path = if e.path.is_empty() {
+                let path = if e.path.as_os_str().is_empty() {
                     "(no macro file)".to_string()
                 } else {
-                    e.path.clone()
+                    e.path_display()
                 };
                 // Group by canonical VK: alias spellings of one
                 // key are one effective chord (see `chord_held`).
@@ -2370,11 +2370,13 @@ impl Inner {
     /// file strictly ([`mcr::parse_commands`], first bad line aborts like
     /// the specified throw), then `add` each command so PLAY MACRO inlining and
     /// the LABEL map behave exactly like the collection ctor.
-    fn load_collection(&self, path: &str) -> Result<MacroCommandsCollection, String> {
-        let text =
-            mcr::read_text_csharp(path).map_err(|e| format!("cannot read macro '{path}': {e}"))?;
-        let commands =
-            mcr::parse_commands(&text).map_err(|e| format!("cannot parse macro '{path}': {e}"))?;
+    fn load_collection(&self, path: &std::path::Path) -> Result<MacroCommandsCollection, String> {
+        // Verbatim path: a non-UTF-8 macro name replays the file
+        // actually named; only the error text is lossy.
+        let text = mcr::read_text_csharp_path(path)
+            .map_err(|e| format!("cannot read macro '{}': {e}", path.display()))?;
+        let commands = mcr::parse_commands(&text)
+            .map_err(|e| format!("cannot parse macro '{}': {e}", path.display()))?;
         let mut collection = MacroCommandsCollection::new();
         // PLAY MACRO children parse strict-all-or-nothing like the specified
         // `ReadCommandsFromFile` throw — a bad child line drops the whole
@@ -2479,7 +2481,7 @@ mod tests {
         HotkeyEntry {
             vk,
             modifier,
-            path: path.to_string(),
+            path: path.into(),
             enabled,
             registered: false,
         }
