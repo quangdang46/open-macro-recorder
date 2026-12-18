@@ -1297,6 +1297,11 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         window.set_hidden(true);
         let _ = window.hide();
     }
+    // Backend warnings raised at host creation (the Linux session
+    // diagnostic) must not pop a dialog while the launcher starts
+    // hidden in the tray: they stay queued until the window has
+    // been presented once (see `drain_ui_requests_presented`).
+    let window_presented_initial = !minimized || !have_tray;
 
     // ---- tick: tray events + runtime commands + playing diff ------------------
     // OS file drag-and-drop onto the launcher (`file_drop`): dropping
@@ -1317,6 +1322,11 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         // cadence for a transient startup tray failure (see
         // `tray_creation_retry_due`).
         let mut tray_retry_ticks = 0u32;
+        // One-shot latch: has the launcher window been presented
+        // (shown, not tray-hidden/minimized, no modal dialog
+        // covering the restore) at least once? Gates the backend
+        // warning dialog drain below.
+        let mut window_presented = window_presented_initial;
         let last_caption_theme = std::cell::Cell::new(strips::chrome_theme());
         let tick = slint::Timer::default();
         tick.start(slint::TimerMode::Repeated, TICK, move || {
@@ -1466,6 +1476,24 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     state.borrow_mut().refresh_rows(&win);
                 }
 
+                // First presentation (initial show, tray/ShowMe
+                // restore earlier in this same tick, or taskbar
+                // un-minimize) releases any backend warnings queued
+                // while start-minimized to the tray — they surface
+                // in this tick's drain, once, instead of floating
+                // over a window the user had never seen. A restore
+                // landing while a modal dialog is up does not count:
+                // `show_window` skips the actual show then, and the
+                // warning must not stack over that dialog.
+                if !window_presented
+                    && !win.get_hidden()
+                    && !state.borrow().dialog_open
+                    && !win.window().is_minimized()
+                    && !strips::native_window_minimized(win.window())
+                {
+                    window_presented = true;
+                }
+
                 // PlaybackForm strip: drain engine events into
                 // `PlaybackStripState`, then show/hide + push on change —
                 // same 50 ms marshalling point as `main.rs`.
@@ -1503,7 +1531,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     // `IPlaybackHost` UI requests (MESSAGE BOX / IF MESSAGE /
                     // prompts) — service with real dialogs, same as the
                     // recorder's `service_ui_request` but without ShellCtx.
-                    for req in st.runtime.drain_ui_requests() {
+                    for req in st.runtime.drain_ui_requests_presented(window_presented) {
                         // WAIT FOR USER strip transition — the launcher
                         // owns its PlaybackStripState here (the recorder
                         // applies it inside its host callback instead).

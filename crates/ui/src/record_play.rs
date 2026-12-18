@@ -2866,12 +2866,30 @@ impl RecorderApp {
     /// Slint timer). `RunOnUiThread` actions should be executed; the
     /// dialog requests answered via their `reply` sender.
     pub fn take_ui_requests(&self) -> Vec<UiRequest> {
+        self.take_ui_requests_presented(true)
+    }
+
+    /// [`Self::take_ui_requests`] for a shell whose window may not
+    /// have been presented yet (launched minimized, or still behind
+    /// a startup gate). While `window_presented` is false, backend
+    /// warnings stay queued in the host instead of popping a
+    /// floating dialog before the user has seen the window: the
+    /// stderr line was already logged when the warning was raised,
+    /// and the first drain after presentation surfaces each warning
+    /// exactly once (the seen-set below is only touched on that
+    /// drain). Playback UI requests and the live-recording portal
+    /// error still drain — those belong to a run the user started.
+    pub fn take_ui_requests_presented(&self, window_presented: bool) -> Vec<UiRequest> {
         // Surface one-time backend degradation warnings (Wayland
         // portal consent denial / session loss / hotkey bind
         // failure): stderr-only left GUI users with silently
         // no-op input/capture/hotkeys. Dialog + status, once per
         // distinct warning.
-        let mut warnings = self.inner.host.take_backend_warnings();
+        let mut warnings = if window_presented {
+            self.inner.host.take_backend_warnings()
+        } else {
+            Vec::new()
+        };
         if self.inner.is_recording() {
             let tap_error = lock(&self.inner.input_tap)
                 .as_ref()
@@ -4484,6 +4502,48 @@ mod tests {
                 .iter()
                 .any(|r| matches!(r, UiRequest::ShowMessageTitled { .. })),
             "warning dialog repeated on next tick"
+        );
+    }
+
+    #[test]
+    fn backend_warning_defers_until_window_presented() {
+        // Launched minimized (or still behind a startup gate): the
+        // session diagnostic raised at host creation must not pop
+        // a dialog before the main window is seen, must not be
+        // consumed while deferring, and must surface exactly once
+        // (dialog + status) on the first presented drain.
+        let (app, host) = test_app();
+        let _ = app.take_ui_requests_presented(false);
+        host.push_backend_warning("Wayland-native session: hotkeys are no-ops");
+
+        let requests = app.take_ui_requests_presented(false);
+        assert!(
+            !requests
+                .iter()
+                .any(|r| matches!(r, UiRequest::ShowMessageTitled { .. })),
+            "warning dialog queued before first presentation"
+        );
+        assert!(app.take_ui_requests_presented(false).is_empty());
+
+        let requests = app.take_ui_requests_presented(true);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| matches!(
+                    r,
+                    UiRequest::ShowMessageTitled { text, title }
+                        if text.contains("Wayland-native session") && title == "Warning"
+                ))
+                .count(),
+            1,
+            "deferred warning must surface exactly once on presentation"
+        );
+        assert!(app.status_text().contains("Wayland-native session"));
+        assert!(
+            !app.take_ui_requests_presented(true)
+                .iter()
+                .any(|r| matches!(r, UiRequest::ShowMessageTitled { .. })),
+            "warning dialog repeated after presentation"
         );
     }
 
