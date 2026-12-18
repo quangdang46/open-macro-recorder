@@ -6,6 +6,32 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-18 (targeted tests green
+  on the merged head: app openrecorder-run bin 6/0, ui
+  text_field_context_menu 3/0 under Xvfb, engine block_regrab
+  1/0): the runner now opens its
+  positional macro path verbatim via `args_os` instead of the lossy
+  argv conversion, so a non-UTF-8 path (legal on Unix) no longer
+  has U+FFFD baked into its name — previously it read a different
+  file than named, and played a same-mangled-name macro with exit
+  0 when one existed; and the text-field context menu now closes
+  on Tab/Shift+Tab and on focus loss like the combo dropdown and
+  calendar popup, instead of hanging open and clickable over the
+  next control while Escape cancelled the whole dialog. And two
+  silent holes in Linux block-input hotplug re-grab now warn once
+  through the GUI queue: an XI device query failure during
+  re-grab (new device stayed unblocked while playback believed it
+  blocked) and a failed hierarchy-event subscription (re-grab
+  never ran). Two further slices re-audited the warn-once
+  residuals below (unsupported regex in CLOSE/SWITCH/MOVE WINDOW
+  and IF PROCESS EXISTS; macOS send_key and the Linux session
+  diagnostic) and closed them as stale — already fixed and
+  recorded in the 2026-12-18 entry further down (engine warn
+  tests 21/0+1 ignored at the base). Residuals: `--play` and the
+  GUI open path still take lossy argv paths, a block-input grab
+  thread dying on X connection loss mid-playback stays silent,
+  only the first warning per key gets a GUI dialog, and
+  real-desktop GUI behaviour remains DOC-20.
 - Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: engine increment/repeat clipboard 10/0, ui
   schedule_calendar tab-away + dropdown-click 1/0 each under Xvfb):
@@ -25,8 +51,7 @@ verified on the target platform.
   combo defocus-close, instead of leaving Esc dead and Enter
   activating whatever control took focus. Residuals: IF CLIPBOARD
   GreaterThan on non-numeric stays silent-false by design (guard
-  pattern), the text-field context menu does not auto-close on
-  Tab-away (Esc still cancels the dialog), only the first warning
+  pattern), only the first warning
   per key gets a GUI dialog, and real-desktop GUI behaviour
   remains DOC-20.
 - Two more audit slices merged 2026-12-18 (targeted tests green on
