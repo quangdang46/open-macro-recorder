@@ -4898,7 +4898,28 @@ impl PlatformHost for LinuxHost {
         self.inner.open_url_checked(url)
     }
     fn open_file(&self, path: &str, arguments: &str, run_as_admin: bool) {
-        self.inner.open_file(path, arguments, run_as_admin);
+        // Playback swallows launch failure (specified
+        // `try { } catch { }`), but the failure must not pass
+        // silently while the macro carries on against a window
+        // that never opened. The inner headless arm only logs to
+        // stderr — invisible in the GUI app — so report here
+        // instead: log every failure, queue the first for the
+        // GUI, like the Windows/macOS arms.
+        if let Err(e) = self.inner.open_file_checked(path, arguments, run_as_admin) {
+            let msg = format!("could not open {path}: {e}");
+            let key = "open-file-failed";
+            let already_warned = self
+                .warned_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(key);
+            if already_warned {
+                crate::err_line!("openrecorder: warning: {msg}");
+            } else {
+                // Logs to stderr and queues for the GUI, once.
+                self.warn_backend(key, msg);
+            }
+        }
     }
     fn open_file_checked(
         &self,
