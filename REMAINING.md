@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: ui edit_flow + save_pick/compile_dialog 149/0,
+  app compile 21/0 + compile_run 2/0): direct delete/cut now
+  selects the neighbouring row at the first removal position
+  (clamped to the new last row, anchor/current follow, empty only
+  when the list is empty), matching removal-only undo/redo and
+  paste instead of leaving an empty selection; and the typed-path
+  save picker (compile-to-EXE, Save As, COPY FILE browse on
+  Linux without a portal) now reprompts for directory-like picks
+  (trailing separator, `/.`/`/..`, no file name, existing
+  directory) instead of appending the default extension to the
+  raw string and silently writing a hidden `~/.exe` while
+  reporting success. Residuals: the reprompt is silent like the
+  native dialog's overwrite-No loop, a non-existent parent path
+  still reaches the clear cannot-write error, duplicate CLI `-o`
+  stays last-wins, and real-desktop GUI click-through remains
+  DOC-20.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: ui edit_flow 145/0 + command_list 19/0, engine
   flow 29/0 + flow_edges 41/0): undoing a row move now restores
   the swapped neighbour's original stored indent as well as the
