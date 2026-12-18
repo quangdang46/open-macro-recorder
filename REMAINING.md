@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: ui edit_flow 145/0 + command_list 19/0, engine
+  flow 29/0 + flow_edges 41/0): undoing a row move now restores
+  the swapped neighbour's original stored indent as well as the
+  moved rows' (redo re-applies the post-move indents), and
+  removal-only undo/redo (undo add/insert, redo delete, empty-side
+  replace) now selects the neighbouring row at the removal point
+  instead of leaving an empty selection; and EXIT LOOP with no
+  active loop but a stray END REPEAT ahead now reports the error
+  directly instead of panicking into the playback catch handler
+  (same user-visible message, no panic output on stderr), with
+  new pin tests for stray ELSE/ENDIF, IF/REPEAT crossing and
+  EXIT LOOP inside an unterminated REPEAT. Residuals: direct
+  delete/cut still leaves the selection empty, malformed-structure
+  silent semantics (missing GOTO label no-op, stray ELSE/EXIT LOOP
+  truncation, REPEAT 0 running once) stay pinned as deliberate,
+  and real-desktop GUI click-through remains DOC-20.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: ui edit_flow + command_list 158/0, engine
   dotnet_date_format 9/0 + type_date_env 6/0): editor row
   move (Ctrl+Up/Down, menu) and drag-reorder now mark the document
