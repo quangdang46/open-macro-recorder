@@ -2253,24 +2253,60 @@ fn pick_save_file() -> Option<PathBuf> {
 }
 
 fn pick_browse_file(target: BrowseTarget) -> Option<String> {
-    // The picked path lands in a `String` command field that is
-    // written back into the `.mcr` verbatim — a non-UTF-8 name would
-    // bake U+FFFD into the file (our model is UTF-8 `String`
-    // end-to-end, documented residual BD44), so `pick_utf8_path`
-    // rejects it loudly and re-shows the picker.
-    pick_utf8_path(
-        || match target {
-            // `btnBrowseTo` on COPY FILE is a SaveFileDialog in C# —
-            // `OverwritePrompt` applies here too (no DefaultExt).
-            BrowseTarget::CopyFileTo => pick_save_path(
+    pick_browse_file_with(
+        target,
+        || pick_file_dialog(&[], None, None, "Open"),
+        // `btnBrowseTo` on COPY FILE is a SaveFileDialog in C# —
+        // `OverwritePrompt` applies here too (no DefaultExt).
+        || {
+            pick_save_path(
                 || save_file_dialog(&[], None, None, "Save As"),
                 None,
                 confirm_save_overwrite,
-            ),
-            _ => pick_file_dialog(&[], None, None, "Open"),
+            )
         },
         report_non_utf8_picked_path,
     )
+}
+
+/// [`pick_browse_file`] with injectable pickers, so the per-target
+/// routing through the non-UTF-8 guard is testable without a native
+/// dialog. The picked path lands in a `String` command field that is
+/// written back into the `.mcr` verbatim — a non-UTF-8 name would
+/// bake U+FFFD into the file (our model is UTF-8 `String`
+/// end-to-end, documented residual BD44), so every target, the
+/// save-dialog `CopyFileTo` included, goes through `pick_utf8_path`:
+/// reject loudly and re-show the picker, never fill the field with a
+/// lossy spelling. `None` (cancel, including cancel after a
+/// rejection) leaves the field untouched at the call site.
+fn pick_browse_file_with(
+    target: BrowseTarget,
+    mut open_pick: impl FnMut() -> Option<PathBuf>,
+    mut save_pick: impl FnMut() -> Option<PathBuf>,
+    report: impl FnMut(&Path),
+) -> Option<String> {
+    pick_utf8_path(
+        || match target {
+            BrowseTarget::CopyFileTo => save_pick(),
+            _ => open_pick(),
+        },
+        report,
+    )
+}
+
+/// PLAY MACRO browse: same `String`-field guard as
+/// [`pick_browse_file`] — a non-UTF-8 pick is reported and the
+/// picker re-shown instead of silently leaving the field unchanged
+/// or baking a U+FFFD namesake into the `.mcr`.
+fn pick_play_macro_file() -> Option<String> {
+    pick_play_macro_file_with(pick_open_file, report_non_utf8_picked_path)
+}
+
+fn pick_play_macro_file_with(
+    pick: impl FnMut() -> Option<PathBuf>,
+    report: impl FnMut(&Path),
+) -> Option<String> {
+    pick_utf8_path(pick, report)
 }
 
 // ===========================================================================
@@ -2969,12 +3005,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
             edit14!(|cb| { dialogs_edit4::open_edit_message_box(cmd.clone(), hooks1.clone(), cb) })
         }
         DialogKind::EditPlayMacro => {
-            // Same non-UTF-8 guard as `pick_browse_file` — the result is
-            // stored in a `String` command field written back to `.mcr`,
-            // so a non-UTF-8 pick is reported and the picker re-shown
-            // instead of silently leaving the field unchanged.
-            let browse: Rc<dyn Fn() -> Option<String>> =
-                Rc::new(|| pick_utf8_path(pick_open_file, report_non_utf8_picked_path));
+            let browse: Rc<dyn Fn() -> Option<String>> = Rc::new(pick_play_macro_file);
             edit14!(|cb| {
                 dialogs_edit4::open_edit_play_macro(
                     cmd.clone(),
@@ -7034,6 +7065,82 @@ mod tests {
             |_| reports.set(reports.get() + 1),
         );
         assert_eq!(picked, None);
+        assert_eq!(reports.get(), 1);
+    }
+
+    /// Edit-dialog browse audit: every browse button whose result
+    /// lands in a `String` command field (OPEN FILE, COPY FILE
+    /// from/to, DELETE FILE, IF FILE EXISTS, PLAY MACRO) must route
+    /// through the non-UTF-8 guard — reject with a report and
+    /// re-pick, never hand the field a U+FFFD-lossy spelling that
+    /// would be stored in the `.mcr` and later run against a
+    /// different file. `CopyFileTo` is the save-dialog target; the
+    /// rest are open-dialog targets. Cancelling the re-shown picker
+    /// yields `None`, which the call sites treat as "leave the
+    /// field untouched".
+    #[cfg(unix)]
+    #[test]
+    fn edit_browse_targets_reject_non_utf8_and_repick() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = || PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/bad-\xff.bin".to_vec()));
+        for target in [
+            BrowseTarget::FileOpenPath,
+            BrowseTarget::CopyFileFrom,
+            BrowseTarget::CopyFileTo,
+            BrowseTarget::DelFilePath,
+            BrowseTarget::IfFileExistsPath,
+        ] {
+            let mut open_picks =
+                vec![Some(bad()), Some(PathBuf::from("/tmp/good.bin"))].into_iter();
+            let mut save_picks =
+                vec![Some(bad()), Some(PathBuf::from("/tmp/good.bin"))].into_iter();
+            let open_calls = Cell::new(0);
+            let save_calls = Cell::new(0);
+            let reports = Cell::new(0);
+            let picked = pick_browse_file_with(
+                target,
+                || {
+                    open_calls.set(open_calls.get() + 1);
+                    open_picks.next().flatten()
+                },
+                || {
+                    save_calls.set(save_calls.get() + 1);
+                    save_picks.next().flatten()
+                },
+                |_| reports.set(reports.get() + 1),
+            );
+            assert_eq!(picked.as_deref(), Some("/tmp/good.bin"), "{target:?}");
+            assert_eq!(reports.get(), 1, "{target:?}");
+            let (want_open, want_save) = if target == BrowseTarget::CopyFileTo {
+                (0, 2)
+            } else {
+                (2, 0)
+            };
+            assert_eq!(open_calls.get(), want_open, "{target:?}");
+            assert_eq!(save_calls.get(), want_save, "{target:?}");
+
+            // Reject, then cancel the re-shown picker: plain cancel.
+            let mut open_picks = vec![Some(bad()), None].into_iter();
+            let mut save_picks = vec![Some(bad()), None].into_iter();
+            let reports = Cell::new(0);
+            let picked = pick_browse_file_with(
+                target,
+                || open_picks.next().flatten(),
+                || save_picks.next().flatten(),
+                |_| reports.set(reports.get() + 1),
+            );
+            assert_eq!(picked, None, "{target:?}");
+            assert_eq!(reports.get(), 1, "{target:?}");
+        }
+
+        // PLAY MACRO browse shares the guard.
+        let mut picks = vec![Some(bad()), Some(PathBuf::from("/tmp/good.mcr"))].into_iter();
+        let reports = Cell::new(0);
+        let picked = pick_play_macro_file_with(
+            || picks.next().flatten(),
+            |_| reports.set(reports.get() + 1),
+        );
+        assert_eq!(picked.as_deref(), Some("/tmp/good.mcr"));
         assert_eq!(reports.get(), 1);
     }
 
