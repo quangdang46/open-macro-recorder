@@ -486,6 +486,19 @@ pub trait PlatformHost: Send + Sync {
     fn take_backend_warnings(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Queue a one-time backend degradation warning for the GUI
+    /// (drained by [`take_backend_warnings`](Self::take_backend_warnings)),
+    /// deduplicated by `key` for the host's lifetime, and log it to
+    /// stderr. Engine code that discovers a host capability is
+    /// missing mid-playback (e.g. input blocking refused) reports
+    /// through here instead of discarding the failure: stderr alone
+    /// is invisible to GUI users, who would otherwise believe the
+    /// feature worked. The default only logs — headless hosts,
+    /// whose user is at a terminal; the GUI backends override to
+    /// also queue for the dialog/status surface.
+    fn queue_backend_warning(&self, _key: &'static str, msg: String) {
+        crate::err_line!("openrecorder: warning: {msg}");
+    }
 }
 
 /// Port of `IPlaybackHost`: callbacks the playback engine
