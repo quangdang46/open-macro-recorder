@@ -19,39 +19,47 @@ use crate::primitives::{key_name_by_vk, CoordinatesMode, KeyboardEventType, Mous
 // ---------- .NET date format -> chrono ----------
 
 /// Port of `DateTime.Now.ToString(format)` for the .NET custom date/time
-/// format subset: letter runs are specifiers (`yyyy`, `MM`, `dd`, `hh`,
-/// `mm`, `ss`, `tt`, `ddd`, `MMMM`, `fff`, `zzz`, `K`), `"..."`/`'...'`
-/// are quoted literals, `%x` forces the single-character specifier `x`
-/// and `\x` is the literal character `x`; everything else is literal.
+/// format subset: runs of the reserved letters (`d f F g h H K m M s t y
+/// z`) are specifiers (`yyyy`, `MM`, `dd`, `hh`, `mm`, `ss`, `tt`, `ddd`,
+/// `MMMM`, `fff`, `zzz`, `K`), `"..."`/`'...'` are quoted literals, `%x`
+/// forces the single-character specifier `x` and `\x` is the literal
+/// character `x`; every other character (including non-reserved
+/// letters such as the `T`/`Z` of an ISO pattern) is copied literally.
 fn format_local_now(format: &str) -> String {
     let now = chrono::Local::now();
     // .NET checks for a standard (single-character) format specifier —
     // and the empty string, which is the "G" general date/time pattern —
     // BEFORE custom specifier parsing. Single 'd' is therefore the short
-    // date "M/d/yyyy", not the day-of-month custom specifier.
+    // date "M/d/yyyy", not the day-of-month custom specifier, and any
+    // other single character ("H", "-", " ") is a FormatException.
+    // Length is measured in UTF-16 code units, so a single astral
+    // character is a two-unit custom format (a literal).
     let standard_char = if format.is_empty() {
         Some('G')
+    } else if format.encode_utf16().count() == 1 {
+        format.chars().next()
     } else {
-        let mut chars = format.chars();
-        match (chars.next(), chars.next()) {
-            (Some(c), None) => Some(c),
-            _ => None,
-        }
+        None
     };
     if let Some(c) = standard_char {
         if let Some(out) = dotnet_standard_format(c, &now) {
             return out;
         }
-        // Not a standard specifier — fall through to custom parsing
-        // (e.g. single 'H'/'h'/'k'/'K'/'z' are still valid custom
-        // specifiers; anything else is a FormatException there).
+        dotnet_format_exception();
     }
-    let mut out = now.format(&dotnet_to_chrono_format(format)).to_string();
-    // Specifiers chrono cannot express ('t' single-char, 'z'/'zz' offsets,
-    // 'MMMMM'/'ddddd' first-letters) are emitted as private-use sentinels
-    // and expanded here against `now`.
-    if out.contains('\u{E000}') {
-        out = expand_format_sentinels(&out, &now);
+    // Specifiers chrono cannot express ('t' single-char, 'z'/'zz'
+    // offsets, 'K', fraction digits, year widths) are emitted as
+    // private-use sentinels and expanded against `now`. Pick a
+    // sentinel character absent from the format so a literal
+    // private-use character in the format cannot be mistaken for one.
+    let sentinel_char = ('\u{E000}'..='\u{F8FF}')
+        .find(|c| !format.contains(*c))
+        .unwrap_or('\u{E000}');
+    let mut out = now
+        .format(&dotnet_to_chrono_format(format, sentinel_char))
+        .to_string();
+    if out.contains(sentinel_char) {
+        out = expand_format_sentinels(&out, &now, sentinel_char);
     }
     out
 }
@@ -162,12 +170,17 @@ where
     Some(out)
 }
 
-/// Sentinel token wrapping: `\u{E000}<kind>\u{E000}`.
-fn sentinel(kind: &str) -> String {
-    format!("\u{E000}{kind}\u{E000}")
+/// Sentinel token wrapping: `<sentinel><kind><sentinel>`, where the
+/// sentinel character is a private-use char absent from the format.
+fn sentinel(kind: &str, sentinel_char: char) -> String {
+    format!("{sentinel_char}{kind}{sentinel_char}")
 }
 
-fn expand_format_sentinels(out: &str, now: &chrono::DateTime<chrono::Local>) -> String {
+fn expand_format_sentinels(
+    out: &str,
+    now: &chrono::DateTime<chrono::Local>,
+    sentinel_char: char,
+) -> String {
     let mut s = out.to_string();
     for (kind, value) in [
         ("t1", {
@@ -175,33 +188,16 @@ fn expand_format_sentinels(out: &str, now: &chrono::DateTime<chrono::Local>) -> 
             p.chars().next().unwrap_or('A').to_string()
         }),
         (
-            "M5",
-            now.format("%B")
-                .to_string()
-                .chars()
-                .next()
-                .unwrap_or('J')
-                .to_string(),
+            "z1",
+            dotnet_offset_hours(now.offset().local_minus_utc(), false),
         ),
         (
-            "D5",
-            now.format("%A")
-                .to_string()
-                .chars()
-                .next()
-                .unwrap_or('M')
-                .to_string(),
+            "z2",
+            dotnet_offset_hours(now.offset().local_minus_utc(), true),
         ),
-        ("z1", dotnet_offset(now, false)),
-        ("z2", dotnet_offset(now, true)),
-        // 'K' = "Z" for a zero offset, else ±hh:mm.
-        ("K1", {
-            if now.offset().local_minus_utc() == 0 {
-                "Z".to_string()
-            } else {
-                now.format("%:z").to_string()
-            }
-        }),
+        // 'K' on a local value is always the signed ±hh:mm offset —
+        // "+00:00" at a zero offset, never "Z" (that is UTC kind only).
+        ("K1", now.format("%:z").to_string()),
         // 'f'..'fffffff' = n fractional digits, no decimal point.
         ("f1", frac_digits(now, 1)),
         ("f2", frac_digits(now, 2)),
@@ -211,26 +207,33 @@ fn expand_format_sentinels(out: &str, now: &chrono::DateTime<chrono::Local>) -> 
         ("f6", frac_digits(now, 6)),
         ("f7", frac_digits(now, 7)),
     ] {
-        s = s.replace(&sentinel(kind), &value);
+        s = s.replace(&sentinel(kind, sentinel_char), &value);
     }
     // 'F'..'FFFFFFF' = up to n most-significant fraction digits with
     // trailing zeros dropped (empty when the fraction is zero) — same
-    // sentinel wrap, expanded after the fixed table.
+    // sentinel wrap, expanded after the fixed table. When nothing is
+    // emitted, a '.' immediately before the specifier is removed too
+    // ("ss.FFF" at a zero fraction types no decimal point).
     for n in 1..=7 {
         let tag = format!("F{n}");
-        let token = sentinel(&tag);
+        let token = sentinel(&tag, sentinel_char);
         while let Some(pos) = s.find(&token) {
             let value = frac_most_significant(now, n as u32);
-            s.replace_range(pos..pos + token.len(), &value);
+            if value.is_empty() && s[..pos].ends_with('.') {
+                s.replace_range(pos - 1..pos + token.len(), &value);
+            } else {
+                s.replace_range(pos..pos + token.len(), &value);
+            }
         }
     }
     // 'y' = unpadded two-digit year; 'yyy'+ = full year zero-padded
     // to at least the run length. Run lengths are unbounded in .NET,
     // so scan for the sentinel shape instead of a fixed table.
     use chrono::Datelike;
-    while let Some(start) = s.find("\u{E000}Y") {
-        let rest = &s[start + "\u{E000}Y".len()..];
-        let Some(end_rel) = rest.find('\u{E000}') else {
+    let year_marker = format!("{sentinel_char}Y");
+    while let Some(start) = s.find(&year_marker) {
+        let rest = &s[start + year_marker.len()..];
+        let Some(end_rel) = rest.find(sentinel_char) else {
             break;
         };
         let Ok(n) = rest[..end_rel].parse::<usize>() else {
@@ -241,7 +244,7 @@ fn expand_format_sentinels(out: &str, now: &chrono::DateTime<chrono::Local>) -> 
         } else {
             format!("{:0width$}", now.year(), width = n)
         };
-        let token_len = "\u{E000}Y".len() + end_rel + '\u{E000}'.len_utf8();
+        let token_len = year_marker.len() + end_rel + sentinel_char.len_utf8();
         s.replace_range(start..start + token_len, &value);
     }
     s
@@ -262,26 +265,20 @@ fn frac_digits(now: &chrono::DateTime<chrono::Local>, n: u32) -> String {
     format!("{digits:0width$}", width = n as usize)
 }
 
-/// .NET `z`/`zz`: sign + offset hours (unpadded / zero-padded), with
-/// `:mm` appended when the offset has a minute component.
-fn dotnet_offset(now: &chrono::DateTime<chrono::Local>, pad_hour: bool) -> String {
-    let secs = now.offset().local_minus_utc();
+/// .NET `z`/`zz`: sign + offset hours only (unpadded / zero-padded).
+/// The minute component of a half-hour offset is dropped; only
+/// `zzz`+ shows hh:mm.
+fn dotnet_offset_hours(secs: i32, pad_hour: bool) -> String {
     let sign = if secs < 0 { '-' } else { '+' };
-    let abs = secs.unsigned_abs();
-    let (h, m) = (abs / 3600, (abs % 3600) / 60);
-    let hour = if pad_hour {
-        format!("{h:02}")
+    let h = secs.unsigned_abs() / 3600;
+    if pad_hour {
+        format!("{sign}{h:02}")
     } else {
-        h.to_string()
-    };
-    if m == 0 {
-        format!("{sign}{hour}")
-    } else {
-        format!("{sign}{hour}:{m:02}")
+        format!("{sign}{h}")
     }
 }
 
-fn dotnet_to_chrono_format(fmt: &str) -> String {
+fn dotnet_to_chrono_format(fmt: &str, sentinel_char: char) -> String {
     let chars: Vec<char> = fmt.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -289,25 +286,33 @@ fn dotnet_to_chrono_format(fmt: &str) -> String {
         let c = chars[i];
         match c {
             '"' | '\'' => {
-                // Quoted literal until the matching quote; a doubled quote
-                // inside is a literal quote char ("o''clock" -> o'clock).
-                // An unterminated quote is a .NET FormatException.
+                // Quoted literal until the matching quote (an empty
+                // pair emits nothing; a doubled quote is two adjacent
+                // literals, not an escaped quote). A backslash inside
+                // escapes the next character, including the quote
+                // itself. An unterminated quote is a FormatException.
                 let quote = c;
                 i += 1;
                 let mut closed = false;
                 while i < chars.len() {
-                    if chars[i] == quote {
-                        if i + 1 < chars.len() && chars[i + 1] == quote {
-                            push_literal(&mut out, quote);
-                            i += 2;
-                            continue;
+                    match chars[i] {
+                        ch if ch == quote => {
+                            i += 1;
+                            closed = true;
+                            break;
                         }
-                        i += 1;
-                        closed = true;
-                        break;
+                        '\\' => match chars.get(i + 1) {
+                            Some(&next) => {
+                                push_literal(&mut out, next);
+                                i += 2;
+                            }
+                            None => dotnet_format_exception(),
+                        },
+                        ch => {
+                            push_literal(&mut out, ch);
+                            i += 1;
+                        }
                     }
-                    push_literal(&mut out, chars[i]);
-                    i += 1;
                 }
                 if !closed {
                     dotnet_format_exception();
@@ -316,12 +321,22 @@ fn dotnet_to_chrono_format(fmt: &str) -> String {
             '%' => {
                 // `%x` forces the single-character custom specifier
                 // `x` ("%d" = day-of-month, where a bare "d" would be
-                // the standard short-date pattern). A '%' not followed
-                // by a specifier letter is a FormatException; unknown
-                // letters throw inside `chrono_specifier`.
+                // the standard short-date pattern). A following
+                // character that is not a specifier is copied
+                // literally ("%q" -> "q"); "%%", a trailing '%', and
+                // "%'"/"%\""/"%\\" (which recurse into an unterminated
+                // quote/escape) are FormatExceptions.
                 match chars.get(i + 1) {
-                    Some(&next) if next.is_ascii_alphabetic() => {
-                        out.push_str(&chrono_specifier(next, 1));
+                    Some(&next) if is_reserved_specifier(next) => {
+                        out.push_str(&chrono_specifier(next, 1, sentinel_char));
+                        i += 2;
+                    }
+                    Some(&next @ (':' | '/')) => {
+                        push_literal(&mut out, next);
+                        i += 2;
+                    }
+                    Some(&next) if !matches!(next, '%' | '\'' | '"' | '\\') => {
+                        push_literal(&mut out, next);
                         i += 2;
                     }
                     _ => dotnet_format_exception(),
@@ -339,25 +354,33 @@ fn dotnet_to_chrono_format(fmt: &str) -> String {
                     None => dotnet_format_exception(),
                 }
             }
-            'a'..='z' | 'A'..='Z' => {
+            _ if is_reserved_specifier(c) => {
                 let mut j = i;
                 while j < chars.len() && chars[j] == c {
                     j += 1;
                 }
-                let run = j - i;
-                // Era specifiers 'g'/'G' are resolved inside
-                // `chrono_specifier` like every other specifier
-                // (including FormatException panics).
-                out.push_str(&chrono_specifier(c, run));
+                out.push_str(&chrono_specifier(c, j - i, sentinel_char));
                 i = j;
             }
             _ => {
+                // Every other character — including non-reserved
+                // letters like 'T', 'Z', 'e', 'k', 'G' — is copied to
+                // the result unchanged.
                 push_literal(&mut out, c);
                 i += 1;
             }
         }
     }
     out
+}
+
+/// The letters .NET reserves as custom date/time specifiers. All
+/// other letters are literal text in a custom format.
+fn is_reserved_specifier(c: char) -> bool {
+    matches!(
+        c,
+        'd' | 'f' | 'F' | 'g' | 'h' | 'H' | 'K' | 'm' | 'M' | 's' | 't' | 'y' | 'z'
+    )
 }
 
 /// Escape a literal char for chrono's `format` (`%` is the only sigil).
@@ -378,8 +401,11 @@ fn dotnet_format_exception() -> ! {
 
 /// Map one .NET format-specifier run (`c` repeated `n` times) to chrono.
 /// Returns an owned String because some specifiers ('f' run length, the
-/// sentinel tokens) are not `'static`.
-fn chrono_specifier(c: char, n: usize) -> String {
+/// sentinel tokens) are not `'static`. Extra repeats past the longest
+/// documented form keep that form (e.g. "HHH" is still the two-digit
+/// hour, "MMMMM" the full month name) instead of throwing; only the
+/// fraction specifiers 'f'/'F' throw past seven repeats.
+fn chrono_specifier(c: char, n: usize, sentinel_char: char) -> String {
     match c {
         // .NET 'y' = unpadded two-digit year, 'yy' = zero-padded
         // two-digit year, 'yyy'+ = full year zero-padded to at least
@@ -388,49 +414,49 @@ fn chrono_specifier(c: char, n: usize) -> String {
             if n == 2 {
                 "%y".to_string()
             } else {
-                sentinel(&format!("Y{n}"))
+                sentinel(&format!("Y{n}"), sentinel_char)
             }
         }
         'M' => match n {
             1 => "%-m".to_string(),
             2 => "%m".to_string(),
             3 => "%b".to_string(),
-            4 => "%B".to_string(),
-            // .NET 'MMMMM' = first letter of the month name.
-            5 => sentinel("M5"),
-            // .NET throws FormatException on longer runs.
-            _ => dotnet_format_exception(),
+            _ => "%B".to_string(),
         },
         'd' => match n {
             1 => "%-d".to_string(),
             2 => "%d".to_string(),
             3 => "%a".to_string(),
-            4 => "%A".to_string(),
-            // .NET 'ddddd' = first letter of the weekday name.
-            5 => sentinel("D5"),
-            _ => dotnet_format_exception(),
+            _ => "%A".to_string(),
         },
-        'H' => match n {
-            1 => "%-H".to_string(),
-            2 => "%H".to_string(),
-            // .NET throws FormatException on runs of 3+ 'H'.
-            _ => dotnet_format_exception(),
-        },
-        'h' => match n {
-            1 => "%-I".to_string(),
-            2 => "%I".to_string(),
-            _ => dotnet_format_exception(),
-        },
-        'm' => match n {
-            1 => "%-M".to_string(),
-            2 => "%M".to_string(),
-            _ => dotnet_format_exception(),
-        },
-        's' => match n {
-            1 => "%-S".to_string(),
-            2 => "%S".to_string(),
-            _ => dotnet_format_exception(),
-        },
+        'H' => {
+            if n == 1 {
+                "%-H".to_string()
+            } else {
+                "%H".to_string()
+            }
+        }
+        'h' => {
+            if n == 1 {
+                "%-I".to_string()
+            } else {
+                "%I".to_string()
+            }
+        }
+        'm' => {
+            if n == 1 {
+                "%-M".to_string()
+            } else {
+                "%M".to_string()
+            }
+        }
+        's' => {
+            if n == 1 {
+                "%-S".to_string()
+            } else {
+                "%S".to_string()
+            }
+        }
         // .NET 'f'..'fffffff' = exactly n fractional digits, no decimal
         // point (chrono's `%.Nf` always emits the point, so this goes
         // through the sentinel path); 8+ repeats are a FormatException.
@@ -438,7 +464,7 @@ fn chrono_specifier(c: char, n: usize) -> String {
             if n > 7 {
                 dotnet_format_exception()
             } else {
-                sentinel(&format!("f{n}"))
+                sentinel(&format!("f{n}"), sentinel_char)
             }
         }
         // .NET 'F'..'FFFFFFF' = up to n most-significant fraction digits,
@@ -447,65 +473,31 @@ fn chrono_specifier(c: char, n: usize) -> String {
             if n > 7 {
                 dotnet_format_exception()
             } else {
-                sentinel(&format!("F{n}"))
+                sentinel(&format!("F{n}"), sentinel_char)
             }
         }
-        // .NET 't' = "A"/"P", 'tt' = "AM"/"PM"; a run of 3+ 't' throws
-        // FormatException in DateTime.ToString.
+        // .NET 't' = "A"/"P", 'tt'+ = "AM"/"PM".
         't' => {
-            if n > 2 {
-                dotnet_format_exception()
-            } else if n == 1 {
-                sentinel("t1")
+            if n == 1 {
+                sentinel("t1", sentinel_char)
             } else {
                 "%p".to_string()
             }
         }
-        // .NET 'K' is a single-specifier-only custom format ("Z" for a
-        // zero offset else ±hh:mm — sentinel path, chrono's %:z always
-        // emits the offset); 'KK'+ throws FormatException.
-        'K' => {
-            if n == 1 {
-                sentinel("K1")
-            } else {
-                dotnet_format_exception()
-            }
-        }
-        // .NET 'k' = hour 0-23 UNPADDED (the 'K'/'k' pair is
-        // offset-vs-hour); 'kk'+ throws FormatException.
-        'k' => {
-            if n == 1 {
-                "%-H".to_string()
-            } else {
-                dotnet_format_exception()
-            }
-        }
+        // .NET 'K' consumes one character at a time (the signed
+        // ±hh:mm offset of a local value), so a run emits it per
+        // character: "KK" is the offset twice.
+        'K' => sentinel("K1", sentinel_char).repeat(n),
         'z' => match n {
-            1 => sentinel("z1"),
-            2 => sentinel("z2"),
-            3 => "%:z".to_string(),
-            // .NET 'zzzz' = full timezone display name; chrono only has
-            // the abbreviation — closest available (documented residual).
-            // A run of 5+ 'z' throws FormatException in .NET.
-            4 => "%Z".to_string(),
-            _ => dotnet_format_exception(),
+            1 => sentinel("z1", sentinel_char),
+            2 => sentinel("z2", sentinel_char),
+            _ => "%:z".to_string(),
         },
-        // .NET 'g'/'gg' = abbreviated era name, 'ggg'+ = full era
-        // name; the app's Gregorian calendar yields "A.D."/
-        // "Anno Domini" (chrono has no era item, so these are
-        // emitted as literal text — neither contains '%').
-        'g' => {
-            if n <= 2 {
-                "A.D.".to_string()
-            } else {
-                "Anno Domini".to_string()
-            }
-        }
-        // 'G' is not a .NET custom-format specifier (the single-char
-        // "G" standard pattern is handled earlier) -> FormatException.
-        'G' => dotnet_format_exception(),
-        // Any other letter is not a .NET custom-format specifier —
-        // DateTime.ToString throws FormatException (e.g. 'e', 'w', 'q').
+        // .NET 'g' with any number of repeats is the era name; the
+        // Gregorian calendar yields "A.D." (chrono has no era item,
+        // so it is emitted as literal text).
+        'g' => "A.D.".to_string(),
+        // Unreachable: callers only pass reserved specifiers.
         _ => dotnet_format_exception(),
     }
 }
@@ -2815,12 +2807,27 @@ mod tests {
         assert!(out.contains('/'));
         assert!(out.ends_with("AM") || out.ends_with("PM"));
 
+        // A doubled quote is NOT an escaped quote: `'o''clock'` is the
+        // two adjacent quoted literals "o" and "clock".
         let out = format_local_now("'lit' HH 'o''clock'");
         assert!(out.contains("lit"));
-        assert!(out.contains("o'clock"));
+        assert!(out.contains("oclock"), "{out:?}");
+        assert!(!out.contains("o'clock"), "{out:?}");
 
         let out = format_local_now("dd MMM yyyy");
         assert!(out.len() > 6);
+
+        // Letters that are not reserved specifiers are copied to the
+        // result unchanged, so the common ISO-style pattern with an
+        // unquoted 'T'/'Z' and literal zone abbreviations work.
+        let out = format_local_now("yyyy-MM-ddTHH:mm:ssZ");
+        assert_eq!(out.len(), 20, "{out:?}");
+        assert_eq!(&out[10..11], "T");
+        assert!(out.ends_with('Z'), "{out:?}");
+        assert!(format_local_now("HH:mm PST").ends_with(" PST"));
+        let out = format_local_now("YYYY-MM-DD");
+        assert!(out.starts_with("YYYY-") && out.ends_with("-DD"), "{out:?}");
+        assert_eq!(out.len(), 10, "{out:?}");
     }
 
     #[test]
@@ -2847,28 +2854,43 @@ mod tests {
         let frac = format_local_now("fff");
         assert_eq!(frac.len(), 3);
         assert!(std::panic::catch_unwind(|| format_local_now("ffffffff")).is_err());
-        let z = format_local_now("z");
-        assert!(z.starts_with('+') || z.starts_with('-'));
+        // A lone 'z' is not a standard specifier -> FormatException;
+        // "%z" forces the custom specifier. 'z'/'zz' show offset hours
+        // only (no minute component, even for half-hour offsets).
+        assert!(std::panic::catch_unwind(|| format_local_now("z")).is_err());
+        let z = format_local_now("%z");
+        assert!(z.starts_with('+') || z.starts_with('-'), "{z:?}");
+        assert!(!z.contains(':'), "'z' is hours only: {z:?}");
         let z2 = format_local_now("zz");
-        assert!(z2.len() >= 3);
-        // 'k' = hour 0-23 UNPADDED (paired with 'K' = offset designator).
-        let k = format_local_now("k");
-        let k_hour = k.parse::<u32>().unwrap();
-        assert!(k_hour <= 23, "{k:?}");
-        assert_eq!(k, k_hour.to_string(), "'k' must be unpadded: {k:?}");
+        assert_eq!(z2.len(), 3, "'zz' is sign + padded hours: {z2:?}");
+        // Lowercase 'k' is not a specifier at all: copied literally.
+        assert_eq!(format_local_now("HH k").len(), 4);
+        assert!(format_local_now("HH k").ends_with(" k"));
+        assert_eq!(format_local_now("kk"), "kk");
         // 'y'/'yy' = two-digit year, 'yyy'+ = full.
         assert_eq!(format_local_now("yy").len(), 2);
         assert!(format_local_now("yyy").len() >= 3);
-        // 'F' trims trailing zeros of the fraction; empty at zero frac.
+        // 'F' trims trailing zeros of the fraction; when nothing is
+        // emitted the preceding decimal point is removed too.
         let f = format_local_now(".F");
-        assert!(f == "." || f[1..].chars().all(|c| c.is_ascii_digit()));
-        // 'MMMMM'/'ddddd' -> first letter of month/weekday name.
+        assert!(
+            f.is_empty() || (f.len() == 2 && f[1..].chars().all(|c| c.is_ascii_digit())),
+            "{f:?}"
+        );
+        // Extra repeats past the longest named form keep that form:
+        // 'MMMMM' is the full month name, 'ddddd' the full weekday.
         let m5 = format_local_now("MMMMM");
-        assert_eq!(m5.chars().count(), 1);
+        assert!(
+            m5.len() >= 3 && m5.chars().all(|c| c.is_ascii_alphabetic()),
+            "{m5:?}"
+        );
         let d5 = format_local_now("ddddd");
-        assert_eq!(d5.chars().count(), 1);
-        // Unknown letters ('e', 'w', 'q'…) are FormatException in .NET.
-        assert!(std::panic::catch_unwind(|| format_local_now("HH e")).is_err());
+        assert!(
+            d5.len() >= 6 && d5.chars().all(|c| c.is_ascii_alphabetic()),
+            "{d5:?}"
+        );
+        // Non-reserved letters ('e', 'w', 'q'…) are literal text.
+        assert!(format_local_now("HH e").ends_with(" e"));
     }
 
     // ---------- RandomizeCoordinatesBy extremes ----------
@@ -3001,54 +3023,77 @@ mod tests {
 
     #[test]
     fn dotnet_date_format_tt_zz_run_length_bounds() {
-        // 'tt' (2) is valid -> AM/PM; 'ttt' (3) is a .NET
-        // FormatException. Same boundary for 'z': 'zzzz' (4) is the
-        // timezone display name, 'zzzzz' (5+) throws.
-        assert!(matches!(
-            std::panic::catch_unwind(|| format_local_now("tt")),
-            Ok(_)
-        ));
-        assert!(std::panic::catch_unwind(|| format_local_now("ttt")).is_err());
-        assert!(matches!(
-            std::panic::catch_unwind(|| format_local_now("zzzz")),
-            Ok(_)
-        ));
-        assert!(std::panic::catch_unwind(|| format_local_now("zzzzz")).is_err());
+        // Extra repeats keep the longest form instead of throwing:
+        // 'ttt'+ is still the full AM/PM designator and 'zzz'+ is
+        // still the signed hh:mm offset.
+        for spec in ["tt", "ttt", "tttt"] {
+            let out = format_local_now(spec);
+            assert!(out == "AM" || out == "PM", "{spec:?} -> {out:?}");
+        }
+        for spec in ["zzz", "zzzz", "zzzzz"] {
+            let out = format_local_now(spec);
+            assert_eq!(out.len(), 6, "{spec:?} -> {out:?}");
+            assert_eq!(&out[3..4], ":", "{spec:?} -> {out:?}");
+        }
     }
 
     #[test]
     fn dotnet_date_format_hms_k_run_length_bounds() {
-        // .NET allows at most 2 repeats of H/h/m/s (1 = unpadded,
-        // 2 = zero-padded); 3+ is a FormatException. 'K' and 'k' are
-        // single-specifier-only — any repeat throws.
-        for spec in ["HHH", "hhh", "mmm", "sss", "KK", "kk", "kkk"] {
+        // H/h/m/s: 1 repeat is unpadded, 2+ repeats are zero-padded
+        // to two digits (extra repeats are ignored, not an error).
+        for spec in ["HHH", "hhh", "mmm", "sss", "HHHH"] {
+            let out = format_local_now(spec);
+            assert_eq!(out.len(), 2, "{spec:?} -> {out:?}");
             assert!(
-                std::panic::catch_unwind(|| format_local_now(spec)).is_err(),
-                "{spec:?} must be a FormatException"
+                out.chars().all(|c| c.is_ascii_digit()),
+                "{spec:?} -> {out:?}"
             );
         }
-        for spec in ["HH", "hh", "mm", "ss", "K"] {
+        // 'K' consumes one character at a time, so "KK" emits the
+        // offset twice; a lone 'K' is not a standard specifier.
+        let kk = format_local_now("KK");
+        assert_eq!(kk.len(), 12, "{kk:?}");
+        assert_eq!(&kk[..6], &kk[6..], "{kk:?}");
+        assert!(std::panic::catch_unwind(|| format_local_now("K")).is_err());
+        let k = format_local_now("%K");
+        assert_eq!(k.len(), 6, "{k:?}");
+        assert_eq!(&k[3..4], ":", "{k:?}");
+    }
+
+    #[test]
+    fn dotnet_date_format_single_char_must_be_standard() {
+        // Any single-character format that is not a standard
+        // specifier is a FormatException, even when the character
+        // would be a valid custom specifier or a literal in a longer
+        // format ("H", "-", " ", "é"); "%H" / " H" force custom.
+        for bad in ["H", "h", "k", "K", "z", "-", " ", "5", "é", "q"] {
             assert!(
-                matches!(std::panic::catch_unwind(|| format_local_now(spec)), Ok(_)),
-                "{spec:?} must format"
+                std::panic::catch_unwind(|| format_local_now(bad)).is_err(),
+                "{bad:?} must be a FormatException"
             );
         }
+        assert!(format_local_now("%H").chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(format_local_now("-HH").len(), 3);
+        // A single astral character is two UTF-16 code units, so it
+        // is a custom format (a literal), not a standard specifier.
+        assert_eq!(format_local_now("😀"), "😀");
     }
 
     #[test]
     fn dotnet_date_format_era_specifiers() {
-        // .NET 'g'/'gg' = abbreviated era, 'ggg'+ = full era name;
-        // the Gregorian calendar gives "A.D." / "Anno Domini".
+        // .NET 'g' with any number of repeats is the era name; the
+        // Gregorian calendar gives "A.D.".
         // (A lone 'g' is the standard general-date specifier, so use
         // multi-char formats to reach the custom specifier path.)
         assert_eq!(format_local_now("'x' g"), "x A.D.");
         assert_eq!(format_local_now("gg"), "A.D.");
-        assert_eq!(format_local_now("ggg"), "Anno Domini");
-        assert_eq!(format_local_now("gggg"), "Anno Domini");
-        // 'G' is not a custom specifier -> FormatException (a lone 'G'
-        // is the standard general date/time pattern and stays valid).
-        assert!(std::panic::catch_unwind(|| format_local_now("GG")).is_err());
-        assert!(std::panic::catch_unwind(|| format_local_now("gG")).is_err());
+        assert_eq!(format_local_now("ggg"), "A.D.");
+        assert_eq!(format_local_now("gggg"), "A.D.");
+        // 'G' is not a custom specifier, so it is literal text in a
+        // multi-char format (a lone 'G' is the standard general
+        // date/time pattern and stays valid).
+        assert_eq!(format_local_now("GG"), "GG");
+        assert_eq!(format_local_now("gG"), "A.D.G");
         assert!(matches!(
             std::panic::catch_unwind(|| format_local_now("G")),
             Ok(_)
@@ -3069,13 +3114,29 @@ mod tests {
         // standard month/day pattern.
         let month: u32 = format_local_now("%M").parse().expect("%M month");
         assert!((1..=12).contains(&month));
+        // "%x" where x is not a specifier copies x literally, and
+        // the separator specifiers work through '%' too.
+        assert_eq!(format_local_now("%q"), "q");
+        assert_eq!(format_local_now("%k"), "k");
+        assert_eq!(format_local_now("%5"), "5");
+        assert_eq!(format_local_now("%:"), ":");
+        assert_eq!(format_local_now("%/"), "/");
         // Backslash-escaped letters are literals, not specifiers.
         assert_eq!(format_local_now(r"\d\M\y"), "dMy");
         assert_eq!(format_local_now(r"HH\:mm").len(), 5);
         assert_eq!(format_local_now(r"\\"), "\\");
-        // A dangling '%'/'\' or an unterminated quoted literal is a
-        // .NET FormatException, not silently-typed text.
-        for bad in ["%", "HH %", "%q", "\\", "HH \\", "'abc", "\"abc", "yyyy '"] {
+        // Empty quoted literals are valid and emit nothing; a
+        // backslash inside a quoted literal escapes the next char
+        // (including the quote itself).
+        assert_eq!(format_local_now("''"), "");
+        assert_eq!(format_local_now("\"\""), "");
+        assert_eq!(format_local_now("''HH").len(), 2);
+        assert!(format_local_now(r"'a\'b' HH").starts_with("a'b "));
+        // A dangling '%'/'\', "%%", or an unterminated quoted literal
+        // is a .NET FormatException, not silently-typed text.
+        for bad in [
+            "%", "HH %", "%%", "%'", "%\"", "%\\", "\\", "HH \\", "'abc", "\"abc", "yyyy '",
+        ] {
             assert!(
                 std::panic::catch_unwind(|| format_local_now(bad)).is_err(),
                 "{bad:?} must be a FormatException"
@@ -3097,5 +3158,29 @@ mod tests {
         assert_eq!(format_local_now("yyyyy").len(), 5);
         assert_eq!(format_local_now("yyyyyy").len(), 6);
         assert!(format_local_now("yyyyy").starts_with('0'));
+    }
+
+    #[test]
+    fn dotnet_date_format_empty_fraction_removes_decimal_point() {
+        // "ss.FFF" at a zero fraction emits no dot: the 'F' specifier
+        // removes a '.' immediately before it when it emits nothing.
+        use chrono::TimeZone;
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 18, 8, 0, 0)
+            .single()
+            .expect("unambiguous local time");
+        let out = expand_format_sentinels("05.\u{E000}F3\u{E000}", &now, '\u{E000}');
+        assert_eq!(out, "05");
+        // 'z'/'zz' drop the minute component of a half-hour offset.
+        assert_eq!(dotnet_offset_hours(5 * 3600 + 1800, false), "+5");
+        assert_eq!(dotnet_offset_hours(5 * 3600 + 1800, true), "+05");
+        assert_eq!(dotnet_offset_hours(-(3 * 3600 + 1800), false), "-3");
+        assert_eq!(dotnet_offset_hours(-1800, true), "-00");
+        // A literal private-use character in the format must survive
+        // untouched instead of being read as an internal marker.
+        assert_eq!(
+            format_local_now("'\u{E000}f1\u{E000}'"),
+            "\u{E000}f1\u{E000}"
+        );
     }
 }
