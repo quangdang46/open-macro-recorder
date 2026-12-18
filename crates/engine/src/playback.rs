@@ -845,6 +845,30 @@ impl Shared {
         self.settings_lock().block_input_on_playback
     }
 
+    /// Apply the `BlockInputOnPlayback` setting at start/resume,
+    /// preserving the unconditional call (a `false` actively
+    /// unblocks, clearing a stale block). A requested block the
+    /// host cannot perform — macOS has no equivalent, Wayland-native
+    /// /headless Linux, a refused Windows `BlockInput` — used to be
+    /// discarded silently: the user believed physical input was
+    /// blocked while it stayed free to interfere with the macro.
+    /// Queue one backend warning (GUI dialog + stderr, deduplicated
+    /// by the host) instead; playback itself continues unblocked,
+    /// like WAIT FOR CURSOR on a host that cannot query it.
+    fn apply_block_input(&self, enabled: bool) {
+        if enabled && !self.host.block_input(true) {
+            self.host.queue_backend_warning(
+                "block-input-unavailable",
+                "Block keyboard/mouse input during playback is unavailable \
+                 on this host — physical input will not be blocked while \
+                 the macro plays"
+                    .to_string(),
+            );
+        } else if !enabled {
+            self.host.block_input(false);
+        }
+    }
+
     /// `PlayStatus` — embeds the configured hotkey text.
     fn play_status(&self) -> String {
         let s = self.settings_lock();
@@ -1181,7 +1205,7 @@ impl Shared {
         // like C# — `false` actively unblocks when the setting is off.
         let block_input = this.block_input_enabled();
         this.quiet(|| {
-            this.host.block_input(block_input);
+            this.apply_block_input(block_input);
         });
         // Claim the resume atomically after the re-block: a concurrent
         // resume that already cleared the flag must not double-spawn.
@@ -1756,7 +1780,7 @@ fn start_after_time_begin(this: &Arc<Shared>, worker_gen: u64) {
     // specified passes `Settings.BlockInputOnPlayback` UNCONDITIONALLY
     // — `BlockInput(false)` actively unblocks, clearing a stale block
     // left by a crashed/killed run when the setting is off.
-    this.host.block_input(this.block_input_enabled());
+    this.apply_block_input(this.block_input_enabled());
     // C# registers the playback hotkeys in `PlaybackForm_Shown`,
     // BEFORE `StartPlayback` spawns the worker — an instant
     // (degenerate) finish must not outrun the registration and
@@ -2717,6 +2741,11 @@ mod tests {
         /// recorded — lets a test land a `stop()` in the window
         /// between the held-input registry note and the injection.
         inject_hook: Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
+        /// Result `block_input` reports; clear to simulate a host
+        /// that cannot block physical input (macOS, Wayland-native).
+        block_input_ok: Arc<AtomicBool>,
+        backend_warnings: Arc<Mutex<Vec<String>>>,
+        warned_keys: Arc<Mutex<std::collections::HashSet<&'static str>>>,
     }
 
     impl TestHost {
@@ -2742,6 +2771,9 @@ mod tests {
                 unregister_hook: Arc::new(Mutex::new(None)),
                 tick_hook: Arc::new(Mutex::new(None)),
                 inject_hook: Arc::new(Mutex::new(None)),
+                block_input_ok: Arc::new(AtomicBool::new(true)),
+                backend_warnings: Arc::new(Mutex::new(Vec::new())),
+                warned_keys: Arc::new(Mutex::new(std::collections::HashSet::new())),
             }
         }
 
@@ -2942,7 +2974,20 @@ mod tests {
         }
         fn block_input(&self, block: bool) -> bool {
             self.rec(format!("block_input:{block}"));
-            true
+            self.block_input_ok.load(Ordering::SeqCst)
+        }
+        fn queue_backend_warning(&self, key: &'static str, msg: String) {
+            // Dedup by key for the host's lifetime, like the real
+            // backends — draining must not resurrect the warning.
+            if self.warned_keys.lock().unwrap().insert(key) {
+                self.backend_warnings
+                    .lock()
+                    .unwrap()
+                    .push(format!("{key}: {msg}"));
+            }
+        }
+        fn take_backend_warnings(&self) -> Vec<String> {
+            std::mem::take(&mut *self.backend_warnings.lock().unwrap())
         }
         fn last_injected_input_ms(&self) -> i64 {
             self.injected.load(Ordering::SeqCst)
@@ -3657,6 +3702,49 @@ mod tests {
             2 // pause + finish
         );
         assert!(f.host.has_call("block_input:true"));
+    }
+
+    #[test]
+    fn block_input_failure_warns_once_instead_of_silent_noop() {
+        // "Block keyboard/mouse input during playback" on a host
+        // that cannot block (macOS has no equivalent, Wayland-native
+        // /headless Linux, a refused Windows BlockInput): the bool
+        // result used to be discarded at start and resume, so the
+        // user believed physical input was blocked while it was
+        // free to interfere with the macro. It must queue one
+        // backend warning (GUI dialog + stderr), not fail silently
+        // and not repeat on resume.
+        let mut s = settings();
+        s.block_input_on_playback = true;
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![delay(2000), kb(65)]);
+        f.host.block_input_ok.store(false, Ordering::SeqCst);
+        f.engine.start();
+        let warnings = f.host.take_backend_warnings();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(
+            warnings[0].contains("Block keyboard/mouse"),
+            "warnings: {warnings:?}"
+        );
+        // Pause + resume re-attempts the block; still one warning.
+        std::thread::sleep(Duration::from_millis(120));
+        f.engine.pause();
+        f.engine.resume();
+        assert!(f.host.take_backend_warnings().is_empty());
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 3000));
+
+        // A host that CAN block queues nothing.
+        let mut s = settings();
+        s.block_input_on_playback = true;
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![kb(65)]);
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert!(f.host.take_backend_warnings().is_empty());
     }
 
     #[test]

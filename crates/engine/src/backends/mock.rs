@@ -150,6 +150,7 @@ pub struct MockHost {
     /// Queued `take_backend_warnings` payloads (see
     /// `push_backend_warning`).
     backend_warnings: Mutex<Vec<String>>,
+    warned_keys: Mutex<std::collections::HashSet<&'static str>>,
 }
 
 impl Default for MockHost {
@@ -200,6 +201,7 @@ impl MockHost {
             input_watches: Mutex::new(Vec::new()),
             mouse_move_watches: Mutex::new(Vec::new()),
             backend_warnings: Mutex::new(Vec::new()),
+            warned_keys: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -780,6 +782,20 @@ impl PlatformHost for MockHost {
         self.last_injected_ms.load(Ordering::Relaxed)
     }
 
+    fn queue_backend_warning(&self, key: &'static str, msg: String) {
+        if self
+            .warned_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key)
+        {
+            self.record("queue_backend_warning", format!("({key:?}, {msg:?})"));
+            self.backend_warnings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(msg);
+        }
+    }
     fn take_backend_warnings(&self) -> Vec<String> {
         std::mem::take(
             &mut *self

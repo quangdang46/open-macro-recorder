@@ -4131,6 +4131,9 @@ impl Drop for LinuxInputWatch {
 }
 
 impl PlatformHost for LinuxHost {
+    fn queue_backend_warning(&self, key: &'static str, msg: String) {
+        self.warn_backend(key, msg);
+    }
     fn take_backend_warnings(&self) -> Vec<String> {
         // Async portal verdicts land in client status, not in a
         // call result: GlobalShortcuts bind denial (registration

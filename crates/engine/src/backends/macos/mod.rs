@@ -109,6 +109,11 @@ pub struct MacosHost {
     hotkeys: Arc<Mutex<Vec<HotkeyEntry>>>,
     /// Live keep-awake power assertion (see [`KeepAwakeState`]).
     keep_awake: Mutex<KeepAwakeState>,
+    /// One-time degradation warnings queued for the GUI
+    /// (`take_backend_warnings`), deduplicated by key — stderr
+    /// alone is invisible in the GUI app.
+    backend_warnings: Mutex<Vec<String>>,
+    warned_keys: Mutex<std::collections::HashSet<&'static str>>,
 }
 
 /// Refcounted `IOPMAssertion` (`PreventUserIdleDisplaySleep`):
@@ -186,6 +191,8 @@ impl MacosHost {
             hotkey_tap_gen: Arc::new(AtomicU64::new(0)),
             hotkeys: Arc::new(Mutex::new(Vec::new())),
             keep_awake: Mutex::new(KeepAwakeState::default()),
+            backend_warnings: Mutex::new(Vec::new()),
+            warned_keys: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -1294,6 +1301,30 @@ impl PlatformHost for MacosHost {
 
     fn last_injected_input_ms(&self) -> i64 {
         self.last_injected_input_ms.load(Ordering::Relaxed)
+    }
+
+    fn queue_backend_warning(&self, key: &'static str, msg: String) {
+        if self
+            .warned_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key)
+        {
+            crate::err_line!("openrecorder: warning: {msg}");
+            self.backend_warnings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(msg);
+        }
+    }
+
+    fn take_backend_warnings(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .backend_warnings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 }
 

@@ -56,6 +56,11 @@ pub struct WindowsHost {
     hotkeys: HotkeyManager,
     last_injected_ms: AtomicI64,
     keep_awake: Mutex<KeepAwakeState>,
+    /// One-time degradation warnings queued for the GUI
+    /// (`take_backend_warnings`), deduplicated by key — stderr
+    /// alone is invisible in the GUI app.
+    backend_warnings: Mutex<Vec<String>>,
+    warned_keys: Mutex<std::collections::HashSet<&'static str>>,
 }
 
 /// Refcounted keep-awake request. `SetThreadExecutionState` state is
@@ -132,6 +137,8 @@ impl WindowsHost {
             hotkeys: HotkeyManager::new(),
             last_injected_ms: AtomicI64::new(0),
             keep_awake: Mutex::new(KeepAwakeState::default()),
+            backend_warnings: Mutex::new(Vec::new()),
+            warned_keys: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -669,6 +676,28 @@ impl PlatformHost for WindowsHost {
         if let Err(e) = ras_dial_connection(name) {
             panic!("{e}");
         }
+    }
+    fn queue_backend_warning(&self, key: &'static str, msg: String) {
+        if self
+            .warned_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key)
+        {
+            crate::err_line!("openrecorder: warning: {msg}");
+            self.backend_warnings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(msg);
+        }
+    }
+    fn take_backend_warnings(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .backend_warnings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 }
 
