@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: ui edit_flow + spin + schedule 142/0): undo/redo
+  now re-selects exactly the rows it brings back (undo delete/cut
+  and paste-replace, redo add/replace, anchor/current on the first
+  restored row) instead of leaving the selection empty or on a
+  shifted survivor, so the next edit/copy/delete acts on the
+  restored rows; and the shared spin field no longer rewrites
+  typed text mid-keystroke — typing an in-range value whose prefix
+  is out of range (e.g. "150" in the 50-300 interface-scale field)
+  was rewritten to the clamped prefix and made the value untypable,
+  and "1e3"/"NaN"/"inf" were silently converted past the OK
+  parser's validation; typed text now stays verbatim until OK
+  validates it, while spinner/arrow/programmatic writes still
+  mirror the clamped value. The other edit-dialog, Settings,
+  launcher and combo fields were audited for the same
+  invalid-text-on-OK class and already reject correctly.
+  Residuals: removal-only undo/redo leaves the selection empty
+  rather than picking a neighbour, plain paste still does not
+  select the pasted rows, stepping a spin field from garbage text
+  steps from the old value, and real-desktop GUI click-through
+  remains DOC-20.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: ui edit_flow 131/0, ui schedule 8/0): undo of a
   non-contiguous delete/cut now restores each row at its original
   index instead of re-inserting the rows as one block at the first
