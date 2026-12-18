@@ -1065,14 +1065,18 @@ fn parse_first_run_date(text: &str) -> Option<(i32, u32, u32)> {
     dt.is_valid().then_some((year, month, day))
 }
 
-/// The stored schedule for exactly this macro file, as dialog
-/// state — `None` when the file has no schedule yet (the dialog
-/// then opens on fresh defaults). Matching is by full path, not
-/// task name: a same-basename macro in another folder is a
-/// different file, and prefilling from its entry would show (and
-/// on OK, overwrite with) someone else's schedule. With
-/// duplicate entries for the path (hand-edited store) the last
-/// one wins, matching `apply_all`.
+/// The stored schedule for this macro file, as dialog state —
+/// `None` when the file has no schedule yet (the dialog then opens
+/// on fresh defaults). Matching is by file identity
+/// ([`openrecorder_app::scheduler::same_scheduled_file`]), not task
+/// name and not exact spelling: a same-basename macro in another
+/// folder is a different file, and prefilling from its entry would
+/// show (and on OK, overwrite with) someone else's schedule, while
+/// a symlink/`./`/case-variant spelling of this file IS this file
+/// and must prefill — opening on fresh defaults let an unchanged
+/// OK replace its schedule, or register a second task under the
+/// symlink's basename. With duplicate entries for the file
+/// (hand-edited store) the last one wins, matching `apply_all`.
 pub fn existing_schedule_spec(
     entries: &[openrecorder_app::scheduler::ScheduledMacro],
     macro_file_path: &str,
@@ -1080,7 +1084,7 @@ pub fn existing_schedule_spec(
     entries
         .iter()
         .rev()
-        .find(|e| e.file == macro_file_path)
+        .find(|e| openrecorder_app::scheduler::same_scheduled_file(&e.file, macro_file_path))
         .map(ScheduleSpec::from_entry)
 }
 
@@ -2387,6 +2391,58 @@ mod tests {
         assert_eq!((spec.first_run.hour, spec.first_run.minute), (22, 30));
         assert!(existing_schedule_spec(&entries, "/tmp/never.mcr").is_none());
         assert!(existing_schedule_spec(&[], "/tmp/x.mcr").is_none());
+    }
+
+    #[test]
+    fn existing_schedule_spec_matches_alternate_spelling() {
+        use openrecorder_app::scheduler::{Frequency as F, ScheduledMacro};
+        // `./` and `sub/../` spellings of the stored file prefill
+        // its schedule instead of opening on fresh defaults (the
+        // file need not exist: normalized-spelling fallback).
+        let entries = vec![ScheduledMacro::at_first_run(
+            "/tmp/x.mcr",
+            F::Weekly,
+            2026,
+            3,
+            18,
+            22,
+            30,
+            0,
+            1,
+        )];
+        for spelling in ["/tmp/./x.mcr", "/tmp/sub/../x.mcr"] {
+            let spec = existing_schedule_spec(&entries, spelling)
+                .unwrap_or_else(|| panic!("{spelling} must prefill"));
+            assert_eq!(spec.frequency, ScheduleFrequency::Weekly);
+            assert_eq!((spec.first_run.hour, spec.first_run.minute), (22, 30));
+        }
+        // A symlink under another basename is the same file too.
+        #[cfg(unix)]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("or_ui_sched_prefill_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let real = dir.join("real.mcr");
+            std::fs::write(&real, "DELAY : 1\n").unwrap();
+            let alias = dir.join("alias.mcr");
+            std::os::unix::fs::symlink(&real, &alias).unwrap();
+            let entries = vec![ScheduledMacro::at_first_run(
+                &real.to_string_lossy(),
+                F::Daily,
+                2026,
+                3,
+                15,
+                9,
+                5,
+                0,
+                1,
+            )];
+            let spec = existing_schedule_spec(&entries, &alias.to_string_lossy())
+                .expect("symlink spelling must prefill");
+            assert_eq!(spec.frequency, ScheduleFrequency::Daily);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

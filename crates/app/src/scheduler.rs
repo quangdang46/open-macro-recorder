@@ -594,9 +594,9 @@ impl ScheduledMacros {
     }
 
     /// `SchedulerDialog` OK click: apply the OS task, then upsert the
-    /// entry (same task name — the file's basename — replaces the
-    /// previous one; the OS task name is identical so the specified behaviour
-    /// overwrites too) and save. Returns the apply outcome and whether
+    /// entry (same task name — the file's basename — or the same file
+    /// under another spelling replaces the previous one) and save.
+    /// Returns the apply outcome and whether
     /// the store save landed ([`RegisterOutcome`]).
     pub fn register(&mut self, entry: &ScheduledMacro, env: &SchedulerEnv) -> RegisterOutcome {
         let outcome = self.apply(entry, env);
@@ -618,23 +618,38 @@ impl ScheduledMacros {
         // Keying by task name keeps `scheduled.json` 1:1 with the OS
         // tasks — the store is a port invention (the specified behaviour has no
         // list), so there is no C# upsert semantics to contradict.
+        // The same FILE under a differently-spelled path (symlink with
+        // another basename, `./` detour) is also replaced, not kept
+        // alongside: its task name differs, so keying on the name
+        // alone registered a second OS task running the same macro
+        // twice. A displaced entry whose task name differs from the
+        // new one still has its old OS registration installed, so it
+        // is removed below — dropping only the store entry would
+        // orphan a task nothing lists, heals or removes.
         let new_task_name = task_name(entry);
-        match self
+        let replaces = |e: &ScheduledMacro| {
+            task_names_same_slot(&task_name(e), &new_task_name)
+                || same_scheduled_file(&e.file, &entry.file)
+        };
+        let displaced: Vec<ScheduledMacro> = self
             .all
             .iter()
-            .position(|e| task_names_same_slot(&task_name(e), &new_task_name))
-        {
+            .filter(|e| replaces(e) && !task_names_same_slot(&task_name(e), &new_task_name))
+            .cloned()
+            .collect();
+        match self.all.iter().position(|e| replaces(e)) {
             Some(i) => {
                 self.all[i] = entry.clone();
                 // Drop any further duplicates of the same task name
-                // (hand-edited store, or one written before the upsert
-                // key became the task name): a stale duplicate left
-                // behind differs from the applied-spec marker, so the
-                // next `apply_all` would re-apply the OLD schedule
-                // over this fresh registration on every startup.
+                // or file (hand-edited store, or one written before
+                // the upsert key became the task name): a stale
+                // duplicate left behind differs from the applied-spec
+                // marker, so the next `apply_all` would re-apply the
+                // OLD schedule over this fresh registration on every
+                // startup.
                 let mut seen = false;
                 self.all.retain(|e| {
-                    if !task_names_same_slot(&task_name(e), &new_task_name) {
+                    if !replaces(e) {
                         return true;
                     }
                     if seen {
@@ -645,6 +660,9 @@ impl ScheduledMacros {
                 });
             }
             None => self.all.push(entry.clone()),
+        }
+        for old in &displaced {
+            self.remove_os_registration(old, env);
         }
         // A save failure here must NOT collapse into plain success:
         // for `Applied` the OS task already exists and will fire, but
@@ -790,18 +808,20 @@ impl ScheduledMacros {
     /// running the macro — and logs that it did so.
     pub fn apply_all(&self, env: &SchedulerEnv) {
         for (i, m) in self.all.iter().enumerate() {
-            // Duplicate task-name entries already on disk (hand-edited
-            // store, or one predating the task-name upsert key): only
-            // the LAST may apply. Applying every duplicate flip-flops
-            // the applied-spec marker, so each startup re-installs
-            // them all and the stale earlier entry ends up winning
-            // over a fresh re-registration. `register` drops
-            // duplicates outright; this keeps a not-yet-re-registered
-            // store consistent until then.
-            if self.all[i + 1..]
-                .iter()
-                .any(|later| task_names_same_slot(&task_name(later), &task_name(m)))
-            {
+            // Duplicate entries already on disk (hand-edited store,
+            // one predating the task-name upsert key, or the same
+            // file spelled two ways): only the LAST may apply.
+            // Applying every duplicate flip-flops the applied-spec
+            // marker, so each startup re-installs them all and the
+            // stale earlier entry ends up winning over a fresh
+            // re-registration. `register` drops duplicates outright
+            // (and removes a displaced entry's OS registration);
+            // this keeps a not-yet-re-registered store consistent
+            // until then.
+            if self.all[i + 1..].iter().any(|later| {
+                task_names_same_slot(&task_name(later), &task_name(m))
+                    || same_scheduled_file(&later.file, &m.file)
+            }) {
                 continue;
             }
             // Expired OneTime heal runs BEFORE the gate: the gate
@@ -1022,6 +1042,18 @@ impl ScheduledMacros {
     /// store-save failure is returned so the caller knows the entry
     /// may reappear (retrying `remove` is idempotent).
     pub fn remove(&mut self, m: &ScheduledMacro, env: &SchedulerEnv) -> io::Result<()> {
+        self.remove_os_registration(m, env);
+        let name = task_name(m);
+        self.all
+            .retain(|e| !task_names_same_slot(&task_name(e), &name));
+        self.save()
+    }
+
+    /// Remove only `m`'s OS registration (task/plist/cron block and
+    /// its applied-spec marker), leaving the store untouched —
+    /// `register` uses this for a displaced same-file entry whose
+    /// task name differs from the new registration's.
+    fn remove_os_registration(&self, m: &ScheduledMacro, env: &SchedulerEnv) {
         if cfg!(target_os = "macos") {
             self.remove_launchd(m, env);
             // Drop the boundary marker too, like the other backends:
@@ -1048,10 +1080,6 @@ impl ScheduledMacros {
                 .try_run_argv("sh", &["-c".to_string(), cron_remove_script(m)]);
             self.remove_cron_marker(m);
         }
-        let name = task_name(m);
-        self.all
-            .retain(|e| !task_names_same_slot(&task_name(e), &name));
-        self.save()
     }
 
     // ---------------- macOS: launchd ----------------
@@ -1997,6 +2025,23 @@ fn task_names_same_slot_fold(a: &str, b: &str, fold_case: bool) -> bool {
     a == b || (fold_case && a.to_lowercase() == b.to_lowercase())
 }
 
+/// Whether two stored/opened spellings name the same macro file:
+/// exact match, or [`crate::paths_same`] identity — symlink,
+/// hard-link, `./`/`../` detour, relative-vs-absolute and (where
+/// the filesystem folds case) case-variant spellings of one file
+/// all match, while a deleted file falls back to normalized
+/// spelling comparison instead of failing. Every schedule-identity
+/// comparison — dialog prefill, collision confirm, store upsert,
+/// `apply_all` superseded check — goes through here so they cannot
+/// disagree: an exact-string compare let a differently-spelled
+/// symlink open the dialog on fresh defaults and register a second
+/// OS task that ran the same macro twice. Empty spellings never
+/// match (an empty path normalizes to the cwd, which is not a
+/// macro file).
+pub fn same_scheduled_file(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && (a == b || crate::paths_same(Path::new(a), Path::new(b)))
+}
+
 /// The stored entry that registering `macro_file_path` would silently
 /// replace: OS task names (and the store upsert key) derive from the
 /// file's basename only ([`task_name`]), so a same-basename macro in
@@ -2006,12 +2051,12 @@ fn task_names_same_slot_fold(a: &str, b: &str, fold_case: bool) -> bool {
 /// only in letter case (`X.mcr` vs `x.mcr`, same folder or another)
 /// collides the same way. Callers must confirm with the user before
 /// [`ScheduledMacros::register`] when this returns `Some`.
-/// Re-scheduling the same file (exact path match, like the dialog
-/// prefill) edits its own entry and is not a collision; a
-/// case-variant spelling of the same path still warns, because the
-/// exact-path prefill did not find the stored entry either, so an
-/// unchanged OK would otherwise replace its schedule with fresh
-/// defaults unannounced. With duplicate entries (hand-edited store)
+/// Re-scheduling the same file edits its own entry and is not a
+/// collision, however the path is spelled ([`same_scheduled_file`],
+/// like the dialog prefill): a symlink/`./`/case-variant spelling
+/// of the stored file prefills its schedule, so an unchanged OK
+/// rewrites that schedule instead of replacing it with fresh
+/// defaults. With duplicate entries (hand-edited store)
 /// the last one is the effective registration, so it is the one
 /// returned.
 pub fn colliding_schedule_entry<'a>(
@@ -2023,10 +2068,9 @@ pub fn colliding_schedule_entry<'a>(
         ..ScheduledMacro::default()
     };
     let name = task_name(&probe);
-    entries
-        .iter()
-        .rev()
-        .find(|e| e.file != macro_file_path && task_names_same_slot(&task_name(e), &name))
+    entries.iter().rev().find(|e| {
+        !same_scheduled_file(&e.file, macro_file_path) && task_names_same_slot(&task_name(e), &name)
+    })
 }
 
 /// `Path.GetFileName` equivalent: substring after the last platform
@@ -4712,6 +4756,37 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A store already carrying the same file under two spellings
+    /// (registered before same-file identity, or hand-edited):
+    /// only the last entry applies at startup, even though the
+    /// basenames — and thus the OS task names — differ.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_skips_superseded_same_file_spellings() {
+        let dir = tmpdir("apply_all_same_file");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.mcr");
+        fs::write(&real, "DELAY : 1\n").unwrap();
+        let alias = dir.join("alias.mcr");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let mut stale = file_entry(&real.to_string_lossy(), Frequency::Daily);
+        stale.time = "08:00".into();
+        let mut fresh = file_entry(&alias.to_string_lossy(), Frequency::Daily);
+        fresh.time = "09:30".into();
+        store.all.push(stale);
+        store.all.push(fresh);
+
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 1, "only the last spelling applies");
+        assert!(rec.calls()[0].1.contains("30 9 * * *"), "{:?}", rec.calls());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn apply_linux_registers_crontab_and_records_marker() {
@@ -5855,6 +5930,110 @@ mod tests {
         );
     }
 
+    /// Schedule identity is the file, not the spelling: a symlink
+    /// (even under another basename), a `./` or `sub/../` detour
+    /// and a deleted file's normalized spelling all match the
+    /// stored entry, so prefill finds it and no second task is
+    /// registered for the same macro. A different file — including
+    /// a same-basename macro in another folder — never matches.
+    #[cfg(unix)]
+    #[test]
+    fn same_scheduled_file_matches_alternate_spellings() {
+        let dir = tmpdir("same_file");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+        let real = dir.join("real.mcr");
+        fs::write(&real, "DELAY : 1\n").unwrap();
+        let alias = dir.join("alias.mcr");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let real = real.to_string_lossy().into_owned();
+        let alias = alias.to_string_lossy().into_owned();
+
+        assert!(same_scheduled_file(&real, &alias), "symlink spelling");
+        assert!(same_scheduled_file(
+            &real,
+            &dir.join(".").join("real.mcr").to_string_lossy()
+        ));
+        assert!(same_scheduled_file(
+            &real,
+            &dir.join("sub")
+                .join("..")
+                .join("real.mcr")
+                .to_string_lossy()
+        ));
+        // Deleted file: normalized-spelling fallback, no crash.
+        let ghost = dir.join("ghost.mcr").to_string_lossy().into_owned();
+        assert!(same_scheduled_file(
+            &ghost,
+            &dir.join(".").join("ghost.mcr").to_string_lossy()
+        ));
+        assert!(!same_scheduled_file(
+            &ghost,
+            &dir.join("other.mcr").to_string_lossy()
+        ));
+        assert!(!same_scheduled_file(&real, &ghost));
+        assert!(!same_scheduled_file("", &real));
+        assert!(!same_scheduled_file(&real, ""));
+
+        // Same-basename symlink in another folder is the same file,
+        // not a collision; the real other-folder file still is.
+        let a = dir.join("a");
+        fs::create_dir_all(&a).unwrap();
+        let ax = a.join("x.mcr");
+        fs::write(&ax, "DELAY : 1\n").unwrap();
+        let bx = dir.join("b").join("x.mcr");
+        std::os::unix::fs::symlink(&ax, &bx).unwrap();
+        let entries = vec![file_entry(&ax.to_string_lossy(), Frequency::Daily)];
+        assert!(
+            colliding_schedule_entry(&entries, &bx.to_string_lossy()).is_none(),
+            "symlink spelling of the stored file edits its own entry"
+        );
+        assert!(
+            colliding_schedule_entry(&entries, &alias).is_none(),
+            "different basename never collides"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Registering the same file through a differently-named
+    /// symlink replaces the stored entry instead of adding a
+    /// second one, and removes the old basename's OS registration
+    /// so the macro does not run twice.
+    #[cfg(unix)]
+    #[test]
+    fn register_same_file_via_symlink_replaces_and_removes_old_task() {
+        let dir = tmpdir("reg_symlink");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.mcr");
+        fs::write(&real, "DELAY : 1\n").unwrap();
+        let alias = dir.join("alias.mcr");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let old = file_entry(&real.to_string_lossy(), Frequency::Daily);
+
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(old.clone());
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let fresh = file_entry(&alias.to_string_lossy(), Frequency::Weekly);
+        let outcome = store.register(&fresh, &env);
+
+        assert_eq!(outcome.apply, ApplyOutcome::Applied);
+        assert_eq!(store.all.len(), 1, "no duplicate entry: {:?}", store.all);
+        assert_eq!(store.all[0].file, alias.to_string_lossy());
+        assert_eq!(store.all[0].frequency, Frequency::Weekly);
+        #[cfg(target_os = "linux")]
+        assert!(
+            rec.calls()
+                .iter()
+                .any(|(_, args)| *args == cron_remove_script(&old)),
+            "old basename's cron block removed: {:?}",
+            rec.calls()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Case-variant basenames (`X.mcr` vs `x.mcr`): where the OS
     /// schedule slot folds case (Windows Task Scheduler / NTFS,
     /// macOS default APFS plist name) the two spellings are one
@@ -5868,19 +6047,54 @@ mod tests {
     #[test]
     fn case_variant_basename_shares_slot_only_where_os_folds_case() {
         // Fold arm (Windows/macOS semantics).
-        assert!(task_names_same_slot_fold("X.mcr - Macro", "x.mcr - Macro", true));
-        assert!(task_names_same_slot_fold("X.MCR - Macro", "x.mcr - Macro", true));
-        assert!(!task_names_same_slot_fold("x.mcr - Macro", "y.mcr - Macro", true));
+        assert!(task_names_same_slot_fold(
+            "X.mcr - Macro",
+            "x.mcr - Macro",
+            true
+        ));
+        assert!(task_names_same_slot_fold(
+            "X.MCR - Macro",
+            "x.mcr - Macro",
+            true
+        ));
+        assert!(!task_names_same_slot_fold(
+            "x.mcr - Macro",
+            "y.mcr - Macro",
+            true
+        ));
         // Exact arm (Linux semantics).
-        assert!(task_names_same_slot_fold("x.mcr - Macro", "x.mcr - Macro", false));
-        assert!(!task_names_same_slot_fold("X.mcr - Macro", "x.mcr - Macro", false));
+        assert!(task_names_same_slot_fold(
+            "x.mcr - Macro",
+            "x.mcr - Macro",
+            false
+        ));
+        assert!(!task_names_same_slot_fold(
+            "X.mcr - Macro",
+            "x.mcr - Macro",
+            false
+        ));
 
         let entries = vec![file_entry("/a/X.mcr", Frequency::Daily)];
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            // Other folder collides; same folder with a case-variant
+            // spelling is the same file (`paths_same` folds case on
+            // Windows, and the prefill finds the entry), so it edits
+            // its own entry silently, as does the exact path.
+            assert_eq!(
+                colliding_schedule_entry(&entries, "/b/x.mcr").unwrap().file,
+                "/a/X.mcr"
+            );
+            assert!(colliding_schedule_entry(&entries, "/a/x.mcr").is_none());
+            assert!(colliding_schedule_entry(&entries, "/a/X.mcr").is_none());
+        }
+        #[cfg(target_os = "macos")]
         {
             // Other folder, and same folder with a case-variant
-            // spelling (the exact-path prefill misses that entry,
-            // so the confirm is the only warning).
+            // spelling of a file that does not exist here: identity
+            // cannot be proven (a case-sensitive volume could hold
+            // both), the prefill misses it too, so the confirm is
+            // the only warning. An existing file matches by inode.
             assert_eq!(
                 colliding_schedule_entry(&entries, "/b/x.mcr").unwrap().file,
                 "/a/X.mcr"
@@ -5889,7 +6103,6 @@ mod tests {
                 colliding_schedule_entry(&entries, "/a/x.mcr").unwrap().file,
                 "/a/X.mcr"
             );
-            // Exact same path still edits its own entry silently.
             assert!(colliding_schedule_entry(&entries, "/a/X.mcr").is_none());
         }
         #[cfg(not(any(windows, target_os = "macos")))]
