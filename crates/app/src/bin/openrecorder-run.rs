@@ -13,6 +13,7 @@
 //! has no embedded payload): it plays a compiled exe's payload, a
 //! `.mcrpack`, or a plain `.mcr`.
 
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -21,21 +22,31 @@ use openrecorder_app as app;
 
 const USAGE: &str = "usage: openrecorder-run [file.mcrpack|file.exe|file.mcr]";
 
+/// Whether `arg` looks like an option (leading `-` byte). Byte-wise
+/// so a non-UTF-8 name is classified without lossy conversion: the
+/// runner's positional is a file path, and a non-UTF-8 path (legal
+/// on Unix) must reach the open verbatim — the old lossy argv baked
+/// U+FFFD into the name, so the runner read a different file than
+/// named (or played a same-mangled-name macro and exited 0).
+fn is_dash_arg(arg: &OsStr) -> bool {
+    arg.as_encoded_bytes().first() == Some(&b'-')
+}
+
 /// Positional payload candidates in `argv`: non-dash args before `--`,
 /// plus EVERYTHING after `--` (the end-of-options marker makes `-h` and
 /// other dash-leading names positional too — `-- -h` must try to play a
 /// file literally named `-h`).
-fn positional_args<'a>(argv: &'a [String]) -> Vec<&'a String> {
+fn positional_args<'a>(argv: &'a [OsString]) -> Vec<&'a OsString> {
     match argv.iter().position(|a| a == "--") {
         // `--` ends option scanning: everything after it is positional,
         // and non-flag args before it still count (`foo.mcr -- bar.mcr`
         // is two positionals -> usage error, not a silent drop).
         Some(i) => argv[..i]
             .iter()
-            .filter(|a| !a.starts_with('-'))
+            .filter(|a| !is_dash_arg(a))
             .chain(argv[i + 1..].iter())
             .collect(),
-        None => argv.iter().filter(|a| !a.starts_with('-')).collect(),
+        None => argv.iter().filter(|a| !is_dash_arg(a)).collect(),
     }
 }
 
@@ -45,7 +56,7 @@ fn positional_args<'a>(argv: &'a [String]) -> Vec<&'a String> {
 /// must not silently swallow a typo'd flag and play the macro anyway —
 /// playback injects input, so `openrecorder-run --bogus file.mcr` is a
 /// usage error, not a play.
-fn unknown_flags<'a>(argv: &'a [String]) -> Vec<&'a String> {
+fn unknown_flags<'a>(argv: &'a [OsString]) -> Vec<&'a OsString> {
     let region = match argv.iter().position(|a| a == "--") {
         Some(i) => &argv[..i],
         None => argv,
@@ -53,17 +64,16 @@ fn unknown_flags<'a>(argv: &'a [String]) -> Vec<&'a String> {
     region
         .iter()
         .filter(|a| {
-            a.starts_with('-') && *a != "-h" && *a != "--help" && *a != "-V" && *a != "--version"
+            is_dash_arg(a) && *a != "-h" && *a != "--help" && *a != "-V" && *a != "--version"
         })
         .collect()
 }
 
-fn payload_arg() -> Result<Option<(String, app::PayloadSource)>> {
+fn payload_arg(argv: &[OsString]) -> Result<Option<(String, app::PayloadSource)>> {
     // `--` ends option scanning so dash-leading filenames work
     // (`openrecorder-run -- -odd.mcr`); the specified behaviour runner ignores
     // argv entirely, so this only widens our file-arg extension.
-    let argv: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
-    let positional = positional_args(&argv);
+    let positional = positional_args(argv);
     let Some(path) = positional.first() else {
         return Ok(None);
     };
@@ -126,8 +136,8 @@ fn request_permissions() {
     }
 }
 
-fn run(self_bytes: Result<Vec<u8>>) -> Result<i32> {
-    run_with(self_bytes, request_permissions)
+fn run(self_bytes: Result<Vec<u8>>, argv: &[OsString]) -> Result<i32> {
+    run_with(self_bytes, argv, request_permissions)
 }
 
 /// [`run`] with the macOS permission request injected, so tests can
@@ -139,7 +149,11 @@ fn run(self_bytes: Result<Vec<u8>>) -> Result<i32> {
 /// prompting. (Exit codes and diagnostics are unchanged: the app
 /// crate prints the same corrupt/empty/lock messages the old
 /// parse preflight here used to gate on.)
-fn run_with(self_bytes: Result<Vec<u8>>, request_permissions: impl FnOnce()) -> Result<i32> {
+fn run_with(
+    self_bytes: Result<Vec<u8>>,
+    argv: &[OsString],
+    request_permissions: impl FnOnce(),
+) -> Result<i32> {
     // The reference `extp_etl` runner's `Main()` takes no args and always
     // plays the embedded payload — so a COMPILED exe ignores argv even
     // when given a file (`compiled.exe other.mcr` still plays the
@@ -154,7 +168,7 @@ fn run_with(self_bytes: Result<Vec<u8>>, request_permissions: impl FnOnce()) -> 
         }
         Err(e) => e,
     };
-    match payload_arg()? {
+    match payload_arg(argv)? {
         Some((payload, source)) => Ok(app::play_payload_source_with_before_playback(
             &payload,
             source,
@@ -196,7 +210,9 @@ fn main() -> ExitCode {
     // specified `extp_etl` runner ignores argv entirely, so a compiled
     // exe invoked as `macro.exe --help` must still play its embedded
     // payload, and `runner file.mcr -h` plays the file.
-    let args: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
+    // `args_os`, not the lossy variant: the positional payload path
+    // may be non-UTF-8 (legal on Unix) and must open verbatim.
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // `--` ends option scanning: only the region BEFORE it can carry a
     // help flag, and anything after it is a positional payload
     // candidate (`-- -h` plays the file named `-h`, never usage).
@@ -234,14 +250,17 @@ fn main() -> ExitCode {
     if no_embedded {
         let unknown = unknown_flags(&args);
         if let Some(flag) = unknown.first() {
-            openrecorder_engine::err_line!("openrecorder-run: unknown option {flag}");
+            openrecorder_engine::err_line!(
+                "openrecorder-run: unknown option {}",
+                flag.to_string_lossy()
+            );
             openrecorder_engine::err_line!("{USAGE}");
             return ExitCode::FAILURE;
         }
     }
     // Panic net: a backend/engine panic must not unwind out of `main`
     // with a bare abort — report it like the other binaries' catch-all.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self_bytes))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self_bytes, &args))) {
         Ok(Ok(code)) => ExitCode::from(code as u8),
         Ok(Err(e)) => {
             openrecorder_engine::err_line!("openrecorder-run: {e:#}");
@@ -263,8 +282,8 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    fn argv(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(|s| s.to_string()).collect()
+    fn argv(parts: &[&str]) -> Vec<OsString> {
+        parts.iter().map(OsString::from).collect()
     }
 
     #[test]
@@ -277,7 +296,7 @@ mod tests {
         let dash_h = argv(&["--", "-h"]);
         let p = positional_args(&dash_h);
         assert_eq!(p.len(), 1);
-        assert_eq!(p[0], "-h");
+        assert_eq!(p[0].as_os_str(), "-h");
         let two = argv(&["--", "--help", "x.mcr"]);
         assert_eq!(positional_args(&two).len(), 2);
         // Positionals on both sides of `--` both count.
@@ -318,7 +337,7 @@ mod tests {
         let compiled = app::append_payload(b"MZtemplate", b"DELAY : notanint\n");
         let prompted = std::rc::Rc::new(std::cell::Cell::new(false));
         let prompted2 = std::rc::Rc::clone(&prompted);
-        let code = run_with(Ok(compiled), move || prompted2.set(true)).unwrap();
+        let code = run_with(Ok(compiled), &[], move || prompted2.set(true)).unwrap();
         assert_eq!(code, 1);
         assert!(
             !prompted.get(),
@@ -334,11 +353,32 @@ mod tests {
         let compiled = app::append_payload(b"MZtemplate", b"");
         let prompted = std::rc::Rc::new(std::cell::Cell::new(false));
         let prompted2 = std::rc::Rc::clone(&prompted);
-        let code = run_with(Ok(compiled), move || prompted2.set(true)).unwrap();
+        let code = run_with(Ok(compiled), &[], move || prompted2.set(true)).unwrap();
         assert_eq!(code, 0);
         assert!(
             !prompted.get(),
             "permission request fired for an empty payload"
         );
+    }
+
+    /// Non-UTF-8 positional paths (legal on Unix) must survive argv
+    /// parsing byte-for-byte: the lossy argv baked U+FFFD into the
+    /// name, so the runner opened a different file than named — and
+    /// when a macro existed under the mangled name it played THAT
+    /// macro and exited 0 instead of the named one.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_positional_path_survives_argv_parsing() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let path = OsString::from_vec(b"bad-\xff.mcr".to_vec());
+        let args = vec![path];
+        let positional = positional_args(&args);
+        assert_eq!(positional.len(), 1);
+        assert_eq!(positional[0].as_os_str().as_bytes(), b"bad-\xff.mcr");
+        assert!(unknown_flags(&args).is_empty());
+        // A non-UTF-8 dash arg is still an unknown flag, not a file.
+        let flag = vec![OsString::from_vec(b"-\xff".to_vec())];
+        assert_eq!(unknown_flags(&flag).len(), 1);
+        assert!(positional_args(&flag).is_empty());
     }
 }
