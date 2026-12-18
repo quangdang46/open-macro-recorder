@@ -4063,6 +4063,10 @@ fn block_grab_mask() -> u32 {
     )
 }
 
+const BLOCK_INPUT_REGRAB_WARNING: &str =
+    "openrecorder: warning: Linux block_input could not grab a \
+     newly attached X11 input device — it stays unblocked";
+
 /// Warn once per failure KIND: the three block-input warnings
 /// used to share one `Once`, so an initial-grab failure suppressed
 /// the hotplug re-grab warning (and vice versa) for the process.
@@ -4073,7 +4077,19 @@ fn block_grab_mask() -> u32 {
 /// generic block-input-unavailable GUI warning for them.
 fn warn_block_once(kind: &str, msg: &str) {
     static WARNED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
-    let claimed = WARNED
+    warn_block_once_into(&WARNED, &PENDING_BACKEND_WARNINGS, kind, msg);
+}
+
+/// [`warn_block_once`] over explicit slots so the warn-once +
+/// pending-stash behaviour is testable without the process-wide
+/// statics. Returns whether this call claimed `kind`.
+fn warn_block_once_into(
+    warned: &Mutex<Option<std::collections::HashSet<String>>>,
+    pending: &Mutex<Vec<(String, String)>>,
+    kind: &str,
+    msg: &str,
+) -> bool {
+    let claimed = warned
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(Default::default)
@@ -4081,9 +4097,10 @@ fn warn_block_once(kind: &str, msg: &str) {
     if claimed {
         crate::err_line!("{msg}");
         if kind == "block-input-regrab" {
-            stash_pending_backend_warning(kind, msg);
+            stash_pending_into(pending, kind, msg);
         }
     }
+    claimed
 }
 
 /// Grab every currently-present blockable device not already in
@@ -4109,7 +4126,20 @@ fn grab_blockable_devices(
         .and_then(|c| c.reply().ok())
     {
         Some(r) => r.infos,
-        None => return false,
+        None => {
+            // A failed device query on a hotplug re-grab is the
+            // same degradation as a refused grab — the newly
+            // attached device stays unblocked — but it used to
+            // return silently, so playback believed every device
+            // was blocked. Warn once like the grab-failure arm.
+            // The initial query stays stderr-free here: playback
+            // already queues the generic block-input-unavailable
+            // GUI warning when the initial grab fails.
+            if !initial {
+                warn_block_once("block-input-regrab", BLOCK_INPUT_REGRAB_WARNING);
+            }
+            return false;
+        }
     };
     let targets: Vec<u16> = devices
         .iter()
@@ -4159,11 +4189,7 @@ fn grab_blockable_devices(
             );
             return false;
         } else {
-            warn_block_once(
-                "block-input-regrab",
-                "openrecorder: warning: Linux block_input could not grab a \
-                 newly attached X11 input device — it stays unblocked",
-            );
+            warn_block_once("block-input-regrab", BLOCK_INPUT_REGRAB_WARNING);
         }
     }
     grabbed.extend(newly);
@@ -4240,8 +4266,11 @@ fn block_loop(
             return None;
         }
         // Hotplug notifications (best-effort: without them devices
-        // present at block time are still blocked).
-        let _ = conn
+        // present at block time are still blocked, but a device
+        // plugged in mid-playback is never re-grabbed — warn once
+        // below, after the initial grab succeeds, instead of
+        // leaving that degradation silent).
+        let hotplug_watched = conn
             .xinput_xi_select_events(
                 root,
                 &[XiMask {
@@ -4249,10 +4278,19 @@ fn block_loop(
                     mask: vec![XIEventMask::HIERARCHY],
                 }],
             )
-            .map(|c| c.check());
+            .map(|c| c.check().is_ok())
+            .unwrap_or(false);
         let mut grabbed = Vec::new();
         if !grab_blockable_devices(&conn, root, &mut grabbed, true) {
             return None;
+        }
+        if !hotplug_watched {
+            warn_block_once(
+                "block-input-regrab",
+                "openrecorder: warning: Linux block_input could not watch \
+                 for newly attached X11 input devices — a device plugged \
+                 in during playback stays unblocked",
+            );
         }
         Some((conn, root, grabbed))
     })();
@@ -5336,6 +5374,41 @@ mod tests {
         assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
         assert!(warnings[0].contains("could not grab a newly attached"));
         assert!(drain_warnings(&host).is_empty());
+    }
+
+    #[test]
+    fn block_regrab_warning_stashes_pending_once_per_kind() {
+        // Both re-grab failure arms (refused grab and failed
+        // device query on hotplug) warn through this path: the
+        // first claim stashes the GUI warning (prefix stripped),
+        // repeats claim nothing, and an initial-grab kind stays
+        // stderr-only because playback already queues the generic
+        // block-input-unavailable warning for it.
+        let warned: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+        let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        assert!(warn_block_once_into(
+            &warned,
+            &pending,
+            "block-input-regrab",
+            BLOCK_INPUT_REGRAB_WARNING,
+        ));
+        assert!(!warn_block_once_into(
+            &warned,
+            &pending,
+            "block-input-regrab",
+            BLOCK_INPUT_REGRAB_WARNING,
+        ));
+        assert!(warn_block_once_into(
+            &warned,
+            &pending,
+            "block-input-grab-failed",
+            "openrecorder: warning: initial grab failed",
+        ));
+        let pending = pending.lock().unwrap();
+        assert_eq!(pending.len(), 1, "pending: {pending:?}");
+        assert_eq!(pending[0].0, "block-input-regrab");
+        assert!(pending[0].1.contains("newly attached"), "{pending:?}");
+        assert!(!pending[0].1.starts_with("openrecorder:"), "{pending:?}");
     }
 
     #[test]
