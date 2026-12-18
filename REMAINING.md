@@ -6,6 +6,27 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head a374ff1: app cli 32/0, engine block_ 10/0+1
+  ignored, engine single_instance 31/0; slice-level ui non-UTF8
+  6/0 and windows-gnu/aarch64-apple-darwin cross-checks): `--play`
+  and the GUI open path now take argv paths verbatim via `args_os`
+  like the runner — a non-UTF-8 macro path (legal on Unix) opens,
+  saves, reloads and forwards (second-instance wire v2 raw bytes,
+  legacy layout kept for plain UTF-8) as the file actually named
+  instead of a U+FFFD-mangled namesake; the scheduler refuses a
+  non-UTF-8 macro with a message and Recent skips it rather than
+  recording a mangled name. And a Linux block-input grab thread
+  dying mid-playback (X connection loss or panic) now queues a
+  warn-once `block-input-grab-lost` warning instead of leaving
+  playback believing input is blocked; revoked device ids are
+  forgotten so re-enable/reused ids re-grab, and a dead grab slot
+  respawns or reports unblocked honestly. Residuals: picker/
+  file-drop still reject non-UTF-8 with a message (old guard, API
+  now takes `&Path`), title display and Windows LastOpenFile stay
+  lossy, half-open X connections warn only once the socket errors,
+  only the first warning per kind gets a GUI dialog, and
+  real-desktop GUI/hotplug behaviour remains DOC-20.
 - Three more audit slices merged 2026-12-18 (targeted tests green
   on the merged head: app openrecorder-run bin 6/0, ui
   text_field_context_menu 3/0 under Xvfb, engine block_regrab
