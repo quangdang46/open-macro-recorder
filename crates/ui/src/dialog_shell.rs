@@ -1774,11 +1774,37 @@ fn confirm_save_overwrite(path: &Path) -> OverwriteAnswer {
     }
 }
 
+/// True when a save pick names a directory rather than a file: an
+/// existing directory, a trailing-separator / `.` / `..` spelling
+/// (`Path::file_name` normalizes `foo/.` to `foo`, hiding the
+/// directory intent), or a path with no file name at all (`/`, `.`,
+/// `..`, empty). Native save dialogs never return these, but the
+/// typed-path fallback picker pre-fills the home directory with a
+/// trailing separator — pressing OK without typing a name used to
+/// append the `DefaultExt` to the raw string and write a hidden
+/// `~/.exe` / `~/.mcr`, reporting success for a file the user never
+/// named. The compile CLI rejects the same `-o` shapes outright.
+fn save_pick_is_directory_like(path: &Path) -> bool {
+    let raw = path.as_os_str().as_encoded_bytes();
+    raw.ends_with(b"/")
+        || raw.ends_with(b"/.")
+        || raw.ends_with(b"/..")
+        || (cfg!(windows)
+            && (raw.ends_with(b"\\") || raw.ends_with(b"\\.") || raw.ends_with(b"\\..")))
+        || path.file_name().is_none()
+        || path.is_dir()
+}
+
 /// Save-picker loop shared by Save As / Compile to EXE / COPY FILE
 /// browse: pick, append `default_ext` when the name has no extension
 /// (`DefaultExt` compatibility — see [`dotnet_has_extension`]), then
 /// run the overwrite confirm on that final path. `None` = cancelled
-/// (or the confirm prompt could not run).
+/// (or the confirm prompt could not run). A directory-like pick
+/// (see [`save_pick_is_directory_like`]) re-shows the picker, like
+/// the overwrite prompt's "No" — checked both on the raw pick and
+/// on the final path, so typing `foo` when `foo.exe` is an existing
+/// directory also re-prompts instead of confirming an overwrite of
+/// a directory.
 fn pick_save_path(
     mut pick: impl FnMut() -> Option<PathBuf>,
     default_ext: Option<&str>,
@@ -1786,6 +1812,9 @@ fn pick_save_path(
 ) -> Option<PathBuf> {
     loop {
         let path = pick()?;
+        if save_pick_is_directory_like(&path) {
+            continue;
+        }
         let path = match default_ext {
             Some(ext) if !dotnet_has_extension(&path) => {
                 let mut s = path.into_os_string();
@@ -1795,6 +1824,9 @@ fn pick_save_path(
             }
             _ => path,
         };
+        if path.is_dir() {
+            continue;
+        }
         match confirm(&path) {
             OverwriteAnswer::Proceed => return Some(path),
             OverwriteAnswer::Repick => continue,
@@ -6741,6 +6773,51 @@ mod tests {
             |_| OverwriteAnswer::Abort,
         );
         assert_eq!(picked, None);
+    }
+
+    /// Compile-dialog audit: the typed-path fallback picker pre-fills
+    /// the home directory WITH a trailing separator (`~/`), so
+    /// pressing OK without typing a file name returned a directory
+    /// path — and `pick_save_path` then appended the `DefaultExt`
+    /// to the raw string, compiling to a hidden `~/.exe` (likewise
+    /// `/` -> `/.exe`, `.` -> `..exe`, `foo/..` -> `foo/...exe`)
+    /// while reporting "Build successful" for a file the user never
+    /// named and cannot find. The compile CLI already rejects
+    /// `-o` values with no file name; the save pick must re-show
+    /// the picker for directory-like picks instead, including an
+    /// existing directory whose name already carries the extension
+    /// (which previously got an overwrite prompt for a directory).
+    #[test]
+    fn save_pick_reprompts_for_directory_like_paths() {
+        let dir =
+            std::env::temp_dir().join(format!("or_save_pick_dir_{}", std::process::id()));
+        let exe_dir = dir.join("already.exe");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let mut picks = vec![
+            Some(PathBuf::from("/home/user/")),
+            Some(PathBuf::from("/tmp")),
+            Some(PathBuf::from(".")),
+            Some(PathBuf::from("..")),
+            Some(PathBuf::from("/")),
+            Some(PathBuf::from("foo/..")),
+            Some(PathBuf::from("foo/.")),
+            Some(exe_dir.clone()),
+            Some(PathBuf::from("/tmp/real")),
+        ]
+        .into_iter();
+        let mut confirmed: Vec<PathBuf> = Vec::new();
+        let picked = pick_save_path(
+            || picks.next().flatten(),
+            Some("exe"),
+            |path| {
+                confirmed.push(path.to_path_buf());
+                OverwriteAnswer::Proceed
+            },
+        );
+        assert_eq!(picked, Some(PathBuf::from("/tmp/real.exe")));
+        // The overwrite confirm only ever sees the real final path.
+        assert_eq!(confirmed, vec![PathBuf::from("/tmp/real.exe")]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Scheduler/compile-dialog audit: the compile CLI and the
