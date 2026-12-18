@@ -1779,9 +1779,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             let timer = slint::Timer::default();
             timer.start(slint::TimerMode::Repeated, SHELL_TICK * 4, move || {
                 guard_ui_action(|| {
-                    if state
-                        .borrow_mut()
-                        .sched_launch_deferred(dialog_shell::welcome_dialog_open())
+                    if dialog_shell::blocking_dialog_open()
+                        || state
+                            .borrow_mut()
+                            .sched_launch_deferred(dialog_shell::welcome_dialog_open())
                     {
                         return;
                     }
@@ -2065,12 +2066,28 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     }
                 }
 
+                // A blocking native dialog (dirty-exit/discard/
+                // overwrite prompt, file picker) is awaiting an
+                // answer: this tick is running inside its modal
+                // loop. Defer every drain that could replace the
+                // document or stack a second prompt until it
+                // closes — the queues stay untouched and retry on
+                // the next tick, so a forwarded open/drop/reload
+                // is delayed, never dropped, and the pending
+                // answer can only apply to the document it was
+                // prompted about.
+                let blocking_dialog = dialog_shell::blocking_dialog_open();
+
                 // Second-instance requests (`ShowMe`).
-                let reqs: Vec<eng::ShowMeRequest> = pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .drain(..)
-                    .collect();
+                let reqs: Vec<eng::ShowMeRequest> = if blocking_dialog {
+                    Vec::new()
+                } else {
+                    pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .drain(..)
+                        .collect()
+                };
                 // `LastOpenFile` is last-writer-wins: N rapid second
                 // instances each broadcast WM_SHOWME, and EVERY handler
                 // reads the registry value at handle time — i.e. the
@@ -2090,7 +2107,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // the owner or transport is live — with a notice, so
                 // the gesture is never silently swallowed.
                 ui::file_drop::try_install_file_drop(win.window(), &drop_queue);
-                for paths in ui::file_drop::drain_drops(&drop_queue) {
+                for paths in if blocking_dialog {
+                    Vec::new()
+                } else {
+                    ui::file_drop::drain_drops(&drop_queue)
+                } {
                     handle_file_drop(paths, Vec::new(), &ctx);
                 }
 
@@ -2102,7 +2123,8 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // window, so refusing it with a notice would lose
                 // the file the user just double-clicked. The batch
                 // stays queued and retries on later ticks.
-                if ui::open_documents::has_pending_open_documents()
+                if !blocking_dialog
+                    && ui::open_documents::has_pending_open_documents()
                     && ui::open_documents::should_drain_open_documents(
                         ctx.state.borrow_mut().pending_dialog_blocks(),
                         dialog_shell::welcome_dialog_open(),
@@ -2123,11 +2145,12 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // would reload the document under the open dialog or swap
                 // the recorder collection under the running macro; it
                 // fires on a later tick once the blocker clears.
-                let file_watch_events = if ui::file_watch::should_prompt_file_watch(
-                    ctx.state.borrow_mut().pending_dialog_blocks(),
-                    dialog_shell::welcome_dialog_open(),
-                    ctx.recorder.is_playing() || ctx.recorder.is_recording(),
-                ) {
+                let file_watch_events = if !blocking_dialog
+                    && ui::file_watch::should_prompt_file_watch(
+                        ctx.state.borrow_mut().pending_dialog_blocks(),
+                        dialog_shell::welcome_dialog_open(),
+                        ctx.recorder.is_playing() || ctx.recorder.is_recording(),
+                    ) {
                     ctx.state.borrow().take_file_watch_events()
                 } else {
                     Vec::new()
@@ -2187,7 +2210,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // Playback-host UI requests — real dialogs via dialog_shell
                 // (incl. the duplicate-LABEL `ShowMessage` from the playback
                 // collection, `MessageBox.Show(text, "Warning", OK, 64)`).
-                for req in recorder.take_ui_requests() {
+                for req in if blocking_dialog {
+                    Vec::new()
+                } else {
+                    recorder.take_ui_requests()
+                } {
                     // A panic inside the request drain would unwind through
                     // the Slint tick trampoline and abort — surface it via
                     // the ExceptionForm like the top-level net does.
@@ -2213,7 +2240,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // Check the guard BEFORE draining — a nested tick while a
                 // modal runs must leave the queue untouched for the outer
                 // pass's next iteration.
-                if !finish_in_progress.get() {
+                if !finish_in_progress.get() && !blocking_dialog {
                     let results = recorder.take_playback_results();
                     if !results.is_empty() {
                         finish_in_progress.set(true);
@@ -2276,7 +2303,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // before this tick) and each carries its own post-merge
                 // snapshot, so adopting in order applies every session's
                 // undo entry exactly once.
-                let merges = recorder.take_record_merges();
+                let merges = if blocking_dialog {
+                    Vec::new()
+                } else {
+                    recorder.take_record_merges()
+                };
                 if !merges.is_empty() {
                     for info in merges {
                         state.borrow_mut().adopt_recording(
