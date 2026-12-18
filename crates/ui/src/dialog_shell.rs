@@ -975,9 +975,12 @@ pub struct NativeMessageDialog {
     level: rfd::MessageLevel,
     buttons: rfd::MessageButtons,
     /// Make the second button (No) the Enter/default button instead
-    /// of the first (Yes). Only the fallback prompt can honour this
-    /// off Windows — rfd exposes no default-button API, so its
-    /// macOS/zenity dialogs keep the first-button default.
+    /// of the first (Yes). rfd exposes no default-button API, so
+    /// off Windows this routes around it: the Linux fallback prompt
+    /// takes an explicit default, and on macOS No is listed first
+    /// (see `macos_swapped_default_buttons`). Only rfd's zenity
+    /// backend would keep the first-button default, and the Linux
+    /// routing below never lets a `default_second` prompt reach it.
     default_second: bool,
 }
 
@@ -1047,12 +1050,72 @@ impl NativeMessageDialog {
                 Some(FallbackResult::Cancel) | None => rfd::MessageDialogResult::Cancel,
             };
         }
+        // macOS: no default-button API, but both rfd backends make
+        // the FIRST button the default (the parented `NSAlert`'s
+        // first-added button takes Return; the parentless
+        // `CFUserNotification` takes its first title as the default
+        // button). Listing No first through the custom-button
+        // variants therefore moves Enter to No while keeping rfd's
+        // sheet/modal/focus handling — and the blocking-dialog
+        // latch the caller already holds. No takes the default
+        // (rightmost) slot, Yes sits beside it.
+        #[cfg(target_os = "macos")]
+        if self.default_second {
+            if let Some(buttons) = macos_swapped_default_buttons(&self.buttons) {
+                let result = rfd_message_dialog()
+                    .set_title(self.title.clone())
+                    .set_description(self.description.clone())
+                    .set_level(self.level)
+                    .set_buttons(buttons)
+                    .show();
+                return macos_swapped_default_result(result);
+            }
+        }
         rfd_message_dialog()
             .set_title(self.title)
             .set_description(self.description)
             .set_level(self.level)
             .set_buttons(self.buttons)
             .show()
+    }
+}
+
+/// macOS button list that makes No the default for a
+/// `default_second` prompt: the same titles rfd's `YesNo` /
+/// `YesNoCancel` would show, with No moved to the front, where both
+/// macOS backends put the Enter/default button (see
+/// `NativeMessageDialog::show_unlatched`). The custom variants are
+/// only a vehicle for the ordering — on macOS rfd adds the titles
+/// verbatim, in order. `None` for button sets with no No to promote
+/// (the caller then shows the prompt unchanged). Pure so the
+/// mapping is unit-testable off macOS.
+#[cfg(any(target_os = "macos", test))]
+fn macos_swapped_default_buttons(buttons: &rfd::MessageButtons) -> Option<rfd::MessageButtons> {
+    match buttons {
+        rfd::MessageButtons::YesNo => Some(rfd::MessageButtons::OkCancelCustom(
+            "No".to_string(),
+            "Yes".to_string(),
+        )),
+        rfd::MessageButtons::YesNoCancel => Some(rfd::MessageButtons::YesNoCancelCustom(
+            "No".to_string(),
+            "Yes".to_string(),
+            "Cancel".to_string(),
+        )),
+        _ => None,
+    }
+}
+
+/// Result of a [`macos_swapped_default_buttons`] prompt, back in
+/// Yes/No terms. rfd reports the clicked custom title; anything
+/// else (Escape/Cancel from the parentless backend, a backend
+/// failure) is `Cancel` — the safe non-affirmative answer, never
+/// read as Yes. Pure so the mapping is unit-testable off macOS.
+#[cfg(any(target_os = "macos", test))]
+fn macos_swapped_default_result(result: rfd::MessageDialogResult) -> rfd::MessageDialogResult {
+    match result {
+        rfd::MessageDialogResult::Custom(title) if title == "Yes" => rfd::MessageDialogResult::Yes,
+        rfd::MessageDialogResult::Custom(title) if title == "No" => rfd::MessageDialogResult::No,
+        _ => rfd::MessageDialogResult::Cancel,
     }
 }
 
@@ -1388,9 +1451,11 @@ pub fn native_message_box(
 
 /// [`native_message_box`] with an explicit Enter/default button.
 /// Exact on Windows (`MB_DEFBUTTON2`) and in the Linux fallback
-/// prompt; rfd has no default-button API, so the macOS dialog keeps
-/// its first-button (Yes) default — a documented residual for the
-/// one caller that asks for `Second`.
+/// prompt; on macOS `Second` lists No first, which is where both
+/// rfd macOS backends put the default button (see
+/// `macos_swapped_default_buttons`). The one caller that asks for
+/// `Second` is the unsolicited file-watch reload prompt when Yes
+/// would discard unsaved changes.
 pub fn native_message_box_with_default(
     title: &str,
     text: &str,
@@ -5484,9 +5549,9 @@ pub fn confirm_app_close(ctx: &ShellCtx) -> bool {
     }
     // `MessageBoxIcon.Question` (32) + `MessageBoxDefaultButton`
     // `.Button1` (Yes) — exact on Windows via `MessageBoxW`
-    // (`MB_DEFBUTTON1` is 0); off Windows rfd has neither a Question
-    // level nor a default-button API (macOS NSAlert's first button =
-    // Yes coincidentally matches Button1).
+    // (`MB_DEFBUTTON1` is 0); off Windows rfd has no Question level,
+    // and Yes stays first/default there too, matching Button1 (the
+    // macOS No-first swap only applies to `Second` prompts).
     let choice = native_message_box(
         "Confirm",
         "Changes are not saved! Would you like to save your changes?",
@@ -7279,6 +7344,57 @@ mod tests {
         assert_eq!(
             native_message_result_from_id(0),
             NativeMessageResult::Cancel
+        );
+    }
+
+    /// macOS `default_second` (the dirty file-watch reload prompt):
+    /// No must be listed first — both rfd macOS backends make the
+    /// first button the Enter/default button — and the clicked
+    /// custom title must map back to the same Yes/No answer, with
+    /// anything unexpected resolving as the safe Cancel, never Yes.
+    /// Button sets without a No are left unchanged (`None`).
+    #[test]
+    fn macos_swapped_default_buttons_and_result() {
+        use rfd::MessageButtons;
+        use rfd::MessageDialogResult;
+        match macos_swapped_default_buttons(&MessageButtons::YesNo) {
+            Some(MessageButtons::OkCancelCustom(first, second)) => {
+                assert_eq!(first, "No");
+                assert_eq!(second, "Yes");
+            }
+            other => panic!("YesNo must swap to No/Yes, got {other:?}"),
+        }
+        match macos_swapped_default_buttons(&MessageButtons::YesNoCancel) {
+            Some(MessageButtons::YesNoCancelCustom(first, second, third)) => {
+                assert_eq!(first, "No");
+                assert_eq!(second, "Yes");
+                assert_eq!(third, "Cancel");
+            }
+            other => panic!("YesNoCancel must swap to No/Yes/Cancel, got {other:?}"),
+        }
+        assert!(macos_swapped_default_buttons(&MessageButtons::Ok).is_none());
+        assert!(macos_swapped_default_buttons(&MessageButtons::OkCancel).is_none());
+
+        assert_eq!(
+            macos_swapped_default_result(MessageDialogResult::Custom("No".to_string())),
+            MessageDialogResult::No
+        );
+        assert_eq!(
+            macos_swapped_default_result(MessageDialogResult::Custom("Yes".to_string())),
+            MessageDialogResult::Yes
+        );
+        assert_eq!(
+            macos_swapped_default_result(MessageDialogResult::Custom("Cancel".to_string())),
+            MessageDialogResult::Cancel
+        );
+        assert_eq!(
+            macos_swapped_default_result(MessageDialogResult::Cancel),
+            MessageDialogResult::Cancel
+        );
+        // A stray non-custom result is never read as an affirmative.
+        assert_eq!(
+            macos_swapped_default_result(MessageDialogResult::Yes),
+            MessageDialogResult::Cancel
         );
     }
 
