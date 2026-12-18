@@ -3951,6 +3951,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn play_macro_typed_replacement_char_stored_literally() {
+        // Typed/pasted field text is UTF-8 by construction: a literal
+        // U+FFFD in the field names a file really spelled that way
+        // and is stored exactly as shown — the browse picker is the
+        // only route that could silently substitute it for a
+        // non-UTF-8 name, and that route rejects instead (see
+        // `pick_browse_file_with` in the shell).
+        let cmd = shared(PlayMacroCommand {
+            filename: "a.mcr".into(),
+        });
+        PlayMacroDraft {
+            path: "dir/\u{fffd}.mcr".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::PlayMacro(ref f) if f.filename == "dir/\u{fffd}.mcr"
+        ));
+    }
+
     // -- RAS -----------------------------------------------------------------
 
     #[test]
