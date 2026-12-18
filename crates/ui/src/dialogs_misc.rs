@@ -186,8 +186,13 @@ impl SettingsDraft {
             dont_restore_position: settings.dont_restore_mouse_position_after_playback,
             playback_ignore_timeouts: settings.playback_ignore_timeouts,
             speed_position: speed_position_from_playback_speed(settings.playback_speed),
-            number_of_playbacks: settings.number_of_playbacks,
-            number_of_playbacks_text: settings.number_of_playbacks.to_string(),
+            // Mirror the load sanitize: a negative count is garbage,
+            // and clamping it to 0 would turn it into the deliberate
+            // infinite-playback sentinel — seed the single-pass
+            // default instead (over-max clamps like the spin).
+            number_of_playbacks: normalize_number_of_playbacks(settings.number_of_playbacks),
+            number_of_playbacks_text: normalize_number_of_playbacks(settings.number_of_playbacks)
+                .to_string(),
             pause_play: HotkeyChord::from_settings(
                 settings.pause_play_key,
                 settings.pause_play_key_mod,
@@ -215,7 +220,7 @@ impl SettingsDraft {
     pub fn apply_to_settings(&self, settings: &mut Settings) {
         settings.record_mouse_moves = self.record_mouse_moves;
         settings.playback_speed = playback_speed_from_position(self.speed_position);
-        settings.number_of_playbacks = self.number_of_playbacks.clamp(0, MAX_NUMBER_OF_PLAYBACKS);
+        settings.number_of_playbacks = normalize_number_of_playbacks(self.number_of_playbacks);
         settings.auto_play_shell_open = self.auto_play_shell_open;
         settings.enable_mouse_recording = self.enable_mouse_rec;
         settings.enable_keyboard_recording = self.enable_keyboard_rec;
@@ -346,12 +351,19 @@ impl SettingsDraft {
     /// Unparseable playbacks text rejects the same way (U2) — the
     /// message rides the same error channel the shell already shows.
     pub fn commit(&self, settings: &mut Settings) -> Result<(), HotkeyConflict> {
+        // Not `parse_spin_text`'s plain designer clamp: 0 is the
+        // deliberate infinite-playback sentinel, so a typed
+        // negative — or a fraction in (0, 1) that truncates to 0 —
+        // must reject like garbage instead of silently committing
+        // infinite playback. An explicit 0 still means infinite,
+        // and over-max still clamps.
         let number_of_playbacks =
-            parse_spin_text(&self.number_of_playbacks_text, 0, MAX_NUMBER_OF_PLAYBACKS).ok_or(
-                HotkeyConflict {
+            openrecorder_engine::parse_updown_decimal(&self.number_of_playbacks_text)
+                .filter(|v| *v == 0.0 || *v >= 1.0)
+                .map(|v| v.trunc().clamp(0.0, MAX_NUMBER_OF_PLAYBACKS as f64) as i32)
+                .ok_or(HotkeyConflict {
                     message: "Invalid number in \"Number of playbacks\".",
-                },
-            )?;
+                })?;
         let ui_scale_percent = parse_spin_text(
             &self.ui_scale_percent_text,
             UI_SCALE_PERCENT_MIN,
@@ -386,6 +398,19 @@ impl SettingsDraft {
             return Err(SettingsCommitError::Persist(e));
         }
         Ok(())
+    }
+}
+
+/// Stored/draft playback count -> representable value: 0 (infinite)
+/// and in-range counts pass, over-max clamps to the spin maximum,
+/// and a negative resets to the single-pass default — clamping it
+/// to 0 would silently turn garbage into infinite playback (the
+/// same rule the settings load sanitize applies).
+fn normalize_number_of_playbacks(value: i32) -> i32 {
+    if value < 0 {
+        1
+    } else {
+        value.min(MAX_NUMBER_OF_PLAYBACKS)
     }
 }
 
@@ -1797,6 +1822,51 @@ mod tests {
         let draft = SettingsDraft::from_settings(&stored);
         assert_eq!(draft.ui_scale_percent, UI_SCALE_PERCENT_MAX);
         assert_eq!(draft.ui_scale_percent_text, "300");
+    }
+
+    #[test]
+    fn settings_playbacks_negative_text_never_becomes_infinite() {
+        // 0 is the deliberate "infinite playback" sentinel, so a
+        // typed negative (or a fraction that truncates to 0) must
+        // not clamp into it on OK — the dialog stays open with the
+        // live settings untouched, like garbage text. An explicit
+        // 0 still commits as infinite, and over-max still clamps.
+        let mut settings = Settings::default();
+        for bad in ["-5", "-1", "0.5"] {
+            let mut draft = SettingsDraft::from_settings(&settings);
+            draft.number_of_playbacks_text = bad.into();
+            assert_eq!(
+                draft.commit(&mut settings).unwrap_err().message,
+                "Invalid number in \"Number of playbacks\".",
+                "{bad:?} must reject instead of becoming infinite (0)"
+            );
+            assert_eq!(settings.number_of_playbacks, 1);
+        }
+        let mut draft = SettingsDraft::from_settings(&settings);
+        draft.number_of_playbacks_text = "0".into();
+        draft.commit(&mut settings).unwrap();
+        assert_eq!(settings.number_of_playbacks, 0);
+        draft.number_of_playbacks_text = "999999".into();
+        draft.commit(&mut settings).unwrap();
+        assert_eq!(settings.number_of_playbacks, MAX_NUMBER_OF_PLAYBACKS);
+        // A stored negative (hand-edited / in-memory garbage) seeds
+        // as the single-pass default the load sanitize uses, so an
+        // untouched OK neither wedges nor turns it infinite; the
+        // reopened dialog shows the saved value.
+        let stored = Settings {
+            number_of_playbacks: -5,
+            ..Default::default()
+        };
+        let draft = SettingsDraft::from_settings(&stored);
+        assert_eq!(draft.number_of_playbacks, 1);
+        assert_eq!(draft.number_of_playbacks_text, "1");
+        let mut back = stored.clone();
+        draft.commit(&mut back).unwrap();
+        assert_eq!(back.number_of_playbacks, 1);
+        assert_eq!(
+            SettingsDraft::from_settings(&back).number_of_playbacks_text,
+            "1"
+        );
     }
 
     /// WinSpinInt buffer discipline (same class as the Schedule
