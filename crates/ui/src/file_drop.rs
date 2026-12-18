@@ -14,9 +14,12 @@
 //! - Pure drop planning ([`plan_main_drop`]/[`plan_launcher_drop`]):
 //!   which path (if any) opens, which paths are added, and a human
 //!   notice for EVERY path that is not acted on (folder, non-`.mcr`,
-//!   extra `.mcr` beyond the first, duplicate launcher entry,
-//!   non-UTF-8 name). Nothing dropped is ever silently swallowed, and
-//!   a drop with no openable `.mcr` never touches the document — the
+//!   extra `.mcr` beyond the first, duplicate launcher entry, and —
+//!   launcher only — a non-UTF-8 name, which its `String`-typed entry
+//!   store cannot hold; the main window opens such a name verbatim,
+//!   like the argv/Open-picker paths). Nothing dropped is ever
+//!   silently swallowed, and a drop with no openable `.mcr` never
+//!   touches the document — the
 //!   dirty-document prompt only runs when a file will actually open.
 //! - Delivery on every platform goes through the winit event filter:
 //!   winit 0.30 already implements the OS side (XDND with
@@ -169,6 +172,7 @@ pub fn is_mcr_path(path: &Path) -> bool {
 /// `File::open`.
 fn reject_reason_with(
     path: &Path,
+    require_utf8: bool,
     probe_readable: &mut dyn FnMut(&Path) -> std::io::Result<()>,
 ) -> Option<String> {
     if path.is_dir() {
@@ -183,11 +187,14 @@ fn reject_reason_with(
             path.display()
         ));
     }
-    if path.to_str().is_none() {
-        // The document layer is String-pathed (like the file picker,
-        // which reports this instead of mangling to U+FFFD).
+    if require_utf8 && path.to_str().is_none() {
+        // Launcher only: entries persist as JSON strings, so a
+        // non-UTF-8 name cannot be stored without mangling it to a
+        // U+FFFD namesake that would replay the wrong file. The main
+        // window's document layer is `&Path`-typed and opens the
+        // name verbatim (Recent skips it at its own boundary).
         return Some(format!(
-            "{} has a name that cannot be represented and was not opened.",
+            "{} has a name that cannot be represented and was not added.",
             path.display()
         ));
     }
@@ -243,7 +250,7 @@ fn plan_main_drop_with(
 ) -> MainDropPlan {
     let mut plan = MainDropPlan::default();
     for path in paths {
-        if let Some(reason) = reject_reason_with(path, probe_readable) {
+        if let Some(reason) = reject_reason_with(path, false, probe_readable) {
             plan.notices.push(reason);
         } else if plan.open.is_none() {
             plan.open = Some(path.clone());
@@ -277,7 +284,7 @@ fn plan_launcher_drop_with(
 ) -> LauncherDropPlan {
     let mut plan = LauncherDropPlan::default();
     for path in paths {
-        if let Some(reason) = reject_reason_with(path, probe_readable) {
+        if let Some(reason) = reject_reason_with(path, true, probe_readable) {
             plan.notices.push(reason);
             continue;
         }
@@ -720,6 +727,35 @@ mod tests {
         assert_eq!(plan.open, None);
         assert!(
             plan.notices[0].contains("not a regular file"),
+            "{:?}",
+            plan.notices
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A non-UTF-8 `.mcr` name (legal on Unix) opens verbatim on the
+    /// main window — the document layer is `&Path`-typed, like the
+    /// argv/Open-picker paths — while the launcher still refuses it
+    /// with a notice, because its entries persist as JSON strings
+    /// and a lossy spelling would replay a different file.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_drop_opens_on_main_but_is_refused_by_launcher() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = temp_dir("non-utf8");
+        let name = std::ffi::OsString::from_vec(b"bad-\xff-name.mcr".to_vec());
+        let bad = dir.join(&name);
+        fs::write(&bad, "COMMENT : x\n").unwrap();
+
+        let plan = plan_main_drop(std::slice::from_ref(&bad));
+        assert_eq!(plan.open, Some(bad.clone()));
+        assert!(plan.notices.is_empty(), "{:?}", plan.notices);
+
+        let plan = plan_launcher_drop(std::slice::from_ref(&bad), &[]);
+        assert!(plan.add.is_empty());
+        assert_eq!(plan.notices.len(), 1, "{:?}", plan.notices);
+        assert!(
+            plan.notices[0].contains("cannot be represented"),
             "{:?}",
             plan.notices
         );

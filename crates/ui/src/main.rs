@@ -3105,8 +3105,8 @@ fn handle_file_drop(
         }
         return;
     };
-    // `plan_main_drop` already rejected non-UTF-8 names, so the
-    // display rendering below is exact.
+    // A non-UTF-8 name opens verbatim (`open_file` takes `&Path`);
+    // only this error/notice rendering of it is lossy.
     let path_display = path.display().to_string();
     let proceed = !ctx.state.borrow().dirty() || dialog_shell::confirm_discard_open();
     if !proceed {
