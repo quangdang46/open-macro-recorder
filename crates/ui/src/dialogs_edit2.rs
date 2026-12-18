@@ -601,12 +601,10 @@ impl IfFileExistsDraft {
     }
 
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(
-            cmd.edit_dialog_fields(),
-            Some(EditDialogFields::FilePath(_))
-        ) {
-            return Err(DialogReject::WrongCommand);
-        }
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::FilePath(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
         let filename = path_field_text(&self.path_text);
         if filename.is_empty() {
             return Err(DialogReject::MessageFocused {
@@ -615,6 +613,24 @@ impl IfFileExistsDraft {
             });
         }
         reject_last_field_separator(&filename)?;
+        // The dialog invites wildcard patterns, but a pattern with
+        // no directory part ("*.txt") can never be evaluated: the
+        // directory part is empty, so playback reports an error and
+        // takes the ELSE branch instead of scanning anywhere.
+        // Reject a newly entered bare wildcard while the dialog is
+        // still open; an unchanged stored one stays saveable so an
+        // unrelated edit is not trapped (the unmatchable-regex
+        // rule). A plain filename and a pattern with a directory
+        // ("dir\\*.txt", ".\\*.txt") are unaffected.
+        if filename != prev.filename
+            && filename.contains(['*', '?'])
+            && !filename.contains(['/', '\\'])
+        {
+            return Err(DialogReject::MessageFocused {
+                text: "Enter a directory with the wildcard please — a pattern like \"*.txt\" on its own cannot be checked. Use e.g. \".\\*.txt\" for the current directory.",
+                focus: "path",
+            });
+        }
         cmd.apply_edit_dialog_fields(&EditDialogFields::FilePath(
             openrecorder_engine::command::FilePathDialogFields { filename },
         ));
@@ -2664,6 +2680,65 @@ mod tests {
         let hooks = Edit2DialogHooks::default();
         assert_eq!(draft.test(&cmd, &host, &hooks, &NoFocus), Some(true));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn if_file_exists_rejects_new_bare_wildcard() {
+        // A wildcard pattern with no directory part can never be
+        // evaluated (empty directory part), so a newly entered one
+        // rejects and leaves the stored command untouched instead
+        // of closing the dialog on a pattern that only errors at
+        // playback.
+        let cmd = shared(IfFileExistsCommand {
+            filename: "missing.xyz".into(),
+        });
+        for bare in ["*.txt", "?.tmp", "file?.txt", " \"*.txt\" "] {
+            let reject = IfFileExistsDraft {
+                path_text: bare.into(),
+            }
+            .commit(&cmd)
+            .unwrap_err();
+            assert!(
+                matches!(
+                    reject,
+                    DialogReject::MessageFocused { focus: "path", .. }
+                ),
+                "{bare}: {reject:?}"
+            );
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::FilePath(ref f) if f.filename == "missing.xyz"
+            ));
+        }
+        // A pattern with a directory and a plain filename save fine.
+        for ok in [".\\*.txt", "dir/*.txt", "plain.txt"] {
+            IfFileExistsDraft {
+                path_text: ok.into(),
+            }
+            .commit(&cmd)
+            .unwrap();
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::FilePath(ref f) if f.filename == ok
+            ));
+        }
+        // An unchanged stored bare wildcard stays saveable: opening
+        // an old macro and pressing OK must not trap the dialog.
+        let cmd = shared(IfFileExistsCommand {
+            filename: "*.txt".into(),
+        });
+        let d = IfFileExistsDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::FilePath(ref f) if f.filename == "*.txt"
+        ));
+        // Changing it to another bare wildcard rejects again.
+        assert!(IfFileExistsDraft {
+            path_text: "*.log".into(),
+        }
+        .commit(&cmd)
+        .is_err());
     }
 
     // -- window title dialogs -------------------------------------------------
