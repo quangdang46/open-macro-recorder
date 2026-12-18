@@ -421,6 +421,42 @@ pub(crate) fn indent_note_move(collection: &MacroCommandsCollection, from: usize
     });
 }
 
+/// Undo/redo of a reorder: several rows change places at once.
+/// Each `(from, to)` pair's stored `IndentCount` travels with its
+/// row — values are extracted at the `from` positions first, then
+/// inserted at the `to` positions ascending, mirroring the
+/// extract-then-insert the collection undergoes. Membership and
+/// length are unchanged, so the book stays valid throughout.
+pub(crate) fn indent_note_move_many(
+    collection: &MacroCommandsCollection,
+    moves: &[(usize, usize)],
+) {
+    with_book(collection, |book| {
+        let mut extracted: Vec<(usize, i32)> = moves
+            .iter()
+            .filter_map(|&(from, to)| book.indents.get(from).map(|&v| (to, v)))
+            .collect();
+        let mut froms: Vec<usize> = moves.iter().map(|&(from, _)| from).collect();
+        froms.sort_unstable();
+        froms.dedup();
+        let mut pos = 0usize;
+        let mut next = 0usize;
+        book.indents.retain(|_| {
+            let keep = froms.get(next) != Some(&pos);
+            if !keep {
+                next += 1;
+            }
+            pos += 1;
+            keep
+        });
+        extracted.sort_by_key(|&(to, _)| to);
+        for (to, value) in extracted {
+            let at = to.min(book.indents.len());
+            book.indents.insert(at, value);
+        }
+    });
+}
+
 /// `MoveSelected`: the swapped neighbour is re-inserted via
 /// `Items.Insert(i, val.Text, val.ImageIndex)` — a NEW `ListViewItem`
 /// whose `IndentCount` defaults to 0 (the specified copies ForeColor/SubItems/
