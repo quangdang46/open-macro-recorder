@@ -330,15 +330,10 @@ pub fn find_window_by_title(title: &str, treat_as_regex: bool) -> Option<HWND> {
     // A pattern using .NET-only syntax (AC20) is valid C# and takes the
     // no-match path instead: `invalid_regex` stays false for it, the
     // matcher never hits, and this returns `None` (the Close/Switch/
-    // Move command no-ops) — logged once here so the previously visible
-    // error does not become a silent no-op.
+    // Move command no-ops). The command layer queues the warn-once
+    // GUI warning for it — this used to log to stderr on every call.
     if ctx.invalid_regex_hit {
         panic!("parsing \"{title}\": Invalid pattern");
-    }
-    if ctx.matcher.as_ref().map_or(false, |m| m.unsupported_dotnet) {
-        crate::err_line!(
-            "openrecorder: window title pattern uses .NET-only regex syntax; treating as no match (internal notes AC20)"
-        );
     }
     if ctx.found.is_invalid() {
         None

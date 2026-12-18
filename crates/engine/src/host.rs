@@ -388,6 +388,23 @@ pub trait PlatformHost: Send + Sync {
         }))
         .ok()
     }
+    /// Playback variant of [`process_exists_checked`](Self::process_exists_checked)
+    /// for IF PROCESS EXISTS: identical matching and `None` contract,
+    /// but a pattern using .NET-only syntax no engine here can
+    /// evaluate queues the warn-once GUI warning
+    /// ([`queue_backend_warning`](Self::queue_backend_warning))
+    /// instead of the stderr-only log the btnTest path keeps (a
+    /// queued dialog would stack on the edit dialog there, while
+    /// stderr is invisible to a GUI playback user). The default
+    /// delegates to the checked variant — headless hosts keep the
+    /// deduplicated stderr line; GUI backends override.
+    fn process_exists_checked_for_playback(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+    ) -> Option<bool> {
+        self.process_exists_checked(name, treat_as_regex)
+    }
     /// Running process names without the ".exe" suffix — feeds the
     /// EditWaitProcessForm dropdown (`Process.GetProcesses().Select(
     /// p => p.ProcessName)`). Default empty like the other unsupported ops.

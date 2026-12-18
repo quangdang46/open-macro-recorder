@@ -397,6 +397,25 @@ impl LinuxHost {
             .push(msg);
     }
 
+    /// Fold process-wide pending warnings (raised with no host
+    /// reachable; already logged to stderr at raise time) into
+    /// the GUI queue, once per key for this host's lifetime.
+    fn queue_pending_backend_warnings(&self, pending: Vec<(String, String)>) {
+        for (key, msg) in pending {
+            let claimed = self
+                .warned_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key);
+            if claimed {
+                self.backend_warnings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(msg);
+            }
+        }
+    }
+
     /// Like [`Self::warn_backend`], but every failure still logs
     /// to stderr — only the GUI queue is once-per-`key`. For
     /// command failures (OPEN FILE, SHUTDOWN, LOCK) where each
@@ -1392,9 +1411,9 @@ impl X11Capture {
             panic!("parsing \"{title}\": Invalid pattern");
         }
         if matcher.unsupported_dotnet {
-            crate::err_line!(
-                "openrecorder: window title pattern uses .NET-only regex syntax; treating as no match (internal notes AC20)"
-            );
+            // No match; the command layer queues the warn-once GUI
+            // warning (this used to log to stderr on every call —
+            // twice per MOVE WINDOW).
             return None;
         }
         windows
@@ -1809,8 +1828,10 @@ fn moveresize_data(rect: Rect) -> [u32; 5] {
 fn apply_frame_extents(rect: Rect, extents: [u32; 4]) -> Rect {
     // i64 arithmetic: clamping the extent to i32::MAX first would
     // land one short of i32::MIN on the subtract side.
-    let sub = |edge: i32, v: u32| (edge as i64 - v as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-    let add = |edge: i32, v: u32| (edge as i64 + v as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let sub =
+        |edge: i32, v: u32| (edge as i64 - v as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let add =
+        |edge: i32, v: u32| (edge as i64 + v as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
     Rect::new(
         sub(rect.left, extents[0]),
         sub(rect.top, extents[2]),
@@ -2112,8 +2133,41 @@ fn warn_session_once() {
     ONCE.call_once(|| {
         if let Some(msg) = linux_session_diagnostic(linux_session()) {
             crate::err_line!("{msg}");
+            // Also queue it for the GUI: most callers here are
+            // free functions with no host (connect paths, the
+            // modal-dialog helper, the block-input thread), so the
+            // warning is stashed process-wide and the next
+            // `take_backend_warnings` drain folds it into the
+            // warn-once queue. Headless runs have no LinuxHost to
+            // drain it and keep the stderr line only.
+            stash_pending_backend_warning("linux-session", msg);
         }
     });
+}
+
+/// Process-wide pending backend warnings raised where no
+/// `LinuxHost` is reachable (session diagnostic, block-input
+/// re-grab on its grab thread). Drained by
+/// `LinuxHost::take_backend_warnings` into the same warn-once GUI
+/// queue; the stderr line is logged at raise time, so draining
+/// must not log again.
+static PENDING_BACKEND_WARNINGS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+fn stash_pending_backend_warning(key: &str, msg: &str) {
+    stash_pending_into(&PENDING_BACKEND_WARNINGS, key, msg);
+}
+
+fn stash_pending_into(slot: &Mutex<Vec<(String, String)>>, key: &str, msg: &str) {
+    // Queued dialogs carry the bare message; the raise-time
+    // stderr line keeps its prefix.
+    let msg = msg
+        .strip_prefix("openrecorder: warning: ")
+        .unwrap_or(msg)
+        .to_string();
+    let mut pending = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if !pending.iter().any(|(k, _)| k == key) {
+        pending.push((key.to_string(), msg));
+    }
 }
 
 /// `_NET_WM_STATE` list with `modal` appended iff absent — the
@@ -4009,9 +4063,27 @@ fn block_grab_mask() -> u32 {
     )
 }
 
-fn warn_block_once(msg: &str) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| crate::err_line!("{msg}"));
+/// Warn once per failure KIND: the three block-input warnings
+/// used to share one `Once`, so an initial-grab failure suppressed
+/// the hotplug re-grab warning (and vice versa) for the process.
+/// The re-grab failure also queues for the GUI via the pending
+/// stash — the grab thread has no host, and playback otherwise
+/// continues believing the newly attached device is blocked. The
+/// initial failures stay stderr here: playback already queues the
+/// generic block-input-unavailable GUI warning for them.
+fn warn_block_once(kind: &str, msg: &str) {
+    static WARNED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+    let claimed = WARNED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(kind.to_string());
+    if claimed {
+        crate::err_line!("{msg}");
+        if kind == "block-input-regrab" {
+            stash_pending_backend_warning(kind, msg);
+        }
+    }
 }
 
 /// Grab every currently-present blockable device not already in
@@ -4049,6 +4121,7 @@ fn grab_blockable_devices(
         .collect();
     if initial && targets.is_empty() {
         warn_block_once(
+            "block-input-no-devices",
             "openrecorder: warning: Linux block_input found no physical X11 \
              input devices to block — BlockInputOnPlayback will be a no-op",
         );
@@ -4079,6 +4152,7 @@ fn grab_blockable_devices(
             }
             let _ = conn.flush();
             warn_block_once(
+                "block-input-grab-failed",
                 "openrecorder: warning: Linux block_input could not grab every \
                  physical X11 input device (another client may hold a grab) — \
                  BlockInputOnPlayback will be a no-op",
@@ -4086,6 +4160,7 @@ fn grab_blockable_devices(
             return false;
         } else {
             warn_block_once(
+                "block-input-regrab",
                 "openrecorder: warning: Linux block_input could not grab a \
                  newly attached X11 input device — it stays unblocked",
             );
@@ -4285,6 +4360,12 @@ impl PlatformHost for LinuxHost {
                 );
             }
         }
+        let pending = std::mem::take(
+            &mut *PENDING_BACKEND_WARNINGS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        self.queue_pending_backend_warnings(pending);
         std::mem::take(
             &mut *self
                 .backend_warnings
@@ -4995,10 +5076,41 @@ impl PlatformHost for LinuxHost {
 
     // ---- processes / launchers: real already in HeadlessHost ----
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
-        self.inner.process_exists(name, treat_as_regex)
+        // Playback (WAIT FOR PROCESS polls this): queue the
+        // warn-once GUI warning for an unevaluatable pattern
+        // instead of the headless inner host's stderr-only log.
+        crate::backends::process_match::process_name_matches_warned(
+            &self.inner.process_names(),
+            name,
+            treat_as_regex,
+            Some(&|pattern, what| {
+                self.warn_backend(
+                    &crate::backends::process_match::unsupported_process_pattern_key(pattern),
+                    crate::backends::process_match::unsupported_process_pattern_warning(what),
+                );
+            }),
+        )
     }
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
         self.inner.process_exists_checked(name, treat_as_regex)
+    }
+    /// IF PROCESS EXISTS playback: checked matching, GUI warning.
+    fn process_exists_checked_for_playback(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+    ) -> Option<bool> {
+        crate::backends::process_match::process_name_matches_checked_warned(
+            &self.inner.process_names(),
+            name,
+            treat_as_regex,
+            Some(&|pattern, what| {
+                self.warn_backend(
+                    &crate::backends::process_match::unsupported_process_pattern_key(pattern),
+                    crate::backends::process_match::unsupported_process_pattern_warning(what),
+                );
+            }),
+        )
     }
     fn process_names(&self) -> Vec<String> {
         self.inner.process_names()
@@ -5146,6 +5258,26 @@ impl PlatformHost for LinuxHost {
 mod tests {
     use super::*;
 
+    /// Drain queued warnings minus the process-wide session
+    /// diagnostic: it is stashed once per process and whichever
+    /// host drains first receives it, so exact-count assertions
+    /// about other warnings must not depend on test order or on
+    /// whether this machine has a DISPLAY.
+    fn drain_warnings(host: &LinuxHost) -> Vec<String> {
+        host.take_backend_warnings()
+            .into_iter()
+            .filter(|w| {
+                ![
+                    "Wayland session with XWayland",
+                    "native Wayland session without XWayland",
+                    "no X11 DISPLAY \u{2014} Linux input injection",
+                ]
+                .iter()
+                .any(|needle| w.contains(needle))
+            })
+            .collect()
+    }
+
     #[test]
     fn clipboard_serve_env_requires_exactly_one() {
         use std::ffi::OsStr;
@@ -5169,10 +5301,41 @@ mod tests {
         host.warn_backend("portal-injection", "denied".to_string());
         host.warn_backend("portal-injection", "denied again".to_string());
         host.warn_backend("portal-capture", "no stream".to_string());
-        assert_eq!(host.take_backend_warnings(), vec!["denied", "no stream"]);
-        assert!(host.take_backend_warnings().is_empty());
+        assert_eq!(drain_warnings(&host), vec!["denied", "no stream"]);
+        assert!(drain_warnings(&host).is_empty());
         host.warn_backend("portal-injection", "still denied".to_string());
-        assert!(host.take_backend_warnings().is_empty());
+        assert!(drain_warnings(&host).is_empty());
+    }
+
+    #[test]
+    fn pending_backend_warnings_queue_once_per_kind_without_prefix() {
+        // Session diagnostic / block-input re-grab are raised with
+        // no host reachable and stashed process-wide; the drain
+        // folds them into the GUI queue once per key, with the
+        // stderr prefix stripped, and a second drain (or a repeat
+        // stash of the same kind) queues nothing new.
+        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        stash_pending_into(
+            &slot,
+            "linux-session",
+            "openrecorder: warning: native Wayland session without XWayland \u{2026}",
+        );
+        stash_pending_into(&slot, "linux-session", "openrecorder: warning: again");
+        stash_pending_into(
+            &slot,
+            "block-input-regrab",
+            "openrecorder: warning: Linux block_input could not grab a newly attached X11 input device",
+        );
+        let pending = std::mem::take(&mut *slot.lock().unwrap());
+        assert_eq!(pending.len(), 2, "pending: {pending:?}");
+        assert!(pending.iter().all(|(_, m)| !m.starts_with("openrecorder:")));
+        let host = LinuxHost::new();
+        host.queue_pending_backend_warnings(pending.clone());
+        host.queue_pending_backend_warnings(pending);
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("could not grab a newly attached"));
+        assert!(drain_warnings(&host).is_empty());
     }
 
     #[test]
@@ -5191,7 +5354,7 @@ mod tests {
         assert!(host.watch_any_input(Box::new(|| {})).is_none());
         assert!(!host.window_exists("anything", false));
         assert!(!host.window_exists("anything", false));
-        let warnings = host.take_backend_warnings();
+        let warnings = drain_warnings(&host);
         assert_eq!(warnings.len(), 2, "warnings: {warnings:?}");
         assert!(
             warnings.iter().any(|w| w.contains("WAIT FOR USER")),
@@ -5203,7 +5366,7 @@ mod tests {
         );
         // Drained + deduped: polling again queues nothing new.
         assert!(!host.window_exists("anything", false));
-        assert!(host.take_backend_warnings().is_empty());
+        assert!(drain_warnings(&host).is_empty());
     }
 
     #[test]
@@ -5221,14 +5384,14 @@ mod tests {
         let host = LinuxHost::new();
         assert!(host.window_titles().is_empty());
         assert!(host.window_titles().is_empty());
-        let warnings = host.take_backend_warnings();
+        let warnings = drain_warnings(&host);
         assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
         assert!(
             warnings[0].contains("window list"),
             "warnings: {warnings:?}"
         );
         assert!(host.window_titles().is_empty());
-        assert!(host.take_backend_warnings().is_empty());
+        assert!(drain_warnings(&host).is_empty());
     }
 
     #[test]
@@ -5779,7 +5942,7 @@ mod tests {
         host.lock_workstation_with(refuse);
         // Unknown codes stay a no-op and never invoke the runner.
         host.shutdown_system_with(3, |_, _| panic!("runner must not run"));
-        let warnings = host.take_backend_warnings();
+        let warnings = drain_warnings(&host);
         assert_eq!(warnings.len(), 2, "warnings: {warnings:?}");
         assert!(
             warnings[0].contains("could not shut down") && warnings[0].contains("Access denied"),
@@ -5790,7 +5953,7 @@ mod tests {
                 && warnings[1].contains("NOT locked"),
             "warnings: {warnings:?}"
         );
-        assert!(host.take_backend_warnings().is_empty());
+        assert!(drain_warnings(&host).is_empty());
     }
 
     #[test]
@@ -5815,7 +5978,7 @@ mod tests {
         host.report_clipboard_write("clipboard-clear-failed", "clear", Some(Err("gone")));
         host.report_clipboard_write::<&str>("clipboard-set-failed", "set", Some(Ok(())));
         host.report_clipboard_write::<&str>("clipboard-clear-failed", "clear", None);
-        let warnings = host.take_backend_warnings();
+        let warnings = drain_warnings(&host);
         assert_eq!(warnings.len(), 2, "warnings: {warnings:?}");
         assert!(warnings[0].contains("clipboard set failed"), "{warnings:?}");
         assert!(
@@ -6820,7 +6983,7 @@ mod tests {
             .is_none());
         assert_eq!(host.get_cursor_pos(), None);
         std::env::set_var("DISPLAY", &real_display);
-        let warnings = host.take_backend_warnings();
+        let warnings = drain_warnings(&host);
         assert_eq!(warnings.len(), 3, "warnings: {warnings:?}");
         for needle in [
             "Linux clipboard unavailable",
@@ -6832,7 +6995,7 @@ mod tests {
                 "missing {needle:?} in {warnings:?}"
             );
         }
-        assert!(host.take_backend_warnings().is_empty());
+        assert!(drain_warnings(&host).is_empty());
     }
 
     /// Same transient-failure recovery for the injector (enigo),

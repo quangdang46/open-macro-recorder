@@ -57,11 +57,45 @@ fn unsupported_pattern_log_owed(pattern: &str) -> bool {
     }
 }
 
+/// Warning text for an unevaluatable process-name pattern, shared
+/// by the stderr log and the GUI queue so both name the same cause.
+pub(crate) fn unsupported_process_pattern_warning(what: &str) -> String {
+    format!(
+        "IF PROCESS EXISTS pattern uses .NET-only regex syntax ({what}); \
+         treating as no match (internal notes AC20)"
+    )
+}
+
+/// Dedup key for the GUI queue: one warning per distinct pattern,
+/// so a second bad pattern is not suppressed by the first.
+pub(crate) fn unsupported_process_pattern_key(pattern: &str) -> String {
+    format!("unmatchable-process-regex:{pattern}")
+}
+
 fn log_unsupported_process_pattern(pattern: &str, what: &str) {
     if unsupported_pattern_log_owed(pattern) {
         crate::err_line!(
-            "openrecorder: IF PROCESS EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
+            "openrecorder: {}",
+            unsupported_process_pattern_warning(what)
         );
+    }
+}
+
+/// Where an unevaluatable-pattern warning goes: the stderr log
+/// (headless / edit-dialog Test) or a caller-supplied sink that
+/// queues it for the GUI (playback). The sink receives the
+/// stripped pattern and the unsupported-syntax description; it
+/// owns deduplication, like `queue_backend_warning`.
+type UnsupportedPatternWarning<'a> = Option<&'a dyn Fn(&str, &str)>;
+
+fn warn_unsupported_process_pattern(
+    warn: UnsupportedPatternWarning<'_>,
+    pattern: &str,
+    what: &str,
+) {
+    match warn {
+        Some(sink) => sink(pattern, what),
+        None => log_unsupported_process_pattern(pattern, what),
     }
 }
 
@@ -77,6 +111,20 @@ pub(crate) fn process_name_matches(
     names: &[String],
     process_name: &str,
     treat_as_regex: bool,
+) -> bool {
+    process_name_matches_warned(names, process_name, treat_as_regex, None)
+}
+
+/// [`process_name_matches`] with a GUI warning sink for the
+/// unevaluatable-pattern case (WAIT FOR PROCESS playback); matching
+/// semantics are identical, including the exact-match pass running
+/// first — a pattern that literally equals a process name still
+/// matches and warns nothing.
+pub(crate) fn process_name_matches_warned(
+    names: &[String],
+    process_name: &str,
+    treat_as_regex: bool,
+    warn: UnsupportedPatternWarning<'_>,
 ) -> bool {
     let stripped = strip_exe_suffix(process_name);
     // .NET Framework `GetProcessesByName("")` does NOT throw — it
@@ -109,7 +157,7 @@ pub(crate) fn process_name_matches(
             UserRegex::Fancy(re) => names.iter().any(|n| fancy_is_match(&re, n)),
             UserRegex::Balancing(re) => names.iter().any(|n| re.is_match(n)),
             UserRegex::UnsupportedDotNet(what) => {
-                log_unsupported_process_pattern(stripped.as_ref(), what);
+                warn_unsupported_process_pattern(warn, stripped.as_ref(), what);
                 false
             }
             UserRegex::Invalid(e) => {
@@ -134,6 +182,18 @@ pub(crate) fn process_name_matches_checked(
     process_name: &str,
     treat_as_regex: bool,
 ) -> Option<bool> {
+    process_name_matches_checked_warned(names, process_name, treat_as_regex, None)
+}
+
+/// [`process_name_matches_checked`] with a GUI warning sink for
+/// the unevaluatable-pattern case (IF PROCESS EXISTS playback);
+/// the btnTest caller keeps the stderr-logging wrapper above.
+pub(crate) fn process_name_matches_checked_warned(
+    names: &[String],
+    process_name: &str,
+    treat_as_regex: bool,
+    warn: UnsupportedPatternWarning<'_>,
+) -> Option<bool> {
     let stripped = strip_exe_suffix(process_name);
     let folded = fold_case_simple(stripped.as_ref());
     if names.iter().any(|n| fold_case_simple(n) == folded) {
@@ -149,7 +209,7 @@ pub(crate) fn process_name_matches_checked(
             UserRegex::Fancy(re) => Some(names.iter().any(|n| fancy_is_match(&re, n))),
             UserRegex::Balancing(re) => Some(names.iter().any(|n| re.is_match(n))),
             UserRegex::UnsupportedDotNet(what) => {
-                log_unsupported_process_pattern(stripped.as_ref(), what);
+                warn_unsupported_process_pattern(warn, stripped.as_ref(), what);
                 Some(false)
             }
             UserRegex::Invalid(_) => None,
@@ -275,6 +335,53 @@ mod tests {
             "(?<d>c)(?<-d>)[a-z-[h]]rome",
             true
         ));
+    }
+
+    #[test]
+    fn unsupported_pattern_warns_through_sink_only_when_regex_pass_reached() {
+        // Playback (IF/WAIT FOR PROCESS) routes the unevaluatable
+        // pattern through the GUI warning sink instead of the
+        // stderr-only log; the exact-match pass still runs first,
+        // so a pattern literally equal to a process name matches
+        // and warns nothing, and a valid pattern never warns.
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let sink = |pattern: &str, what: &str| {
+            warnings
+                .borrow_mut()
+                .push((pattern.to_string(), what.to_string()));
+        };
+        assert!(!process_name_matches_warned(
+            &names(),
+            "(?(a|b)c|d)chrome.exe",
+            true,
+            Some(&sink)
+        ));
+        assert_eq!(
+            process_name_matches_checked_warned(&names(), "(?(a|b)c|d)chrome", true, Some(&sink)),
+            Some(false)
+        );
+        // The sink sees the ".exe"-stripped pattern both times (the
+        // host queue dedupes by it); branch results are unchanged.
+        let seen = warnings.borrow();
+        assert_eq!(seen.len(), 2, "warnings: {seen:?}");
+        assert!(seen.iter().all(|(p, _)| p == "(?(a|b)c|d)chrome"));
+        assert!(seen.iter().all(|(_, w)| !w.is_empty()));
+        drop(seen);
+        warnings.borrow_mut().clear();
+        let literal = vec!["(?(a|b)c|d)chrome".to_string()];
+        assert!(process_name_matches_warned(
+            &literal,
+            "(?(a|b)c|d)chrome",
+            true,
+            Some(&sink)
+        ));
+        assert!(process_name_matches_warned(
+            &names(),
+            "chrom.",
+            true,
+            Some(&sink)
+        ));
+        assert!(warnings.borrow().is_empty());
     }
 
     #[test]
