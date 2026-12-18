@@ -561,6 +561,27 @@ fn make_strip_window_non_key(window: &objc2_app_kit::NSWindow) {
 
 // ---------- Strip UI ----------
 
+/// OS close request on the strip window (Alt+F4 / WM close —
+/// reachable once the strip holds focus, e.g. after a Pause
+/// click on Linux). The strip's own Close button stops the
+/// engine and quits the event loop, but letting the window hide
+/// on its own would strand the run: playback continues — or
+/// stays paused / in WAIT FOR USER — while the tick's visibility
+/// sync only re-shows on a state transition, leaving no
+/// stop/pause control and a process that never exits. Closing
+/// the strip is the Close button, so stop playback the same
+/// way; the caller quits the loop and allows the hide. No
+/// mid-start guard is needed here (unlike the recorder /
+/// launcher strips): the strip is created before
+/// `engine.start()` but the event loop only runs after it, so
+/// a close request is always delivered to a started engine,
+/// and `stop()` ends a running, paused and waiting run alike.
+/// Returns whether the window may hide.
+fn playback_strip_close_requested(engine: &PlaybackEngine) -> bool {
+    engine.stop();
+    true
+}
+
 /// The live playback strip. Created on the thread that will run the Slint
 /// event loop (the `openrecorder-run` main thread in practice); all
 /// component access stays on that thread.
@@ -648,6 +669,28 @@ impl PlaybackStripUi {
             strip.on_close_strip(move || {
                 engine.stop();
                 let _ = slint::quit_event_loop();
+            });
+        }
+        {
+            // OS close (Alt+F4 / WM close once the strip holds
+            // focus): the default hide would strand the live run
+            // — or a paused / WAIT FOR USER one — with no stop
+            // control, because the tick only re-shows on a state
+            // transition. Closing the strip is the Close button:
+            // stop, quit the loop, then hide. A panic keeps the
+            // window shown.
+            let engine = Arc::clone(engine);
+            strip.window().on_close_requested(move || {
+                let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    playback_strip_close_requested(&engine)
+                }));
+                match stopped {
+                    Ok(true) => {
+                        let _ = slint::quit_event_loop();
+                        slint::CloseRequestResponse::HideWindow
+                    }
+                    _ => slint::CloseRequestResponse::KeepWindowShown,
+                }
             });
         }
 
@@ -1254,6 +1297,47 @@ mod tests {
             playback_strip_origin(0, 0, 1920, true, 2.0, false),
             (1373, 0)
         );
+    }
+
+    #[test]
+    fn playback_strip_os_close_stops_playback_and_allows_hide() {
+        // The strip's Close button stops the engine and quits,
+        // but an OS close (Alt+F4 / WM close once the strip
+        // holds focus, e.g. after clicking Pause on Linux) had
+        // no handler: the window hid while the run continued —
+        // or stayed paused / in WAIT FOR USER — and the tick's
+        // visibility sync only re-shows on a state transition,
+        // leaving no stop control and a process that never
+        // exits. Closing the strip must stop playback exactly
+        // like the Close button (the caller then quits + hides).
+        for (name, src) in [
+            ("live", "DELAY : 60000\n"),
+            ("paused", "PAUSE PLAYBACK\nDELAY : 60000\n"),
+            ("wait", "WAIT FOR USER : 88 : 3 : 1 : 0\n"),
+        ] {
+            let engine = engine();
+            let cmds = eng::mcr::parse_commands(src).unwrap();
+            engine.load_commands(cmds);
+            engine.start();
+            let engaged = match name {
+                "paused" => wait_for(|| engine.is_paused(), 3000),
+                "wait" => wait_for(|| engine.waiting_for_user(), 3000),
+                _ => wait_for(|| !engine.is_stopped(), 3000),
+            };
+            assert!(engaged, "{name}: run never engaged");
+            assert!(
+                playback_strip_close_requested(engine.as_ref()),
+                "{name}: close must allow the hide"
+            );
+            assert!(
+                wait_for(|| engine.finished(), 5000),
+                "{name}: close did not finish playback"
+            );
+        }
+        // A close request with no live run (stale, after the
+        // finish) still allows the hide.
+        let engine = engine();
+        assert!(playback_strip_close_requested(engine.as_ref()));
     }
 
     #[test]

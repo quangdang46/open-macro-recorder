@@ -125,6 +125,15 @@ struct Inner {
     /// The strip glue keys `NotifyStarted` off this so a restarted run
     /// keeps the stale `lblPlayCount`/`tbtnPlayPause` text like C#.
     playback_run: AtomicU64,
+    /// Depth counter for playback-start critical sections
+    /// (`replay` and the strip Play-again restart). An OS close
+    /// of the playback strip landing inside one must keep the
+    /// strip shown: `replay` arms `playing` before the file load
+    /// / `engine.start()`, so the strip can already be up while
+    /// a stop would still be overtaken by the start, and hiding
+    /// would strand the newborn run with no stop/pause control
+    /// (the tick's shown-latch never re-shows the strip).
+    playback_starting: AtomicU64,
     /// Weak self-ref for hotkey/Finished callbacks (installed post-`Arc`).
     me: Mutex<Weak<Inner>>,
     /// Fatal-error sink — `Program.Main`'s catch shows `ExceptionForm`
@@ -218,6 +227,26 @@ impl Inner {
     /// Clone of the self weak-ref for `'static` callbacks.
     fn weak(&self) -> Weak<Inner> {
         self.me.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// `true` while a playback start (`replay` or a strip
+    /// Play-again restart) is between entry and return.
+    fn playback_start_in_progress(&self) -> bool {
+        self.playback_starting.load(Ordering::SeqCst) > 0
+    }
+
+    /// Run `f` inside a `playback_starting` scope; the depth is
+    /// dropped on every exit and a panic is resumed after the
+    /// drop so it can't wedge strip closes forever. Scopes nest
+    /// safely (counter).
+    fn with_playback_starting<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.playback_starting.fetch_add(1, Ordering::SeqCst);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        self.playback_starting.fetch_sub(1, Ordering::SeqCst);
+        match result {
+            Ok(r) => r,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     fn emit_fatal(&self, text: String) {
@@ -470,6 +499,7 @@ impl LauncherRuntime {
             playing_index: AtomicI64::new(-1),
             last_replay_index: AtomicI64::new(-1),
             playback_run: AtomicU64::new(0),
+            playback_starting: AtomicU64::new(0),
             me: Mutex::new(Weak::new()),
             on_fatal: Mutex::new(None),
             on_show: Mutex::new(None),
@@ -951,8 +981,15 @@ impl LauncherRuntime {
         self.inner.engine.play_status()
     }
 
-    /// `tbtnPlayPause_Click` -> `PauseResumePlayback`.
+    /// `tbtnPlayPause_Click` -> `PauseResumePlayback`. On a
+    /// stopped engine this RESTARTS playback (strip Play-again)
+    /// — a start like any other for the strip OS-close guard.
     pub fn play_pause_toggle(&self) {
+        self.inner
+            .with_playback_starting(|| self.play_pause_toggle_inner())
+    }
+
+    fn play_pause_toggle_inner(&self) {
         // `PauseResumePlayback` on a stopped engine calls
         // `StartPlayback` — the strip's Play-again restarts the SAME
         // loaded macro. `playback_finished` already cleared `playing`/
@@ -1013,6 +1050,28 @@ impl LauncherRuntime {
     /// same way; `playback_finished` re-arms the launcher hotkeys.
     pub fn playback_strip_close(&self) {
         self.inner.engine.stop();
+    }
+
+    /// OS close request on the playback strip window (Alt+F4 /
+    /// WM close — reachable once the strip holds focus, e.g.
+    /// after a Pause click on Linux). The strip's own Close
+    /// button runs [`Self::playback_strip_close`], but letting
+    /// the window hide on its own would strand the run: playback
+    /// continues (or stays paused / in WAIT FOR USER) and the
+    /// tick's shown-latch never re-shows the strip, leaving no
+    /// stop/pause control. Closing the strip is the Close
+    /// button, so stop playback the same way. Returns whether
+    /// the window may hide — `false` while a start is still in
+    /// flight (a stop then would be overtaken by
+    /// `engine.start()`; the strip stays up and the user can
+    /// close/stop again), including a start that began while
+    /// this close was stopping the previous run.
+    pub fn playback_strip_close_requested(&self) -> bool {
+        if self.inner.playback_start_in_progress() {
+            return false;
+        }
+        self.playback_strip_close();
+        !self.inner.playback_start_in_progress()
     }
 
     /// [`crate::strips::StripEnv`] snapshot for `PlaybackStripState`.
@@ -2178,6 +2237,14 @@ impl Inner {
     /// `MacroHotkey.Replay`: File.Exists gate -> UnregisterAllHotkeys ->
     /// load .mcr -> play -> (Finished) dispose + RegisterAllHotkeys.
     fn replay(&self, index: usize, entry: &crate::launcher::HotkeyEntry) -> bool {
+        // The whole start runs inside a `playback_starting`
+        // scope so an OS close of the playback strip landing
+        // mid-start keeps the strip shown instead of stranding
+        // the newborn run (see the field docs).
+        self.with_playback_starting(|| self.replay_inner(index, entry))
+    }
+
+    fn replay_inner(&self, index: usize, entry: &crate::launcher::HotkeyEntry) -> bool {
         // `Replay` gates ONLY on `File.Exists(Macropath)` — an empty
         // hotkey chord doesn't block the Play button path.
         if !entry.macro_file_exists() {
@@ -2732,6 +2799,74 @@ mod tests {
 
         rt.play_stop();
         wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playback_strip_os_close_stops_playback_and_allows_hide() {
+        // The strip's Close button stops playback, but an OS
+        // close (Alt+F4 / WM close once the strip holds focus,
+        // e.g. after clicking Pause on Linux) had no handler:
+        // the window hid while the run continued — or stayed
+        // paused / in WAIT FOR USER — and the tick's shown-latch
+        // never re-showed the strip, leaving no stop control.
+        // Closing the strip must stop playback exactly like the
+        // Close button.
+        let dir = std::env::temp_dir().join(format!("launcher-osclose-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("ok.mcr");
+        std::fs::write(&mcr, "DELAY : 500\nKeyboard : A : KeyDown\n").unwrap();
+        let wfu = dir.join("wfu.mcr");
+        std::fs::write(&wfu, "WAIT FOR USER : 88 : 3 : 1 : 0\n").unwrap();
+
+        let (rt, _host) = runtime_with(vec![
+            entry(0x58, 0, &mcr.to_string_lossy(), true),
+            entry(0x59, 0, &wfu.to_string_lossy(), true),
+        ]);
+        // A close landing while a start is still in flight
+        // (`playing` armed, file load / `engine.start()` not yet
+        // done) must keep the window shown and stop nothing.
+        rt.inner.with_playback_starting(|| {
+            assert!(!rt.playback_strip_close_requested());
+        });
+        assert!(!rt.is_playing());
+
+        // Live run: close stops it and may hide at once.
+        assert!(rt.replay_index(0));
+        assert!(rt.playback_strip_visible());
+        assert!(rt.playback_strip_close_requested());
+        wait_until_stopped(&rt);
+        assert!(!rt.is_playing());
+        assert!(!rt.playback_strip_visible());
+
+        // A close request with no live run (stale, after the
+        // finish) still allows the hide.
+        assert!(rt.playback_strip_close_requested());
+
+        // Paused run: close-stop finishes it too (the parked
+        // worker must not strand the strip).
+        assert!(rt.replay_index(0));
+        std::thread::sleep(std::time::Duration::from_millis(60)); // inside the delay
+        rt.play_pause_toggle();
+        assert!(rt.inner.engine.is_paused());
+        assert!(rt.playback_strip_close_requested());
+        wait_until_stopped(&rt);
+        assert!(!rt.is_playing());
+
+        // WAIT FOR USER: pause is disabled in the wait, so the
+        // OS close is a real exit path — it must end the wait.
+        assert!(rt.replay_index(1));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !rt.inner.engine.waiting_for_user() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "WAIT FOR USER never engaged"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(rt.playback_strip_close_requested());
+        wait_until_stopped(&rt);
+        assert!(!rt.is_playing());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

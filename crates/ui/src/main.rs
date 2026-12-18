@@ -856,6 +856,22 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 let recorder = recorder.clone();
                 strip.on_close_strip(move || guard_ui_action(|| recorder.playback_strip_close()));
             }
+            {
+                // OS close (Alt+F4 / WM close once the strip holds
+                // focus): the default hide would strand the live
+                // run — or a paused / WAIT FOR USER one — with no
+                // stop control and the main window hidden, because
+                // the tick's shown-latch never re-shows the strip.
+                // Closing the strip stops playback instead; keep
+                // it up while a start is still in flight.
+                let recorder = recorder.clone();
+                strip.window().on_close_requested(move || {
+                    match guard_ui_callback(|| recorder.playback_strip_close_requested()) {
+                        Some(true) => slint::CloseRequestResponse::HideWindow,
+                        _ => slint::CloseRequestResponse::KeepWindowShown,
+                    }
+                });
+            }
             // C# chrome: FormBorderStyle.None + TopMost + no taskbar.
             ui::strips::install_strip_chrome(&strip);
             apply_strip_hc!(&strip, ui::strips::chrome_theme());
