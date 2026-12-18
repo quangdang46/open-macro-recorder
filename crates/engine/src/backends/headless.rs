@@ -239,6 +239,17 @@ impl PlatformHost for HeadlessHost {
     }
     #[cfg(target_os = "linux")]
     fn open_url_checked(&self, url: &str) -> Result<(), String> {
+        self.open_url_checked_stoppable(url, &|| false)
+    }
+    #[cfg(target_os = "linux")]
+    fn open_url_checked_stoppable(
+        &self,
+        url: &str,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        if is_stopped() {
+            return Ok(());
+        }
         // `xdg-open` parses every `-*` argument as an option (it
         // has no `--` support): a dash-leading target that is a
         // real file opens via its absolute path, one that is not
@@ -252,7 +263,7 @@ impl PlatformHost for HeadlessHost {
         let target = crate::backends::launcher_url_target(&expanded, &cwd)?;
         let mut cmd = std::process::Command::new("xdg-open");
         cmd.arg(&target);
-        run_launcher(cmd, std::time::Duration::from_secs(5))
+        run_launcher_stoppable(cmd, std::time::Duration::from_secs(5), is_stopped)
     }
     #[cfg(target_os = "linux")]
     fn open_file(&self, path: &str, arguments: &str, run_as_admin: bool) {
@@ -265,12 +276,38 @@ impl PlatformHost for HeadlessHost {
         }
     }
     #[cfg(target_os = "linux")]
+    fn open_file_stoppable(
+        &self,
+        path: &str,
+        arguments: &str,
+        run_as_admin: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        if let Err(e) = self.open_file_checked_stoppable(path, arguments, run_as_admin, is_stopped)
+        {
+            crate::err_line!("openrecorder: warning: could not open {path}: {e}");
+        }
+    }
+    #[cfg(target_os = "linux")]
     fn open_file_checked(
         &self,
         path: &str,
         arguments: &str,
         run_as_admin: bool,
     ) -> Result<(), String> {
+        self.open_file_checked_stoppable(path, arguments, run_as_admin, &|| false)
+    }
+    #[cfg(target_os = "linux")]
+    fn open_file_checked_stoppable(
+        &self,
+        path: &str,
+        arguments: &str,
+        run_as_admin: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        if is_stopped() {
+            return Ok(());
+        }
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let path_var = std::env::var_os("PATH");
         // Environment spellings (`~/tool.sh`, `$HOME/tool.sh`,
@@ -299,9 +336,14 @@ impl PlatformHost for HeadlessHost {
             OpenFilePlan::XdgOpen(target)
                 if !crate::backends::split_arguments(arguments).is_empty() =>
             {
-                let resolved =
-                    associated_document_argv(target, arguments, &cwd, path_var.as_deref());
-                if resolved.is_none() {
+                let resolved = associated_document_argv_stoppable(
+                    target,
+                    arguments,
+                    &cwd,
+                    path_var.as_deref(),
+                    is_stopped,
+                );
+                if resolved.is_none() && !is_stopped() {
                     crate::err_line!(
                         "openrecorder: warning: could not resolve an associated \
                          application for {}; opening it without the macro's arguments",
@@ -312,9 +354,15 @@ impl PlatformHost for HeadlessHost {
             }
             _ => None,
         };
+        // A stop landing during association resolution (the
+        // `xdg-mime` queries can block for seconds) must not fall
+        // through to launching the target after the abort.
+        if is_stopped() {
+            return Ok(());
+        }
         match open_file_launch(&plan, arguments, run_as_admin, associated) {
-            OpenFileLaunch::Direct(argv) => spawn_open_file_direct(&argv, true),
-            OpenFileLaunch::Associated(argv) => spawn_open_file_direct(&argv, false),
+            OpenFileLaunch::Direct(argv) => spawn_open_file_direct(&argv, true, is_stopped),
+            OpenFileLaunch::Associated(argv) => spawn_open_file_direct(&argv, false, is_stopped),
             OpenFileLaunch::Elevated(argv) => {
                 // `run_as_admin` must never silently degrade to an
                 // unprivileged launch: if `pkexec` is missing or the
@@ -336,7 +384,7 @@ impl PlatformHost for HeadlessHost {
                 // document/folder at all beats failing the launch.
                 let mut cmd = std::process::Command::new(&argv[0]);
                 cmd.args(&argv[1..]);
-                run_launcher(cmd, std::time::Duration::from_secs(5))
+                run_launcher_stoppable(cmd, std::time::Duration::from_secs(5), is_stopped)
             }
         }
     }
@@ -460,6 +508,7 @@ fn open_file_plan(
 fn spawn_open_file_direct(
     argv: &[std::ffi::OsString],
     xdg_open_fallback: bool,
+    is_stopped: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let mut cmd = std::process::Command::new(&argv[0]);
     cmd.args(&argv[1..]);
@@ -476,11 +525,14 @@ fn spawn_open_file_direct(
                 )
             })
         }
-        Err(_) if xdg_open_fallback => {
+        Err(_) if xdg_open_fallback && !is_stopped() => {
             let mut cmd = std::process::Command::new("xdg-open");
             cmd.arg(&argv[0]);
-            run_launcher(cmd, std::time::Duration::from_secs(5))
+            run_launcher_stoppable(cmd, std::time::Duration::from_secs(5), is_stopped)
         }
+        // Stopped while the direct spawn failed: do not fall back
+        // to launching through `xdg-open` after the abort.
+        Err(_) if xdg_open_fallback => Ok(()),
         Err(e) => Err(format!("could not run {}: {e}", argv[0].to_string_lossy())),
     }
 }
@@ -612,6 +664,17 @@ fn associated_document_argv(
     cwd: &std::path::Path,
     path_var: Option<&std::ffi::OsStr>,
 ) -> Option<Vec<std::ffi::OsString>> {
+    associated_document_argv_stoppable(target, arguments, cwd, path_var, &|| false)
+}
+
+#[cfg(target_os = "linux")]
+fn associated_document_argv_stoppable(
+    target: &std::path::Path,
+    arguments: &str,
+    cwd: &std::path::Path,
+    path_var: Option<&std::ffi::OsStr>,
+    is_stopped: &dyn Fn() -> bool,
+) -> Option<Vec<std::ffi::OsString>> {
     use std::ffi::OsString;
     let extra = crate::backends::split_arguments(arguments);
     if extra.is_empty() {
@@ -626,7 +689,7 @@ fn associated_document_argv(
         (target.to_path_buf(), None)
     } else if let Some(scheme) = scheme_target(target) {
         let mime = format!("x-scheme-handler/{scheme}");
-        let id = xdg_mime_query(&["default", &mime])?;
+        let id = xdg_mime_query(&["default", &mime], is_stopped)?;
         let desktop_path = find_desktop_file(&id, &xdg_data_dirs())?;
         let uri = target.to_string_lossy().into_owned();
         (
@@ -637,8 +700,8 @@ fn associated_document_argv(
             }),
         )
     } else if target.exists() {
-        let mime = xdg_mime_query(&["filetype", &target.to_string_lossy()])?;
-        let id = xdg_mime_query(&["default", &mime])?;
+        let mime = xdg_mime_query(&["filetype", &target.to_string_lossy()], is_stopped)?;
+        let id = xdg_mime_query(&["default", &mime], is_stopped)?;
         let desktop_path = find_desktop_file(&id, &xdg_data_dirs())?;
         (
             desktop_path,
@@ -786,7 +849,7 @@ fn file_uri(path: &std::path::Path) -> String {
 /// Bounded: a wedged query must not hang playback, so it is
 /// killed after a few seconds and treated as no association.
 #[cfg(target_os = "linux")]
-fn xdg_mime_query(args: &[&str]) -> Option<String> {
+fn xdg_mime_query(args: &[&str], is_stopped: &dyn Fn() -> bool) -> Option<String> {
     let mut child = std::process::Command::new("xdg-mime")
         .arg("query")
         .args(args)
@@ -808,7 +871,10 @@ fn xdg_mime_query(args: &[&str]) -> Option<String> {
                 return (!line.is_empty()).then(|| line.to_string());
             }
             Ok(None) => {
-                if std::time::Instant::now() >= deadline {
+                // A wedged query is ours to kill (it launches
+                // nothing), so stop abandons it at once instead
+                // of holding playback for the full bound.
+                if is_stopped() || std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
                     return None;
@@ -1186,10 +1252,26 @@ fn spawn_detached_reaped_inner(
 /// foreground app: detach a reaper and report `Ok` rather than
 /// killing the app the user just opened.
 #[cfg(target_os = "linux")]
-fn run_launcher(
+fn run_launcher(cmd: std::process::Command, timeout: std::time::Duration) -> Result<(), String> {
+    run_launcher_stoppable(cmd, timeout, &|| false)
+}
+
+/// [`run_launcher`] polling the playback stop flag: a stop landing
+/// while the launcher is still dispatching abandons the wait at
+/// once (same detach-a-reaper, never-kill outcome as the deadline)
+/// instead of holding the playback worker for the full bound —
+/// the launch already happened and cannot be unlaunched, but
+/// playback must finish promptly. A stop already set at entry
+/// spawns nothing.
+#[cfg(target_os = "linux")]
+fn run_launcher_stoppable(
     mut cmd: std::process::Command,
     timeout: std::time::Duration,
+    is_stopped: &dyn Fn() -> bool,
 ) -> Result<(), String> {
+    if is_stopped() {
+        return Ok(());
+    }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -1198,7 +1280,7 @@ fn run_launcher(
             Ok(Some(status)) => {
                 return Err(format!("launcher exited with {status}"));
             }
-            Ok(None) if std::time::Instant::now() < deadline => {
+            Ok(None) if !is_stopped() && std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             Ok(None) => {
@@ -2385,6 +2467,52 @@ mod tests {
         assert!(
             std::path::Path::new(&format!("/proc/{pid}")).exists(),
             "launcher child (pid {pid}) was killed at the deadline"
+        );
+        let _ = std::process::Command::new("kill").arg(&pid).status();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stop during the launcher wait abandons it promptly (the
+    /// 5 s bound must not hold playback finish) and, like the
+    /// deadline, never kills the launcher child.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_run_launcher_stop_abandons_wait_without_killing() {
+        let dir =
+            std::env::temp_dir().join(format!("openrecorder-launcher-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let mut slow = std::process::Command::new("/bin/sh");
+        slow.args(["-c", &format!("echo $$ > {}; sleep 30", pid_file.display())]);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopper = {
+            let stopped = Arc::clone(&stopped);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                stopped.store(true, Ordering::SeqCst);
+            })
+        };
+        let started = std::time::Instant::now();
+        let stopped_flag = Arc::clone(&stopped);
+        assert!(
+            run_launcher_stoppable(slow, std::time::Duration::from_secs(5), &|| {
+                stopped_flag.load(Ordering::SeqCst)
+            })
+            .is_ok()
+        );
+        let _ = stopper.join();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "stop did not abandon the launcher wait: {:?}",
+            started.elapsed()
+        );
+        let pid = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(
+            std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "launcher child (pid {pid}) was killed on stop"
         );
         let _ = std::process::Command::new("kill").arg(&pid).status();
         let _ = std::fs::remove_dir_all(&dir);

@@ -439,6 +439,24 @@ pub trait PlatformHost: Send + Sync {
         self.open_url(url);
         Ok(())
     }
+    /// Playback `OPEN WEBSITE` with the stop flag: backends whose
+    /// launcher wait can block for seconds (Linux `xdg-open`, macOS
+    /// `open`) poll `is_stopped` while waiting and abandon the wait
+    /// promptly on stop — the already-spawned launcher is left
+    /// alone, like at the wait deadline — instead of holding the
+    /// playback worker (and the strip's finish) for the whole
+    /// bound. A stop already set at entry launches nothing and
+    /// reports `Ok`. The default keeps the plain checked launch
+    /// for hosts whose launch cannot be polled (Windows
+    /// `ShellExecuteW`, modal elevation prompts).
+    fn open_url_checked_stoppable(
+        &self,
+        url: &str,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        let _ = is_stopped;
+        self.open_url_checked(url)
+    }
     /// `run_as_admin` is ignored on platforms without an equivalent.
     fn open_file(&self, _path: &str, _arguments: &str, _run_as_admin: bool) {}
     /// UI launch error surface (File Open Test launch, edit-in-editor):
@@ -455,6 +473,35 @@ pub trait PlatformHost: Send + Sync {
     ) -> Result<(), String> {
         self.open_file(path, arguments, run_as_admin);
         Ok(())
+    }
+    /// Playback `OPEN FILE` with the stop flag — see
+    /// [`open_url_checked_stoppable`](Self::open_url_checked_stoppable).
+    /// Unchecked like `open_file`: failures are logged/queued by
+    /// the backend, never reported to the command. A stop set at
+    /// entry (or landing during association resolution) launches
+    /// nothing.
+    fn open_file_stoppable(
+        &self,
+        path: &str,
+        arguments: &str,
+        run_as_admin: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        let _ = is_stopped;
+        self.open_file(path, arguments, run_as_admin);
+    }
+    /// Checked form of [`open_file_stoppable`](Self::open_file_stoppable)
+    /// for backends that implement the unchecked form on top of the
+    /// checked one.
+    fn open_file_checked_stoppable(
+        &self,
+        path: &str,
+        arguments: &str,
+        run_as_admin: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        let _ = is_stopped;
+        self.open_file_checked(path, arguments, run_as_admin)
     }
     /// 1=shutdown 2=reboot 0=logout (specified ShutdownSystem codes).
     fn shutdown_system(&self, _code: i32) {}
