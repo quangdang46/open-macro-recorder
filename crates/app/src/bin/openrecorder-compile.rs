@@ -16,7 +16,9 @@
 //! above 255 to unbound, so larger values are rejected here instead
 //! of compiling into a hotkey that can never fire; negative values
 //! are legal — the engine's `vk <= 0` guard skips registration,
-//! failing closed.
+//! failing closed. Abort and pause on the same chord (alias
+//! spellings included) are likewise rejected: the runner arms
+//! abort first, so pause would silently never fire.
 //! Long options also accept the `--name=value` form.
 //! Defaults come from `CompiledExeSettings::default()` (Q+Ctrl abort,
 //! P+Ctrl pause).
@@ -525,6 +527,10 @@ fn run() -> Result<()> {
     if app::paths_same(&output, &runner) {
         bail!("output path is the runner template: {}", output.display());
     }
+    // Abort == pause chord can never compile (`compile_commands`
+    // guards this too for API callers) — reject before the
+    // overwrite prompt asks the user to confirm a doomed compile.
+    app::ensure_compile_hotkeys_distinct(&args.settings)?;
     // Overwrite confirmation (UI compatibility: `confirm_save_overwrite`) —
     // after every validation error above, before any work is done.
     // A non-interactive stdin (EOF) declines rather than hanging.

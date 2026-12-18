@@ -527,6 +527,44 @@ pub fn compile_macro(
     compile_commands(&commands, output, runner_template, settings, licensed)
 }
 
+/// Reject a compiled-exe settings pair whose abort and pause
+/// chords are the same hotkey.
+///
+/// The runner registers abort first and the pause registration
+/// then fails on the already-held chord, so the compiled exe's
+/// pause hotkey would silently never fire — the same dead-hotkey
+/// outcome the compile CLI rejects out-of-range VKs for. The
+/// Settings dialog forbids assigning the pair, but `--abortkey P`
+/// against the default Ctrl+P pause (or a hand-edited settings
+/// store) reached the compiler unchecked. [`compile_commands`]
+/// applies this for every caller; the CLI also calls it before
+/// the overwrite prompt so the user is not asked to confirm a
+/// compile that cannot proceed.
+///
+/// Compares what registration will arm: alias VK spellings of
+/// one physical key collapse via `canonical_hotkey_vk`,
+/// modifiers mask to the four real flags (the trailer parser's
+/// sanitize), and an unbound side (0, negative, or above the
+/// byte range the trailer parser drops to unbound) can never
+/// conflict.
+pub fn ensure_compile_hotkeys_distinct(settings: &eng::CompiledExeSettings) -> Result<()> {
+    let effective_chord = |vk: i32, mods: eng::HotkeyModifiers| {
+        ((1..=255).contains(&vk)).then(|| (eng::canonical_hotkey_vk(vk), mods.0 & 0xF))
+    };
+    if let (Some(abort), Some(pause)) = (
+        effective_chord(settings.abort_play_key, settings.abort_play_key_mod),
+        effective_chord(settings.pause_play_key, settings.pause_play_key_mod),
+    ) {
+        if abort == pause {
+            bail!(
+                "abort and pause hotkeys are the same hotkey — \
+                 assign different keys or modifiers"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// [`compile_macro`] for an already-parsed command list — the UI
 /// `file.compile-exe` path compiles the live document collection
 /// without round-tripping through a temp `.mcr`.
@@ -571,6 +609,7 @@ pub fn compile_commands(
     if output.is_dir() {
         bail!("output path is a directory: {}", output.display());
     }
+    ensure_compile_hotkeys_distinct(settings)?;
 
     let payload = eng::serialize_with_trailer(compiled, settings);
     let template = read_bytes_capped(
@@ -3592,6 +3631,71 @@ mod tests {
             std::fs::metadata(&out).unwrap().file_type().is_fifo(),
             "FIFO node must survive the rejected compile"
         );
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Abort and pause on the SAME chord (exact, or alias spellings
+    /// of one physical key) must be rejected at compile time: the
+    /// runner registers abort first and the pause registration then
+    /// fails on the already-held chord, so the compiled exe's pause
+    /// hotkey would silently never fire. The Settings dialog
+    /// forbids assigning the pair; the compile CLI (`--abortkey P`
+    /// against the default Ctrl+P pause) and a hand-edited
+    /// settings store reached here without that check. Unbound
+    /// (0 / negative) and same-key-different-modifier pairs stay
+    /// legal.
+    #[test]
+    fn compile_rejects_abort_pause_same_chord() {
+        let tmp =
+            std::env::temp_dir().join(format!("or_compile_chord_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = fake_runner_template(&tmp);
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let out = tmp.join("out.exe");
+        let settings = |abort: i32, abort_mod: i32, pause: i32, pause_mod: i32| {
+            let mut s = eng::CompiledExeSettings::default();
+            s.abort_play_key = abort;
+            s.abort_play_key_mod = eng::HotkeyModifiers(abort_mod);
+            s.pause_play_key = pause;
+            s.pause_play_key_mod = eng::HotkeyModifiers(pause_mod);
+            s
+        };
+        // Exact duplicate, alias duplicate (Print 0x2A vs Snapshot
+        // 0x2C), and a duplicate visible only after the runner's
+        // modifier masking (mod 18 masks to Control=2).
+        for (abort, abort_mod, pause, pause_mod) in
+            [(0x50, 2, 0x50, 2), (0x2A, 2, 0x2C, 2), (0x50, 18, 0x50, 2)]
+        {
+            let err = compile_commands(
+                &commands,
+                &out,
+                &runner,
+                &settings(abort, abort_mod, pause, pause_mod),
+                true,
+            )
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("same hotkey"),
+                "abort {abort:#x}/{abort_mod} pause {pause:#x}/{pause_mod}: {msg}"
+            );
+            assert!(!out.exists(), "rejected compile must not write output");
+        }
+        // Same key with different modifiers, and unbound spellings
+        // (0, negative fail-closed) on either side, compile fine.
+        for (abort, abort_mod, pause, pause_mod) in
+            [(0x50, 2, 0x50, 6), (0, 2, 0, 2), (-1, 2, -1, 2), (0x50, 2, 0, 2)]
+        {
+            compile_commands(
+                &commands,
+                &out,
+                &runner,
+                &settings(abort, abort_mod, pause, pause_mod),
+                true,
+            )
+            .unwrap();
+            std::fs::remove_file(&out).unwrap();
+        }
         std::fs::remove_dir_all(&tmp).ok();
     }
 }
