@@ -248,6 +248,10 @@ enum StopTrim {
     KeyEvent,
     /// `tbtnStop_MouseUp` — `RemoveLastMouseClicks` before stop.
     MouseClicks,
+    /// OS close of the strip window merges directly; the trims live
+    /// in the button/hotkey handlers that precede it, so a bare
+    /// close trims nothing.
+    None,
 }
 
 /// Which configured hotkey fired — keeps `register_hotkey` callbacks small
@@ -1731,6 +1735,7 @@ impl Inner {
             match trim {
                 StopTrim::KeyEvent => self.trim_last_key_event(),
                 StopTrim::MouseClicks => self.trim_last_mouse_clicks(),
+                StopTrim::None => {}
             }
         }
         let recorded = {
@@ -2988,6 +2993,24 @@ impl RecorderApp {
         self.inner.finish_recording_abort_pub();
     }
 
+    /// OS close request on the record strip window (Alt+F4 / WM
+    /// close — reachable once the strip holds focus, e.g. after a
+    /// Pause click on Linux). The strip has no close button, but
+    /// letting the window hide on its own would strand the session:
+    /// recording continues with the main window hidden and the
+    /// shell tick's shown-latch never re-shows the strip, leaving
+    /// no stop control. Closing the strip is a stop path, so finish
+    /// the session like Stop. Returns whether the window may hide —
+    /// `false` while a session is live or still starting (a close
+    /// landing mid-start is a no-op in the finish path, and hiding
+    /// then would strand the newborn session the same way; the
+    /// recorder slot is not stored yet at that point, so
+    /// `is_recording` alone would wrongly allow the hide).
+    pub fn record_strip_close_requested(&self) -> bool {
+        self.inner.finish_recording_trimmed_pub(StopTrim::None);
+        !self.inner.is_recording() && !self.inner.record_start_in_progress()
+    }
+
     // ================= playback =================
 
     /// PLAY button / PLAY menu — `StartPlayback(_commands,
@@ -3185,6 +3208,49 @@ mod tests {
         assert!(app.main_window_visible());
         assert!(!app.record_strip_visible());
         assert!(!app.record_state().paused);
+    }
+
+    #[test]
+    fn record_strip_os_close_stops_recording_and_allows_hide() {
+        // The strip has no close button, but the OS can still close
+        // its window (Alt+F4 / WM close once the strip holds focus,
+        // e.g. after clicking Pause on Linux). Without a close
+        // handler the window hid while the session kept recording
+        // with the main window hidden and no stop control left —
+        // the shell tick's shown-latch never re-showed the strip.
+        // Closing the strip must finish the session exactly like
+        // Stop, minus the button/hotkey trims.
+        let (app, _host) = test_app();
+        // A close landing while a start is still in flight (recorder
+        // slot not stored yet) must keep the window shown.
+        app.inner.with_record_starting(|| {
+            assert!(!app.record_strip_close_requested());
+        });
+        assert!(app.take_record_merges().is_empty());
+        assert_eq!(app.record_start_replace(), RecordStartOutcome::Started);
+        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app.record_key_event(0x41, KeyboardEventType::KeyUp);
+        assert!(app.record_strip_close_requested());
+        assert!(!app.is_recording());
+        assert!(app.main_window_visible());
+        assert!(!app.record_strip_visible());
+        assert_eq!(app.command_count(), 2);
+        let merges = app.take_record_merges();
+        assert_eq!(merges.len(), 1);
+        assert_eq!(merges[0].recorded_count, 2);
+
+        // A close request with no live session (stale, after Stop)
+        // still allows the hide and latches no merge.
+        assert!(app.record_strip_close_requested());
+        assert!(app.take_record_merges().is_empty());
+
+        // Paused sessions close-stop too.
+        assert_eq!(app.record_append(), RecordStartOutcome::Started);
+        app.record_strip_pause_toggle();
+        assert!(app.record_state().paused);
+        assert!(app.record_strip_close_requested());
+        assert!(!app.is_recording());
+        assert!(app.main_window_visible());
     }
 
     #[test]

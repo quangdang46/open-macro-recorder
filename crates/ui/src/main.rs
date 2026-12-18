@@ -802,6 +802,21 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 let recorder = recorder.clone();
                 strip.on_stop(move || guard_ui_action(|| recorder.record_stop_from_strip()));
             }
+            {
+                // OS close (Alt+F4 / WM close once the strip holds
+                // focus): the default hide would strand the live
+                // session with no stop control and the main window
+                // hidden — closing the strip stops recording instead.
+                // Keep the strip up if a session is live or still
+                // starting (close landed mid-start).
+                let recorder = recorder.clone();
+                strip.window().on_close_requested(move || {
+                    match guard_ui_callback(|| recorder.record_strip_close_requested()) {
+                        Some(true) => slint::CloseRequestResponse::HideWindow,
+                        _ => slint::CloseRequestResponse::KeepWindowShown,
+                    }
+                });
+            }
             // C# chrome: FormBorderStyle.None + TopMost + no taskbar.
             ui::strips::install_strip_chrome(&strip);
             apply_strip_hc!(&strip, ui::strips::chrome_theme());
