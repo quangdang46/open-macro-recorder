@@ -85,8 +85,16 @@ pub struct HotkeyEntry {
     pub modifier: i32,
     /// `Hotkey{n}path` — `.mcr` file path verbatim (may be relative;
     /// `FileMacroParser` resolves against the process CWD like C#
-    /// `File.ReadLines`).
-    pub path: String,
+    /// `File.ReadLines`). A `PathBuf`, not a `String`: a macro file
+    /// name may be non-UTF-8 (legal on Unix; unpaired surrogates on
+    /// Windows), and browse/drop must store and replay the file
+    /// actually named instead of rejecting it or baking in U+FFFD.
+    /// Display surfaces use [`HotkeyEntry::path_display`] (lossy);
+    /// the JSON store keeps the plain-string spelling for UTF-8
+    /// paths and a tagged byte/unit array otherwise (see
+    /// `entry_path_serde`).
+    #[serde(with = "entry_path_serde")]
+    pub path: PathBuf,
     /// `Hotkey{n}enabled` — the list checkbox; toggling registers or
     /// unregisters the OS hotkey (`MacroHotkey.IsEnabled` setter).
     pub enabled: bool,
@@ -105,7 +113,7 @@ impl Default for HotkeyEntry {
         Self {
             vk: 0,
             modifier: 0,
-            path: String::new(),
+            path: PathBuf::new(),
             enabled: true,
             registered: false,
         }
@@ -144,7 +152,119 @@ impl HotkeyEntry {
 
     /// `MacroHotkey.Replay`'s `File.Exists(Macropath)` gate.
     pub fn macro_file_exists(&self) -> bool {
-        !self.path.is_empty() && Path::new(&self.path).is_file()
+        !self.path.as_os_str().is_empty() && self.path.is_file()
+    }
+
+    /// Lossy spelling for display-only surfaces (list row, edit
+    /// field, warnings): a non-UTF-8 name shows U+FFFD there, while
+    /// [`HotkeyEntry::path`] itself stays verbatim for replay.
+    pub fn path_display(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+}
+
+/// JSON spelling of one entry path. UTF-8 paths keep the historical
+/// plain-string form (`"Path": "a.mcr"`), so existing stores load
+/// unchanged and ordinary entries never change format. A non-UTF-8
+/// path cannot be a JSON string without mangling, so it is stored
+/// as a platform-tagged unit array — `{"unix": [<bytes>]}` on Unix,
+/// `{"windows": [<UTF-16 units>]}` on Windows — which round-trips
+/// verbatim on the platform that wrote it. A foreign tag (a store
+/// synced from another OS) does not decode here: the lenient load
+/// falls back to the empty path for that field and the lossy-store
+/// guard `.bak`-preserves the original before any save, rather than
+/// guessing at another platform's encoding.
+mod entry_path_serde {
+    use std::path::PathBuf;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(path: &PathBuf, ser: S) -> Result<S::Ok, S::Error> {
+        match path.to_str() {
+            Some(text) => ser.serialize_str(text),
+            None => super::entry_path_to_json(path).serialize(ser),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<PathBuf, D::Error> {
+        let value = serde_json::Value::deserialize(de)?;
+        super::entry_path_from_json(&value)
+            .ok_or_else(|| serde::de::Error::custom("undecodable launcher entry path"))
+    }
+}
+
+/// Upper bound on a tagged path's unit count — far above any real
+/// path, so a hand-edited pathological array cannot make load
+/// allocate unboundedly.
+const MAX_ENTRY_PATH_UNITS: usize = 1 << 20;
+
+/// The JSON value [`entry_path_serde`] writes for `path` (plain
+/// string when UTF-8, tagged unit array otherwise).
+fn entry_path_to_json(path: &Path) -> serde_json::Value {
+    if let Some(text) = path.to_str() {
+        return serde_json::Value::String(text.to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        serde_json::json!({ "unix": path.as_os_str().as_bytes() })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        serde_json::json!({ "windows": units })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        // No non-UTF-8 path model on other platforms; the lossy
+        // spelling is the best available (unreachable in practice:
+        // `to_str` above already handled every representable name).
+        serde_json::Value::String(path.to_string_lossy().into_owned())
+    }
+}
+
+/// Inverse of [`entry_path_to_json`] for the lenient store load:
+/// `None` for a wrong-typed value, a foreign platform tag, or an
+/// over-long/garbage unit array (the field then falls back to its
+/// default and the store counts as lossy).
+fn entry_path_from_json(value: &serde_json::Value) -> Option<PathBuf> {
+    if let Some(text) = value.as_str() {
+        return Some(PathBuf::from(text));
+    }
+    let map = value.as_object()?;
+    if map.len() != 1 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let units = map.get("unix")?.as_array()?;
+        if units.len() > MAX_ENTRY_PATH_UNITS {
+            return None;
+        }
+        let bytes: Option<Vec<u8>> = units
+            .iter()
+            .map(|u| u.as_u64().and_then(|n| u8::try_from(n).ok()))
+            .collect();
+        return Some(PathBuf::from(std::ffi::OsString::from_vec(bytes?)));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let units = map.get("windows")?.as_array()?;
+        if units.len() > MAX_ENTRY_PATH_UNITS {
+            return None;
+        }
+        let wide: Option<Vec<u16>> = units
+            .iter()
+            .map(|u| u.as_u64().and_then(|n| u16::try_from(n).ok()))
+            .collect();
+        return Some(PathBuf::from(std::ffi::OsString::from_wide(&wide?)));
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
     }
 }
 
@@ -365,18 +485,13 @@ impl LauncherStore {
 /// their exact form — no guessing, no deletion. Load does not
 /// rewrite the store; the pinned spelling persists through the
 /// existing save-on-close.
-fn migrated_entry_path(path: String) -> String {
-    let p = Path::new(&path);
-    if path.is_empty() || p.is_absolute() || !p.is_file() {
+fn migrated_entry_path(path: PathBuf) -> PathBuf {
+    if path.as_os_str().is_empty() || path.is_absolute() || !path.is_file() {
         return path;
     }
-    match std::path::absolute(p) {
-        Ok(abs) => match abs.to_str() {
-            Some(s) => s.to_string(),
-            None => path,
-        },
-        Err(_) => path,
-    }
+    // Verbatim even when the cwd (or the name itself) is non-UTF-8:
+    // the pinned spelling must name the same file.
+    std::path::absolute(&path).unwrap_or(path)
 }
 
 /// Per-element tolerant `launcher.json` parse (open-recorder-rs-53i).
@@ -513,8 +628,8 @@ fn parse_entry_lenient(value: serde_json::Value) -> Option<HotkeyEntry> {
                 }
             }
             "Path" => {
-                if let Some(path) = value.as_str() {
-                    entry.path = path.to_string();
+                if let Some(path) = entry_path_from_json(value) {
+                    entry.path = path;
                 }
             }
             "Enabled" => {
@@ -568,7 +683,12 @@ fn store_value_is_lossy(value: &serde_json::Value) -> bool {
                             "Modifier" => {
                                 coerce_i32(field_value).is_none_or(|mods| mods & !0xF != 0)
                             }
-                            "Path" => !field_value.is_string(),
+                            // Plain string (the historical form)
+                            // and this platform's tagged unit array
+                            // both round-trip; anything else (incl.
+                            // a foreign platform tag) loads as the
+                            // empty path, so preserve the original.
+                            "Path" => entry_path_from_json(field_value).is_none(),
                             "Enabled" => coerce_bool(field_value).is_none(),
                             _ => true,
                         };
@@ -657,7 +777,7 @@ pub fn rows_from_entries(entries: &[HotkeyEntry], playing: Option<usize>) -> Vec
         .enumerate()
         .map(|(i, e)| LauncherRow {
             hotkey: e.hotkey_display().into(),
-            macro_path: e.path.clone().into(),
+            macro_path: e.path_display().into(),
             enabled: e.enabled,
             selected: false,
             playing: Some(i) == playing,
@@ -725,7 +845,16 @@ pub fn entry_order_for_sort(entries: &[HotkeyEntry], column: i32, ascending: boo
         let ea = &entries[a];
         let eb = &entries[b];
         let ord = if col == 1 {
-            compare_text(ea.path.as_str(), eb.path.as_str())
+            // Display text first (ListViewSorter compares SubItems
+            // text); encoded bytes break ties so two names that
+            // differ only in non-UTF-8 bytes — identical lossy
+            // display — still order deterministically.
+            compare_text(&ea.path_display(), &eb.path_display()).then_with(|| {
+                ea.path
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .cmp(eb.path.as_os_str().as_encoded_bytes())
+            })
         } else {
             // Sort on the DISPLAY string, not (vk,mods) — ListViewSorter
             // compares SubItems text.
@@ -799,7 +928,7 @@ mod tests {
         write(MAX_LAUNCHER_ENTRIES + 500);
         let loaded = LauncherStore::load_from(&path);
         assert_eq!(loaded.entries.len(), MAX_LAUNCHER_ENTRIES);
-        assert_eq!(loaded.entries[0].path, "m0.mcr");
+        assert_eq!(loaded.entries[0].path, Path::new("m0.mcr"));
         assert_eq!(
             loaded.entries[MAX_LAUNCHER_ENTRIES - 1].path,
             format!("m{}.mcr", MAX_LAUNCHER_ENTRIES - 1)
@@ -850,7 +979,7 @@ mod tests {
         .unwrap();
         let loaded = LauncherStore::load_from(&path);
         assert_eq!(loaded.entries.len(), 1);
-        assert_eq!(loaded.entries[0].path, "a.mcr");
+        assert_eq!(loaded.entries[0].path, Path::new("a.mcr"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -909,7 +1038,7 @@ mod tests {
         let vks: Vec<i32> = loaded.entries.iter().map(|e| e.vk).collect();
         assert_eq!(vks, vec![0, 0, 0, 0, 0, 0, 88, 226, 255, 0, 0, 88]);
         // Per-field: siblings of a garbage VK survive untouched.
-        assert_eq!(loaded.entries[0].path, "a.mcr");
+        assert_eq!(loaded.entries[0].path, Path::new("a.mcr"));
         assert!(loaded.entries[0].enabled);
         assert_eq!(loaded.entries[0].modifier, 2);
         assert!(!loaded.entries[1].enabled);
@@ -998,7 +1127,7 @@ mod tests {
         .unwrap();
         let store = LauncherStore::load_from(&path);
         assert_eq!(store.entries.len(), 1);
-        assert_eq!(store.entries[0].path, "a.mcr");
+        assert_eq!(store.entries[0].path, Path::new("a.mcr"));
         assert!(!store.start_minimized);
         // Still corrupt on disk: save preserves the original as .bak.
         store.save_to(&path).unwrap();
@@ -1076,7 +1205,7 @@ mod tests {
         // serde(default) on HotkeyEntry: a partial JSON object still loads.
         let e: HotkeyEntry = serde_json::from_str(r#"{"Key": 0, "Path": "x.mcr"}"#).unwrap();
         assert_eq!(e.vk, 0);
-        assert_eq!(e.path, "x.mcr");
+        assert_eq!(e.path, Path::new("x.mcr"));
         assert!(e.enabled); // field default
     }
 
@@ -1111,7 +1240,7 @@ mod tests {
         assert_eq!(store.entries[0].vk, 88);
         assert_eq!(store.entries[0].modifier, 2);
         assert_eq!(store.entries[1].vk, 0);
-        assert_eq!(store.entries[1].path, "bad.mcr");
+        assert_eq!(store.entries[1].path, Path::new("bad.mcr"));
         assert_eq!(store.entries[2].vk, 89);
         assert!(store.entries[2].enabled); // serde field default
         assert!(!store.start_minimized);
@@ -1176,10 +1305,10 @@ mod tests {
             ),
             (89, 0, false)
         );
-        assert_eq!(store.entries[1].path, "b.mcr");
+        assert_eq!(store.entries[1].path, Path::new("b.mcr"));
         assert_eq!(
-            (store.entries[2].vk, store.entries[2].path.as_str()),
-            (90, "")
+            (store.entries[2].vk, store.entries[2].path.as_path()),
+            (90, Path::new(""))
         );
         assert_eq!(
             (
@@ -1189,7 +1318,7 @@ mod tests {
             ),
             (0, 0, true)
         );
-        assert_eq!(store.entries[3].path, "d.mcr");
+        assert_eq!(store.entries[3].path, Path::new("d.mcr"));
         assert!(!store.start_minimized);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1293,8 +1422,8 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         let store = LauncherStore::load_from(&path);
         assert_eq!(store.entries.len(), 2);
-        assert_eq!(store.entries[0].path, "café.mcr");
-        assert_eq!(store.entries[1].path, "b.mcr");
+        assert_eq!(store.entries[0].path, Path::new("café.mcr"));
+        assert_eq!(store.entries[1].path, Path::new("b.mcr"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1394,17 +1523,120 @@ mod tests {
         assert!(Path::new(&loaded.entries[0].path).is_absolute());
         assert_eq!(loaded.entries[1].path, missing);
         assert_eq!(loaded.entries[2].path, abs);
-        assert_eq!(loaded.entries[3].path, "https://example.invalid/x.mcr");
-        assert_eq!(loaded.entries[4].path, "");
+        assert_eq!(
+            loaded.entries[3].path,
+            Path::new("https://example.invalid/x.mcr")
+        );
+        assert_eq!(loaded.entries[4].path, Path::new(""));
         assert_eq!(on_disk_after_load, json, "load must not rewrite the store");
         assert_eq!(reloaded.entries, loaded.entries);
+    }
+
+    /// Non-UTF-8 entry paths round-trip verbatim through the JSON
+    /// store (tagged byte array), two names differing only in the
+    /// non-UTF-8 byte stay distinct entries, a UTF-8 sibling keeps
+    /// the historical plain-string spelling, and the replay gate
+    /// sees the real files. A legacy plain-string store loads
+    /// unchanged and re-saves in the same plain form.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_entry_paths_roundtrip_verbatim() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = std::env::temp_dir().join(format!("launcher-nonutf8-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join(std::ffi::OsString::from_vec(b"bad-\xff.mcr".to_vec()));
+        let twin = dir.join(std::ffi::OsString::from_vec(b"bad-\xfe.mcr".to_vec()));
+        fs::write(&bad, "COMMENT : x\n").unwrap();
+        fs::write(&twin, "COMMENT : y\n").unwrap();
+        assert_eq!(bad.to_string_lossy(), twin.to_string_lossy());
+
+        let store_path = dir.join("launcher.json");
+        let mut store = LauncherStore::default();
+        for (vk, path) in [
+            (0x58, bad.clone()),
+            (0x59, twin.clone()),
+            (0x5A, dir.join("plain.mcr")),
+        ] {
+            store.entries.push(HotkeyEntry {
+                vk,
+                modifier: 0,
+                path,
+                enabled: true,
+                registered: false,
+            });
+        }
+        store.save_to(&store_path).unwrap();
+        let json = fs::read_to_string(&store_path).unwrap();
+        // UTF-8 entry: unchanged plain-string format. Non-UTF-8: tagged bytes.
+        assert!(
+            json.contains("\"plain.mcr\"") || json.contains("plain.mcr"),
+            "{json}"
+        );
+        assert!(json.contains("\"unix\""), "{json}");
+        assert!(
+            !json.contains('\u{fffd}'),
+            "lossy spelling baked in: {json}"
+        );
+
+        let loaded = LauncherStore::load_from(&store_path);
+        assert_eq!(loaded.entries, store.entries);
+        assert_eq!(loaded.entries[0].path, bad);
+        assert_eq!(loaded.entries[1].path, twin);
+        assert_ne!(loaded.entries[0].path, loaded.entries[1].path);
+        assert!(loaded.entries[0].macro_file_exists());
+        assert!(loaded.entries[1].macro_file_exists());
+        // Display is lossy-only; the stored path is not.
+        assert!(loaded.entries[0].path_display().contains('\u{fffd}'));
+        // Re-save is stable (no .bak: the tagged form round-trips).
+        loaded.save_to(&store_path).unwrap();
+        assert!(!dir.join("launcher.json.bak").exists());
+        assert_eq!(LauncherStore::load_from(&store_path).entries, store.entries);
+
+        // Legacy plain-string store: loads verbatim, re-saves plain.
+        fs::write(
+            &store_path,
+            r#"{"Hotkeys":[{"Key":88,"Modifier":2,"Path":"a.mcr","Enabled":true}],"StartLauncherMinimized":false}"#,
+        )
+        .unwrap();
+        let legacy = LauncherStore::load_from(&store_path);
+        assert_eq!(legacy.entries[0].path, Path::new("a.mcr"));
+        legacy.save_to(&store_path).unwrap();
+        let json = fs::read_to_string(&store_path).unwrap();
+        assert!(json.contains("\"Path\": \"a.mcr\""), "{json}");
+        assert!(!json.contains("unix"), "{json}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A foreign platform tag (store synced from another OS) must
+    /// not be guessed at: that field falls back to empty, siblings
+    /// survive, and save `.bak`-preserves the original.
+    #[cfg(unix)]
+    #[test]
+    fn foreign_tagged_entry_path_is_lossy_not_mangled() {
+        let dir = std::env::temp_dir().join(format!("launcher-foreign-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        let original = r#"{"Hotkeys":[{"Key":88,"Modifier":0,"Path":{"windows":[97,46,109,99,114]},"Enabled":true},{"Key":89,"Modifier":0,"Path":"b.mcr","Enabled":true}]}"#;
+        fs::write(&path, original).unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert_eq!(store.entries.len(), 2);
+        assert_eq!(store.entries[0].path, Path::new(""));
+        assert_eq!(store.entries[1].path, Path::new("b.mcr"));
+        store.save_to(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("launcher.json.bak")).unwrap(),
+            original
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn macro_file_exists_gate() {
         let mut e = entry();
         assert!(!e.macro_file_exists()); // path doesn't exist
-        e.path = String::new();
+        e.path = PathBuf::new();
         assert!(!e.macro_file_exists());
     }
 }

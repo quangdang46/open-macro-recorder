@@ -1220,7 +1220,7 @@ fn handle_client(mut stream: TcpStream, on_request: &impl Fn(ShowMeRequest)) -> 
 /// Kept outside the Windows module so the round-trip is testable
 /// on every platform.
 #[cfg(any(windows, test))]
-fn reg_sz_bytes_from_wide_units(units: impl IntoIterator<Item = u16>) -> Vec<u8> {
+pub(crate) fn reg_sz_bytes_from_wide_units(units: impl IntoIterator<Item = u16>) -> Vec<u8> {
     units
         .into_iter()
         .chain(Some(0))
@@ -1234,7 +1234,7 @@ fn reg_sz_bytes_from_wide_units(units: impl IntoIterator<Item = u16>) -> Vec<u8>
 /// exactly as before); a missing terminator and a stray odd
 /// trailing byte are tolerated.
 #[cfg(any(windows, test))]
-fn wide_units_from_reg_sz_bytes(bytes: &[u8]) -> Vec<u16> {
+pub(crate) fn wide_units_from_reg_sz_bytes(bytes: &[u8]) -> Vec<u16> {
     let mut units: Vec<u16> = bytes
         .chunks_exact(2)
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))

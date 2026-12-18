@@ -14,10 +14,10 @@
 //! - Pure drop planning ([`plan_main_drop`]/[`plan_launcher_drop`]):
 //!   which path (if any) opens, which paths are added, and a human
 //!   notice for EVERY path that is not acted on (folder, non-`.mcr`,
-//!   extra `.mcr` beyond the first, duplicate launcher entry, and —
-//!   launcher only — a non-UTF-8 name, which its `String`-typed entry
-//!   store cannot hold; the main window opens such a name verbatim,
-//!   like the argv/Open-picker paths). Nothing dropped is ever
+//!   extra `.mcr` beyond the first, duplicate launcher entry). A
+//!   non-UTF-8 name is taken verbatim by both windows, like the
+//!   argv/Open-picker paths — the launcher entry store is
+//!   `PathBuf`-typed. Nothing dropped is ever
 //!   silently swallowed, and a drop with no openable `.mcr` never
 //!   touches the document — the
 //!   dirty-document prompt only runs when a file will actually open.
@@ -172,7 +172,6 @@ pub fn is_mcr_path(path: &Path) -> bool {
 /// `File::open`.
 fn reject_reason_with(
     path: &Path,
-    require_utf8: bool,
     probe_readable: &mut dyn FnMut(&Path) -> std::io::Result<()>,
 ) -> Option<String> {
     if path.is_dir() {
@@ -184,17 +183,6 @@ fn reject_reason_with(
     if !is_mcr_path(path) {
         return Some(format!(
             "{} is not a .mcr macro file and was not opened.",
-            path.display()
-        ));
-    }
-    if require_utf8 && path.to_str().is_none() {
-        // Launcher only: entries persist as JSON strings, so a
-        // non-UTF-8 name cannot be stored without mangling it to a
-        // U+FFFD namesake that would replay the wrong file. The main
-        // window's document layer is `&Path`-typed and opens the
-        // name verbatim (Recent skips it at its own boundary).
-        return Some(format!(
-            "{} has a name that cannot be represented and was not added.",
             path.display()
         ));
     }
@@ -250,7 +238,7 @@ fn plan_main_drop_with(
 ) -> MainDropPlan {
     let mut plan = MainDropPlan::default();
     for path in paths {
-        if let Some(reason) = reject_reason_with(path, false, probe_readable) {
+        if let Some(reason) = reject_reason_with(path, probe_readable) {
             plan.notices.push(reason);
         } else if plan.open.is_none() {
             plan.open = Some(path.clone());
@@ -273,28 +261,23 @@ pub struct LauncherDropPlan {
     pub notices: Vec<String>,
 }
 
-pub fn plan_launcher_drop(paths: &[PathBuf], existing: &[String]) -> LauncherDropPlan {
+pub fn plan_launcher_drop(paths: &[PathBuf], existing: &[PathBuf]) -> LauncherDropPlan {
     plan_launcher_drop_with(paths, existing, &mut |p| std::fs::File::open(p).map(drop))
 }
 
 fn plan_launcher_drop_with(
     paths: &[PathBuf],
-    existing: &[String],
+    existing: &[PathBuf],
     probe_readable: &mut dyn FnMut(&Path) -> std::io::Result<()>,
 ) -> LauncherDropPlan {
     let mut plan = LauncherDropPlan::default();
     for path in paths {
-        if let Some(reason) = reject_reason_with(path, true, probe_readable) {
+        if let Some(reason) = reject_reason_with(path, probe_readable) {
             plan.notices.push(reason);
             continue;
         }
-        // `reject_reason` already ensured UTF-8.
-        let spelling = path.to_str().unwrap_or_default();
-        let duplicate = existing.iter().any(|e| same_path_spelling(e, spelling))
-            || plan
-                .add
-                .iter()
-                .any(|p| same_path_spelling(p.to_str().unwrap_or_default(), spelling));
+        let duplicate = existing.iter().any(|e| same_path_spelling(e, path))
+            || plan.add.iter().any(|p| same_path_spelling(p, path));
         if duplicate {
             plan.notices.push(format!(
                 "{} is already in the launcher and was not added again.",
@@ -311,13 +294,22 @@ fn plan_launcher_drop_with(
 /// are case-insensitive, so `C:\Macros\A.mcr` duplicates
 /// `c:\macros\a.MCR` there; elsewhere the comparison is exact. This is
 /// deliberately spelling-only (no canonicalisation): a symlinked alias
-/// of an existing entry is a distinct entry the user asked for.
-fn same_path_spelling(a: &str, b: &str) -> bool {
-    if cfg!(windows) {
-        a.eq_ignore_ascii_case(b)
-    } else {
-        a == b
+/// of an existing entry is a distinct entry the user asked for. The
+/// comparison is on the verbatim `OsStr` spelling, so two names that
+/// differ only in non-UTF-8 bytes (identical lossy display) are NOT
+/// duplicates of each other; the Windows case fold applies only when
+/// both spellings are UTF-8 (a lossy fold could merge distinct
+/// unpaired-surrogate names).
+fn same_path_spelling(a: &Path, b: &Path) -> bool {
+    if a.as_os_str() == b.as_os_str() {
+        return true;
     }
+    if cfg!(windows) {
+        if let (Some(a), Some(b)) = (a.to_str(), b.to_str()) {
+            return a.eq_ignore_ascii_case(b);
+        }
+    }
+    false
 }
 
 /// Join notices into one message-box body, capping the list so a
@@ -733,32 +725,42 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A non-UTF-8 `.mcr` name (legal on Unix) opens verbatim on the
-    /// main window — the document layer is `&Path`-typed, like the
-    /// argv/Open-picker paths — while the launcher still refuses it
-    /// with a notice, because its entries persist as JSON strings
-    /// and a lossy spelling would replay a different file.
+    /// A non-UTF-8 `.mcr` name (legal on Unix) is taken verbatim by
+    /// BOTH windows — the main document layer and the launcher entry
+    /// store are `PathBuf`-typed, like the argv/Open-picker paths.
+    /// Two names differing only in the non-UTF-8 byte share one lossy
+    /// display spelling but are distinct files: neither dedups
+    /// against the other, while an exact repeat (or an existing
+    /// entry with the same verbatim spelling) still does.
     #[cfg(unix)]
     #[test]
-    fn non_utf8_drop_opens_on_main_but_is_refused_by_launcher() {
+    fn non_utf8_drop_is_verbatim_on_main_and_launcher() {
         use std::os::unix::ffi::OsStringExt;
         let dir = temp_dir("non-utf8");
-        let name = std::ffi::OsString::from_vec(b"bad-\xff-name.mcr".to_vec());
-        let bad = dir.join(&name);
+        let bad = dir.join(std::ffi::OsString::from_vec(b"bad-\xff-name.mcr".to_vec()));
+        let twin = dir.join(std::ffi::OsString::from_vec(b"bad-\xfe-name.mcr".to_vec()));
+        assert_eq!(bad.to_string_lossy(), twin.to_string_lossy());
         fs::write(&bad, "COMMENT : x\n").unwrap();
+        fs::write(&twin, "COMMENT : y\n").unwrap();
 
         let plan = plan_main_drop(std::slice::from_ref(&bad));
         assert_eq!(plan.open, Some(bad.clone()));
         assert!(plan.notices.is_empty(), "{:?}", plan.notices);
 
-        let plan = plan_launcher_drop(std::slice::from_ref(&bad), &[]);
-        assert!(plan.add.is_empty());
+        // Both twins add; the exact repeat of `bad` dedups.
+        let plan = plan_launcher_drop(&[bad.clone(), twin.clone(), bad.clone()], &[]);
+        assert_eq!(plan.add, vec![bad.clone(), twin.clone()]);
         assert_eq!(plan.notices.len(), 1, "{:?}", plan.notices);
         assert!(
-            plan.notices[0].contains("cannot be represented"),
+            plan.notices[0].contains("already in the launcher"),
             "{:?}",
             plan.notices
         );
+
+        // An existing verbatim entry dedups only its exact spelling.
+        let plan = plan_launcher_drop(&[bad.clone(), twin.clone()], &[bad.clone()]);
+        assert_eq!(plan.add, vec![twin]);
+        assert_eq!(plan.notices.len(), 1, "{:?}", plan.notices);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -771,7 +773,7 @@ mod tests {
         for p in [&a, &b, &txt] {
             fs::write(p, "COMMENT : x\n").unwrap();
         }
-        let existing = vec![a.to_str().unwrap().to_string()];
+        let existing = vec![a.clone()];
         // a: already an entry; b: new (twice in one drop); txt + dir: junk.
         let plan = plan_launcher_drop(
             &[a.clone(), b.clone(), b.clone(), txt, dir.clone()],

@@ -3493,7 +3493,8 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
         .entries
         .iter()
         .map(|e| dialogs_misc::HotkeyBindEntry {
-            file: e.path.clone(),
+            // Display-only grid: lossy spelling is fine here.
+            file: e.path_display(),
             vk: e.vk,
             modifier: e.modifier,
         })
