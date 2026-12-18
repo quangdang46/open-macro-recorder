@@ -6,6 +6,25 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head 675f7db: engine single_instance 33/0, ui
+  non-UTF8/file_url/drop 16/0 under Xvfb; slice-level
+  windows-gnu engine --tests cross-check): the Open/Save As/Import
+  and save-on-close pickers and the main-window file drop (incl.
+  Finder open-documents URLs) now take a non-UTF-8 macro path
+  verbatim like the argv paths, instead of rejecting it under the
+  old UTF-8 guard — Recent still skips it and the scheduler still
+  refuses it at their string-store boundaries, so no mangled name
+  is recorded; and the Windows LastOpenFile hand-off now writes
+  and reads raw REG_SZ wide units, so a path with an unpaired
+  surrogate survives the registry round-trip instead of baking in
+  U+FFFD (legacy plain-text values read back unchanged).
+  Residuals: String-typed surfaces still reject non-UTF-8 with a
+  message (edit-dialog browse fields, PLAY MACRO browse, launcher
+  browse/drop — verbatim there needs a byte-path model change),
+  title display stays lossy, only the first warning per kind gets
+  a GUI dialog, and real-desktop picker/drop/registry behaviour
+  remains DOC-20.
 - Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head a374ff1: app cli 32/0, engine block_ 10/0+1
   ignored, engine single_instance 31/0; slice-level ui non-UTF8
