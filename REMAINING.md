@@ -7,6 +7,22 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: ui find_/type_ahead/record-strip 30/0): Find
+  repeat no longer resumes from a stale byte offset after the
+  document was replaced (open/new/record-adopt clears the resume
+  state, and a resume offset must still hold the match on the
+  recorded row), and type-ahead with no focus/selection now starts
+  at the first row instead of skipping a matching row 0 until
+  wrap; and an OS close of the record strip (Alt+F4/WM close)
+  now finishes the recording like the Stop button (no trim) and
+  only then hides, instead of hiding the strip while the session
+  kept recording with the main window hidden and no stop control
+  reachable, including a close that lands while recording is
+  still starting. Residuals: the launcher type-ahead has the same
+  no-anchor skip pattern and the playback strip has no OS-close
+  handler yet (same stranding class), both queued as follow-up
+  slices; real-desktop Alt+F4/WM behaviour remains DOC-20.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: ui edit_flow + save_pick/compile_dialog 149/0,
   app compile 21/0 + compile_run 2/0): direct delete/cut now
   selects the neighbouring row at the first removal position
