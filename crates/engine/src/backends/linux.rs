@@ -26,7 +26,9 @@
 //! window ops still have no native path there. The session is
 //! classified up front ([`linux_session`]: X11 / Wayland+XWayland /
 //! Wayland-native / headless) and every degraded or partial mode
-//! says so once on stderr at first backend use — in particular a
+//! says so once at host creation — GUI/launcher startup, queued
+//! for the GUI warning dialog as well as stderr, with the first
+//! backend use as a same-`Once` backstop — in particular a
 //! Wayland+XWayland session, where X11 calls *succeed* but only see
 //! XWayland clients, is no longer silent. With no `DISPLAY`
 //! (headless `--play`, cron, CI, Wayland without XWayland) every
@@ -364,6 +366,37 @@ impl KeepAwakeState {
 
 impl LinuxHost {
     pub fn new() -> Self {
+        Self::new_with_session(
+            linux_session(),
+            &SESSION_WARN_ONCE,
+            &PENDING_BACKEND_WARNINGS,
+        )
+    }
+
+    /// Host creation raises the session diagnostic (see
+    /// [`raise_session_diagnostic`]): the GUI and the launcher
+    /// create their host at startup, so a Wayland-native /
+    /// XWayland user is warned on opening the app instead of at
+    /// the first record/play/hotkey that happens to touch a
+    /// warning path — the portal hotkey/screen paths never do,
+    /// XWayland only via a bound hotkey chord, and an empty
+    /// launcher store registers nothing at all. The warning is
+    /// stashed, not shown: the GUI tick drains it into the
+    /// warn-once dialog queue once the main window is up (and
+    /// defers while a blocking startup dialog is open), while
+    /// headless/`--play` runs keep the stderr line only. A real
+    /// X11 session has no diagnostic and stays silent. The
+    /// session/`Once`/pending slot are parameters so tests can
+    /// inject a fake session kind, like the `*_into` seams
+    /// below; production passes the process-wide ones, so a
+    /// later backend op re-raising through `warn_session_once`
+    /// queues no duplicate.
+    fn new_with_session(
+        session: LinuxSession,
+        once: &std::sync::Once,
+        pending: &Mutex<Vec<(String, String)>>,
+    ) -> Self {
+        raise_session_diagnostic(session, once, pending);
         Self {
             inner: HeadlessHost::new_without_backend_warning(),
             enigo: Mutex::new(None),
@@ -2139,10 +2172,6 @@ pub fn linux_session_diagnostic(session: LinuxSession) -> Option<&'static str> {
     })
 }
 
-/// Print [`linux_session_diagnostic`] for the live session, once
-/// per process. Deliberately its own `Once`: a clipboard or
-/// connect failure (queued per kind via `warn_backend`) must not
-/// suppress the session diagnostic, nor the other way round.
 /// Suffix for connect-failure warnings when `DISPLAY` was supposed
 /// to be XWayland — the usual cause is the compositor's XWayland
 /// having exited, which the raw connect error does not suggest.
@@ -2154,19 +2183,41 @@ fn xwayland_hint() -> &'static str {
     }
 }
 
+/// The session diagnostic's own `Once`, shared by host creation
+/// (GUI/launcher startup) and the backend-op backstop
+/// ([`warn_session_once`]) so whichever raises first wins and
+/// the other queues no duplicate. Deliberately separate from
+/// the per-kind `warn_backend` gate: a clipboard or connect
+/// failure must not suppress the session diagnostic, nor the
+/// other way round.
+static SESSION_WARN_ONCE: std::sync::Once = std::sync::Once::new();
+
+/// Print [`linux_session_diagnostic`] for the live session, once
+/// per process — the backstop for paths that run without (or
+/// before) a host: connect paths, the modal-dialog helper, the
+/// block-input thread. Host creation normally raises it first.
 fn warn_session_once() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        if let Some(msg) = linux_session_diagnostic(linux_session()) {
+    raise_session_diagnostic(
+        linux_session(),
+        &SESSION_WARN_ONCE,
+        &PENDING_BACKEND_WARNINGS,
+    );
+}
+
+/// Raise `session`'s diagnostic through `once`: stderr line plus
+/// a stash in `pending`, which the next `take_backend_warnings`
+/// drain folds into the warn-once GUI queue. Headless runs have
+/// no GUI to drain it and keep the stderr line only; a real X11
+/// session has no diagnostic and raises nothing.
+fn raise_session_diagnostic(
+    session: LinuxSession,
+    once: &std::sync::Once,
+    pending: &Mutex<Vec<(String, String)>>,
+) {
+    once.call_once(|| {
+        if let Some(msg) = linux_session_diagnostic(session) {
             crate::err_line!("{msg}");
-            // Also queue it for the GUI: most callers here are
-            // free functions with no host (connect paths, the
-            // modal-dialog helper, the block-input thread), so the
-            // warning is stashed process-wide and the next
-            // `take_backend_warnings` drain folds it into the
-            // warn-once queue. Headless runs have no LinuxHost to
-            // drain it and keep the stderr line only.
-            stash_pending_backend_warning("linux-session", msg);
+            stash_pending_into(pending, "linux-session", msg);
         }
     });
 }
@@ -2178,10 +2229,6 @@ fn warn_session_once() {
 /// queue; the stderr line is logged at raise time, so draining
 /// must not log again.
 static PENDING_BACKEND_WARNINGS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-
-fn stash_pending_backend_warning(key: &str, msg: &str) {
-    stash_pending_into(&PENDING_BACKEND_WARNINGS, key, msg);
-}
 
 fn stash_pending_into(slot: &Mutex<Vec<(String, String)>>, key: &str, msg: &str) {
     // Queued dialogs carry the bare message; the raise-time
@@ -5594,6 +5641,72 @@ mod tests {
         assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
         assert!(warnings[0].contains("could not grab a newly attached"));
         assert!(drain_warnings(&host).is_empty());
+    }
+
+    #[test]
+    fn host_creation_raises_session_diagnostic_once() {
+        // The GUI and launcher create their host at startup, so
+        // host creation itself must raise the session diagnostic:
+        // on Wayland-native the portal hotkey/screen paths never
+        // touch `warn_session_once`, on XWayland only a bound
+        // hotkey chord reaches it, and an empty launcher store
+        // registers nothing — waiting for the first backend op
+        // left those users unwarned until record/play (or
+        // forever). The raise stashes process-wide; the first
+        // GUI tick drains it into the warn-once dialog queue.
+        let once = std::sync::Once::new();
+        let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let host = LinuxHost::new_with_session(LinuxSession::WaylandNative, &once, &pending);
+        // A second host (or a later backend op re-raising through
+        // the same `Once`) must not queue a duplicate dialog.
+        let _second = LinuxHost::new_with_session(LinuxSession::WaylandNative, &once, &pending);
+        let stashed = std::mem::take(&mut *pending.lock().unwrap());
+        assert_eq!(stashed.len(), 1, "stashed: {stashed:?}");
+        assert_eq!(stashed[0].0, "linux-session");
+        assert!(
+            stashed[0]
+                .1
+                .contains("native Wayland session without XWayland"),
+            "{stashed:?}"
+        );
+        assert!(!stashed[0].1.starts_with("openrecorder:"), "{stashed:?}");
+        // Draining folds it into the GUI queue exactly once.
+        host.queue_pending_backend_warnings(stashed.clone());
+        host.queue_pending_backend_warnings(stashed);
+        let warnings: Vec<_> = host
+            .take_backend_warnings()
+            .into_iter()
+            .filter(|w| w.contains("native Wayland session without XWayland"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(host
+            .take_backend_warnings()
+            .iter()
+            .all(|w| !w.contains("native Wayland session without XWayland")));
+
+        // XWayland warns at creation too (not only via a bound
+        // hotkey); a real X11 session stays silent; headless
+        // raises the stderr diagnostic (no GUI drains it there).
+        for (session, needle) in [
+            (
+                LinuxSession::WaylandXWayland,
+                Some("Wayland session with XWayland"),
+            ),
+            (LinuxSession::X11, None),
+            (LinuxSession::Headless, Some("no X11 DISPLAY")),
+        ] {
+            let once = std::sync::Once::new();
+            let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+            let _host = LinuxHost::new_with_session(session, &once, &pending);
+            let stashed = pending.lock().unwrap();
+            match needle {
+                Some(needle) => {
+                    assert_eq!(stashed.len(), 1, "{session:?}: {stashed:?}");
+                    assert!(stashed[0].1.contains(needle), "{session:?}: {stashed:?}");
+                }
+                None => assert!(stashed.is_empty(), "{session:?}: {stashed:?}"),
+            }
+        }
     }
 
     #[test]

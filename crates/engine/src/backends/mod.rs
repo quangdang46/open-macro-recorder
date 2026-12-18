@@ -95,9 +95,12 @@ pub fn create_host() -> Box<dyn PlatformHost> {
 
 /// Factory for Linux — real X11 backend (ENG-10, `linux.rs`):
 /// input injection, clipboard and screen geometry via enigo/arboard,
-/// process/launcher ops via `HeadlessHost`'s Linux helpers. Without
-/// an X11 `DISPLAY` it degrades to loud no-ops (one stderr warning),
-/// never silent pretend-success.
+/// process/launcher ops via `HeadlessHost`'s Linux helpers. Creating
+/// the host raises the one-time session diagnostic (Wayland-native /
+/// XWayland / headless; silent on real X11) on stderr and queues it
+/// for the GUI warning dialog, so a degraded session is announced
+/// at startup instead of at the first failing command — never
+/// silent pretend-success.
 #[cfg(target_os = "linux")]
 pub fn create_host() -> Box<dyn PlatformHost> {
     Box::new(LinuxHost::new())
