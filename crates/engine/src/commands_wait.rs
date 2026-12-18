@@ -646,11 +646,12 @@ impl MacroCommand for WaitForWindowCommand {
         // silent-false: appear mode then waits out the full timeout
         // (forever at timeout 0) and disappear mode returns
         // instantly, both indistinguishable from a real result.
-        // Log once before the loop (never per poll); the wait
-        // behaviour itself keeps the specified silent-false parity,
-        // like IF WINDOW EXISTS.
+        // Warn once before the loop (never per poll), queued for
+        // the GUI like IF WINDOW EXISTS; the wait behaviour itself
+        // keeps the specified silent-false parity.
         if self.treat_as_regex {
-            crate::commands_if::log_unmatchable_window_regex(
+            crate::commands_if::warn_unmatchable_window_regex(
+                Some(ctx.host),
                 &self.window_caption,
                 "WAIT FOR WINDOW",
             );
@@ -915,7 +916,7 @@ mod tests {
         watch_unavailable: AtomicBool,
         /// `(key, message)` pairs queued via `queue_backend_warning`,
         /// deduplicated by key like the real GUI backends.
-        backend_warnings: Mutex<Vec<(&'static str, String)>>,
+        backend_warnings: Mutex<Vec<(String, String)>>,
     }
 
     impl MockHost {
@@ -1015,10 +1016,10 @@ mod tests {
             self.wait_cursor_supported.load(Ordering::SeqCst)
         }
 
-        fn queue_backend_warning(&self, key: &'static str, msg: String) {
+        fn queue_backend_warning(&self, key: &str, msg: String) {
             let mut warnings = self.backend_warnings.lock().unwrap();
-            if !warnings.iter().any(|(k, _)| *k == key) {
-                warnings.push((key, msg));
+            if !warnings.iter().any(|(k, _)| k == key) {
+                warnings.push((key.to_string(), msg));
             }
         }
     }
@@ -1684,15 +1685,18 @@ mod tests {
         // `process` logs once before the loop — without it both
         // outcomes were indistinguishable from a real result (and
         // appear at timeout 0 hung until stop, unexplained).
-        assert!(crate::commands_if::log_unmatchable_window_regex(
+        assert!(crate::commands_if::warn_unmatchable_window_regex(
+            None,
             "([",
             "WAIT FOR WINDOW"
         ));
-        assert!(crate::commands_if::log_unmatchable_window_regex(
+        assert!(crate::commands_if::warn_unmatchable_window_regex(
+            None,
             "(?(a|b)c|d)Notepad",
             "WAIT FOR WINDOW"
         ));
-        assert!(!crate::commands_if::log_unmatchable_window_regex(
+        assert!(!crate::commands_if::warn_unmatchable_window_regex(
+            None,
             "Note.*",
             "WAIT FOR WINDOW"
         ));
@@ -1708,6 +1712,16 @@ mod tests {
         cmd.process(&mut f.ctx());
         assert!(start.elapsed() < Duration::from_millis(200));
         assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 1);
+        // Playback queues the warning for the GUI (once per
+        // pattern), not stderr alone.
+        {
+            let warnings = f.host.backend_warnings.lock().unwrap();
+            assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+            assert!(
+                warnings[0].1.contains("WAIT FOR WINDOW pattern"),
+                "warnings: {warnings:?}"
+            );
+        }
 
         // Appear + unmatchable: waits out the timeout, no hang.
         let mut f2 = Fixture::new();

@@ -60,7 +60,7 @@ pub struct WindowsHost {
     /// (`take_backend_warnings`), deduplicated by key — stderr
     /// alone is invisible in the GUI app.
     backend_warnings: Mutex<Vec<String>>,
-    warned_keys: Mutex<std::collections::HashSet<&'static str>>,
+    warned_keys: Mutex<std::collections::HashSet<String>>,
 }
 
 /// Refcounted keep-awake request. `SetThreadExecutionState` state is
@@ -762,12 +762,12 @@ impl PlatformHost for WindowsHost {
             panic!("{e}");
         }
     }
-    fn queue_backend_warning(&self, key: &'static str, msg: String) {
+    fn queue_backend_warning(&self, key: &str, msg: String) {
         if self
             .warned_keys
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key)
+            .insert(key.to_string())
         {
             crate::err_line!("openrecorder: warning: {msg}");
             self.backend_warnings

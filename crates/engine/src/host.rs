@@ -502,9 +502,13 @@ pub trait PlatformHost: Send + Sync {
     /// with no per-host state to key on it claims each `key` once
     /// per process, the headless analogue of the GUI backends'
     /// per-host set.
-    fn queue_backend_warning(&self, key: &'static str, msg: String) {
+    /// `key` is usually a static degradation kind, but may carry a
+    /// bounded dynamic part (e.g. the unmatchable regex pattern) so
+    /// distinct causes each warn once instead of the first one
+    /// suppressing the rest; callers must not mint keys unboundedly.
+    fn queue_backend_warning(&self, key: &str, msg: String) {
         static WARNED_KEYS: std::sync::LazyLock<
-            std::sync::Mutex<std::collections::HashSet<&'static str>>,
+            std::sync::Mutex<std::collections::HashSet<String>>,
         > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
         if claim_warning_key(&WARNED_KEYS, key) {
             crate::err_line!("openrecorder: warning: {msg}");
@@ -518,10 +522,13 @@ pub trait PlatformHost: Send + Sync {
 /// poisoned lock still claims correctly — a panicked warner must
 /// not turn every later warning into a repeat.
 pub(crate) fn claim_warning_key(
-    warned: &std::sync::Mutex<std::collections::HashSet<&'static str>>,
-    key: &'static str,
+    warned: &std::sync::Mutex<std::collections::HashSet<String>>,
+    key: &str,
 ) -> bool {
-    warned.lock().unwrap_or_else(|e| e.into_inner()).insert(key)
+    warned
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.to_string())
 }
 
 /// Port of `IPlaybackHost`: callbacks the playback engine
