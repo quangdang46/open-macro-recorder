@@ -288,7 +288,7 @@ fn with_book<R>(collection: &MacroCommandsCollection, f: impl FnOnce(&mut Indent
 /// The stored `IndentCount` per row — stale values included (C# ListView
 /// item state). Self-heals into a structural recompute when the book
 /// doesn't describe this collection.
-fn indent_snapshot(collection: &MacroCommandsCollection) -> Vec<i32> {
+pub(crate) fn indent_snapshot(collection: &MacroCommandsCollection) -> Vec<i32> {
     with_book(collection, |book| book.indents.clone())
 }
 
@@ -472,6 +472,25 @@ pub(crate) fn indent_note_move_selected(
         }
         let pos = insert_at.min(book.indents.len());
         book.indents.insert(pos, 0);
+    });
+}
+
+/// Restore recorded stored indents at explicit positions — undo/redo
+/// of a reorder puts back the exact pre/post-move values (a swapped
+/// neighbour's indent was reset by the move itself, so letting values
+/// merely travel with their rows would lose the original). Call
+/// AFTER the collection reorder; membership is unchanged, so the
+/// book stays valid.
+pub(crate) fn indent_note_set_many(collection: &MacroCommandsCollection, values: &[(usize, i32)]) {
+    if values.is_empty() {
+        return;
+    }
+    with_book(collection, |book| {
+        for &(index, value) in values {
+            if let Some(slot) = book.indents.get_mut(index) {
+                *slot = value;
+            }
+        }
     });
 }
 

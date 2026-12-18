@@ -73,8 +73,8 @@ use openrecorder_engine::PlatformHost;
 use crate::command_list::{
     click_selection, indent_apply_insert_rule, indent_note_clear, indent_note_insert,
     indent_note_move, indent_note_move_many, indent_note_move_selected, indent_note_remove,
-    indent_note_remove_indices, indent_note_remove_range, indent_note_replace, indent_redraw_from,
-    marquee_selection,
+    indent_note_remove_indices, indent_note_remove_range, indent_note_replace,
+    indent_note_set_many, indent_redraw_from, indent_snapshot, marquee_selection,
 };
 
 // ---------------------------------------------------------------------------
@@ -384,6 +384,19 @@ pub struct ReplacedRows {
     pub rows: Vec<Weak<Mutex<dyn MacroCommand>>>,
 }
 
+/// Stored indent of one row a reorder affected, before and after
+/// the move. A move up/down re-inserts the swapped neighbour as a
+/// fresh list item, resetting its stored indent to 0, so undo
+/// cannot reconstruct the original from the post-move state —
+/// both values are recorded per affected row (moved rows plus
+/// the swapped neighbour) and restored by identity.
+#[derive(Clone)]
+pub struct MoveIndent {
+    pub row: Weak<Mutex<dyn MacroCommand>>,
+    pub before: i32,
+    pub after: i32,
+}
+
 /// One logged undo step (`UndoEngine.Action`).
 #[derive(Clone)]
 pub struct UndoAction {
@@ -421,6 +434,9 @@ pub struct UndoAction {
     /// [`UndoActionKind::MoveCommands`] only, empty otherwise.
     /// `rows` holds the moved rows' identities in pre-move order.
     pub move_to: Vec<usize>,
+    /// Pre/post stored indents of every row the reorder affected
+    /// — [`UndoActionKind::MoveCommands`] only, empty otherwise.
+    pub move_indents: Vec<MoveIndent>,
 }
 
 /// History caps for `UndoEngine`. Entries are fine-grained (only the
@@ -476,6 +492,12 @@ impl UndoEngine {
             )
             .saturating_add(action.indices.len().saturating_mul(size_of::<usize>()))
             .saturating_add(action.move_to.len().saturating_mul(size_of::<usize>()))
+            .saturating_add(
+                action
+                    .move_indents
+                    .len()
+                    .saturating_mul(size_of::<MoveIndent>()),
+            )
             .saturating_add(std::mem::size_of::<UndoAction>());
         if let Some(replaced) = &action.replaced {
             bytes = bytes
@@ -510,6 +532,7 @@ impl UndoEngine {
             indices: Vec::new(),
             replaced: None,
             move_to: Vec::new(),
+            move_indents: Vec::new(),
         });
     }
 
@@ -530,6 +553,7 @@ impl UndoEngine {
             indices,
             replaced: None,
             move_to: Vec::new(),
+            move_indents: Vec::new(),
         });
     }
 
@@ -550,6 +574,7 @@ impl UndoEngine {
             indices: Vec::new(),
             replaced: Some(replaced),
             move_to: Vec::new(),
+            move_indents: Vec::new(),
         });
     }
 
@@ -558,7 +583,13 @@ impl UndoEngine {
     /// pre-move order. Undo/redo re-place the rows by identity, so
     /// an edit-dialog `Arc` swap in between is followed via
     /// [`Self::replace_row`] like every other entry kind.
-    pub fn log_move(&mut self, rows: &[SharedCommand], from: Vec<usize>, to: Vec<usize>) {
+    pub fn log_move(
+        &mut self,
+        rows: &[SharedCommand],
+        from: Vec<usize>,
+        to: Vec<usize>,
+        indents: Vec<MoveIndent>,
+    ) {
         self.log_action(UndoAction {
             kind: UndoActionKind::MoveCommands,
             index: from.first().copied().unwrap_or(0),
@@ -567,6 +598,7 @@ impl UndoEngine {
             indices: from,
             replaced: None,
             move_to: to,
+            move_indents: indents,
         });
     }
 
@@ -713,6 +745,7 @@ impl UndoEngine {
                 .rows
                 .iter_mut()
                 .chain(replaced_rows.into_iter().flatten())
+                .chain(action.move_indents.iter_mut().map(|entry| &mut entry.row))
             {
                 if let Some(&restored_slot) = by_ptr.get(&(row.as_ptr() as *const () as usize)) {
                     *row = Arc::downgrade(&restored[restored_slot]);
@@ -732,6 +765,7 @@ impl UndoEngine {
                 .rows
                 .iter_mut()
                 .chain(replaced_rows.into_iter().flatten())
+                .chain(action.move_indents.iter_mut().map(|entry| &mut entry.row))
             {
                 if row.as_ptr() as *const () as usize == old_ptr {
                     *row = Arc::downgrade(new);
@@ -1792,7 +1826,9 @@ impl AppState {
     /// payload: prefer the logged index, else the first contiguous
     /// exact match; no match (rows edited/moved apart since) is a
     /// no-op like the shrunk-list case, never a wrong-row delete.
-    fn remove_payload_rows(&mut self, action: &UndoAction) -> bool {
+    /// Returns the first removed index (for neighbour selection
+    /// after a removal-only undo/redo), `None` when nothing left.
+    fn remove_payload_rows(&mut self, action: &UndoAction) -> Option<usize> {
         self.remove_logged_rows(&action.rows, &action.commands_str, action.index)
     }
 
@@ -1803,7 +1839,7 @@ impl AppState {
         rows: &[Weak<Mutex<dyn MacroCommand>>],
         commands_str: &str,
         index: usize,
-    ) -> bool {
+    ) -> Option<usize> {
         // Identity first: the exact rows this action added/restored,
         // wherever they now sit and however they were edited since.
         // None resolving (document replaced under the entry) is a
@@ -1832,7 +1868,7 @@ impl AppState {
                 })
                 .collect();
             if indices.is_empty() {
-                return false;
+                return None;
             }
             let removed: Vec<SharedCommand> = indices
                 .iter()
@@ -1842,12 +1878,12 @@ impl AppState {
             self.collection.remove_indices(&indices);
             self.remap_after_remove_indices(&indices);
             indent_redraw_from(&self.collection, indices[0]);
-            return true;
+            return Some(indices[0]);
         }
         let payload: Vec<&str> = commands_str.split('\n').filter(|l| !l.is_empty()).collect();
         let count = payload.len();
         if count == 0 || count > self.collection.len() {
-            return false;
+            return None;
         }
         let matches_at = |at: usize| {
             at + count <= self.collection.len()
@@ -1862,7 +1898,7 @@ impl AppState {
         } else if let Some(at) = (0..=self.collection.len() - count).find(|&at| matches_at(at)) {
             at
         } else {
-            return false;
+            return None;
         };
         // `DeleteAt` removes the items, then
         // `RedrawListViewIndent(index)` — the stored indents
@@ -1874,7 +1910,7 @@ impl AppState {
         self.collection.remove_range(at, at + count);
         self.remap_after_remove(at, count);
         indent_redraw_from(&self.collection, at);
-        true
+        Some(at)
     }
 
     /// Re-insert deleted rows at their original indices —
@@ -1964,6 +2000,61 @@ impl AppState {
         self.selection = sel;
     }
 
+    /// Removal-only undo/redo (undo of an add/insert/paste, redo
+    /// of a delete/cut) brings no rows back to re-select, and the
+    /// removed rows usually were the selection — leaving it empty
+    /// made the next edit/copy/delete/play-from-cursor silently
+    /// act on nothing. Like a conventional editor, select the
+    /// neighbour that slid into the first removal position
+    /// (clamped to the new last row), anchor/focus on it; an
+    /// emptied list keeps no selection. A surviving selection is
+    /// left exactly as remapped — only a lost anchor/focus is
+    /// re-pointed at its first row so they stay consistent.
+    fn select_neighbour_after_removal(&mut self, first_removed: usize) {
+        if self.selection.is_empty() {
+            let len = self.collection.len();
+            if len == 0 {
+                self.selection_anchor = None;
+                self.current = None;
+                return;
+            }
+            let at = first_removed.min(len - 1);
+            self.selection = vec![at];
+            self.selection_anchor = Some(at);
+            self.current = Some(at);
+            self.pending_ensure_visible = Some(at);
+            return;
+        }
+        let first = self.selection[0];
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(first);
+        }
+        if self.current.is_none() {
+            self.current = Some(first);
+        }
+    }
+
+    /// Finish the [`MoveIndent`] records for a reorder that just
+    /// happened: pair each affected row's pre-move stored indent
+    /// (captured by the caller) with its post-move value, read
+    /// back by identity so a swapped neighbour's reset to 0 is
+    /// what redo re-applies.
+    fn move_indent_records(&self, before: &[(SharedCommand, i32)]) -> Vec<MoveIndent> {
+        let after = indent_snapshot(&self.collection);
+        before
+            .iter()
+            .map(|(row, before)| MoveIndent {
+                row: Arc::downgrade(row),
+                before: *before,
+                after: self
+                    .collection
+                    .position_of(row)
+                    .and_then(|pos| after.get(pos).copied())
+                    .unwrap_or(*before),
+            })
+            .collect()
+    }
+
     /// Undo/redo of a reorder: extract the moved rows (by
     /// identity) and re-insert each at its target index. Unmoved
     /// rows keep their relative order and fill the gaps, so this
@@ -1972,7 +2063,7 @@ impl AppState {
     /// (identity no longer resolves) are skipped rather than
     /// disturbing a neighbour. The moved rows become the
     /// selection, anchor/focus on the first, like a restore.
-    fn apply_logged_move(&mut self, action: &UndoAction, targets: &[usize]) {
+    fn apply_logged_move(&mut self, action: &UndoAction, targets: &[usize], undoing: bool) {
         // Resolve every moved row's live position first: extracting
         // them all and re-inserting at the targets ascending
         // rebuilds the exact arrangement (sequential single-row
@@ -1993,6 +2084,9 @@ impl AppState {
         }
         let placed: Vec<usize> = pairs.iter().map(|&(_, target, _)| target).collect();
         if pairs.iter().all(|&(pos, target, _)| pos == target) {
+            // Order already matches (e.g. moved back by hand), but
+            // the recorded indents may still be the other side's.
+            self.restore_move_indents(action, undoing);
             self.select_restored_rows(&placed);
             return;
         }
@@ -2008,8 +2102,27 @@ impl AppState {
         for (_, target, cmd) in pairs {
             self.collection.insert_at(target, cmd);
         }
+        self.restore_move_indents(action, undoing);
         self.dirty = true;
         self.select_restored_rows(&placed);
+    }
+
+    /// Put back the recorded pre-move (`undoing`) or post-move
+    /// stored indent of every row the reorder affected, resolved
+    /// by identity at its current position. Travelling values
+    /// alone lose the swapped neighbour's original: the move
+    /// reset it to 0, and undo must restore what was there.
+    fn restore_move_indents(&mut self, action: &UndoAction, undoing: bool) {
+        let values: Vec<(usize, i32)> = action
+            .move_indents
+            .iter()
+            .filter_map(|entry| {
+                let cmd = entry.row.upgrade()?;
+                let pos = self.collection.position_of(&cmd)?;
+                Some((pos, if undoing { entry.before } else { entry.after }))
+            })
+            .collect();
+        indent_note_set_many(&self.collection, &values);
     }
 
     /// Port of `UndoEngine.Undo` + `MainForm.UndoBulkAdd`/`UndoDeleteAt`.
@@ -2029,8 +2142,9 @@ impl AppState {
             // `refresh_dirty_after_undo_redo` then recomputes the
             // exact flag against the saved content.
             UndoActionKind::AddCommands => {
-                if self.remove_payload_rows(&action) {
+                if let Some(at) = self.remove_payload_rows(&action) {
                     self.dirty = true;
+                    self.select_neighbour_after_removal(at);
                 }
             }
             // Undo of a delete = UndoBulkAdd: re-parse + restore
@@ -2071,7 +2185,8 @@ impl AppState {
             // into the surviving rows rebuild the exact prior
             // document, non-contiguous selection included.
             UndoActionKind::ReplaceCommands => {
-                if self.remove_payload_rows(&action) {
+                let removed_at = self.remove_payload_rows(&action);
+                if removed_at.is_some() {
                     self.dirty = true;
                 }
                 if let Some(replaced) = &action.replaced {
@@ -2089,17 +2204,27 @@ impl AppState {
                         &cmds,
                     );
                     self.select_restored_rows(&restored);
+                    if self.selection.is_empty() {
+                        // Nothing came back to re-select (payload
+                        // re-parsed to nothing): fall back to the
+                        // removal neighbour instead of no selection.
+                        if let Some(at) = removed_at {
+                            self.select_neighbour_after_removal(at);
+                        }
+                    }
                     indent_redraw_from(&self.collection, first);
                     if first < self.collection.len().saturating_sub(1) {
                         self.pending_ensure_visible = Some(first);
                     }
+                } else if let Some(at) = removed_at {
+                    self.select_neighbour_after_removal(at);
                 }
             }
             // Undo of a reorder: moved rows return to their
             // pre-move indices.
             UndoActionKind::MoveCommands => {
                 let targets = action.indices.clone();
-                self.apply_logged_move(&action, &targets);
+                self.apply_logged_move(&action, &targets, true);
             }
         }
         self.refresh_dirty_after_undo_redo();
@@ -2130,8 +2255,9 @@ impl AppState {
                 // undo -> save -> redo removes the restored rows from
                 // a clean document; without dirty the deletion is
                 // silently lost on close.
-                if self.remove_payload_rows(&action) {
+                if let Some(at) = self.remove_payload_rows(&action) {
                     self.dirty = true;
+                    self.select_neighbour_after_removal(at);
                 }
             }
             UndoActionKind::AddCommands => {
@@ -2162,9 +2288,12 @@ impl AppState {
             // Redo of a replace: remove the rows its undo
             // restored, then re-insert the pasted rows.
             UndoActionKind::ReplaceCommands => {
+                let mut removed_at = None;
                 if let Some(replaced) = &action.replaced {
                     let first = replaced.indices.first().copied().unwrap_or(action.index);
-                    if self.remove_logged_rows(&replaced.rows, &replaced.commands_str, first) {
+                    removed_at =
+                        self.remove_logged_rows(&replaced.rows, &replaced.commands_str, first);
+                    if removed_at.is_some() {
                         self.dirty = true;
                     }
                 }
@@ -2185,6 +2314,11 @@ impl AppState {
                 );
                 self.remap_after_insert(at, n);
                 self.select_restored_rows(&(at..at + n).collect::<Vec<_>>());
+                if self.selection.is_empty() {
+                    if let Some(removed) = removed_at {
+                        self.select_neighbour_after_removal(removed);
+                    }
+                }
                 indent_redraw_from(&self.collection, at);
                 if at < self.collection.len().saturating_sub(1) {
                     self.pending_ensure_visible = Some(at);
@@ -2194,7 +2328,7 @@ impl AppState {
             // post-move indices.
             UndoActionKind::MoveCommands => {
                 let targets = action.move_to.clone();
-                self.apply_logged_move(&action, &targets);
+                self.apply_logged_move(&action, &targets, false);
             }
         }
         self.refresh_dirty_after_undo_redo();
@@ -3029,6 +3163,20 @@ impl AppState {
             .iter()
             .filter_map(|&i| self.collection.get(i).cloned())
             .collect();
+        // Pre-move stored indents of every affected row — the
+        // block plus the swapped neighbour, whose indent the
+        // swap resets to 0; undo records both sides so it can
+        // restore the neighbour's original value.
+        let indents_before = indent_snapshot(&self.collection);
+        let mut affected: Vec<(SharedCommand, i32)> = block
+            .iter()
+            .zip(&sel)
+            .map(|(row, &i)| (row.clone(), indents_before.get(i).copied().unwrap_or(0)))
+            .collect();
+        affected.push((
+            other.clone(),
+            indents_before.get(boundary).copied().unwrap_or(0),
+        ));
         // `MoveSelected` re-`Insert`s the neighbour as a NEW
         // `ListViewItem` — `IndentCount` resets to 0 (never copied) —
         // and NEVER calls `RedrawListViewIndent`, so every stored indent
@@ -3070,7 +3218,9 @@ impl AppState {
         };
         self.selection_anchor = shift(self.selection_anchor).or(Some(nf));
         self.current = shift(self.current);
-        self.undo.log_move(&block, sel, (nf..=nl).collect());
+        let indents = self.move_indent_records(&affected);
+        self.undo
+            .log_move(&block, sel, (nf..=nl).collect(), indents);
         self.dirty = true;
         MenuOutcome::Handled
     }
@@ -3123,6 +3273,15 @@ impl AppState {
         let before: Vec<usize> = items
             .iter()
             .filter_map(|c| self.collection.position_of(c))
+            .collect();
+        // Pre-drag stored indents of the dragged rows (they travel
+        // with the rows; neighbours keep theirs) — recorded so
+        // undo/redo restore the exact indent layout either way.
+        let indents_before = indent_snapshot(&self.collection);
+        let affected: Vec<(SharedCommand, i32)> = items
+            .iter()
+            .zip(&before)
+            .map(|(row, &i)| (row.clone(), indents_before.get(i).copied().unwrap_or(0)))
             .collect();
         // `moved` collects the Arc of every item actually relocated;
         // positions are resolved AFTER the loop because later iterations
@@ -3189,7 +3348,8 @@ impl AppState {
             .filter_map(|c| self.collection.position_of(c))
             .collect();
         if after.len() == before.len() && after != before {
-            self.undo.log_move(&items, before, after);
+            let indents = self.move_indent_records(&affected);
+            self.undo.log_move(&items, before, after, indents);
             self.dirty = true;
         }
     }
@@ -5788,6 +5948,162 @@ mod tests {
     }
 
     #[test]
+    fn undo_move_selected_restores_swapped_neighbour_indent() {
+        // MoveSelected re-inserts the swapped neighbour as a fresh
+        // list item, resetting its stored indent to 0. Undoing the
+        // move must restore the neighbour's original stored indent
+        // too — not just the order — and redo must re-apply the
+        // post-move indents (neighbour back to 0).
+        let mut state = state_with_commands(&[
+            "IF MESSAGE : q",
+            "COMMENT : a",
+            "COMMENT : b",
+            "COMMENT : c",
+            "ENDIF",
+        ]);
+        assert_eq!(indents(&state), vec![0, 1, 1, 1, 0]);
+        // Move the [a, b] block down over c (stored indent 1).
+        state.set_selection(&[1, 2]);
+        let _ = state.move_selected(1);
+        assert_eq!(
+            names(&state),
+            vec!["IF MESSAGE", "COMMENT", "COMMENT", "COMMENT", "END IF"]
+        );
+        assert_eq!(indents(&state), vec![0, 0, 1, 1, 0]);
+        assert!(state.undo());
+        assert_eq!(indents(&state), vec![0, 1, 1, 1, 0]);
+        assert_eq!(state.selection(), &[1, 2]);
+        assert!(state.redo());
+        assert_eq!(indents(&state), vec![0, 0, 1, 1, 0]);
+        assert_eq!(state.selection(), &[2, 3]);
+        // A second undo still restores the neighbour exactly.
+        assert!(state.undo());
+        assert_eq!(indents(&state), vec![0, 1, 1, 1, 0]);
+
+        // Same in the move-up direction: b swaps with a above it.
+        let mut up =
+            state_with_commands(&["IF MESSAGE : q", "COMMENT : a", "COMMENT : b", "ENDIF"]);
+        assert_eq!(indents(&up), vec![0, 1, 1, 0]);
+        up.set_selection(&[2]);
+        let _ = up.move_selected(-1);
+        assert_eq!(indents(&up), vec![0, 1, 0, 0]);
+        assert!(up.undo());
+        assert_eq!(indents(&up), vec![0, 1, 1, 0]);
+        assert!(up.redo());
+        assert_eq!(indents(&up), vec![0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn undo_drag_noncontiguous_restores_all_stored_indents() {
+        // Dragged rows carry their stored indents and neighbours
+        // keep theirs, so undo/redo of a non-contiguous drag must
+        // reproduce both indent layouts exactly.
+        let mut state = state_with_commands(&[
+            "IF MESSAGE : q",
+            "COMMENT : a",
+            "COMMENT : b",
+            "ENDIF",
+            "COMMENT : tail",
+        ]);
+        assert_eq!(indents(&state), vec![0, 1, 1, 0, 0]);
+        state.set_selection(&[1, 3]);
+        state.reorder_drag(4, true);
+        assert_eq!(
+            names(&state),
+            vec!["IF MESSAGE", "COMMENT", "COMMENT", "COMMENT", "END IF"]
+        );
+        assert_eq!(indents(&state), vec![0, 1, 0, 1, 0]);
+        assert!(state.undo());
+        assert_eq!(indents(&state), vec![0, 1, 1, 0, 0]);
+        assert_eq!(state.selection(), &[1, 3]);
+        assert!(state.redo());
+        assert_eq!(indents(&state), vec![0, 1, 0, 1, 0]);
+        assert_eq!(state.selection(), &[3, 4]);
+    }
+
+    #[test]
+    fn undo_of_add_selects_neighbour_at_removal_position() {
+        // Removal-only undo (undoing an insert) must not leave an
+        // empty selection: the row that slides into the removal
+        // position becomes the selection, anchor/focus on it, so
+        // the next edit/copy/delete acts on a visible row.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[0]);
+        state.set_current_index(Some(0));
+        let _ = state.insert_command("BREAKPOINT"); // inserted at 1, selected
+        assert_eq!(state.selection(), &[1]);
+        assert!(state.undo());
+        assert_eq!(delay_values(&state), vec![1, 2, 3]);
+        assert_eq!(state.selection(), &[1]);
+        assert_eq!(state.selection_anchor, Some(1));
+        assert_eq!(state.current_index(), Some(1));
+        // Redo brings the inserted row back selected (unchanged).
+        assert!(state.redo());
+        assert_eq!(state.selection(), &[1]);
+    }
+
+    #[test]
+    fn removal_only_undo_redo_clamps_neighbour_and_handles_empty_list() {
+        // Removal at the end clamps the neighbour to the new last
+        // row; removing the only row leaves no selection at all.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
+        state.set_clipboard_text("DELAY : 9\n");
+        state.set_selection(&[1]);
+        state.paste(); // appended after the selection, at index 2
+        assert_eq!(delay_values(&state), vec![1, 2, 9]);
+        state.set_selection(&[2]);
+        state.set_current_index(Some(2));
+        assert!(state.undo());
+        assert_eq!(delay_values(&state), vec![1, 2]);
+        assert_eq!(state.selection(), &[1]);
+        assert_eq!(state.selection_anchor, Some(1));
+        assert_eq!(state.current_index(), Some(1));
+
+        let mut single = AppState::new();
+        let _ = single.insert_command("BREAKPOINT");
+        assert_eq!(single.selection(), &[0]);
+        assert!(single.undo());
+        assert!(single.selection().is_empty());
+        assert_eq!(single.selection_anchor, None);
+        assert_eq!(single.current_index(), None);
+        assert!(single.redo());
+        assert_eq!(single.selection(), &[0]);
+    }
+
+    #[test]
+    fn redo_of_delete_selects_neighbour_at_first_removal_position() {
+        // Redoing a non-contiguous delete removes the restored
+        // rows again; the neighbour at the first removal position
+        // becomes the selection instead of leaving it empty.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3", "DELAY : 4"]);
+        state.set_selection(&[0, 2]);
+        state.delete_selected(false);
+        assert!(state.undo());
+        assert_eq!(state.selection(), &[0, 2]);
+        assert!(state.redo());
+        assert_eq!(delay_values(&state), vec![2, 4]);
+        assert_eq!(state.selection(), &[0]);
+        assert_eq!(state.selection_anchor, Some(0));
+        assert_eq!(state.current_index(), Some(0));
+    }
+
+    #[test]
+    fn removal_only_undo_keeps_surviving_selection_and_refills_focus() {
+        // When part of the selection survives a removal-only undo,
+        // it stays selected (no neighbour override); only the
+        // anchor/focus lost with the removed row are re-pointed at
+        // the first surviving selected row.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        let _ = state.insert_command("BREAKPOINT"); // appended at 3
+        state.set_selection(&[0, 3]);
+        state.set_current_index(Some(3));
+        assert!(state.undo());
+        assert_eq!(delay_values(&state), vec![1, 2, 3]);
+        assert_eq!(state.selection(), &[0]);
+        assert_eq!(state.current_index(), Some(0));
+    }
+
+    #[test]
     fn undo_delete_restores_selection_on_readded_rows() {
         // Undo re-selects exactly the restored rows (the selection
         // the delete removed), so the next edit/copy/delete acts on
@@ -5805,13 +6121,14 @@ mod tests {
         assert_eq!(state.selection(), &[0, 2]);
         assert_eq!(state.selection_anchor, Some(0));
         assert_eq!(state.current_index(), Some(0));
-        // Redo re-deletes the restored rows: they drop out of the
-        // selection (anchor/focus with them) and the survivor is
-        // left unselected — no stale index past the shrunken list.
+        // Redo re-deletes the restored rows: removal-only, so the
+        // neighbour at the first removal position (the survivor,
+        // now the only row) becomes the selection — anchor/focus
+        // on it, no stale index past the shrunken list.
         assert!(state.redo());
-        assert!(state.selection().is_empty());
-        assert_eq!(state.selection_anchor, None);
-        assert_eq!(state.current_index(), None);
+        assert_eq!(state.selection(), &[0]);
+        assert_eq!(state.selection_anchor, Some(0));
+        assert_eq!(state.current_index(), Some(0));
         // Undoing again re-selects the restored rows again.
         assert!(state.undo());
         assert_eq!(state.selection(), &[0, 2]);
@@ -5838,8 +6155,12 @@ mod tests {
         let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
         let _ = state.insert_command("ENDIF"); // appended at 3, selected
         assert_eq!(state.selection(), &[3]);
+        // Undo removes the appended row: removal-only, so the
+        // neighbour clamps to the new last row.
         assert!(state.undo());
-        assert!(state.selection().is_empty());
+        assert_eq!(state.selection(), &[2]);
+        assert_eq!(state.selection_anchor, Some(2));
+        assert_eq!(state.current_index(), Some(2));
         assert!(state.redo());
         assert_eq!(state.selection(), &[3]);
         assert_eq!(state.selection_anchor, Some(3));
@@ -5916,8 +6237,12 @@ mod tests {
         );
         // The cut rows come back selected, as they were pre-cut.
         assert_eq!(state.selection(), &[1, 3]);
+        // Redo removes them again: the neighbour at the first
+        // removal position becomes the selection.
         assert!(state.redo());
-        assert!(state.selection().is_empty());
+        assert_eq!(state.selection(), &[1]);
+        assert_eq!(state.selection_anchor, Some(1));
+        assert_eq!(state.current_index(), Some(1));
         assert_eq!(names(&state), vec!["COMMENT", "COMMENT", "COMMENT"]);
     }
 
