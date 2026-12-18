@@ -17,9 +17,10 @@ use crate::dotnet_regex::{compile_user_regex, fancy_is_match, UserRegex};
 use crate::primitives::{ClipboardCompareType, Rect};
 use crate::screen_match::{
     capture_with_cursor_park_located, capture_with_cursor_park_located_stoppable,
-    decode_needle_cached, established_screen_bounds, established_screen_bounds_stoppable,
-    find_pixel, find_pixel_stoppable, get_bitmap_as_base64, get_pixel_color,
-    get_pixel_color_stoppable, is_decodable_image, search_bitmap_in_capture, set_cursor_to_match,
+    decode_needle_cached, decode_needle_cached_stoppable, established_screen_bounds,
+    established_screen_bounds_stoppable, find_pixel, find_pixel_stoppable, get_bitmap_as_base64,
+    get_pixel_color, get_pixel_color_stoppable, is_decodable_image, search_bitmap_in_capture,
+    set_cursor_to_match,
 };
 
 /// Shared `IfMacroCommand.ProcessCommand`: `None` (continue) when the
@@ -1155,7 +1156,10 @@ impl IfImageCommand {
         let Some(bytes) = &self.image_bytes else {
             return self.not_found;
         };
-        let Some(small) = decode_needle_cached(bytes) else {
+        // Stoppable decode: stop landing mid-decode aborts to
+        // not_found, and `process` drops the branch jump when
+        // stopped, so no branch is taken after abort.
+        let Some(small) = decode_needle_cached_stoppable(bytes, Some(&*ctx.playback)) else {
             return self.not_found;
         };
         let found = search_bitmap_in_capture(
