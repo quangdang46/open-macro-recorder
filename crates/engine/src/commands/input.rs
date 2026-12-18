@@ -720,9 +720,32 @@ impl MacroCommand for MouseCommand {
                     }
                 }
                 CoordinatesMode::RelativeToCurrentMousePosition => {
-                    let cur = ctx.host.get_cursor_pos().unwrap_or((0, 0));
-                    ctx.host
-                        .set_cursor_pos(cur.0.wrapping_add(x), cur.1.wrapping_add(y));
+                    match ctx.host.get_cursor_pos() {
+                        Some(cur) => ctx
+                            .host
+                            .set_cursor_pos(cur.0.wrapping_add(x), cur.1.wrapping_add(y)),
+                        None => {
+                            // The host cannot query the cursor (Wayland
+                            // portal before the first injected move,
+                            // headless, a failed query). Anchoring the
+                            // offset at (0, 0) teleported the cursor to
+                            // the screen corner, where a following
+                            // click landed. Skip the move instead —
+                            // the button event below still runs at the
+                            // real cursor, like the foreground-window
+                            // arm when its rect query fails — and queue
+                            // a one-time warning so the degradation is
+                            // visible in the GUI, not just stderr.
+                            ctx.host.queue_backend_warning(
+                                "relative-mouse-cursor-unknown",
+                                "Mouse move relative to the current cursor \
+                                 position is unavailable on this host (the \
+                                 cursor position cannot be queried) — the \
+                                 move was skipped"
+                                    .to_string(),
+                            );
+                        }
+                    }
                 }
                 CoordinatesMode::Absolute => ctx.host.set_cursor_pos(x, y),
             }
@@ -1480,6 +1503,8 @@ mod tests {
         /// already physically down / the release unconfirmed.
         panic_on_mouse_down: AtomicBool,
         panic_on_mouse_up: AtomicBool,
+        /// `(key, message)` pairs from `queue_backend_warning`.
+        warnings: Mutex<Vec<(&'static str, String)>>,
     }
 
     impl PlatformHost for MockHost {
@@ -1549,6 +1574,9 @@ mod tests {
         fn get_foreground_window_rect(&self) -> Option<Rect> {
             self.fg_rect
         }
+        fn queue_backend_warning(&self, key: &'static str, msg: String) {
+            self.warnings.lock().unwrap().push((key, msg));
+        }
     }
 
     struct MockPlayback {
@@ -1616,6 +1644,7 @@ mod tests {
             panic_on_key_down: AtomicBool::new(false),
             panic_on_mouse_down: AtomicBool::new(false),
             panic_on_mouse_up: AtomicBool::new(false),
+            warnings: Mutex::new(Vec::new()),
         }
     }
 
@@ -2238,6 +2267,43 @@ mod tests {
     }
 
     #[test]
+    fn mouse_relative_to_current_unknown_cursor_warns_and_does_not_move() {
+        // Hosts that cannot query the cursor (Wayland portal before
+        // the first injected move, headless) report `None`. Anchoring
+        // the relative offset at (0, 0) teleported the cursor to the
+        // screen corner — and a following click landed there. The
+        // move must be skipped with a queued warning instead, like
+        // the foreground-window arm when its rect query fails; the
+        // button event itself still runs at the real cursor.
+        let commands = Vec::new();
+        let settings = Settings::default();
+        let host = mock_host(); // cursor: None (unknown)
+        let mut playback = mock_playback();
+        let mut m = MouseCommand {
+            mouse_x: 10,
+            mouse_y: 20,
+            mouse_event_code: MouseEventCodes::Click,
+            coordinates_mode: CoordinatesMode::RelativeToCurrentMousePosition,
+            ..Default::default()
+        };
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(*host.cursor.lock().unwrap(), None, "no corner teleport");
+        assert!(
+            !host
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.starts_with("cursor:")),
+            "events: {:?}",
+            host.events.lock().unwrap()
+        );
+        let warnings = host.warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert_eq!(warnings[0].0, "relative-mouse-cursor-unknown");
+    }
+
+    #[test]
     fn mouse_boundary_wheel_delta_overflow_wraps() {
         // `wheelDelta * 120` is unchecked C# int math: i32::MAX * 120
         // wraps to -120 and i32::MIN * 120 wraps to 0 — no panic, and
@@ -2298,18 +2364,9 @@ mod tests {
         run(&mut m, 0, &commands, &host, &mut playback, &settings);
         assert_eq!(*host.cursor.lock().unwrap(), Some((i32::MIN, i32::MAX)));
 
-        // C mode with no readable cursor position falls back to (0, 0)
-        // as the anchor instead of skipping the move.
-        let host = mock_host();
-        let mut m = MouseCommand {
-            mouse_x: -5,
-            mouse_y: 7,
-            mouse_event_code: MouseEventCodes::Move,
-            coordinates_mode: CoordinatesMode::RelativeToCurrentMousePosition,
-            ..Default::default()
-        };
-        run(&mut m, 0, &commands, &host, &mut playback, &settings);
-        assert_eq!(*host.cursor.lock().unwrap(), Some((-5, 7)));
+        // C mode with no readable cursor position skips the move
+        // (with a warning) instead of anchoring at (0, 0) — see
+        // mouse_relative_to_current_unknown_cursor_warns_and_does_not_move.
 
         // R mode with no foreground window moves absolutely (the
         // GetWindowRect-failure no-move arm needs the strict tri-state,
