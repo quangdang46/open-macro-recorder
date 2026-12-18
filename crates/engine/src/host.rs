@@ -399,6 +399,19 @@ pub trait PlatformHost: Send + Sync {
     fn is_wait_cursor(&self) -> bool {
         false
     }
+    /// Whether [`is_wait_cursor`](Self::is_wait_cursor) can ever
+    /// report true on this host. `false` (the default) means the
+    /// platform has no wait-cursor query at all — macOS exposes no
+    /// public API for another app's busy cursor, the Wayland portal
+    /// has no cursor query, headless hosts have no cursor — so
+    /// `WAIT FOR CURSOR` would silently no-op and the macro would
+    /// race ahead while the target app is still busy. The command
+    /// warns once instead of pretending the wait happened; real
+    /// backends with a query (Windows `GetCursorInfo`, X11 XFixes
+    /// cursor name) override this to `true`.
+    fn wait_cursor_supported(&self) -> bool {
+        false
+    }
     fn open_url(&self, _url: &str) {}
     /// `OPEN WEBSITE` error surface: the specified `Process.Start(url)` throws
     /// `Win32Exception` on launch failure (unhandled -> engine error).

@@ -4915,8 +4915,10 @@ impl PlatformHost for LinuxHost {
         // "wait" (both name the same hourglass); "progress" is the
         // IDC_APPSTARTING analogue and deliberately does not count.
         // No name (unnamed cursor), no XFixes, or a Wayland-native
-        // session (the portal has no cursor query) reads as not-wait,
-        // so the command degrades to a no-op there instead of hanging.
+        // session (the portal has no cursor query) reads as not-wait;
+        // the no-XFixes / Wayland cases report
+        // `wait_cursor_supported() == false` so the command warns
+        // once instead of silently no-oping.
         if portal_enabled() {
             return false;
         }
@@ -4935,6 +4937,14 @@ impl PlatformHost for LinuxHost {
         })
         .flatten()
         .unwrap_or(false)
+    }
+    fn wait_cursor_supported(&self) -> bool {
+        // Mirror `is_wait_cursor`'s gates: the XFixes cursor-name
+        // query needs an X11 connection with XFixes, and the portal
+        // (Wayland-native) path has no cursor query at all. Without
+        // either, WAIT FOR CURSOR warns once instead of silently
+        // no-oping (see the command).
+        !portal_enabled() && self.with_x11(|x| x.xfixes).unwrap_or(false)
     }
     fn set_keep_awake(&self, awake: bool) {
         let mut state = self.keep_awake.lock().unwrap_or_else(|e| e.into_inner());
