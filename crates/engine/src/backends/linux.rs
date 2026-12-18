@@ -397,6 +397,85 @@ impl LinuxHost {
             .push(msg);
     }
 
+    /// Like [`Self::warn_backend`], but every failure still logs
+    /// to stderr — only the GUI queue is once-per-`key`. For
+    /// command failures (OPEN FILE, SHUTDOWN, LOCK) where each
+    /// occurrence matters in a log even though a dialog per
+    /// occurrence would spam.
+    fn log_and_queue_first_warning(&self, key: &str, msg: String) {
+        let already_warned = self
+            .warned_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key);
+        if already_warned {
+            crate::err_line!("openrecorder: warning: {msg}");
+        } else {
+            // Logs to stderr and queues for the GUI, once.
+            self.warn_backend(key, msg);
+        }
+    }
+
+    /// Surface a clipboard set/clear failure on an established
+    /// clipboard. Creation failure already warned in
+    /// `with_clipboard` (the `None` case here), and a successful
+    /// write queues nothing; a failed write used to be swallowed,
+    /// leaving the previous content in place for the next paste.
+    fn report_clipboard_write<E: std::fmt::Display>(
+        &self,
+        key: &str,
+        op: &str,
+        result: Option<Result<(), E>>,
+    ) {
+        if let Some(Err(e)) = result {
+            self.warn_backend(
+                key,
+                format!(
+                    "Linux clipboard {op} failed ({e}) — the previous \
+                     clipboard content may still be in place"
+                ),
+            );
+        }
+    }
+
+    /// SHUTDOWN/RESTART/LOG OFF through `run` (the real
+    /// `run_system_command` in production; a fake in tests, so
+    /// the failure path is testable without touching the
+    /// session). A refused shutdown (polkit, inhibitor, no
+    /// systemd, missing tool) queues a GUI warning like the
+    /// Windows/macOS arms instead of panicking into the playback
+    /// error surface; playback continues either way, so the
+    /// warning is the trace that the machine is NOT going down.
+    fn shutdown_system_with(
+        &self,
+        code: i32,
+        run: impl Fn(&[&str], std::time::Duration) -> Result<(), String>,
+    ) {
+        if let Some(argv) = shutdown_argv(code) {
+            if let Err(e) = run(argv, std::time::Duration::from_secs(30)) {
+                self.log_and_queue_first_warning(
+                    "shutdown-failed",
+                    shutdown_failure_warning(code, &e),
+                );
+            }
+        }
+    }
+
+    /// LOCK through `run`; see [`Self::shutdown_system_with`].
+    /// A silently unlocked workstation is a security surprise,
+    /// so the warning says so plainly.
+    fn lock_workstation_with(
+        &self,
+        run: impl Fn(&[&str], std::time::Duration) -> Result<(), String>,
+    ) {
+        if let Err(e) = run(
+            &["loginctl", "lock-session"],
+            std::time::Duration::from_secs(10),
+        ) {
+            self.log_and_queue_first_warning("lock-failed", lock_failure_warning(&e));
+        }
+    }
+
     /// CLOSE/SWITCH/MOVE WINDOW have no Wayland-native route (no
     /// portal for other clients' windows): without X11 they used
     /// to no-op silently, so playback looked successful while the
@@ -2421,6 +2500,28 @@ fn shutdown_argv(code: i32) -> Option<&'static [&'static str]> {
         0 => Some(&["loginctl", "terminate-session", "self"]),
         _ => None,
     }
+}
+
+/// Warning text for a refused shutdown/restart/logoff. Playback
+/// carries on after the failure, so this message — queued once
+/// for the GUI, since stderr is invisible there — is the only
+/// trace that the machine is NOT shutting down; it must name
+/// which action was refused. Codes match [`shutdown_argv`].
+fn shutdown_failure_warning(code: i32, error: &str) -> String {
+    let action = match code {
+        0 => "log off",
+        2 => "restart",
+        _ => "shut down",
+    };
+    format!("could not {action}: {error} — playback continues")
+}
+
+/// Warning text for a refused `loginctl lock-session`.
+fn lock_failure_warning(error: &str) -> String {
+    format!(
+        "could not lock the workstation: {error} — the workstation \
+         is NOT locked; playback continues"
+    )
 }
 
 /// XFixes cursor names that mean the hourglass (see
@@ -4561,9 +4662,8 @@ impl PlatformHost for LinuxHost {
         if self.spawn_clipboard_helper(text) {
             return;
         }
-        self.with_clipboard(|c| {
-            let _ = c.set_text(text.to_owned());
-        });
+        let result = self.with_clipboard(|c| c.set_text(text.to_owned()));
+        self.report_clipboard_write("clipboard-set-failed", "set", result);
     }
     fn clipboard_clear(&self) {
         if portal_enabled() {
@@ -4578,9 +4678,8 @@ impl PlatformHost for LinuxHost {
             return;
         }
         self.kill_clipboard_helpers();
-        self.with_clipboard(|c| {
-            let _ = c.clear();
-        });
+        let result = self.with_clipboard(|c| c.clear());
+        self.report_clipboard_write("clipboard-clear-failed", "clear", result);
     }
     fn clipboard_try_set_text(&self, text: &str) -> bool {
         if portal_enabled() {
@@ -4919,19 +5018,10 @@ impl PlatformHost for LinuxHost {
         // instead: log every failure, queue the first for the
         // GUI, like the Windows/macOS arms.
         if let Err(e) = self.inner.open_file_checked(path, arguments, run_as_admin) {
-            let msg = format!("could not open {path}: {e}");
-            let key = "open-file-failed";
-            let already_warned = self
-                .warned_keys
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(key);
-            if already_warned {
-                crate::err_line!("openrecorder: warning: {msg}");
-            } else {
-                // Logs to stderr and queues for the GUI, once.
-                self.warn_backend(key, msg);
-            }
+            self.log_and_queue_first_warning(
+                "open-file-failed",
+                format!("could not open {path}: {e}"),
+            );
         }
     }
     fn open_file_checked(
@@ -5001,23 +5091,10 @@ impl PlatformHost for LinuxHost {
         }
     }
     fn shutdown_system(&self, code: i32) {
-        if let Some(argv) = shutdown_argv(code) {
-            // A refused shutdown (polkit, inhibitor, no systemd)
-            // must surface as a playback error, not pass silently
-            // while the macro carries on as if the machine were
-            // going down.
-            if let Err(e) = run_system_command(argv, std::time::Duration::from_secs(30)) {
-                panic!("{e}");
-            }
-        }
+        self.shutdown_system_with(code, run_system_command);
     }
     fn lock_workstation(&self) {
-        if let Err(e) = run_system_command(
-            &["loginctl", "lock-session"],
-            std::time::Duration::from_secs(10),
-        ) {
-            panic!("{e}");
-        }
+        self.lock_workstation_with(run_system_command);
     }
     fn connect_vpn(&self, name: &str) {
         // NetworkManager is the Linux analogue of the RAS phonebook.
@@ -5681,6 +5758,70 @@ mod tests {
         );
         assert_eq!(shutdown_argv(3), None);
         assert_eq!(shutdown_argv(-1), None);
+    }
+
+    #[test]
+    fn shutdown_and_lock_failures_queue_gui_warning_instead_of_panicking() {
+        // A refused shutdown/lock (polkit, inhibitor, no systemd,
+        // missing loginctl) used to panic into the playback error
+        // surface on Linux, while the Windows/macOS arms queue a
+        // warn-once backend warning and playback continues. The
+        // fake runner keeps the test from touching the real
+        // session; every failure logs, only the first per kind
+        // queues for the GUI.
+        let host = LinuxHost::new();
+        let refuse = |_: &[&str], _: std::time::Duration| {
+            Err("systemctl exited with exit status: 1: Access denied".to_string())
+        };
+        host.shutdown_system_with(1, refuse);
+        host.shutdown_system_with(2, refuse);
+        host.lock_workstation_with(refuse);
+        host.lock_workstation_with(refuse);
+        // Unknown codes stay a no-op and never invoke the runner.
+        host.shutdown_system_with(3, |_, _| panic!("runner must not run"));
+        let warnings = host.take_backend_warnings();
+        assert_eq!(warnings.len(), 2, "warnings: {warnings:?}");
+        assert!(
+            warnings[0].contains("could not shut down") && warnings[0].contains("Access denied"),
+            "warnings: {warnings:?}"
+        );
+        assert!(
+            warnings[1].contains("could not lock the workstation")
+                && warnings[1].contains("NOT locked"),
+            "warnings: {warnings:?}"
+        );
+        assert!(host.take_backend_warnings().is_empty());
+    }
+
+    #[test]
+    fn shutdown_failure_warning_names_the_refused_action() {
+        assert!(shutdown_failure_warning(0, "denied").contains("could not log off"));
+        assert!(shutdown_failure_warning(2, "denied").contains("could not restart"));
+        assert!(shutdown_failure_warning(1, "denied").contains("could not shut down"));
+    }
+
+    #[test]
+    fn clipboard_write_failures_queue_gui_warning_once_per_operation() {
+        // Creating the clipboard already queues a GUI warning, but
+        // a set/clear failing on an established clipboard (X
+        // connection lost mid-session) was swallowed with `let _`,
+        // so SET/CLEAR CLIPBOARD silently left the old content in
+        // place. Each operation warns once per host; a successful
+        // or unavailable-backend result queues nothing here (the
+        // unavailable case already warned at creation).
+        let host = LinuxHost::new();
+        host.report_clipboard_write("clipboard-set-failed", "set", Some(Err("gone")));
+        host.report_clipboard_write("clipboard-set-failed", "set", Some(Err("gone again")));
+        host.report_clipboard_write("clipboard-clear-failed", "clear", Some(Err("gone")));
+        host.report_clipboard_write::<&str>("clipboard-set-failed", "set", Some(Ok(())));
+        host.report_clipboard_write::<&str>("clipboard-clear-failed", "clear", None);
+        let warnings = host.take_backend_warnings();
+        assert_eq!(warnings.len(), 2, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("clipboard set failed"), "{warnings:?}");
+        assert!(
+            warnings[1].contains("clipboard clear failed"),
+            "{warnings:?}"
+        );
     }
 
     #[test]
