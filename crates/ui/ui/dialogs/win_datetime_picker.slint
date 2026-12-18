@@ -343,7 +343,7 @@ export component WinDateTimePicker inherits Rectangle {
         accessible-enabled: root.enabled;
         // Screen-reader expand mirrors Alt+Down/F4-open (open-only;
         // Slint has no collapse action — Esc/click close).
-        accessible-action-expand => { if (root.enabled) { root.popup-open = true; } }
+        accessible-action-expand => { if (root.enabled) { root.popup-open = true; edit-input.focus(); } }
         // Alt+Down / F4 toggles the calendar, Esc closes it — the
         // desktop UI DateTimePicker keyboard contract. While open,
         // MonthCalendar keys move the focus day and Enter commits
@@ -470,6 +470,17 @@ export component WinDateTimePicker inherits Rectangle {
 
         drop-touch := TouchArea {
             enabled: root.enabled;
+            // The desktop control takes focus on mouse-down, and the
+            // calendar keys (arrows/Enter/Esc) live on the field:
+            // without this, opening the calendar from another focused
+            // control left those keys acting on that control while
+            // the dialog scope suppressed its own Escape/Enter for
+            // the open popup — Escape went dead entirely.
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    edit-input.focus();
+                }
+            }
             clicked => { root.popup-open = !root.popup-open; }
         }
     }
@@ -489,6 +500,9 @@ export component WinDateTimePicker inherits Rectangle {
         border-color: root.high-contrast ? root.hc-border : #a0a0a0;
 
         // Header: « prev-year, ‹ prev-month, "Month Year", ›, ».
+        // Nav/day clicks focus the field on mouse-down (below) so
+        // the calendar keys keep working after a mouse navigation
+        // and focus returns to the field when a day pick closes.
         header := Rectangle {
             x: 1px;
             y: 1px;
@@ -517,6 +531,11 @@ export component WinDateTimePicker inherits Rectangle {
                 }
                 py-touch := TouchArea {
                     enabled: root.enabled && root.can-prev-year;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) {
+                            edit-input.focus();
+                        }
+                    }
                     clicked => { root.nav-year(-1); }
                 }
             }
@@ -542,6 +561,11 @@ export component WinDateTimePicker inherits Rectangle {
                 }
                 pm-touch := TouchArea {
                     enabled: root.enabled && root.can-prev-month;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) {
+                            edit-input.focus();
+                        }
+                    }
                     clicked => { root.nav-month(-1); }
                 }
             }
@@ -567,6 +591,11 @@ export component WinDateTimePicker inherits Rectangle {
                 }
                 nm-touch := TouchArea {
                     enabled: root.enabled && root.can-next-month;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) {
+                            edit-input.focus();
+                        }
+                    }
                     clicked => { root.nav-month(1); }
                 }
             }
@@ -592,6 +621,11 @@ export component WinDateTimePicker inherits Rectangle {
                 }
                 ny-touch := TouchArea {
                     enabled: root.enabled && root.can-next-year;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) {
+                            edit-input.focus();
+                        }
+                    }
                     clicked => { root.nav-year(1); }
                 }
             }
@@ -710,6 +744,11 @@ export component WinDateTimePicker inherits Rectangle {
                     enabled: root.enabled;
                     // No `mouse-cursor`: C# has zero `Cursors.Hand` —
                     // calendar day cells show the default arrow.
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) {
+                            edit-input.focus();
+                        }
+                    }
                     clicked => {
                         root.pick-day(day-cell.cy, day-cell.cm, day-cell.cd);
                     }
