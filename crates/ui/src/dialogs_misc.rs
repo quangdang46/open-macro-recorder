@@ -1714,6 +1714,66 @@ mod tests {
         assert_eq!(draft.ui_scale_percent_text, "300");
     }
 
+    /// WinSpinInt buffer discipline (same class as the Schedule
+    /// first-run fix): typed text must stay in the buffer exactly
+    /// as typed until OK validates it. The widget used to sync
+    /// every float-looking prefix into `value`, whose clamp then
+    /// rewrote the buffer — with Minimum=50 the first keystroke
+    /// of "150" became "50" (and the next digit "505" -> "300"),
+    /// so no in-range scale could be typed at all, and "1e3"
+    /// silently became "1000" instead of failing OK validation
+    /// like the decimal parser requires. Spinner/programmatic
+    /// `value` writes still rewrite the buffer canonically.
+    #[test]
+    fn spin_typed_text_stays_in_buffer_until_ok_validation() {
+        use slint::ComponentHandle as _;
+        // Slint `changed` handlers run on frame evaluation, so the
+        // form must be shown and pumped between keystrokes like a
+        // real GUI session (Xvfb in CI) — reading back immediately
+        // after a set would miss the rewrite entirely.
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = SettingsForm::new().unwrap();
+        apply_settings_draft_to_form(&SettingsDraft::from_settings(&Settings::default()), &form);
+        form.show().unwrap();
+        pump();
+        // Typing "150" keystroke by keystroke (select-all first).
+        for typed in ["1", "15", "150"] {
+            form.set_ui_scale_percent_text(typed.into());
+            pump();
+            assert_eq!(
+                form.get_ui_scale_percent_text().as_str(),
+                typed,
+                "typed prefix {typed:?} must not be clamped/rewritten"
+            );
+        }
+        let draft = settings_draft_from_form(&form);
+        let mut settings = Settings::default();
+        draft.commit(&mut settings).unwrap();
+        assert_eq!(settings.ui_scale_percent, 150);
+        // Exponent text is not a decimal the OK parser accepts:
+        // it must survive in the buffer and reject, not convert.
+        form.set_number_of_playbacks_text("1e3".into());
+        pump();
+        assert_eq!(form.get_number_of_playbacks_text().as_str(), "1e3");
+        let draft = settings_draft_from_form(&form);
+        assert!(draft.commit(&mut Settings::default()).is_err());
+        // A programmatic/spinner value write still mirrors into
+        // the buffer (clamped), so stepping shows the new number.
+        form.set_ui_scale_percent(125);
+        pump();
+        assert_eq!(form.get_ui_scale_percent_text().as_str(), "125");
+        form.set_ui_scale_percent(999);
+        pump();
+        assert_eq!(form.get_ui_scale_percent_text().as_str(), "300");
+        form.hide().unwrap();
+    }
+
     #[test]
     fn speed_position_mapping_matches_csharp() {
         // trackBar = 10 - PlaybackSpeed.
