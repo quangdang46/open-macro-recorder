@@ -216,6 +216,13 @@ export component LauncherWindow inherits DialogWindow {
     // ---- list callbacks ---------------------------------------------------
     // Row click: (index, ctrl, shift) — parent recomputes multi-select.
     callback selection-changed(int, bool, bool);
+    // FocusedItem moved WITHOUT a selection change — a right click on
+    // an already-selected row. `selection-changed` never fires there
+    // (the multi-selection is kept), but the focused item still
+    // follows the click, so Rust must move the anchor it doubles as
+    // for Shift ranges / arrow nav / Space / type-ahead (same
+    // contract as command_list.slint).
+    callback focus-changed(int);
     // Marquee (selection rectangle) drag from the empty client area —
     // comctl32 ListView: dragging in empty space selects every row the
     // rectangle intersects, Ctrl adds to the pre-drag selection,
@@ -959,11 +966,16 @@ export component LauncherWindow inherits DialogWindow {
                                 // selects/focuses like a left press but
                                 // never fires ItemChecked — the state
                                 // image is a left-button-only target.
+                                // An already-selected row keeps the
+                                // multi-selection; only the focused
+                                // item (anchor) follows the click.
                                 list-fs.focus();
                                 if (!row.selected) {
                                     root.selection-changed(i,
                                         ev.modifiers.control,
                                         ev.modifiers.shift);
+                                } else {
+                                    root.focus-changed(i);
                                 }
                             }
                             if (ev.kind == PointerEventKind.up
@@ -1005,15 +1017,19 @@ export component LauncherWindow inherits DialogWindow {
                                 // Shift ranges) and focuses the list; an
                                 // already-selected row keeps the
                                 // multi-selection (same rule as
-                                // command_list.slint). The FocusedItem
-                                // move on an already-selected row has no
-                                // launcher callback — the anchor stays,
-                                // matching this implementation's no-focus-rect model.
+                                // command_list.slint). FocusedItem
+                                // follows the right-clicked row even
+                                // when it was already selected, so the
+                                // anchor moves without a selection
+                                // change — a following Shift+click /
+                                // Shift+arrow ranges from this row.
                                 list-fs.focus();
                                 if (!row.selected) {
                                     root.selection-changed(i,
                                         ev.modifiers.control,
                                         ev.modifiers.shift);
+                                } else {
+                                    root.focus-changed(i);
                                 }
                             }
                             if (ev.kind == PointerEventKind.up

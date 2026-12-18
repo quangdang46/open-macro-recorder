@@ -1072,6 +1072,20 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         });
     }
     {
+        // Right click on an already-selected row: the multi-selection
+        // is kept, only the focused item (anchor) follows the click —
+        // same contract as the recorder's `command-focus-changed`.
+        let state = Rc::clone(&state);
+        window.on_focus_changed(move |row| {
+            guard_ui_action(|| {
+                if state.borrow().dialog_open {
+                    return;
+                }
+                focus_changed(&state, row);
+            });
+        });
+    }
+    {
         // Marquee (selection rectangle) from the empty client area —
         // comctl32 ListView default, mirroring the recorder's command
         // list. `marquee-started` snapshots before the plain-click
@@ -1748,6 +1762,30 @@ fn selection_changed(
     st.selection = selection;
     st.anchor = anchor;
     st.refresh_rows(window);
+}
+
+/// Right click on an already-selected row — the multi-selection is
+/// kept, but the focused item follows the click. The anchor doubles
+/// as the focused item (Shift range origin, arrow/Space/type-ahead
+/// position), so it moves to the clicked row; leaving it on the
+/// last plain/Ctrl-clicked row made a following Shift+click /
+/// Shift+arrow range from the wrong row, and Delete/Play then acted
+/// on entries the user never ranged over. Same rule as the
+/// recorder's `on_focus_changed`. No repaint: the anchor has no
+/// focus rect in this list.
+fn focus_changed(state: &Rc<RefCell<LauncherState>>, row: i32) {
+    let mut st = state.borrow_mut();
+    st.anchor = focus_changed_anchor(&st.view_order, st.anchor, row);
+}
+
+/// Pure anchor transition for [`focus_changed`] — split out for unit
+/// tests. `row` is the VIEW position right-clicked; an out-of-range
+/// row keeps the current anchor.
+fn focus_changed_anchor(view_order: &[usize], anchor: Option<usize>, row: i32) -> Option<usize> {
+    let Ok(row) = usize::try_from(row) else {
+        return anchor;
+    };
+    view_order.get(row).copied().or(anchor)
 }
 
 /// Pure click-selection transition for [`selection_changed`] — split
@@ -3008,10 +3046,11 @@ fn set_dock_icon() {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_delete_remap, click_selection, marquee_selection, minimize_to_tray_action,
-        recover_edit_dialog_open_failure, row_entry, should_exit_after_save, sorted_row_order,
-        type_ahead_active, type_ahead_target, with_exit_prompt_latched, HotkeyEntry,
-        LauncherRuntime, LauncherState, MinimizeToTrayAction,
+        apply_delete_remap, click_selection, focus_changed_anchor, marquee_selection,
+        minimize_to_tray_action, recover_edit_dialog_open_failure, row_entry,
+        should_exit_after_save, sorted_row_order, type_ahead_active, type_ahead_target,
+        with_exit_prompt_latched, HotkeyEntry, LauncherRuntime, LauncherState,
+        MinimizeToTrayAction,
     };
     use openrecorder_ui::launcher_runtime::GHOST_ROW_ID_BASE;
     use std::cell::RefCell;
@@ -3411,6 +3450,36 @@ mod tests {
         assert_eq!(anchor, Some(1));
         let (sel, _) = click_selection(&view_order, &sel, anchor, 3, false, true);
         assert_eq!(sel, BTreeSet::from([1, 3]));
+    }
+
+    /// Right-click on an already-selected row keeps the
+    /// multi-selection but moves the anchor (focused item) to that
+    /// row, like the recorder's command list — otherwise a following
+    /// Shift+click/Shift+arrow ranges from the stale plain-click
+    /// anchor and Delete/Play act on entries outside the intended
+    /// range, and Space/arrow/type-ahead start from the wrong row.
+    /// Sorted view rows show entries [2, 0, 1, 3].
+    #[test]
+    fn right_click_on_selected_row_moves_anchor_only() {
+        let view_order = vec![2, 0, 1, 3];
+        // Plain click row 0, Shift+click row 2: rows 0..=2 selected,
+        // anchor still entry 2 (row 0).
+        let (sel, anchor) = click_selection(&view_order, &BTreeSet::new(), None, 0, false, false);
+        let (sel, anchor) = click_selection(&view_order, &sel, anchor, 2, false, true);
+        assert_eq!(sel, BTreeSet::from([0, 1, 2]));
+        assert_eq!(anchor, Some(2));
+        // Right-click the selected row 2: selection untouched, anchor
+        // moves to entry 1.
+        let anchor = focus_changed_anchor(&view_order, anchor, 2);
+        assert_eq!(anchor, Some(1));
+        // Shift+click the last row now ranges rows 2..=3 only, not
+        // the whole list from the stale row-0 anchor.
+        let (sel, anchor) = click_selection(&view_order, &sel, anchor, 3, false, true);
+        assert_eq!(sel, BTreeSet::from([1, 3]));
+        assert_eq!(anchor, Some(1));
+        // Out-of-range rows keep the current anchor.
+        assert_eq!(focus_changed_anchor(&view_order, anchor, -1), Some(1));
+        assert_eq!(focus_changed_anchor(&view_order, anchor, 99), Some(1));
     }
 
     /// Marquee (selection rectangle) drag from the empty client area —
