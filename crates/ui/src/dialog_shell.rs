@@ -912,6 +912,46 @@ pub fn welcome_dialog_open() -> bool {
     WELCOME_OPEN.with(Cell::get)
 }
 
+/// A blocking native dialog (message box or file picker) is on
+/// screen. Its modal loop can fire the shell tick on Windows/macOS,
+/// and that tick drains second-instance opens, file drops, reload
+/// prompts, playback requests and record merges — each able to
+/// replace the document or stack a second prompt while the first
+/// decision (dirty-exit, discard, record-overwrite, save-as pick)
+/// is still unanswered. The answer would then apply to a document
+/// the user never saw prompted about: e.g. Yes on a stale discard
+/// prompt wiping a file a forwarded open just loaded. While the
+/// latch is held, nested native dialogs resolve to their safe
+/// cancel answer without stacking, and the shell tick defers its
+/// document-replacing drains until the dialog closes (the queues
+/// stay untouched, so nothing is dropped). Atomic because the
+/// record/play hotkey threads also read it indirectly through the
+/// tick-deferred queues they feed.
+static BLOCKING_DIALOG_OPEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a blocking native dialog currently holds the latch.
+pub fn blocking_dialog_open() -> bool {
+    BLOCKING_DIALOG_OPEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Run `f` as the one blocking native dialog; `None` when another
+/// is already open (the caller maps that to its safe cancel
+/// answer). The latch is released even when `f` panics — a latched
+/// flag would defer every forwarded open/drop/reload forever.
+fn with_blocking_dialog<T>(f: impl FnOnce() -> T) -> Option<T> {
+    use std::sync::atomic::Ordering;
+    if BLOCKING_DIALOG_OPEN.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    BLOCKING_DIALOG_OPEN.store(false, Ordering::SeqCst);
+    match out {
+        Ok(v) => Some(v),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
 /// Blocking message prompt with the `rfd::MessageDialog` builder
 /// shape every call site already uses. On Linux without `zenity`
 /// (rfd's only Linux message backend) `show()` routes to the Slint
@@ -958,6 +998,17 @@ impl NativeMessageDialog {
     }
 
     pub fn show(self) -> rfd::MessageDialogResult {
+        // Nested while another blocking dialog is up (shell tick
+        // inside its modal loop): resolve as Cancel, the safe
+        // non-affirmative answer for every routed prompt, instead
+        // of stacking a second box over the first decision.
+        with_blocking_dialog(|| self.show_unlatched())
+            .unwrap_or(rfd::MessageDialogResult::Cancel)
+    }
+
+    /// [`NativeMessageDialog::show`] without the latch — only for
+    /// callers that already hold it (see `native_message_box`).
+    fn show_unlatched(self) -> rfd::MessageDialogResult {
         if crate::fallback_prompt::message_fallback_needed() {
             use crate::fallback_prompt::{show_fallback_message, FallbackButtons, FallbackResult};
             let buttons = match self.buttons {
@@ -1290,6 +1341,20 @@ pub fn native_message_box(
     icon: NativeMessageIcon,
     buttons: NativeMessageButtons,
 ) -> NativeMessageResult {
+    // One blocking dialog at a time: a nested call (shell tick
+    // inside this box's modal loop) resolves as Cancel — the safe
+    // answer for the dirty-exit/discard/overwrite prompts — rather
+    // than stacking over the pending decision.
+    with_blocking_dialog(|| native_message_box_unlatched(title, text, icon, buttons))
+        .unwrap_or(NativeMessageResult::Cancel)
+}
+
+fn native_message_box_unlatched(
+    title: &str,
+    text: &str,
+    icon: NativeMessageIcon,
+    buttons: NativeMessageButtons,
+) -> NativeMessageResult {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::HWND;
@@ -1334,7 +1399,7 @@ pub fn native_message_box(
             .set_description(text)
             .set_level(level)
             .set_buttons(rfd_buttons)
-            .show()
+            .show_unlatched()
         {
             rfd::MessageDialogResult::Yes => NativeMessageResult::Yes,
             rfd::MessageDialogResult::No => NativeMessageResult::No,
@@ -1871,7 +1936,7 @@ pub fn report_non_utf8_picked_path(path: &Path) {
 /// (audit F6, see [`crate::fallback_prompt`]). `title` is only used
 /// by the fallback (rfd's Linux/Windows pickers take the OS default
 /// caption, as before).
-pub fn pick_file_dialog(
+fn pick_file_dialog_unlatched(
     filters: &[(&str, &[&str])],
     directory: Option<&Path>,
     file_name: Option<&str>,
@@ -1894,7 +1959,7 @@ pub fn pick_file_dialog(
 }
 
 /// Save-file twin of [`pick_file_dialog`].
-pub fn save_file_dialog(
+fn save_file_dialog_unlatched(
     filters: &[(&str, &[&str])],
     directory: Option<&Path>,
     file_name: Option<&str>,
@@ -1914,6 +1979,34 @@ pub fn save_file_dialog(
         dialog = dialog.set_file_name(name);
     }
     dialog.save_file()
+}
+
+/// Latched [`pick_file_dialog_unlatched`]: a picker requested while
+/// another blocking dialog is up resolves as cancelled instead of
+/// stacking — the shell tick defers the drains that would ask, so
+/// this only fires on direct re-entry.
+pub fn pick_file_dialog(
+    filters: &[(&str, &[&str])],
+    directory: Option<&Path>,
+    file_name: Option<&str>,
+    title: &str,
+) -> Option<PathBuf> {
+    with_blocking_dialog(|| pick_file_dialog_unlatched(filters, directory, file_name, title))
+        .flatten()
+}
+
+/// Latched [`save_file_dialog_unlatched`] — see [`pick_file_dialog`].
+/// While the save picker is up the tick must not swap the document
+/// under it: the picked path would then write (and clear the dirty
+/// flag of) a document the user never chose to save there.
+pub fn save_file_dialog(
+    filters: &[(&str, &[&str])],
+    directory: Option<&Path>,
+    file_name: Option<&str>,
+    title: &str,
+) -> Option<PathBuf> {
+    with_blocking_dialog(|| save_file_dialog_unlatched(filters, directory, file_name, title))
+        .flatten()
 }
 
 fn fallback_file_dialog(
@@ -6696,6 +6789,43 @@ mod tests {
     /// would otherwise be the last thing seen before the unsaved
     /// changes are lost. A cancelled Untitled picker still closes
     /// (the specified Yes branch is already consumed).
+    /// Dirty-exit audit: the shell tick can fire inside a native
+    /// prompt's modal loop (Windows/macOS) and drain a forwarded
+    /// open/drop/reload that stacks a second prompt or swaps the
+    /// document under the first — its answer then applies to a
+    /// document it was never prompted about. The blocking-dialog
+    /// latch must refuse nested dialogs (safe cancel) and release
+    /// on both normal return and panic, or every later forwarded
+    /// open would defer forever.
+    #[test]
+    fn blocking_dialog_latch_refuses_nested_and_releases() {
+        assert!(!blocking_dialog_open());
+        let outer = with_blocking_dialog(|| {
+            assert!(blocking_dialog_open());
+            // Nested prompt/picker: refused without running.
+            let ran = Cell::new(false);
+            assert_eq!(
+                with_blocking_dialog(|| {
+                    ran.set(true);
+                    1
+                }),
+                None
+            );
+            assert!(!ran.get());
+            2
+        });
+        assert_eq!(outer, Some(2));
+        assert!(!blocking_dialog_open(), "latch released after return");
+
+        let panicked = std::panic::catch_unwind(|| {
+            with_blocking_dialog(|| panic!("prompt fault"));
+        });
+        assert!(panicked.is_err());
+        assert!(!blocking_dialog_open(), "latch released after panic");
+        // And the next dialog can open again.
+        assert_eq!(with_blocking_dialog(|| 3), Some(3));
+    }
+
     #[test]
     fn close_after_yes_save_failure_stays_open() {
         assert!(close_may_proceed_after_yes(SaveForClose::Saved));
