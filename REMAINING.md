@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: engine warning/process_match 28/0+1 ignored, ui
+  close/reload/message-box/fallback 19/0, plus windows-gnu and
+  aarch64-apple-darwin engine --tests cross-checks on the slice):
+  the last silent/stderr-only backend degradations now queue
+  warn-once GUI warnings — unsupported regexes in CLOSE/SWITCH/MOVE
+  WINDOW (was per-execution stderr, silent on macOS) and IF PROCESS
+  EXISTS / WAIT FOR PROCESS (was stderr-only), macOS key-post
+  failures (was silent), and the Linux session diagnostic and
+  block-input re-grab warning (was stderr-only, one shared Once);
+  branch semantics unchanged, headless keeps stderr dedup. And
+  cancelling the Save-As picker after Yes on the dirty-exit prompt
+  no longer exits and discards the document — only a completed save
+  proceeds, cancel/failure stays in the app (all recorder exit
+  routes share the fix); the unsolicited file-watch reload prompt
+  now defaults to No when Yes would discard unsaved changes on
+  Windows (MB_DEFBUTTON2) and Linux (fallback prompt), while
+  user-initiated destructive prompts keep Yes. Residuals: macOS
+  reload prompt still defaults to Yes (no default-button API in
+  the dialog crate), macOS post_mouse_move still ignores its
+  result, CLOSE/SWITCH/MOVE with a pattern invalid in both engines
+  still no-ops silently on macOS, only the first warning per
+  key/pattern gets a GUI dialog, and real-desktop prompt/warning
+  behaviour remains DOC-20.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: engine shutdown/lock/clipboard/system_command
   6/0, ui file_watch 25/0, plus windows-gnu and
   aarch64-apple-darwin engine --tests cross-checks on the slice):
