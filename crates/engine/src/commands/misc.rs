@@ -17,8 +17,9 @@ use crate::command::{
 use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{Rect, ShutdownType};
 use crate::screen_match::{
-    capture_with_cursor_park_located, decode_needle_cached, find_pixel, get_bitmap_as_base64,
-    image_search_region_raw, is_decodable_image, search_bitmap_in_capture, set_cursor_to_match,
+    capture_with_cursor_park_located_stoppable, decode_needle_cached, find_pixel_stoppable,
+    get_bitmap_as_base64, image_search_region_raw_stoppable, is_decodable_image,
+    search_bitmap_in_capture, set_cursor_to_match,
 };
 
 /// Window-title escape used by CLOSE/SWITCH/MOVE WINDOW — only `" : "` is
@@ -770,12 +771,13 @@ pub struct FindPixelCommand {
 
 impl MacroCommand for FindPixelCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        if let Some((x, y)) = find_pixel(
+        if let Some((x, y)) = find_pixel_stoppable(
             self.color,
             self.foreground_window_only,
             self.search_in_rect,
             self.rectangle_to_search_in,
             ctx.host,
+            Some(&*ctx.playback),
         ) {
             // Stop pressed while the capture was in flight (a portal
             // frame wait can block for seconds) must not yank the
@@ -895,6 +897,9 @@ impl FindImageCommand {
 
 impl MacroCommand for FindImageCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         let bytes = self.image_bytes.as_deref()?;
         // C# checks `ImageToFind == null` FIRST and returns before any
         // capture: decode the needle before
@@ -919,13 +924,18 @@ impl MacroCommand for FindImageCommand {
         // `None` is the PORT's deliberate no-foreground-window early-out
         // (internal notes BI1) — the reference behaviour has no such check;
         // a failed `GetWindowRect` still yields a 1×1 capture+search.
-        let region =
-            image_search_region_raw(self.foreground_window_only, self.search_region, ctx.host)?;
+        let region = image_search_region_raw_stoppable(
+            self.foreground_window_only,
+            self.search_region,
+            ctx.host,
+            Some(&*ctx.playback),
+        )?;
         // Origin-aware capture (bead open-recorder-rs-74h): the located
         // variant reports the buffer's true global origin so a backend
         // that clamps/shifts (macOS monitor-union) still lands the
         // cursor on the match — internal notes BH1(a) residual closed.
-        let cap = capture_with_cursor_park_located(region, ctx.host)?;
+        let cap =
+            capture_with_cursor_park_located_stoppable(region, ctx.host, Some(&*ctx.playback))?;
         if let Some(found) = search_bitmap_in_capture(
             small.as_ref(),
             &cap,
@@ -1314,6 +1324,10 @@ mod tests {
         pub vpn: Mutex<Vec<String>>,
         pub window_ops: Mutex<Vec<String>>,
         pub backend_warnings: Mutex<Vec<(String, String)>>,
+        pub capture_calls: std::sync::atomic::AtomicUsize,
+        /// When set, `set_cursor_pos` flips this flag — simulates the
+        /// user pressing stop while the cursor-park move lands.
+        pub stop_on_set_cursor: Mutex<Option<Arc<AtomicBool>>>,
     }
 
     impl MockHost {
@@ -1355,6 +1369,9 @@ mod tests {
 
     impl PlatformHost for MockHost {
         fn set_cursor_pos(&self, x: i32, y: i32) {
+            if let Some(flag) = self.stop_on_set_cursor.lock().unwrap().as_ref() {
+                flag.store(true, Ordering::SeqCst);
+            }
             *self.cursor.lock().unwrap() = Some((x, y));
             self.set_cursor_calls.lock().unwrap().push((x, y));
         }
@@ -1371,6 +1388,8 @@ mod tests {
             self.crop(rect).map(|cap| cap.image)
         }
         fn capture_screen_rgb24_located(&self, rect: Rect) -> Option<ScreenCapture> {
+            self.capture_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.crop(rect)
         }
 
@@ -1439,6 +1458,8 @@ mod tests {
                 vpn: Mutex::new(Vec::new()),
                 window_ops: Mutex::new(Vec::new()),
                 backend_warnings: Mutex::new(Vec::new()),
+                capture_calls: std::sync::atomic::AtomicUsize::new(0),
+                stop_on_set_cursor: Mutex::new(None),
             }
         }
         /// Fill the capture buffer with a solid `0xRRGGBB` color.
@@ -1461,7 +1482,7 @@ mod tests {
 
     struct MockPlayback {
         messages: Mutex<Vec<String>>,
-        stopped: AtomicBool,
+        stopped: Arc<AtomicBool>,
     }
     impl PlaybackHost for MockPlayback {
         fn is_stopped(&self) -> bool {
@@ -1515,7 +1536,7 @@ mod tests {
     fn playback() -> MockPlayback {
         MockPlayback {
             messages: Mutex::new(Vec::new()),
-            stopped: AtomicBool::new(false),
+            stopped: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -2315,6 +2336,78 @@ mod tests {
         };
         run(&mut c, &host, &mut pb);
         assert!(host.set_cursor_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn find_pixel_and_image_stopped_before_capture_never_capture() {
+        // Stop landing before the command body runs (e.g. during the
+        // previous command, observed only now) must not start a
+        // capture at all: on Wayland-native the first capture can pop
+        // the portal consent dialog and block seconds waiting for a
+        // frame — after the user already aborted playback.
+        let mut host = MockHost::solid(4, 2, 0x00FF00);
+        host.set_pixel(2, 1, 0xFF0000);
+        *host.cursor.lock().unwrap() = Some((1, 1));
+        let mut pb = playback();
+        pb.stopped.store(true, Ordering::Relaxed);
+        let mut c = FindPixelCommand {
+            color: 0xFF0000,
+            foreground_window_only: false,
+            search_in_rect: false,
+            rectangle_to_search_in: Rect::EMPTY,
+        };
+        run(&mut c, &host, &mut pb);
+        assert_eq!(
+            host.capture_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "FIND PIXEL captured after stop"
+        );
+
+        let bmp = solid_bmp(1, 1, image::Rgb([255, 0, 0]));
+        let mut c = FindImageCommand {
+            image_bytes: Some(bmp),
+            foreground_window_only: false,
+            similarity: 0,
+            search_region: None,
+        };
+        run(&mut c, &host, &mut pb);
+        assert_eq!(
+            host.capture_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "FIND IMAGE captured after stop"
+        );
+        // No cursor-park either: the cursor never moved.
+        assert!(host.set_cursor_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn find_image_stop_during_cursor_park_skips_capture_and_restores() {
+        // Cursor inside the search region, so FIND IMAGE parks it and
+        // waits 200 ms before capturing. Stop pressed in that window
+        // must skip the capture (and not wait out the park delay
+        // holding a parked cursor), but the cursor is still restored.
+        let host = MockHost::solid(4, 4, 0x000000);
+        *host.cursor.lock().unwrap() = Some((1, 1));
+        let mut pb = playback();
+        *host.stop_on_set_cursor.lock().unwrap() = Some(pb.stopped.clone());
+        let bmp = solid_bmp(1, 1, image::Rgb([255, 0, 0]));
+        let mut c = FindImageCommand {
+            image_bytes: Some(bmp),
+            foreground_window_only: false,
+            similarity: 0,
+            search_region: None,
+        };
+        run(&mut c, &host, &mut pb);
+        assert_eq!(
+            host.capture_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "FIND IMAGE captured after stop during cursor park"
+        );
+        assert_eq!(
+            host.set_cursor_calls.lock().unwrap().last(),
+            Some(&(1, 1)),
+            "cursor must be restored after the aborted park"
+        );
     }
 
     /// Encode a solid-colour WxH BMP via the `image` crate (test-only use

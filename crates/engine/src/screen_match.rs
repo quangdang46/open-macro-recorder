@@ -21061,7 +21061,30 @@ fn dead_zone_monitors(host: &dyn PlatformHost, area: Rect) -> Option<Vec<Rect>> 
 /// the located capture — `(0,0)` for backends honoring the exact-rect
 /// contract, and still correct if a backend ever returns a larger
 /// shifted capture containing the point (bead open-recorder-rs-74h).
+fn playback_stopped(playback: Option<&dyn crate::host::PlaybackHost>) -> bool {
+    playback.is_some_and(|p| p.is_stopped())
+}
+
 pub fn get_pixel_color(x: i32, y: i32, host: &dyn PlatformHost) -> Option<u32> {
+    get_pixel_color_stoppable(x, y, host, None)
+}
+
+/// [`get_pixel_color`] that observes playback stop: a stop already
+/// landed (or landing between the fast-path read and the fallback
+/// capture) skips the remaining host calls — the first capture on a
+/// lazy backend can pop a consent dialog and block seconds for a
+/// frame, which must not start after the user aborted. `None` then
+/// feeds the caller's sentinel exactly like a failed read; the IF
+/// caller additionally drops its branch jump when stopped.
+pub fn get_pixel_color_stoppable(
+    x: i32,
+    y: i32,
+    host: &dyn PlatformHost,
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Option<u32> {
+    if playback_stopped(playback) {
+        return None;
+    }
     // Dead zone between offset monitors: the point is inside the
     // union bounding box but on no display, and capture/GetPixel
     // report it black — IF PIXEL COLOR black would match a pixel
@@ -21092,8 +21115,14 @@ pub fn get_pixel_color(x: i32, y: i32, host: &dyn PlatformHost) -> Option<u32> {
     // macOS's 1x1 capture already returns None off-screen); only this
     // port-invented fallback is gated (ENG-4, audit
     // runtime-image-commands #7).
-    let b = established_screen_bounds(host);
+    if playback_stopped(playback) {
+        return None;
+    }
+    let b = established_screen_bounds_stoppable(host, playback);
     if x < b.left || x >= b.right || y < b.top || y >= b.bottom {
+        return None;
+    }
+    if playback_stopped(playback) {
         return None;
     }
     // `x + 1`/`y + 1` would overflow-panic in debug builds on i32::MAX
@@ -21137,11 +21166,22 @@ pub fn get_pixel_color(x: i32, y: i32, host: &dyn PlatformHost) -> Option<u32> {
 /// there empty bounds mean "no screen" and the search takes the
 /// not-found path without attempting a capture.
 pub(crate) fn established_screen_bounds(host: &dyn PlatformHost) -> Rect {
+    established_screen_bounds_stoppable(host, None)
+}
+
+/// [`established_screen_bounds`] that does not run the establishing
+/// probe capture once playback has stopped — establishing can pop
+/// the portal consent dialog, which must not appear after abort.
+/// The still-empty bounds then take the caller's not-found path.
+pub(crate) fn established_screen_bounds_stoppable(
+    host: &dyn PlatformHost,
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Rect {
     let bounds = host.screen_bounds();
     if bounds.width() > 0 && bounds.height() > 0 {
         return bounds;
     }
-    if !host.screen_bounds_may_establish_lazily() {
+    if !host.screen_bounds_may_establish_lazily() || playback_stopped(playback) {
         return bounds;
     }
     let _ = host.capture_screen_rgb24_located(Rect::new(0, 0, 1, 1));
@@ -21163,11 +21203,38 @@ pub fn find_pixel(
     search_rect: Rect,
     host: &dyn PlatformHost,
 ) -> Option<(i32, i32)> {
+    find_pixel_stoppable(
+        color,
+        foreground_window_only,
+        search_in_rect,
+        search_rect,
+        host,
+        None,
+    )
+}
+
+/// [`find_pixel`] that observes playback stop: no establishing
+/// probe or capture starts after abort, and the pixel scan polls
+/// the stop flag (per row, and inside very wide rows) so a stop
+/// landing during the capture does not wait out a full-screen scan
+/// before playback can finish. A stopped scan reports not-found;
+/// callers already suppress the cursor move / branch when stopped.
+pub fn find_pixel_stoppable(
+    color: u32,
+    foreground_window_only: bool,
+    search_in_rect: bool,
+    search_rect: Rect,
+    host: &dyn PlatformHost,
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Option<(i32, i32)> {
+    if playback_stopped(playback) {
+        return None;
+    }
     // `screen_bounds` is the C6 union rect: `right`/`bottom` are the
     // same absolute edges `screen_width`/`screen_height` report, but
     // `left`/`top` carry the true (possibly negative) origin the old
     // `max(0)` clamps used to discard.
-    let bounds = established_screen_bounds(host);
+    let bounds = established_screen_bounds_stoppable(host, playback);
     if bounds.width() <= 0 || bounds.height() <= 0 {
         return None;
     }
@@ -21209,6 +21276,9 @@ pub fn find_pixel(
     // The located capture reports where its pixel (0,0) actually is —
     // `x0`/`y0` for backends honoring the exact-rect contract, the true
     // clamped origin for shifting backends (bead open-recorder-rs-74h).
+    if playback_stopped(playback) {
+        return None;
+    }
     let cap = host.capture_screen_rgb24_located(Rect::new(x0, y0, x1 + 1, y1 + 1))?;
     let (cw, ch, rgb) = (cap.image.width, cap.image.height, &cap.image.rgb24);
     // i128 math: crafted regions can carry absurd capture dims where the
@@ -21226,7 +21296,15 @@ pub fn find_pixel(
     // keeps the bounding-box scan.
     let monitors = dead_zone_monitors(host, bounds);
     for y in 0..ch {
+        if playback_stopped(playback) {
+            return None;
+        }
         for x in 0..cw {
+            // Very wide rows (multi-monitor union) poll inside the
+            // row too, bounding abort latency like search_bitmap.
+            if x & 0xFFFF == 0xFFFF && playback_stopped(playback) {
+                return None;
+            }
             let i = ((y as i64 * cw as i64 + x as i64) * 3) as usize;
             let c = ((rgb[i] as u32) << 16) | ((rgb[i + 1] as u32) << 8) | rgb[i + 2] as u32;
             if c == color {
@@ -21363,6 +21441,9 @@ fn search_bitmap_masked(
     // drives the comparison order below). Probes are stored as
     // (haystack byte delta from the candidate top-left, RGB) and
     // deduplicated by needle position.
+    if playback_stopped(playback) {
+        return None;
+    }
     let mut farthest = (0usize, 0usize, -1i32);
     let mut extreme = [(0usize, 0usize); 6]; // min R, max R, min G, max G, min B, max B
     let mut extreme_val = [u8::MAX, 0, u8::MAX, 0, u8::MAX, 0];
@@ -21394,9 +21475,9 @@ fn search_bitmap_masked(
     let mut probe_pos: Vec<(usize, usize)> = Vec::new();
     let mut probes: Vec<(usize, [u8; 3])> = Vec::new();
     let add_probe = |x: usize,
-                         y: usize,
-                         probe_pos: &mut Vec<(usize, usize)>,
-                         probes: &mut Vec<(usize, [u8; 3])>| {
+                     y: usize,
+                     probe_pos: &mut Vec<(usize, usize)>,
+                     probes: &mut Vec<(usize, [u8; 3])>| {
         if !probe_pos.contains(&(x, y)) {
             probe_pos.push((x, y));
             let o = (y * sw_u + x) * 3;
@@ -21416,6 +21497,12 @@ fn search_bitmap_masked(
     // candidate positions are few on a screen-sized haystack).
     let max_probes = if area > 500_000 { probes.len() } else { 16 };
     while probes.len() < max_probes {
+        // Probe selection scans the needle once per added probe;
+        // poll stop between scans so abort does not wait out the
+        // whole selection phase before the main loop's first check.
+        if playback_stopped(playback) {
+            return None;
+        }
         let mut best = (0usize, 0usize, 0i32);
         for j in 0..sh_u {
             for i in 0..sw_u {
@@ -21453,6 +21540,9 @@ fn search_bitmap_masked(
     // pixels instead of after scanning the uniform bulk. Small
     // searches keep the plain row-major comparison — building the
     // order would cost more than it can save there.
+    if playback_stopped(playback) {
+        return None;
+    }
     let max_hay_delta = ((sh_u - 1) * bw_u + (sw_u - 1)) * 3;
     let order: Option<Vec<[u32; 2]>> = if area >= 4096
         && positions >= 4096
@@ -21619,6 +21709,24 @@ pub fn capture_with_cursor_park_located(
     region: Rect,
     host: &dyn PlatformHost,
 ) -> Option<ScreenCapture> {
+    capture_with_cursor_park_located_stoppable(region, host, None)
+}
+
+/// [`capture_with_cursor_park_located`] that observes playback
+/// stop: no park/capture starts after abort, the 200 ms park wait
+/// breaks on stop instead of holding a parked cursor for the full
+/// delay, and a stop landing in that wait skips the capture (the
+/// cursor is still restored). The capture host call itself is a
+/// single frame grab and cannot be interrupted once started; the
+/// caller suppresses any side effect after it when stopped.
+pub fn capture_with_cursor_park_located_stoppable(
+    region: Rect,
+    host: &dyn PlatformHost,
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Option<ScreenCapture> {
+    if playback_stopped(playback) {
+        return None;
+    }
     let cursor = host.get_cursor_pos();
     let parked = cursor.is_some_and(|(cx, cy)| region.contains(cx, cy));
     if parked {
@@ -21643,7 +21751,17 @@ pub fn capture_with_cursor_park_located(
             ny = region.bottom / 2;
         }
         host.set_cursor_pos(nx, ny);
-        pause_execution(200, 0, None);
+        pause_execution(200, 0, playback);
+        if playback_stopped(playback) {
+            // Aborted during the park wait: restore the cursor and
+            // skip the capture entirely.
+            if let Some((cx, cy)) = cursor {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    host.set_cursor_pos(cx, cy)
+                }));
+            }
+            return None;
+        }
     }
     // C# wraps only the capture in `try`/`finally`: a panic inside
     // `capture_screen_rgb24` must still restore the cursor (the
@@ -21695,6 +21813,17 @@ pub fn image_search_region_raw(
     search_region: Option<Rect>,
     host: &dyn PlatformHost,
 ) -> Option<Rect> {
+    image_search_region_raw_stoppable(foreground_window_only, search_region, host, None)
+}
+
+/// [`image_search_region_raw`] whose whole-screen fallback does not
+/// run the establishing probe capture after playback stopped.
+pub fn image_search_region_raw_stoppable(
+    foreground_window_only: bool,
+    search_region: Option<Rect>,
+    host: &dyn PlatformHost,
+    playback: Option<&dyn crate::host::PlaybackHost>,
+) -> Option<Rect> {
     if foreground_window_only {
         // PORT divergence (internal notes BI1): the reference behaviour has
         // NO early-out here — `GetWindowRect`'s failure still produces a
@@ -21713,7 +21842,7 @@ pub fn image_search_region_raw(
         // `new Rectangle(0, 0, PrimaryScreen.Bounds.W/H)` — this implementation's
         // C6 union equivalent is `screen_bounds`, whose origin can be
         // negative on multi-monitor macOS (bead open-recorder-rs-0uv).
-        Some(search_region.unwrap_or_else(|| established_screen_bounds(host)))
+        Some(search_region.unwrap_or_else(|| established_screen_bounds_stoppable(host, playback)))
     }
 }
 
@@ -22450,6 +22579,93 @@ mod tests {
         assert_eq!(events[1], "capture:10");
         assert_eq!(events[2], "cursor:20,20");
         assert_eq!(*host.cursor.lock().unwrap(), Some((20, 20)));
+    }
+
+    /// Playback stub reporting stopped from poll `n` (0-based) on.
+    struct StopFromPoll {
+        polls: std::sync::atomic::AtomicUsize,
+        from: usize,
+    }
+    impl crate::host::PlaybackHost for StopFromPoll {
+        fn is_stopped(&self) -> bool {
+            self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= self.from
+        }
+        fn pause_playback(&mut self) {}
+        fn resume_playback(&mut self) {}
+        fn stop_playback(&mut self) {}
+        fn pause_play_wait_for_user(&mut self) {}
+        fn resume_play_wait_for_user(&mut self) {}
+    }
+
+    #[test]
+    fn find_pixel_scan_polls_stop() {
+        // Match sits in the last row: a stop landing after the
+        // capture (polls: entry, pre-capture, then per row) must
+        // abort the scan instead of reporting the match.
+        let mut host = MockHost::new(4, 4, 0);
+        host.set_pixel(3, 3, 0x12, 0x34, 0x56);
+        assert_eq!(
+            find_pixel_stoppable(0x123456, false, false, Rect::EMPTY, &host, None),
+            Some((3, 3))
+        );
+        let stop = StopFromPoll {
+            polls: std::sync::atomic::AtomicUsize::new(0),
+            from: 2,
+        };
+        assert_eq!(
+            find_pixel_stoppable(0x123456, false, false, Rect::EMPTY, &host, Some(&stop)),
+            None
+        );
+    }
+
+    #[test]
+    fn search_bitmap_probe_selection_polls_stop() {
+        // Exact match at the first position, but stop lands during
+        // probe selection (polls: entry, then per greedy probe
+        // scan) — the search must abort before the main loop
+        // instead of reporting the match.
+        let mut rgb = vec![0u8; 8 * 8 * 3];
+        for (i, b) in rgb.iter_mut().enumerate() {
+            *b = (i * 37 % 251) as u8;
+        }
+        let needle = img(8, 8, rgb.clone());
+        let hay = img(8, 8, rgb);
+        assert_eq!(
+            search_bitmap(&needle, &hay, 0, None),
+            Some(Rect::new(0, 0, 8, 8))
+        );
+        let stop = StopFromPoll {
+            polls: std::sync::atomic::AtomicUsize::new(0),
+            from: 1,
+        };
+        assert_eq!(search_bitmap(&needle, &hay, 0, Some(&stop)), None);
+    }
+
+    #[test]
+    fn cursor_park_wait_breaks_on_stop_and_skips_capture() {
+        // Stop landing during the 200 ms park wait: the wait breaks
+        // instead of holding the parked cursor for the full delay,
+        // the capture is skipped, and the cursor is restored.
+        let host = MockHost::new(100, 100, 0);
+        *host.cursor.lock().unwrap() = Some((20, 20));
+        let stop = StopFromPoll {
+            polls: std::sync::atomic::AtomicUsize::new(0),
+            from: 1,
+        };
+        let start = std::time::Instant::now();
+        let cap = capture_with_cursor_park_located_stoppable(
+            Rect::new(10, 10, 50, 50),
+            &host,
+            Some(&stop),
+        );
+        assert!(cap.is_none());
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(150),
+            "park wait did not break on stop: {:?}",
+            start.elapsed()
+        );
+        let events = host.events.lock().unwrap();
+        assert_eq!(*events, vec!["cursor:150,10", "cursor:20,20"]);
     }
 
     #[test]
