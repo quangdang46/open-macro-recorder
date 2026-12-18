@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: engine macos_pure 16/0, ui
+  macos_swapped_default 1/0 + reload_prompt 4/0, plus
+  aarch64-apple-darwin engine --tests and ui --lib cross-checks on
+  the slices): macOS mouse-move post failures now queue the same
+  warn-once backend warning as button/key posts instead of being
+  ignored, and CLOSE/SWITCH/MOVE WINDOW with a pattern invalid in
+  both regex engines now warn once per command+pattern on macOS
+  instead of no-oping silently (Windows/Linux still surface that
+  case as a playback error — parity there is a separate semantics
+  decision); and the macOS file-watch reload prompt now defaults
+  to No when dirty like Windows/Linux, by putting No in the
+  default-button slot via the dialog crate's custom-button
+  variants (unknown results resolve to Cancel, never Yes;
+  user-initiated destructive prompts keep their defaults).
+  Residuals: real-Mac warning/prompt behaviour (Return highlight
+  on the sheet and the parentless path) remains DOC-20,
+  warp_cursor and clipboard restore stay silent by design (the
+  move warning covers the joint failure; SET CLIPBOARD has its
+  own try+retry path), and only the first warning per key/pattern
+  gets a GUI dialog.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: engine warning/process_match 28/0+1 ignored, ui
   close/reload/message-box/fallback 19/0, plus windows-gnu and
   aarch64-apple-darwin engine --tests cross-checks on the slice):
