@@ -4067,14 +4067,17 @@ const BLOCK_INPUT_REGRAB_WARNING: &str =
     "openrecorder: warning: Linux block_input could not grab a \
      newly attached X11 input device — it stays unblocked";
 
-/// Warn once per failure KIND: the three block-input warnings
-/// used to share one `Once`, so an initial-grab failure suppressed
-/// the hotplug re-grab warning (and vice versa) for the process.
-/// The re-grab failure also queues for the GUI via the pending
-/// stash — the grab thread has no host, and playback otherwise
-/// continues believing the newly attached device is blocked. The
-/// initial failures stay stderr here: playback already queues the
-/// generic block-input-unavailable GUI warning for them.
+const BLOCK_INPUT_GRAB_LOST_WARNING: &str = "openrecorder: warning: Linux block_input grab ended \
+     unexpectedly — physical input is no longer blocked";
+
+/// Warn once per failure KIND: the block-input warnings used to
+/// share one `Once`, so an initial-grab failure suppressed the
+/// hotplug re-grab warning (and vice versa) for the process. The
+/// re-grab failure and a grab lost mid-playback also queue for
+/// the GUI via the pending stash — the grab thread has no host,
+/// and playback otherwise continues believing input is blocked.
+/// The initial failures stay stderr here: playback already queues
+/// the generic block-input-unavailable GUI warning for them.
 fn warn_block_once(kind: &str, msg: &str) {
     static WARNED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
     warn_block_once_into(&WARNED, &PENDING_BACKEND_WARNINGS, kind, msg);
@@ -4096,11 +4099,29 @@ fn warn_block_once_into(
         .insert(kind.to_string());
     if claimed {
         crate::err_line!("{msg}");
-        if kind == "block-input-regrab" {
+        if matches!(kind, "block-input-regrab" | "block-input-grab-lost") {
             stash_pending_into(pending, kind, msg);
         }
     }
     claimed
+}
+
+/// XI hierarchy flags that revoke an existing device grab
+/// server-side: `SLAVE_REMOVED` (1<<3) and `DEVICE_DISABLED`
+/// (1<<7). Attach/detach keep the grab (the device stays a
+/// blockable slave/floating slave either way).
+fn hierarchy_revokes_grab(flags: u32) -> bool {
+    flags & ((1 << 3) | (1 << 7)) != 0
+}
+
+/// Drop `grabbed` ids that are no longer present-and-blockable.
+/// A removed/disabled device's grab is gone server-side, but the
+/// id used to stay in `grabbed` forever — so if the server later
+/// re-enabled it or reused the id for a newly attached device,
+/// the re-grab skipped it as "already grabbed" and it stayed
+/// unblocked while playback believed it blocked.
+fn prune_grabbed(grabbed: &mut Vec<u16>, present_blockable: &[u16]) {
+    grabbed.retain(|id| present_blockable.contains(id));
 }
 
 /// Grab every currently-present blockable device not already in
@@ -4141,13 +4162,15 @@ fn grab_blockable_devices(
             return false;
         }
     };
-    let targets: Vec<u16> = devices
+    let present_blockable: Vec<u16> = devices
         .iter()
-        .filter(|d| {
-            blockable_device(u16::from(d.type_), d.enabled, &d.name)
-                && !grabbed.contains(&d.deviceid)
-        })
+        .filter(|d| blockable_device(u16::from(d.type_), d.enabled, &d.name))
         .map(|d| d.deviceid)
+        .collect();
+    prune_grabbed(grabbed, &present_blockable);
+    let targets: Vec<u16> = present_blockable
+        .into_iter()
+        .filter(|id| !grabbed.contains(id))
         .collect();
     if initial && targets.is_empty() {
         warn_block_once(
@@ -4201,7 +4224,30 @@ struct BlockClient {
     join: Option<std::thread::JoinHandle<()>>,
 }
 
+/// What `block_input(true)` does with the current slot. A client
+/// whose grab thread already exited (X connection loss, panic)
+/// holds no grabs — the server released them with the
+/// connection — so reporting "already blocked" would be a
+/// pretend-block; it must spawn a fresh grab instead.
+#[derive(Debug, PartialEq, Eq)]
+enum BlockTrueAction {
+    AlreadyBlocked,
+    Spawn,
+}
+
+fn block_true_action(has_client: bool, thread_alive: bool) -> BlockTrueAction {
+    if has_client && thread_alive {
+        BlockTrueAction::AlreadyBlocked
+    } else {
+        BlockTrueAction::Spawn
+    }
+}
+
 impl BlockClient {
+    fn is_alive(&self) -> bool {
+        self.join.as_ref().is_some_and(|j| !j.is_finished())
+    }
+
     /// Connect + grab synchronously (bounded wait); `None` when
     /// input could not be blocked, with nothing left grabbed.
     fn spawn() -> Option<Self> {
@@ -4256,7 +4302,6 @@ fn block_loop(
     ready_tx: std::sync::mpsc::Sender<bool>,
 ) {
     use x11rb::protocol::xinput::{ConnectionExt as _, EventMask as XiMask, XIEventMask};
-    use x11rb::protocol::Event;
 
     let setup = (|| -> Option<(RustConnection, u32, Vec<u16>)> {
         let (conn, screen_num) = x11rb::connect(None).ok()?;
@@ -4294,11 +4339,57 @@ fn block_loop(
         }
         Some((conn, root, grabbed))
     })();
-    let Some((conn, root, mut grabbed)) = setup else {
+    let Some((conn, root, grabbed)) = setup else {
         let _ = ready_tx.send(false);
         return;
     };
     let _ = ready_tx.send(true);
+
+    // From here the grabs are live and playback believes input
+    // is blocked. An unexpected thread exit releases them
+    // server-side (connection close) but used to be silent, so
+    // the user kept believing input was blocked. Surface it
+    // warn-once; a deliberate release stays silent.
+    let exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        block_loop_run(conn, root, grabbed, rx)
+    }));
+    let warns = match exit {
+        Ok(exit) => block_exit_warns_grab_lost(exit),
+        Err(_) => true, // panicked mid-playback; grabs released
+    };
+    if warns {
+        warn_block_once("block-input-grab-lost", BLOCK_INPUT_GRAB_LOST_WARNING);
+    }
+}
+
+/// How the grab thread's live phase ended.
+#[derive(Debug, PartialEq, Eq)]
+enum BlockLoopExit {
+    /// `release()` asked for the ungrab (pause/stop/finish/drop).
+    Released,
+    /// The request channel closed without a release request.
+    /// Only reachable deliberately: spawn-timeout abandonment
+    /// (playback already gets the generic unavailable warning)
+    /// or the detached thread after a release timeout. Either
+    /// way unblocking was requested, so no warning.
+    HostGone,
+    /// The X connection died mid-playback; the server released
+    /// every grab while playback still believes input blocked.
+    ConnectionLost,
+}
+
+fn block_exit_warns_grab_lost(exit: BlockLoopExit) -> bool {
+    exit == BlockLoopExit::ConnectionLost
+}
+
+fn block_loop_run(
+    conn: RustConnection,
+    root: u32,
+    mut grabbed: Vec<u16>,
+    rx: std::sync::mpsc::Receiver<std::sync::mpsc::Sender<bool>>,
+) -> BlockLoopExit {
+    use x11rb::protocol::xinput::ConnectionExt as _;
+    use x11rb::protocol::Event;
 
     loop {
         match rx.recv_timeout(std::time::Duration::from_millis(5)) {
@@ -4308,24 +4399,34 @@ fn block_loop(
                 }
                 let ok = conn.flush().is_ok();
                 let _ = reply.send(ok);
-                return;
+                return BlockLoopExit::Released;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                // Host vanished without releasing: dropping the
-                // connection releases the grabs server-side.
-                return;
+                // Dropping the connection releases the grabs
+                // server-side.
+                return BlockLoopExit::HostGone;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         // Drain + discard grabbed-device events; re-grab on hotplug.
         loop {
             match conn.poll_for_event() {
-                Ok(Some(Event::XinputHierarchy(_))) => {
+                Ok(Some(Event::XinputHierarchy(ev))) => {
+                    // A removed/disabled device's grab is revoked
+                    // server-side; forget the id first so a
+                    // same-id device that is already back (disable
+                    // + re-enable coalesced before this query) is
+                    // re-grabbed instead of skipped as held.
+                    for info in &ev.infos {
+                        if hierarchy_revokes_grab(u32::from(info.flags)) {
+                            grabbed.retain(|id| *id != info.deviceid);
+                        }
+                    }
                     grab_blockable_devices(&conn, root, &mut grabbed, false);
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => break,
-                Err(_) => return, // connection died; grabs released
+                Err(_) => return BlockLoopExit::ConnectionLost,
             }
         }
     }
@@ -4733,9 +4834,13 @@ impl PlatformHost for LinuxHost {
     fn block_input(&self, block: bool) -> bool {
         let mut slot = self.block.lock().unwrap_or_else(|e| e.into_inner());
         if block {
-            if slot.is_some() {
+            let alive = slot.as_ref().is_some_and(|c| c.is_alive());
+            if block_true_action(slot.is_some(), alive) == BlockTrueAction::AlreadyBlocked {
                 return true;
             }
+            // A dead client's thread already exited, so dropping
+            // it cannot block; its grabs died with its connection.
+            *slot = None;
             match BlockClient::spawn() {
                 Some(client) => {
                     *slot = Some(client);
@@ -5409,6 +5514,68 @@ mod tests {
         assert_eq!(pending[0].0, "block-input-regrab");
         assert!(pending[0].1.contains("newly attached"), "{pending:?}");
         assert!(!pending[0].1.starts_with("openrecorder:"), "{pending:?}");
+    }
+
+    #[test]
+    fn block_grab_death_warns_only_when_unexpected() {
+        // Deliberate release (pause/stop/finish/drop) and a closed
+        // request channel (spawn abandonment / release timeout)
+        // must stay silent; losing the X connection mid-playback
+        // releases every grab server-side while playback believes
+        // input blocked, so it warns once and stashes for the GUI.
+        assert!(!block_exit_warns_grab_lost(BlockLoopExit::Released));
+        assert!(!block_exit_warns_grab_lost(BlockLoopExit::HostGone));
+        assert!(block_exit_warns_grab_lost(BlockLoopExit::ConnectionLost));
+
+        let warned: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+        let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        assert!(warn_block_once_into(
+            &warned,
+            &pending,
+            "block-input-grab-lost",
+            BLOCK_INPUT_GRAB_LOST_WARNING,
+        ));
+        assert!(!warn_block_once_into(
+            &warned,
+            &pending,
+            "block-input-grab-lost",
+            BLOCK_INPUT_GRAB_LOST_WARNING,
+        ));
+        let pending = pending.lock().unwrap();
+        assert_eq!(pending.len(), 1, "pending: {pending:?}");
+        assert_eq!(pending[0].0, "block-input-grab-lost");
+        assert!(pending[0].1.contains("no longer blocked"), "{pending:?}");
+        assert!(!pending[0].1.starts_with("openrecorder:"), "{pending:?}");
+    }
+
+    #[test]
+    fn block_true_respawns_after_grab_thread_death() {
+        // A live client is an idempotent no-op success; a client
+        // whose thread died holds no grabs, so block(true) must
+        // spawn fresh instead of pretend-blocking.
+        assert_eq!(
+            block_true_action(true, true),
+            BlockTrueAction::AlreadyBlocked
+        );
+        assert_eq!(block_true_action(true, false), BlockTrueAction::Spawn);
+        assert_eq!(block_true_action(false, false), BlockTrueAction::Spawn);
+    }
+
+    #[test]
+    fn hierarchy_revoke_and_prune_forget_dead_grab_ids() {
+        // SLAVE_REMOVED / DEVICE_DISABLED revoke the grab;
+        // attach/detach/enable do not.
+        assert!(hierarchy_revokes_grab(1 << 3));
+        assert!(hierarchy_revokes_grab(1 << 7));
+        assert!(hierarchy_revokes_grab((1 << 6) | (1 << 7)));
+        assert!(!hierarchy_revokes_grab(1 << 2)); // SLAVE_ADDED
+        assert!(!hierarchy_revokes_grab((1 << 4) | (1 << 5))); // attach/detach
+        assert!(!hierarchy_revokes_grab(1 << 6)); // DEVICE_ENABLED
+                                                  // Pruning forgets ids no longer present-and-blockable so
+                                                  // a re-enabled / id-reused device is re-grabbed.
+        let mut grabbed = vec![10u16, 11, 12];
+        prune_grabbed(&mut grabbed, &[10, 12, 13]);
+        assert_eq!(grabbed, vec![10, 12]);
     }
 
     #[test]
