@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: engine playback 58/0, ui launcher bin 19/0):
+  "Block keyboard/mouse input during playback" no longer silently
+  no-ops where the host cannot block physical input (macOS always,
+  Wayland-native/headless, refused Windows BlockInput) — playback
+  now queues a warn-once backend warning (GUI queue on
+  Windows/macOS/Linux, stderr headless) and continues unblocked
+  instead of letting the user believe input was blocked; and
+  launcher Ctrl+click now sets the selection anchor like the
+  recorder command list, so a following Shift+click/Shift+arrow
+  ranges from the Ctrl-clicked row instead of collapsing to one
+  row or ranging from a stale plain-click anchor (which could
+  make Delete/Play act on unintended entries). Residuals:
+  Windows open_file still swallows its error, macOS window ops via
+  AppleScript and set_keep_awake failures stay silent, relative
+  mouse moves with no known cursor position still anchor at
+  (0,0), right-click on a selected launcher row does not move
+  the anchor, and real-desktop GUI behaviour remains DOC-20.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: engine wait_ 40/0, ui settings 15/0): WAIT FOR
   CURSOR now warns once per process on hosts that cannot query the
   wait cursor (macOS, Wayland-native, headless, X11 without
