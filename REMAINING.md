@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: ui edit_flow + command_list 158/0, engine
+  dotnet_date_format 9/0 + type_date_env 6/0): editor row
+  move (Ctrl+Up/Down, menu) and drag-reorder now mark the document
+  dirty and log an undo action, instead of silently losing the
+  reorder on close with no save prompt and letting Ctrl+Z undo an
+  earlier edit (insert-then-move-then-undo deleted the inserted
+  row); undo/redo of a move restores the exact prior order
+  including non-contiguous selections, re-selects the moved rows,
+  and recomputes dirty against the saved snapshot, while boundary
+  moves and self-drops stay clean and unlogged. And TYPE DATE
+  format semantics now match .NET: non-specifier letters copy
+  literally (ISO-style `yyyy-MM-ddTHH:mm:ssZ` and `HH:mm PST` type
+  instead of throwing), over-long specifier runs keep the longest
+  form, single-character non-standard formats throw as in .NET
+  (`%H` still forces custom), doubled quotes and `%`-escapes follow
+  .NET literal rules, `z`/`zz` print hours only, `K` at zero offset
+  prints `+00:00`, and an empty `F` fraction drops its dot.
+  Residuals: undoing a move does not restore a swapped neighbour's
+  original stored indent (stale-indent family), culture stays
+  pinned en-US pending the maintainer decision below, and
+  real-desktop GUI click-through remains DOC-20.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: ui edit_flow 135/0, engine settings_store 81/0):
   paste now selects exactly the pasted rows (plain, append and
   replace; anchor/current on the first pasted row) instead of
