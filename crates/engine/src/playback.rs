@@ -2129,8 +2129,8 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
             }
 
             // FIRST screen command of the whole playback is preceded by
-            // PauseExecution(300) — C# passes no playback host, so the delay
-            // itself does NOT check the stop flag.
+            // PauseExecution(300) — C# passes no playback host, so the
+            // specified delay itself does NOT check the stop flag.
             if !this.first_screen_pause_done.load(Ordering::SeqCst) {
                 // C# checks concrete command types here — `screen_search()`
                 // is the trait-level equivalent (the IF screen commands all
@@ -2143,7 +2143,30 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
                 if is_screen {
                     this.first_screen_pause_done
                         .store(true, Ordering::SeqCst);
-                    pause_execution(300, 0, None);
+                    // Sleep in <=50 ms slices observing stop/pause:
+                    // this delay sits AFTER the boundary checks above,
+                    // so an uninterruptible 300 ms made an abort
+                    // landing inside it wait out the whole delay, and
+                    // a pause landing inside it let the screen command
+                    // execute behind the "Paused" status before the
+                    // next boundary parked (the same hole the WAIT
+                    // entry freezes close). Breaking early on pause
+                    // forfeits the rest of the settle delay — the
+                    // pause itself gives the screen longer to settle,
+                    // and `first_screen_pause_done` keeps resume from
+                    // re-paying it.
+                    let deadline =
+                        std::time::Instant::now() + Duration::from_millis(300);
+                    while !this.is_stopped.load(Ordering::SeqCst)
+                        && !this.is_paused.load(Ordering::SeqCst)
+                    {
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+                    }
                     // `ProcessCommand(evt)` re-checks `!IsStopped`
                     // after `Application.DoEvents()` immediately before
                     // `evt.ProcessCommand()` — an abort landing inside
@@ -2155,6 +2178,13 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
                         this.curr_cmd_number.store(curr, Ordering::SeqCst);
                         this.finish();
                         return;
+                    }
+                    if this.is_paused.load(Ordering::SeqCst) {
+                        // Park before the screen command: `curr` (and
+                        // `curr_cmd_number`) still point at it, so the
+                        // boundary check at the loop top exits this
+                        // worker and resume re-runs from here.
+                        continue;
                     }
                 }
             }
@@ -4162,6 +4192,67 @@ mod tests {
             "resume re-paid the first-screen-command pause: {:?}",
             resumed.elapsed()
         );
+    }
+
+    #[test]
+    fn pause_during_first_screen_delay_parks_before_screen_command() {
+        // The 300 ms pre-screen delay sits AFTER the command-boundary
+        // pause check, so a pause landing inside it used to let the
+        // screen command itself execute behind the "Paused" status
+        // (cursor yank / capture) before the next boundary parked.
+        // The worker
+        // must park before the screen command instead; resume then
+        // runs it without re-paying the delay.
+        // A leading keyboard command makes the delay window
+        // observable: once it has sent, the worker is at (or inside)
+        // the 300 ms pre-screen delay, so pausing 100 ms later lands
+        // inside the delay, past the boundary check.
+        let f = fixture(
+            settings(),
+            vec![kb(64), sc(FindImageCommand::default()), kb(65)],
+        );
+        f.engine.start();
+        assert!(wait_for(|| f.host.has_call("send_key:64:KeyDown"), 3000));
+        std::thread::sleep(Duration::from_millis(100));
+        f.engine.pause();
+        // Well past the 300 ms delay: the screen command itself may
+        // not have executed (its ProgressChanged is current == 2).
+        std::thread::sleep(Duration::from_millis(450));
+        assert!(f.engine.is_paused());
+        assert!(
+            !f.events.lock().unwrap().iter().any(|e| matches!(
+                e,
+                PlaybackEvent::ProgressChanged { current: 2, .. }
+            )),
+            "screen command executed while paused: {:?}",
+            f.events.lock().unwrap()
+        );
+        assert!(!f.host.has_call("send_key:65:KeyDown"));
+        f.engine.resume();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert!(f.host.has_call("send_key:65:KeyDown"));
+    }
+
+    #[test]
+    fn stop_during_first_screen_delay_is_prompt() {
+        // The 300 ms pre-screen delay slept uninterruptibly, so an
+        // abort landing inside it only took effect ~300 ms later.
+        // Stop must break the delay within one slice.
+        let f = fixture(settings(), vec![sc(FindImageCommand::default()), kb(65)]);
+        let start = std::time::Instant::now();
+        f.engine.start();
+        std::thread::sleep(Duration::from_millis(50));
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 3000));
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "stop waited out the first-screen delay: {:?}",
+            start.elapsed()
+        );
+        assert!(!f.host.has_call("send_key:65:KeyDown"));
     }
 
     #[test]
