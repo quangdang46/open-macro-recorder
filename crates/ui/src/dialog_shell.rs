@@ -7626,7 +7626,7 @@ mod tests {
             std::fs::read_to_string(dir.join("ui/dialogs/win_datetime_picker.slint")).unwrap();
         assert!(
             picker.contains(
-                "accessible-action-expand => { if (root.enabled) { root.popup-open = true; } }"
+                "accessible-action-expand => { if (root.enabled) { root.popup-open = true; edit-input.focus(); } }"
             ),
             "WinDateTimePicker accessible expand must open the calendar when enabled"
         );

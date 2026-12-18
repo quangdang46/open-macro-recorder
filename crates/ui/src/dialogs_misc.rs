@@ -2417,6 +2417,87 @@ mod tests {
         assert_eq!(dt.format(), "2028-02-29  09:05");
     }
 
+    /// Clicking the calendar dropdown button must move keyboard
+    /// focus into the picker field (the desktop control takes focus
+    /// on mouse-down, like the combo caret does): the calendar keys
+    /// live on the field, while the dialog scope suppresses its own
+    /// Escape/Enter while the popup is open. Without the focus move,
+    /// opening the calendar from another focused control left
+    /// Escape dead (neither closing the popup nor cancelling) and
+    /// Enter activating the previously focused button instead of
+    /// committing the focus day.
+    #[test]
+    fn schedule_calendar_dropdown_click_keeps_dialog_keyboard() {
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = ScheduleForm::new().unwrap();
+        let ok = std::rc::Rc::new(std::cell::Cell::new(0));
+        let cancel = std::rc::Rc::new(std::cell::Cell::new(0));
+        {
+            let ok = ok.clone();
+            form.on_ok(move || ok.set(ok.get() + 1));
+            let cancel = cancel.clone();
+            form.on_cancel(move || cancel.set(cancel.get() + 1));
+        }
+        let draft = ScheduleDraft::from_spec(&spec_for(ScheduleFrequency::OneTime), "/tmp/x.mcr");
+        apply_schedule_draft_to_form(&draft, &form);
+        form.show().unwrap();
+        pump();
+        // Focus starts on OK, not in the picker field.
+        form.invoke_focus_primary();
+        pump();
+        // Click the picker's dropdown button (picker at client
+        // 242,74 149x20, button is its rightmost 20px; +32px caption).
+        let pos = slint::LogicalPosition::new(381.0, 116.0);
+        form.window().dispatch_event(WindowEvent::PointerPressed {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        form.window().dispatch_event(WindowEvent::PointerReleased {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        pump();
+        let key = |form: &ScheduleForm, k: Key| {
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+            pump();
+        };
+        // The field owns focus now: Right moves the calendar focus
+        // day (15th -> 16th) and Enter commits it and closes the
+        // popup instead of activating OK.
+        key(&form, Key::RightArrow);
+        key(&form, Key::Return);
+        assert_eq!(
+            form.get_first_run_day(),
+            16,
+            "Enter must commit the calendar focus day after a dropdown click"
+        );
+        assert_eq!(
+            ok.get(),
+            0,
+            "Enter must not activate OK while the calendar is open"
+        );
+        // Popup closed by the commit: Escape reaches the dialog
+        // scope again and cancels.
+        key(&form, Key::Escape);
+        assert_eq!(
+            cancel.get(),
+            1,
+            "Escape must cancel after the calendar closes"
+        );
+        form.hide().unwrap();
+    }
+
     // ---------------- WelcomeForm ----------------------------------------
 
     #[test]
