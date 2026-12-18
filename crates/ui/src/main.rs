@@ -2161,11 +2161,19 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     // not prompt again after a No (a newer overwrite
                     // during the prompt queues afresh regardless).
                     let declined_bytes = std::fs::read(&changed).ok();
-                    // C# FSW handler: `MessageBox.Show(text, "Reload",
-                    // YesNo)` — no icon (w8-error-ux B1).
+                    // FSW handler: `MessageBox.Show(text, "Reload",
+                    // YesNo)` — no icon (w8-error-ux B1). Read the
+                    // dirty state at prompt time (the prompt may have
+                    // been deferred while edits landed): a Yes
+                    // reloads over unsaved changes, so the wording
+                    // must warn about that loss; No keeps them.
+                    let (dirty, has_current_file) = {
+                        let state = ctx.state.borrow();
+                        (state.dirty(), state.file_path().is_some())
+                    };
                     let reload = dialog_shell::native_message_box(
                         "Reload",
-                        "The macro was changed by another program. Reload?",
+                        ui::file_watch::reload_prompt_message(dirty, has_current_file),
                         dialog_shell::NativeMessageIcon::None,
                         dialog_shell::NativeMessageButtons::YesNo,
                     ) == dialog_shell::NativeMessageResult::Yes;

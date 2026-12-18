@@ -7,7 +7,11 @@
 //!   last real file, so its prompt can still fire afterwards).
 //! - `Changed` events queue a reload prompt; the shell tick drains the
 //!   queue and shows `"The macro was changed by another program.
-//!   Reload?"` (title `"Reload"`, Yes/No). Yes reloads the *current*
+//!   Reload?"` (title `"Reload"`, Yes/No) — with an added warning
+//!   that unsaved changes will be discarded when the open document
+//!   is dirty and backed by a current file
+//!   ([`reload_prompt_message`]); No keeps the document. Yes reloads
+//!   the *current*
 //!   file (`LoadFile(_strCurrentFile)`) — after `New` that is
 //!   `"Untitled"`, which `File.Exists` rejects, so the reload silently
 //!   no-ops while the prompt still appeared.
@@ -378,6 +382,24 @@ pub fn should_prompt_file_watch(
     transport_live: bool,
 ) -> bool {
     !modal_dialog_blocks && !welcome_open && !transport_live
+}
+
+/// Body text for the reload Yes/No prompt. A Yes reloads the current
+/// file over the open document, so when that document holds unsaved
+/// changes the prompt must say they will be discarded — the plain
+/// "changed by another program" wording gives no hint that answering
+/// Yes loses work, unlike the dirty discard prompt shown by every
+/// other document-replacing path (Open, forwarded open, drop). No
+/// keeps the document untouched. When there is no current file (the
+/// watcher outlives `New`), a Yes reloads nothing, so no discard
+/// warning is due even if the untitled document is dirty.
+pub fn reload_prompt_message(dirty: bool, has_current_file: bool) -> &'static str {
+    if dirty && has_current_file {
+        "The macro was changed by another program. Reload?\n\n\
+         You have unsaved changes — reloading will discard them."
+    } else {
+        "The macro was changed by another program. Reload?"
+    }
 }
 
 pub(crate) fn needs_rearm(current: Option<(&Path, bool)>, target: &Path) -> bool {
@@ -1474,6 +1496,33 @@ mod tests {
         // Mid-transport a Yes swaps the recorder collection under
         // the running macro; the prompt waits for it to finish.
         assert!(!should_prompt_file_watch(false, false, true));
+    }
+
+    #[test]
+    fn reload_prompt_warns_about_unsaved_changes_only_when_yes_discards_them() {
+        // Clean document: the plain prompt, nothing at risk.
+        assert_eq!(
+            reload_prompt_message(false, true),
+            "The macro was changed by another program. Reload?"
+        );
+        // Dirty document backed by the watched file: Yes reloads
+        // over the unsaved edits, so the prompt must name that loss
+        // before the user answers.
+        let dirty = reload_prompt_message(true, true);
+        assert!(
+            dirty.contains("changed by another program"),
+            "dirty prompt lost the external-change context: {dirty:?}"
+        );
+        assert!(
+            dirty.contains("unsaved changes") && dirty.contains("discard"),
+            "dirty prompt does not warn that Yes discards unsaved changes: {dirty:?}"
+        );
+        // Dirty but untitled (watcher outlived `New`): Yes reloads
+        // nothing, so warning about a discard would be false.
+        assert_eq!(
+            reload_prompt_message(true, false),
+            "The macro was changed by another program. Reload?"
+        );
     }
 
     #[test]
