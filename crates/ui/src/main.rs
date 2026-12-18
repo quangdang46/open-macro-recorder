@@ -3577,6 +3577,42 @@ mod tests {
     }
 
     #[test]
+    fn strip_windows_register_os_close_handlers() {
+        // The record/playback strips have no OS close button, but
+        // Alt+F4 / WM close still reaches them once they hold
+        // focus, and Slint's default response hides the window —
+        // stranding a live recording/playback with the main window
+        // hidden and no stop control reachable. The stop-first
+        // behaviour lives in `RecorderApp::*_strip_close_requested`
+        // (unit-tested there); this pins the wiring that routes the
+        // OS close into it, since a dropped registration would
+        // silently restore the stranding and no headless test can
+        // create the Slint windows to observe it. Needles are
+        // assembled so this test's own source does not match.
+        let src = include_str!("main.rs");
+        let registration = concat!("strip.window().", "on_close_requested");
+        assert_eq!(
+            src.matches(registration).count(),
+            2,
+            "both strips must register an OS-close handler"
+        );
+        for handler in [
+            "record_strip_close_requested",
+            "playback_strip_close_requested",
+        ] {
+            let call = format!("guard_ui_callback(|| recorder.{handler}())");
+            assert!(src.contains(&call), "{handler} must be wired, guarded");
+        }
+        // Only an explicit `true` (session/run stopped, nothing
+        // starting) may hide; a refusal or a panicking callback
+        // keeps the strip — and its stop control — shown.
+        let hide = concat!("Some(true) => slint::CloseRequestResponse::", "HideWindow");
+        let keep = concat!("_ => slint::CloseRequestResponse::", "KeepWindowShown");
+        assert_eq!(src.matches(hide).count(), 2, "strip hide mapping");
+        assert_eq!(src.matches(keep).count(), 2, "strip keep-shown mapping");
+    }
+
+    #[test]
     fn gui_permission_prompt_only_for_instance_that_runs_ui() {
         // First instance: prompts, as before.
         assert!(gui_instance_should_prompt(GuiInstanceOutcome::First));
