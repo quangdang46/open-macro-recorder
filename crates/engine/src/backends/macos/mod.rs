@@ -1122,12 +1122,27 @@ impl PlatformHost for MacosHost {
     /// `open_file_checked`). The C# concatenated args into a shell
     /// string; it is split with Windows command-line quoting rules.
     fn open_file(&self, path: &str, arguments: &str, run_as_admin: bool) {
-        // Like the Linux arm: playback swallows launch failure
-        // (specified `try { } catch { }`), but keep it in the log
-        // — a declined administrator prompt must not pass as a
-        // successful elevated launch.
+        // Playback swallows launch failure (specified
+        // `try { } catch { }`), but the failure must not pass
+        // silently while the macro carries on against a window
+        // that never opened — a declined administrator prompt must
+        // not pass as a successful elevated launch. Log every
+        // failure and queue the first for the GUI, like the
+        // Windows arm: stderr alone is invisible in the GUI app.
         if let Err(e) = self.open_file_checked(path, arguments, run_as_admin) {
-            crate::err_line!("openrecorder: warning: could not open {path}: {e}");
+            let msg = format!("could not open {path}: {e}");
+            let key = "open-file-failed";
+            let already_warned = self
+                .warned_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(key);
+            if already_warned {
+                crate::err_line!("openrecorder: warning: {msg}");
+            } else {
+                // Logs to stderr and queues for the GUI, once.
+                self.queue_backend_warning(key, msg);
+            }
         }
     }
 

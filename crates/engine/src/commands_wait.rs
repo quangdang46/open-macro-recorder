@@ -364,20 +364,24 @@ impl MacroCommand for WaitForUserCommand {
                 flag.store(true, Ordering::SeqCst);
             }));
             if watch.is_none() {
-                // The host can't watch for input (e.g. the headless
-                // fallback `create_host()` returns off macOS/Windows):
-                // no user event can ever resume the wait, so
+                // The host can't watch for input (a macOS event tap
+                // that failed to spawn, the headless fallback): no
+                // user event can ever resume the wait, so
                 // `pause_in_milliseconds == 0` blocks until the engine
-                // stops — a silent hang the specified specified (which assumes a
-                // working input hook) would also hit, only loudly. Warn
-                // once per process; the wait itself is unchanged.
-                static WARNED_NO_INPUT_WATCH: AtomicBool = AtomicBool::new(false);
-                if !WARNED_NO_INPUT_WATCH.swap(true, Ordering::SeqCst) {
-                    crate::err_line!(
-                        "WAIT FOR USER: this host cannot watch for input — \
-                         the wait can only end via its timeout or playback stop"
-                    );
-                }
+                // stops — a silent hang behind the "Waiting for
+                // user..." strip. Queue the one-time backend warning
+                // (GUI dialog + stderr, deduplicated by the host)
+                // instead of stderr alone, which a GUI user never
+                // sees; the wait itself is unchanged. The key matches
+                // the Linux backend's own watch-failure warning, so a
+                // backend that already queued it is not duplicated.
+                ctx.host.queue_backend_warning(
+                    "wait-for-user-watch",
+                    "WAIT FOR USER: this host cannot watch for input — \
+                     the wait can only end via its timeout or playback stop; \
+                     use the hotkey mode or set a timeout"
+                        .to_string(),
+                );
             }
         } else {
             // Specified skips the wait entirely when the hotkey can't register.
@@ -813,16 +817,19 @@ impl MacroCommand for WaitForCursorCommand {
             // loop below would return on its first poll and the macro
             // would race ahead while the target app is still busy —
             // a silent no-op indistinguishable from "cursor already
-            // idle". Warn once per process, like WAIT FOR USER on a
-            // host that cannot watch input; the wait itself stays a
-            // no-op rather than hanging on a signal that cannot fire.
-            static WARNED_NO_WAIT_CURSOR: AtomicBool = AtomicBool::new(false);
-            if !WARNED_NO_WAIT_CURSOR.swap(true, Ordering::SeqCst) {
-                crate::err_line!(
-                    "WAIT FOR CURSOR: this host cannot query the wait cursor — \
-                     the command is a no-op here; use WAIT FOR WINDOW or a DELAY instead"
-                );
-            }
+            // idle". Queue the one-time backend warning (GUI dialog
+            // + stderr, deduplicated by the host for its lifetime)
+            // like WAIT FOR USER on a host that cannot watch input —
+            // stderr alone is invisible in the GUI app, which is
+            // where this degradation bites (macOS, Wayland-native);
+            // the wait itself stays a no-op rather than hanging on a
+            // signal that cannot fire.
+            ctx.host.queue_backend_warning(
+                "wait-cursor-unsupported",
+                "WAIT FOR CURSOR: this host cannot query the wait cursor — \
+                 the command is a no-op here; use WAIT FOR WINDOW or a DELAY instead"
+                    .to_string(),
+            );
             return None;
         }
         loop {
@@ -904,6 +911,11 @@ mod tests {
         /// Set when the watch's `on_input` callback actually ran — lets a
         /// test prove a missed input never reached the command.
         watch_fired: Arc<AtomicBool>,
+        /// `watch_any_input` returns `None` (host cannot watch).
+        watch_unavailable: AtomicBool,
+        /// `(key, message)` pairs queued via `queue_backend_warning`,
+        /// deduplicated by key like the real GUI backends.
+        backend_warnings: Mutex<Vec<(&'static str, String)>>,
     }
 
     impl MockHost {
@@ -926,6 +938,8 @@ mod tests {
                 fire_on_register: Vec::new(),
                 poll_events: Mutex::new(Vec::new()),
                 watch_fired: Arc::new(AtomicBool::new(false)),
+                watch_unavailable: AtomicBool::new(false),
+                backend_warnings: Mutex::new(Vec::new()),
             }
         }
     }
@@ -960,6 +974,9 @@ mod tests {
             on_input: Box<dyn FnMut() + Send>,
         ) -> Option<Box<dyn InputWatch>> {
             self.watch_any_input_calls.fetch_add(1, Ordering::SeqCst);
+            if self.watch_unavailable.load(Ordering::SeqCst) {
+                return None;
+            }
             let events = std::mem::take(&mut *self.poll_events.lock().unwrap());
             let fired = Arc::clone(&self.watch_fired);
             let mut on_input = on_input;
@@ -996,6 +1013,13 @@ mod tests {
 
         fn wait_cursor_supported(&self) -> bool {
             self.wait_cursor_supported.load(Ordering::SeqCst)
+        }
+
+        fn queue_backend_warning(&self, key: &'static str, msg: String) {
+            let mut warnings = self.backend_warnings.lock().unwrap();
+            if !warnings.iter().any(|(k, _)| *k == key) {
+                warnings.push((key, msg));
+            }
         }
     }
 
@@ -1773,6 +1797,39 @@ mod tests {
             f.host.wait_cursor_remaining.load(Ordering::SeqCst),
             3,
             "unsupported host must not be polled"
+        );
+        // The warning must reach the GUI queue, not stderr alone
+        // (invisible in the GUI app), and only once per host
+        // however often the command runs.
+        cmd.process(&mut f.ctx());
+        let warnings = f.host.backend_warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert_eq!(warnings[0].0, "wait-cursor-unsupported");
+        assert!(
+            warnings[0].1.contains("WAIT FOR CURSOR"),
+            "warnings: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn wait_for_user_unavailable_watch_queues_gui_warning_once() {
+        // Any-input mode on a host that cannot watch input (macOS
+        // event-tap spawn failure, headless): the wait can only end
+        // via timeout/stop, and the reason must reach the GUI
+        // warning queue once — stderr alone left GUI users staring
+        // at "Waiting for user..." with input never resuming it.
+        let mut f = Fixture::new();
+        f.host.watch_unavailable.store(true, Ordering::SeqCst);
+        let mut cmd = WaitForUserCommand::new(); // wait_for_anything = true
+        cmd.pause_in_milliseconds = 10; // end via timeout, not a hang
+        assert!(cmd.process(&mut f.ctx()).is_none());
+        assert!(cmd.process(&mut f.ctx()).is_none());
+        let warnings = f.host.backend_warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert_eq!(warnings[0].0, "wait-for-user-watch");
+        assert!(
+            warnings[0].1.contains("WAIT FOR USER"),
+            "warnings: {warnings:?}"
         );
     }
 

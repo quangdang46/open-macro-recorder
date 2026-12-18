@@ -495,10 +495,33 @@ pub trait PlatformHost: Send + Sync {
     /// is invisible to GUI users, who would otherwise believe the
     /// feature worked. The default only logs — headless hosts,
     /// whose user is at a terminal; the GUI backends override to
-    /// also queue for the dialog/status surface.
-    fn queue_backend_warning(&self, _key: &'static str, msg: String) {
-        crate::err_line!("openrecorder: warning: {msg}");
+    /// also queue for the dialog/status surface. Callers may report
+    /// the same degradation on every occurrence (a WAIT command in
+    /// a loop, a repeated failed launch), so the default must
+    /// deduplicate too or a headless run spams stderr per command:
+    /// with no per-host state to key on it claims each `key` once
+    /// per process, the headless analogue of the GUI backends'
+    /// per-host set.
+    fn queue_backend_warning(&self, key: &'static str, msg: String) {
+        static WARNED_KEYS: std::sync::LazyLock<
+            std::sync::Mutex<std::collections::HashSet<&'static str>>,
+        > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        if claim_warning_key(&WARNED_KEYS, key) {
+            crate::err_line!("openrecorder: warning: {msg}");
+        }
     }
+}
+
+/// Claim `key` in a warned-keys set: `true` only for the first
+/// claim, so a warning surface (GUI queue or stderr) shows each
+/// degradation once however often the failing command runs. A
+/// poisoned lock still claims correctly — a panicked warner must
+/// not turn every later warning into a repeat.
+pub(crate) fn claim_warning_key(
+    warned: &std::sync::Mutex<std::collections::HashSet<&'static str>>,
+    key: &'static str,
+) -> bool {
+    warned.lock().unwrap_or_else(|e| e.into_inner()).insert(key)
 }
 
 /// Port of `IPlaybackHost`: callbacks the playback engine
@@ -590,4 +613,24 @@ pub trait PlaybackHost: Send {
     /// Mouse counterpart of [`note_injected_key`](Self::note_injected_key):
     /// a stop/finish mid-drag must not leave the button held.
     fn note_injected_mouse_button(&mut self, _code: MouseEventCodes) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claim_warning_key;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    #[test]
+    fn claim_warning_key_claims_each_key_once() {
+        // The warn-once contract behind every backend-warning
+        // surface: first claim shows, repeats (a WAIT command in a
+        // loop, a repeated failed launch) stay silent, and a
+        // different degradation still gets its own warning.
+        let warned = Mutex::new(HashSet::new());
+        assert!(claim_warning_key(&warned, "wait-cursor-unsupported"));
+        assert!(!claim_warning_key(&warned, "wait-cursor-unsupported"));
+        assert!(claim_warning_key(&warned, "open-file-failed"));
+        assert!(!claim_warning_key(&warned, "open-file-failed"));
+    }
 }
