@@ -2592,6 +2592,76 @@ mod tests {
         form.hide().unwrap();
     }
 
+    /// Tabbing out of the picker field while its calendar is open
+    /// must close the calendar (the desktop control closes it when
+    /// focus leaves, like the combo dropdown): the calendar keys
+    /// live on the field, while the dialog scope suppresses its own
+    /// Escape/Enter for as long as the popup is open. Without the
+    /// close, Tab left the popup open under another focused control
+    /// and Escape went dead — neither closing the popup nor
+    /// cancelling the dialog.
+    #[test]
+    fn schedule_calendar_tab_away_keeps_dialog_keyboard() {
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = ScheduleForm::new().unwrap();
+        let cancel = std::rc::Rc::new(std::cell::Cell::new(0));
+        {
+            let cancel = cancel.clone();
+            form.on_cancel(move || cancel.set(cancel.get() + 1));
+        }
+        let draft = ScheduleDraft::from_spec(&spec_for(ScheduleFrequency::OneTime), "/tmp/x.mcr");
+        apply_schedule_draft_to_form(&draft, &form);
+        form.show().unwrap();
+        pump();
+        form.invoke_focus_primary();
+        pump();
+        // Open the calendar from the dropdown button (picker at
+        // client 242,74 149x20, button is its rightmost 20px;
+        // +32px caption); the field owns focus now.
+        let pos = slint::LogicalPosition::new(381.0, 116.0);
+        form.window().dispatch_event(WindowEvent::PointerPressed {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        form.window().dispatch_event(WindowEvent::PointerReleased {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        pump();
+        let key = |form: &ScheduleForm, k: Key| {
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+            pump();
+        };
+        // Tab moves focus out of the field to the next tab stop;
+        // the calendar must close with the focus loss, so Escape
+        // reaches the dialog scope again and cancels (and the
+        // focus day is discarded, not committed).
+        key(&form, Key::Tab);
+        key(&form, Key::Escape);
+        assert_eq!(
+            cancel.get(),
+            1,
+            "Escape must cancel after tabbing out of the open calendar"
+        );
+        assert_eq!(
+            form.get_first_run_day(),
+            15,
+            "tabbing away must not commit a calendar focus day"
+        );
+        form.hide().unwrap();
+    }
+
     // ---------------- WelcomeForm ----------------------------------------
 
     #[test]

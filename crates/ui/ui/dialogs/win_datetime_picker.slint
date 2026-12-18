@@ -421,6 +421,14 @@ export component WinDateTimePicker inherits Rectangle {
             if (edit-input.has-focus) {
                 root.edit-text = root.display-text;
             } else {
+                // The desktop control closes the calendar when focus
+                // leaves it (Tab to the next control), like the combo
+                // dropdown: the calendar keys live on this field,
+                // while the host dialog suppresses its own
+                // Escape/Enter for as long as the popup is open, so
+                // an open calendar under another focused control
+                // leaves Escape dead entirely.
+                root.popup-open = false;
                 root.commit-edit(root.edit-text);
             }
         }
