@@ -7,6 +7,32 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head 1bb63f8: engine lib stop/session 59/0+2 ignored,
+  capture integration 7/0, linux warning 5/0): screen capture
+  commands now observe stop before capturing — FIND PIXEL/IMAGE
+  and IF PIXEL COLOR/FOUND/IMAGE no longer start a capture (on
+  Wayland-native possibly a portal consent plus a frame wait)
+  when stop already landed, the 200 ms cursor-park wait breaks
+  on stop and skips the capture, the find-pixel scan and the
+  search probe selection poll stop, and IF screen conditions no
+  longer take their branch jump after an abort (pause still parks
+  at command boundaries, by design); and the Linux session
+  diagnostic is raised when the host is created, so opening the
+  GUI or launcher on Wayland-native warns on the first tick
+  instead of only when a backend op first touches the session
+  (Wayland+XWayland no longer depends on hotkey registration to
+  warn; X11 stays silent; headless keeps stderr). A third slice
+  closed the remaining stderr-only warning residuals
+  (find_window regex on CLOSE/SWITCH/MOVE, IF PROCESS EXISTS,
+  macOS send_key, Linux session diagnostic) as stale — already
+  warn-once through the GUI queue with pin tests. Residuals: a
+  host capture call already in flight is not interruptible from
+  the engine (one frame grab; Wayland frame wait and portal
+  establishment/consent are bounded and deliberate), needle
+  decode does not poll stop internally, the session warning
+  shows once per launch including a start-minimized launcher,
+  and real-desktop capture/dialog behaviour remains DOC-20.
+- Two more audit slices merged 2026-12-19 (targeted tests green on
   the merged head e479fb2: engine csharp_runner 32/0, ui os_close
   5/0 under Xvfb): RUN CSHARP's post-exit pipe drains (probe, run
   success and crash arms) now poll stop every 20 ms and abandon
