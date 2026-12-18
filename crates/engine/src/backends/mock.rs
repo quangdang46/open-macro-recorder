@@ -8,7 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::host::{InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24};
+use crate::host::{
+    InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24, WarningClaim,
+    WarningGate,
+};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
 /// One recorded host call, in call order.
@@ -150,7 +153,7 @@ pub struct MockHost {
     /// Queued `take_backend_warnings` payloads (see
     /// `push_backend_warning`).
     backend_warnings: Mutex<Vec<String>>,
-    warned_keys: Mutex<std::collections::HashSet<String>>,
+    warning_gate: Mutex<WarningGate>,
 }
 
 impl Default for MockHost {
@@ -201,7 +204,7 @@ impl MockHost {
             input_watches: Mutex::new(Vec::new()),
             mouse_move_watches: Mutex::new(Vec::new()),
             backend_warnings: Mutex::new(Vec::new()),
-            warned_keys: Mutex::new(std::collections::HashSet::new()),
+            warning_gate: Mutex::new(WarningGate::default()),
         }
     }
 
@@ -783,17 +786,31 @@ impl PlatformHost for MockHost {
     }
 
     fn queue_backend_warning(&self, key: &str, msg: String) {
-        if self
-            .warned_keys
+        // Mirror the real backends: dedup by kind+subject and
+        // cap dialogs, so tests see the same queue the GUI gets.
+        let claim = self
+            .warning_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_string())
-        {
-            self.record("queue_backend_warning", format!("({key:?}, {msg:?})"));
-            self.backend_warnings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(msg);
+            .claim(key, &msg);
+        match claim {
+            WarningClaim::Show => {
+                self.record("queue_backend_warning", format!("({key:?}, {msg:?})"));
+                self.backend_warnings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(msg);
+            }
+            WarningClaim::Duplicate => {}
+            WarningClaim::Capped { summary } => {
+                if let Some(summary) = summary {
+                    self.record("queue_backend_warning", format!("({key:?}, {summary:?})"));
+                    self.backend_warnings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(summary.to_string());
+                }
+            }
         }
     }
     fn take_backend_warnings(&self) -> Vec<String> {

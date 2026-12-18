@@ -473,7 +473,9 @@ pub(crate) struct Inner {
     status: Mutex<String>,
     ui_requests: Mutex<Vec<UiRequest>>,
     /// Backend warnings already surfaced as dialogs (exact-text
-    /// dedup on top of the host's per-kind dedup) + latch for the
+    /// dedup on top of the host's kind+subject dedup and dialog
+    /// caps, so distinct subjects each dialog once and a flood
+    /// collapses to a summary) + latch for the
     /// mid-recording portal-revoke dialog, reset when recording
     /// ends so a later session can warn again.
     seen_backend_warnings: Mutex<std::collections::HashSet<String>>,

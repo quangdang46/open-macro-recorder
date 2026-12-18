@@ -50,7 +50,10 @@ use xcap::Monitor;
 
 use crate::backends::pixel_rgb_from_located_capture;
 use crate::command::{fold_case_simple, like, window_exists_in_titles};
-use crate::host::{InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24};
+use crate::host::{
+    InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24, WarningClaim,
+    WarningGate,
+};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
 /// Millisecond tick count — monotonic like `GetTickCount64`, NOT the
@@ -109,11 +112,12 @@ pub struct MacosHost {
     hotkeys: Arc<Mutex<Vec<HotkeyEntry>>>,
     /// Live keep-awake power assertion (see [`KeepAwakeState`]).
     keep_awake: Mutex<KeepAwakeState>,
-    /// One-time degradation warnings queued for the GUI
-    /// (`take_backend_warnings`), deduplicated by key — stderr
-    /// alone is invisible in the GUI app.
+    /// Degradation warnings queued for the GUI
+    /// (`take_backend_warnings`), deduplicated by kind+subject
+    /// and dialog-capped — stderr alone is invisible in the
+    /// GUI app.
     backend_warnings: Mutex<Vec<String>>,
-    warned_keys: Mutex<std::collections::HashSet<String>>,
+    warning_gate: Mutex<WarningGate>,
 }
 
 /// Refcounted `IOPMAssertion` (`PreventUserIdleDisplaySleep`):
@@ -198,7 +202,7 @@ impl MacosHost {
             hotkeys: Arc::new(Mutex::new(Vec::new())),
             keep_awake: Mutex::new(KeepAwakeState::default()),
             backend_warnings: Mutex::new(Vec::new()),
-            warned_keys: Mutex::new(std::collections::HashSet::new()),
+            warning_gate: Mutex::new(WarningGate::default()),
         }
     }
 
@@ -516,7 +520,8 @@ impl PlatformHost for MacosHost {
             // Unmapped VK or event-creation failure: the key never
             // landed, but playback carried on as if it had — the
             // same silent drop the mouse-button arm already warns
-            // about. Warn once per host, not per key in a loop.
+            // about. Warn once per unmapped key (dialog-capped),
+            // not per press in a loop.
             self.queue_backend_warning(
                 "macos-key-post-failed",
                 format!(
@@ -1173,22 +1178,12 @@ impl PlatformHost for MacosHost {
         // silently while the macro carries on against a window
         // that never opened — a declined administrator prompt must
         // not pass as a successful elevated launch. Log every
-        // failure and queue the first for the GUI, like the
-        // Windows arm: stderr alone is invisible in the GUI app.
+        // failure and queue it for the GUI once per subject,
+        // like the Windows arm: stderr alone is invisible in
+        // the GUI app, and a second file failing must not be
+        // suppressed by the first.
         if let Err(e) = self.open_file_checked(path, arguments, run_as_admin) {
-            let msg = format!("could not open {path}: {e}");
-            let key = "open-file-failed";
-            let already_warned = self
-                .warned_keys
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(key);
-            if already_warned {
-                crate::err_line!("openrecorder: warning: {msg}");
-            } else {
-                // Logs to stderr and queues for the GUI, once.
-                self.queue_backend_warning(key, msg);
-            }
+            self.log_and_queue_warning("open-file-failed", format!("could not open {path}: {e}"));
         }
     }
 
@@ -1465,17 +1460,19 @@ impl PlatformHost for MacosHost {
     }
 
     fn queue_backend_warning(&self, key: &str, msg: String) {
-        if self
-            .warned_keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_string())
-        {
-            crate::err_line!("openrecorder: warning: {msg}");
-            self.backend_warnings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(msg);
+        match self.claim_warning(key, &msg) {
+            WarningClaim::Show => {
+                crate::err_line!("openrecorder: warning: {msg}");
+                self.push_backend_warning(msg);
+            }
+            WarningClaim::Duplicate => {}
+            WarningClaim::Capped { summary } => {
+                crate::err_line!("openrecorder: warning: {msg}");
+                if let Some(summary) = summary {
+                    crate::err_line!("openrecorder: warning: {summary}");
+                    self.push_backend_warning(summary.to_string());
+                }
+            }
         }
     }
 
@@ -1613,6 +1610,36 @@ fn run_apple_script(script: &str, what: &str) -> Option<String> {
 }
 
 impl MacosHost {
+    fn claim_warning(&self, key: &str, msg: &str) -> WarningClaim {
+        self.warning_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .claim(key, msg)
+    }
+
+    fn push_backend_warning(&self, msg: String) {
+        self.backend_warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(msg);
+    }
+
+    /// Log every failure, queue the GUI warning once per
+    /// kind+subject within the dialog caps (OPEN FILE).
+    fn log_and_queue_warning(&self, key: &str, msg: String) {
+        crate::err_line!("openrecorder: warning: {msg}");
+        match self.claim_warning(key, &msg) {
+            WarningClaim::Show => self.push_backend_warning(msg),
+            WarningClaim::Duplicate => {}
+            WarningClaim::Capped { summary } => {
+                if let Some(summary) = summary {
+                    crate::err_line!("openrecorder: warning: {summary}");
+                    self.push_backend_warning(summary.to_string());
+                }
+            }
+        }
+    }
+
     /// Queue the warn-once GUI warning for a window-op title
     /// pattern that is invalid as a regular expression in every
     /// engine. `find_window` matches nothing for it, so the

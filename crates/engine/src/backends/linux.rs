@@ -60,7 +60,10 @@ use super::linux_wayland_clipboard::PortalClipboardStatus;
 use super::linux_wayland_hotkeys::PortalHotkeyClient;
 use super::linux_wayland_input_capture::{PortalCaptureStatus, PortalInputCapture};
 use super::screen_iface::capture_rect_within_limits;
-use crate::host::{monotonic_tick_ms, InputWatch, PlatformHost, ScreenCapture, ScreenCaptureRgb24};
+use crate::host::{
+    monotonic_tick_ms, InputWatch, PlatformHost, ScreenCapture, ScreenCaptureRgb24, WarningClaim,
+    WarningGate,
+};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
 /// Env flag that turns a fresh copy of one of our own binaries into
@@ -259,11 +262,12 @@ pub struct LinuxHost {
     /// One-time backend degradation warnings queued for the GUI
     /// (`take_backend_warnings`): portal consent denial / session
     /// loss used to be stderr-only, so a GUI user saw input,
-    /// capture, clipboard and hotkeys silently no-op. `warned_keys`
-    /// dedupes per failure kind — surface once, never spam a
+    /// capture, clipboard and hotkeys silently no-op.
+    /// `warning_gate` dedupes per kind+subject and caps dialogs
+    /// — surface each distinct failure once, never spam a
     /// FIND PIXEL poll or an injection loop.
     backend_warnings: Mutex<Vec<String>>,
-    warned_keys: Mutex<std::collections::HashSet<String>>,
+    warning_gate: Mutex<WarningGate>,
     last_injected_ms: AtomicI64,
     /// Keysym the current VK_RMENU press went out as (X11 path), so
     /// the matching release targets the same physical key even if
@@ -374,7 +378,7 @@ impl LinuxHost {
             portal_hotkeys: Mutex::new(None),
             portal_capture: Mutex::new(None),
             backend_warnings: Mutex::new(Vec::new()),
-            warned_keys: Mutex::new(std::collections::HashSet::new()),
+            warning_gate: Mutex::new(WarningGate::default()),
             last_injected_ms: AtomicI64::new(0),
             rmenu_down_keysym: Mutex::new(None),
             keep_awake: Mutex::new(KeepAwakeState::default()),
@@ -382,15 +386,33 @@ impl LinuxHost {
     }
 
     /// Log `msg` to stderr AND queue it for the GUI, once per
-    /// `key` for this host's lifetime.
+    /// kind+subject for this host's lifetime (dialog-capped;
+    /// capped warnings still log, with one summary queued).
     fn warn_backend(&self, key: &str, msg: String) {
-        {
-            let mut keys = self.warned_keys.lock().unwrap_or_else(|e| e.into_inner());
-            if !keys.insert(key.to_string()) {
-                return;
+        match self.claim_warning(key, &msg) {
+            WarningClaim::Show => {
+                crate::err_line!("openrecorder: warning: {msg}");
+                self.push_backend_warning(msg);
+            }
+            WarningClaim::Duplicate => {}
+            WarningClaim::Capped { summary } => {
+                crate::err_line!("openrecorder: warning: {msg}");
+                if let Some(summary) = summary {
+                    crate::err_line!("openrecorder: warning: {summary}");
+                    self.push_backend_warning(summary.to_string());
+                }
             }
         }
-        crate::err_line!("openrecorder: warning: {msg}");
+    }
+
+    fn claim_warning(&self, key: &str, msg: &str) -> WarningClaim {
+        self.warning_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .claim(key, msg)
+    }
+
+    fn push_backend_warning(&self, msg: String) {
         self.backend_warnings
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -399,39 +421,43 @@ impl LinuxHost {
 
     /// Fold process-wide pending warnings (raised with no host
     /// reachable; already logged to stderr at raise time) into
-    /// the GUI queue, once per key for this host's lifetime.
+    /// the GUI queue, once per kind+subject for this host's
+    /// lifetime. A capped pending warning queues only the
+    /// summary — its own line already reached stderr at raise
+    /// time.
     fn queue_pending_backend_warnings(&self, pending: Vec<(String, String)>) {
         for (key, msg) in pending {
-            let claimed = self
-                .warned_keys
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key);
-            if claimed {
-                self.backend_warnings
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(msg);
+            match self.claim_warning(&key, &msg) {
+                WarningClaim::Show => self.push_backend_warning(msg),
+                WarningClaim::Duplicate => {}
+                WarningClaim::Capped { summary } => {
+                    if let Some(summary) = summary {
+                        crate::err_line!("openrecorder: warning: {summary}");
+                        self.push_backend_warning(summary.to_string());
+                    }
+                }
             }
         }
     }
 
     /// Like [`Self::warn_backend`], but every failure still logs
-    /// to stderr — only the GUI queue is once-per-`key`. For
-    /// command failures (OPEN FILE, SHUTDOWN, LOCK) where each
-    /// occurrence matters in a log even though a dialog per
-    /// occurrence would spam.
+    /// to stderr — only the GUI queue is deduplicated/capped.
+    /// For command failures (OPEN FILE, SHUTDOWN, LOCK) where
+    /// each occurrence matters in a log even though a dialog per
+    /// occurrence would spam: the same subject repeating logs
+    /// every time but dialogs once, a different subject gets
+    /// its own dialog within the caps.
     fn log_and_queue_first_warning(&self, key: &str, msg: String) {
-        let already_warned = self
-            .warned_keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(key);
-        if already_warned {
-            crate::err_line!("openrecorder: warning: {msg}");
-        } else {
-            // Logs to stderr and queues for the GUI, once.
-            self.warn_backend(key, msg);
+        crate::err_line!("openrecorder: warning: {msg}");
+        match self.claim_warning(key, &msg) {
+            WarningClaim::Show => self.push_backend_warning(msg),
+            WarningClaim::Duplicate => {}
+            WarningClaim::Capped { summary } => {
+                if let Some(summary) = summary {
+                    crate::err_line!("openrecorder: warning: {summary}");
+                    self.push_backend_warning(summary.to_string());
+                }
+            }
         }
     }
 
@@ -2165,7 +2191,9 @@ fn stash_pending_into(slot: &Mutex<Vec<(String, String)>>, key: &str, msg: &str)
         .unwrap_or(msg)
         .to_string();
     let mut pending = slot.lock().unwrap_or_else(|e| e.into_inner());
-    if !pending.iter().any(|(k, _)| k == key) {
+    // Dedup by kind+subject like the host gate: the same kind
+    // naming a different subject is a different warning.
+    if !pending.iter().any(|(k, m)| k == key && m == &msg) {
         pending.push((key.to_string(), msg));
     }
 }
@@ -4096,7 +4124,7 @@ fn warn_block_once_into(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(Default::default)
-        .insert(kind.to_string());
+        .insert(format!("{kind}\0{msg}"));
     if claimed {
         crate::err_line!("{msg}");
         if matches!(kind, "block-input-regrab" | "block-input-grab-lost") {
@@ -4467,7 +4495,7 @@ impl PlatformHost for LinuxHost {
         // call result: GlobalShortcuts bind denial (registration
         // queued optimistically) and a PipeWire stream dying
         // mid-session (revoke/unplug). Poll them here — the GUI
-        // tick drains this — and fold into the same once-per-kind
+        // tick drains this — and fold into the same warn-once
         // queue instead of leaving them stderr-only.
         let hotkey_error = self
             .portal_hotkeys
@@ -5436,18 +5464,66 @@ mod tests {
 
     #[test]
     fn backend_warnings_queue_once_per_kind() {
-        // Portal failures must reach the GUI once per failure
-        // kind — a FIND PIXEL poll or injection loop re-hitting
+        // Portal failures must reach the GUI once per distinct
+        // warning — a FIND PIXEL poll or injection loop re-hitting
         // the same denial must not queue a dialog per call, and
         // draining must not resurrect already-shown warnings.
         let host = LinuxHost::new();
         host.warn_backend("portal-injection", "denied".to_string());
-        host.warn_backend("portal-injection", "denied again".to_string());
+        host.warn_backend("portal-injection", "denied".to_string());
         host.warn_backend("portal-capture", "no stream".to_string());
         assert_eq!(drain_warnings(&host), vec!["denied", "no stream"]);
         assert!(drain_warnings(&host).is_empty());
-        host.warn_backend("portal-injection", "still denied".to_string());
+        host.warn_backend("portal-injection", "denied".to_string());
         assert!(drain_warnings(&host).is_empty());
+    }
+
+    #[test]
+    fn backend_warnings_queue_per_subject_within_kind() {
+        // Same kind, different subject (the file that failed to
+        // open): each gets its own GUI warning; the exact repeat
+        // of one subject stays deduplicated so a loop cannot spam.
+        let host = LinuxHost::new();
+        host.warn_backend(
+            "open-file-failed",
+            "could not open /tmp/a.txt: missing".to_string(),
+        );
+        host.warn_backend(
+            "open-file-failed",
+            "could not open /tmp/b.txt: missing".to_string(),
+        );
+        host.warn_backend(
+            "open-file-failed",
+            "could not open /tmp/a.txt: missing".to_string(),
+        );
+        assert_eq!(
+            drain_warnings(&host),
+            vec![
+                "could not open /tmp/a.txt: missing",
+                "could not open /tmp/b.txt: missing"
+            ]
+        );
+        assert!(drain_warnings(&host).is_empty());
+    }
+
+    #[test]
+    fn backend_warnings_cap_dialogs_per_kind_with_summary() {
+        // A macro failing on many distinct subjects of one kind
+        // must not queue a dialog per subject: the first few
+        // queue, then one summary, and the rest stay log-only.
+        let host = LinuxHost::new();
+        for i in 0..12 {
+            host.warn_backend(
+                "open-file-failed",
+                format!("could not open /tmp/{i}.txt: missing"),
+            );
+        }
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 6, "warnings: {warnings:?}");
+        assert!(warnings[5].contains("log only"), "warnings: {warnings:?}");
+        // A different kind still gets its own warning afterwards.
+        host.warn_backend("lock-failed", "workstation is NOT locked".to_string());
+        assert_eq!(drain_warnings(&host), vec!["workstation is NOT locked"]);
     }
 
     #[test]
@@ -5463,7 +5539,11 @@ mod tests {
             "linux-session",
             "openrecorder: warning: native Wayland session without XWayland \u{2026}",
         );
-        stash_pending_into(&slot, "linux-session", "openrecorder: warning: again");
+        stash_pending_into(
+            &slot,
+            "linux-session",
+            "openrecorder: warning: native Wayland session without XWayland \u{2026}",
+        );
         stash_pending_into(
             &slot,
             "block-input-regrab",
@@ -6170,8 +6250,10 @@ mod tests {
         // surface on Linux, while the Windows/macOS arms queue a
         // warn-once backend warning and playback continues. The
         // fake runner keeps the test from touching the real
-        // session; every failure logs, only the first per kind
-        // queues for the GUI.
+        // session; every failure logs, and each distinct action
+        // queues for the GUI once (a refused restart must not
+        // be suppressed by an earlier refused shutdown, while
+        // the repeated lock refusal dialogs only once).
         let host = LinuxHost::new();
         let refuse = |_: &[&str], _: std::time::Duration| {
             Err("systemctl exited with exit status: 1: Access denied".to_string())
@@ -6183,14 +6265,18 @@ mod tests {
         // Unknown codes stay a no-op and never invoke the runner.
         host.shutdown_system_with(3, |_, _| panic!("runner must not run"));
         let warnings = drain_warnings(&host);
-        assert_eq!(warnings.len(), 2, "warnings: {warnings:?}");
+        assert_eq!(warnings.len(), 3, "warnings: {warnings:?}");
         assert!(
             warnings[0].contains("could not shut down") && warnings[0].contains("Access denied"),
             "warnings: {warnings:?}"
         );
         assert!(
-            warnings[1].contains("could not lock the workstation")
-                && warnings[1].contains("NOT locked"),
+            warnings[1].contains("could not restart"),
+            "warnings: {warnings:?}"
+        );
+        assert!(
+            warnings[2].contains("could not lock the workstation")
+                && warnings[2].contains("NOT locked"),
             "warnings: {warnings:?}"
         );
         assert!(drain_warnings(&host).is_empty());
@@ -6209,20 +6295,23 @@ mod tests {
         // a set/clear failing on an established clipboard (X
         // connection lost mid-session) was swallowed with `let _`,
         // so SET/CLEAR CLIPBOARD silently left the old content in
-        // place. Each operation warns once per host; a successful
-        // or unavailable-backend result queues nothing here (the
+        // place. Each distinct failure warns once per host (the
+        // exact repeat stays deduplicated); a successful or
+        // unavailable-backend result queues nothing here (the
         // unavailable case already warned at creation).
         let host = LinuxHost::new();
+        host.report_clipboard_write("clipboard-set-failed", "set", Some(Err("gone")));
         host.report_clipboard_write("clipboard-set-failed", "set", Some(Err("gone")));
         host.report_clipboard_write("clipboard-set-failed", "set", Some(Err("gone again")));
         host.report_clipboard_write("clipboard-clear-failed", "clear", Some(Err("gone")));
         host.report_clipboard_write::<&str>("clipboard-set-failed", "set", Some(Ok(())));
         host.report_clipboard_write::<&str>("clipboard-clear-failed", "clear", None);
         let warnings = drain_warnings(&host);
-        assert_eq!(warnings.len(), 2, "warnings: {warnings:?}");
+        assert_eq!(warnings.len(), 3, "warnings: {warnings:?}");
         assert!(warnings[0].contains("clipboard set failed"), "{warnings:?}");
+        assert!(warnings[1].contains("gone again"), "{warnings:?}");
         assert!(
-            warnings[1].contains("clipboard clear failed"),
+            warnings[2].contains("clipboard clear failed"),
             "{warnings:?}"
         );
     }

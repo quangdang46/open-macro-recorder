@@ -47,7 +47,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::backends::windows_pure as pure;
-use crate::host::{InputWatch, PlatformHost, ScreenCapture, ScreenCaptureRgb24};
+use crate::host::{
+    InputWatch, PlatformHost, ScreenCapture, ScreenCaptureRgb24, WarningClaim, WarningGate,
+};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
 /// The real Windows backend. Stateless apart from the hotkey manager and
@@ -56,11 +58,12 @@ pub struct WindowsHost {
     hotkeys: HotkeyManager,
     last_injected_ms: AtomicI64,
     keep_awake: Mutex<KeepAwakeState>,
-    /// One-time degradation warnings queued for the GUI
-    /// (`take_backend_warnings`), deduplicated by key — stderr
-    /// alone is invisible in the GUI app.
+    /// Degradation warnings queued for the GUI
+    /// (`take_backend_warnings`), deduplicated by kind+subject
+    /// and dialog-capped — stderr alone is invisible in the
+    /// GUI app.
     backend_warnings: Mutex<Vec<String>>,
-    warned_keys: Mutex<std::collections::HashSet<String>>,
+    warning_gate: Mutex<WarningGate>,
 }
 
 /// Refcounted keep-awake request. `SetThreadExecutionState` state is
@@ -165,7 +168,7 @@ impl WindowsHost {
             last_injected_ms: AtomicI64::new(0),
             keep_awake: Mutex::new(KeepAwakeState::default()),
             backend_warnings: Mutex::new(Vec::new()),
-            warned_keys: Mutex::new(std::collections::HashSet::new()),
+            warning_gate: Mutex::new(WarningGate::default()),
         }
     }
 
@@ -185,6 +188,36 @@ impl WindowsHost {
     /// matters).
     fn touch_injected(&self) {
         self.last_injected_ms.store(tick_count(), Ordering::Relaxed);
+    }
+
+    fn claim_warning(&self, key: &str, msg: &str) -> WarningClaim {
+        self.warning_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .claim(key, msg)
+    }
+
+    fn push_backend_warning(&self, msg: String) {
+        self.backend_warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(msg);
+    }
+
+    /// Log every failure, queue the GUI warning once per
+    /// kind+subject within the dialog caps (OPEN FILE).
+    fn log_and_queue_warning(&self, key: &str, msg: String) {
+        crate::err_line!("openrecorder: warning: {msg}");
+        match self.claim_warning(key, &msg) {
+            WarningClaim::Show => self.push_backend_warning(msg),
+            WarningClaim::Duplicate => {}
+            WarningClaim::Capped { summary } => {
+                if let Some(summary) = summary {
+                    crate::err_line!("openrecorder: warning: {summary}");
+                    self.push_backend_warning(summary.to_string());
+                }
+            }
+        }
     }
 
     /// CLOSE/SWITCH/MOVE WINDOW failure surface: the window was
@@ -654,22 +687,15 @@ impl PlatformHost for WindowsHost {
         // counts as executed), but the failure must not pass
         // silently while the macro carries on against a window that
         // never opened — unlike `OPEN URL`, which reports. Log every
-        // failure like the Linux/macOS arms, and queue the first one
-        // for the GUI: stderr alone is invisible in the GUI app.
+        // failure like the Linux/macOS arms, and queue it for
+        // the GUI once per subject: stderr alone is invisible
+        // in the GUI app, and a second file failing must not be
+        // suppressed by the first.
         if let Err(e) = self.open_file_checked(path, arguments, run_as_admin) {
-            let msg = pure::open_file_failure_warning(path, &e);
-            let key = "open-file-failed";
-            let already_warned = self
-                .warned_keys
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(key);
-            if already_warned {
-                crate::err_line!("openrecorder: warning: {msg}");
-            } else {
-                // Logs to stderr and queues for the GUI, once.
-                self.queue_backend_warning(key, msg);
-            }
+            self.log_and_queue_warning(
+                "open-file-failed",
+                pure::open_file_failure_warning(path, &e),
+            );
         }
     }
     /// UI Test launch / edit-in-editor error surface, like
@@ -784,17 +810,19 @@ impl PlatformHost for WindowsHost {
         }
     }
     fn queue_backend_warning(&self, key: &str, msg: String) {
-        if self
-            .warned_keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_string())
-        {
-            crate::err_line!("openrecorder: warning: {msg}");
-            self.backend_warnings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(msg);
+        match self.claim_warning(key, &msg) {
+            WarningClaim::Show => {
+                crate::err_line!("openrecorder: warning: {msg}");
+                self.push_backend_warning(msg);
+            }
+            WarningClaim::Duplicate => {}
+            WarningClaim::Capped { summary } => {
+                crate::err_line!("openrecorder: warning: {msg}");
+                if let Some(summary) = summary {
+                    crate::err_line!("openrecorder: warning: {summary}");
+                    self.push_backend_warning(summary.to_string());
+                }
+            }
         }
     }
     fn take_backend_warnings(&self) -> Vec<String> {

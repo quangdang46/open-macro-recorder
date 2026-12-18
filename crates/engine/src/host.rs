@@ -503,49 +503,187 @@ pub trait PlatformHost: Send + Sync {
     fn take_backend_warnings(&self) -> Vec<String> {
         Vec::new()
     }
-    /// Queue a one-time backend degradation warning for the GUI
+    /// Queue a backend degradation warning for the GUI
     /// (drained by [`take_backend_warnings`](Self::take_backend_warnings)),
-    /// deduplicated by `key` for the host's lifetime, and log it to
-    /// stderr. Engine code that discovers a host capability is
-    /// missing mid-playback (e.g. input blocking refused) reports
-    /// through here instead of discarding the failure: stderr alone
-    /// is invisible to GUI users, who would otherwise believe the
-    /// feature worked. The default only logs — headless hosts,
-    /// whose user is at a terminal; the GUI backends override to
-    /// also queue for the dialog/status surface. Callers may report
-    /// the same degradation on every occurrence (a WAIT command in
-    /// a loop, a repeated failed launch), so the default must
-    /// deduplicate too or a headless run spams stderr per command:
-    /// with no per-host state to key on it claims each `key` once
-    /// per process, the headless analogue of the GUI backends'
-    /// per-host set.
-    /// `key` is usually a static degradation kind, but may carry a
-    /// bounded dynamic part (e.g. the unmatchable regex pattern) so
-    /// distinct causes each warn once instead of the first one
-    /// suppressing the rest; callers must not mint keys unboundedly.
+    /// deduplicated by kind + subject for the host's lifetime, and
+    /// log it to stderr. Engine code that discovers a host
+    /// capability is missing mid-playback (e.g. input blocking
+    /// refused) reports through here instead of discarding the
+    /// failure: stderr alone is invisible to GUI users, who would
+    /// otherwise believe the feature worked. The default only
+    /// logs — headless hosts, whose user is at a terminal; the GUI
+    /// backends override to also queue for the dialog/status
+    /// surface. Callers may report the same degradation on every
+    /// occurrence (a WAIT command in a loop, a repeated failed
+    /// launch), so every surface deduplicates through
+    /// [`WarningGate`]: the exact same warning (same `key`, same
+    /// message up to whitespace) shows once however often it
+    /// recurs, while the same kind naming a different subject —
+    /// another file that failed to open, another unmapped key,
+    /// shutdown instead of restart — gets its own warning instead
+    /// of being suppressed by the first. Dialogs are capped per
+    /// kind and in total (see [`WarningGate`]); past the cap the
+    /// warning is log-only after one summary. `key` is usually a
+    /// static degradation kind, but may carry a bounded dynamic
+    /// part (e.g. the unmatchable regex pattern, whose message
+    /// does not name it) so distinct causes each warn once;
+    /// callers must not mint keys unboundedly, and must not echo
+    /// sensitive content (e.g. clipboard text) into `key` or
+    /// `msg` — both reach the dialog and the log.
     fn queue_backend_warning(&self, key: &str, msg: String) {
-        static WARNED_KEYS: std::sync::LazyLock<
-            std::sync::Mutex<std::collections::HashSet<String>>,
-        > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-        if claim_warning_key(&WARNED_KEYS, key) {
-            crate::err_line!("openrecorder: warning: {msg}");
+        static GATE: std::sync::LazyLock<std::sync::Mutex<WarningGate>> =
+            std::sync::LazyLock::new(|| std::sync::Mutex::new(WarningGate::default()));
+        // Headless analogue of the GUI backends' per-host gate:
+        // with no per-host state to key on, claim per process.
+        // Capped warnings still log (the terminal is the only
+        // surface here); exact repeats stay silent.
+        match GATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .claim(key, &msg)
+        {
+            WarningClaim::Show => crate::err_line!("openrecorder: warning: {msg}"),
+            WarningClaim::Duplicate => {}
+            WarningClaim::Capped { summary } => {
+                crate::err_line!("openrecorder: warning: {msg}");
+                if let Some(summary) = summary {
+                    crate::err_line!("openrecorder: warning: {summary}");
+                }
+            }
         }
     }
 }
 
-/// Claim `key` in a warned-keys set: `true` only for the first
-/// claim, so a warning surface (GUI queue or stderr) shows each
-/// degradation once however often the failing command runs. A
-/// poisoned lock still claims correctly — a panicked warner must
-/// not turn every later warning into a repeat.
-pub(crate) fn claim_warning_key(
-    warned: &std::sync::Mutex<std::collections::HashSet<String>>,
-    key: &str,
-) -> bool {
-    warned
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key.to_string())
+/// Most dialogs one warning kind may queue per gate lifetime.
+/// Five distinct subjects (files, keys, patterns) show the
+/// pattern; a macro failing on hundreds must not queue hundreds
+/// of dialogs.
+pub(crate) const MAX_WARNING_DIALOGS_PER_KIND: usize = 5;
+/// Most warning dialogs (including summaries) one gate queues in
+/// its lifetime, across all kinds. The last slot is reserved for
+/// a summary so hitting the cap is itself reported once.
+pub(crate) const MAX_WARNING_DIALOGS_TOTAL: usize = 25;
+/// Most distinct warnings a gate tracks for deduplication. Past
+/// this, new warnings are log-only (with the usual one summary)
+/// rather than growing the set without bound on endless distinct
+/// subjects; repeats of untracked warnings log each time.
+const MAX_TRACKED_WARNINGS: usize = 512;
+/// The one summary queued when a kind (or the total) hits its
+/// dialog cap: later warnings of that kind are log-only.
+pub(crate) const WARNING_DIALOG_LIMIT_SUMMARY: &str = "More warnings like the previous \
+    ones occurred; further warnings will be written to the log only instead of \
+    shown as dialogs.";
+
+/// Outcome of claiming one warning in a [`WarningGate`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WarningClaim {
+    /// First occurrence of this kind+subject, within the dialog
+    /// caps: log it and queue the dialog.
+    Show,
+    /// Exact repeat of an already-claimed warning: stay silent.
+    Duplicate,
+    /// A distinct warning past a dialog cap: log it, queue no
+    /// dialog for it, and queue `summary` instead when present
+    /// (once per kind, within the total cap).
+    Capped { summary: Option<&'static str> },
+}
+
+/// Deduplication + dialog cap behind every backend-warning
+/// surface (GUI queue and headless stderr alike), so the two
+/// keep equivalent semantics.
+///
+/// Identity is kind + subject: the caller's `key` (which may
+/// itself carry the subject, e.g. a regex pattern) plus the
+/// message with whitespace runs collapsed, so the same failure
+/// naming a different file/key/action warns separately while an
+/// exact repeat in a playback loop warns once. Only a hash pair
+/// of the identity is retained — subject text (paths, patterns)
+/// is not kept in the set. The kind used for the per-kind cap is
+/// the key up to its first `:` (dynamic subjects follow it), or
+/// the whole key when it has none.
+///
+/// A poisoned lock still claims correctly at the call sites —
+/// a panicked warner must not turn every later warning into a
+/// repeat.
+#[derive(Default)]
+pub(crate) struct WarningGate {
+    seen: std::collections::HashSet<(u64, u64)>,
+    shown_per_kind: std::collections::HashMap<String, usize>,
+    shown_total: usize,
+    summarized_kinds: std::collections::HashSet<String>,
+}
+
+impl WarningGate {
+    pub(crate) fn claim(&mut self, key: &str, msg: &str) -> WarningClaim {
+        let identity = warning_identity(key, msg);
+        if self.seen.contains(&identity) {
+            return WarningClaim::Duplicate;
+        }
+        let tracked = self.seen.len() < MAX_TRACKED_WARNINGS;
+        if tracked {
+            self.seen.insert(identity);
+        }
+        let kind = match key.split(':').next() {
+            Some(kind) if !kind.is_empty() => kind,
+            _ => key,
+        };
+        let shown_for_kind = self.shown_per_kind.get(kind).copied().unwrap_or(0);
+        // Reserve the final total slot for a summary.
+        if tracked
+            && shown_for_kind < MAX_WARNING_DIALOGS_PER_KIND
+            && self.shown_total + 1 < MAX_WARNING_DIALOGS_TOTAL
+        {
+            *self.shown_per_kind.entry(kind.to_string()).or_insert(0) += 1;
+            self.shown_total += 1;
+            return WarningClaim::Show;
+        }
+        let summary = if self.shown_total < MAX_WARNING_DIALOGS_TOTAL
+            && self.summarized_kinds.insert(kind.to_string())
+        {
+            self.shown_total += 1;
+            Some(WARNING_DIALOG_LIMIT_SUMMARY)
+        } else {
+            None
+        };
+        WarningClaim::Capped { summary }
+    }
+}
+
+/// Hash pair of a warning's kind+subject identity: the key
+/// verbatim, then the message with whitespace runs collapsed to
+/// one space and the ends trimmed (the same failure reworded
+/// only in spacing is the same warning; paths and patterns stay
+/// case-sensitive). Two independent FNV-1/FNV-1a passes keep a
+/// collision from silently suppressing a distinct warning, and
+/// hashing keeps subject text out of the retained set.
+fn warning_identity(key: &str, msg: &str) -> (u64, u64) {
+    fn feed(state: &mut (u64, u64), byte: u8) {
+        state.0 = (state.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        state.1 = state.1.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(byte);
+    }
+    let mut state = (0xcbf2_9ce4_8422_2325_u64, 0x8422_2325_cbf2_9ce4_u64);
+    for &byte in key.as_bytes() {
+        feed(&mut state, byte);
+    }
+    feed(&mut state, 0);
+    let mut pending_space = false;
+    let mut wrote_any = false;
+    for ch in msg.chars() {
+        if ch.is_whitespace() {
+            pending_space = wrote_any;
+            continue;
+        }
+        if pending_space {
+            feed(&mut state, b' ');
+            pending_space = false;
+        }
+        let mut buf = [0_u8; 4];
+        for &byte in ch.encode_utf8(&mut buf).as_bytes() {
+            feed(&mut state, byte);
+        }
+        wrote_any = true;
+    }
+    state
 }
 
 /// Port of `IPlaybackHost`: callbacks the playback engine
@@ -641,20 +779,127 @@ pub trait PlaybackHost: Send {
 
 #[cfg(test)]
 mod tests {
-    use super::claim_warning_key;
-    use std::collections::HashSet;
-    use std::sync::Mutex;
+    use super::{
+        WarningClaim, WarningGate, MAX_WARNING_DIALOGS_PER_KIND, MAX_WARNING_DIALOGS_TOTAL,
+        WARNING_DIALOG_LIMIT_SUMMARY,
+    };
 
     #[test]
-    fn claim_warning_key_claims_each_key_once() {
+    fn warning_gate_claims_each_subject_once_per_kind() {
         // The warn-once contract behind every backend-warning
-        // surface: first claim shows, repeats (a WAIT command in a
-        // loop, a repeated failed launch) stay silent, and a
-        // different degradation still gets its own warning.
-        let warned = Mutex::new(HashSet::new());
-        assert!(claim_warning_key(&warned, "wait-cursor-unsupported"));
-        assert!(!claim_warning_key(&warned, "wait-cursor-unsupported"));
-        assert!(claim_warning_key(&warned, "open-file-failed"));
-        assert!(!claim_warning_key(&warned, "open-file-failed"));
+        // surface: first claim shows, exact repeats (a WAIT
+        // command in a loop, a repeated failed launch) stay
+        // silent, a different subject of the same kind still gets
+        // its own warning, and so does a different kind.
+        let mut gate = WarningGate::default();
+        assert_eq!(
+            gate.claim("open-file-failed", "could not open /tmp/a.txt: missing"),
+            WarningClaim::Show
+        );
+        assert_eq!(
+            gate.claim("open-file-failed", "could not open /tmp/a.txt: missing"),
+            WarningClaim::Duplicate
+        );
+        // Whitespace-only rewording is the same warning.
+        assert_eq!(
+            gate.claim(
+                "open-file-failed",
+                "  could not open   /tmp/a.txt: missing\n"
+            ),
+            WarningClaim::Duplicate
+        );
+        assert_eq!(
+            gate.claim("open-file-failed", "could not open /tmp/b.txt: missing"),
+            WarningClaim::Show
+        );
+        assert_eq!(
+            gate.claim("lock-failed", "could not open /tmp/b.txt: missing"),
+            WarningClaim::Show
+        );
+        // A subject carried in the key (regex pattern) separates
+        // warnings whose messages are identical.
+        assert_eq!(
+            gate.claim(
+                "unmatchable-window-regex:IF WINDOW EXISTS:([",
+                "bad pattern"
+            ),
+            WarningClaim::Show
+        );
+        assert_eq!(
+            gate.claim(
+                "unmatchable-window-regex:IF WINDOW EXISTS:([",
+                "bad pattern"
+            ),
+            WarningClaim::Duplicate
+        );
+        assert_eq!(
+            gate.claim(
+                "unmatchable-window-regex:IF WINDOW EXISTS:)*",
+                "bad pattern"
+            ),
+            WarningClaim::Show
+        );
+    }
+
+    #[test]
+    fn warning_gate_caps_dialogs_per_kind_with_one_summary() {
+        let mut gate = WarningGate::default();
+        for i in 0..MAX_WARNING_DIALOGS_PER_KIND {
+            assert_eq!(
+                gate.claim("open-file-failed", &format!("could not open /tmp/{i}.txt")),
+                WarningClaim::Show,
+                "subject {i}"
+            );
+        }
+        // Past the per-kind cap: log-only, one summary, then
+        // repeats of a capped subject stay silent (tracked) and
+        // further distinct subjects get no second summary.
+        assert_eq!(
+            gate.claim("open-file-failed", "could not open /tmp/more.txt"),
+            WarningClaim::Capped {
+                summary: Some(WARNING_DIALOG_LIMIT_SUMMARY)
+            }
+        );
+        assert_eq!(
+            gate.claim("open-file-failed", "could not open /tmp/more.txt"),
+            WarningClaim::Duplicate
+        );
+        assert_eq!(
+            gate.claim("open-file-failed", "could not open /tmp/even-more.txt"),
+            WarningClaim::Capped { summary: None }
+        );
+        // Another kind is unaffected by this kind's cap.
+        assert_eq!(
+            gate.claim("lock-failed", "workstation is NOT locked"),
+            WarningClaim::Show
+        );
+    }
+
+    #[test]
+    fn warning_gate_caps_dialogs_in_total_with_summary() {
+        // Many kinds, each under its per-kind cap, still cannot
+        // queue dialogs without bound: the total cap holds and
+        // its last slot carries the summary.
+        let mut gate = WarningGate::default();
+        let mut shown = 0;
+        let mut summaries = 0;
+        for kind in 0..MAX_WARNING_DIALOGS_TOTAL {
+            match gate.claim(&format!("kind-{kind}"), "degraded") {
+                WarningClaim::Show => shown += 1,
+                WarningClaim::Capped { summary } => {
+                    if summary.is_some() {
+                        summaries += 1;
+                    }
+                }
+                WarningClaim::Duplicate => panic!("distinct kinds must not dedupe"),
+            }
+        }
+        assert_eq!(shown + summaries, MAX_WARNING_DIALOGS_TOTAL);
+        assert_eq!(summaries, 1);
+        // Once the total is spent, even a fresh kind is log-only.
+        assert_eq!(
+            gate.claim("one-more-kind", "degraded"),
+            WarningClaim::Capped { summary: None }
+        );
     }
 }
