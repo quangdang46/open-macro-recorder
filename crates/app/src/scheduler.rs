@@ -670,11 +670,50 @@ impl ScheduledMacros {
     /// entry. Returns the store for callers that need it; `None` when the
     /// platform store path is unavailable.
     pub fn load_and_apply_all() -> Option<Self> {
-        let mut store = Self::platform_default()?;
+        let Some(mut store) = Self::platform_default() else {
+            // No config dir: every persisted schedule silently stays
+            // un-healed. Say so once instead of looking like a clean
+            // startup (the dialog OK path already surfaces this).
+            openrecorder_engine::err_line!(
+                "openrecorder: no config directory for scheduled macros; \
+                 saved schedules were not checked at startup"
+            );
+            return None;
+        };
         store.load();
         let env = SchedulerEnv::platform_default();
         store.apply_all(&env);
         Some(store)
+    }
+
+    /// Startup-heal warning for one [`apply_all`](Self::apply_all)
+    /// outcome, or `None` when the entry re-registered cleanly.
+    /// `apply_all` used to discard the outcome entirely, so a
+    /// schedule whose macro file had moved, whose backend install
+    /// failed (no cron, schtasks refusal, unwritable plist), or
+    /// that cannot run on this platform died silently at every
+    /// startup — the user only found out when the macro never ran
+    /// (or, for a missing file, when the stale OS task fired at a
+    /// path that no longer exists).
+    fn apply_all_outcome_warning(m: &ScheduledMacro, outcome: &ApplyOutcome) -> Option<String> {
+        match outcome {
+            ApplyOutcome::Applied => None,
+            ApplyOutcome::SkippedMissingFile => Some(format!(
+                "openrecorder: scheduled macro {} was not re-registered at startup: \
+                 macro file not found; an existing scheduled task, if any, is unchanged",
+                m.file
+            )),
+            ApplyOutcome::UnsupportedPlatform => Some(format!(
+                "openrecorder: scheduled macro {} will not run: \
+                 scheduled tasks are not supported on this platform",
+                m.file
+            )),
+            ApplyOutcome::Failed(e) => Some(format!(
+                "openrecorder: scheduled macro {} could not be re-registered \
+                 at startup: {e}; it may not run until it is scheduled again",
+                m.file
+            )),
+        }
     }
 
     /// apply_all gate: should `apply` run for this entry at startup?
@@ -778,7 +817,13 @@ impl ScheduledMacros {
             if m.frequency == Frequency::OneTime && onetime_pick_passed(m) {
                 continue;
             }
-            self.apply(m, env);
+            // Never discard the outcome: a failed heal is the
+            // difference between "schedule works" and "macro
+            // silently never runs" (see `apply_all_outcome_warning`).
+            let outcome = self.apply(m, env);
+            if let Some(warning) = Self::apply_all_outcome_warning(m, &outcome) {
+                openrecorder_engine::err_line!("{warning}");
+            }
         }
     }
 
@@ -6359,6 +6404,35 @@ mod tests {
         assert!(!xml_text_is_valid("/tmp/a\u{1}.mcr"));
         assert!(!xml_text_is_valid("\u{fffe}"));
         assert!(xml_text_is_valid("/tmp/a b\tc.mcr"));
+    }
+
+    #[test]
+    fn apply_all_outcome_warning_covers_every_non_applied_outcome() {
+        // Startup heal must not swallow failures: every outcome
+        // other than Applied names the macro file and the reason,
+        // so a dead schedule is diagnosable instead of silent.
+        let m = file_entry("/tmp/gone.mcr", Frequency::Daily);
+        assert_eq!(
+            ScheduledMacros::apply_all_outcome_warning(&m, &ApplyOutcome::Applied),
+            None
+        );
+        let missing =
+            ScheduledMacros::apply_all_outcome_warning(&m, &ApplyOutcome::SkippedMissingFile)
+                .unwrap();
+        assert!(missing.contains("/tmp/gone.mcr"), "{missing}");
+        assert!(missing.contains("macro file not found"), "{missing}");
+        let unsupported =
+            ScheduledMacros::apply_all_outcome_warning(&m, &ApplyOutcome::UnsupportedPlatform)
+                .unwrap();
+        assert!(unsupported.contains("/tmp/gone.mcr"), "{unsupported}");
+        assert!(unsupported.contains("not supported"), "{unsupported}");
+        let failed = ScheduledMacros::apply_all_outcome_warning(
+            &m,
+            &ApplyOutcome::Failed("crontab failed".into()),
+        )
+        .unwrap();
+        assert!(failed.contains("/tmp/gone.mcr"), "{failed}");
+        assert!(failed.contains("crontab failed"), "{failed}");
     }
 
     /// Garbage-store matrix: invalid time/date, zero/huge interval,

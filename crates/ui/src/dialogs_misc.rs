@@ -1108,6 +1108,20 @@ pub enum ScheduleError {
     InvalidInterval,
 }
 
+/// User-facing detail for a schedule validation failure — the one
+/// wording both OK-path rejections show (draft parse in the shell
+/// and the final `ScheduleSpec::validate` gate in
+/// `create_scheduled_task`), so neither can drift into a silent
+/// close that looks like success.
+pub fn schedule_error_detail(e: ScheduleError) -> String {
+    match e {
+        ScheduleError::MissingMacroFile => "no macro file selected".to_string(),
+        ScheduleError::InvalidFirstRun => "first run must be yyyy-MM-dd  HH:mm".to_string(),
+        ScheduleError::InvalidNumber(field) => format!("Invalid number in \"{field}\"."),
+        ScheduleError::InvalidInterval => "The interval must be at least 1 minute.".to_string(),
+    }
+}
+
 /// Form-facing draft: `first_run` stays text at the Rust boundary (the
 /// `.slint` `WinDateTimePicker` speaks y/m/d/h/m ints — Slint can't parse
 /// the CustomFormat string); convert with [`ScheduleDraft::to_spec`].
@@ -2259,6 +2273,30 @@ mod tests {
         assert_eq!(draft.to_spec().unwrap_err(), ScheduleError::InvalidFirstRun);
         let ok = ScheduleDraft::from_spec(&spec, "/tmp/x.mcr");
         assert_eq!(ok.to_spec().unwrap(), spec);
+    }
+
+    #[test]
+    fn schedule_error_detail_covers_every_validation_failure() {
+        // Both OK-path rejections (draft parse and the final
+        // validate gate in `create_scheduled_task`) show this
+        // wording; every variant must produce a non-empty,
+        // specific detail so a rejection never reads as success.
+        assert_eq!(
+            schedule_error_detail(ScheduleError::MissingMacroFile),
+            "no macro file selected"
+        );
+        assert_eq!(
+            schedule_error_detail(ScheduleError::InvalidFirstRun),
+            "first run must be yyyy-MM-dd  HH:mm"
+        );
+        assert_eq!(
+            schedule_error_detail(ScheduleError::InvalidNumber("Hours")),
+            "Invalid number in \"Hours\"."
+        );
+        assert_eq!(
+            schedule_error_detail(ScheduleError::InvalidInterval),
+            "The interval must be at least 1 minute."
+        );
     }
 
     #[test]
