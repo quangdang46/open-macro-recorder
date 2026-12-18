@@ -384,6 +384,18 @@ pub fn should_prompt_file_watch(
     !modal_dialog_blocks && !welcome_open && !transport_live
 }
 
+/// Whether the reload prompt's Enter/default button must be No.
+/// The prompt is unsolicited — it appears on an external change,
+/// possibly while the user is typing in the editor — so when a Yes
+/// would discard unsaved changes, a stray Enter must land on the
+/// safe answer. A clean document (or an untitled one, where Yes
+/// reloads nothing) keeps the usual Yes default. Prompts the user
+/// deliberately triggered (discard on Open/New, record overwrite)
+/// keep Yes: Enter there confirms the action they just asked for.
+pub fn reload_prompt_default_no(dirty: bool, has_current_file: bool) -> bool {
+    dirty && has_current_file
+}
+
 /// Body text for the reload Yes/No prompt. A Yes reloads the current
 /// file over the open document, so when that document holds unsaved
 /// changes the prompt must say they will be discarded — the plain
@@ -1523,6 +1535,18 @@ mod tests {
             reload_prompt_message(true, false),
             "The macro was changed by another program. Reload?"
         );
+    }
+
+    #[test]
+    fn reload_prompt_defaults_to_no_only_when_yes_discards_unsaved_changes() {
+        // Unsolicited prompt + dirty backed document: a stray Enter
+        // must not discard the unsaved edits.
+        assert!(reload_prompt_default_no(true, true));
+        // Clean: nothing to lose, Yes stays the default.
+        assert!(!reload_prompt_default_no(false, true));
+        // Untitled: Yes reloads nothing, Yes stays the default.
+        assert!(!reload_prompt_default_no(true, false));
+        assert!(!reload_prompt_default_no(false, false));
     }
 
     #[test]

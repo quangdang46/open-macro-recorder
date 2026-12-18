@@ -2171,11 +2171,20 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         let state = ctx.state.borrow();
                         (state.dirty(), state.file_path().is_some())
                     };
-                    let reload = dialog_shell::native_message_box(
+                    // Unsolicited prompt: when Yes would discard
+                    // unsaved changes, Enter defaults to No so a
+                    // keystroke meant for the editor cannot throw
+                    // the edits away (see `reload_prompt_default_no`).
+                    let reload = dialog_shell::native_message_box_with_default(
                         "Reload",
                         ui::file_watch::reload_prompt_message(dirty, has_current_file),
                         dialog_shell::NativeMessageIcon::None,
                         dialog_shell::NativeMessageButtons::YesNo,
+                        if ui::file_watch::reload_prompt_default_no(dirty, has_current_file) {
+                            dialog_shell::NativeMessageDefault::Second
+                        } else {
+                            dialog_shell::NativeMessageDefault::First
+                        },
                     ) == dialog_shell::NativeMessageResult::Yes;
                     if !reload {
                         if let Some(bytes) = &declined_bytes {

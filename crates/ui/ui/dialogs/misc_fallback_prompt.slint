@@ -59,6 +59,9 @@ export component FallbackPromptForm inherits DialogWindow {
     // (OK/Cancel + edit field).
     in property <int> mode: 0;
     in property <string> body-text: "";
+    // Enter/default button is No instead of Yes (unsolicited
+    // prompts where Yes would discard unsaved work).
+    in property <bool> default-no: false;
     in-out property <string> path-text: "";
 
     // Result codes mirror fallback_prompt::FallbackResult ordering:
@@ -79,8 +82,12 @@ export component FallbackPromptForm inherits DialogWindow {
         // Capture runs outermost-first: an open dropdown /
         // focused button owns Enter, not the AcceptButton.
         enter-commits: !btn-yes.has-focus && !btn-no.has-focus && !btn-cancel.has-focus;
-        // Enter = default button (Button1: OK / Yes / file OK).
-        ok => { root.answered(root.mode == 1 || root.mode == 2 ? 1 : 0); }
+        // Enter = default button (OK / Yes / file OK, or No when
+        // default-no moves it there in Yes/No mode).
+        ok => {
+            root.answered(root.mode == 1 && root.default-no ? 2
+                : root.mode == 1 || root.mode == 2 ? 1 : 0);
+        }
         cancel => {
             root.answered(root.mode == 0 ? 0 : root.mode == 1 ? 2 : 3);
         }
@@ -137,7 +144,7 @@ export component FallbackPromptForm inherits DialogWindow {
             width: 75px;
             height: 23px;
             text: root.mode == 1 || root.mode == 2 ? "Yes" : "OK";
-            default-button: true;
+            default-button: !root.default-no;
             clicked => {
                 root.answered(root.mode == 1 || root.mode == 2 ? 1 : 0);
             }
@@ -157,6 +164,7 @@ export component FallbackPromptForm inherits DialogWindow {
             width: 75px;
             height: 23px;
             text: root.mode == 3 ? "Cancel" : "No";
+            default-button: root.default-no && root.mode == 1;
             visible: root.mode != 0;
             clicked => { root.answered(root.mode == 3 ? 3 : 2); }
         }
