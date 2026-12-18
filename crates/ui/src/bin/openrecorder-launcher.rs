@@ -2022,6 +2022,8 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
     let needle = st.type_buf.clone();
     let entries = st.runtime.entries();
     // Start searching AFTER the focused/anchored row, wrap around.
+    // No anchor/selection stays `None`: the search then starts AT
+    // the first row instead of after it.
     let cur = st
         .anchor
         .and_then(|a| st.view_order.iter().position(|&e| e == a))
@@ -2029,8 +2031,7 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
             st.selection
                 .iter()
                 .find_map(|s| st.view_order.iter().position(|&e| e == *s))
-        })
-        .unwrap_or(0);
+        });
     // Ghost rows match on their snapshot's stale hotkey text —
     // incremental search reads the item text verbatim.
     let texts: Vec<String> = st
@@ -2056,17 +2057,26 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
 /// `cur` while it still matches — searching after it on every
 /// keystroke ping-pongs between same-prefix rows ("Ctrl + F9" /
 /// "Ctrl + F10") and never settles. A fresh or same-char-restarted
-/// buffer (one char) still cycles. Same rule as the command list.
-fn type_ahead_target(texts: &[String], needle: &str, cur: usize) -> Option<usize> {
+/// buffer (one char) still cycles. `cur: None` (nothing
+/// focused/selected) starts AT the first row — defaulting to row 0
+/// and searching after it skipped a matching first row until
+/// wrap-around. Same rule as the command list.
+fn type_ahead_target(texts: &[String], needle: &str, cur: Option<usize>) -> Option<usize> {
     let n = texts.len();
     if n == 0 {
         return None;
     }
-    if needle.chars().count() > 1 && cur < n && texts[cur].to_lowercase().starts_with(needle) {
-        return Some(cur);
+    let cur = cur.filter(|&c| c < n);
+    if needle.chars().count() > 1 {
+        if let Some(cur) = cur {
+            if texts[cur].to_lowercase().starts_with(needle) {
+                return Some(cur);
+            }
+        }
     }
-    (1..=n)
-        .map(|off| (cur + off) % n)
+    let start = cur.map(|c| c + 1).unwrap_or(0);
+    (0..n)
+        .map(|off| (start + off) % n)
         .find(|&row| texts[row].to_lowercase().starts_with(needle))
 }
 
@@ -3044,12 +3054,20 @@ mod tests {
             .collect();
         // "c" cycles to the next Ctrl row; extending to "ct"/"ctrl"
         // stays on it instead of ping-ponging to the other Ctrl row.
-        assert_eq!(type_ahead_target(&texts, "c", 0), Some(1));
-        assert_eq!(type_ahead_target(&texts, "ct", 1), Some(1));
-        assert_eq!(type_ahead_target(&texts, "ctrl", 1), Some(1));
+        assert_eq!(type_ahead_target(&texts, "c", Some(0)), Some(1));
+        assert_eq!(type_ahead_target(&texts, "ct", Some(1)), Some(1));
+        assert_eq!(type_ahead_target(&texts, "ctrl", Some(1)), Some(1));
+        // Nothing focused/selected: the search starts AT the first
+        // row — defaulting the anchor to row 0 and searching after
+        // it skipped a matching first row until wrap-around (the
+        // command list had the same bug). Extended prefixes with
+        // no anchor likewise land on the first match.
+        assert_eq!(type_ahead_target(&texts, "c", None), Some(0));
+        assert_eq!(type_ahead_target(&texts, "ct", None), Some(0));
+        assert_eq!(type_ahead_target(&texts, "s", None), Some(2));
         // No match / empty list.
-        assert_eq!(type_ahead_target(&texts, "zzz", 1), None);
-        assert_eq!(type_ahead_target(&[], "c", 0), None);
+        assert_eq!(type_ahead_target(&texts, "zzz", Some(1)), None);
+        assert_eq!(type_ahead_target(&[], "c", None), None);
     }
 
     fn entry(vk: i32, path: &str) -> HotkeyEntry {
