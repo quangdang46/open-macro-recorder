@@ -125,6 +125,8 @@ struct HelperRequest {
     title: String,
     text: String,
     initial_path: String,
+    /// Enter/default button is No instead of Yes (Yes/No mode only).
+    default_no: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -169,11 +171,12 @@ fn unescape(value: &str) -> String {
 
 fn encode_request(req: &HelperRequest) -> String {
     format!(
-        "mode={}\ntitle={}\ntext={}\ninitial={}\n",
+        "mode={}\ntitle={}\ntext={}\ninitial={}\ndefault_no={}\n",
         req.mode,
         escape(&req.title),
         escape(&req.text),
-        escape(&req.initial_path)
+        escape(&req.initial_path),
+        u8::from(req.default_no)
     )
 }
 
@@ -183,6 +186,7 @@ fn decode_request(input: &str) -> Option<HelperRequest> {
         title: String::new(),
         text: String::new(),
         initial_path: String::new(),
+        default_no: false,
     };
     for line in input.lines() {
         let (key, value) = line.split_once('=')?;
@@ -191,6 +195,13 @@ fn decode_request(input: &str) -> Option<HelperRequest> {
             "title" => req.title = unescape(value),
             "text" => req.text = unescape(value),
             "initial" => req.initial_path = unescape(value),
+            "default_no" => {
+                req.default_no = match value {
+                    "0" => false,
+                    "1" => true,
+                    _ => return None,
+                }
+            }
             _ => return None,
         }
     }
@@ -507,6 +518,7 @@ pub fn show_fallback_message(
     title: &str,
     text: &str,
     buttons: FallbackButtons,
+    default_no: bool,
 ) -> Option<FallbackResult> {
     let mode = match buttons {
         FallbackButtons::Ok => 0,
@@ -518,6 +530,7 @@ pub fn show_fallback_message(
         title: title.to_string(),
         text: text.to_string(),
         initial_path: String::new(),
+        default_no,
     };
     let out = run_helper(&req)?;
     let parsed = out
@@ -560,6 +573,7 @@ pub fn show_fallback_file(title: &str, hint: &str, initial_path: &str) -> Option
         title: title.to_string(),
         text: hint.to_string(),
         initial_path: initial_path.to_string(),
+        default_no: false,
     };
     let out = run_helper(&req)?;
     let mut lines = out.lines();
@@ -631,6 +645,7 @@ fn run_helper_prompt(req: &HelperRequest) -> i32 {
     form.set_mode(req.mode);
     form.set_body_text(req.text.clone().into());
     form.set_path_text(req.initial_path.clone().into());
+    form.set_default_no(req.default_no);
 
     let answer = std::rc::Rc::new(std::cell::Cell::new(None::<i32>));
     {
@@ -694,6 +709,7 @@ mod tests {
             title: "Confirmation\nwith newline".to_string(),
             text: "Are you sure? \\ Changes\r\nnot saved! = yes".to_string(),
             initial_path: "/tmp/some dir/macro.mcr".to_string(),
+            default_no: true,
         };
         assert_eq!(decode_request(&encode_request(&req)), Some(req));
     }
@@ -704,6 +720,10 @@ mod tests {
         assert_eq!(decode_request("mode=9\ntitle=x\n"), None);
         assert_eq!(decode_request("bogus=1\nmode=0\n"), None);
         assert_eq!(decode_request("mode=abc\n"), None);
+        assert_eq!(decode_request("mode=1\ndefault_no=yes\n"), None);
+        // A request without the field (older helper pairing) keeps
+        // the Yes default.
+        assert!(!decode_request("mode=1\n").unwrap().default_no);
     }
 
     #[test]
@@ -851,6 +871,7 @@ mod tests {
             title: "Confirm\nSave".to_string(),
             text: "secret macro text".to_string(),
             initial_path: "/secret/path".to_string(),
+            default_no: false,
         };
         let line = format_failure_log(123, &req, "spawn failed: no\nsuch file");
         // Single line, escaped, and the prompt body/path never log.

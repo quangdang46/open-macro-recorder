@@ -974,6 +974,11 @@ pub struct NativeMessageDialog {
     description: String,
     level: rfd::MessageLevel,
     buttons: rfd::MessageButtons,
+    /// Make the second button (No) the Enter/default button instead
+    /// of the first (Yes). Only the fallback prompt can honour this
+    /// off Windows — rfd exposes no default-button API, so its
+    /// macOS/zenity dialogs keep the first-button default.
+    default_second: bool,
 }
 
 impl NativeMessageDialog {
@@ -997,6 +1002,11 @@ impl NativeMessageDialog {
         self
     }
 
+    pub fn set_default_second(mut self, default_second: bool) -> Self {
+        self.default_second = default_second;
+        self
+    }
+
     pub fn show(self) -> rfd::MessageDialogResult {
         // Nested while another blocking dialog is up (shell tick
         // inside its modal loop): resolve as Cancel, the safe
@@ -1009,14 +1019,27 @@ impl NativeMessageDialog {
     /// [`NativeMessageDialog::show`] without the latch — only for
     /// callers that already hold it (see `native_message_box`).
     fn show_unlatched(self) -> rfd::MessageDialogResult {
-        if crate::fallback_prompt::message_fallback_needed() {
+        // A second-button default also routes to the fallback prompt
+        // on Linux even when zenity exists: rfd's zenity backend
+        // cannot move the default off Yes, and an unsolicited prompt
+        // whose Enter discards unsaved work is worse than the
+        // fallback's plainer chrome. A helper failure resolves as
+        // Cancel below — the safe answer for such a prompt.
+        if crate::fallback_prompt::message_fallback_needed()
+            || (self.default_second && cfg!(target_os = "linux"))
+        {
             use crate::fallback_prompt::{show_fallback_message, FallbackButtons, FallbackResult};
             let buttons = match self.buttons {
                 rfd::MessageButtons::YesNo => FallbackButtons::YesNo,
                 rfd::MessageButtons::YesNoCancel => FallbackButtons::YesNoCancel,
                 _ => FallbackButtons::Ok,
             };
-            return match show_fallback_message(&self.title, &self.description, buttons) {
+            return match show_fallback_message(
+                &self.title,
+                &self.description,
+                buttons,
+                self.default_second,
+            ) {
                 Some(FallbackResult::Ok) => rfd::MessageDialogResult::Ok,
                 Some(FallbackResult::Yes) => rfd::MessageDialogResult::Yes,
                 Some(FallbackResult::No) => rfd::MessageDialogResult::No,
@@ -1039,6 +1062,7 @@ pub fn message_dialog() -> NativeMessageDialog {
         description: String::new(),
         level: rfd::MessageLevel::Info,
         buttons: rfd::MessageButtons::Ok,
+        default_second: false,
     }
 }
 
@@ -1256,6 +1280,16 @@ pub enum NativeMessageButtons {
     YesNoCancel,
 }
 
+/// Which button Enter activates in [`native_message_box_with_default`].
+/// `First` (Yes/OK) is the long-standing default every prompt uses;
+/// `Second` (No) is for unsolicited prompts where an Enter meant for
+/// the editor must not discard unsaved work.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NativeMessageDefault {
+    First,
+    Second,
+}
+
 /// `DialogResult` subset [`native_message_box`] can return.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NativeMessageResult {
@@ -1265,14 +1299,18 @@ pub enum NativeMessageResult {
     Cancel,
 }
 
-/// Win32 `MB_*` style bits for `icon`/`buttons` (values from
-/// `WinUser.h`: `MB_YESNOCANCEL` 0x3, `MB_YESNO` 0x4,
+/// Win32 `MB_*` style bits for `icon`/`buttons`/`default` (values
+/// from `WinUser.h`: `MB_YESNOCANCEL` 0x3, `MB_YESNO` 0x4,
 /// `MB_ICONERROR` 0x10, `MB_ICONQUESTION` 0x20, `MB_ICONWARNING`
-/// 0x30, `MB_ICONINFORMATION` 0x40; `MB_OK`/`MB_DEFBUTTON1` are 0,
-/// matching the specified `MessageBoxDefaultButton.Button1` default).
-/// Pure so the mapping is unit-testable off Windows.
+/// 0x30, `MB_ICONINFORMATION` 0x40, `MB_DEFBUTTON2` 0x100;
+/// `MB_OK`/`MB_DEFBUTTON1` are 0). Pure so the mapping is
+/// unit-testable off Windows.
 #[cfg(any(windows, test))]
-fn windows_message_box_style(icon: NativeMessageIcon, buttons: NativeMessageButtons) -> u32 {
+fn windows_message_box_style(
+    icon: NativeMessageIcon,
+    buttons: NativeMessageButtons,
+    default: NativeMessageDefault,
+) -> u32 {
     let icon_bits = match icon {
         NativeMessageIcon::None => 0,
         NativeMessageIcon::Error => 0x10,
@@ -1285,7 +1323,11 @@ fn windows_message_box_style(icon: NativeMessageIcon, buttons: NativeMessageButt
         NativeMessageButtons::YesNoCancel => 0x3,
         NativeMessageButtons::YesNo => 0x4,
     };
-    icon_bits | button_bits
+    let default_bits = match default {
+        NativeMessageDefault::First => 0,
+        NativeMessageDefault::Second => 0x100,
+    };
+    icon_bits | button_bits | default_bits
 }
 
 /// Win32 `ID*` return of `MessageBoxW` -> [`NativeMessageResult`]
@@ -1341,11 +1383,26 @@ pub fn native_message_box(
     icon: NativeMessageIcon,
     buttons: NativeMessageButtons,
 ) -> NativeMessageResult {
+    native_message_box_with_default(title, text, icon, buttons, NativeMessageDefault::First)
+}
+
+/// [`native_message_box`] with an explicit Enter/default button.
+/// Exact on Windows (`MB_DEFBUTTON2`) and in the Linux fallback
+/// prompt; rfd has no default-button API, so the macOS dialog keeps
+/// its first-button (Yes) default — a documented residual for the
+/// one caller that asks for `Second`.
+pub fn native_message_box_with_default(
+    title: &str,
+    text: &str,
+    icon: NativeMessageIcon,
+    buttons: NativeMessageButtons,
+    default: NativeMessageDefault,
+) -> NativeMessageResult {
     // One blocking dialog at a time: a nested call (shell tick
     // inside this box's modal loop) resolves as Cancel — the safe
     // answer for the dirty-exit/discard/overwrite prompts — rather
     // than stacking over the pending decision.
-    with_blocking_dialog(|| native_message_box_unlatched(title, text, icon, buttons))
+    with_blocking_dialog(|| native_message_box_unlatched(title, text, icon, buttons, default))
         .unwrap_or(NativeMessageResult::Cancel)
 }
 
@@ -1354,6 +1411,7 @@ fn native_message_box_unlatched(
     text: &str,
     icon: NativeMessageIcon,
     buttons: NativeMessageButtons,
+    default: NativeMessageDefault,
 ) -> NativeMessageResult {
     #[cfg(windows)]
     {
@@ -1373,7 +1431,7 @@ fn native_message_box_unlatched(
                 owner,
                 text_w.as_ptr(),
                 caption_w.as_ptr(),
-                windows_message_box_style(icon, buttons),
+                windows_message_box_style(icon, buttons, default),
             )
         };
         native_message_result_from_id(id)
@@ -1399,6 +1457,7 @@ fn native_message_box_unlatched(
             .set_description(text)
             .set_level(level)
             .set_buttons(rfd_buttons)
+            .set_default_second(default == NativeMessageDefault::Second)
             .show_unlatched()
         {
             rfd::MessageDialogResult::Yes => NativeMessageResult::Yes,
@@ -1813,6 +1872,7 @@ fn confirm_save_overwrite(path: &Path) -> OverwriteAnswer {
                 path.display()
             ),
             FallbackButtons::YesNo,
+            false,
         ) {
             Some(FallbackResult::Yes) => OverwriteAnswer::Proceed,
             Some(_) => OverwriteAnswer::Repick,
@@ -5445,25 +5505,28 @@ pub fn confirm_app_close(ctx: &ShellCtx) -> bool {
 enum SaveForClose {
     /// Written (or nothing to write).
     Saved,
-    /// Untitled SaveAs picker cancelled — the specified Yes branch has
-    /// already been consumed, so the close still proceeds.
+    /// Untitled SaveAs picker cancelled — the user asked to save and
+    /// then backed out of choosing where, so the close is aborted
+    /// and the document stays open untouched.
     PickerCancelled,
     /// A write was attempted and failed (error already surfaced).
     Failed,
 }
 
 /// Whether the close may proceed after the Yes branch's `Save()`.
-/// A failed write keeps the app open: the user asked to save, the
-/// error was surfaced, and exiting anyway would lose the changes
-/// they just tried to keep (they can Save As elsewhere, or close
-/// again and pick No).
+/// Only a completed save may: a failed write keeps the app open
+/// (the error was surfaced; exiting would lose the changes the
+/// user just tried to keep), and so does a cancelled Save-As
+/// picker — Yes meant "save my changes", so backing out of the
+/// picker cannot silently become "discard them and exit". The
+/// user can close again and pick No to discard deliberately.
 fn close_may_proceed_after_yes(outcome: SaveForClose) -> bool {
-    outcome != SaveForClose::Failed
+    outcome == SaveForClose::Saved
 }
 
 /// `Save()` inside `FormClosing`: named file writes directly;
-/// Untitled + non-empty raises SaveAs (a cancelled picker still lets
-/// the close proceed — the specified Yes branch has already been consumed);
+/// Untitled + non-empty raises SaveAs (a cancelled picker aborts
+/// the close — see [`close_may_proceed_after_yes`]);
 /// Untitled + empty is a no-op.
 fn save_for_close(ctx: &ShellCtx) -> SaveForClose {
     let (named, empty) = {
@@ -5492,8 +5555,8 @@ fn save_for_close(ctx: &ShellCtx) -> SaveForClose {
         // Untitled `Save()` routes through `SaveAS` — the picked
         // path rewrites `Text`, dropping the license suffix.
         // A non-UTF-8 pick is reported and the picker re-shown; only
-        // an actual picker cancel reaches `PickerCancelled` (before,
-        // it silently aborted the close with no explanation).
+        // an actual picker cancel reaches `PickerCancelled`, which
+        // aborts the close with the document intact.
         match pick_utf8_path(pick_save_file, report_non_utf8_picked_path) {
             None => SaveForClose::PickerCancelled,
             Some(name) => {
@@ -6787,8 +6850,9 @@ mod tests {
     /// File-lifecycle audit: Yes -> Save() -> write fails (read-only /
     /// deleted directory / full disk) must NOT exit — the error dialog
     /// would otherwise be the last thing seen before the unsaved
-    /// changes are lost. A cancelled Untitled picker still closes
-    /// (the specified Yes branch is already consumed).
+    /// changes are lost. A cancelled Untitled Save-As picker must
+    /// not exit either: Yes meant "save", so cancelling the picker
+    /// aborts the close instead of discarding the document.
     /// Dirty-exit audit: the shell tick can fire inside a native
     /// prompt's modal loop (Windows/macOS) and drain a forwarded
     /// open/drop/reload that stacks a second prompt or swaps the
@@ -6829,7 +6893,7 @@ mod tests {
     #[test]
     fn close_after_yes_save_failure_stays_open() {
         assert!(close_may_proceed_after_yes(SaveForClose::Saved));
-        assert!(close_may_proceed_after_yes(SaveForClose::PickerCancelled));
+        assert!(!close_may_proceed_after_yes(SaveForClose::PickerCancelled));
         assert!(!close_may_proceed_after_yes(SaveForClose::Failed));
     }
 
@@ -7177,18 +7241,28 @@ mod tests {
     /// UI-10: the Win32 style bits must stay the exact `MB_*` values
     /// for every routed icon/button pair — Question (0x20) and the
     /// icon-less single-arg overload (0) are the two rfd cannot
-    /// express; `MB_DEFBUTTON1` is 0 so Yes stays the default.
+    /// express; `MB_DEFBUTTON1` is 0 so Yes stays the default unless
+    /// `Second` asks for `MB_DEFBUTTON2` (0x100, No).
     #[test]
     fn windows_message_box_style_bits() {
         use NativeMessageButtons::*;
+        use NativeMessageDefault::*;
         use NativeMessageIcon::*;
-        assert_eq!(windows_message_box_style(None, Ok), 0);
-        assert_eq!(windows_message_box_style(Question, YesNo), 0x24);
-        assert_eq!(windows_message_box_style(Question, YesNoCancel), 0x23);
-        assert_eq!(windows_message_box_style(Warning, YesNo), 0x34);
-        assert_eq!(windows_message_box_style(Information, Ok), 0x40);
-        assert_eq!(windows_message_box_style(Error, Ok), 0x10);
-        assert_eq!(windows_message_box_style(None, YesNo), 0x04);
+        assert_eq!(windows_message_box_style(None, Ok, First), 0);
+        assert_eq!(windows_message_box_style(Question, YesNo, First), 0x24);
+        assert_eq!(
+            windows_message_box_style(Question, YesNoCancel, First),
+            0x23
+        );
+        assert_eq!(windows_message_box_style(Warning, YesNo, First), 0x34);
+        assert_eq!(windows_message_box_style(Information, Ok, First), 0x40);
+        assert_eq!(windows_message_box_style(Error, Ok, First), 0x10);
+        assert_eq!(windows_message_box_style(None, YesNo, First), 0x04);
+        assert_eq!(windows_message_box_style(None, YesNo, Second), 0x104);
+        assert_eq!(
+            windows_message_box_style(Question, YesNoCancel, Second),
+            0x123
+        );
     }
 
     /// UI-10: `MessageBoxW` IDs map to the safe result — a failed
