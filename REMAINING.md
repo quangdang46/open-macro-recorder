@@ -6,6 +6,32 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head 74a9154: engine needle/copy/shutdown 11/0, ui
+  backend_warning 3/0 under Xvfb; slice-level engine decode 189/0
+  and aarch64-apple-darwin/x86_64-pc-windows-gnu cross-checks):
+  FIND IMAGE / IF IMAGE needle decode now polls stop (cache layer,
+  fallback boundaries, BMP/PNG row batches, metafile per-record and
+  composite per-draw) — an aborted decode is not cached as a
+  failure, a decode finishing after stop is cached but discarded,
+  and no capture or branch jump follows; COPY FILE streams in
+  256 KiB chunks polling stop (abort rolls back, destination kept,
+  not counted as copied) and SHUTDOWN/RESTART/LOG OFF/LOCK plus
+  DIAL-UP/VPN got entry stop checks and stoppable Linux/macOS waits
+  (helper detached, never killed; an action already issued to the
+  OS is not recalled); and backend warning dialogs (incl. the
+  Linux session diagnostic) defer until the window is first
+  presented, so a start-minimized-to-tray launcher no longer pops
+  a dialog before its window is ever seen — the warning stays
+  queued, shows once on first restore, playback prompts still
+  drain. Residuals: strict library image decode is one
+  uninterruptible call (result discarded after), a single
+  chunk read/write on a hung mount and the final sync/rename of a
+  copy do not poll, the nmcli already-active probe (<=10 s) checks
+  stop only before/after, Windows RasDialDlg is modal, warnings
+  arising after first presentation still dialog while minimized
+  (by design), and real-desktop tray/shutdown/VPN behaviour
+  remains DOC-20.
 - Two more audit slices merged 2026-12-19 (targeted tests green on
   the merged head 1bb63f8: engine lib stop/session 59/0+2 ignored,
   capture integration 7/0, linux warning 5/0): screen capture
