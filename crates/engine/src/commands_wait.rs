@@ -162,9 +162,27 @@ impl MacroCommand for RepeatCommand {
             // yields 1, not 0.
             self.repeat_count = ctx.playback.prompt_int(&self.prompt_text, 1) as i64;
         } else if self.clipboard_number_repeats {
-            if let Some(text) = ctx.host.clipboard_get_text() {
-                if let Some(v) = parse_integer(&text) {
-                    self.repeat_count = v;
+            let parsed = ctx
+                .host
+                .clipboard_get_text()
+                .and_then(|text| parse_integer(&text));
+            match parsed {
+                Some(v) => self.repeat_count = v,
+                None => {
+                    // Keeping the previous count is the specified
+                    // fallback, but silent it loops 0 (or a stale)
+                    // times with no clue: surface it once, naming
+                    // the count actually used and without carrying
+                    // the clipboard contents.
+                    ctx.host.queue_backend_warning(
+                        "repeat-clipboard-count-not-integer",
+                        format!(
+                            "REPEAT count from clipboard skipped: the clipboard \
+                             does not contain an integer, so the previous count \
+                             ({}) was used",
+                            self.repeat_count
+                        ),
+                    );
                 }
             }
         } else if self.random_number_repeats {
@@ -1353,6 +1371,41 @@ mod tests {
         cmd2.repeat_count = 4;
         cmd2.process(&mut f2.ctx());
         assert_eq!(f2.repeaters[0].repeat_count, 4);
+    }
+
+    #[test]
+    fn repeat_clipboard_count_garbage_surfaces_warning() {
+        // The keep-previous-count fallback above is deliberate, but
+        // silent: a macro whose clipboard count source broke loops
+        // 0 (or a stale) times with no clue. Surface it once via
+        // the warning queue, naming the count actually used and
+        // without carrying the clipboard contents.
+        let mut f = Fixture::new();
+        *f.host.clipboard.lock().unwrap() = Some("not-a-count".to_string());
+        let mut cmd = RepeatCommand::new();
+        cmd.set_clipboard_number_repeats(true);
+        cmd.repeat_count = 4;
+        cmd.process(&mut f.ctx());
+        assert_eq!(f.repeaters[0].repeat_count, 4);
+        let warnings = f.host.backend_warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert_eq!(warnings[0].0, "repeat-clipboard-count-not-integer");
+        assert!(warnings[0].1.contains("REPEAT"), "warnings: {warnings:?}");
+        assert!(warnings[0].1.contains('4'), "warnings: {warnings:?}");
+        assert!(
+            !warnings[0].1.contains("not-a-count"),
+            "warning must not carry clipboard contents: {warnings:?}"
+        );
+        drop(warnings);
+
+        // A parseable count stays quiet.
+        let mut f2 = Fixture::new();
+        *f2.host.clipboard.lock().unwrap() = Some("7".to_string());
+        let mut cmd2 = RepeatCommand::new();
+        cmd2.set_clipboard_number_repeats(true);
+        cmd2.process(&mut f2.ctx());
+        assert_eq!(f2.repeaters[0].repeat_count, 7);
+        assert!(f2.host.backend_warnings.lock().unwrap().is_empty());
     }
 
     #[test]

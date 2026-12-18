@@ -435,7 +435,8 @@ pub fn empty_clipboard(host: &dyn PlatformHost) {
 
 /// Port of `IncrementClpbrdCommand.ProcessCommand`: parse the clipboard text
 /// as an integer; on success write back `text + value` through
-/// `set_clipboard_value` (with the same write-retry), on failure do nothing.
+/// `set_clipboard_value` (with the same write-retry), on failure write
+/// nothing and queue a one-time warning so the skip is not silent.
 /// Returns whether the clipboard was updated.
 ///
 /// The C# uses `int.TryParse` + unchecked `int` addition, so the parse is
@@ -452,17 +453,39 @@ pub(crate) fn increment_clipboard_stoppable(
     host: &dyn PlatformHost,
     playback: Option<&dyn PlaybackHost>,
 ) -> bool {
-    let Some(text) = host.clipboard_get_text() else {
+    if playback.is_some_and(|p| p.is_stopped()) {
         return false;
-    };
-    let Some(result) = parse_integer(&text) else {
+    }
+    let parsed = host
+        .clipboard_get_text()
+        .and_then(|text| parse_integer(&text));
+    let Some(result) = parsed else {
+        // The no-op itself is the specified behaviour (nothing is
+        // written), but silent it reads as a hang in a counter
+        // loop: surface it once, without the clipboard contents.
+        host.queue_backend_warning(
+            "increment-clipboard-not-integer",
+            "INCREMENT CLIPBOARD skipped: the clipboard does not contain \
+             an integer, so the counter was left unchanged"
+                .to_string(),
+        );
         return false;
     };
     let result = (result as i32).wrapping_add(value);
     // A contended clipboard (gate give-up) or a write that never
     // lands leaves the old text in place — report that instead of
-    // claiming an update that did not happen.
-    set_clipboard_value_stoppable(&result.to_string(), host, playback)
+    // claiming an update that did not happen, and surface it the
+    // same way (unless the user stopped playback mid-write).
+    let written = set_clipboard_value_stoppable(&result.to_string(), host, playback);
+    if !written && !playback.is_some_and(|p| p.is_stopped()) {
+        host.queue_backend_warning(
+            "increment-clipboard-write-failed",
+            "INCREMENT CLIPBOARD could not update the clipboard, so the \
+             counter was left unchanged"
+                .to_string(),
+        );
+    }
+    written
 }
 
 /// Port of `ClipboardHelper.GetText` for the IF/INCREMENT commands.
@@ -571,6 +594,9 @@ mod tests {
         /// When set, injecting 'V' KeyDown panics — a backend fault
         /// mid-chord.
         panic_on_v_down: AtomicBool,
+        /// `(key, message)` pairs queued via `queue_backend_warning`
+        /// (recorded verbatim; dedup is the real hosts' job).
+        warnings: Mutex<Vec<(String, String)>>,
     }
 
     impl MockHost {
@@ -585,6 +611,7 @@ mod tests {
                 reads: AtomicU64::new(0),
                 stop_on_modifier_down: Mutex::new(None),
                 panic_on_v_down: AtomicBool::new(false),
+                warnings: Mutex::new(Vec::new()),
             }
         }
         fn with_text(self, text: &str) -> Self {
@@ -620,6 +647,9 @@ mod tests {
                 .filter(|e| e.starts_with("set_text("))
                 .count()
         }
+        fn warnings(&self) -> Vec<(String, String)> {
+            self.warnings.lock().unwrap().clone()
+        }
     }
 
     impl PlatformHost for MockHost {
@@ -649,6 +679,9 @@ mod tests {
         }
         fn clipboard_wait_for_free(&self) -> bool {
             self.gate_free.load(Ordering::Relaxed)
+        }
+        fn queue_backend_warning(&self, key: &str, msg: String) {
+            self.warnings.lock().unwrap().push((key.to_string(), msg));
         }
         fn clipboard_clear(&self) {
             self.log.lock().unwrap().push("clear".to_string());
@@ -1394,6 +1427,51 @@ mod tests {
         let host = MockHost::new(false);
         assert!(set_clipboard_value("42", &host));
         assert_eq!(host.text.lock().unwrap().clone(), "42");
+    }
+
+    #[test]
+    fn increment_clipboard_surfaces_silent_no_op() {
+        // A non-integer (or empty) clipboard makes INCREMENT
+        // CLIPBOARD a no-op; in a counter loop that reads as a hang
+        // with no clue why. The branch semantics stay (nothing is
+        // written), but the skip must surface once via the warning
+        // queue — without leaking the clipboard contents into it.
+        for bad in ["abc", "", "12.5"] {
+            let host = MockHost::new(false).with_text(bad);
+            assert!(!increment_clipboard(1, &host), "input {bad:?}");
+            let warnings = host.warnings();
+            assert_eq!(warnings.len(), 1, "input {bad:?}: {warnings:?}");
+            assert_eq!(warnings[0].0, "increment-clipboard-not-integer");
+            assert!(
+                warnings[0].1.contains("INCREMENT CLIPBOARD"),
+                "input {bad:?}: {warnings:?}"
+            );
+            if !bad.is_empty() {
+                assert!(
+                    !warnings[0].1.contains(bad),
+                    "warning must not carry clipboard contents: {warnings:?}"
+                );
+            }
+        }
+
+        // A parseable clipboard whose write never lands is the same
+        // silent stall from the user's seat — surface it too.
+        let host = MockHost::new(false).with_text("41").contended();
+        assert!(!increment_clipboard(1, &host));
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].0, "increment-clipboard-write-failed");
+
+        // Success stays quiet, and so does an already-stopped
+        // playback (the user aborted; a warning would be noise).
+        let host = MockHost::new(false).with_text("41");
+        assert!(increment_clipboard(1, &host));
+        assert!(host.warnings().is_empty(), "{:?}", host.warnings());
+
+        let host = MockHost::new(false).with_text("abc");
+        let playback = MockPlayback::stopped();
+        assert!(!increment_clipboard_stoppable(1, &host, Some(&playback)));
+        assert!(host.warnings().is_empty(), "{:?}", host.warnings());
     }
 
     #[test]
