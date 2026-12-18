@@ -1132,11 +1132,9 @@ fn constructed_commands_run() {
     );
 }
 
-/// EXIT LOOP outside any REPEAT, with a later ENDOREPEAT: `RepeatersStack.
-/// Pop()` throws InvalidOperationException -> engine catch -> ShowMessage and
-/// the jump is lost (playback continues linearly). Regression test for the
-/// verify-playback audit D2 — Rust previously popped silently and still
-/// jumped to the ENDOREPEAT.
+/// EXIT LOOP outside any REPEAT, with a later ENDOREPEAT: popping the
+/// empty repeater stack is an error — reported via show_message, the
+/// jump is lost and playback continues linearly (no panic).
 #[test]
 fn exit_loop_empty_stack_reports_error_and_continues() {
     let f = fixture(
