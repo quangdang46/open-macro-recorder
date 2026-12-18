@@ -3756,6 +3756,101 @@ mod tests {
 
     // -- LABEL / MESSAGE BOX -----------------------------------------------
 
+    /// Tabbing away from a text field while its context menu is open
+    /// must close the menu, like the combo dropdown and the calendar
+    /// popup close when focus leaves their field. The menu owns the
+    /// keyboard while open, so without the close Tab moves focus to
+    /// another control under a still-open, still-clickable menu:
+    /// Escape then cancels the whole dialog instead of dismissing
+    /// the menu, and arrows/Enter/typing act on the newly focused
+    /// control while the menu hangs over it.
+    #[test]
+    fn text_field_context_menu_closes_on_tab_away() {
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = EditLabelForm::new().unwrap();
+        let ok = std::rc::Rc::new(std::cell::Cell::new(0));
+        let cancel = std::rc::Rc::new(std::cell::Cell::new(0));
+        {
+            let ok = ok.clone();
+            form.on_ok_pressed(move || ok.set(ok.get() + 1));
+            let cancel = cancel.clone();
+            form.on_cancel_pressed(move || cancel.set(cancel.get() + 1));
+        }
+        form.set_label_name("hello".into());
+        form.show().unwrap();
+        pump();
+        form.invoke_focus_primary();
+        pump();
+        let key = |form: &EditLabelForm, text: slint::SharedString| {
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+            pump();
+        };
+        let click = |form: &EditLabelForm, x: f32, y: f32, button: PointerEventButton| {
+            let pos = slint::LogicalPosition::new(x, y);
+            form.window().dispatch_event(WindowEvent::PointerPressed {
+                position: pos,
+                button,
+            });
+            form.window().dispatch_event(WindowEvent::PointerReleased {
+                position: pos,
+                button,
+            });
+            pump();
+        };
+        // The label field sits at client (156,147); +32px caption.
+        // Right-press inside it opens the context menu at the
+        // pointer, so the menu's top-left is (170,189) and its
+        // "Cut" row centre is (255,229) — empty dialog background
+        // underneath.
+        // Positive control: the menu really opens and owns the
+        // keyboard — its Cut mnemonic cuts the selected text
+        // (typing "t" into the field would replace the selection
+        // with "t" instead of emptying it).
+        click(&form, 170.0, 189.0, PointerEventButton::Right);
+        key(&form, "t".into());
+        assert_eq!(
+            form.get_label_name().as_str(),
+            "",
+            "context menu Cut mnemonic must cut the selection"
+        );
+        // Restore the text and reopen the menu, then Tab away: the
+        // menu must close. Clicking where its "Cut" row was must
+        // not activate it (the selection is still the whole text,
+        // so a hung-open menu would cut it to empty).
+        form.set_label_name("hello".into());
+        form.invoke_focus_primary();
+        pump();
+        click(&form, 170.0, 189.0, PointerEventButton::Right);
+        key(&form, Key::Tab.into());
+        click(&form, 255.0, 229.0, PointerEventButton::Left);
+        assert_eq!(
+            form.get_label_name().as_str(),
+            "hello",
+            "Tab away must close the text context menu"
+        );
+        assert_eq!(ok.get(), 0, "the probe must not commit the dialog");
+        // With the menu closed, Escape reaches the dialog scope
+        // again and cancels.
+        key(&form, Key::Escape.into());
+        assert_eq!(
+            cancel.get(),
+            1,
+            "Escape must cancel after tabbing out of the open menu"
+        );
+        form.hide().unwrap();
+    }
+
     #[test]
     fn label_and_message_box_trim_and_reject_blank() {
         let label = shared(LabelCommand {

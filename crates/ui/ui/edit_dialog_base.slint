@@ -437,7 +437,27 @@ export component TextEditContextMenu inherits Rectangle {
             width: 100%;
             height: 100%;
             init => { self.focus(); }
+            // The menu closes when focus leaves it, like the combo
+            // dropdown and the calendar popup close when focus
+            // leaves their field. The menu owns the keyboard while
+            // open, so without this it hung open, still clickable,
+            // while Escape cancelled the whole dialog instead of
+            // dismissing the menu and arrows/Enter/typing acted on
+            // whatever control held focus underneath it.
+            changed has-focus => {
+                if (!self.has-focus) {
+                    popup.close();
+                }
+            }
             key-pressed(event) => {
+                // Tab / Shift+Tab dismiss the menu like Escape:
+                // traversal alone moved focus on without closing
+                // the popup, leaving it open over the next control.
+                if (event.text == Key.Tab
+                    || event.text == Key.Backtab) {
+                    popup.close();
+                    return accept;
+                }
                 if (event.text == Key.Escape) {
                     popup.close();
                     return accept;
