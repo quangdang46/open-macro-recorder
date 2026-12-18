@@ -226,6 +226,18 @@ impl MacroCommand for DeleteFileCommand {
         // command had succeeded.
         match std::fs::symlink_metadata(path) {
             Ok(md) => {
+                // A read-only regular file must error, not vanish:
+                // `File.Delete` throws on one (see the struct doc),
+                // and COPY FILE's writer likewise refuses a read-only
+                // destination, but Unix `remove_file` only needs a
+                // writable parent directory and happily unlinked the
+                // protected file while reporting success. Judge the
+                // entry itself: a symlink TO a read-only file is not
+                // a regular file here, so removing the link (which
+                // leaves the target untouched) still proceeds.
+                if md.is_file() && md.permissions().readonly() {
+                    panic!("{} is read-only", path.display());
+                }
                 if !md.is_dir() {
                     if let Err(e) = std::fs::remove_file(path) {
                         // A directory symlink on Windows needs the
@@ -2041,6 +2053,69 @@ mod tests {
             );
         }
         assert!(!dst.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DELETE FILE on a read-only regular file must error and keep
+    /// the file: `File.Delete` throws on one and COPY FILE's writer
+    /// refuses a read-only destination, but Unix `remove_file`
+    /// only needs a writable parent, so the protected file was
+    /// silently unlinked and playback continued as if the delete
+    /// had been allowed. A symlink to a read-only file is only a
+    /// link removal and must still proceed.
+    #[test]
+    fn delete_file_readonly_errors_and_keeps_file() {
+        let dir = std::env::temp_dir().join(format!("misc-del-readonly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let protected = dir.join("protected.txt");
+        std::fs::write(&protected, b"keep").unwrap();
+        let mut perms = std::fs::metadata(&protected).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&protected, perms).unwrap();
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(
+                &mut DeleteFileCommand {
+                    filename: protected.to_string_lossy().into_owned(),
+                },
+                &host,
+                &mut pb,
+            );
+        }));
+        assert!(
+            result.is_err(),
+            "DELETE FILE on a read-only file must error"
+        );
+        assert_eq!(
+            std::fs::read(&protected).unwrap(),
+            b"keep",
+            "the read-only file must survive"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&protected, &link).unwrap();
+            run(
+                &mut DeleteFileCommand {
+                    filename: link.to_string_lossy().into_owned(),
+                },
+                &host,
+                &mut pb,
+            );
+            assert!(
+                std::fs::symlink_metadata(&link).is_err(),
+                "removing a symlink to a read-only file must proceed"
+            );
+            assert_eq!(std::fs::read(&protected).unwrap(), b"keep");
+        }
+
+        let mut perms = std::fs::metadata(&protected).unwrap().permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&protected, perms).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
