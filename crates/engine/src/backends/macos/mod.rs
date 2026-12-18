@@ -139,10 +139,12 @@ extern "C" {
 }
 
 impl KeepAwakeState {
-    fn acquire(&mut self) {
+    /// Acquire on the 0->1 transition. Returns `true` when the
+    /// power assertion is actually held.
+    fn acquire(&mut self) -> bool {
         self.count += 1;
         if self.count > 1 {
-            return;
+            return self.assertion.is_some();
         }
         use core_foundation::base::TCFType;
         use core_foundation::string::CFString;
@@ -162,22 +164,26 @@ impl KeepAwakeState {
         if rc == 0 {
             self.assertion = Some(id);
         }
+        self.assertion.is_some()
     }
 
-    fn release(&mut self) {
+    /// Release on the 1->0 transition; extra releases are no-ops.
+    /// Returns `false` only when releasing a held assertion
+    /// failed (it then leaks until process exit).
+    fn release(&mut self) -> bool {
         if self.count == 0 {
-            return;
+            return true;
         }
         self.count -= 1;
         if self.count == 0 {
             if let Some(id) = self.assertion.take() {
                 // SAFETY: id came from a successful create above and
                 // is released exactly once (taken).
-                unsafe {
-                    IOPMAssertionRelease(id);
-                }
+                let rc = unsafe { IOPMAssertionRelease(id) };
+                return rc == 0;
             }
         }
+        true
     }
 }
 
@@ -435,17 +441,58 @@ impl PlatformHost for MacosHost {
 
     fn send_mouse_button(&self, code: MouseEventCodes, delta: i32) {
         self.stamp_injected();
+        // A CGEvent mouse event must carry a point, and there is
+        // no "at the current cursor" form to post without one.
+        // When the cursor query fails there is no safe point to
+        // post at: the old (0, 0) fallback anchored the
+        // click-state tracker at the screen corner (a phantom
+        // held button turning later moves into drags) while the
+        // event itself was silently dropped by a second failed
+        // query inside the poster. Skip the event and queue a
+        // one-time warning instead —
+        // the same degradation the relative-move arm chose. A
+        // skipped release leaves the tracker held, matching the
+        // still-held button in the target app; the stop cleanup
+        // retries the release.
+        let Some((x, y)) = input::cursor_pos() else {
+            self.queue_backend_warning(
+                "macos-mouse-cursor-unknown",
+                "Mouse button event skipped: the cursor position \
+                 could not be queried, so the event has no point \
+                 to post at"
+                    .to_string(),
+            );
+            return;
+        };
         // Track the transition before posting so the event carries
         // its click state (double/triple-click chaining) and later
         // moves know a button is held. Position is the current
         // cursor — the engine positions before every button event.
-        let (x, y) = input::cursor_pos().unwrap_or((0, 0));
-        let click_state = self
-            .mouse_tracker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .note_button(code, x, y, tick_ms());
-        input::post_mouse_button(code, delta, click_state);
+        // Snapshot first: if posting fails, roll the tracker back
+        // so a press that never landed does not turn later moves
+        // into drags or anchor multi-click chaining.
+        let (saved, noted, click_state) = {
+            let mut tracker = self.mouse_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let saved = *tracker;
+            let click_state = tracker.note_button(code, x, y, tick_ms());
+            (saved, *tracker, click_state)
+        };
+        if !input::post_mouse_button(code, delta, click_state, (x, y)) {
+            let mut tracker = self.mouse_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            // Restore only if nothing else noted a transition in
+            // between (injection is single-threaded in practice,
+            // but a concurrent note must not be clobbered).
+            if *tracker == noted {
+                *tracker = saved;
+            }
+            drop(tracker);
+            self.queue_backend_warning(
+                "macos-mouse-post-failed",
+                "Mouse button event could not be posted (event \
+                 creation failed); the click was skipped"
+                    .to_string(),
+            );
+        }
     }
 
     /// `MouseButtonsSwapped = false` on macOS.
@@ -914,8 +961,8 @@ impl PlatformHost for MacosHost {
         // `PostMessage(WM_CLOSE)` reaches iconic windows on Windows; a
         // Dock-minimized window is not key, so the app's Cmd+W would
         // miss it — restore it first (W4-M3).
-        deminiaturize_window(&w);
-        activate_app(&w.owner);
+        self.deminiaturize_window(&w);
+        self.activate_app(&w.owner);
         // Activating the app alone surfaces its key window, which is
         // not necessarily the matched one: with several windows open,
         // Cmd+W would close whichever document was key instead of
@@ -924,11 +971,14 @@ impl PlatformHost for MacosHost {
         // raise fails (AX title differs from the window-list name),
         // Cmd+W still runs, preserving the previous behaviour for
         // the already-key case.
-        raise_window(&w);
-        apple_script(&format!(
+        self.raise_window(&w);
+        self.apple_script(
+            &format!(
             "tell application \"System Events\" to tell (first process whose name is {}) to keystroke \"w\" using command down",
-            quote(&w.owner)
-        ));
+                quote(&w.owner)
+            ),
+            "close window",
+        );
     }
 
     fn switch_to_window_by_title(&self, title: &str, treat_as_regex: bool) {
@@ -939,13 +989,13 @@ impl PlatformHost for MacosHost {
                 // target `IsIconic` — a Dock-minimized window must be
                 // deminiaturized before app activation can surface it
                 // (W4-M3). Maximize is left alone, like the specified behaviour.
-                deminiaturize_window(&w);
-                activate_app(&w.owner);
+                self.deminiaturize_window(&w);
+                self.activate_app(&w.owner);
                 // App activation alone surfaces the app's key window,
                 // not necessarily the matched one — raise the titled
                 // window so SWITCH lands on it when the app has
                 // several windows open.
-                raise_window(&w);
+                self.raise_window(&w);
             }
         }
     }
@@ -974,19 +1024,25 @@ impl PlatformHost for MacosHost {
         if w.owner.is_empty() || w.name.is_empty() {
             return;
         }
-        activate_app(&w.owner);
-        apple_script(&window_state_script(&w.owner, &w.name, state));
+        self.activate_app(&w.owner);
+        self.apple_script(
+            &window_state_script(&w.owner, &w.name, state),
+            "move window",
+        );
         let Some(r) = rect else { return };
-        apple_script(&format!(
-            "tell application \"System Events\" to tell (first process whose name is {}) \
-             to tell window {} to set {{position, size}} to {{{{{}, {}}}, {{{}, {}}}}}",
-            quote(&w.owner),
-            quote(&w.name),
-            r.left,
-            r.top,
-            r.width(),
-            r.height(),
-        ));
+        self.apple_script(
+            &format!(
+                "tell application \"System Events\" to tell (first process whose name is {}) \
+                 to tell window {} to set {{position, size}} to {{{{{}, {}}}, {{{}, {}}}}}",
+                quote(&w.owner),
+                quote(&w.name),
+                r.left,
+                r.top,
+                r.width(),
+                r.height(),
+            ),
+            "move window",
+        );
     }
 
     /// `WinApi.GetHWndByCaption` + `GetWindowState` + `GetWndPosition`
@@ -1291,11 +1347,31 @@ impl PlatformHost for MacosHost {
     }
 
     fn set_keep_awake(&self, awake: bool) {
-        let mut state = self.keep_awake.lock().unwrap_or_else(|e| e.into_inner());
-        if awake {
-            state.acquire();
-        } else {
-            state.release();
+        // Mirror the Linux arm: a failed assertion must not pass
+        // silently while a long macro runs unprotected against
+        // display sleep / the lock screen. One-time warning via
+        // the backend-warning queue (GUI + stderr).
+        let failure = {
+            let mut state = self.keep_awake.lock().unwrap_or_else(|e| e.into_inner());
+            if awake && !state.acquire() {
+                Some((
+                    "keep-awake",
+                    "could not prevent display sleep/screensaver \
+                     (power assertion failed); a long macro may be \
+                     interrupted by sleep or screen lock",
+                ))
+            } else if !awake && !state.release() {
+                Some((
+                    "keep-awake-release",
+                    "could not release the display-sleep assertion; \
+                     the display may stay awake until the app exits",
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((key, msg)) = failure {
+            self.queue_backend_warning(key, msg.to_string());
         }
     }
 
@@ -1424,75 +1500,110 @@ fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Bounded spawn+wait — the specified `AppleScript` helper does
-/// `p?.WaitForExit(3000)`, so the caller blocks until the script exits
-/// or the 3 s deadline kills it. The wait is load-bearing, not just
-/// hygiene: `activate_app` must COMPLETE before a dependent
-/// keystroke/position script spawns or the action can fire before the
-/// app is frontmost (wrong-window close, flaky MOVE WINDOW). A wedged
-/// `osascript` stalls the caller at most 3 s — same as the specified behaviour.
-fn apple_script(script: &str) {
+/// Run one `osascript -e` script with a bounded spawn+wait and
+/// return its failure message, if any. The specified `AppleScript`
+/// helper does `p?.WaitForExit(3000)`, so the caller blocks until
+/// the script exits or the 3 s deadline kills it. The wait is
+/// load-bearing, not just hygiene: `activate_app` must COMPLETE
+/// before a dependent keystroke/position script spawns or the
+/// action can fire before the app is frontmost (wrong-window
+/// close, flaky MOVE WINDOW). A wedged `osascript` stalls the
+/// caller at most 3 s — same as the specified behaviour. Stdout
+/// is piped (and discarded) so a script result cannot leak onto
+/// the app's stdout; stderr is piped for the failure detail.
+fn run_apple_script(script: &str, what: &str) -> Option<String> {
     let mut cmd = Command::new("/usr/bin/osascript");
     cmd.arg("-e").arg(script);
-    let _ = output_with_timeout(cmd, Duration::from_secs(3));
-}
-
-/// Like [`apple_script`] but reports failure — for the shutdown
-/// command, where a refused Apple Event (automation permission
-/// denied, an app vetoing logout) must not pass as success.
-fn apple_script_checked(script: &str, what: &str) {
-    let mut cmd = Command::new("/usr/bin/osascript");
-    cmd.arg("-e").arg(script);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
     match output_with_timeout(cmd, Duration::from_secs(3)) {
-        Some(out) if out.status.success() => {}
-        Some(out) => {
-            crate::err_line!(
-                "openrecorder: warning: {what} failed: osascript exited with {}",
-                out.status
-            )
-        }
-        None => crate::err_line!("openrecorder: warning: {what} failed: osascript did not finish"),
+        Some(out) => crate::backends::macos_pure::apple_script_failure_message(
+            what,
+            Some((out.status.success(), &out.status.to_string())),
+            &out.stderr,
+        ),
+        None => crate::backends::macos_pure::apple_script_failure_message(what, None, &[]),
     }
 }
 
-fn activate_app(owner: &str) {
-    apple_script(&format!(
-        "tell application \"System Events\" to set frontmost of (first process whose name is {}) to true",
-        quote(owner)
-    ));
+/// Like [`run_apple_script`] but reports failure on stderr — for
+/// the shutdown command, where a refused Apple Event (automation
+/// permission denied, an app vetoing logout) must not pass as
+/// success.
+fn apple_script_checked(script: &str, what: &str) {
+    if let Some(msg) = run_apple_script(script, what) {
+        crate::err_line!("openrecorder: warning: {msg}");
+    }
 }
 
-/// Best-effort `AXMinimized = false` for `w` — the macOS analogue of
-/// Win32 `SW_RESTORE`/`IsIconic` handling (W4-M3). Used by CLOSE
-/// WINDOW (`PostMessage(WM_CLOSE)` reaches iconic windows on Windows;
-/// a Dock-minimized window isn't key so the app's Cmd+W would miss it)
-/// and SWITCH TO WINDOW (`SwitchToWindow` restores iconic targets
-/// before foregrounding). `try`-guarded: windows without the attribute
-/// must not abort the script, and failures are ignored like every
-/// other best-effort AppleScript here.
-fn deminiaturize_window(w: &window_list::WindowEntry) {
-    apple_script(&format!(
-        "tell application \"System Events\" to tell (first process whose name is {}) \
-         to tell window {}\n\
-         try\n\
-         set value of attribute \"AXMinimized\" to false\n\
-         end try\n\
-         end tell",
-        quote(&w.owner),
-        quote(&w.name),
-    ));
-}
+impl MacosHost {
+    /// Window-operation script (close/switch/move and their
+    /// activate/raise/restore legs). Failures used to be discarded
+    /// entirely, so a denied Automation permission or a vanished
+    /// process made CLOSE/SWITCH/MOVE WINDOW silently do nothing
+    /// while playback carried on. Queue a one-time backend
+    /// warning (GUI + stderr) instead; every leg shares one dedup
+    /// key so a single permission denial warns once, not once per
+    /// leg. The `try`-guarded legs still exit 0 when an attribute
+    /// is merely unsupported, so this fires only on real failures.
+    fn apple_script(&self, script: &str, what: &str) {
+        if let Some(msg) = run_apple_script(script, what) {
+            self.queue_backend_warning(
+                "macos-window-ops",
+                format!(
+                    "{msg} — window commands need Automation \
+                     permission for System Events (System Settings \
+                     > Privacy & Security > Automation)"
+                ),
+            );
+        }
+    }
 
-/// Best-effort `AXRaise` of the matched window — makes it the key
-/// window of its app. `activate_app` alone only brings the app
-/// forward with whichever window was already key, so CLOSE
-/// WINDOW's Cmd+W could close a different document than the
-/// titled target and SWITCH TO WINDOW could land on the wrong
-/// window of a multi-window app. `try`-guarded: a window without
-/// the action (or whose AX title differs from the window-list
-/// name) must not abort anything.
-fn raise_window(w: &window_list::WindowEntry) {
-    apple_script(&raise_window_script(&w.owner, &w.name));
+    fn activate_app(&self, owner: &str) {
+        self.apple_script(
+            &format!(
+                "tell application \"System Events\" to set frontmost of (first process whose name is {}) to true",
+                quote(owner)
+            ),
+            "activate window owner",
+        );
+    }
+
+    /// Best-effort `AXMinimized = false` for `w` — the macOS analogue of
+    /// Win32 `SW_RESTORE`/`IsIconic` handling (W4-M3). Used by CLOSE
+    /// WINDOW (`PostMessage(WM_CLOSE)` reaches iconic windows on Windows;
+    /// a Dock-minimized window isn't key so the app's Cmd+W would miss it)
+    /// and SWITCH TO WINDOW (`SwitchToWindow` restores iconic targets
+    /// before foregrounding). `try`-guarded: windows without the attribute
+    /// must not abort the script.
+    fn deminiaturize_window(&self, w: &window_list::WindowEntry) {
+        self.apple_script(
+            &format!(
+                "tell application \"System Events\" to tell (first process whose name is {}) \
+                 to tell window {}\n\
+                 try\n\
+                 set value of attribute \"AXMinimized\" to false\n\
+                 end try\n\
+                 end tell",
+                quote(&w.owner),
+                quote(&w.name),
+            ),
+            "restore window",
+        );
+    }
+
+    /// Best-effort `AXRaise` of the matched window — makes it the key
+    /// window of its app. `activate_app` alone only brings the app
+    /// forward with whichever window was already key, so CLOSE
+    /// WINDOW's Cmd+W could close a different document than the
+    /// titled target and SWITCH TO WINDOW could land on the wrong
+    /// window of a multi-window app. `try`-guarded: a window without
+    /// the action (or whose AX title differs from the window-list
+    /// name) must not abort anything.
+    fn raise_window(&self, w: &window_list::WindowEntry) {
+        self.apple_script(&raise_window_script(&w.owner, &w.name), "raise window");
+    }
 }
 
 fn raise_window_script(owner: &str, name: &str) -> String {

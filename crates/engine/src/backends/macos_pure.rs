@@ -48,7 +48,12 @@ pub enum MacMoveKind {
 /// state. One instance per host; every injected down/up goes through
 /// [`Self::note_button`] and every cursor move consults
 /// [`Self::move_event`].
-#[derive(Debug, Default)]
+/// `Copy` so the host can snapshot the state before noting a
+/// transition and roll it back when posting the event fails —
+/// otherwise a failed press would leave the tracker believing a
+/// button is held (every later move becomes a drag) and a failed
+/// click would still anchor multi-click chaining.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MacMouseTracker {
     /// Held state per button: [left, right, middle].
     held: [bool; 3],
@@ -259,6 +264,38 @@ pub fn recorded_scroll_deltas(delta_y: i64, delta_x: i64) -> Option<(i32, i32)> 
         delta_y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
         delta_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
     ))
+}
+
+/// Failure message for one `osascript` window-operation run, or
+/// `None` when it succeeded. `status` is `(success, display)` of
+/// the exit status, `None` when the run did not finish (spawn
+/// failure or the bounded wait killed it). The first non-empty
+/// stderr line is appended — it carries the actionable part
+/// (automation-permission denial, missing process/window) that
+/// the bare exit status hides. Pure so the wording is testable
+/// off macOS; the caller queues it as a one-time backend warning.
+pub fn apple_script_failure_message(
+    what: &str,
+    status: Option<(bool, &str)>,
+    stderr: &[u8],
+) -> Option<String> {
+    match status {
+        Some((true, _)) => None,
+        Some((false, display)) => {
+            let detail = String::from_utf8_lossy(stderr)
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(str::to_string);
+            Some(match detail {
+                Some(detail) => {
+                    format!("{what} failed: osascript exited with {display}: {detail}")
+                }
+                None => format!("{what} failed: osascript exited with {display}"),
+            })
+        }
+        None => Some(format!("{what} failed: osascript did not finish")),
+    }
 }
 
 #[cfg(test)]
@@ -492,6 +529,52 @@ mod tests {
         assert_eq!(
             recorded_scroll_deltas(i64::from(i32::MAX) + 1, i64::from(i32::MIN) - 1),
             Some((i32::MAX, i32::MIN))
+        );
+    }
+
+    #[test]
+    fn tracker_snapshot_rolls_back_a_failed_press() {
+        // The host snapshots before noting a transition and
+        // restores on post failure: a press that never landed
+        // must not leave the button held or anchor chaining.
+        let mut t = MacMouseTracker::new();
+        let saved = t;
+        assert_eq!(t.note_button(C::LeftButtonDown, 0, 0, 0), Some(1));
+        assert_eq!(t.move_event().0, MacMoveKind::LeftDragged);
+        t = saved;
+        assert_eq!(t.move_event(), (MacMoveKind::Moved, 0));
+        // A later real press near the failed one's spot/time
+        // starts a fresh chain instead of chaining onto it.
+        assert_eq!(t.note_button(C::LeftButtonDown, 1, 1, 100), Some(1));
+    }
+
+    #[test]
+    fn apple_script_failure_message_covers_success_exit_and_timeout() {
+        assert_eq!(
+            apple_script_failure_message("close window", Some((true, "exit status: 0")), b""),
+            None
+        );
+        assert_eq!(
+            apple_script_failure_message(
+                "close window",
+                Some((false, "exit status: 1")),
+                b"\n  execution error: Not authorized (-1743)\nmore\n",
+            )
+            .as_deref(),
+            Some(
+                "close window failed: osascript exited with exit status: 1: \
+                 execution error: Not authorized (-1743)"
+            )
+        );
+        // No stderr detail: status alone.
+        assert_eq!(
+            apple_script_failure_message("move window", Some((false, "signal: 9")), b"  \n")
+                .as_deref(),
+            Some("move window failed: osascript exited with signal: 9")
+        );
+        assert_eq!(
+            apple_script_failure_message("switch to window", None, b"").as_deref(),
+            Some("switch to window failed: osascript did not finish")
         );
     }
 }
