@@ -270,7 +270,11 @@ export component SettingsForm inherits DialogWindow {
 
     // the desktop UI TabControl is ONE tab stop: once focused, arrow keys move
     // the selected tab (no wraparound). The scope wraps the header strip
-    // so Tab lands here once, not once per header.
+    // so Tab lands here once, not once per header. A header click also
+    // focuses this scope (each header's `activate` below), like the
+    // desktop UI focusing the TabControl: without it the previously
+    // focused control is hidden with its page, focus is dropped, and
+    // Escape/Enter/arrows stop reaching the dialog entirely.
     tab-scope := FocusScope {
         accessible-role: tab-list;
         accessible-label: "Settings";
@@ -312,7 +316,7 @@ export component SettingsForm inherits DialogWindow {
                 tab-index: 0;
                 selected: root.current-tab == 0;
                 kb-focused: tab-scope.has-focus;
-                activate => { root.current-tab = 0; }
+                activate => { root.current-tab = 0; tab-scope.focus(); }
             }
             SettingsTabHeader {
                 high-contrast: root.chrome-high-contrast;
@@ -328,7 +332,7 @@ export component SettingsForm inherits DialogWindow {
                 tab-index: 1;
                 selected: root.current-tab == 1;
                 kb-focused: tab-scope.has-focus;
-                activate => { root.current-tab = 1; }
+                activate => { root.current-tab = 1; tab-scope.focus(); }
             }
             SettingsTabHeader {
                 high-contrast: root.chrome-high-contrast;
@@ -344,7 +348,7 @@ export component SettingsForm inherits DialogWindow {
                 tab-index: 2;
                 selected: root.current-tab == 2;
                 kb-focused: tab-scope.has-focus;
-                activate => { root.current-tab = 2; }
+                activate => { root.current-tab = 2; tab-scope.focus(); }
             }
             SettingsTabHeader {
                 high-contrast: root.chrome-high-contrast;
@@ -360,7 +364,7 @@ export component SettingsForm inherits DialogWindow {
                 tab-index: 3;
                 selected: root.current-tab == 3;
                 kb-focused: tab-scope.has-focus;
-                activate => { root.current-tab = 3; }
+                activate => { root.current-tab = 3; tab-scope.focus(); }
             }
         }
     }

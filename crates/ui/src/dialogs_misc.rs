@@ -1661,6 +1661,73 @@ mod tests {
 
     // ---------------- SettingsForm ---------------------------------------
 
+    /// Clicking a tab header must move keyboard focus to the tab
+    /// strip (the desktop UI focuses the TabControl): the previously
+    /// focused control sits on the page being hidden, and with no
+    /// focus item the dialog scope never sees Escape/Enter/arrows
+    /// again — Esc stopped cancelling and Enter stopped committing
+    /// after a tab click. Arrow keys then switch tabs and Escape
+    /// still cancels.
+    #[test]
+    fn settings_tab_header_click_keeps_dialog_keyboard() {
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = SettingsForm::new().unwrap();
+        let cancel = std::rc::Rc::new(std::cell::Cell::new(0));
+        {
+            let cancel = cancel.clone();
+            form.on_cancel(move || cancel.set(cancel.get() + 1));
+        }
+        apply_settings_draft_to_form(&SettingsDraft::from_settings(&Settings::default()), &form);
+        form.show().unwrap();
+        pump();
+        form.invoke_focus_primary();
+        pump();
+        let key = |form: &SettingsForm, k: Key| {
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+            pump();
+        };
+        // OK -> Cancel -> tab strip -> first General checkbox: focus
+        // now sits on a control of the page about to be hidden.
+        for _ in 0..3 {
+            key(&form, Key::Tab);
+        }
+        // Click the "Recording settings" header (client y 13..34
+        // plus the 32px caption; the header follows "General").
+        let pos = slint::LogicalPosition::new(110.0, 55.0);
+        form.window().dispatch_event(WindowEvent::PointerPressed {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        form.window().dispatch_event(WindowEvent::PointerReleased {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        pump();
+        assert_eq!(form.get_current_tab(), 1);
+        // The tab strip owns focus now: Right advances the tab…
+        key(&form, Key::RightArrow);
+        assert_eq!(
+            form.get_current_tab(),
+            2,
+            "arrow keys must switch tabs after a header click"
+        );
+        // …and Escape still reaches the dialog scope and cancels.
+        key(&form, Key::Escape);
+        assert_eq!(cancel.get(), 1, "Escape must cancel after a tab click");
+        form.hide().unwrap();
+    }
+
     #[test]
     fn settings_round_trip_preserves_all_fields() {
         let s = Settings {
