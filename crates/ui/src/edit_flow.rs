@@ -23,9 +23,11 @@
 //!   an `AddCommands` undo entry. Plain edit never logs undo.
 //! - The 9 non-editable command types (`CommandEdit.NonEditable`) insert
 //!   raw — no dialog, but still select + undo-log like an OK'd insert.
-//! - `RefreshGrid` clears the ListView selection on every mutation, so
-//!   selection/current are reset after delete/paste/undo/open/bulk ops;
-//!   insert and move re-select explicitly like the specified.
+//! - `RefreshGrid` clears the ListView selection on whole-list
+//!   rebuilds (new/open/record-adopt); delete/paste shift the
+//!   surviving selection, insert/move re-select explicitly, and
+//!   undo/redo re-select the rows they bring back (anchor/focus on
+//!   the first restored row) so the next edit acts on them.
 //! - Move up/down is NOT undoable and does NOT set `_dirty` (C# quirk).
 //! - Paste joins the clipboard text with `"\r\n"` per command on copy and
 //!   parses each trimmed line with `CreateFromCommandString`.
@@ -1848,20 +1850,36 @@ impl AppState {
     /// one block at `fallback`. Payload lines that failed to
     /// re-parse drop out of `cmds`; any surplus restored rows go
     /// in as one block at the first deleted index. Returns the
-    /// first restored index (for indent redraw / ensure-visible).
+    /// first restored index (for indent redraw / ensure-visible)
+    /// plus the actual index of every restored row — logged
+    /// indices can clamp against a shrunken list and surplus rows
+    /// shift the paired ones, so re-selecting the logged indices
+    /// verbatim could select innocent neighbours.
     fn restore_deleted_rows(
         &mut self,
         cmds: &[SharedCommand],
         indices: &[usize],
         fallback: usize,
-    ) -> usize {
+    ) -> (usize, Vec<usize>) {
         let first = indices.first().copied().unwrap_or(fallback);
+        let mut positions: Vec<usize> = Vec::with_capacity(cmds.len());
+        // Record one inserted run, shifting already-recorded
+        // positions the insert lands in front of (surplus block).
+        fn note_insert(positions: &mut Vec<usize>, at: usize, count: usize) {
+            for p in positions.iter_mut() {
+                if *p >= at {
+                    *p += count;
+                }
+            }
+            positions.extend(at..at + count);
+        }
         if indices.is_empty() {
             let at = fallback.min(self.collection.len());
             indent_note_insert(&self.collection, at, cmds);
             self.collection.insert_range_at(at, cmds.iter().cloned());
             self.remap_after_insert(at, cmds.len());
-            return first;
+            note_insert(&mut positions, at, cmds.len());
+            return (first, positions);
         }
         let paired = cmds.len().min(indices.len());
         let mut start = 0;
@@ -1875,6 +1893,7 @@ impl AppState {
             indent_note_insert(&self.collection, at, run);
             self.collection.insert_range_at(at, run.iter().cloned());
             self.remap_after_insert(at, run.len());
+            note_insert(&mut positions, at, run.len());
             start = end + 1;
         }
         if cmds.len() > indices.len() {
@@ -1883,8 +1902,30 @@ impl AppState {
             indent_note_insert(&self.collection, at, extra);
             self.collection.insert_range_at(at, extra.iter().cloned());
             self.remap_after_insert(at, extra.len());
+            note_insert(&mut positions, at, extra.len());
         }
-        first
+        (first, positions)
+    }
+
+    /// Undo/redo re-selects the rows it just brought back — the
+    /// selection the original delete/cut/paste-replace removed, or
+    /// the rows a redo re-inserts — with anchor/focus on the first
+    /// one. Without this the selection stayed empty (or on a
+    /// survivor clicked after the delete), so the next
+    /// edit/copy/delete silently acted on the wrong row or
+    /// nothing. An empty restore (payload re-parsed to nothing)
+    /// leaves the surviving selection untouched.
+    fn select_restored_rows(&mut self, positions: &[usize]) {
+        let len = self.collection.len();
+        let mut sel: Vec<usize> = positions.iter().copied().filter(|&i| i < len).collect();
+        sel.sort_unstable();
+        sel.dedup();
+        if sel.is_empty() {
+            return;
+        }
+        self.selection_anchor = sel.first().copied();
+        self.current = sel.first().copied();
+        self.selection = sel;
     }
 
     /// Port of `UndoEngine.Undo` + `MainForm.UndoBulkAdd`/`UndoDeleteAt`.
@@ -1916,8 +1957,10 @@ impl AppState {
                 let cmds = Self::deserialize_commands(&action.commands_str);
                 // `BulkAddCommands` builds fresh `ListViewItem`s
                 // (`IndentCount` = 0) then `RedrawListViewIndent(index)`;
-                // surviving selection/focus shift past each insert.
-                let at = self.restore_deleted_rows(&cmds, &action.indices, action.index);
+                // surviving selection/focus shift past each insert,
+                // then the restored rows become the selection.
+                let (at, restored) =
+                    self.restore_deleted_rows(&cmds, &action.indices, action.index);
                 self.undo.set_rows(action_pos, &cmds);
                 // The restored rows are fresh Arcs — earlier entries
                 // logged against the originals (e.g. the paste that
@@ -1930,9 +1973,7 @@ impl AppState {
                     &action.commands_str,
                     &cmds,
                 );
-                // Restored rows are fresh `ListViewItem`s — NOT
-                // selected; only surviving selection/focus shifted
-                // past each insert (in `restore_deleted_rows`).
+                self.select_restored_rows(&restored);
                 indent_redraw_from(&self.collection, at);
                 // `BulkAddCommands` -> `EnsureVisible(index)` when the
                 // insert point isn't the last row.
@@ -1951,7 +1992,8 @@ impl AppState {
                 }
                 if let Some(replaced) = &action.replaced {
                     let cmds = Self::deserialize_commands(&replaced.commands_str);
-                    let first = self.restore_deleted_rows(&cmds, &replaced.indices, action.index);
+                    let (first, restored) =
+                        self.restore_deleted_rows(&cmds, &replaced.indices, action.index);
                     if !cmds.is_empty() {
                         self.dirty = true;
                     }
@@ -1962,6 +2004,7 @@ impl AppState {
                         &replaced.commands_str,
                         &cmds,
                     );
+                    self.select_restored_rows(&restored);
                     indent_redraw_from(&self.collection, first);
                     if first < self.collection.len().saturating_sub(1) {
                         self.pending_ensure_visible = Some(first);
@@ -2017,9 +2060,10 @@ impl AppState {
                     &action.commands_str,
                     &cmds,
                 );
-                // Re-added items were never selected in C# — only the
-                // surviving rows' selection/focus shift past the insert.
+                // Surviving rows' selection/focus shift past the
+                // insert, then the re-added rows become the selection.
                 self.remap_after_insert(at, n);
+                self.select_restored_rows(&(at..at + n).collect::<Vec<_>>());
                 indent_redraw_from(&self.collection, at);
                 if at < self.collection.len().saturating_sub(1) {
                     self.pending_ensure_visible = Some(at);
@@ -2050,6 +2094,7 @@ impl AppState {
                     &cmds,
                 );
                 self.remap_after_insert(at, n);
+                self.select_restored_rows(&(at..at + n).collect::<Vec<_>>());
                 indent_redraw_from(&self.collection, at);
                 if at < self.collection.len().saturating_sub(1) {
                     self.pending_ensure_visible = Some(at);
@@ -5486,25 +5531,61 @@ mod tests {
 
     #[test]
     fn undo_delete_restores_selection_on_readded_rows() {
-        // `BulkAddCommands` builds FRESH ListViewItems for restored
-        // rows — they are not selected. Only surviving selection/focus
-        // indices shift past the insert point.
+        // Undo re-selects exactly the restored rows (the selection
+        // the delete removed), so the next edit/copy/delete acts on
+        // what just came back — not on a survivor the user happened
+        // to click after the delete, and not on nothing.
         let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
         state.set_selection(&[0, 2]);
         state.delete_selected(false);
         assert!(state.selection().is_empty());
-        // A selection made after the delete survives the undo: the
-        // survivor (old row 1, now index 0) shifts past the row
-        // restored before it (index 0) back to index 1 — the other
-        // restored row lands after it at index 2; both restored
-        // rows stay unselected.
+        // Select the survivor after the delete; undo still lands
+        // the selection on the restored rows at their original
+        // (non-contiguous) indices, anchor/focus on the first one.
         state.set_selection(&[0]);
         assert!(state.undo());
-        assert_eq!(state.selection(), &[1]);
-        // Redo re-deletes: the restored rows drop out and the surviving
-        // selection shifts back to index 0.
+        assert_eq!(state.selection(), &[0, 2]);
+        assert_eq!(state.selection_anchor, Some(0));
+        assert_eq!(state.current_index(), Some(0));
+        // Redo re-deletes the restored rows: they drop out of the
+        // selection (anchor/focus with them) and the survivor is
+        // left unselected — no stale index past the shrunken list.
         assert!(state.redo());
-        assert_eq!(state.selection(), &[0]);
+        assert!(state.selection().is_empty());
+        assert_eq!(state.selection_anchor, None);
+        assert_eq!(state.current_index(), None);
+        // Undoing again re-selects the restored rows again.
+        assert!(state.undo());
+        assert_eq!(state.selection(), &[0, 2]);
+    }
+
+    #[test]
+    fn undo_delete_at_end_of_list_reselects_last_row() {
+        // Restoring the last row: the re-selection must be the
+        // in-bounds last index, not a stale pre-delete index.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[2]);
+        state.delete_selected(false);
+        assert!(state.selection().is_empty());
+        assert!(state.undo());
+        assert_eq!(state.selection(), &[2]);
+        assert_eq!(state.selection_anchor, Some(2));
+        assert_eq!(state.current_index(), Some(2));
+    }
+
+    #[test]
+    fn redo_of_add_reselects_readded_rows() {
+        // The redo direction of the same rule: rows an undo/redo
+        // brings back are the selection afterwards.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        let _ = state.insert_command("ENDIF"); // appended at 3, selected
+        assert_eq!(state.selection(), &[3]);
+        assert!(state.undo());
+        assert!(state.selection().is_empty());
+        assert!(state.redo());
+        assert_eq!(state.selection(), &[3]);
+        assert_eq!(state.selection_anchor, Some(3));
+        assert_eq!(state.current_index(), Some(3));
     }
 
     #[test]
@@ -5575,7 +5656,10 @@ mod tests {
             names(&state),
             vec!["COMMENT", "DELAY", "COMMENT", "DELAY", "COMMENT"]
         );
+        // The cut rows come back selected, as they were pre-cut.
+        assert_eq!(state.selection(), &[1, 3]);
         assert!(state.redo());
+        assert!(state.selection().is_empty());
         assert_eq!(names(&state), vec!["COMMENT", "COMMENT", "COMMENT"]);
     }
 
@@ -6197,12 +6281,22 @@ mod tests {
             !state.undo_engine().undo_enabled(),
             "replace logged exactly one undo entry"
         );
+        // Undo re-selects the replaced rows at their original
+        // indices — the selection paste-replace removed.
+        assert_eq!(state.selection(), &[0, 2]);
+        assert_eq!(state.selection_anchor, Some(0));
+        assert_eq!(state.current_index(), Some(0));
         assert!(state.redo(), "redo replays the replace");
         assert_eq!(
             state.collection().to_lines(),
             "COMMENT : a\nCOMMENT : b\nDELAY : 2\nDELAY : 4\n"
         );
+        // Redo re-selects the pasted rows it brought back.
+        assert_eq!(state.selection(), &[0, 1]);
+        assert_eq!(state.selection_anchor, Some(0));
+        assert_eq!(state.current_index(), Some(0));
         assert!(state.undo(), "undo after redo restores again");
+        assert_eq!(state.selection(), &[0, 2]);
         assert_eq!(
             state.collection().to_lines(),
             "DELAY : 1\nDELAY : 2\nDELAY : 3\nDELAY : 4\n"
