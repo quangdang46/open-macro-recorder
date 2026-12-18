@@ -1637,17 +1637,19 @@ impl AppState {
             self.type_buf.push(lc);
         }
         let needle = self.type_buf.clone();
-        let cur = self
-            .current
-            .or_else(|| self.selection.first().copied())
-            .unwrap_or(0);
+        // Nothing focused/selected (fresh open/new): the search
+        // starts at the first row, like `navigate_key`'s edge
+        // handling — defaulting to row 0 and searching *after* it
+        // skipped a matching first row until wrap-around.
+        let focused = self.current.or_else(|| self.selection.first().copied());
+        let cur = focused.unwrap_or(len - 1);
         // Extending the buffer ("d" -> "de" -> "del") must stay on
         // the row the shorter prefix already landed on while it still
         // matches — searching after it on every keystroke ping-pongs
         // between same-prefix rows and never settles. A fresh or
         // same-char-restarted buffer (length 1) still cycles to the
         // next match like the native incremental search.
-        if needle.len() > 1 && cur < len {
+        if needle.len() > 1 && focused.is_some() && cur < len {
             let name = self.collection.get(cur).map(|c| {
                 c.lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2344,6 +2346,11 @@ impl AppState {
         self.selection.clear();
         self.selection_anchor = None;
         self.current = None;
+        // The recorded Find match offset indexes the old document;
+        // a rebuilt list (new/open/record-adopt) must not resume
+        // a repeated query from it. The query text itself stays
+        // for prompt prefill.
+        self.last_find = None;
     }
 
     /// `BulkAddCommands` keeps the same `ListViewItem` objects, so
@@ -3667,14 +3674,20 @@ impl AppState {
                 .eq(needle.iter().copied())
         };
         // Continue past the previous match only for an unchanged
-        // repeat; a stale offset (document edited since) just makes
-        // the wrap search below cover the whole text anyway.
+        // repeat. The recorded offset belongs to the document it
+        // was found in: if the document was replaced/edited since
+        // and the same row index happens to be selected, resuming
+        // from the stale offset would skip matches before it — so
+        // only resume while the offset still holds this match on
+        // the recorded row, otherwise restart from the top.
         let start = match &self.last_find {
             Some((query, pos, row))
                 if query == text
                     && self.selection == [*row]
                     && *pos < all.len()
-                    && all.is_char_boundary(*pos) =>
+                    && all.is_char_boundary(*pos)
+                    && matches_at(*pos)
+                    && all[..*pos].bytes().filter(|&b| b == b'\n').count() == *row =>
             {
                 // Next char boundary after the previous match start,
                 // so overlapping matches are still reachable.
@@ -7148,6 +7161,41 @@ mod tests {
     }
 
     #[test]
+    fn find_repeat_with_stale_offset_restarts_from_top() {
+        // The recorded match offset belongs to the document it was
+        // found in. If the document was replaced since (open/new)
+        // and the user happens to select the same row index, a
+        // repeated query must not resume from the stale byte offset
+        // and skip matches before it in the new document.
+        let mut state = state_with_commands(&["COMMENT : xxxxxxxx needle", "COMMENT : needle"]);
+        assert_eq!(state.find("needle"), Some(0));
+        state.collection_mut().clear();
+        for line in ["COMMENT : needle", "COMMENT : needle"] {
+            for cmd in mcr::parse_multiline(line).unwrap() {
+                state.collection_mut().add(cmd);
+            }
+        }
+        state.set_selection(&[0]);
+        assert_eq!(state.find("needle"), Some(0));
+        // A genuine repeat (offset still holds the match) advances.
+        assert_eq!(state.find("needle"), Some(1));
+    }
+
+    #[test]
+    fn type_ahead_from_no_focus_starts_at_first_row() {
+        // After open/new the list has neither focus nor selection;
+        // incremental search must start at the first row, not after
+        // it (navigate_key already treats "nothing focused" as an
+        // edge). Skipping row 0 landed on the second DELAY.
+        let mut s = state_with_commands(&["DELAY : 1", "COMMENT : x", "DELAY : 2"]);
+        assert_eq!(s.current_index(), None);
+        assert!(s.selection().is_empty());
+        assert!(s.type_ahead("d"));
+        assert_eq!(s.current_index(), Some(0));
+        assert_eq!(s.selection(), &[0]);
+    }
+
+    #[test]
     fn bulk_ops_apply_to_selection() {
         let mut state = state_with_commands(&[
             "DELAY : 100",
@@ -8995,13 +9043,13 @@ mod tests {
         let mut s = fixture();
         assert!(s.type_ahead("c"));
         assert_eq!(s.current_index(), Some(3));
-        // 'd' -> first DELAY after the start (index 2); a repeated 'd'
-        // restarts the buffer and wraps to index 0 (cycling).
+        // 'd' with nothing focused -> first DELAY (index 0); a
+        // repeated 'd' restarts the buffer and cycles to index 2.
         let mut s = fixture();
         assert!(s.type_ahead("d"));
-        assert_eq!(s.current_index(), Some(2));
-        assert!(s.type_ahead("d"));
         assert_eq!(s.current_index(), Some(0));
+        assert!(s.type_ahead("d"));
+        assert_eq!(s.current_index(), Some(2));
         // Printable-but-unmatched still consumes the key.
         let mut s = fixture();
         assert!(s.type_ahead("z"));
