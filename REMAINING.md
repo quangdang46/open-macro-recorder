@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: engine increment/repeat clipboard 10/0, ui
+  schedule_calendar tab-away + dropdown-click 1/0 each under Xvfb):
+  INCREMENT CLIPBOARD on a non-integer clipboard (or a write that
+  does not land) and a REPEAT count taken from an unparseable
+  clipboard no longer skip silently — semantics unchanged (no
+  write / previous count kept) but a warn-once backend warning now
+  names the skip and the count actually used, without echoing
+  clipboard content, and a stopped playback does not warn; there
+  are no SET/IF VARIABLE commands, and the rest of the numeric
+  surface (overflow/wrap, NaN, thousands parsing, random ranges,
+  env expansion) audited as already pinned. And the tabbed-dialog
+  focus residual closed as stale (Settings is the only tab strip;
+  every other dialog surface self-focuses on mouse-down), while a
+  same-class bug was fixed: tabbing out of the schedule picker
+  field with the calendar open now closes the calendar like the
+  combo defocus-close, instead of leaving Esc dead and Enter
+  activating whatever control took focus. Residuals: IF CLIPBOARD
+  GreaterThan on non-numeric stays silent-false by design (guard
+  pattern), the text-field context menu does not auto-close on
+  Tab-away (Esc still cancels the dialog), only the first warning
+  per key gets a GUI dialog, and real-desktop GUI behaviour
+  remains DOC-20.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: engine macos_pure 16/0, ui
   macos_swapped_default 1/0 + reload_prompt 4/0, plus
   aarch64-apple-darwin engine --tests and ui --lib cross-checks on
