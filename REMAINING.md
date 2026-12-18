@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: engine shutdown/lock/clipboard/system_command
+  6/0, ui file_watch 25/0, plus windows-gnu and
+  aarch64-apple-darwin engine --tests cross-checks on the slice):
+  Linux SHUTDOWN/RESTART/LOG OFF and LOCK failures no longer panic
+  into the playback error dialog — they queue the same warn-once
+  backend warning as Windows/macOS (log every failure, GUI dialog
+  for the first), naming the refused action and, for LOCK, that
+  the workstation is NOT locked; and a Linux clipboard set/clear
+  that fails after the clipboard was created (lost X connection)
+  now queues a warn-once warning per operation instead of silently
+  leaving the previous content in place for the next paste. VPN
+  connect failure still panics deliberately on all three platforms
+  so later commands do not run believing the VPN is up. And the
+  file-watch reload prompt now says unsaved changes will be
+  discarded when the document is dirty (read at prompt time, so a
+  deferred prompt still warns), instead of a plain "Reload?" whose
+  Yes silently dropped them; clean and untitled documents keep the
+  old wording. Residuals: only the first shutdown/lock/clipboard
+  failure gets a GUI dialog (later ones log only, anti-spam), the
+  Linux session diagnostic stays stderr-only once per process,
+  clipboard-helper spawn failure with in-process fallback stays
+  silent, the reload Yes/No default button is still Yes, and real
+  Linux desktop / native prompt behaviour remains DOC-20.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: engine pure 57/0, ui blocking_dialog_latch 1/0,
   plus windows-gnu and aarch64-apple-darwin engine --tests
   cross-checks on the slice): SHUTDOWN/RESTART/LOG OFF and LOCK
