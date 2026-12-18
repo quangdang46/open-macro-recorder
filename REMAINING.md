@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-18 (targeted tests green on
+  the merged head: engine pure lib 54/0, plus windows-gnu and
+  aarch64-apple-darwin engine --tests cross-checks pass on the
+  slices): Windows OPEN FILE failures (missing file, no
+  association, declined elevation) no longer vanish silently —
+  the first failure per host lifetime queues a GUI warning and
+  every failure logs, matching OPEN URL and the Linux/macOS
+  arms, and Windows keep-awake now reports spawn/execution-state
+  failure with the same warn-once instead of counting a phantom
+  hold that blocked retries; and on macOS a mouse button event
+  whose cursor position cannot be queried is skipped with a
+  warn-once instead of dropping silently while the button tracker
+  anchored at (0,0) (later moves became drags, later clicks
+  chained double-clicks from the corner), AppleScript window ops
+  (close/switch/move/activate) surface failure — e.g. denied
+  Automation permission — once with status, stderr and a
+  permission hint instead of playback continuing as if the
+  window had moved, and keep-awake acquire/release failures warn
+  like Linux. Residuals: only the first OPEN FILE failure gets a
+  GUI dialog (later ones log only, anti-spam), macOS shutdown
+  failure stays stderr-only, the AX window-state probe still
+  defaults to Normal silently by design, a skipped mouse release
+  relies on stop-cleanup retry, and real Windows/macOS desktop
+  behaviour remains DOC-20.
+- Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: engine mouse_ lib 30/0, ui launcher bin 20/0):
   a relative-to-current-cursor mouse move on a host that cannot
   query the cursor (Wayland portal before first injection,
