@@ -282,7 +282,7 @@ fn main() -> ExitCode {
 fn main_inner() -> ExitCode {
     // `--help`/`--version` first arg: print and exit instead of
     // launching the GUI (headless that panicked and exited 0).
-    let first_arg = openrecorder_app::cli::env_args_lossy().nth(1);
+    let first_arg = std::env::args_os().nth(1);
     match openrecorder_app::cli::info_flag(first_arg.as_deref()) {
         Some(openrecorder_app::cli::InfoFlag::Help) => {
             openrecorder_engine::out_line!(
@@ -309,6 +309,9 @@ fn main_inner() -> ExitCode {
     // anything was wrong. Checked before the autostart self-heal and
     // the single-instance forward so a bad invocation has no side
     // effects. Only `nominimize` is meaningful (first real arg).
+    // The launcher takes no path argument (`nominimize` only), so
+    // lossy argv is safe here: a non-UTF-8 argument can never
+    // decode into a known flag and lands in the usage error below.
     let args: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
     if let Some(arg) = openrecorder_ui::launcher::unknown_launcher_arg(&args) {
         if arg.is_empty() {

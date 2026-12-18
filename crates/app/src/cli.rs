@@ -52,7 +52,8 @@
 //!   autoplay or autoclose. The `_bAutoPlayAlreadyLaunched` guard also
 //!   means a file opened later through the UI never auto-plays either.
 
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use openrecorder_engine as eng;
@@ -64,11 +65,11 @@ pub struct CliArgs {
     /// `EndsWith`, case-sensitive), with all `"` characters removed — mirrors
     /// `LoadFile(CmdArgsList[1].Replace("\"", ""))`. `None` when the first
     /// argument is absent or does not end in `.mcr`.
-    pub file: Option<String>,
+    pub file: Option<OsString>,
     /// `args[0] == "--play"` -> headless playback of `args[1]`, or
     /// `args[0] == "--play=<file>"` (the scheduler/headless
     /// divergence, E4/F2).
-    pub headless_play: Option<String>,
+    pub headless_play: Option<OsString>,
     /// `/a` present (exact match).
     pub autoplay_flag: bool,
     /// `/c` present (exact match).
@@ -81,7 +82,7 @@ pub struct CliArgs {
     /// forwarding to it and exiting (see `restart_elevated`).
     pub restart_admin_flag: bool,
     /// All raw arguments, unmodified (post-argv[0]).
-    pub raw: Vec<String>,
+    pub raw: Vec<OsString>,
 }
 
 impl CliArgs {
@@ -94,11 +95,11 @@ impl CliArgs {
     /// site, while `ShowMe` loads the forwarded
     /// value verbatim. `Some` under exactly the same condition as
     /// [`CliArgs::file`] (first arg ends with `.mcr`, culture-aware).
-    pub fn forwarded_file_arg(&self) -> Option<String> {
+    pub fn forwarded_file_arg(&self) -> Option<PathBuf> {
         self.file.as_ref()?;
         let raw = self.raw.get(file_arg_index(&self.raw))?;
         if Path::new(raw).is_absolute() {
-            return Some(raw.clone());
+            return Some(PathBuf::from(raw));
         }
         // Deliberate deviation from the verbatim forward: a RELATIVE
         // arg is absolutized against THIS process's cwd before
@@ -108,14 +109,13 @@ impl CliArgs {
         // a same-named macro from the wrong directory, or nothing at
         // all. The shell association always passes an absolute path,
         // so only the terminal-launch case changes. Falls back to the
-        // raw spelling when absolutizing fails or yields non-UTF-8
-        // (a lossy spelling would point at a different file).
+        // raw spelling when absolutizing fails. The path stays
+        // `OsString`/`PathBuf` end-to-end: a non-UTF-8 name (legal
+        // on Unix) must forward byte-for-byte, not with U+FFFD
+        // baked in (that opened a different file than named).
         match std::path::absolute(raw) {
-            Ok(abs) => match abs.to_str() {
-                Some(s) => Some(s.to_string()),
-                None => Some(raw.clone()),
-            },
-            Err(_) => Some(raw.clone()),
+            Ok(abs) => Some(abs),
+            Err(_) => Some(PathBuf::from(raw)),
         }
     }
 
@@ -127,8 +127,9 @@ impl CliArgs {
     /// the GUI (hanging a cron/systemd job, or exiting 0 via the
     /// second-instance forward) and the macro silently never plays.
     pub fn headless_play_missing_file(&self) -> bool {
-        let first = self.raw.first().map(String::as_str);
-        (first == Some("--play") || first == Some("--play=")) && self.headless_play.is_none()
+        let first = self.raw.first().map(OsString::as_os_str);
+        (first == Some(OsStr::new("--play")) || first == Some(OsStr::new("--play=")))
+            && self.headless_play.is_none()
     }
 
     /// Arguments after the `--play` file (`--play a.mcr b.mcr`,
@@ -143,7 +144,7 @@ impl CliArgs {
         if self.headless_play.is_none() {
             return false;
         }
-        let consumed = if self.raw.first().map(String::as_str) == Some("--play") {
+        let consumed = if self.raw.first().map(OsString::as_os_str) == Some(OsStr::new("--play")) {
             2
         } else {
             1 // `--play=<file>`
@@ -164,27 +165,29 @@ impl CliArgs {
     /// [`info_flag`]); after a `--` separator only the `.mcr` file
     /// itself is allowed. `--play` forms return `None` here — the
     /// headless checks above own those errors.
-    pub fn unknown_arg(&self) -> Option<&str> {
+    pub fn unknown_arg(&self) -> Option<&OsStr> {
         if self.headless_play.is_some() || self.headless_play_missing_file() {
             return None;
         }
         let start = file_arg_index(&self.raw);
         let after_separator = self.raw[..start].iter().any(|a| a == "--");
         for (i, arg) in self.raw.iter().enumerate().skip(start) {
-            let a = arg.as_str();
+            let a = arg.as_os_str();
             if i == start && self.file.is_some() {
                 continue;
             }
             if !after_separator
                 && matches!(
-                    a,
-                    "/a" | "/c"
-                        | "/sched"
-                        | "/restart-admin"
-                        | "-h"
-                        | "--help"
-                        | "-V"
-                        | "--version"
+                    a.to_str(),
+                    Some(
+                        "/a" | "/c"
+                            | "/sched"
+                            | "/restart-admin"
+                            | "-h"
+                            | "--help"
+                            | "-V"
+                            | "--version"
+                    )
                 )
             {
                 continue;
@@ -201,10 +204,13 @@ impl CliArgs {
 /// LaunchServices passes to bundled apps (rejecting or mistaking it
 /// for the file would break every Finder launch). A `-psn_…` name
 /// ending in `.mcr` is a real file, not the injected argument.
-fn file_arg_index(raw: &[String]) -> usize {
+fn file_arg_index(raw: &[OsString]) -> usize {
     let mut i = 0;
-    while let Some(a) = raw.get(i).map(String::as_str) {
-        if a == "--" || (a.starts_with("-psn_") && !a.ends_with(".mcr")) {
+    while let Some(a) = raw.get(i) {
+        // Byte-wise prefix/suffix checks: a non-UTF-8 file name must
+        // be classified without lossy conversion.
+        let bytes = a.as_encoded_bytes();
+        if a == "--" || (bytes.starts_with(b"-psn_") && !bytes.ends_with(b".mcr")) {
             i += 1;
         } else {
             break;
@@ -225,8 +231,8 @@ pub enum InfoFlag {
     Version,
 }
 
-pub fn info_flag(first_arg: Option<&str>) -> Option<InfoFlag> {
-    match first_arg {
+pub fn info_flag(first_arg: Option<&OsStr>) -> Option<InfoFlag> {
+    match first_arg.and_then(OsStr::to_str) {
         Some("-h" | "--help") => Some(InfoFlag::Help),
         Some("-V" | "--version") => Some(InfoFlag::Version),
         _ => None,
@@ -239,42 +245,48 @@ pub fn version_line(name: &str) -> String {
     format!("{name} {}", env!("CARGO_PKG_VERSION"))
 }
 
-/// `std::env::args()` panics on non-UTF-8 argv; C#
-/// `Environment.GetCommandLineArgs()` is lossless UTF-16. Decode via
-/// `args_os` + `to_string_lossy` (unpaired surrogates become U+FFFD —
-/// the closest a Rust `String` can get) so a weird filename arg can't
-/// crash the process before any handling.
-///
-/// Residual (zmp): argv stays `String`-typed end-to-end (`CliArgs`,
-/// the engine's command model and every downstream consumer), so a
-/// genuinely non-UTF-8 argument still degrades to U+FFFD. Lossless
-/// argv would need `OsString`-typed APIs through the whole stack —
-/// out of scope; the FILE-CONTENT paths (`--play`, `compile_macro`,
-/// `openrecorder-compile`, and the `openrecorder-run` positional,
-/// which parses `args_os` itself) no longer lossy-convert the path
-/// itself (they read the `Path` verbatim, capped, +
-/// `decode_csharp_bytes`).
+/// `std::env::args()` panics on non-UTF-8 argv. Lossy argv for
+/// callers that take NO path argument (the launcher's
+/// `nominimize`/help/version checks, argument counting): a
+/// non-UTF-8 argument can never lossy-decode INTO a known flag, so
+/// it still lands in the unknown-argument usage error, with U+FFFD
+/// only in the diagnostic. Anything that opens a path from argv
+/// must use `args_os` + [`parse_cli_args`] instead — the `--play`
+/// file and the GUI `.mcr` argument stay `OsString` end-to-end so
+/// a non-UTF-8 path (legal on Unix) opens byte-for-byte.
 pub fn env_args_lossy() -> impl Iterator<Item = String> {
     std::env::args_os().map(|a| a.to_string_lossy().into_owned())
 }
 
-/// Parse `args` (typically `std::env::args().skip(1)`).
+/// Parse `args` (typically `std::env::args_os().skip(1)`). Path
+/// arguments stay `OsString` verbatim; only the exact-match flag
+/// checks compare against ASCII spellings, which a non-UTF-8
+/// argument can never satisfy.
 pub fn parse_cli_args<I, S>(args: I) -> CliArgs
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+    S: AsRef<OsStr>,
 {
-    let raw: Vec<String> = args.into_iter().map(|a| a.as_ref().to_string()).collect();
+    let raw: Vec<OsString> = args
+        .into_iter()
+        .map(|a| a.as_ref().to_os_string())
+        .collect();
 
     // `CmdArgsList[1].EndsWith(".mcr")` — first arg only,
     // case-sensitive, culture-aware (CurrentCulture: collation-ignorable
-    // chars are skipped, so `"x.m\u{AD}cr"` matches).
+    // chars are skipped, so `"x.m\u{AD}cr"` matches). The culture
+    // check needs text; a non-UTF-8 name falls back to the exact
+    // ASCII `.mcr` byte suffix (the suffix itself is ASCII, so a
+    // non-UTF-8 stem still classifies correctly).
     // `Replace("\"", "")` happens at the LoadFile call site, so the raw arg
     // keeps its quotes for the EndsWith check.
     let file = raw
         .get(file_arg_index(&raw))
-        .filter(|a| eng::primitives::culture_ends_with(a, ".mcr"))
-        .map(|a| a.replace('"', ""));
+        .filter(|a| match a.to_str() {
+            Some(text) => eng::primitives::culture_ends_with(text, ".mcr"),
+            None => a.as_encoded_bytes().ends_with(b".mcr"),
+        })
+        .map(|a| remove_quote_chars(a));
 
     // Headless: `args[0] == "--play"` and a second argument exists
     // (the reference design `Program.Main`: `args.Length >= 2 && args[0] == "--play"`),
@@ -282,12 +294,9 @@ where
     // empty value in either spelling (`--play=`, `--play ""` — a
     // shell variable that expanded away) is the missing-file usage
     // error, not a file named "".
-    let headless_play = match raw.first().map(String::as_str) {
-        Some("--play") => raw.get(1).filter(|v| !v.is_empty()).cloned(),
-        Some(first) => first
-            .strip_prefix("--play=")
-            .filter(|v| !v.is_empty())
-            .map(str::to_string),
+    let headless_play = match raw.first() {
+        Some(first) if first == "--play" => raw.get(1).filter(|v| !v.is_empty()).cloned(),
+        Some(first) => strip_ascii_prefix_os(first, "--play=").filter(|v| !v.is_empty()),
         None => None,
     };
 
@@ -300,6 +309,33 @@ where
         restart_admin_flag: raw.iter().any(|a| a == "/restart-admin"),
         raw,
     }
+}
+
+/// `Replace("\"", "")` on an OS string: drop every `"` byte from the
+/// encoded form. Safe on both encodings `as_encoded_bytes` yields
+/// (UTF-8 on Unix, WTF-8 on Windows): multi-byte sequences never
+/// contain the ASCII `"` byte, so the remainder stays validly
+/// encoded.
+fn remove_quote_chars(arg: &OsStr) -> OsString {
+    let bytes: Vec<u8> = arg
+        .as_encoded_bytes()
+        .iter()
+        .copied()
+        .filter(|b| *b != b'"')
+        .collect();
+    // SAFETY: removing ASCII bytes from a validly encoded OsStr
+    // keeps it validly encoded (see above).
+    unsafe { OsString::from_encoded_bytes_unchecked(bytes) }
+}
+
+/// Strip an ASCII prefix (`--play=`) from an OS string, keeping the
+/// remainder's bytes verbatim — the value may be a non-UTF-8 path
+/// that `to_str` would reject whole.
+fn strip_ascii_prefix_os(value: &OsStr, prefix: &str) -> Option<OsString> {
+    let rest = value.as_encoded_bytes().strip_prefix(prefix.as_bytes())?;
+    // SAFETY: stripping an ASCII prefix at a byte boundary of a
+    // validly encoded OsStr keeps the remainder validly encoded.
+    Some(unsafe { OsString::from_encoded_bytes_unchecked(rest.to_vec()) })
 }
 
 /// `Program.IsAutoPlayFileOnStart`.
@@ -319,7 +355,7 @@ pub fn is_autoclose_after_playback(args: &CliArgs, auto_close_shell_open: bool) 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UiLaunch {
     /// `.mcr` to load into the command list on startup (`LoadFile`).
-    pub file: Option<String>,
+    pub file: Option<OsString>,
     /// `IsAutoPlayFileOnStart` — replay once after load, then apply the
     /// `_bAutoPlayAlreadyLaunched` guard (never re-autoplay).
     pub autoplay: bool,
@@ -652,7 +688,7 @@ mod tests {
     #[test]
     fn parse_positional_mcr() {
         let a = parse_cli_args(["C:\\macros\\test.mcr"]);
-        assert_eq!(a.file.as_deref(), Some("C:\\macros\\test.mcr"));
+        assert_eq!(a.file.as_deref(), Some(OsStr::new("C:\\macros\\test.mcr")));
         assert!(!a.autoplay_flag && !a.autoclose_flag && !a.scheduler_flag);
         assert_eq!(a.headless_play, None);
     }
@@ -678,11 +714,11 @@ mod tests {
         // so `"x.m\u{AD}cr"` still ends with `".mcr"`. An ordinal
         // `ends_with` would reject it.
         let a = parse_cli_args(["x.m\u{AD}cr"]);
-        assert_eq!(a.file.as_deref(), Some("x.m\u{AD}cr"));
+        assert_eq!(a.file.as_deref(), Some(OsStr::new("x.m\u{AD}cr")));
         // Ignorables at the boundary are not part of the match either:
         // `"x.mcr\u{AD}"` ends with `.mcr` under the culture rules.
         let a = parse_cli_args(["x.mcr\u{AD}"]);
-        assert_eq!(a.file.as_deref(), Some("x.mcr\u{AD}"));
+        assert_eq!(a.file.as_deref(), Some(OsStr::new("x.mcr\u{AD}")));
         // Still case-sensitive: `"x.McR"` does not match.
         let a = parse_cli_args(["x.McR"]);
         assert_eq!(a.file, None);
@@ -700,7 +736,7 @@ mod tests {
         // Internal elevated-relaunch handoff flag: exact match, and
         // it must not be mistaken for the macro file.
         let a = parse_cli_args(["x.mcr", "/restart-admin"]);
-        assert!(a.restart_admin_flag && a.file.as_deref() == Some("x.mcr"));
+        assert!(a.restart_admin_flag && a.file.as_deref() == Some(OsStr::new("x.mcr")));
         let a = parse_cli_args(["/restart-admin"]);
         assert!(a.restart_admin_flag && a.file.is_none());
         let a = parse_cli_args(["x.mcr"]);
@@ -721,7 +757,7 @@ mod tests {
         // An arg that ends in .mcr but contains embedded quotes gets them
         // stripped by the specified Replace at the LoadFile call site.
         let a = parse_cli_args(["my\"macro.mcr"]);
-        assert_eq!(a.file.as_deref(), Some("mymacro.mcr"));
+        assert_eq!(a.file.as_deref(), Some(OsStr::new("mymacro.mcr")));
     }
 
     #[test]
@@ -730,13 +766,16 @@ mod tests {
         // `Replace("\"", "")` strip only happens at the first-instance
         // `LoadFile` call site, so forwarding must NOT use `file`.
         let a = parse_cli_args(["my\"macro.mcr"]);
-        assert_eq!(a.file.as_deref(), Some("mymacro.mcr"));
+        assert_eq!(a.file.as_deref(), Some(OsStr::new("mymacro.mcr")));
         // The quote survives (only the relative spelling is
         // absolutized for the running instance — see
         // `forwarded_relative_file_arg_is_absolutized_for_running_instance`).
         let forwarded = a.forwarded_file_arg().expect("file forwarded");
         assert!(
-            forwarded.ends_with("my\"macro.mcr"),
+            forwarded
+                .as_os_str()
+                .as_encoded_bytes()
+                .ends_with(b"my\"macro.mcr"),
             "forwarded {forwarded:?} lost the raw quote"
         );
         // No `.mcr` first arg -> nothing forwarded (C# writes "").
@@ -746,7 +785,10 @@ mod tests {
         let a = parse_cli_args(["C:\\my macros\\a b.mcr", "/a"]);
         let forwarded = a.forwarded_file_arg().expect("file forwarded");
         assert!(
-            forwarded.ends_with("a b.mcr"),
+            forwarded
+                .as_os_str()
+                .as_encoded_bytes()
+                .ends_with(b"a b.mcr"),
             "forwarded {forwarded:?} lost the spaced name"
         );
     }
@@ -774,11 +816,11 @@ mod tests {
     #[test]
     fn parse_headless_play() {
         let a = parse_cli_args(["--play", "/tmp/x.mcr"]);
-        assert_eq!(a.headless_play.as_deref(), Some("/tmp/x.mcr"));
+        assert_eq!(a.headless_play.as_deref(), Some(OsStr::new("/tmp/x.mcr")));
         // --play must be the FIRST arg; and it needs a second argument.
         let a = parse_cli_args(["x.mcr", "--play", "y.mcr"]);
         assert_eq!(a.headless_play, None);
-        assert_eq!(a.file.as_deref(), Some("x.mcr"));
+        assert_eq!(a.file.as_deref(), Some(OsStr::new("x.mcr")));
         let a = parse_cli_args(["--play"]);
         assert_eq!(a.headless_play, None);
         // Case-sensitive.
@@ -788,12 +830,15 @@ mod tests {
 
     #[test]
     fn info_flag_only_as_first_arg() {
-        assert_eq!(info_flag(Some("--help")), Some(InfoFlag::Help));
-        assert_eq!(info_flag(Some("-h")), Some(InfoFlag::Help));
-        assert_eq!(info_flag(Some("--version")), Some(InfoFlag::Version));
-        assert_eq!(info_flag(Some("-V")), Some(InfoFlag::Version));
-        assert_eq!(info_flag(Some("x.mcr")), None);
-        assert_eq!(info_flag(Some("--play")), None);
+        assert_eq!(info_flag(Some(OsStr::new("--help"))), Some(InfoFlag::Help));
+        assert_eq!(info_flag(Some(OsStr::new("-h"))), Some(InfoFlag::Help));
+        assert_eq!(
+            info_flag(Some(OsStr::new("--version"))),
+            Some(InfoFlag::Version)
+        );
+        assert_eq!(info_flag(Some(OsStr::new("-V"))), Some(InfoFlag::Version));
+        assert_eq!(info_flag(Some(OsStr::new("x.mcr"))), None);
+        assert_eq!(info_flag(Some(OsStr::new("--play"))), None);
         assert_eq!(info_flag(None), None);
         assert!(version_line("openrecorder").starts_with("openrecorder 0."));
     }
@@ -838,12 +883,12 @@ mod tests {
         // job or exiting 0 via the second-instance forward with the
         // macro never played, the bare-`--play` failure mode.
         let a = parse_cli_args(["--play=/tmp/x.mcr"]);
-        assert_eq!(a.headless_play.as_deref(), Some("/tmp/x.mcr"));
+        assert_eq!(a.headless_play.as_deref(), Some(OsStr::new("/tmp/x.mcr")));
         assert!(!a.headless_play_missing_file());
         assert!(!a.headless_play_extra_args());
         // A value containing '=' survives (split on the first '=').
         let a = parse_cli_args(["--play=/tmp/a=b.mcr"]);
-        assert_eq!(a.headless_play.as_deref(), Some("/tmp/a=b.mcr"));
+        assert_eq!(a.headless_play.as_deref(), Some(OsStr::new("/tmp/a=b.mcr")));
         // Empty value is the missing-file usage error, not "".
         let a = parse_cli_args(["--play="]);
         assert_eq!(a.headless_play, None);
@@ -872,6 +917,46 @@ mod tests {
         assert!(!parse_cli_args(Vec::<String>::new()).headless_play_extra_args());
     }
 
+    /// Non-UTF-8 path arguments (legal on Unix) must survive argv
+    /// parsing byte-for-byte in every spelling: the lossy argv
+    /// baked U+FFFD into the name, so `--play` and the GUI open
+    /// read a different file than named — and played/opened a
+    /// same-mangled-name macro when one existed.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_path_args_survive_verbatim() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw_path = OsString::from_vec(b"/tmp/bad-\xff-name.mcr".to_vec());
+        // GUI positional `.mcr` arg.
+        let a = parse_cli_args([raw_path.clone()]);
+        assert_eq!(a.file.as_deref(), Some(raw_path.as_os_str()));
+        assert_eq!(a.unknown_arg(), None);
+        // Forwarded to the running instance verbatim (absolute).
+        assert_eq!(a.forwarded_file_arg(), Some(PathBuf::from(&raw_path)));
+        // `--play <file>` and `--play=<file>`.
+        let a = parse_cli_args([OsString::from("--play"), raw_path.clone()]);
+        assert_eq!(a.headless_play.as_deref(), Some(raw_path.as_os_str()));
+        let mut eq = OsString::from("--play=");
+        eq.push(&raw_path);
+        let a = parse_cli_args([eq]);
+        assert_eq!(a.headless_play.as_deref(), Some(raw_path.as_os_str()));
+        // Relative forwarded path absolutizes without mangling.
+        let rel = OsString::from_vec(b"sub/bad-\xff.mcr".to_vec());
+        let a = parse_cli_args([rel.clone()]);
+        let forwarded = a.forwarded_file_arg().expect("file forwarded");
+        assert!(forwarded.is_absolute(), "{forwarded:?}");
+        assert!(forwarded
+            .as_os_str()
+            .as_encoded_bytes()
+            .ends_with(rel.as_encoded_bytes()));
+        // A non-UTF-8 non-`.mcr` arg is still an unknown-argument
+        // usage error, never silently dropped or flag-matched.
+        let bad = OsString::from_vec(b"--\xff".to_vec());
+        let a = parse_cli_args([bad.clone()]);
+        assert_eq!(a.unknown_arg(), Some(bad.as_os_str()));
+        assert_eq!(a.file, None);
+    }
+
     #[test]
     fn unknown_args_are_usage_errors_not_silent_gui_launches() {
         // Typo'd flags, non-.mcr files and extra positionals used to
@@ -894,7 +979,7 @@ mod tests {
         ] {
             assert_eq!(
                 parse_cli_args(args.clone()).unknown_arg(),
-                Some(bad),
+                Some(OsStr::new(bad)),
                 "{args:?}"
             );
         }
@@ -927,11 +1012,11 @@ mod tests {
         // The separator / -psn_ prefix still finds the file.
         assert_eq!(
             parse_cli_args(["--", "-odd.mcr"]).file.as_deref(),
-            Some("-odd.mcr")
+            Some(OsStr::new("-odd.mcr"))
         );
         assert_eq!(
             parse_cli_args(["-psn_0_12345", "x.mcr"]).file.as_deref(),
-            Some("x.mcr")
+            Some(OsStr::new("x.mcr"))
         );
         let a = parse_cli_args(["--", "sub/rel.mcr"]);
         assert!(a.forwarded_file_arg().unwrap().ends_with("rel.mcr"));
@@ -1004,7 +1089,7 @@ mod tests {
         };
         let a = parse_cli_args(["x.mcr", "/c"]);
         let l = ui_launch(&a, &s);
-        assert_eq!(l.file.as_deref(), Some("x.mcr"));
+        assert_eq!(l.file.as_deref(), Some(OsStr::new("x.mcr")));
         assert!(l.autoplay); // setting supplies /a
         assert!(l.autoclose);
         assert!(!l.scheduler);

@@ -594,6 +594,13 @@ pub fn parse_command_string_auto(text: &str) -> Result<Option<SharedCommand>, Pa
 /// (a new dependency), not a byte-pattern sniff. Re-saving such a file
 /// as UTF-8 from its original editor is the supported path.
 pub fn read_text_csharp(path: &str) -> std::io::Result<String> {
+    read_text_csharp_path(std::path::Path::new(path))
+}
+
+/// [`read_text_csharp`] taking a `Path` verbatim — a non-UTF-8
+/// file name (legal on Unix, e.g. from argv) must reach the open
+/// byte-for-byte instead of through a lossy `String`.
+pub fn read_text_csharp_path(path: &std::path::Path) -> std::io::Result<String> {
     // A FIFO/device/socket path would block the open/read indefinitely
     // (no writer, a terminal waiting for input) and the GUI open path
     // has no cancel once the read starts — fail fast instead. Regular
@@ -608,7 +615,7 @@ pub fn read_text_csharp(path: &str) -> std::io::Result<String> {
             {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    format!("not a regular file: {path}"),
+                    format!("not a regular file: {}", path.display()),
                 ));
             }
         }
@@ -621,11 +628,14 @@ pub fn read_text_csharp(path: &str) -> std::io::Result<String> {
 /// before reading and again on the bytes actually read, so a file
 /// that grows between the two still fails with a clear error instead
 /// of being loaded whole.
-fn read_text_csharp_capped(path: &str, cap: u64) -> std::io::Result<String> {
+fn read_text_csharp_capped(path: &std::path::Path, cap: u64) -> std::io::Result<String> {
     let too_large = |len: u64| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("macro file is too large: {path} ({len} bytes, limit {cap} bytes)"),
+            format!(
+                "macro file is too large: {} ({len} bytes, limit {cap} bytes)",
+                path.display()
+            ),
         )
     };
     if let Ok(meta) = std::fs::metadata(path) {
@@ -1741,10 +1751,10 @@ mod tests {
         ));
         std::fs::write(&path, "ENDIF\n".repeat(20)).unwrap();
         let path_str = path.to_string_lossy().into_owned();
-        let err = read_text_csharp_capped(&path_str, 10).unwrap_err();
+        let err = read_text_csharp_capped(std::path::Path::new(&path_str), 10).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("too large"), "{err}");
-        assert!(read_text_csharp_capped(&path_str, 1_000).is_ok());
+        assert!(read_text_csharp_capped(std::path::Path::new(&path_str), 1_000).is_ok());
         let _ = std::fs::remove_file(&path);
     }
 }
