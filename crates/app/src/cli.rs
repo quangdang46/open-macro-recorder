@@ -250,8 +250,10 @@ pub fn version_line(name: &str) -> String {
 /// genuinely non-UTF-8 argument still degrades to U+FFFD. Lossless
 /// argv would need `OsString`-typed APIs through the whole stack —
 /// out of scope; the FILE-CONTENT paths (`--play`, `compile_macro`,
-/// `openrecorder-compile`) no longer lossy-convert the path itself
-/// (they read the `Path` verbatim, capped, + `decode_csharp_bytes`).
+/// `openrecorder-compile`, and the `openrecorder-run` positional,
+/// which parses `args_os` itself) no longer lossy-convert the path
+/// itself (they read the `Path` verbatim, capped, +
+/// `decode_csharp_bytes`).
 pub fn env_args_lossy() -> impl Iterator<Item = String> {
     std::env::args_os().map(|a| a.to_string_lossy().into_owned())
 }
