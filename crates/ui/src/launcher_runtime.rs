@@ -942,11 +942,29 @@ impl LauncherRuntime {
     /// queued by [`LauncherPlaybackHost`] — the launcher binary services
     /// them with real dialogs each tick, like `RecorderApp::take_ui_requests`.
     pub fn drain_ui_requests(&self) -> Vec<UiRequest> {
+        self.drain_ui_requests_presented(true)
+    }
+
+    /// [`Self::drain_ui_requests`] for a shell whose window may not
+    /// have been presented yet (start-minimized to the tray). While
+    /// `window_presented` is false, backend warnings stay queued in
+    /// the host instead of popping a floating dialog over a window
+    /// the user has never seen: the stderr line was already logged
+    /// when the warning was raised, and the first drain after the
+    /// window is shown surfaces each warning exactly once (the
+    /// seen-set below is only touched on that drain). Playback UI
+    /// requests still drain — a macro the user started by hotkey
+    /// keeps its message boxes and prompts.
+    pub fn drain_ui_requests_presented(&self, window_presented: bool) -> Vec<UiRequest> {
         // Same backend-warning surfacing as
         // `RecorderApp::take_ui_requests`: portal denial during
         // launcher playback/hotkey registration must reach the
         // user, not just stderr.
-        let warnings = self.inner.host.take_backend_warnings();
+        let warnings = if window_presented {
+            self.inner.host.take_backend_warnings()
+        } else {
+            Vec::new()
+        };
         if !warnings.is_empty() {
             let mut seen = self
                 .inner
@@ -3028,6 +3046,62 @@ mod tests {
         assert!(rt.set_enabled(1, false));
         assert_eq!(host.calls_named("try_register_hotkey").len(), 3);
         assert!(rt.entries()[2].registered, "c must take over the chord");
+    }
+
+    #[test]
+    fn backend_warning_defers_until_window_presented() {
+        // Start-minimized to the tray: the session diagnostic is
+        // raised at host creation, before the user has seen the
+        // launcher window. Draining while unpresented must not
+        // turn it into a floating dialog (and must not consume
+        // it); the first presented drain surfaces it exactly once.
+        // Playback requests still drain while unpresented.
+        let (rt, host) = runtime_with(vec![]);
+        let _ = rt.drain_ui_requests_presented(false);
+        host.push_backend_warning("Wayland-native session: hotkeys are no-ops");
+        host.push_backend_warning("Wayland-native session: hotkeys are no-ops");
+        rt.inner
+            .ui_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(UiRequest::PlaybackWaitUser { waiting: true });
+
+        let requests = rt.drain_ui_requests_presented(false);
+        assert!(
+            !requests
+                .iter()
+                .any(|r| matches!(r, UiRequest::ShowMessageTitled { .. })),
+            "warning dialog queued before first presentation ({} requests)",
+            requests.len()
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|r| matches!(r, UiRequest::PlaybackWaitUser { waiting: true })),
+            "playback request must still drain while unpresented"
+        );
+        // Repeated unpresented ticks keep deferring, not dropping.
+        assert!(rt.drain_ui_requests_presented(false).is_empty());
+
+        let requests = rt.drain_ui_requests_presented(true);
+        let warnings: Vec<&str> = requests
+            .iter()
+            .filter_map(|r| match r {
+                UiRequest::ShowMessageTitled { text, title } if title == "Warning" => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            warnings,
+            vec!["Wayland-native session: hotkeys are no-ops"],
+            "deferred warning must surface exactly once on presentation"
+        );
+        assert!(
+            rt.drain_ui_requests_presented(true).is_empty(),
+            "warning dialog repeated after presentation"
+        );
     }
 
     #[test]

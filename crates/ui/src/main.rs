@@ -1853,6 +1853,13 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // undrained queue stays put so the next tick retries.
         let finish_in_progress = Cell::new(false);
         let mut window_visible: Option<bool> = None;
+        // One-shot latch: has the main window been presented
+        // (visible, not minimized) at least once? Backend warnings
+        // raised at host creation stay queued until then instead
+        // of popping a dialog before the window is seen (see
+        // `take_ui_requests_presented`); once presented, later
+        // hide/minimize cycles keep the existing behaviour.
+        let mut main_window_presented = false;
         let mut hide_ticks = 0u32;
         let mut strip_hide_ticks = 0u32;
         let mut playback_hide_ticks = 0u32;
@@ -2238,13 +2245,25 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     refresh.set(true);
                 }
 
+                // First presentation releases backend warnings
+                // queued at host creation; a launch the window
+                // manager starts minimized defers them to the
+                // restore tick instead of floating a dialog first.
+                if !main_window_presented
+                    && win.window().is_visible()
+                    && !win.window().is_minimized()
+                    && !ui::strips::native_window_minimized(win.window())
+                {
+                    main_window_presented = true;
+                }
+
                 // Playback-host UI requests — real dialogs via dialog_shell
                 // (incl. the duplicate-LABEL `ShowMessage` from the playback
                 // collection, `MessageBox.Show(text, "Warning", OK, 64)`).
                 for req in if blocking_dialog {
                     Vec::new()
                 } else {
-                    recorder.take_ui_requests()
+                    recorder.take_ui_requests_presented(main_window_presented)
                 } {
                     // A panic inside the request drain would unwind through
                     // the Slint tick trampoline and abort — surface it via
