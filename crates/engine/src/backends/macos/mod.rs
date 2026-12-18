@@ -1146,6 +1146,17 @@ impl PlatformHost for MacosHost {
     /// playback error, not silent success. The trait default
     /// assumed success, so this arm never reported a failure.
     fn open_url_checked(&self, url: &str) -> Result<(), String> {
+        self.open_url_checked_stoppable(url, &|| false)
+    }
+
+    fn open_url_checked_stoppable(
+        &self,
+        url: &str,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        if is_stopped() {
+            return Ok(());
+        }
         // A dash-leading target would be parsed by `open` as an
         // option (its `--` support is unverified on a real Mac —
         // DOC-20): a real dash-leading file opens via its absolute
@@ -1161,9 +1172,12 @@ impl PlatformHost for MacosHost {
         let target = crate::backends::launcher_url_target(&expanded, &cwd)?;
         let mut cmd = Command::new("/usr/bin/open");
         cmd.arg(&target);
-        match output_with_timeout(cmd, Duration::from_secs(5)) {
+        match output_with_timeout_stoppable(cmd, Duration::from_secs(5), is_stopped) {
             Some(out) if out.status.success() => Ok(()),
             Some(out) => Err(format!("open exited with {}", out.status)),
+            // Stop abandoned the launcher wait: the launch already
+            // happened, playback just must finish promptly.
+            None if is_stopped() => Ok(()),
             None => Err("open did not finish".to_string()),
         }
     }
@@ -1195,12 +1209,38 @@ impl PlatformHost for MacosHost {
     /// macOS analogue of the Windows `runas` verb / Linux
     /// `pkexec`; it used to be ignored, silently launching
     /// unprivileged. A declined password prompt is an `Err` here.
+    fn open_file_stoppable(
+        &self,
+        path: &str,
+        arguments: &str,
+        run_as_admin: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        if let Err(e) = self.open_file_checked_stoppable(path, arguments, run_as_admin, is_stopped)
+        {
+            self.log_and_queue_warning("open-file-failed", format!("could not open {path}: {e}"));
+        }
+    }
+
     fn open_file_checked(
         &self,
         path: &str,
         arguments: &str,
         run_as_admin: bool,
     ) -> Result<(), String> {
+        self.open_file_checked_stoppable(path, arguments, run_as_admin, &|| false)
+    }
+
+    fn open_file_checked_stoppable(
+        &self,
+        path: &str,
+        arguments: &str,
+        run_as_admin: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        if is_stopped() {
+            return Ok(());
+        }
         // Environment spellings (`~/tool.sh`, `$HOME/tool.sh`,
         // `%USERPROFILE%\notes.txt`) expand first: `ShellExecuteW`
         // expands `%VAR%` on Windows, but `open` expands nothing,
@@ -1281,9 +1321,10 @@ impl PlatformHost for MacosHost {
         cmd.args(crate::backends::macos_open_file_argv(&target, arguments));
         // cross-platform design `Run` does `WaitForExit(5000)` — a bare `spawn()` drop
         // leaves `open` unreaped (zombie) and skips the bounded wait.
-        match output_with_timeout(cmd, Duration::from_secs(5)) {
+        match output_with_timeout_stoppable(cmd, Duration::from_secs(5), is_stopped) {
             Some(out) if out.status.success() => Ok(()),
             Some(out) => Err(format!("open exited with {}", out.status)),
+            None if is_stopped() => Ok(()),
             None => Err("open did not finish".to_string()),
         }
     }
@@ -1804,7 +1845,24 @@ fn run_tool(exe: &str, args: &[&str], what: &str) -> Option<String> {
 /// then return whatever was drained — the child's own output is
 /// already in the buffer by then; only a grandchild's late bytes
 /// can be cut off.
-fn output_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process::Output> {
+fn output_with_timeout(cmd: Command, timeout: Duration) -> Option<std::process::Output> {
+    output_with_timeout_stoppable(cmd, timeout, &|| false)
+}
+
+/// [`output_with_timeout`] polling the playback stop flag: a stop
+/// landing during the wait abandons it at once (detaching a reaper,
+/// never killing the launcher — same outcome as the Linux
+/// launcher wait) and returns `None`; callers that pass a real
+/// stop flag map that to a prompt `Ok`. A stop already set at
+/// entry spawns nothing.
+fn output_with_timeout_stoppable(
+    mut cmd: Command,
+    timeout: Duration,
+    is_stopped: &dyn Fn() -> bool,
+) -> Option<std::process::Output> {
+    if is_stopped() {
+        return None;
+    }
     let mut child = cmd.spawn().ok()?;
     // Stored output is capped (callers read a status or a short AX
     // reply); draining continues past the cap so the child never
@@ -1859,8 +1917,14 @@ fn output_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::proce
                     stderr: take(stderr),
                 });
             }
-            Ok(None) if std::time::Instant::now() < deadline => {
+            Ok(None) if !is_stopped() && std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) if is_stopped() => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return None;
             }
             Ok(None) => {
                 let _ = child.kill();

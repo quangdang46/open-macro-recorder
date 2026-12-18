@@ -95,7 +95,19 @@ impl MacroCommand for UrlCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         // `Process.Start(URL)` throws on launch failure -> engine
         // error; `open_url_checked` surfaces the shell's failure code.
-        if let Err(e) = ctx.host.open_url_checked(&self.url) {
+        // Stoppable form: a stop landing after the worker's
+        // boundary check launches nothing, and a stop during the
+        // launcher wait (seconds on Linux/macOS) abandons it
+        // instead of holding playback finish for the full bound.
+        // The entry check also covers hosts whose launch cannot
+        // be polled (Windows `ShellExecuteW`).
+        if ctx.playback.is_stopped() {
+            return None;
+        }
+        if let Err(e) = ctx
+            .host
+            .open_url_checked_stoppable(&self.url, &|| ctx.playback.is_stopped())
+        {
             panic!("{e}");
         }
         None
@@ -139,10 +151,18 @@ impl MacroCommand for FileOpenCommand {
         // `try { Host.OpenFile?.Invoke(...) } catch { }` — a throwing
         // backend is swallowed silently and the command still counts as
         // executed (returns null; no "Error executing command" message).
+        // Entry stop check like OPEN WEBSITE: no launch after abort.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         let host = ctx.host;
+        let playback = &*ctx.playback;
         let (path, args, admin) = (&self.filename, &self.arguments, self.run_as_administrator);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            host.open_file(path, args, admin);
+            // Stoppable form, like OPEN WEBSITE: no launch after a
+            // stop that landed past the boundary check, and the
+            // launcher/association waits abandon promptly on stop.
+            host.open_file_stoppable(path, args, admin, &|| playback.is_stopped());
         }));
         None
     }
@@ -1756,6 +1776,28 @@ mod tests {
             [("/a".to_string(), "-v".to_string(), true)]
         );
         assert_eq!(*host.vpn.lock().unwrap(), ["VPN"]);
+    }
+
+    #[test]
+    fn open_url_and_file_do_not_launch_after_stop() {
+        // Stop can land between the worker's command-boundary check
+        // and this command's entry: launching then opens a browser /
+        // app after the user aborted playback.
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        pb.stopped.store(true, Ordering::SeqCst);
+        let mut u = UrlCommand {
+            url: "https://x".into(),
+        };
+        run(&mut u, &host, &mut pb);
+        let mut f = FileOpenCommand {
+            filename: "/a".into(),
+            arguments: String::new(),
+            run_as_administrator: false,
+        };
+        run(&mut f, &host, &mut pb);
+        assert!(host.opened_urls.lock().unwrap().is_empty());
+        assert!(host.opened_files.lock().unwrap().is_empty());
     }
 
     #[test]

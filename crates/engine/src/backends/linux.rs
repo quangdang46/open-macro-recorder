@@ -5292,6 +5292,13 @@ impl PlatformHost for LinuxHost {
     fn open_url_checked(&self, url: &str) -> Result<(), String> {
         self.inner.open_url_checked(url)
     }
+    fn open_url_checked_stoppable(
+        &self,
+        url: &str,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        self.inner.open_url_checked_stoppable(url, is_stopped)
+    }
     fn open_file(&self, path: &str, arguments: &str, run_as_admin: bool) {
         // Playback swallows launch failure (specified
         // `try { } catch { }`), but the failure must not pass
@@ -5314,6 +5321,34 @@ impl PlatformHost for LinuxHost {
         run_as_admin: bool,
     ) -> Result<(), String> {
         self.inner.open_file_checked(path, arguments, run_as_admin)
+    }
+    fn open_file_stoppable(
+        &self,
+        path: &str,
+        arguments: &str,
+        run_as_admin: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) {
+        // Same reporting as `open_file`, over the stoppable launch.
+        if let Err(e) =
+            self.inner
+                .open_file_checked_stoppable(path, arguments, run_as_admin, is_stopped)
+        {
+            self.log_and_queue_first_warning(
+                "open-file-failed",
+                format!("could not open {path}: {e}"),
+            );
+        }
+    }
+    fn open_file_checked_stoppable(
+        &self,
+        path: &str,
+        arguments: &str,
+        run_as_admin: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        self.inner
+            .open_file_checked_stoppable(path, arguments, run_as_admin, is_stopped)
     }
 
     // ---- misc ----
