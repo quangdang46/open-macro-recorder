@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head e479fb2: engine csharp_runner 32/0, ui os_close
+  5/0 under Xvfb): RUN CSHARP's post-exit pipe drains (probe, run
+  success and crash arms) now poll stop every 20 ms and abandon
+  promptly when a grandchild holds the pipe, instead of holding
+  playback finish (or the crash dialog) for the full ~2-4 s drain
+  bound after the user pressed stop; no-stop behaviour is unchanged
+  (late grandchild output is still collected, timeout semantics
+  kept) and no grandchild is killed. And the playback-strip
+  OS-close residual closed as stale — recorder, launcher and
+  compiled-runner strips already stop playback on OS close since
+  091ac98; source-pin tests now guard the `on_close_requested`
+  registration so removing the wiring cannot silently strand a
+  run again. Residuals: an abandoned drain thread lingers until
+  the grandchild closes the pipe (by design), capture host calls
+  and modal elevation prompts are not interruptible from the
+  engine, and real-desktop Alt+F4/launcher behaviour remains
+  DOC-20.
+- Two more audit slices merged 2026-12-19 (targeted tests green on
   the merged head 232eb09: engine misc/launcher 33/0, ui
   copy/save-pick/compile-dialog 6/0 under Xvfb; slice-level
   aarch64-apple-darwin and x86_64-pc-windows-gnu engine
@@ -324,9 +342,8 @@ verified on the target platform.
   kept recording with the main window hidden and no stop control
   reachable, including a close that lands while recording is
   still starting. Residuals: the launcher type-ahead has the same
-  no-anchor skip pattern and the playback strip has no OS-close
-  handler yet (same stranding class), both queued as follow-up
-  slices; real-desktop Alt+F4/WM behaviour remains DOC-20.
+  no-anchor skip pattern and the playback strip OS-close handler has since
+  landed (091ac98, pinned 2026-12-19); real-desktop Alt+F4/WM behaviour remains DOC-20.
 - Two more audit slices merged 2026-12-18 (targeted tests green on
   the merged head: ui edit_flow + save_pick/compile_dialog 149/0,
   app compile 21/0 + compile_run 2/0): direct delete/cut now
