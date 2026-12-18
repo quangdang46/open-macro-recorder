@@ -641,6 +641,46 @@ fn wait_child(
     }
 }
 
+/// Wait up to `wait` for a drain thread to deliver its tail at pipe
+/// EOF, polling the playback stop flag. The child has already exited
+/// when this runs, but a grandchild that inherited the pipe can hold
+/// it open long past the child's exit; a plain `recv_timeout(wait)`
+/// then kept playback finishing (and the crash report, on the
+/// non-zero arm) waiting out the full bound even after the user
+/// pressed stop. Polling abandons the wait within one poll interval
+/// of stop instead — the grandchild is left alone (it may be a
+/// detached helper the script meant to leave running), the drain
+/// thread stays parked on the pipe until EOF and its send then
+/// fails harmlessly, and output already tee'd live is unaffected.
+/// `None` means no tail arrived: stop, the bound expiring, or the
+/// drain thread dying; callers tell stop apart by re-checking
+/// `is_stopped`. A tail that is already (or nearly) ready is still
+/// collected even if stop is set, so the normal no-stop path and the
+/// EOF-beats-stop race keep their previous behaviour.
+fn recv_drain(
+    rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+    wait: Duration,
+    is_stopped: &dyn Fn() -> bool,
+) -> Option<Vec<u8>> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let deadline = Instant::now() + wait;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return rx.try_recv().ok();
+        }
+        match rx.recv_timeout(remaining.min(POLL_INTERVAL)) {
+            Ok(tail) => return Some(tail),
+            Err(RecvTimeoutError::Timeout) => {
+                if is_stopped() {
+                    return None;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
 fn dotnet_base(cmd: &str) -> Command {
     let mut c = Command::new(dotnet_exe());
     c.arg(cmd);
@@ -707,10 +747,15 @@ fn probe_dotnet_list(
         // The child has exited; the drain thread finishes at pipe
         // EOF. Bounded anyway: a grandchild that inherited the pipe
         // and holds it open must not wedge playback here (the tree
-        // kill on stop/timeout already covers the other arms).
-        WaitOutcome::Finished(_) => Ok(probe_rx
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap_or_default()),
+        // kill on stop/timeout already covers the other arms), and
+        // the bound polls stop so pressing stop during the drain
+        // abandons it promptly instead of waiting it out.
+        WaitOutcome::Finished(_) => match recv_drain(&probe_rx, Duration::from_secs(2), is_stopped)
+        {
+            Some(out) => Ok(out),
+            None if is_stopped() => Err(RunCSharpOutcome::Stopped),
+            None => Ok(Vec::new()),
+        },
     }
 }
 
@@ -980,27 +1025,50 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
     let run_outcome = wait_child(&mut child, is_stopped, None);
     clear_active_child(run_pid);
     // Bounded like the probe drain: a grandchild holding a pipe
-    // open must not wedge playback after the script ended. The
-    // stop arm waits only briefly — the tree was just killed, so
-    // EOF is imminent, and stop must stay prompt.
+    // open must not wedge playback after the script ended (the
+    // non-zero arm drains both pipes, so up to ~4 s). The finished
+    // arms poll stop during that bound: pressing stop while a
+    // grandchild holds a pipe abandons the drain promptly and
+    // reports Stopped instead of holding playback finish (or a
+    // crash dialog) hostage to the grandchild. The already-stopped
+    // arm keeps its plain brief wait — the tree was just killed, so
+    // EOF is imminent, and the tail is worth collecting for the log.
     let drain_tail = |rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>, wait: Duration| {
-        rx.and_then(|rx| rx.recv_timeout(wait).ok())
-            .unwrap_or_default()
+        rx.and_then(|rx| recv_drain(&rx, wait, is_stopped))
     };
     match run_outcome {
         WaitOutcome::Stopped | WaitOutcome::TimedOut => {
             // TimedOut is unreachable: no timeout set on the run phase.
-            log_stdout_tail(&drain_tail(stdout_rx, Duration::from_millis(500)));
+            let tail = stdout_rx
+                .and_then(|rx| rx.recv_timeout(Duration::from_millis(500)).ok())
+                .unwrap_or_default();
+            log_stdout_tail(&tail);
             RunCSharpOutcome::Stopped
         }
         WaitOutcome::Finished(status) if status.success() => {
-            log_stdout_tail(&drain_tail(stdout_rx, Duration::from_secs(2)));
-            RunCSharpOutcome::Executed
+            match drain_tail(stdout_rx, Duration::from_secs(2)) {
+                Some(tail) => {
+                    log_stdout_tail(&tail);
+                    RunCSharpOutcome::Executed
+                }
+                None if is_stopped() => RunCSharpOutcome::Stopped,
+                // Bound expired with a grandchild still holding the
+                // pipe: the script itself succeeded.
+                None => RunCSharpOutcome::Executed,
+            }
         }
         WaitOutcome::Finished(status) => {
-            let stdout_tail = drain_tail(stdout_rx, Duration::from_secs(2));
+            let stdout_tail = match drain_tail(stdout_rx, Duration::from_secs(2)) {
+                Some(tail) => tail,
+                None if is_stopped() => return RunCSharpOutcome::Stopped,
+                None => Vec::new(),
+            };
             log_stdout_tail(&stdout_tail);
-            let stderr_tail = drain_tail(stderr_rx, Duration::from_secs(2));
+            let stderr_tail = match drain_tail(stderr_rx, Duration::from_secs(2)) {
+                Some(tail) => tail,
+                None if is_stopped() => return RunCSharpOutcome::Stopped,
+                None => Vec::new(),
+            };
             let mut detail = crash_detail(&String::from_utf8_lossy(&stderr_tail));
             if detail.is_empty() {
                 // The script printed its diagnostics to stdout and
@@ -1267,6 +1335,15 @@ mod tests {
     /// - `stdout-crash`: running a DLL prints to stdout, exits 3.
     /// - `grandchild`: running a DLL backgrounds `sleep 30`, records
     ///   its pid in `$STUB_MARKER`, and waits (stop tree-kill test).
+    /// - `drain-grandchild` / `drain-grandchild-crash`: running a DLL
+    ///   backgrounds `sleep 30` (pid in `$STUB_MARKER`, holding both
+    ///   pipes) and exits 0 / 134 at once (post-exit drain tests).
+    /// - `drain-late-crash`: running a DLL backgrounds a helper that
+    ///   writes the unhandled-exception line to stderr after 1 s and
+    ///   exits, then exits 3 at once (drain collects late output).
+    /// - `probe-drain-grandchild`: `--list-runtimes` backgrounds
+    ///   `sleep 30` (pid in `$STUB_MARKER`, holding stdout), prints
+    ///   the runtime line, and exits (probe drain test).
     /// - `sdk-older-than-runtime`: runtime 9.0 but only SDK 8.0 —
     ///   building `net9.0` fails NETSDK1045 like a real SDK.
     /// - `no-sdk`: runtime 8.0, no SDK installed at all.
@@ -1292,6 +1369,10 @@ case "$1" in
       probe-sleep)
         sleep 8
         echo "Microsoft.NETCore.App 8.0.0 [/fake/shared/Microsoft.NETCore.App]"
+        ;;
+      probe-drain-grandchild)
+        sleep 30 &
+        echo $! >> "$STUB_MARKER"
         ;;
     esac
     case "$STUB_MODE" in
@@ -1340,6 +1421,22 @@ case "$1" in
         sleep 30 &
         echo $! >> "$STUB_MARKER"
         wait
+        ;;
+      drain-grandchild)
+        sleep 30 &
+        echo $! >> "$STUB_MARKER"
+        echo "script output"
+        ;;
+      drain-grandchild-crash)
+        sleep 30 &
+        echo $! >> "$STUB_MARKER"
+        echo "Unhandled exception. System.InvalidOperationException: boom from script" >&2
+        exit 134
+        ;;
+      drain-late-crash)
+        ( sleep 1; echo "Unhandled exception. System.InvalidOperationException: late boom" >&2 ) &
+        echo $! >> "$STUB_MARKER"
+        exit 3
         ;;
       crash)
         echo "Unhandled exception. System.InvalidOperationException: boom from script" >&2
@@ -1617,6 +1714,127 @@ esac
                 unsafe { libc::kill(grandchild, libc::SIGKILL) };
             }
             assert!(!alive, "grandchild {grandchild} survived playback stop");
+        }
+
+        /// Run the stub with stop landing `delay` after start;
+        /// returns the stub (for marker cleanup), outcome, elapsed.
+        fn run_csharp_stopping_after(
+            mode: &str,
+            delay: Duration,
+        ) -> (StubDotnet, RunCSharpOutcome, Duration) {
+            let stub = StubDotnet::new(mode);
+            let stopped = std::sync::Arc::new(AtomicBool::new(false));
+            let stopper = {
+                let stopped = std::sync::Arc::clone(&stopped);
+                std::thread::spawn(move || {
+                    std::thread::sleep(delay);
+                    stopped.store(true, Ordering::SeqCst);
+                })
+            };
+            let start = Instant::now();
+            let stopped_flag = std::sync::Arc::clone(&stopped);
+            let out = run_csharp("class Program { static void Main() {} }", &|| {
+                stopped_flag.load(Ordering::SeqCst)
+            });
+            let elapsed = start.elapsed();
+            let _ = stopper.join();
+            (stub, out, elapsed)
+        }
+
+        /// Kill the grandchild whose pid the stub recorded first in
+        /// the marker, so a pipe-holding `sleep 30` is not leaked
+        /// into the test machine (abandoning the drain must not kill
+        /// it — that is the point — so the test cleans up itself).
+        fn kill_recorded_grandchild(stub: &StubDotnet) {
+            if let Some(pid) = stub
+                .marker_contents()
+                .lines()
+                .next()
+                .and_then(|l| l.trim().parse::<i32>().ok())
+            {
+                // SAFETY: pid recorded by our own stub child.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+
+        #[test]
+        fn stub_dotnet_stop_during_post_exit_drain_returns_promptly() {
+            // The script exits at once but a grandchild holds both
+            // pipes: playback then sits in the post-exit drain bound
+            // (2 s). Stop pressed during that drain must abandon it
+            // promptly, not wait the bound out. Stop lands at 700 ms,
+            // long after the stub child exited into the drain.
+            let (stub, out, elapsed) =
+                run_csharp_stopping_after("drain-grandchild", Duration::from_millis(700));
+            kill_recorded_grandchild(&stub);
+            assert_eq!(out, RunCSharpOutcome::Stopped);
+            assert!(
+                elapsed < Duration::from_millis(1500),
+                "stop during post-exit drain waited out the bound: {elapsed:?}"
+            );
+        }
+
+        #[test]
+        fn stub_dotnet_stop_during_crash_drain_returns_promptly() {
+            // Same pipe-holding grandchild on the non-zero arm, which
+            // drains stdout then stderr (up to ~4 s): stop during the
+            // drain returns Stopped promptly instead of holding
+            // playback finish for both bounds and then surfacing a
+            // crash dialog the user already stopped past.
+            let (stub, out, elapsed) =
+                run_csharp_stopping_after("drain-grandchild-crash", Duration::from_millis(700));
+            kill_recorded_grandchild(&stub);
+            assert_eq!(out, RunCSharpOutcome::Stopped);
+            assert!(
+                elapsed < Duration::from_millis(1500),
+                "stop during crash drain waited out the bounds: {elapsed:?}"
+            );
+        }
+
+        #[test]
+        fn stub_dotnet_stop_during_probe_drain_returns_promptly() {
+            // The probe child exits but a grandchild holds its stdout
+            // pipe: stop during the probe's post-exit drain abandons
+            // it promptly (previously the full 2 s, then a bogus
+            // DotnetMissing from the empty tail).
+            let (stub, out, elapsed) =
+                run_csharp_stopping_after("probe-drain-grandchild", Duration::from_millis(700));
+            kill_recorded_grandchild(&stub);
+            assert_eq!(out, RunCSharpOutcome::Stopped);
+            assert!(
+                elapsed < Duration::from_millis(1500),
+                "stop during probe drain waited out the bound: {elapsed:?}"
+            );
+        }
+
+        #[test]
+        fn stub_dotnet_post_exit_drain_without_stop_collects_late_output() {
+            // No stop: the drain must still wait for pipe EOF within
+            // its bound and collect output a grandchild writes after
+            // the script itself exited — abandoning early would lose
+            // the crash detail. The helper writes at 1 s, so the run
+            // takes ~1 s, well under the 2 s + 2 s bounds.
+            let _stub = StubDotnet::new("drain-late-crash");
+            let start = Instant::now();
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            let elapsed = start.elapsed();
+            match out {
+                RunCSharpOutcome::NonZeroExit(3, detail) => {
+                    assert!(
+                        detail.contains("late boom"),
+                        "late grandchild output lost from crash detail: {detail}"
+                    );
+                }
+                other => panic!("expected NonZeroExit(3, ..), got {other:?}"),
+            }
+            assert!(
+                elapsed >= Duration::from_millis(900),
+                "drain returned before the late output arrived: {elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(3500),
+                "drain waited out its bounds despite EOF: {elapsed:?}"
+            );
         }
 
         #[test]
