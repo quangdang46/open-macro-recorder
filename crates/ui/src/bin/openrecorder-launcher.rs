@@ -133,6 +133,12 @@ struct LauncherState {
     /// owner window cannot be clicked — no New/Delete/Play/Edit/sort/
     /// checkbox/selection until it closes.
     dialog_open: bool,
+    /// An exit save/confirm prompt is on screen. Distinct from
+    /// `dialog_open`: tray Exit must still run while an edit/settings
+    /// dialog is modal, but a second exit arriving during the first
+    /// exit's own prompt (the tick can fire inside the prompt's nested
+    /// modal loop) must not stack a second save/confirm.
+    exit_prompt_open: bool,
     /// ListView incremental-search buffer + last keystroke time.
     type_buf: String,
     type_at: std::time::Instant,
@@ -148,6 +154,7 @@ impl LauncherState {
             sort_col: -1,
             sort_asc: true,
             dialog_open: false,
+            exit_prompt_open: false,
             selection: BTreeSet::new(),
             anchor: None,
             marquee_snapshot: None,
@@ -431,6 +438,36 @@ fn should_exit_after_save(
             openrecorder_engine::err_line!("openrecorder-launcher: cannot save hotkeys: {e}");
             confirm(&e)
         }
+    }
+}
+
+/// Run the exit save/confirm with the owner latched modal:
+/// `dialog_open` so the prompt's nested modal loop can't stack a
+/// second owner action, `exit_prompt_open` so a second tray/forwarded
+/// Exit arriving during the prompt is recognised as a re-entry (tray
+/// Exit itself is not blocked by a modal edit/settings dialog).
+/// Both flags are restored to their prior values afterwards — a
+/// pre-existing modal dialog stays modal. The restore also runs when
+/// the save/prompt panics (the native prompt's modal loop is
+/// panic-capable, same as `delete_selected`'s confirm): a latched
+/// `dialog_open` left behind would veto the OS close and deaden
+/// every owner handler, leaving tray Exit as the only way out.
+fn with_exit_prompt_latched<T>(state: &Rc<RefCell<LauncherState>>, f: impl FnOnce() -> T) -> T {
+    let was_dialog_open = state.borrow().dialog_open;
+    {
+        let mut st = state.borrow_mut();
+        st.dialog_open = true;
+        st.exit_prompt_open = true;
+    }
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    {
+        let mut st = state.borrow_mut();
+        st.dialog_open = was_dialog_open;
+        st.exit_prompt_open = false;
+    }
+    match out {
+        Ok(v) => v,
+        Err(payload) => std::panic::resume_unwind(payload),
     }
 }
 
@@ -790,16 +827,22 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         // (restores the cursor, releases modifier KeyUps, stops the mouse
         // pause poll) before unregistering the playback hotkeys — stop
         // the engine first, same ordering as `playback_strip_close`.
+        // A second Exit arriving while the first exit's save/confirm
+        // prompt is up (tray menu / forwarded request serviced by the
+        // tick inside the prompt's nested modal loop) must not stack
+        // a second save/confirm — the first prompt decides.
+        if state.borrow().exit_prompt_open {
+            return;
+        }
         let runtime = state.borrow().runtime.clone();
         // Save BEFORE stopping playback: on a save failure the user
         // may stay (see `should_exit_after_save`), and then nothing
-        // should have been torn down. Latch `dialog_open` around the
-        // prompt like `delete_selected` so its modal loop can't stack
-        // a second exit/confirm.
-        let was_dialog_open = state.borrow().dialog_open;
-        state.borrow_mut().dialog_open = true;
-        let exit = should_exit_after_save(runtime.save(), confirm_exit_despite_save_failure);
-        state.borrow_mut().dialog_open = was_dialog_open;
+        // should have been torn down. Latch the owner modal around
+        // the prompt like `delete_selected` so its modal loop can't
+        // stack a second exit/confirm.
+        let exit = with_exit_prompt_latched(state, || {
+            should_exit_after_save(runtime.save(), confirm_exit_despite_save_failure)
+        });
         if !exit {
             return;
         }
@@ -2963,7 +3006,8 @@ mod tests {
     use super::{
         apply_delete_remap, click_selection, marquee_selection, minimize_to_tray_action,
         recover_edit_dialog_open_failure, row_entry, should_exit_after_save, sorted_row_order,
-        type_ahead_active, type_ahead_target, HotkeyEntry, LauncherState, MinimizeToTrayAction,
+        type_ahead_active, type_ahead_target, with_exit_prompt_latched, HotkeyEntry,
+        LauncherRuntime, LauncherState, MinimizeToTrayAction,
     };
     use openrecorder_ui::launcher_runtime::GHOST_ROW_ID_BASE;
     use std::cell::RefCell;
@@ -3459,6 +3503,63 @@ mod tests {
         };
         assert!(!should_exit_after_save(err(), |_| false));
         assert!(should_exit_after_save(err(), |_| true));
+    }
+
+    fn state_for_exit_latch_test() -> Rc<RefCell<LauncherState>> {
+        let runtime = LauncherRuntime::with_hosts(
+            openrecorder_ui::launcher::LauncherStore {
+                entries: Vec::new(),
+                start_minimized: true,
+            },
+            Arc::new(openrecorder_engine::backends::MockHost::new()),
+            Box::new(openrecorder_engine::backends::MockHost::new()),
+            openrecorder_engine::Settings::default(),
+        );
+        Rc::new(RefCell::new(LauncherState::new(runtime)))
+    }
+
+    /// The exit save/confirm runs with the owner latched modal, and
+    /// the latch must come off afterwards even when the save or the
+    /// prompt panics (the native prompt's modal loop is panic-capable,
+    /// same as `delete_selected`'s confirm): a latched `dialog_open`
+    /// left behind vetoes the OS close and deadens every owner
+    /// handler, so the window could never be closed or used again —
+    /// only a tray Exit retry would remain. A dialog that was already
+    /// modal before the exit attempt stays modal.
+    #[test]
+    fn exit_prompt_latch_restores_after_panic() {
+        let state = state_for_exit_latch_test();
+        // Latched while the prompt runs, restored on the normal path.
+        let latched = with_exit_prompt_latched(&state, || {
+            let st = state.borrow();
+            (st.dialog_open, st.exit_prompt_open)
+        });
+        assert_eq!(latched, (true, true));
+        assert!(!state.borrow().dialog_open);
+        assert!(!state.borrow().exit_prompt_open);
+
+        // Panic inside the prompt: flags restored before it resumes.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_exit_prompt_latched(&state, || panic!("prompt blew up"))
+        }));
+        assert!(panicked.is_err());
+        assert!(
+            !state.borrow().dialog_open,
+            "panic in exit prompt latched dialog_open"
+        );
+        assert!(
+            !state.borrow().exit_prompt_open,
+            "panic in exit prompt latched exit_prompt_open"
+        );
+
+        // Pre-existing modal dialog survives an exit attempt + panic.
+        state.borrow_mut().dialog_open = true;
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_exit_prompt_latched(&state, || panic!("prompt blew up"))
+        }));
+        assert!(panicked.is_err());
+        assert!(state.borrow().dialog_open);
+        assert!(!state.borrow().exit_prompt_open);
     }
 
     /// "Minimize to tray" with no tray to restore from (Linux has no
