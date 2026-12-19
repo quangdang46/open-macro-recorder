@@ -1497,6 +1497,27 @@ evidence from the named platform before it is marked done.
   re-register, hardlinks share one schedule, and real-desktop
   warning display remains DOC-20.
 
+- Three more audit slices merged 2026-12-19 (targeted tests green
+  on the merged head: engine hotkey 30/0+1 ignored, ui type_ahead
+  lib 18/0 + launcher bin 6/0, ui edit_flow 154/0, all Xvfb where
+  applicable): effective-chord duplicates (alias VK / stray
+  modifier bits from hand-edited settings) are now diagnosed
+  deterministically — playback abort wins over pause, main/record
+  hotkeys are first-wins with a warn-once naming both actions,
+  launcher chord comparisons and every backend duplicate check
+  compare the canonical effective chord, and stored values still
+  round-trip verbatim; the recorder type-ahead buffer also resets
+  on move/reorder/undo/redo/paste/find-hit/playback-finish/
+  recording-adopt/new-open/insert, while copy, no-op paste,
+  find-miss, empty undo and minimize/restore deliberately keep it;
+  and a failed Save-As to a different path no longer reads clean
+  or lets undo-to-old-content silence the unsaved-changes prompt
+  (the saved snapshot is invalidated until the next save/open/new).
+  Residuals: real Windows/macOS hotkey grabs and GUI
+  minimize/restore behaviour remain DOC-20, non-undo mutators that
+  restore saved content still prompt conservatively, and the
+  32 MiB undo-cap dirty path is pinned only at engine level.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
