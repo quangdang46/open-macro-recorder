@@ -152,6 +152,15 @@ pub(crate) fn interrupt_cleanup() {
         own_process_group,
         tracker,
     } = active;
+    if let Some(tracker) = &tracker {
+        // Final sweep while the child is still alive: on Linux
+        // an instantly daemonised `setsid` grandchild is adopted
+        // by the child (see `arm_linux_child_backstops`), so it
+        // is visible here even if no poll sweep ever ran; once
+        // the child is dead it reparents to init and the chain
+        // is lost.
+        tracker.scan_now();
+    }
     kill_tree(pid, own_process_group);
     if let Some(tracker) = tracker {
         // Stop the poller first so its final scan is merged
@@ -161,6 +170,10 @@ pub(crate) fn interrupt_cleanup() {
         // under a watchdog and must not hang on the poller.
         tracker.request_stop();
         tracker.wait_stopped(Duration::from_secs(1));
+        // One more sweep: children forked by a recorded
+        // descendant during the tree kill are still reachable
+        // through that descendant as a seed.
+        tracker.scan_now();
         tracker.kill_recorded();
     }
     if let Some(dir) = temp_dir {
@@ -209,15 +222,17 @@ fn kill_pid(_pid: u32) {}
 /// - Process group (`own_process_group`, Unix): the child was
 ///   spawned as leader of its own group, so `kill(-pid)` reaches
 ///   every member — including a grandchild that double-forked and
-///   was reparented to init, whose ppid chain no longer leads back
+///   was orphaned, whose ppid chain may no longer lead back
 ///   to `pid` at all (a daemonised helper holding the stdout pipe
 ///   or the temp project open survived stop/timeout that way). It
 ///   also reaches anything forked in the scan-to-kill window below.
 ///   Only a descendant that calls `setsid` itself (and is then
 ///   orphaned) escapes it — on Linux and macOS the
 ///   [`DescendantTracker`] recorded it (pid + process start
-///   time) while its ppid chain was intact and the
-///   stop/timeout/interrupt paths kill it from that record; on
+///   time; on Linux the child's subreaper adoption keeps it in
+///   the ppid tree even if it daemonised before the first sweep)
+///   and the stop/timeout/interrupt paths kill it from that
+///   record; on
 ///   Windows the kill-on-close job (no breakaway permitted)
 ///   already covers it.
 /// - ppid enumeration: descendants are collected BEFORE any kill —
@@ -231,6 +246,11 @@ fn kill_pid(_pid: u32) {}
 ///   group kill would hit the recorder itself. Probe/build have
 ///   no stdin and always get their own group; the run phase gets
 ///   one whenever stdin is not a terminal (GUI, headless).
+///   On Linux this enumeration also reaches an instantly
+///   daemonised `setsid` grandchild: the phase child is a child
+///   subreaper (see `arm_linux_child_backstops`), so the orphan
+///   reparents to the child, not to init, and stays in its ppid
+///   tree for as long as the child lives.
 fn kill_tree(pid: u32, own_process_group: bool) {
     let mut descendants = descendant_pids(pid);
     if own_process_group {
@@ -585,24 +605,31 @@ struct RecordedDescendants {
 /// nothing is killed: a helper the script deliberately left
 /// running stays running, exactly as before.
 ///
-/// Residuals, honestly: a descendant that daemonises, calls
-/// `setsid`, and loses its intermediate parent entirely before
-/// the first sweep that could see the chain (the initial sweep
-/// runs synchronously at spawn, then every
-/// [`DESCENDANT_POLL_INTERVAL`]) is never recorded and still
-/// escapes; closing that needs cgroup/ptrace-grade tracking,
-/// not polling. A hard kill of the recorder itself
+/// Residuals, honestly: on Linux the phase child is a child
+/// subreaper (see `arm_linux_child_backstops`), so a descendant
+/// that daemonises, calls `setsid`, and loses its intermediate
+/// parent before the first sweep is adopted by the child and
+/// recorded by the next sweep — or by the final sweep the
+/// stop/timeout/interrupt paths run before killing — for as
+/// long as the child lives. What still escapes on Linux: a
+/// grandchild whose phase child itself exits before any sweep
+/// could record it (indistinguishable from a detached helper
+/// left by a normally finishing script, which must survive),
+/// and a script that clears the subreaper flag on its own
+/// process. On macOS there is no subreaper, so the
+/// daemonise-before-first-sweep window remains there; the
+/// sweep also only sees processes we may inspect, so a
+/// descendant that changes owner (setuid helper) drops out of
+/// the record's view, though the `ps` ppid net and the process
+/// group still apply at kill time. The macOS sweep is
+/// compile-checked and its pure logic unit-tested, but not yet
+/// exercised on a real Mac. A hard kill of the recorder itself
 /// (`SIGKILL`) runs no cleanup at all — on Linux
 /// `PR_SET_PDEATHSIG` still terminates the direct child, but
-/// a recorded `setsid` grandchild survives it, and macOS has
-/// no equivalent backstop at all. On macOS the sweep only
-/// sees processes we may inspect, so a descendant that
-/// changes owner (setuid helper) drops out of the record's
-/// view; the `ps` ppid net and the process group still apply
-/// at kill time. The macOS sweep is compile-checked and its
-/// pure logic unit-tested, but not yet exercised on a real
-/// Mac. Elsewhere this is a no-op: Windows is covered by the
-/// kill-on-close job.
+/// a recorded `setsid` grandchild survives it (adopted orphans
+/// reparent to init when the child dies), and macOS has no
+/// equivalent backstop at all. Elsewhere this is a no-op:
+/// Windows is covered by the kill-on-close job.
 struct TrackerShared {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     root: u32,
@@ -702,6 +729,16 @@ impl TrackerShared {
                 }
             }
         }
+    }
+
+    /// Run one sweep now (no-op where there is no tracker).
+    /// The stop/timeout/interrupt paths call this while the
+    /// phase child is still alive, before any kill, so an
+    /// adopted orphan is recorded even if stop landed before
+    /// the first poll sweep.
+    fn scan_now(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.scan_and_record();
     }
 
     /// One process-table sweep: record every current
@@ -907,6 +944,12 @@ impl DescendantTracker {
         std::sync::Arc::clone(&self.shared)
     }
 
+    /// Final sweep before a stop/timeout kill, while the phase
+    /// child is still alive (see [`TrackerShared::scan_now`]).
+    fn scan_now(&self) {
+        self.shared.scan_now();
+    }
+
     /// Stop the poller and join it, discarding the record
     /// (normal completion: nothing recorded is killed).
     fn finish(&mut self) {
@@ -922,6 +965,9 @@ impl DescendantTracker {
     /// match their starttime. Stop/timeout only.
     fn stop_and_kill_recorded(&mut self) {
         self.finish();
+        // Children forked by a recorded descendant during the
+        // tree kill are still reachable through it as a seed.
+        self.shared.scan_now();
         self.shared.kill_recorded();
     }
 }
@@ -932,13 +978,51 @@ impl Drop for DescendantTracker {
     }
 }
 
-/// Linux backstop for SIGKILL (which no handler can catch): the
-/// child gets SIGTERM when the thread that spawned it dies, so a
-/// `kill -9` of the recorder cannot orphan a running script
-/// either. The temp dir still leaks in that case — nothing can
-/// run cleanup after SIGKILL.
+/// `PR_SET_CHILD_SUBREAPER` (Linux ≥ 3.4); `libc` does not
+/// expose the constant on Linux/glibc.
 #[cfg(target_os = "linux")]
-fn die_with_parent(cmd: &mut Command) {
+const PR_SET_CHILD_SUBREAPER: libc::c_int = 36;
+
+/// Linux backstops armed on the phase child itself, in the
+/// forked child before exec:
+///
+/// - `PR_SET_PDEATHSIG`: the child gets SIGTERM when the thread
+///   that spawned it dies, so a `kill -9` of the recorder
+///   (which no handler can catch) cannot orphan a running
+///   script either. The temp dir still leaks in that case —
+///   nothing can run cleanup after SIGKILL.
+/// - `PR_SET_CHILD_SUBREAPER`: the child adopts its own
+///   orphaned descendants. A grandchild that daemonises and
+///   calls `setsid` before any tracker sweep could see its
+///   ppid chain would otherwise reparent to init and escape
+///   stop/timeout/interrupt entirely; with the flag it
+///   reparents to the phase child instead, stays in the
+///   child's ppid tree, and the tracker (poll sweeps plus the
+///   final sweep before a kill) and `kill_tree`'s enumeration
+///   both reach it for as long as the child lives.
+///
+/// The flag is set on the phase child, deliberately not on the
+/// recorder: marking the recorder would adopt orphans from
+/// every other launch it makes (opened files, scheduler
+/// helpers), leaving zombies nobody reaps — or forcing a
+/// generic `waitpid(-1)` reaper that could steal the exit
+/// status of an unrelated direct child. Scoped to the phase
+/// child, adoption covers only the script's own subtree, the
+/// recorder's children and their exit statuses are untouched,
+/// and there is no process-global state to restore: the flag
+/// is preserved across the child's `exec` of `dotnet`, is not
+/// inherited by the child's own children, and dies with the
+/// child. On normal completion a detached helper the script
+/// left running reparents to init exactly as before and is not
+/// killed. The one cost is inside the script's own tree:
+/// adopted orphans that exit while the child lives become its
+/// zombies until it reaps them or exits — bounded by the
+/// phase, and they were never the script's direct children, so
+/// no `Process` exit status it could collect is affected.
+/// A failed `prctl` (ancient kernel) degrades to the previous
+/// polling-only tracking, never to a failed spawn.
+#[cfg(target_os = "linux")]
+fn arm_linux_child_backstops(cmd: &mut Command) {
     use std::os::unix::process::CommandExt as _;
     let parent_pid = std::process::id() as libc::pid_t;
     // SAFETY: pre_exec runs in the forked child before exec; prctl
@@ -947,6 +1031,7 @@ fn die_with_parent(cmd: &mut Command) {
     // and prctl (then PDEATHSIG would never fire).
     unsafe {
         cmd.pre_exec(move || {
+            libc::prctl(PR_SET_CHILD_SUBREAPER, 1);
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
             if libc::getppid() != parent_pid {
                 libc::raise(libc::SIGTERM);
@@ -957,7 +1042,7 @@ fn die_with_parent(cmd: &mut Command) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn die_with_parent(_cmd: &mut Command) {}
+fn arm_linux_child_backstops(_cmd: &mut Command) {}
 
 /// Windows backstop for a hard kill of the recorder (Task Manager
 /// "End task", `TerminateProcess`): no handler can run then, so the
@@ -1055,7 +1140,7 @@ fn spawn_dotnet(
     own_process_group: bool,
 ) -> std::io::Result<(Child, DescendantTracker)> {
     crate::interrupt::install();
-    die_with_parent(cmd);
+    arm_linux_child_backstops(cmd);
     #[cfg(unix)]
     if own_process_group {
         use std::os::unix::process::CommandExt as _;
@@ -1318,6 +1403,10 @@ fn wait_child(
             }
         }
         if is_stopped() {
+            // Final sweep while the child lives, before any
+            // kill: records an adopted instant-daemon orphan
+            // even if stop landed before the first poll sweep.
+            tracker.scan_now();
             kill_tree(child.id(), own_process_group);
             tracker.stop_and_kill_recorded();
             let _ = child.wait();
@@ -1325,6 +1414,7 @@ fn wait_child(
         }
         if let Some(t) = timeout {
             if start.elapsed() >= t {
+                tracker.scan_now();
                 kill_tree(child.id(), own_process_group);
                 tracker.stop_and_kill_recorded();
                 let _ = child.wait();
@@ -2167,19 +2257,17 @@ mod tests {
     ///   its pid in `$STUB_MARKER`, and waits (stop tree-kill test).
     /// - `grandchild-daemon` / `build-grandchild-daemon` /
     ///   `probe-grandchild-daemon`: that phase double-forks a
-    ///   `sleep 30` (pid in `$STUB_MARKER`) so it is reparented to
-    ///   init and the ppid chain is broken, then sleeps in the
+    ///   `sleep 30` (pid in `$STUB_MARKER`) so it is orphaned from
+    ///   its intermediate parent, then sleeps in the
     ///   foreground (stop must kill it via the process group).
     /// - `probe-grandchild-setsid` / `build-grandchild-setsid` /
     ///   `grandchild-setsid`: that phase spawns a `setsid sleep 30`
     ///   (pid in `$STUB_MARKER`) under an intermediate that lives
     ///   0.4 s then exits, orphaning it in its own session — past
-    ///   both the group kill and ppid enumeration (tracker test;
-    ///   Linux-only here because the stub needs a `setsid`
-    ///   utility, which macOS does not ship — the macOS tracker
-    ///   path still needs a real-Mac run). The 0.4 s window is
-    ///   what lets the tracker record it while the ppid chain
-    ///   is intact.
+    ///   the group kill (tracker test; Linux-only here because
+    ///   the stub needs a `setsid` utility, which macOS does not
+    ///   ship — the macOS tracker path still needs a real-Mac
+    ///   run).
     /// - `setsid-detached`: running a DLL spawns the same setsid
     ///   grandchild, then exits 0 normally after 0.6 s (normal
     ///   completion must not kill it).
@@ -2669,9 +2757,11 @@ esac
 
         #[test]
         fn stub_dotnet_stop_kills_daemonised_grandchildren() {
-            // A grandchild that double-forks is reparented to init:
-            // the ppid chain back to the `dotnet` child is gone, so
-            // enumeration alone left it running after stop (holding
+            // A grandchild that double-forks is orphaned from its
+            // intermediate parent: on macOS the ppid chain back to
+            // the `dotnet` child is then gone (on Linux subreaper
+            // adoption keeps it), so enumeration alone left it
+            // running after stop (holding
             // the stdout pipe / temp project). Probe and build have
             // no stdin and the run phase here has none either, so
             // each phase runs in its own process group and stop
@@ -2792,12 +2882,12 @@ esac
         #[test]
         fn stub_dotnet_stop_kills_setsid_grandchildren_all_phases() {
             // A grandchild that calls `setsid` and is then
-            // orphaned escapes both existing nets: new session
-            // (group kill misses) and reparented to init (ppid
-            // enumeration misses). The Linux descendant tracker
-            // records it (pid + starttime) while the intermediate
-            // parent keeps the ppid chain intact for 0.4 s, and
-            // stop must kill it from that record in every phase.
+            // orphaned escapes the group kill (new session). The
+            // Linux descendant tracker records it (pid +
+            // starttime) — the intermediate keeps the ppid chain
+            // intact for 0.4 s here, and subreaper adoption keeps
+            // it visible after that — and stop must kill it in
+            // every phase.
             // Stop is keyed off the marker appearing (plus 0.7 s,
             // so the intermediate has exited and the grandchild
             // is orphaned) rather than a fixed delay, so phase
@@ -2905,9 +2995,11 @@ esac
         #[test]
         fn interrupt_cleanup_kills_setsid_grandchild() {
             // Interrupt cleanup shares the tracker record: a
-            // `setsid` grandchild already orphaned (ppid 1, own
-            // session) when the recorder is interrupted must die
-            // with the child, and the temp project is removed.
+            // `setsid` grandchild already orphaned from its
+            // intermediate parent (own session; adopted by the
+            // phase child as subreaper) when the recorder is
+            // interrupted must die with the child, and the temp
+            // project is removed.
             let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let dir = fresh_temp_dir().expect("temp dir");
             std::fs::write(dir.join("Program.cs"), "x").unwrap();
@@ -2933,19 +3025,21 @@ esac
                 assert!(Instant::now() < deadline, "grandchild never recorded");
                 std::thread::sleep(Duration::from_millis(20));
             };
-            // Wait until it is genuinely orphaned, so neither
-            // the group kill nor ppid enumeration can reach it
-            // and only the tracker record can.
+            // Wait until the intermediate has exited and the
+            // grandchild is adopted by the phase child, so the
+            // group kill cannot reach it (own session) and only
+            // the adoption/tracker nets can.
+            let root_pid = child.id();
             loop {
                 let ppid = std::fs::read_to_string(format!("/proc/{grandchild}/stat"))
                     .ok()
                     .and_then(|stat| parse_stat_ppid(&stat));
-                if ppid == Some(1) {
+                if ppid == Some(root_pid) {
                     break;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "grandchild never orphaned (ppid {ppid:?})"
+                    "grandchild never adopted (ppid {ppid:?})"
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -2958,6 +3052,197 @@ esac
                 !poll_pid_dead(grandchild),
                 "setsid grandchild {grandchild} survived interrupt cleanup"
             );
+        }
+
+        /// This process's `PR_SET_CHILD_SUBREAPER` state (37 is
+        /// `PR_GET_CHILD_SUBREAPER`; `libc` does not expose the
+        /// constant on Linux/glibc).
+        #[cfg(target_os = "linux")]
+        fn own_subreaper_state() -> libc::c_int {
+            let mut state: libc::c_int = -1;
+            // SAFETY: prctl writes one c_int through the pointer.
+            let rc = unsafe {
+                libc::prctl(37, &mut state as *mut libc::c_int as libc::c_ulong, 0, 0, 0)
+            };
+            assert_eq!(rc, 0, "PR_GET_CHILD_SUBREAPER failed");
+            state
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn instant_setsid_daemon_adopted_and_killed_on_stop_timeout_interrupt() {
+            // The hard case for polling: the intermediate parent
+            // exits immediately (no 0.4 s window), so the `setsid`
+            // grandchild is orphaned before any tracker sweep can
+            // see the ppid chain. It must still die on stop,
+            // timeout, and interrupt — which requires it to be
+            // adopted by the phase child (ppid == phase child)
+            // rather than reparented to init. An unrelated direct
+            // child of this process must keep its exit status
+            // (nothing here may reap it) and an unrelated sleeper
+            // must stay alive; this process's own subreaper state
+            // must be untouched.
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let subreaper_before = own_subreaper_state();
+            for arm in ["stop", "timeout", "interrupt"] {
+                let dir = fresh_temp_dir().expect("temp dir");
+                let marker = dir.join("grandchild-pid");
+                let mut cmd = Command::new("/bin/sh");
+                cmd.arg("-c")
+                    .arg("( setsid sleep 30 & echo $! > \"$1\" ) & sleep 30")
+                    .arg("sh")
+                    .arg(&marker)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let mut unrelated_sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+                let unrelated_sleeper_pid = unrelated_sleeper.id() as i32;
+                let mut unrelated_exiter = Command::new("/bin/sh")
+                    .args(["-c", "sleep 0.2; exit 7"])
+                    .spawn()
+                    .unwrap();
+                let (mut child, mut tracker) =
+                    spawn_dotnet(&mut cmd, Some(dir.clone()), true).expect("spawn sh");
+                let root_pid = child.id();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let grandchild: i32 = loop {
+                    if let Some(pid) = std::fs::read_to_string(&marker)
+                        .ok()
+                        .and_then(|s| s.trim().parse().ok())
+                    {
+                        break pid;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{arm}: grandchild never recorded"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                };
+                // Wait for the intermediate to exit and the
+                // grandchild to be adopted by the phase child.
+                let mut adopted = false;
+                while Instant::now() < deadline {
+                    let ppid = std::fs::read_to_string(format!("/proc/{grandchild}/stat"))
+                        .ok()
+                        .and_then(|stat| parse_stat_ppid(&stat));
+                    if ppid == Some(root_pid) {
+                        adopted = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if !adopted {
+                    // Clean up before failing so no orphan leaks.
+                    // SAFETY: pids recorded/spawned by this test.
+                    unsafe { libc::kill(grandchild, libc::SIGKILL) };
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    tracker.finish();
+                    clear_active_child(root_pid);
+                    let _ = unrelated_sleeper.kill();
+                    let _ = unrelated_sleeper.wait();
+                    let _ = unrelated_exiter.wait();
+                    let _ = std::fs::remove_dir_all(&dir);
+                    panic!(
+                        "{arm}: instant setsid grandchild {grandchild} was not adopted \
+                         by phase child {root_pid} (orphaned to init before any sweep)"
+                    );
+                }
+                match arm {
+                    "stop" => {
+                        let outcome = wait_child(&mut child, &|| true, None, true, &mut tracker);
+                        assert!(matches!(outcome, WaitOutcome::Stopped), "{arm}");
+                    }
+                    "timeout" => {
+                        let outcome = wait_child(
+                            &mut child,
+                            &|| false,
+                            Some(Duration::from_millis(200)),
+                            true,
+                            &mut tracker,
+                        );
+                        assert!(matches!(outcome, WaitOutcome::TimedOut), "{arm}");
+                    }
+                    _ => {
+                        interrupt_cleanup();
+                        tracker.finish();
+                        let status = child.wait().unwrap();
+                        assert!(!status.success(), "{arm}: child not killed: {status}");
+                    }
+                }
+                clear_active_child(root_pid);
+                let grandchild_alive = poll_pid_dead(grandchild);
+                let sleeper_alive = pid_alive(unrelated_sleeper_pid);
+                let _ = unrelated_sleeper.kill();
+                let _ = unrelated_sleeper.wait();
+                let exiter_status = unrelated_exiter.wait().unwrap();
+                let _ = std::fs::remove_dir_all(&dir);
+                assert!(
+                    !grandchild_alive,
+                    "{arm}: instant setsid grandchild {grandchild} survived"
+                );
+                assert!(sleeper_alive, "{arm}: unrelated sleeper was killed");
+                assert_eq!(
+                    exiter_status.code(),
+                    Some(7),
+                    "{arm}: unrelated child's exit status was stolen or lost"
+                );
+            }
+            assert_eq!(
+                own_subreaper_state(),
+                subreaper_before,
+                "recorder process subreaper state changed"
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn instant_setsid_daemon_survives_normal_completion() {
+            // Adoption must not turn normal completion into a
+            // kill: the phase child exits 0 with an instantly
+            // daemonised `setsid` helper still running; the
+            // helper is left alone (reparented to init once the
+            // phase child is gone), and an unrelated child's exit
+            // status is still ours to collect.
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = fresh_temp_dir().expect("temp dir");
+            let marker = dir.join("grandchild-pid");
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg("( setsid sleep 30 & echo $! > \"$1\" ); sleep 0.3")
+                .arg("sh")
+                .arg(&marker)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let mut unrelated_exiter = Command::new("/bin/sh")
+                .args(["-c", "sleep 0.1; exit 7"])
+                .spawn()
+                .unwrap();
+            let (mut child, mut tracker) =
+                spawn_dotnet(&mut cmd, Some(dir.clone()), true).expect("spawn sh");
+            let root_pid = child.id();
+            let outcome = wait_child(&mut child, &|| false, None, true, &mut tracker);
+            clear_active_child(root_pid);
+            assert!(
+                matches!(outcome, WaitOutcome::Finished(status) if status.success()),
+                "phase child did not finish normally"
+            );
+            let grandchild: i32 = std::fs::read_to_string(&marker)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .expect("grandchild pid recorded");
+            std::thread::sleep(Duration::from_millis(300));
+            let alive = pid_alive(grandchild);
+            // SAFETY: pid recorded by our own stub child.
+            unsafe { libc::kill(grandchild, libc::SIGKILL) };
+            let exiter_status = unrelated_exiter.wait().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                alive,
+                "normal completion killed instant setsid grandchild {grandchild}"
+            );
+            assert_eq!(exiter_status.code(), Some(7));
         }
 
         #[cfg(target_os = "linux")]
