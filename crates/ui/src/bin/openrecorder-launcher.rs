@@ -2311,6 +2311,30 @@ fn show_duplicate_chord_message() {
     );
 }
 
+/// View position of row id `id`, as the Slint `scroll-request`
+/// row index — `None` when the id has no row (hidden orphan, or a
+/// stale id after a delete).
+fn view_position_of(view_order: &[usize], id: usize) -> Option<i32> {
+    view_order
+        .iter()
+        .position(|&v| v == id)
+        .and_then(|pos| i32::try_from(pos).ok())
+}
+
+/// Reveal row id `id` with the minimum scroll (the Slint
+/// `scroll-request` handler's EnsureVisible). New entries append
+/// at the END of the view even under an active sort, so selecting
+/// a just-added row (file drop, New-hotkey OK) leaves it below the
+/// viewport whenever the list is longer than the window — the
+/// selection then acts on a row the user cannot see. Call AFTER
+/// `refresh_rows` so the rows model already includes the new row
+/// (the handler bounds-checks against its length).
+fn scroll_to_row_id(window: &LauncherWindow, view_order: &[usize], id: usize) {
+    if let Some(row) = view_position_of(view_order, id) {
+        window.set_scroll_request(row);
+    }
+}
+
 /// OS file drop onto the launcher: add an entry (no hotkey yet, like
 /// `btnNew_Click`'s blank entry with the path filled in) for every
 /// dropped `.mcr` that is not already listed; everything not added is
@@ -2356,10 +2380,17 @@ fn handle_launcher_file_drop(
         }
         st.reset_type_ahead();
         // Select the new rows so the drop's effect is visible (and
-        // Edit/Delete act on them immediately).
+        // Edit/Delete act on them immediately) — and scroll the
+        // first one into view: appended rows land below the
+        // viewport on a long list, where a selection alone shows
+        // nothing.
+        let first_added = added.first().copied();
         st.selection = added.into_iter().collect();
         st.anchor = st.selection.iter().next().copied();
         st.refresh_rows(window);
+        if let Some(id) = first_added {
+            scroll_to_row_id(window, &st.view_order, id);
+        }
     }
     if !plan.notices.is_empty() {
         notice(openrecorder_ui::file_drop::notices_text(&plan.notices));
@@ -2858,6 +2889,14 @@ fn edit_dialog_modal(
                             }
                             if let Some(win) = window_weak.upgrade() {
                                 st.refresh_rows(&win);
+                                if is_new {
+                                    // The appended row sits at the
+                                    // end of the view — reveal the
+                                    // row just selected/focused
+                                    // instead of leaving it below
+                                    // the viewport on a long list.
+                                    scroll_to_row_id(&win, &st.view_order, index);
+                                }
                             }
                         }
                         Err(message) => {
@@ -3191,7 +3230,7 @@ mod tests {
         marquee_selection, marquee_started, minimize_to_tray_action,
         recover_edit_dialog_open_failure, row_entry, should_exit_after_save, sorted_row_order,
         type_ahead_active, type_ahead_extend, type_ahead_target, type_ahead_texts,
-        with_exit_prompt_latched, HotkeyEntry, LauncherRuntime, LauncherState,
+        view_position_of, with_exit_prompt_latched, HotkeyEntry, LauncherRuntime, LauncherState,
         MinimizeToTrayAction,
     };
     use openrecorder_ui::launcher_runtime::GHOST_ROW_ID_BASE;
@@ -4133,6 +4172,35 @@ mod tests {
         assert!(
             st.runtime.entries()[0].registered,
             "hotkeys re-armed after open failure"
+        );
+    }
+
+    /// Just-added rows append at the end of the view (even under a
+    /// sort), so the file-drop and New-hotkey-OK paths must scroll
+    /// the row they select into view — selection alone leaves it
+    /// below the viewport on a long list, and Edit/Delete/Play
+    /// then act on an invisible row. The position mapping is
+    /// exercised directly; the two window-bound call sites are
+    /// pinned at source level.
+    #[test]
+    fn added_rows_scroll_into_view() {
+        // Sorted view with a ghost row: positions are view rows,
+        // not entry indices.
+        let view = [2, GHOST_ROW_ID_BASE, 0, 1, 3];
+        assert_eq!(view_position_of(&view, 3), Some(4));
+        assert_eq!(view_position_of(&view, 2), Some(0));
+        assert_eq!(view_position_of(&view, GHOST_ROW_ID_BASE), Some(1));
+        // Hidden orphan / stale id has no row to reveal.
+        assert_eq!(view_position_of(&view, 9), None);
+        assert_eq!(view_position_of(&[], 0), None);
+
+        // Needle assembled so this test's own source does not
+        // count as a call site: definition + drop + New-OK.
+        let src = include_str!("openrecorder-launcher.rs");
+        let call = concat!("scroll_to", "_row_id(");
+        assert!(
+            src.matches(call).count() >= 3,
+            "file drop and New-hotkey OK must both reveal the added row"
         );
     }
 }
