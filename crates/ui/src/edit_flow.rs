@@ -1024,11 +1024,15 @@ enum PendingDialog {
         num: i64,
     },
     /// EditSelected/EditCommandAt flow: OK marks dirty + selects; Cancel
-    /// is a no-op (the command is only mutated by the dialog on OK).
+    /// is a no-op for the draft — but a Test button's `SaveCommand`
+    /// commits onto the live command before Cancel can happen, so the
+    /// content at open is kept to tell that leak apart from an
+    /// untouched cancel (see `cancel_dialog`).
     Edit {
         id: u64,
         index: usize,
         command: SharedCommand,
+        content_at_open: String,
     },
 }
 
@@ -2666,6 +2670,7 @@ impl AppState {
                     id: dialog_id,
                     index,
                     command: command.clone(),
+                    content_at_open: Self::serialize_commands(self.collection.commands()),
                 });
                 self.pending_dialog_presented = false;
                 MenuOutcome::ShowEditDialog {
@@ -2835,12 +2840,27 @@ impl AppState {
     }
 
     /// Dialog Cancel — InsertCommand removes the row and restores the
-    /// pre-insert dirty flag; edit Cancel is a no-op.
+    /// pre-insert dirty flag; edit Cancel leaves the draft unapplied,
+    /// recomputing dirty only when the live content changed under the
+    /// dialog (a Test button's `SaveCommand` commits in place, so
+    /// Test-then-Cancel used to change the document with the dirty
+    /// flag still clean — closing then lost the change silently).
+    /// An untouched edit Cancel keeps the flag exactly as it was,
+    /// including the deliberate prompt after a failed validation
+    /// (`note_dialog_ok_attempt`).
     pub fn cancel_dialog(&mut self) -> MenuOutcome {
         let Some(pending) = self.pending_dialog.take() else {
             return MenuOutcome::Unhandled;
         };
         self.reset_type_ahead();
+        if let PendingDialog::Edit {
+            content_at_open, ..
+        } = &pending
+        {
+            if Self::serialize_commands(self.collection.commands()) != *content_at_open {
+                self.refresh_dirty_from_saved();
+            }
+        }
         if let PendingDialog::Insert {
             command,
             was_dirty,
@@ -5828,6 +5848,140 @@ mod tests {
         let _ = state.edit_command(0);
         assert!(matches!(state.cancel_dialog(), MenuOutcome::Handled));
         assert_eq!(state.collection().len(), 1);
+    }
+
+    /// Rewrite the live delay row in place — what a Test button's
+    /// `SaveCommand` does to the stored command while its dialog is
+    /// still open (the draft is committed before any OK/Cancel).
+    fn live_commit_delay(state: &AppState, index: usize, ms: i32) {
+        use openrecorder_engine::command::{DelayDialogFields, EditDialogFields};
+        let cmd = state.collection().get(index).cloned().unwrap();
+        cmd.lock()
+            .unwrap()
+            .apply_edit_dialog_fields(&EditDialogFields::Delay(DelayDialogFields {
+                pause_in_milliseconds: ms,
+                randomize: false,
+                randomize_milliseconds: 0,
+            }));
+    }
+
+    #[test]
+    fn edit_cancel_after_live_commit_recomputes_dirty() {
+        // Test-then-Cancel: the Test commit already changed the live
+        // command, so Cancel cannot restore the content — but it must
+        // not leave a clean flag over content that differs from disk,
+        // or closing loses the change with no prompt. Selection and
+        // the undo stack stay exactly as they were.
+        let mut state = state_with_commands(&["DELAY : 5", "DELAY : 6"]);
+        mark_saved(&mut state);
+        state.set_selection(&[0, 1]);
+        state.selection_anchor = Some(0);
+        state.set_current_index(Some(1));
+        assert!(matches!(
+            state.edit_command(0),
+            MenuOutcome::ShowEditDialog { .. }
+        ));
+        live_commit_delay(&state, 0, 9);
+        assert!(matches!(state.cancel_dialog(), MenuOutcome::Handled));
+        assert_eq!(delay_values(&state), vec![9, 6]);
+        assert!(state.dirty(), "live-committed change must prompt");
+        assert_eq!(state.selection(), &[0, 1]);
+        assert_eq!(state.selection_anchor, Some(0));
+        assert_eq!(state.current_index(), Some(1));
+        assert!(!state.undo_engine().undo_enabled());
+
+        // The mirror: a dirty document whose live commit lands back
+        // on the saved content reads clean after Cancel, like
+        // edit-back through OK.
+        let mut state = state_with_commands(&["DELAY : 5"]);
+        mark_saved(&mut state);
+        live_commit_delay(&state, 0, 9);
+        state.touch();
+        let _ = state.edit_command(0);
+        live_commit_delay(&state, 0, 5);
+        let _ = state.cancel_dialog();
+        assert!(!state.dirty(), "back at the saved content: clean");
+    }
+
+    #[test]
+    fn cancel_after_failed_validation_keeps_dirty_prompt() {
+        // Deliberate: `btnOk_Click` marks the document changed BEFORE
+        // validation runs, and Cancel never resets that flag — so a
+        // rejected OK followed by Cancel still prompts on close even
+        // though the content is byte-identical to the saved document.
+        // Pinned for both flows so the insert residual and its edit
+        // counterpart cannot drift apart.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
+        mark_saved(&mut state);
+        state.set_selection(&[1]);
+        state.selection_anchor = Some(1);
+        state.set_current_index(Some(1));
+        let _ = state.insert_command("CommentCommand");
+        state.note_dialog_ok_attempt(); // OK pressed, validation rejected
+        assert!(matches!(state.cancel_dialog(), MenuOutcome::Handled));
+        assert_eq!(delay_values(&state), vec![1, 2]);
+        assert!(state.dirty(), "insert: failed validation still prompts");
+        assert_eq!(state.selection(), &[1]);
+        assert_eq!(state.current_index(), Some(1));
+        assert!(!state.undo_engine().undo_enabled());
+
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
+        mark_saved(&mut state);
+        state.set_selection(&[0, 1]);
+        let _ = state.edit_command(0);
+        state.note_dialog_ok_attempt();
+        assert!(matches!(state.cancel_dialog(), MenuOutcome::Handled));
+        assert_eq!(delay_values(&state), vec![1, 2]);
+        assert!(state.dirty(), "edit: failed validation still prompts");
+        assert_eq!(state.selection(), &[0, 1]);
+        assert!(!state.undo_engine().undo_enabled());
+    }
+
+    #[test]
+    fn insert_ok_after_failed_validation_logs_one_row_one_undo() {
+        // Validation fails, the user fixes the field and presses OK:
+        // exactly one row lands (appended at the end with no focus),
+        // it becomes the selection, and one undo removes exactly it —
+        // the failed attempt logged nothing.
+        let mut state = state_with_commands(&["DELAY : 1"]);
+        mark_saved(&mut state);
+        state.set_current_index(None);
+        let _ = state.insert_command("CommentCommand");
+        state.note_dialog_ok_attempt(); // rejected
+        state.note_dialog_ok_attempt(); // fixed, OK again
+        assert!(matches!(state.confirm_dialog(), MenuOutcome::Handled));
+        assert_eq!(names(&state), vec!["DELAY", "COMMENT"]);
+        assert_eq!(state.selection(), &[1]);
+        assert_eq!(state.current_index(), Some(1));
+        assert!(state.dirty());
+        // A second confirm has no pending dialog to consume.
+        assert!(matches!(state.confirm_dialog(), MenuOutcome::Unhandled));
+        assert!(state.undo());
+        assert_eq!(names(&state), vec!["DELAY"]);
+        assert!(!state.undo_engine().undo_enabled());
+        assert!(!state.dirty(), "undo back to the saved content: clean");
+    }
+
+    #[test]
+    fn edit_cancel_preserves_redo_and_preexisting_dirty() {
+        // An untouched edit Cancel touches nothing: a redo entry
+        // waiting from before the dialog still replays afterwards,
+        // and a pre-existing dirty flag is neither cleared nor
+        // re-derived.
+        let mut state = state_with_commands(&["DELAY : 5"]);
+        mark_saved(&mut state);
+        let _ = state.insert_command("ENDIF");
+        assert!(state.undo());
+        assert!(state.undo_engine().redo_enabled());
+        assert!(!state.dirty());
+        state.set_selection(&[0]);
+        let _ = state.edit_command(0);
+        assert!(matches!(state.cancel_dialog(), MenuOutcome::Handled));
+        assert!(!state.dirty());
+        assert_eq!(state.selection(), &[0]);
+        assert!(state.undo_engine().redo_enabled());
+        assert!(state.redo());
+        assert_eq!(names(&state), vec!["DELAY", "END IF"]);
     }
 
     #[test]
