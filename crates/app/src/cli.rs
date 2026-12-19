@@ -616,7 +616,8 @@ fn play_file_headless_platform(
     // The cap (engine macro cap for text, template+payload for a
     // compiled exe) bounds `--play /dev/stdin`, a FIFO, or a huge
     // file: oversize input exits 1 with a clear error instead of
-    // being read into RAM without limit or silently truncated.
+    // being read into RAM without limit or silently truncated, and
+    // a device/socket/directory path fails fast before any read.
     let bytes = match crate::read_payload_file_bytes(path) {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -1175,8 +1176,9 @@ mod tests {
     }
 
     /// `--play` on an ordinary FIFO (the `/dev/stdin` shape) still
-    /// reads to EOF and plays — the byte cap bounds the stream, it
-    /// does not reject non-regular files like the engine reader.
+    /// reads to EOF and plays — the byte cap bounds the stream.
+    /// Devices/sockets/directories fail fast instead (pinned in the
+    /// app lib reader tests); only the FIFO is exempt.
     #[cfg(unix)]
     #[test]
     fn headless_fifo_macro_plays_to_completion() {

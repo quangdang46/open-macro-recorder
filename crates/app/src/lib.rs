@@ -56,8 +56,9 @@ const PAYLOAD_LEN_SIZE: usize = 8;
 /// Largest runner template [`compile_commands`] will load. The template
 /// is the `openrecorder-run` binary (tens of MB in release, ~400 MB in
 /// debug), so the bound sits well above any real build while still
-/// stopping a `--runner /dev/zero` (or any endless stream) from being
-/// read into RAM without limit.
+/// stopping an endless stream from being read into RAM without limit
+/// (a device such as `/dev/zero` is rejected before the read — see
+/// [`reject_non_regular_except_fifo`]).
 pub const MAX_RUNNER_TEMPLATE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Largest compiled-exe file the payload readers will load: a runner
@@ -80,21 +81,54 @@ fn file_too_large(path: &Path, what: &str, cap: u64, known_len: Option<u64>) -> 
     )
 }
 
+/// Fail fast on a path that is neither a regular file nor a FIFO:
+/// a device (`/dev/zero`, a terminal, a symlink repointed at either),
+/// a socket or a directory would otherwise stream without end, wait
+/// for terminal input, or fail with a bare OS read error — after the
+/// cap-sized read in the `/dev/zero` case. A missing path (or dangling
+/// symlink) falls through so its error stays the OS "not found".
+///
+/// FIFOs are the one deliberate exception, unlike the engine text
+/// reader the GUI/launcher paths use: the CLI byte readers are how
+/// `--play /dev/stdin` and a piped macro keep working (a FIFO there
+/// blocks until its writer finishes, by design, and the byte cap
+/// bounds the stream). `/dev/stdin` therefore keeps working when
+/// stdin is a pipe or a redirected regular file, and fails fast when
+/// it is a terminal. The metadata probe itself never blocks on a
+/// FIFO/device/socket. A path swapped for a non-regular file between
+/// the probe and the open is not covered (the same residual the
+/// engine and store readers carry); the cap still bounds that read.
+fn reject_non_regular_except_fifo(path: &Path, what: &str) -> std::io::Result<()> {
+    if let Ok(md) = std::fs::metadata(path) {
+        if md.is_file() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt as _;
+            if md.file_type().is_fifo() {
+                return Ok(());
+            }
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{what} is not a regular file: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
 /// Read `path` whole, but never more than `cap` bytes into RAM: a
 /// regular file already known to exceed the cap fails from its
-/// metadata without being read, and any other source (a FIFO, a
-/// device such as `/dev/stdin` or `/dev/zero`, a file still growing)
+/// metadata without being read, and a FIFO or a file still growing
 /// is cut off after `cap + 1` bytes and reported as too large.
 /// Oversize input is an error, never a silent truncation — playing or
 /// compiling only the head of a macro would run the wrong commands.
-///
-/// Unlike the engine text reader this deliberately does NOT reject
-/// FIFOs/devices up front: the CLI byte readers are how
-/// `--play /dev/stdin` and a piped macro keep working (a FIFO there
-/// blocks until its writer finishes, by design). The cap is what
-/// bounds them instead.
+/// Devices, sockets and directories fail fast before the open (see
+/// [`reject_non_regular_except_fifo`]).
 fn read_bytes_capped(path: &Path, what: &str, cap: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
+    reject_non_regular_except_fifo(path, what)?;
     let file = std::fs::File::open(path)?;
     if let Ok(meta) = file.metadata() {
         if meta.is_file() && meta.len() > cap {
@@ -136,6 +170,10 @@ pub fn read_payload_file_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
 /// [`read_payload_file_bytes`] with explicit caps (test seam).
 fn read_payload_bytes_capped(path: &Path, text_cap: u64, exe_cap: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
+    // Same fail-fast as `read_bytes_capped`, before the sniff read:
+    // a device/socket/directory must not be read (or waited on) at
+    // all; a FIFO macro still streams under the caps below.
+    reject_non_regular_except_fifo(path, "macro file")?;
     let mut file = std::fs::File::open(path)?;
     // Sniff the executable magic first so the applicable cap is known
     // before the body is read (a regular file over its cap then fails
@@ -3015,20 +3053,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Endless / streamed sources are bounded too, while an ordinary
-    /// FIFO macro still reads to EOF (the `--play /dev/stdin` path):
-    /// the cap replaces the engine reader's FIFO/device rejection on
-    /// the CLI byte-read paths.
+    /// Streamed sources are bounded, non-regular non-FIFO sources
+    /// fail fast, and an ordinary FIFO macro still reads to EOF (the
+    /// `--play /dev/stdin` path): the CLI byte readers keep the
+    /// engine reader's device/socket rejection but not its FIFO one.
     #[cfg(unix)]
     #[test]
     fn capped_byte_reads_bound_streams_but_allow_fifo() {
-        // /dev/zero never EOFs: both readers stop at their cap with a
-        // clear error instead of growing until OOM.
+        // /dev/zero never EOFs: both readers reject it as
+        // non-regular BEFORE reading, instead of pulling a cap-sized
+        // chunk of zeros into RAM first (or growing until OOM).
         let zero = Path::new("/dev/zero");
         let err = read_macro_bytes_capped(zero, 1024).unwrap_err();
-        assert!(err.to_string().contains("too large"), "{err}");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not a regular file"), "{err}");
         let err = read_payload_bytes_capped(zero, 1024, 4096).unwrap_err();
-        assert!(err.to_string().contains("limit 1024 bytes"), "{err}");
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        // A directory and a socket path fail the same fast way, and
+        // so does a macro-named symlink repointed at a device.
+        let dir = std::env::temp_dir().join(format!("or_capped_nonreg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = read_macro_file_bytes(&dir).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        let sock = dir.join("macro.mcr");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let err = read_payload_file_bytes(&sock).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        let link = dir.join("linked.mcr");
+        std::os::unix::fs::symlink("/dev/zero", &link).unwrap();
+        let err = read_payload_file_bytes(&link).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        // A symlink to a regular macro still reads through.
+        let real = dir.join("real.mcr");
+        std::fs::write(&real, "DELAY : 1\n").unwrap();
+        let real_link = dir.join("real-link.mcr");
+        std::os::unix::fs::symlink(&real, &real_link).unwrap();
+        assert_eq!(read_macro_file_bytes(&real_link).unwrap(), b"DELAY : 1\n");
+        let _ = std::fs::remove_dir_all(&dir);
 
         let dir = std::env::temp_dir().join(format!("or_capped_fifo_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
