@@ -317,6 +317,42 @@ fn dir_id(path: &Path) -> Option<(u64, u64)> {
     std::fs::metadata(path).ok().map(|md| (md.dev(), md.ino()))
 }
 
+/// Read the watched macro's current bytes for a content comparison
+/// or snapshot, bounded exactly like the macro loader: only a
+/// regular file (symlinks to one included) of at most `cap` bytes
+/// is read, anything else — a FIFO/device/socket the watched path
+/// was swapped for, a file grown past the cap, a missing/unreadable
+/// file — yields `None` without opening it. The plain `fs::read`
+/// this replaces would block the notify/UI thread forever on a
+/// writer-less FIFO, stream a device such as `/dev/zero` without
+/// end, or pull a multi-GB replacement into RAM, even though the
+/// load path itself rejects all of those. Callers comparing against
+/// known content pass that content's length as `cap`, so a larger
+/// replacement is `None` (not equal) from its metadata alone.
+/// A path swapped between the metadata probe and the open is not
+/// covered (the same residual the engine/store readers carry); the
+/// `take(cap + 1)` still bounds that read's size.
+pub fn read_macro_bytes_bounded(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let md = std::fs::metadata(path).ok()?;
+    if !md.is_file() || md.len() > cap {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= cap).then_some(bytes)
+}
+
+/// [`read_macro_bytes_bounded`] at the engine macro cap — for
+/// snapshots with no known content to compare against.
+pub fn read_macro_bytes_capped(path: &Path) -> Option<Vec<u8>> {
+    read_macro_bytes_bounded(path, openrecorder_engine::mcr::MAX_MACRO_FILE_BYTES)
+}
+
 /// Whether a `Changed`/rescan notice for `path` is our own save echo:
 /// a self-write entry exists and the file still holds exactly those
 /// bytes. An external write — even one landing between our write and
@@ -353,9 +389,8 @@ fn is_self_write_echo(
         })
         .filter(|(_, at)| !respect_ttl || at.elapsed() < SELF_WRITE_TTL);
     match stored {
-        Some((bytes, _)) => std::fs::read(path)
-            .map(|cur| cur == *bytes)
-            .unwrap_or(false),
+        Some((bytes, _)) => read_macro_bytes_bounded(path, bytes.len() as u64)
+            .is_some_and(|cur| cur == *bytes),
         None => false,
     }
 }
@@ -717,7 +752,7 @@ impl FileWatch {
         *self
             .write_snapshot
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((key.clone(), std::fs::read(path).ok()));
+            .unwrap_or_else(|e| e.into_inner()) = Some((key.clone(), read_macro_bytes_capped(path)));
         let mut writes = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
         writes.insert(lexical(path), (content.to_vec(), now));
@@ -766,7 +801,7 @@ impl FileWatch {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&key)
                 .map(|(bytes, _)| bytes.clone());
-            let current = std::fs::read(&key).ok();
+            let current = read_macro_bytes_capped(&key);
             if current != before && current != written {
                 queue_pending(&self.pending, key);
             }
@@ -794,9 +829,7 @@ impl FileWatch {
             writes.insert(lexical_key.clone(), (content.to_vec(), now));
             writes.insert(key.clone(), (content.to_vec(), now));
         }
-        if std::fs::read(path)
-            .map(|cur| cur == content)
-            .unwrap_or(false)
+        if read_macro_bytes_bounded(path, content.len() as u64).is_some_and(|cur| cur == content)
         {
             self.pending
                 .lock()
@@ -899,6 +932,52 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The snapshot/comparison reads must fail fast (None) on a
+    /// watched path swapped for a non-regular file or grown past
+    /// the cap, instead of blocking on a writer-less FIFO, streaming
+    /// a device, or loading a huge replacement whole — while a
+    /// regular macro (also through a symlink) reads exactly.
+    #[cfg(unix)]
+    #[test]
+    fn bounded_macro_read_rejects_non_regular_and_oversize() {
+        let dir = std::env::temp_dir().join(format!("orw-bounded-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.mcr");
+        std::fs::write(&real, "DELAY : 1\n").unwrap();
+        assert_eq!(read_macro_bytes_bounded(&real, 10).unwrap(), b"DELAY : 1\n");
+        // One byte under the file's length: None, never truncated.
+        assert_eq!(read_macro_bytes_bounded(&real, 9), None);
+        let link = dir.join("link.mcr");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(read_macro_bytes_capped(&link).unwrap(), b"DELAY : 1\n");
+        // Symlink repointed at an endless device, a writer-less FIFO
+        // (opening it would block this test forever), a socket and a
+        // directory all yield None without being opened/read.
+        let dev_link = dir.join("dev.mcr");
+        std::os::unix::fs::symlink("/dev/zero", &dev_link).unwrap();
+        assert_eq!(read_macro_bytes_capped(&dev_link), None);
+        let fifo = dir.join("fifo.mcr");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(read_macro_bytes_capped(&fifo), None);
+        let sock = dir.join("sock.mcr");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert_eq!(read_macro_bytes_capped(&sock), None);
+        assert_eq!(read_macro_bytes_capped(&dir), None);
+        assert_eq!(read_macro_bytes_capped(&dir.join("missing.mcr")), None);
+        // Oversize regular file (sparse): rejected from metadata.
+        let huge = dir.join("huge.mcr");
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(openrecorder_engine::mcr::MAX_MACRO_FILE_BYTES + 1)
+            .unwrap();
+        assert_eq!(read_macro_bytes_capped(&huge), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `canon` on a not-yet-existing file must canonicalize the PARENT

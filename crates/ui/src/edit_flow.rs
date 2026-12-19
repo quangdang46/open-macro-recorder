@@ -4273,12 +4273,10 @@ impl AppState {
                     // was loaded: queued prompts are stale, and a
                     // late duplicate event for this same change must
                     // not prompt again after the reload.
-                    if let Ok(raw) = std::fs::metadata(&resolved)
-                        .ok()
-                        .filter(|md| md.is_file())
-                        .and_then(|_| std::fs::read(&resolved).ok())
-                        .ok_or(())
-                    {
+                    // Bounded like the load itself: the file may
+                    // have been swapped for a FIFO/device or grown
+                    // past the macro cap since the read above.
+                    if let Some(raw) = crate::file_watch::read_macro_bytes_capped(&resolved) {
                         if mcr::decode_csharp_bytes(&raw) == text {
                             w.clear_pending();
                             w.note_known_content(&resolved, &raw);
@@ -4423,9 +4421,8 @@ impl AppState {
         // a change landing after the write must still prompt.
         if let Some(w) = &self.file_watch {
             if w.watched_path() == crate::file_watch::canon(path)
-                && std::fs::read(path)
-                    .map(|cur| cur == text.as_bytes())
-                    .unwrap_or(false)
+                && crate::file_watch::read_macro_bytes_bounded(path, text.len() as u64)
+                    .is_some_and(|cur| cur == text.as_bytes())
             {
                 w.clear_pending();
             }

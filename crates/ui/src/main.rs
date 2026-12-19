@@ -2182,7 +2182,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     // late duplicate event for this same change does
                     // not prompt again after a No (a newer overwrite
                     // during the prompt queues afresh regardless).
-                    let declined_bytes = std::fs::read(&changed).ok();
+                    // Bounded like the macro loader: a watched path
+                    // swapped for a FIFO/device or grown past the
+                    // cap must not hang/OOM the tick just to snapshot
+                    // bytes for the No answer.
+                    let declined_bytes = ui::file_watch::read_macro_bytes_capped(&changed);
                     // FSW handler: `MessageBox.Show(text, "Reload",
                     // YesNo)` — no icon (w8-error-ux B1). Read the
                     // dirty state at prompt time (the prompt may have

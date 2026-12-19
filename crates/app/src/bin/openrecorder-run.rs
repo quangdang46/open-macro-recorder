@@ -89,7 +89,12 @@ fn payload_arg(argv: &[OsString]) -> Result<Option<(String, app::PayloadSource)>
 /// wasted I/O).
 fn read_self_bytes() -> Result<Vec<u8>> {
     let exe = std::env::current_exe().context("cannot locate own executable")?;
-    std::fs::read(&exe).with_context(|| format!("cannot read own executable {}", exe.display()))
+    // Bounded like every other payload read (template + macro caps):
+    // a crafted multi-GB "compiled macro" must fail with a clear
+    // error instead of being pulled into RAM whole just to scan for
+    // the embedded payload.
+    app::read_payload_file_bytes(&exe)
+        .with_context(|| format!("cannot read own executable {}", exe.display()))
 }
 
 /// Whether the own-exe image provably carries no embedded payload
