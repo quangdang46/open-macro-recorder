@@ -7,6 +7,41 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head af8cc8c: engine settings_store 113/0 +
+  csharp_runner 50/0, app scheduler 117/0, ui launcher_settings
+  3/0 + existing_schedule_spec 3/0 under Xvfb `-j1`; slice
+  cross-checks for x86_64-pc-windows-gnu and aarch64-apple-darwin
+  pass): the shared JSON store writer now judges a lossy
+  `launcher_settings.json` itself (predicate moved into the
+  engine, ui caller shares it), so a direct writer call or
+  another process that never ran the preserve step preserves or
+  refuses instead of overwriting it when every `.bak` slot is
+  blocked, and renamed stores are recognised by unambiguous
+  payload signatures (exact `{AutoStart: bool}`, exact
+  `{Email, Code}`, settings documents with at least four known
+  keys) without refusing opaque payloads; RUN CSHARP honours a
+  stop/timeout already pending when the phase child exits
+  instead of treating a daemonize-and-exit inside one poll
+  interval as normal completion (recorded descendants and the
+  leftover process group are killed, detached helpers still
+  survive a genuine normal completion), `try_wait` errors kill
+  like a timeout, and descendant sweeps run densely for the
+  first 250ms of a phase (5ms Linux, 10ms macOS) before the
+  50ms steady state; and schedule-dialog prefill/collision now
+  probe identity in one shared app-level batch
+  (`scheduled_files_match`/`matching_scheduled_entry`, one
+  worker, progress deadline, 10s cap, rotation) instead of
+  pairwise per distinct spelling, with unknown still NOT-SAME,
+  last-match-wins, and no verdict caching across dialog opens.
+  Residuals: `launcher.json` and the scheduler store still rely
+  on their caller's preserve step for direct writes, a renamed
+  recent store cannot be inferred safely, a daemon that
+  orphans and loses its phase child inside one sweep interval
+  still escapes (closing it needs a supervisor holding the
+  subreaper past phase exit), the pairwise prefill helper in
+  dialogs_misc now has no production caller, and real
+  Windows/macOS/desktop behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head b429b44: engine settings_store+csharp_runner
   159/0, mcr_parse 44/0; slice cross-checks for
   x86_64-pc-windows-gnu and aarch64-apple-darwin pass): the shared
