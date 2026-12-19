@@ -134,7 +134,7 @@ use serde::{Deserialize, Serialize};
 use openrecorder_engine as eng;
 
 /// `scheduled.json` file name inside the app config dir.
-pub const SCHEDULED_FILE: &str = "scheduled.json";
+pub const SCHEDULED_FILE: &str = eng::settings_store::SCHEDULED_FILE;
 
 /// One scheduled-macro entry — field-for-field implementation of the specified
 /// `ScheduledMacro` class (System.Text.Json writes the CLR property names,
@@ -580,9 +580,19 @@ impl ScheduledMacros {
         if let Some(dir) = self.store_path.parent() {
             fs::create_dir_all(dir)?;
         }
-        // A non-array store loads as empty (see `load`); preserve its
-        // bytes before this save replaces it, like the other stores.
-        eng::preserve_corrupt_store(&self.store_path, eng::StoreShape::Array);
+        // A non-array store loads as empty (see `load`), and a
+        // valid-shaped but lossy one (unknown keys, an unknown
+        // `Frequency`, wrong-typed fields) would lose content
+        // on this save; preserve its bytes before replacing it,
+        // like the other stores. The predicate lives in the
+        // engine, shared with the shared writer, so a direct
+        // write that never ran this preserve step is judged
+        // the same way.
+        eng::settings_store::preserve_store_before_save(
+            &self.store_path,
+            eng::StoreShape::Array,
+            eng::settings_store::scheduled_document_is_lossy,
+        );
         let mut parts: Vec<String> = Vec::with_capacity(self.all.len() + self.unparsed.len());
         for m in &self.all {
             parts.push(

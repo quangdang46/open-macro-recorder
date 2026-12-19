@@ -67,6 +67,19 @@ const LICENSE_FILE: &str = "license.json";
 /// of relying on the caller's preserve step having run in this
 /// process.
 pub const LAUNCHER_SETTINGS_FILE: &str = "launcher_settings.json";
+/// The ui launcher hotkey store's canonical name; like
+/// [`LAUNCHER_SETTINGS_FILE`], the store lives in the ui crate
+/// but its name, entry cap and lossy predicate live here so the
+/// shared writer judges the file on disk itself.
+pub const LAUNCHER_FILE: &str = "launcher.json";
+/// Load-time safety cap on launcher entries (the ui load
+/// truncates past it), shared so the lossy predicate below
+/// judges over-cap documents exactly as the load drops them.
+pub const MAX_LAUNCHER_ENTRIES: usize = 4096;
+/// The app scheduler store's canonical name; the store lives in
+/// the app crate, its name and lossy predicate here, for the
+/// same writer-side judging as [`LAUNCHER_FILE`].
+pub const SCHEDULED_FILE: &str = "scheduled.json";
 
 /// Specified recent-files cap (`RecentFile1..5`).
 pub const MAX_RECENT_FILES: usize = 5;
@@ -432,7 +445,8 @@ pub fn preserve_store_backup(path: &Path) -> bool {
 }
 
 /// Preserve-before-save for this module's stores and sibling
-/// stores in other crates (ui `launcher_settings.json`): a
+/// stores in other crates (ui `launcher_settings.json` /
+/// `launcher.json`, app `scheduled.json`): a
 /// valid-shaped but LOSSY document (entries load drops/clamps —
 /// see the `*_document_is_lossy` checks) is `.bak`-preserved like
 /// the launcher store's, anything else goes through the corrupt
@@ -1710,6 +1724,187 @@ pub fn launcher_settings_document_is_lossy(text: &str) -> bool {
     };
     raw.iter()
         .any(|(key, value)| key != "AutoStart" || !value.is_boolean())
+}
+
+/// Unambiguous integer coercion the launcher load applies to a
+/// hand-edited field: a JSON integer in `i32` range, an integral
+/// JSON float, or a decimal string. Anything else falls back to
+/// the field default on load. Mirrors the ui load's coercion so
+/// [`launcher_document_is_lossy`] judges exactly what it drops.
+fn launcher_coerce_i32(value: &serde_json::Value) -> Option<i32> {
+    if let Some(n) = value.as_i64() {
+        return i32::try_from(n).ok();
+    }
+    if let Some(n) = value.as_u64() {
+        return i32::try_from(n).ok();
+    }
+    if let Some(f) = value.as_f64() {
+        return (f.fract() == 0.0 && f >= i32::MIN as f64 && f <= i32::MAX as f64)
+            .then_some(f as i32);
+    }
+    value.as_str()?.trim().parse::<i32>().ok()
+}
+
+/// Unambiguous boolean coercion the launcher load applies: a
+/// JSON bool, a registry-DWORD-style integer, or a
+/// `"true"`/`"false"` string. See [`launcher_coerce_i32`].
+fn launcher_coerce_bool(value: &serde_json::Value) -> Option<bool> {
+    if let Some(b) = value.as_bool() {
+        return Some(b);
+    }
+    if let Some(n) = value.as_i64() {
+        return Some(n != 0);
+    }
+    if let Some(n) = value.as_u64() {
+        return Some(n != 0);
+    }
+    match value.as_str()?.trim() {
+        s if s.eq_ignore_ascii_case("true") => Some(true),
+        s if s.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether a launcher entry `Path` value decodes on this
+/// platform: the plain string form, or this platform's tagged
+/// unit array (`{"unix": [<bytes>]}` / `{"windows": [<UTF-16
+/// units>]}`) within the load's unit cap. A foreign tag or a
+/// garbage unit array loads as the empty path.
+fn launcher_entry_path_decodable(value: &serde_json::Value) -> bool {
+    if value.is_string() {
+        return true;
+    }
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    if map.len() != 1 {
+        return false;
+    }
+    const MAX_ENTRY_PATH_UNITS: usize = 1 << 20;
+    #[cfg(unix)]
+    {
+        let Some(units) = map.get("unix").and_then(|v| v.as_array()) else {
+            return false;
+        };
+        units.len() <= MAX_ENTRY_PATH_UNITS
+            && units
+                .iter()
+                .all(|u| u.as_u64().is_some_and(|n| u8::try_from(n).is_ok()))
+    }
+    #[cfg(windows)]
+    {
+        let Some(units) = map.get("windows").and_then(|v| v.as_array()) else {
+            return false;
+        };
+        units.len() <= MAX_ENTRY_PATH_UNITS
+            && units
+                .iter()
+                .all(|u| u.as_u64().is_some_and(|n| u16::try_from(n).is_ok()))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+/// Whether a STRICT-parsed launcher document (`launcher.json`)
+/// would lose content going through the ui lenient load + save:
+/// unknown keys (top-level or per-entry), a non-array `Hotkeys`,
+/// non-object elements, entries past [`MAX_LAUNCHER_ENTRIES`],
+/// fields that fall back to their default instead of coercing,
+/// modifier bits the load masks away, out-of-byte VKs the load
+/// drops to unbound, and entry paths that do not decode on this
+/// platform. Value-preserving coercions (`"88"`, `88.0`,
+/// `Enabled: 0`) are NOT lossy — the loaded value is the stored
+/// value. A non-object document is [`preserve_corrupt_store`]'s
+/// case, and a shadowed duplicate key is caught there too.
+/// `pub` so the ui caller's preserve step and this module's
+/// writer share the one predicate, like
+/// [`launcher_settings_document_is_lossy`].
+pub fn launcher_document_is_lossy(text: &str) -> bool {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    for (key, value) in &map {
+        match key.as_str() {
+            "Hotkeys" => {
+                let serde_json::Value::Array(arr) = value else {
+                    return true;
+                };
+                if arr.len() > MAX_LAUNCHER_ENTRIES {
+                    return true;
+                }
+                for element in arr {
+                    let serde_json::Value::Object(fields) = element else {
+                        return true;
+                    };
+                    for (field, field_value) in fields {
+                        let lossy = match field.as_str() {
+                            "Key" => launcher_coerce_i32(field_value)
+                                .is_none_or(|vk| !(0..=255).contains(&vk)),
+                            "Modifier" => {
+                                launcher_coerce_i32(field_value).is_none_or(|mods| mods & !0xF != 0)
+                            }
+                            "Path" => !launcher_entry_path_decodable(field_value),
+                            "Enabled" => launcher_coerce_bool(field_value).is_none(),
+                            _ => true,
+                        };
+                        if lossy {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "StartLauncherMinimized" => {
+                if launcher_coerce_bool(value).is_none() {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Whether a STRICT-parsed scheduler document
+/// (`scheduled.json`, a JSON array of scheduled-macro entries)
+/// would lose content on save: a non-object element (the app
+/// load keeps it verbatim only in its own process — a direct
+/// write destroys it), an unknown entry key (dropped by the
+/// entry deserialize), a `Frequency` that is not one of the
+/// five stored spellings (anything else loads as `Daily`), a
+/// `null`/wrong-typed `File`/`Time`/`FirstRun` (loads as the
+/// empty/`"09:00"` default), or a wrong-typed/out-of-`i32`
+/// numeric field (the whole entry then fails to parse and only
+/// the loading process re-emits it). Absent fields are NOT
+/// lossy — the load defaults them and the save writes the
+/// defaults back, destroying nothing stored. A non-array
+/// document is [`preserve_corrupt_store`]'s case, and a
+/// shadowed duplicate key is caught there too. `pub` so the
+/// app caller's preserve step and this module's writer share
+/// the one predicate, like [`launcher_document_is_lossy`].
+pub fn scheduled_document_is_lossy(text: &str) -> bool {
+    let Ok(serde_json::Value::Array(entries)) = serde_json::from_str::<serde_json::Value>(text)
+    else {
+        return false;
+    };
+    entries.iter().any(|entry| {
+        let serde_json::Value::Object(fields) = entry else {
+            return true;
+        };
+        fields.iter().any(|(key, value)| match key.as_str() {
+            "File" | "Time" | "FirstRun" => !value.is_string(),
+            "Frequency" => !matches!(
+                value.as_str(),
+                Some("Daily" | "Weekly" | "Monthly" | "OneTime" | "Hourly")
+            ),
+            "DayOfWeek" | "DayOfMonth" | "IntervalHours" | "IntervalMinutes" => {
+                !value.as_i64().is_some_and(|n| i32::try_from(n).is_ok())
+                    && !value.as_u64().is_some_and(|n| i32::try_from(n).is_ok())
+            }
+            _ => true,
+        })
+    })
 }
 
 /// Coerce the unambiguous numeric spellings a hand editor or sync
@@ -3073,21 +3268,17 @@ fn payload_store_shape(json: &str) -> Option<StoreShape> {
 /// identified by its canonical file name (the addressed path
 /// first, then the resolved target — a `settings.json` symlink
 /// to a dotfiles target is still the settings store). That
-/// covers this module's own stores plus the ui
-/// launcher-settings store, whose predicate moved here
-/// ([`launcher_settings_document_is_lossy`]) precisely so a
-/// direct write that never ran the ui caller's preserve step
-/// is judged the same as the canonical engine stores.
-/// Sibling stores whose lossy predicate still lives with
-/// their caller (the launcher hotkey store, the scheduler
-/// store) are deliberately not guessed at from content: a
-/// document that is lossy for one store (a foreign key in
-/// `license.json`) is preserved verbatim by another's merge,
-/// and misjudging it would refuse healthy saves whenever the
-/// backup slots happen to be blocked. Those stores keep
-/// relying on their caller's preserve step (recorded for
-/// [`refuse_unpreserved_overwrite`] when it fails); their
-/// corrupt, wrong-shaped and duplicate-key originals are still
+/// covers this module's own stores plus the sibling stores
+/// whose predicates moved here (the ui launcher-settings and
+/// launcher hotkey stores, the app scheduler store) precisely
+/// so a direct write that never ran the caller's preserve
+/// step is judged the same as the canonical engine stores.
+/// A document is never judged by a DIFFERENT store's predicate
+/// on content alone: a document that is lossy for one store
+/// (a foreign key in `license.json`) is preserved verbatim by
+/// another's merge, and misjudging it would refuse healthy
+/// saves whenever the backup slots happen to be blocked.
+/// Corrupt, wrong-shaped and duplicate-key originals are
 /// caught by [`preserve_existing_store_before_overwrite`]
 /// itself, which needs no store identity.
 ///
@@ -3098,8 +3289,11 @@ fn payload_store_shape(json: &str) -> Option<StoreShape> {
 /// only where its signature belongs to exactly one store
 /// among this writer's callers: the exact `{AutoStart: bool}`
 /// document the launcher-settings save writes, the exact
-/// `{Email, Code}` document the license save writes, and a
-/// settings document carrying several known settings keys
+/// `{Email, Code}` document the license save writes, the exact
+/// `{Hotkeys, StartLauncherMinimized}` document the launcher
+/// save writes, an array carrying a scheduled-macro entry (the
+/// string-array stores never carry objects), and a settings
+/// document carrying several known settings keys
 /// (the real save writes the whole merged document; no other
 /// caller's payload carries even one settings key). Anything
 /// ambiguous is not guessed: an array-of-strings payload is
@@ -3128,6 +3322,12 @@ fn known_store_document_is_lossy(path: &Path, effective: &Path, payload: &str, t
         if name.eq_ignore_ascii_case(LAUNCHER_SETTINGS_FILE) {
             return launcher_settings_document_is_lossy(text);
         }
+        if name.eq_ignore_ascii_case(LAUNCHER_FILE) {
+            return launcher_document_is_lossy(text);
+        }
+        if name.eq_ignore_ascii_case(SCHEDULED_FILE) {
+            return scheduled_document_is_lossy(text);
+        }
     }
     payload_signature_document_is_lossy(payload, text)
 }
@@ -3135,13 +3335,67 @@ fn known_store_document_is_lossy(path: &Path, effective: &Path, payload: &str, t
 /// The renamed-store half of [`known_store_document_is_lossy`]:
 /// judge `text` by the one store whose save produces exactly
 /// this payload signature. `false` for every other payload —
-/// in particular arrays (recent vs probe-rotation ambiguity)
+/// in particular string arrays (recent vs probe-rotation
+/// ambiguity), an empty array (every array store writes one),
 /// and generic objects.
 fn payload_signature_document_is_lossy(payload: &str, text: &str) -> bool {
+    // A scheduler save is the only array-of-objects payload
+    // among this writer's callers (recent and probe-rotation
+    // write arrays of strings), and a real entry always
+    // carries `File` + `Frequency` among its eight keys — one
+    // such element identifies the save even when a verbatim
+    // unparsed entry rides along in the same payload.
+    if let Ok(serde_json::Value::Array(entries)) =
+        serde_json::from_str::<serde_json::Value>(payload)
+    {
+        const SCHEDULED_KEYS: [&str; 8] = [
+            "File",
+            "Time",
+            "Frequency",
+            "DayOfWeek",
+            "DayOfMonth",
+            "IntervalHours",
+            "IntervalMinutes",
+            "FirstRun",
+        ];
+        let is_scheduler_save = entries.iter().any(|entry| {
+            entry.as_object().is_some_and(|fields| {
+                fields.contains_key("File")
+                    && fields.contains_key("Frequency")
+                    && fields
+                        .keys()
+                        .filter(|key| SCHEDULED_KEYS.contains(&key.as_str()))
+                        .count()
+                        >= 4
+            })
+        });
+        return is_scheduler_save && scheduled_document_is_lossy(text);
+    }
     let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(payload)
     else {
         return false;
     };
+    // The launcher save always writes exactly these two keys,
+    // with entry objects carrying only the four entry fields;
+    // no other caller's payload carries either key.
+    if map.len() == 2
+        && map
+            .get("StartLauncherMinimized")
+            .is_some_and(|v| v.is_boolean())
+        && map.get("Hotkeys").is_some_and(|v| {
+            v.as_array().is_some_and(|entries| {
+                entries.iter().all(|entry| {
+                    entry.as_object().is_some_and(|fields| {
+                        fields.keys().all(|key| {
+                            matches!(key.as_str(), "Key" | "Modifier" | "Path" | "Enabled")
+                        })
+                    })
+                })
+            })
+        })
+    {
+        return launcher_document_is_lossy(text);
+    }
     if map.len() == 1 && map.get("AutoStart").is_some_and(|v| v.is_boolean()) {
         return launcher_settings_document_is_lossy(text);
     }
@@ -9978,12 +10232,240 @@ mod tests {
         }
     }
 
+    /// The launcher hotkey store and the scheduler store were
+    /// the last sibling stores whose lossy predicate lived only
+    /// with their caller: a direct writer call (or another
+    /// process) that never ran the caller's preserve step
+    /// overwrote a lossy-but-valid original with no backup,
+    /// even with every slot blocked. The writer must judge
+    /// `launcher.json` / `scheduled.json` itself: refuse with
+    /// the original intact while no slot can take it, preserve
+    /// the exact bytes once one frees, and let a valid document
+    /// (including value-preserving coercions and absent-field
+    /// defaults) save with slots blocked. Duplicate keys and
+    /// opaque payloads keep their existing verdicts.
+    #[test]
+    fn direct_write_refuses_lossy_launcher_and_scheduled_when_slots_blocked() {
+        const LAUNCHER_PAYLOAD: &str = "{\"Hotkeys\":[],\"StartLauncherMinimized\":true}";
+        const SCHEDULED_PAYLOAD: &str = "[{\"File\":\"a.mcr\",\"Time\":\"09:00\",\
+            \"Frequency\":\"Daily\",\"DayOfWeek\":0,\"DayOfMonth\":1,\
+            \"IntervalHours\":1,\"IntervalMinutes\":0,\"FirstRun\":\"\"}]";
+        for (tag, name, original, payload) in [
+            // Launcher: unknown top-level / per-entry keys,
+            // non-array Hotkeys, non-object element, garbage
+            // field, masked modifier bits, out-of-byte VK,
+            // undecodable path, garbage minimized flag.
+            (
+                "xproc-lossy-launcher-unknown",
+                "launcher.json",
+                br#"{"Hotkeys":[],"FutureKey":1}"#.as_slice(),
+                LAUNCHER_PAYLOAD,
+            ),
+            (
+                "xproc-lossy-launcher-entry-unknown",
+                "launcher.json",
+                br#"{"Hotkeys":[{"Key":65,"FutureKey":1}]}"#.as_slice(),
+                LAUNCHER_PAYLOAD,
+            ),
+            (
+                "xproc-lossy-launcher-nonarray",
+                "launcher.json",
+                br#"{"Hotkeys":{"Key":65}}"#.as_slice(),
+                LAUNCHER_PAYLOAD,
+            ),
+            (
+                "xproc-lossy-launcher-element",
+                "launcher.json",
+                br#"{"Hotkeys":["a.mcr"]}"#.as_slice(),
+                LAUNCHER_PAYLOAD,
+            ),
+            (
+                "xproc-lossy-launcher-field",
+                "launcher.json",
+                br#"{"Hotkeys":[{"Key":"soon"}]}"#.as_slice(),
+                LAUNCHER_PAYLOAD,
+            ),
+            (
+                "xproc-lossy-launcher-modifier",
+                "launcher.json",
+                br#"{"Hotkeys":[{"Modifier":16}]}"#.as_slice(),
+                LAUNCHER_PAYLOAD,
+            ),
+            (
+                "xproc-lossy-launcher-vk",
+                "launcher.json",
+                br#"{"Hotkeys":[{"Key":999}]}"#.as_slice(),
+                LAUNCHER_PAYLOAD,
+            ),
+            (
+                "xproc-lossy-launcher-path",
+                "launcher.json",
+                br#"{"Hotkeys":[{"Path":123}]}"#.as_slice(),
+                LAUNCHER_PAYLOAD,
+            ),
+            (
+                "xproc-lossy-launcher-minimized",
+                "launcher.json",
+                br#"{"StartLauncherMinimized":"yes-please"}"#.as_slice(),
+                LAUNCHER_PAYLOAD,
+            ),
+            (
+                "xproc-duplicate-launcher",
+                "launcher.json",
+                br#"{"Hotkeys":[],"Hotkeys":[]}"#.as_slice(),
+                LAUNCHER_PAYLOAD,
+            ),
+            // Scheduler: unknown entry key, unknown/null
+            // Frequency, null/wrong-typed strings, wrong-typed
+            // or out-of-i32 numerics, non-object element.
+            (
+                "xproc-lossy-scheduled-unknown",
+                "scheduled.json",
+                br#"[{"File":"a.mcr","FutureKey":1}]"#.as_slice(),
+                SCHEDULED_PAYLOAD,
+            ),
+            (
+                "xproc-lossy-scheduled-frequency",
+                "scheduled.json",
+                br#"[{"File":"a.mcr","Frequency":"Yearly"}]"#.as_slice(),
+                SCHEDULED_PAYLOAD,
+            ),
+            (
+                "xproc-lossy-scheduled-frequency-null",
+                "scheduled.json",
+                br#"[{"File":"a.mcr","Frequency":null}]"#.as_slice(),
+                SCHEDULED_PAYLOAD,
+            ),
+            (
+                "xproc-lossy-scheduled-file-null",
+                "scheduled.json",
+                br#"[{"File":null,"Frequency":"Daily"}]"#.as_slice(),
+                SCHEDULED_PAYLOAD,
+            ),
+            (
+                "xproc-lossy-scheduled-time-type",
+                "scheduled.json",
+                br#"[{"File":"a.mcr","Time":900}]"#.as_slice(),
+                SCHEDULED_PAYLOAD,
+            ),
+            (
+                "xproc-lossy-scheduled-numeric",
+                "scheduled.json",
+                br#"[{"File":"a.mcr","DayOfWeek":"Mon"}]"#.as_slice(),
+                SCHEDULED_PAYLOAD,
+            ),
+            (
+                "xproc-lossy-scheduled-numeric-range",
+                "scheduled.json",
+                br#"[{"File":"a.mcr","DayOfWeek":3000000000}]"#.as_slice(),
+                SCHEDULED_PAYLOAD,
+            ),
+            (
+                "xproc-lossy-scheduled-element",
+                "scheduled.json",
+                br#"["a.mcr"]"#.as_slice(),
+                SCHEDULED_PAYLOAD,
+            ),
+            (
+                "xproc-duplicate-scheduled",
+                "scheduled.json",
+                br#"[{"File":"a.mcr","File":"b.mcr"}]"#.as_slice(),
+                SCHEDULED_PAYLOAD,
+            ),
+        ] {
+            let dir = temp_file(tag).parent().unwrap().to_path_buf();
+            let path = dir.join(name);
+            fs::write(&path, original).unwrap();
+            block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+            let err = write_json_atomic(&path, payload).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{tag}");
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                original,
+                "{tag}: original destroyed"
+            );
+            fs::remove_dir(bak_candidate(&path, 0)).unwrap();
+            write_json_atomic(&path, payload).unwrap();
+            assert_eq!(
+                fs::read(bak_candidate(&path, 0)).unwrap(),
+                original,
+                "{tag}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), payload, "{tag}");
+        }
+
+        // Valid documents need no preserve: they save even with
+        // every slot blocked — including launcher coercions the
+        // load preserves (`"88"`, `Enabled: 0`), a scheduler
+        // entry relying on absent-field defaults, and empty
+        // stores.
+        for (tag, name, original, payload) in [
+            (
+                "xproc-valid-launcher",
+                "launcher.json",
+                "{\"Hotkeys\":[{\"Key\":\"88\",\"Modifier\":2,\"Path\":\"a.mcr\",\
+              \"Enabled\":0}],\"StartLauncherMinimized\":false}",
+                LAUNCHER_PAYLOAD,
+            ),
+            (
+                "xproc-empty-launcher",
+                "launcher.json",
+                "{}",
+                LAUNCHER_PAYLOAD,
+            ),
+            (
+                "xproc-valid-scheduled",
+                "scheduled.json",
+                "[{\"File\":\"a.mcr\",\"Frequency\":\"Weekly\",\"DayOfWeek\":1}]",
+                SCHEDULED_PAYLOAD,
+            ),
+            (
+                "xproc-empty-scheduled",
+                "scheduled.json",
+                "[]",
+                SCHEDULED_PAYLOAD,
+            ),
+        ] {
+            let dir = temp_file(tag).parent().unwrap().to_path_buf();
+            let path = dir.join(name);
+            fs::write(&path, original).unwrap();
+            block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+            write_json_atomic(&path, payload).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), payload, "{tag}");
+        }
+
+        // An opaque payload implies no store, even at a
+        // canonical launcher/scheduler name: it keeps replacing
+        // its predecessor with slots blocked.
+        for (tag, name, original) in [
+            (
+                "xproc-opaque-launcher",
+                "launcher.json",
+                "{\"Hotkeys\":[],\"FutureKey\":1}",
+            ),
+            (
+                "xproc-opaque-scheduled",
+                "scheduled.json",
+                "[{\"File\":\"a.mcr\",\"FutureKey\":1}]",
+            ),
+        ] {
+            let dir = temp_file(tag).parent().unwrap().to_path_buf();
+            let path = dir.join(name);
+            fs::write(&path, original).unwrap();
+            block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+            write_json_atomic(&path, "new-token").unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "new-token", "{tag}");
+        }
+    }
+
     /// A renamed store (custom path, hard-link alias, generic
     /// symlink target) defeats filename identity, so the writer
     /// also recognises a save by its payload signature when
     /// that signature belongs to exactly one store: the exact
-    /// `{AutoStart: bool}` / `{Email, Code}` documents those
-    /// saves write, and a settings document carrying several
+    /// `{AutoStart: bool}` / `{Email, Code}` /
+    /// `{Hotkeys, StartLauncherMinimized}` documents those
+    /// saves write, an array carrying a scheduled-macro entry,
+    /// and a settings document carrying several
     /// known settings keys. A lossy original under such a
     /// payload is preserved-or-refused like the canonical
     /// name. Ambiguous payloads are deliberately NOT guessed:
@@ -10005,6 +10487,16 @@ mod tests {
                 "xproc-renamed-license",
                 br#"{"Email":123,"Code":"XYZ","FutureKey":true}"#.as_slice(),
                 "{\"Email\":\"a@b.c\",\"Code\":\"XYZ\"}",
+            ),
+            (
+                "xproc-renamed-launcher",
+                br#"{"Hotkeys":[{"Key":999}],"FutureKey":1}"#.as_slice(),
+                "{\"Hotkeys\":[],\"StartLauncherMinimized\":true}",
+            ),
+            (
+                "xproc-renamed-scheduled",
+                br#"[{"File":"a.mcr","Frequency":"Yearly"}]"#.as_slice(),
+                "[{\"File\":\"a.mcr\",\"Time\":\"09:00\",                 \"Frequency\":\"Daily\",\"DayOfWeek\":0}]",
             ),
             (
                 "xproc-renamed-settings",
@@ -10054,6 +10546,14 @@ mod tests {
         block_bak_slots(&path, 0..MAX_BAK_SLOTS);
         write_json_atomic(&path, "[\"/a.mcr\"]").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "[\"/a.mcr\"]");
+
+        // An empty array is every array store's save; it
+        // identifies none of them.
+        let path = temp_file("xproc-ambiguous-empty-array");
+        fs::write(&path, "[{\"File\":\"a.mcr\",\"Frequency\":\"Yearly\"}]").unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+        write_json_atomic(&path, "[]").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[]");
 
         let path = temp_file("xproc-generic-object");
         fs::write(&path, "{\"AutoStart\":\"yes-please\",\"FutureKey\":1}").unwrap();
