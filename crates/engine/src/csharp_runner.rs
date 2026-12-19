@@ -100,17 +100,36 @@ fn dotnet_exe() -> String {
 /// console is closed — without it the user's script kept running
 /// as an orphan and the temp project leaked. One slot is enough:
 /// playback runs one `RUN CSHARP` at a time.
-static ACTIVE_CHILD: std::sync::Mutex<Option<(u32, Option<PathBuf>, bool)>> =
-    std::sync::Mutex::new(None);
+struct ActiveChild {
+    pid: u32,
+    temp_dir: Option<PathBuf>,
+    own_process_group: bool,
+    /// Linux descendant tracker for this child (see
+    /// [`DescendantTracker`]), shared so interrupt cleanup can
+    /// kill recorded `setsid` descendants too, not just the
+    /// process group / ppid tree.
+    tracker: Option<std::sync::Arc<TrackerShared>>,
+}
 
-fn register_active_child(pid: u32, temp_dir: Option<PathBuf>, own_process_group: bool) {
-    *ACTIVE_CHILD.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some((pid, temp_dir, own_process_group));
+static ACTIVE_CHILD: std::sync::Mutex<Option<ActiveChild>> = std::sync::Mutex::new(None);
+
+fn register_active_child(
+    pid: u32,
+    temp_dir: Option<PathBuf>,
+    own_process_group: bool,
+    tracker: Option<std::sync::Arc<TrackerShared>>,
+) {
+    *ACTIVE_CHILD.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveChild {
+        pid,
+        temp_dir,
+        own_process_group,
+        tracker,
+    });
 }
 
 fn clear_active_child(pid: u32) {
     let mut slot = ACTIVE_CHILD.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.as_ref().map(|(p, _, _)| *p) == Some(pid) {
+    if slot.as_ref().map(|active| active.pid) == Some(pid) {
         *slot = None;
     }
 }
@@ -124,10 +143,26 @@ pub(crate) fn interrupt_cleanup() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
-    let Some((pid, temp_dir, own_process_group)) = active else {
+    let Some(active) = active else {
         return;
     };
+    let ActiveChild {
+        pid,
+        temp_dir,
+        own_process_group,
+        tracker,
+    } = active;
     kill_tree(pid, own_process_group);
+    if let Some(tracker) = tracker {
+        // Stop the poller first so its final scan is merged
+        // before the recorded set is read, then kill the
+        // recorded descendants that escaped the group/ppid nets
+        // via `setsid`. Bounded wait: interrupt cleanup runs
+        // under a watchdog and must not hang on the poller.
+        tracker.request_stop();
+        tracker.wait_stopped(Duration::from_secs(1));
+        tracker.kill_recorded();
+    }
     if let Some(dir) = temp_dir {
         // The just-killed child may still hold files open for a
         // moment (Windows DLL locks); retry briefly, then give up —
@@ -178,7 +213,13 @@ fn kill_pid(_pid: u32) {}
 ///   to `pid` at all (a daemonised helper holding the stdout pipe
 ///   or the temp project open survived stop/timeout that way). It
 ///   also reaches anything forked in the scan-to-kill window below.
-///   Only a descendant that calls `setsid` itself escapes it.
+///   Only a descendant that calls `setsid` itself (and is then
+///   orphaned) escapes it — on Linux the [`DescendantTracker`]
+///   recorded it while its ppid chain was intact and the
+///   stop/timeout/interrupt paths kill it from that record; on
+///   macOS that shape still escapes (no safe start-time source
+///   to record against), and on Windows the kill-on-close job
+///   (no breakaway permitted) already covers it.
 /// - ppid enumeration: descendants are collected BEFORE any kill —
 ///   killing an intermediate first reparents its children to init
 ///   and the ppid chain that identifies them is lost — then killed
@@ -238,10 +279,18 @@ fn descendants_from_pairs(root: u32, pairs: &[(u32, u32)]) -> Vec<u32> {
 
 #[cfg(target_os = "linux")]
 fn descendant_pids(root: u32) -> Vec<u32> {
-    // `/proc/<pid>/stat`: `pid (comm) state ppid ...` — comm may
-    // contain spaces and parens, so ppid is parsed after the LAST
-    // `)`. Entries that vanish mid-scan are skipped.
-    let mut pairs = Vec::new();
+    let pairs: Vec<(u32, u32)> = proc_snapshot()
+        .into_iter()
+        .map(|(pid, ppid, _starttime)| (pid, ppid))
+        .collect();
+    descendants_from_pairs(root, &pairs)
+}
+
+/// One `/proc` sweep: `(pid, ppid, starttime)` for every process
+/// visible to us. Entries that vanish mid-scan are skipped.
+#[cfg(target_os = "linux")]
+fn proc_snapshot() -> Vec<(u32, u32, u64)> {
+    let mut snapshot = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/proc") {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -249,21 +298,45 @@ fn descendant_pids(root: u32) -> Vec<u32> {
                 continue;
             };
             if let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) {
-                if let Some(ppid) = parse_stat_ppid(&stat) {
-                    pairs.push((pid, ppid));
+                if let Some((ppid, starttime)) = parse_stat_ppid_starttime(&stat) {
+                    snapshot.push((pid, ppid, starttime));
                 }
             }
         }
     }
-    descendants_from_pairs(root, &pairs)
+    snapshot
 }
 
-/// The ppid field of a `/proc/<pid>/stat` line (see above).
-#[cfg(any(target_os = "linux", test))]
+/// The starttime of one process, or `None` if it is gone (or
+/// `/proc` is unavailable).
+#[cfg(target_os = "linux")]
+fn proc_starttime(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_stat_ppid_starttime(&stat).map(|(_, starttime)| starttime)
+}
+
+/// The ppid field of a `/proc/<pid>/stat` line (see below).
+/// Test-only: production sweeps use the starttime-pinning parse.
+#[cfg(test)]
 fn parse_stat_ppid(stat: &str) -> Option<u32> {
+    parse_stat_ppid_starttime(stat).map(|(ppid, _)| ppid)
+}
+
+/// The `(ppid, starttime)` fields of a `/proc/<pid>/stat` line:
+/// `pid (comm) state ppid ... starttime ...` — comm may contain
+/// spaces and parens, so fields are parsed after the LAST `)`.
+/// After comm, state is field 3 and starttime (clock ticks since
+/// boot, unique per process incarnation) is field 22, i.e.
+/// index 19 of the post-comm fields.
+#[cfg(any(target_os = "linux", test))]
+fn parse_stat_ppid_starttime(stat: &str) -> Option<(u32, u64)> {
     let after_comm = stat.rsplit_once(')')?.1;
-    // Fields after comm: state, ppid, ...
-    after_comm.split_whitespace().nth(1)?.parse().ok()
+    let mut fields = after_comm.split_whitespace();
+    let _state = fields.next()?;
+    let ppid: u32 = fields.next()?.parse().ok()?;
+    // Skip fields 5..=21 (indices 2..=18) to reach starttime.
+    let starttime: u64 = fields.nth(17)?.parse().ok()?;
+    Some((ppid, starttime))
 }
 
 #[cfg(target_os = "macos")]
@@ -333,6 +406,351 @@ fn descendant_pids(root: u32) -> Vec<u32> {
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn descendant_pids(_root: u32) -> Vec<u32> {
     Vec::new()
+}
+
+/// How often the Linux descendant tracker sweeps `/proc` while a
+/// `dotnet` phase child is alive. Each sweep reads one small
+/// `stat` file per visible process, so this bounds the cost to
+/// one sweep per interval on one thread, only while a phase is
+/// running; 50 ms is dense enough to record a descendant whose
+/// intermediate parent lives even briefly (the usual
+/// daemonise-then-exit shape) without scanning continuously.
+#[cfg(target_os = "linux")]
+const DESCENDANT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Cap on recorded descendants per phase, so a script spawning
+/// processes in a loop cannot grow the record without bound.
+/// At the cap, entries no longer present in `/proc` are pruned
+/// first (they are dead and cannot need killing); only if the
+/// record is still full of live processes are new ones skipped.
+#[cfg(target_os = "linux")]
+const MAX_TRACKED_DESCENDANTS: usize = 8192;
+
+/// Recorded descendants: pid -> (starttime, discovery sequence).
+/// The starttime pins the process incarnation (a reused pid has
+/// a different one and is never killed or used as a seed); the
+/// sequence lets the kill run newest-first, so children are
+/// killed before the parents that could respawn them.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct RecordedDescendants {
+    map: std::collections::HashMap<u32, (u64, u64)>,
+    next_seq: u64,
+}
+
+/// Shared state of one phase child's descendant tracker. On
+/// Linux a poller thread records every descendant of the child
+/// (pid + starttime) while it runs; on stop/timeout/interrupt
+/// the recorded pids whose starttime still matches are killed,
+/// which reaches a descendant that called `setsid` and was
+/// orphaned — invisible to both the process-group kill (new
+/// session) and ppid enumeration at kill time (reparented to
+/// init). On normal completion the record is discarded and
+/// nothing is killed: a helper the script deliberately left
+/// running stays running, exactly as before.
+///
+/// Residuals, honestly: a descendant that daemonises, calls
+/// `setsid`, and loses its intermediate parent entirely before
+/// the first sweep that could see the chain (the initial sweep
+/// runs synchronously at spawn, then every
+/// [`DESCENDANT_POLL_INTERVAL`]) is never recorded and still
+/// escapes; closing that needs cgroup/ptrace-grade tracking,
+/// not polling. A hard kill of the recorder itself
+/// (`SIGKILL`) runs no cleanup at all — `PR_SET_PDEATHSIG`
+/// still terminates the direct child, but a recorded `setsid`
+/// grandchild survives it. Off Linux this is a no-op: Windows
+/// is covered by the kill-on-close job, and macOS keeps the
+/// group/ppid nets (a `setsid` + orphaned descendant escapes
+/// there; `ps` offers no start-time field stable enough to
+/// record against pid reuse).
+struct TrackerShared {
+    #[cfg(target_os = "linux")]
+    root: u32,
+    #[cfg(target_os = "linux")]
+    root_starttime: Option<u64>,
+    #[cfg(target_os = "linux")]
+    recorded: std::sync::Mutex<RecordedDescendants>,
+    #[cfg(target_os = "linux")]
+    stop: (std::sync::Mutex<bool>, std::sync::Condvar),
+    #[cfg(target_os = "linux")]
+    stopped: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+
+impl TrackerShared {
+    fn new(root: u32) -> std::sync::Arc<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            std::sync::Arc::new(TrackerShared {
+                root,
+                // Pin the child's incarnation: after it is
+                // reaped its pid could be reused, and a sweep
+                // must never adopt the reuser's children.
+                root_starttime: proc_starttime(root),
+                recorded: std::sync::Mutex::new(RecordedDescendants::default()),
+                stop: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+                stopped: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = root;
+            std::sync::Arc::new(TrackerShared {})
+        }
+    }
+
+    fn request_stop(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let (lock, wake) = &self.stop;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            wake.notify_all();
+        }
+    }
+
+    /// Wait (bounded) for the poller thread to exit, so its
+    /// final sweep is merged before [`Self::kill_recorded`]
+    /// reads the record. Used by interrupt cleanup, which does
+    /// not own the thread handle.
+    fn wait_stopped(&self, timeout: Duration) {
+        #[cfg(target_os = "linux")]
+        {
+            let (lock, wake) = &self.stopped;
+            let deadline = Instant::now() + timeout;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*stopped {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (guard, _) = wake
+                    .wait_timeout(stopped, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                stopped = guard;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = timeout;
+        }
+    }
+
+    /// Kill every recorded descendant whose pid still belongs
+    /// to the recorded incarnation. The starttime is re-read
+    /// immediately before each kill, so a pid reused after the
+    /// descendant died is left alone; the recorder itself, the
+    /// phase child (already tree-killed), and pid 1 are never
+    /// targets even if a sweep somehow recorded them.
+    fn kill_recorded(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let mut entries: Vec<(u32, u64, u64)> = {
+                let recorded = self.recorded.lock().unwrap_or_else(|e| e.into_inner());
+                recorded
+                    .map
+                    .iter()
+                    .map(|(&pid, &(starttime, seq))| (pid, starttime, seq))
+                    .collect()
+            };
+            entries.sort_by_key(|&(_, _, seq)| std::cmp::Reverse(seq));
+            let self_pid = std::process::id();
+            for (pid, starttime, _) in entries {
+                if pid <= 1 || pid == self_pid || pid == self.root {
+                    continue;
+                }
+                if proc_starttime(pid) == Some(starttime) {
+                    kill_pid(pid);
+                }
+            }
+        }
+    }
+
+    /// One `/proc` sweep: record every current descendant of
+    /// the phase child — and of every already-recorded
+    /// descendant still matching its starttime, so children
+    /// forked by a `setsid` grandchild after it was orphaned
+    /// are recorded too. Seeds are starttime-verified against
+    /// this sweep, so a reused pid never adopts an unrelated
+    /// subtree into the record.
+    #[cfg(target_os = "linux")]
+    fn scan_and_record(&self) {
+        let snapshot = proc_snapshot();
+        let by_pid: std::collections::HashMap<u32, (u32, u64)> = snapshot
+            .iter()
+            .map(|&(pid, ppid, starttime)| (pid, (ppid, starttime)))
+            .collect();
+        let mut children: std::collections::HashMap<u32, Vec<u32>> =
+            std::collections::HashMap::new();
+        for &(pid, ppid, _) in &snapshot {
+            children.entry(ppid).or_default().push(pid);
+        }
+        let mut frontier: Vec<u32> = Vec::new();
+        if self.root_starttime.is_some()
+            && by_pid.get(&self.root).map(|&(_, starttime)| starttime) == self.root_starttime
+        {
+            frontier.push(self.root);
+        }
+        {
+            let recorded = self.recorded.lock().unwrap_or_else(|e| e.into_inner());
+            for (&pid, &(starttime, _)) in &recorded.map {
+                if by_pid.get(&pid).map(|&(_, current)| current) == Some(starttime) {
+                    frontier.push(pid);
+                }
+            }
+        }
+        let self_pid = std::process::id();
+        let mut visited: std::collections::HashSet<u32> = frontier.iter().copied().collect();
+        let mut found: Vec<(u32, u64)> = Vec::new();
+        // Breadth-first (index-walked queue) so parents are
+        // recorded before their children.
+        let mut head = 0;
+        while head < frontier.len() {
+            let parent = frontier[head];
+            head += 1;
+            if let Some(kids) = children.get(&parent) {
+                for &pid in kids {
+                    if !visited.insert(pid) {
+                        continue;
+                    }
+                    // Never record or traverse through the
+                    // recorder itself: its other children are
+                    // not the script's.
+                    if pid == self_pid {
+                        continue;
+                    }
+                    if pid > 1 && pid != self.root {
+                        if let Some(&(_, starttime)) = by_pid.get(&pid) {
+                            found.push((pid, starttime));
+                        }
+                    }
+                    frontier.push(pid);
+                }
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        let mut recorded = self.recorded.lock().unwrap_or_else(|e| e.into_inner());
+        for (pid, starttime) in found {
+            match recorded.map.get(&pid) {
+                Some(&(known, _)) if known == starttime => {}
+                Some(_) => {
+                    // Same pid, new incarnation, genuinely a
+                    // descendant again: re-pin it.
+                    let seq = recorded.next_seq;
+                    recorded.next_seq += 1;
+                    recorded.map.insert(pid, (starttime, seq));
+                }
+                None => {
+                    if recorded.map.len() >= MAX_TRACKED_DESCENDANTS {
+                        recorded.map.retain(|pid, _| by_pid.contains_key(pid));
+                        if recorded.map.len() >= MAX_TRACKED_DESCENDANTS {
+                            continue;
+                        }
+                    }
+                    let seq = recorded.next_seq;
+                    recorded.next_seq += 1;
+                    recorded.map.insert(pid, (starttime, seq));
+                }
+            }
+        }
+    }
+}
+
+/// Owner of one phase child's descendant poller thread (Linux;
+/// a no-op shell elsewhere). Started by [`spawn_dotnet`] for
+/// every phase — probe, build, and run, including the run
+/// phase on a terminal where there is no process group to
+/// kill — and stopped by [`wait_child`] on every outcome, so
+/// the thread never outlives the child it tracks. Dropping it
+/// also stops and joins the thread (without killing anything).
+struct DescendantTracker {
+    shared: std::sync::Arc<TrackerShared>,
+    #[cfg(target_os = "linux")]
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DescendantTracker {
+    fn start(root: u32) -> Self {
+        let shared = TrackerShared::new(root);
+        #[cfg(target_os = "linux")]
+        {
+            // Initial sweep synchronously, before the caller
+            // starts waiting: narrows the window in which a
+            // fast daemonise + `setsid` + orphan can complete
+            // unseen to the spawn-to-here gap.
+            shared.scan_and_record();
+            let thread_shared = std::sync::Arc::clone(&shared);
+            let handle = std::thread::spawn(move || {
+                // Mark stopped even on panic, so interrupt
+                // cleanup's bounded wait can proceed.
+                struct StoppedGuard(std::sync::Arc<TrackerShared>);
+                impl Drop for StoppedGuard {
+                    fn drop(&mut self) {
+                        let (lock, wake) = &self.0.stopped;
+                        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        wake.notify_all();
+                    }
+                }
+                let _guard = StoppedGuard(std::sync::Arc::clone(&thread_shared));
+                loop {
+                    let (lock, wake) = &thread_shared.stop;
+                    let deadline = Instant::now() + DESCENDANT_POLL_INTERVAL;
+                    let mut stop = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*stop {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (guard, _) = wake
+                            .wait_timeout(stop, remaining)
+                            .unwrap_or_else(|e| e.into_inner());
+                        stop = guard;
+                    }
+                    if *stop {
+                        break;
+                    }
+                    drop(stop);
+                    thread_shared.scan_and_record();
+                }
+            });
+            DescendantTracker {
+                shared,
+                handle: Some(handle),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            DescendantTracker { shared }
+        }
+    }
+
+    fn shared(&self) -> std::sync::Arc<TrackerShared> {
+        std::sync::Arc::clone(&self.shared)
+    }
+
+    /// Stop the poller and join it, discarding the record
+    /// (normal completion: nothing recorded is killed).
+    fn finish(&mut self) {
+        self.shared.request_stop();
+        #[cfg(target_os = "linux")]
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Stop the poller (joining it, so the final sweep is
+    /// merged) and kill the recorded descendants that still
+    /// match their starttime. Stop/timeout only.
+    fn stop_and_kill_recorded(&mut self) {
+        self.finish();
+        self.shared.kill_recorded();
+    }
+}
+
+impl Drop for DescendantTracker {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 /// Linux backstop for SIGKILL (which no handler can catch): the
@@ -441,9 +859,11 @@ fn assign_to_kill_on_close_job(child: &Child) {
 fn assign_to_kill_on_close_job(_child: &Child) {}
 
 /// Spawn a `dotnet` phase child: install the interrupt handler,
-/// arm the die-with-parent backstop, and register the child (with
-/// its temp dir, when it has one) for interrupt cleanup. The
-/// caller must `clear_active_child` once the child is waited on.
+/// arm the die-with-parent backstop, start the Linux descendant
+/// tracker, and register the child (with its temp dir, when it
+/// has one) for interrupt cleanup. The caller must
+/// `clear_active_child` once the child is waited on, and pass
+/// the tracker to [`wait_child`].
 ///
 /// `own_process_group` puts the child in a fresh process group
 /// (Unix `setpgid` in the child before exec) so [`kill_tree`] can
@@ -454,7 +874,7 @@ fn spawn_dotnet(
     cmd: &mut Command,
     temp_dir: Option<PathBuf>,
     own_process_group: bool,
-) -> std::io::Result<Child> {
+) -> std::io::Result<(Child, DescendantTracker)> {
     crate::interrupt::install();
     die_with_parent(cmd);
     #[cfg(unix)]
@@ -466,8 +886,14 @@ fn spawn_dotnet(
     let _ = own_process_group;
     let child = cmd.spawn()?;
     assign_to_kill_on_close_job(&child);
-    register_active_child(child.id(), temp_dir, own_process_group);
-    Ok(child)
+    let tracker = DescendantTracker::start(child.id());
+    register_active_child(
+        child.id(),
+        temp_dir,
+        own_process_group,
+        Some(tracker.shared()),
+    );
+    Ok((child, tracker))
 }
 
 /// One installed .NET runtime: framework name + (major, minor) version.
@@ -687,28 +1113,41 @@ enum WaitOutcome {
 
 /// Wait on a child, polling the playback stop flag; kills the child on
 /// stop or on `timeout` (when `Some`). The child is waited on afterwards
-/// so no zombie is left behind.
+/// so no zombie is left behind. The descendant tracker is stopped on
+/// every outcome: on stop/timeout its recorded descendants are killed
+/// too (the Linux `setsid` net — run after `kill_tree` so the poller
+/// can still record anything forked during the tree kill); on normal
+/// completion the record is discarded and nothing extra is killed.
 fn wait_child(
     child: &mut Child,
     is_stopped: &dyn Fn() -> bool,
     timeout: Option<Duration>,
     own_process_group: bool,
+    tracker: &mut DescendantTracker,
 ) -> WaitOutcome {
     let start = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return WaitOutcome::Finished(status),
+            Ok(Some(status)) => {
+                tracker.finish();
+                return WaitOutcome::Finished(status);
+            }
             Ok(None) => {}
-            Err(_) => return WaitOutcome::TimedOut,
+            Err(_) => {
+                tracker.finish();
+                return WaitOutcome::TimedOut;
+            }
         }
         if is_stopped() {
             kill_tree(child.id(), own_process_group);
+            tracker.stop_and_kill_recorded();
             let _ = child.wait();
             return WaitOutcome::Stopped;
         }
         if let Some(t) = timeout {
             if start.elapsed() >= t {
                 kill_tree(child.id(), own_process_group);
+                tracker.stop_and_kill_recorded();
                 let _ = child.wait();
                 return WaitOutcome::TimedOut;
             }
@@ -792,8 +1231,8 @@ fn probe_dotnet_list(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut probe_child = match spawn_dotnet(&mut probe, None, true) {
-        Ok(child) => child,
+    let (mut probe_child, mut probe_tracker) = match spawn_dotnet(&mut probe, None, true) {
+        Ok(pair) => pair,
         Err(_) => return Err(RunCSharpOutcome::DotnetMissing),
     };
     let probe_pid = probe_child.id();
@@ -801,7 +1240,13 @@ fn probe_dotnet_list(
         .stdout
         .take()
         .map(|stdout| spawn_capped_drain(stdout, 1024 * 1024));
-    let probe_outcome = wait_child(&mut probe_child, is_stopped, Some(PROBE_TIMEOUT), true);
+    let probe_outcome = wait_child(
+        &mut probe_child,
+        is_stopped,
+        Some(PROBE_TIMEOUT),
+        true,
+        &mut probe_tracker,
+    );
     clear_active_child(probe_pid);
     match probe_outcome {
         WaitOutcome::Stopped => Err(RunCSharpOutcome::Stopped),
@@ -1026,8 +1471,8 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = match spawn_dotnet(&mut build, Some(dir.clone()), true) {
-        Ok(c) => c,
+    let (mut child, mut build_tracker) = match spawn_dotnet(&mut build, Some(dir.clone()), true) {
+        Ok(pair) => pair,
         Err(_) => return RunCSharpOutcome::DotnetMissing,
     };
     let build_pid = child.id();
@@ -1040,7 +1485,13 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
         .stderr
         .take()
         .map(|s| spawn_capped_drain(s, BUILD_OUTPUT_CAP));
-    let build_outcome = wait_child(&mut child, is_stopped, Some(BUILD_TIMEOUT), true);
+    let build_outcome = wait_child(
+        &mut child,
+        is_stopped,
+        Some(BUILD_TIMEOUT),
+        true,
+        &mut build_tracker,
+    );
     clear_active_child(build_pid);
     match build_outcome {
         WaitOutcome::Stopped => return RunCSharpOutcome::Stopped,
@@ -1096,19 +1547,27 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
     // Own process group (so stop reaches daemonised grandchildren)
     // unless stdin is a terminal: then the script must stay in the
     // foreground group for `Console.ReadLine`, and stop relies on
-    // ppid enumeration alone (see `kill_tree`).
+    // ppid enumeration plus, on Linux, the descendant tracker
+    // (see `kill_tree`).
     let run_own_group = {
         use std::io::IsTerminal as _;
         !std::io::stdin().is_terminal()
     };
-    let mut child = match spawn_dotnet(&mut run, Some(dir.clone()), run_own_group) {
-        Ok(c) => c,
-        Err(_) => return RunCSharpOutcome::DotnetMissing,
-    };
+    let (mut child, mut run_tracker) =
+        match spawn_dotnet(&mut run, Some(dir.clone()), run_own_group) {
+            Ok(pair) => pair,
+            Err(_) => return RunCSharpOutcome::DotnetMissing,
+        };
     let run_pid = child.id();
     let stdout_rx = child.stdout.take().map(|s| spawn_tee_drain(s, Tee::Stdout));
     let stderr_rx = child.stderr.take().map(|s| spawn_tee_drain(s, Tee::Stderr));
-    let run_outcome = wait_child(&mut child, is_stopped, None, run_own_group);
+    let run_outcome = wait_child(
+        &mut child,
+        is_stopped,
+        None,
+        run_own_group,
+        &mut run_tracker,
+    );
     clear_active_child(run_pid);
     // Bounded like the probe drain: a grandchild holding a pipe
     // open must not wedge playback after the script ended (the
@@ -1305,9 +1764,18 @@ mod tests {
 
     #[test]
     fn parse_stat_ppid_survives_parens_and_spaces_in_comm() {
-        assert_eq!(parse_stat_ppid("123 (dotnet) S 45 123 0"), Some(45));
-        assert_eq!(parse_stat_ppid("123 (weird ) name) R 7 123"), Some(7));
+        // Full post-comm field run: state, ppid, then fields
+        // 5..=21, then starttime (field 22).
+        let stat =
+            "123 (dotnet) S 45 123 123 0 -1 4194560 148 0 0 0 0 0 0 0 20 0 1 0 519580 2772992";
+        assert_eq!(parse_stat_ppid(stat), Some(45));
+        assert_eq!(parse_stat_ppid_starttime(stat), Some((45, 519580)));
+        let weird = "123 (weird ) name) R 7 123 123 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 424242 0";
+        assert_eq!(parse_stat_ppid(weird), Some(7));
+        assert_eq!(parse_stat_ppid_starttime(weird), Some((7, 424242)));
         assert_eq!(parse_stat_ppid("garbage"), None);
+        // Truncated before starttime: no pin, no record.
+        assert_eq!(parse_stat_ppid_starttime("123 (dotnet) S 45 123 0"), None);
     }
 
     #[test]
@@ -1418,6 +1886,16 @@ mod tests {
     ///   `sleep 30` (pid in `$STUB_MARKER`) so it is reparented to
     ///   init and the ppid chain is broken, then sleeps in the
     ///   foreground (stop must kill it via the process group).
+    /// - `probe-grandchild-setsid` / `build-grandchild-setsid` /
+    ///   `grandchild-setsid`: that phase spawns a `setsid sleep 30`
+    ///   (pid in `$STUB_MARKER`) under an intermediate that lives
+    ///   0.4 s then exits, orphaning it in its own session — past
+    ///   both the group kill and ppid enumeration (Linux tracker
+    ///   test). The 0.4 s window is what lets the tracker record
+    ///   it while the ppid chain is intact.
+    /// - `setsid-detached`: running a DLL spawns the same setsid
+    ///   grandchild, then exits 0 normally after 0.6 s (normal
+    ///   completion must not kill it).
     /// - `drain-grandchild` / `drain-grandchild-crash`: running a DLL
     ///   backgrounds `sleep 30` (pid in `$STUB_MARKER`, holding both
     ///   pipes) and exits 0 / 134 at once (post-exit drain tests).
@@ -1473,6 +1951,10 @@ case "$1" in
         ( sleep 30 & echo $! >> "$STUB_MARKER" )
         sleep 30
         ;;
+      probe-grandchild-setsid)
+        ( setsid sleep 30 & echo $! >> "$STUB_MARKER"; sleep 0.4 ) &
+        sleep 30
+        ;;
     esac
     case "$STUB_MODE" in
       windowsdesktop)
@@ -1525,6 +2007,10 @@ case "$1" in
         ( sleep 30 & echo $! >> "$STUB_MARKER" )
         sleep 30
         ;;
+      build-grandchild-setsid)
+        ( setsid sleep 30 & echo $! >> "$STUB_MARKER"; sleep 0.4 ) &
+        sleep 30
+        ;;
     esac
     mkdir -p "bin/Release/$tfm"
     touch "bin/Release/$tfm/run.dll"
@@ -1540,6 +2026,14 @@ case "$1" in
       grandchild-daemon)
         ( sleep 30 & echo $! >> "$STUB_MARKER" )
         sleep 30
+        ;;
+      grandchild-setsid)
+        ( setsid sleep 30 & echo $! >> "$STUB_MARKER"; sleep 0.4 ) &
+        sleep 30
+        ;;
+      setsid-detached)
+        ( setsid sleep 30 >/dev/null 2>&1 & echo $! >> "$STUB_MARKER"; sleep 0.4 ) >/dev/null 2>&1 &
+        sleep 0.6
         ;;
       drain-grandchild)
         sleep 30 &
@@ -1631,11 +2125,15 @@ esac
         #[cfg(unix)]
         #[test]
         fn interrupt_cleanup_kills_child_and_removes_temp() {
+            // Serialise with every other ACTIVE_CHILD user: a
+            // parallel phase spawn would overwrite the slot and
+            // this cleanup would kill that child instead.
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let dir = fresh_temp_dir().expect("temp dir");
             std::fs::write(dir.join("Program.cs"), "x").unwrap();
             let mut child = Command::new("sleep").arg("30").spawn().unwrap();
             let pid = child.id();
-            register_active_child(pid, Some(dir.clone()), false);
+            register_active_child(pid, Some(dir.clone()), false, None);
             interrupt_cleanup();
             let status = child.wait().unwrap();
             assert!(!status.success(), "child was not killed: {status}");
@@ -1840,22 +2338,16 @@ esac
             assert!(!alive, "grandchild {grandchild} survived playback stop");
         }
 
-        /// The grandchild pid recorded first in the marker must be
-        /// dead within a deadline (SIGKILL delivery and init's
+        /// Poll until `pid` is gone (SIGKILL delivery and init's
         /// reaping of a reparented grandchild are not instant).
-        /// Kills it before asserting so a failure leaks no orphan.
-        fn assert_recorded_grandchild_dead(stub: &StubDotnet, phase: &str) {
-            let grandchild: i32 = stub
-                .marker_contents()
-                .lines()
-                .next()
-                .and_then(|l| l.trim().parse().ok())
-                .expect("grandchild pid recorded");
+        /// Returns whether it was still alive at the deadline;
+        /// kills it in that case so a failure leaks no orphan.
+        fn poll_pid_dead(pid: i32) -> bool {
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut alive = true;
             while Instant::now() < deadline {
                 // SAFETY: kill(pid, 0) is a pure existence probe.
-                alive = unsafe { libc::kill(grandchild, 0) } == 0;
+                alive = unsafe { libc::kill(pid, 0) } == 0;
                 if !alive {
                     break;
                 }
@@ -1863,10 +2355,27 @@ esac
             }
             if alive {
                 // SAFETY: pid recorded by our own stub child.
-                unsafe { libc::kill(grandchild, libc::SIGKILL) };
+                unsafe { libc::kill(pid, libc::SIGKILL) };
             }
+            alive
+        }
+
+        fn pid_alive(pid: i32) -> bool {
+            // SAFETY: kill(pid, 0) is a pure existence probe.
+            (unsafe { libc::kill(pid, 0) }) == 0
+        }
+
+        /// The grandchild pid recorded first in the marker must be
+        /// dead within a deadline.
+        fn assert_recorded_grandchild_dead(stub: &StubDotnet, phase: &str) {
+            let grandchild: i32 = stub
+                .marker_contents()
+                .lines()
+                .next()
+                .and_then(|l| l.trim().parse().ok())
+                .expect("grandchild pid recorded");
             assert!(
-                !alive,
+                !poll_pid_dead(grandchild),
                 "daemonised {phase} grandchild {grandchild} survived playback stop"
             );
         }
@@ -1947,7 +2456,7 @@ esac
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            let mut child = spawn_dotnet(&mut cmd, None, true).expect("spawn sh");
+            let (mut child, mut tracker) = spawn_dotnet(&mut cmd, None, true).expect("spawn sh");
             let pid = child.id();
             // Wait until the grandchild exists and is recorded, so
             // the timeout cannot fire before it forks.
@@ -1967,6 +2476,7 @@ esac
                 &|| false,
                 Some(Duration::from_millis(300)),
                 true,
+                &mut tracker,
             );
             clear_active_child(pid);
             assert!(matches!(outcome, WaitOutcome::TimedOut));
@@ -1988,6 +2498,218 @@ esac
             assert!(
                 !alive,
                 "daemonised grandchild {grandchild} survived timeout"
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn stub_dotnet_stop_kills_setsid_grandchildren_all_phases() {
+            // A grandchild that calls `setsid` and is then
+            // orphaned escapes both existing nets: new session
+            // (group kill misses) and reparented to init (ppid
+            // enumeration misses). The Linux descendant tracker
+            // records it (pid + starttime) while the intermediate
+            // parent keeps the ppid chain intact for 0.4 s, and
+            // stop must kill it from that record in every phase.
+            // Stop is keyed off the marker appearing (plus 0.7 s,
+            // so the intermediate has exited and the grandchild
+            // is orphaned) rather than a fixed delay, so phase
+            // latency under load cannot fire stop too early.
+            for (mode, phase) in [
+                ("probe-grandchild-setsid", "probe"),
+                ("build-grandchild-setsid", "build"),
+                ("grandchild-setsid", "run"),
+            ] {
+                let stub = StubDotnet::new(mode);
+                // An unrelated process the tracker must never
+                // touch: not a descendant of any phase child.
+                let mut unrelated = Command::new("sleep").arg("30").spawn().unwrap();
+                let unrelated_pid = unrelated.id() as i32;
+                let stopped = std::sync::Arc::new(AtomicBool::new(false));
+                let stopper = {
+                    let stopped = std::sync::Arc::clone(&stopped);
+                    let marker = stub.dir.join("marker");
+                    std::thread::spawn(move || {
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        loop {
+                            let recorded = std::fs::read_to_string(&marker)
+                                .map(|c| {
+                                    c.lines()
+                                        .next()
+                                        .and_then(|l| l.trim().parse::<i32>().ok())
+                                        .is_some()
+                                })
+                                .unwrap_or(false);
+                            if recorded || Instant::now() >= deadline {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        std::thread::sleep(Duration::from_millis(700));
+                        stopped.store(true, Ordering::SeqCst);
+                    })
+                };
+                let stopped_flag = std::sync::Arc::clone(&stopped);
+                let out = run_csharp("class Program { static void Main() {} }", &|| {
+                    stopped_flag.load(Ordering::SeqCst)
+                });
+                let _ = stopper.join();
+                let unrelated_alive = pid_alive(unrelated_pid);
+                let _ = unrelated.kill();
+                let _ = unrelated.wait();
+                assert_eq!(out, RunCSharpOutcome::Stopped, "{phase} phase");
+                assert_recorded_grandchild_dead(&stub, phase);
+                assert!(
+                    unrelated_alive,
+                    "{phase} phase stop killed an unrelated process"
+                );
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn wait_child_timeout_kills_setsid_grandchild() {
+            // The timeout arm must kill a recorded `setsid`
+            // grandchild exactly like stop, even with its own
+            // process group (which `setsid` escapes). Timeout is
+            // 900 ms from marker appearance: the intermediate
+            // exits at 0.4 s, orphaning the grandchild well
+            // before the timeout, and the tracker polls every
+            // 50 ms throughout the window.
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = fresh_temp_dir().expect("temp dir");
+            let marker = dir.join("grandchild-pid");
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg("( setsid sleep 30 & echo $! > \"$1\"; sleep 0.4 ) & sleep 30")
+                .arg("sh")
+                .arg(&marker)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let (mut child, mut tracker) = spawn_dotnet(&mut cmd, None, true).expect("spawn sh");
+            let pid = child.id();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let grandchild: i32 = loop {
+                if let Some(pid) = std::fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                {
+                    break pid;
+                }
+                assert!(Instant::now() < deadline, "grandchild never recorded");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let outcome = wait_child(
+                &mut child,
+                &|| false,
+                Some(Duration::from_millis(900)),
+                true,
+                &mut tracker,
+            );
+            clear_active_child(pid);
+            assert!(matches!(outcome, WaitOutcome::TimedOut));
+            let alive = poll_pid_dead(grandchild);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(!alive, "setsid grandchild {grandchild} survived timeout");
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn interrupt_cleanup_kills_setsid_grandchild() {
+            // Interrupt cleanup shares the tracker record: a
+            // `setsid` grandchild already orphaned (ppid 1, own
+            // session) when the recorder is interrupted must die
+            // with the child, and the temp project is removed.
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = fresh_temp_dir().expect("temp dir");
+            std::fs::write(dir.join("Program.cs"), "x").unwrap();
+            let marker = dir.join("grandchild-pid");
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg("( setsid sleep 30 & echo $! > \"$1\"; sleep 0.4 ) & sleep 30")
+                .arg("sh")
+                .arg(&marker)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let (mut child, mut tracker) =
+                spawn_dotnet(&mut cmd, Some(dir.clone()), true).expect("spawn sh");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let grandchild: i32 = loop {
+                if let Some(pid) = std::fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                {
+                    break pid;
+                }
+                assert!(Instant::now() < deadline, "grandchild never recorded");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            // Wait until it is genuinely orphaned, so neither
+            // the group kill nor ppid enumeration can reach it
+            // and only the tracker record can.
+            loop {
+                let ppid = std::fs::read_to_string(format!("/proc/{grandchild}/stat"))
+                    .ok()
+                    .and_then(|stat| parse_stat_ppid(&stat));
+                if ppid == Some(1) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "grandchild never orphaned (ppid {ppid:?})"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            interrupt_cleanup();
+            tracker.finish();
+            let status = child.wait().unwrap();
+            assert!(!status.success(), "child was not killed: {status}");
+            assert!(!dir.exists(), "temp dir leaked");
+            assert!(
+                !poll_pid_dead(grandchild),
+                "setsid grandchild {grandchild} survived interrupt cleanup"
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn stub_dotnet_normal_completion_leaves_setsid_grandchild_and_unrelated() {
+            // Normal completion discards the tracker record: a
+            // detached `setsid` helper the script left running
+            // (recorded during its 0.4 s ppid window, orphaned
+            // before the script exits at 0.6 s) and an unrelated
+            // process must both survive a successful run.
+            let stub = StubDotnet::new("setsid-detached");
+            let mut unrelated = Command::new("sleep").arg("30").spawn().unwrap();
+            let unrelated_pid = unrelated.id() as i32;
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            assert_eq!(out, RunCSharpOutcome::Executed);
+            let grandchild: i32 = stub
+                .marker_contents()
+                .lines()
+                .next()
+                .and_then(|l| l.trim().parse().ok())
+                .expect("grandchild pid recorded");
+            // Give any (buggy) delayed kill a chance to land;
+            // the tracker thread is joined at completion, so
+            // nothing may act after this point.
+            std::thread::sleep(Duration::from_millis(300));
+            let grandchild_alive = pid_alive(grandchild);
+            let unrelated_alive = pid_alive(unrelated_pid);
+            // Clean up both sleepers whatever the verdict.
+            // SAFETY: pid recorded by our own stub child.
+            unsafe { libc::kill(grandchild, libc::SIGKILL) };
+            let _ = unrelated.kill();
+            let _ = unrelated.wait();
+            assert!(
+                grandchild_alive,
+                "normal completion killed detached grandchild {grandchild}"
+            );
+            assert!(
+                unrelated_alive,
+                "normal completion killed an unrelated process"
             );
         }
 
