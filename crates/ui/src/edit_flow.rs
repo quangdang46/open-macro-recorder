@@ -15,9 +15,12 @@
 //! - Undo is fine-grained add/delete tracking via serialized `.mcr` text
 //!, NOT whole-document snapshots. Undo of an add
 //!   deletes the commands; undo of a delete re-parses and re-inserts them.
-//!   Undo/redo recompute `dirty` against the last saved/loaded content
-//!   (the C# asymmetry — undo-of-add never marking dirty — silently
-//!   dropped the prompt when undoing past a save; deliberate deviation).
+//!   Every content mutator recomputes `dirty` against the last
+//!   saved/loaded content (the specified asymmetries — undo-of-add and
+//!   bulk delay/coordinate edits never marking dirty — silently
+//!   dropped the prompt for real changes; deliberate deviation).
+//!   Restoring the exact saved content by any path (undo, delete of a
+//!   pasted row, move back, edit back, bulk edit back) reads clean.
 //! - Insert opens the per-type editor immediately: Cancel removes the row
 //!   and restores the previous dirty flag; OK selects the new row and logs
 //!   an `AddCommands` undo entry. Plain edit never logs undo.
@@ -1083,7 +1086,7 @@ pub struct AppState {
     title_license_suffix: bool,
     dirty: bool,
     /// Canonical serialization of the document as last loaded/saved
-    /// (empty for a fresh document). Undo/redo compare against it so
+    /// (empty for a fresh document). Content mutators compare against it so
     /// `dirty` tracks whether the content actually differs from disk:
     /// undoing back to the saved state is clean, undoing PAST a save
     /// (removing rows the file now contains) is dirty — the C#
@@ -2185,7 +2188,7 @@ impl AppState {
             // removal makes the document differ from the file while
             // `_dirty` stays clear — closing then discards the undo
             // with no prompt. Mark dirty when rows actually left;
-            // `refresh_dirty_after_undo_redo` then recomputes the
+            // `refresh_dirty_from_saved` then recomputes the
             // exact flag against the saved content.
             UndoActionKind::AddCommands => {
                 if let Some(at) = self.remove_payload_rows(&action) {
@@ -2273,16 +2276,22 @@ impl AppState {
                 self.apply_logged_move(&action, &targets, true);
             }
         }
-        self.refresh_dirty_after_undo_redo();
+        self.refresh_dirty_from_saved();
         true
     }
 
-    /// Recompute `dirty` after an undo/redo from the actual content
-    /// vs the last loaded/saved snapshot (see `saved_text`). A pending
+    /// Recompute `dirty` after a content mutation from the actual
+    /// content vs the last loaded/saved snapshot (see `saved_text`):
+    /// a change away from the saved content marks dirty, restoring
+    /// that exact content by any path (undo/redo, deleting a pasted
+    /// row, moving/editing/bulk-editing back) reads clean, and a
+    /// no-change mutation (bulk-set to the same value, edit OK with
+    /// no change, empty import) never prompts. `saved_text == None`
+    /// (failed Save-As to a new path) always stays dirty. A pending
     /// insert/edit dialog keeps the flag set: its row is not part of
     /// the saved document yet, and Cancel must not find a clean flag
     /// over a document that no longer matches disk.
-    fn refresh_dirty_after_undo_redo(&mut self) {
+    fn refresh_dirty_from_saved(&mut self) {
         if self.pending_dialog.is_some() {
             self.dirty = true;
             return;
@@ -2380,7 +2389,7 @@ impl AppState {
                 self.apply_logged_move(&action, &targets, false);
             }
         }
-        self.refresh_dirty_after_undo_redo();
+        self.refresh_dirty_from_saved();
         true
     }
 
@@ -2532,7 +2541,7 @@ impl AppState {
         // shift-back then dropped/shifted the selection onto the
         // wrong rows. OK re-selects the new row explicitly.
         self.remap_after_insert(at, 1);
-        self.dirty = true;
+        self.refresh_dirty_from_saved();
 
         let kind = {
             let c = command.lock().unwrap_or_else(|e| e.into_inner());
@@ -2589,7 +2598,7 @@ impl AppState {
             // cannot see, so the insert looks like it did nothing.
             self.pending_ensure_visible = Some(index);
         }
-        self.dirty = true;
+        self.refresh_dirty_from_saved();
         // C# logs `macroCommand.ToString()` — the (possibly dialog-edited)
         // inserted command itself. `PendingDialog::Insert.command` is the
         // live Arc for batches 1/2/4 (commit mutates in place) and is
@@ -2815,7 +2824,7 @@ impl AppState {
                 // may have shifted while the modeless dialog was open.
                 let index = self.index_of_command(&command).unwrap_or(index);
                 if index < self.collection.len() {
-                    self.dirty = true;
+                    self.refresh_dirty_from_saved();
                     self.selection = vec![index];
                     self.selection_anchor = Some(index);
                     self.current = Some(index);
@@ -3199,7 +3208,7 @@ impl AppState {
         if !skip_undo && !removed.is_empty() {
             self.select_neighbour_after_removal(sel[0]);
         }
-        self.dirty = true;
+        self.refresh_dirty_from_saved();
         indent_redraw_from(&self.collection, sel[0]);
     }
 
@@ -3309,7 +3318,7 @@ impl AppState {
         let indents = self.move_indent_records(&affected);
         self.undo
             .log_move(&block, sel, (nf..=nl).collect(), indents);
-        self.dirty = true;
+        self.refresh_dirty_from_saved();
         MenuOutcome::Handled
     }
 
@@ -3442,7 +3451,7 @@ impl AppState {
         if after.len() == before.len() && after != before {
             let indents = self.move_indent_records(&affected);
             self.undo.log_move(&items, before, after, indents);
-            self.dirty = true;
+            self.refresh_dirty_from_saved();
         }
     }
 
@@ -3685,7 +3694,7 @@ impl AppState {
         indent_note_insert(&self.collection, ins_at, &parsed);
         self.collection
             .insert_range_at(ins_at, parsed.iter().cloned());
-        self.dirty = true;
+        self.refresh_dirty_from_saved();
         let payload = Self::serialize_commands(&parsed);
         match replaced {
             Some(replaced) => self.undo.log_replace(ins_at, payload, &parsed, replaced),
@@ -3815,11 +3824,12 @@ impl AppState {
     }
 
     /// `BulkEditDelays` apply step — the dialog already ran; `mode`/`value`
-    /// come from `BulkEditTimeoutsForm`. The C# handler only calls
-    /// `FormatListItem` per row: it never sets `WasChanged` and never
-    /// rebuilds the ListView, so the selection/focus survive and the
-    /// document is NOT marked dirty (closing afterwards skips the
-    /// "Changes are not saved!" prompt — verbatim quirk).
+    /// come from `BulkEditTimeoutsForm`. The specified handler only calls
+    /// `FormatListItem` per row and never rebuilds the ListView, so the
+    /// selection/focus survive. Deliberate deviation: it also never set
+    /// `WasChanged`, so closing after a bulk delay change silently
+    /// discarded it; `dirty` is recomputed from the saved snapshot
+    /// instead (a bulk-set to the already-saved values stays clean).
     pub fn bulk_set_delays(&mut self, mode: DelayResetMode, value: i32) {
         // The apply callback bypasses menu dispatch (the prompt opened
         // earlier) — same owner-disabled guards as `menu_action`,
@@ -3844,12 +3854,14 @@ impl AppState {
                 }
             }
         }
+        self.refresh_dirty_from_saved();
     }
 
     /// `BulkEditCoordsViaPrompt` apply step — shifts mouse X or Y by
     /// `delta` on the selection (RelativeToCurrentMousePosition commands
-    /// are skipped inside `shift_coordinates`). Same C# quirk as
-    /// [`Self::bulk_set_delays`]: no `WasChanged`, selection retained.
+    /// are skipped inside `shift_coordinates`). Same deliberate deviation
+    /// as [`Self::bulk_set_delays`]: selection retained, but `dirty` is
+    /// recomputed from the saved snapshot instead of never being set.
     pub fn bulk_shift_coords(&mut self, is_x: bool, delta: i32) {
         // Same owner-disabled guards as `bulk_set_delays`.
         if self.pending_dialog_blocks() || self.transport_live {
@@ -3863,6 +3875,7 @@ impl AppState {
             let mut c = cmd.lock().unwrap_or_else(|e| e.into_inner());
             c.shift_coordinates(if is_x { delta } else { 0 }, if is_x { 0 } else { delta });
         }
+        self.refresh_dirty_from_saved();
     }
 
     /// `CalcDuration` — total milliseconds of DELAY commands in the
@@ -4073,7 +4086,7 @@ impl AppState {
             indent_note_insert(&self.collection, ensure_at, &parsed);
             self.collection
                 .insert_range_at(ensure_at, parsed.iter().cloned());
-            self.dirty = true;
+            self.refresh_dirty_from_saved();
             let payload = Self::serialize_commands(&parsed);
             self.undo
                 .log(UndoActionKind::AddCommands, ensure_at, payload, &parsed);
@@ -7325,18 +7338,16 @@ mod tests {
             .filter_map(|c| c.lock().unwrap().delay_milliseconds())
             .collect();
         assert_eq!(delays, vec![100, 50]);
-        // C# bulk edits never set WasChanged and never rebuild the list —
-        // the selection survives and a clean document stays clean.
+        // Bulk edits never rebuild the list — the selection survives.
+        // Deliberate deviation: they DO dirty a clean document (the
+        // specified handler never set `WasChanged`, silently losing
+        // the change on close).
         assert_eq!(state.selection(), &[0, 1, 2, 3]);
-        let mut clean = AppState::new();
-        for line in ["DELAY : 100", "DELAY : 5"] {
-            for cmd in mcr::parse_multiline(line).unwrap() {
-                clean.collection_mut().add(cmd);
-            }
-        }
+        let mut clean = state_with_commands(&["DELAY : 100", "DELAY : 5"]);
+        mark_saved(&mut clean);
         clean.set_selection(&[0, 1]);
         clean.bulk_set_delays(DelayResetMode::All, 50);
-        assert!(!clean.dirty());
+        assert!(clean.dirty(), "bulk delay change must prompt on close");
         assert_eq!(clean.selection(), &[0, 1]);
         state.bulk_shift_coords(true, 7);
         // Mouse row 2 shifted +7 X; row 3 is RelativeToCurrentMousePosition -> skipped.
@@ -8263,6 +8274,127 @@ mod tests {
         }
         assert_eq!(state.collection().len(), total);
         assert!(!state.dirty(), "redo back to the saved content is clean");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_tracks_saved_content_across_mutators() {
+        // Non-undo mutators recompute `dirty` against the saved
+        // snapshot: bulk edits (which never marked dirty at all, so
+        // closing silently discarded them) now prompt, and restoring
+        // the exact saved content by any path reads clean again
+        // instead of prompting over an unchanged document.
+        let mut state = state_with_commands(&[
+            "DELAY : 100",
+            "DELAY : 5",
+            "Mouse : 10 : 20 : Click : 0 : 0 : 0",
+        ]);
+        mark_saved(&mut state);
+
+        // Bulk-set to the saved values: no change, stays clean.
+        state.set_selection(&[0]);
+        state.bulk_set_delays(DelayResetMode::All, 100);
+        assert!(!state.dirty(), "bulk-set to saved value is no change");
+        // Bulk change prompts; bulk back to the saved value is clean.
+        state.set_selection(&[0, 1]);
+        state.bulk_set_delays(DelayResetMode::All, 50);
+        assert!(state.dirty(), "bulk delay change must prompt on close");
+        state.set_selection(&[0]);
+        state.bulk_set_delays(DelayResetMode::All, 100);
+        state.set_selection(&[1]);
+        state.bulk_set_delays(DelayResetMode::All, 5);
+        assert!(!state.dirty(), "bulk-edited back to saved content");
+        // Coordinate shift prompts; shifting back is clean.
+        state.set_selection(&[2]);
+        state.bulk_shift_coords(true, 7);
+        assert!(state.dirty(), "bulk coordinate shift must prompt");
+        state.bulk_shift_coords(true, -7);
+        assert!(!state.dirty(), "shifted back to saved content");
+
+        // Paste prompts; deleting the pasted row restores clean.
+        state.set_selection(&[2]);
+        state.set_clipboard_text("DELAY : 9\n");
+        let _ = state.paste();
+        assert!(state.dirty());
+        state.delete_selected(false); // pasted row is the selection
+        assert!(!state.dirty(), "paste then delete restores saved content");
+
+        // Move prompts; moving back is clean.
+        state.set_selection(&[0]);
+        let _ = state.move_selected(1);
+        assert!(state.dirty());
+        let _ = state.move_selected(-1);
+        assert!(!state.dirty(), "moved back to saved order");
+
+        // Edit OK with no change stays clean; a changed edit prompts
+        // and editing back to the saved value is clean again.
+        assert!(matches!(
+            state.edit_command(0),
+            MenuOutcome::ShowEditDialog { .. }
+        ));
+        let _ = state.confirm_dialog();
+        assert!(!state.dirty(), "unchanged edit OK must not prompt");
+        assert!(matches!(
+            state.edit_command(0),
+            MenuOutcome::ShowEditDialog { .. }
+        ));
+        let edited = mcr::parse_multiline("DELAY : 42").unwrap().pop().unwrap();
+        state.replace_command(0, edited);
+        let _ = state.confirm_dialog();
+        assert!(state.dirty(), "changed edit must prompt");
+        assert!(matches!(
+            state.edit_command(0),
+            MenuOutcome::ShowEditDialog { .. }
+        ));
+        let restored = mcr::parse_multiline("DELAY : 100").unwrap().pop().unwrap();
+        state.replace_command(0, restored);
+        let _ = state.confirm_dialog();
+        assert!(!state.dirty(), "edited back to saved content");
+
+        // Cut prompts; pasting the row back at the end of a
+        // single-row tail restores the saved content.
+        state.set_selection(&[2]);
+        state.cut();
+        assert!(state.dirty(), "cut must prompt");
+        state.set_selection(&[1]);
+        let _ = state.paste();
+        assert!(!state.dirty(), "cut then paste back restores saved content");
+
+        // Empty import is no change; a real import prompts and
+        // deleting the imported rows restores clean.
+        let dir = std::env::temp_dir().join(format!("orr-ef-dirtymut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.mcr");
+        fs::write(&empty, "").unwrap();
+        state.set_selection(&[]);
+        assert!(matches!(
+            state.import_file(&empty),
+            FileOutcome::Loaded { count: 0 }
+        ));
+        assert!(!state.dirty(), "empty import must not prompt");
+        let extra = dir.join("extra.mcr");
+        fs::write(&extra, "DELAY : 3\n").unwrap();
+        assert!(matches!(
+            state.import_file(&extra),
+            FileOutcome::Loaded { count: 1 }
+        ));
+        assert!(state.dirty(), "import must prompt");
+        state.set_selection(&[0]); // imported at 0 (no selection)
+        state.delete_selected(false);
+        assert!(!state.dirty(), "import then delete restores saved content");
+
+        // A failed Save-As to a new path invalidates the snapshot:
+        // even a no-change bulk edit stays dirty afterwards.
+        let bad = dir.join("missing").join("b.mcr");
+        assert!(state.save_as_file(&bad).is_err());
+        assert!(state.dirty());
+        state.set_selection(&[0]);
+        state.bulk_set_delays(DelayResetMode::All, 100);
+        assert!(
+            state.dirty(),
+            "no snapshot after failed save-as: never reads clean"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
