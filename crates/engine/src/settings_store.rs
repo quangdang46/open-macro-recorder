@@ -178,18 +178,31 @@ pub enum StoreShape {
 /// contains a shadowed duplicate object key (at any depth) is
 /// preserved too: parsing keeps only the last value, so no
 /// parsed-document lossy check can see the shadowed spelling the
-/// save is about to destroy. Best-effort: a failed backup of a
-/// readable store never blocks the save the user asked for.
-pub fn preserve_corrupt_store(path: &Path, shape: StoreShape) {
+/// save is about to destroy.
+///
+/// Returns whether the save that follows may proceed: `true` when
+/// nothing needed preserving or the original now also exists in a
+/// backup slot of our own, `false` when preservation was needed
+/// but failed — every backup slot blocked (another user's entry
+/// or a non-regular node), the slot writes erroring, or an
+/// unreadable/over-cap original that could not be renamed aside.
+/// A `false` is also recorded for [`write_json_atomic`], which
+/// refuses to overwrite the still-unpreserved original (retrying
+/// the preserve first, in case a slot has since been freed), so
+/// callers that cannot act on the return value still cannot
+/// destroy the only salvageable copy. The original bytes stay
+/// exactly where they were until a slot is freed and the save is
+/// retried — the same refusal the unreadable/over-cap path has
+/// always produced, now covering the readable-corrupt, lossy and
+/// duplicate-key paths too.
+pub fn preserve_corrupt_store(path: &Path, shape: StoreShape) -> bool {
     let bytes = match read_store_bytes(path) {
         Ok(bytes) => bytes,
-        Err(_) => {
-            preserve_store_aside(path, "could not be read");
-            return;
-        }
+        Err(_) => return preserve_store_aside(path, "could not be read", true),
     };
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-        return;
+        clear_stale_unpreserved(path, &bytes);
+        return true;
     }
     let text = crate::mcr::decode_csharp_bytes(&bytes);
     let loadable = matches!(
@@ -199,15 +212,17 @@ pub fn preserve_corrupt_store(path: &Path, shape: StoreShape) {
     );
     if loadable {
         if store_text_has_duplicate_keys(&text) {
-            preserve_store_backup_bytes(
+            return preserve_store_backup_bytes(
                 path,
                 &bytes,
                 "contains duplicate keys that could not all be loaded",
+                true,
             );
         }
-        return;
+        clear_stale_unpreserved(path, &bytes);
+        return true;
     }
-    preserve_store_backup_bytes(path, &bytes, "is corrupt and could not be loaded");
+    preserve_store_backup_bytes(path, &bytes, "is corrupt and could not be loaded", true)
 }
 
 /// Whether a STRICT-parsed store document contains a duplicate
@@ -388,20 +403,25 @@ fn store_text_has_duplicate_keys(text: &str) -> bool {
 /// [`preserve_corrupt_store`] (correctly) saw a valid document.
 /// Same `.bak` discipline as [`preserve_corrupt_store`]: owner-only
 /// tmp+rename replace, identical `.bak` left alone, another user's
-/// `.bak` entry bypassed for a backup slot of our own, best-effort —
-/// a failed backup never blocks the save.
-pub fn preserve_store_backup(path: &Path) {
+/// `.bak` entry bypassed for a backup slot of our own — and the
+/// same refusal when no slot can take the copy: returns `false`
+/// and [`write_json_atomic`] then refuses the save rather than
+/// destroy entries the load already dropped once.
+pub fn preserve_store_backup(path: &Path) -> bool {
     let bytes = match read_store_bytes(path) {
         Ok(bytes) => bytes,
-        Err(_) => {
-            preserve_store_aside(path, "could not be read");
-            return;
-        }
+        Err(_) => return preserve_store_aside(path, "could not be read", true),
     };
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-        return;
+        clear_stale_unpreserved(path, &bytes);
+        return true;
     }
-    preserve_store_backup_bytes(path, &bytes, "contains entries that could not be loaded");
+    preserve_store_backup_bytes(
+        path,
+        &bytes,
+        "contains entries that could not be loaded",
+        true,
+    )
 }
 
 /// Preserve-before-save for this module's stores and sibling
@@ -413,15 +433,20 @@ pub fn preserve_store_backup(path: &Path) {
 /// unreadable/over-cap/non-regular file reads as
 /// not-lossy here and lands in the corrupt guard, which renames
 /// our own file aside, or leaves another user's file (or a
-/// non-regular node) in place for the save to refuse.
-pub fn preserve_store_before_save(path: &Path, shape: StoreShape, is_lossy: fn(&str) -> bool) {
+/// non-regular node) in place for the save to refuse. Returns
+/// whether the save may proceed (see [`preserve_corrupt_store`]).
+pub fn preserve_store_before_save(
+    path: &Path,
+    shape: StoreShape,
+    is_lossy: fn(&str) -> bool,
+) -> bool {
     let lossy_on_disk = read_store_text(path)
         .ok()
         .is_some_and(|text| is_lossy(&text));
     if lossy_on_disk {
-        preserve_store_backup(path);
+        preserve_store_backup(path)
     } else {
-        preserve_corrupt_store(path, shape);
+        preserve_corrupt_store(path, shape)
     }
 }
 
@@ -491,6 +516,135 @@ fn bak_slot_is_usable(bak: &Path) -> bool {
     }
 }
 
+/// A store whose original bytes a preserve step needed to copy
+/// or rename aside but could not: every backup slot blocked, the
+/// slot writes erroring, or an unreadable/over-cap file that
+/// could not be moved. Recorded in-process so
+/// [`write_json_atomic`] — the one writer every store save goes
+/// through, including sibling-crate callers that cannot act on
+/// the preserve return value — refuses to overwrite the original
+/// until a preserve succeeds. `bytes` is the exact readable
+/// content that still needs a backup slot, or `None` when the
+/// content could not be read at all (the rename-aside case).
+/// Entries are matched by path identity (the preserve path, its
+/// resolved symlink target, its canonical form) and, on unix,
+/// by device+inode, so a save spelled through the link, the
+/// target or a hard-link alias is refused alike. An entry whose
+/// bytes no longer match the file is stale — the file changed
+/// underneath us — and is dropped instead of refusing.
+#[derive(Clone)]
+struct UnpreservedStore {
+    /// Path the preserve was attempted for; backup slots are its
+    /// siblings, so a retry must use the same base.
+    slot_base: PathBuf,
+    keys: Vec<PathBuf>,
+    inode: Option<(u64, u64)>,
+    bytes: Option<Vec<u8>>,
+    reason: &'static str,
+    error_kind: io::ErrorKind,
+    error_detail: String,
+}
+
+static UNPRESERVED_STORES: Mutex<Vec<UnpreservedStore>> = Mutex::new(Vec::new());
+
+fn unpreserved_stores() -> std::sync::MutexGuard<'static, Vec<UnpreservedStore>> {
+    // A poisoned lock just means a previous holder panicked
+    // mid-update; the entries stay valid, so recover.
+    UNPRESERVED_STORES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Path spellings that name the same store for
+/// [`UnpreservedStore`] matching: the path as given (parent
+/// canonicalized, final component verbatim — see
+/// [`snapshot_key`]), its resolved symlink target, and its fully
+/// canonical form when it exists.
+fn store_identity_keys(path: &Path) -> Vec<PathBuf> {
+    let mut keys = vec![snapshot_key(path)];
+    if let Ok(target) = resolve_symlink_target(path) {
+        keys.push(snapshot_key(&target));
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        keys.push(canon);
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn store_inode(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).ok().map(|md| (md.dev(), md.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn unpreserved_matches(
+    entry: &UnpreservedStore,
+    keys: &[PathBuf],
+    inode: Option<(u64, u64)>,
+) -> bool {
+    entry.keys.iter().any(|k| keys.contains(k)) || (inode.is_some() && entry.inode == inode)
+}
+
+/// Record (or replace) the failed preserve for `path`, so the
+/// writer refuses until a preserve succeeds.
+fn record_unpreserved(
+    path: &Path,
+    bytes: Option<&[u8]>,
+    reason: &'static str,
+    error_kind: io::ErrorKind,
+    error_detail: String,
+) {
+    let keys = store_identity_keys(path);
+    let inode = store_inode(path);
+    let mut entries = unpreserved_stores();
+    entries.retain(|e| !unpreserved_matches(e, &keys, inode));
+    entries.push(UnpreservedStore {
+        slot_base: path.to_path_buf(),
+        keys,
+        inode,
+        bytes: bytes.map(<[u8]>::to_vec),
+        reason,
+        error_kind,
+        error_detail,
+    });
+}
+
+/// Drop every failed-preserve record for `path`: a preserve just
+/// succeeded, or the original is no longer at the path (renamed
+/// aside, removed, replaced by a node the writer refuses).
+fn clear_unpreserved(path: &Path) {
+    let keys = store_identity_keys(path);
+    let inode = store_inode(path);
+    clear_unpreserved_matching(&keys, inode);
+}
+
+/// [`clear_unpreserved`] by identity captured before the
+/// original moved (a rename-aside takes the inode with it, so
+/// the path alone no longer identifies the record).
+fn clear_unpreserved_matching(keys: &[PathBuf], inode: Option<(u64, u64)>) {
+    unpreserved_stores().retain(|e| !unpreserved_matches(e, keys, inode));
+}
+
+/// Drop failed-preserve records for `path` that the current
+/// content has made stale: the file now holds `current` and a
+/// preserve step judged that content needs no backup. A record
+/// for these exact bytes is kept — another preserve judgment
+/// (a different store shape sharing the path) may still need
+/// them backed up before any overwrite.
+fn clear_stale_unpreserved(path: &Path, current: &[u8]) {
+    let keys = store_identity_keys(path);
+    let inode = store_inode(path);
+    unpreserved_stores()
+        .retain(|e| !(unpreserved_matches(e, &keys, inode) && e.bytes.as_deref() != Some(current)));
+}
+
 /// What [`preserve_store_aside`] may do with an unreadable /
 /// over-cap store. Pure decision, split out so the owner cases
 /// are testable without a second uid (and without root, whose
@@ -546,9 +700,32 @@ fn aside_decision(
 /// bypassed for `.bak.1` etc. rather than renamed over. A
 /// missing/empty/non-regular path preserves nothing: the save
 /// either creates the file fresh or refuses the node outright.
-fn preserve_store_aside(path: &Path, reason: &str) {
+///
+/// Returns whether the save may proceed. When the original had
+/// to stay — another user's file, every slot blocked, every
+/// rename erroring — the failure is recorded for
+/// [`write_json_atomic`] and `false` is returned, so the save
+/// refuses with the original intact instead of overwriting
+/// bytes nobody loaded. `log` is off for the writer's own
+/// retry, whose refusal error carries the message instead.
+fn preserve_store_aside(path: &Path, reason: &'static str, log: bool) -> bool {
+    // Identity before any rename: clearing a record after the
+    // original moved aside needs the inode it took with it.
+    let keys = store_identity_keys(path);
+    let inode = store_inode(path);
     let (Ok(entry_md), Ok(target_md)) = (fs::symlink_metadata(path), fs::metadata(path)) else {
-        return;
+        // Missing or dangling: nothing at the path to destroy,
+        // and any earlier failed-preserve record is stale.
+        clear_unpreserved_matching(&keys, inode);
+        return true;
+    };
+    // The refusal kind mirrors the writer's own guard, so a
+    // save refused for an unpreserved original reports the same
+    // kind whether it is caught here or there.
+    let error_kind = if target_md.len() > MAX_STORE_BYTES {
+        io::ErrorKind::InvalidData
+    } else {
+        io::ErrorKind::PermissionDenied
     };
     match aside_decision(
         entry_other_owned(&entry_md),
@@ -556,14 +733,26 @@ fn preserve_store_aside(path: &Path, reason: &str) {
         target_md.is_file(),
         target_md.len(),
     ) {
-        AsideDecision::NothingToPreserve => return,
+        AsideDecision::NothingToPreserve => {
+            clear_unpreserved_matching(&keys, inode);
+            return true;
+        }
         AsideDecision::LeaveOtherOwned => {
-            crate::err_line!(
-                "openrecorder: {} {reason} and is owned by another user; \
-                 leaving it in place — the save will refuse rather than replace it",
-                path.display()
+            if log {
+                crate::err_line!(
+                    "openrecorder: {} {reason} and is owned by another user; \
+                     leaving it in place — the save will refuse rather than replace it",
+                    path.display()
+                );
+            }
+            record_unpreserved(
+                path,
+                None,
+                reason,
+                error_kind,
+                "the file is owned by another user".to_string(),
             );
-            return;
+            return false;
         }
         AsideDecision::RenameAside => {}
     }
@@ -576,12 +765,15 @@ fn preserve_store_aside(path: &Path, reason: &str) {
         match fs::rename(path, &bak) {
             Ok(()) => {
                 sync_parent_dir(path);
-                crate::err_line!(
-                    "openrecorder: {} {reason}; original preserved at {}",
-                    path.display(),
-                    bak.display()
-                );
-                return;
+                if log {
+                    crate::err_line!(
+                        "openrecorder: {} {reason}; original preserved at {}",
+                        path.display(),
+                        bak.display()
+                    );
+                }
+                clear_unpreserved_matching(&keys, inode);
+                return true;
             }
             // A slot that raced us (swapped for another user's
             // entry, directory made read-only, …) must not end
@@ -590,20 +782,31 @@ fn preserve_store_aside(path: &Path, reason: &str) {
             Err(e) => last_err = Some(e),
         }
     }
-    match last_err {
-        Some(e) => crate::err_line!(
-            "openrecorder: {} {reason}; preserving it aside failed: {e}",
+    let detail = match &last_err {
+        Some(e) => e.to_string(),
+        None => "every backup slot is owned by another user or not a regular file".to_string(),
+    };
+    if log {
+        crate::err_line!(
+            "openrecorder: {} {reason}; preserving it aside failed: {detail} — \
+             the save will refuse rather than replace it",
             path.display()
-        ),
-        None => crate::err_line!(
-            "openrecorder: {} {reason}; preserving it aside failed: \
-             every backup slot is owned by another user or not a regular file",
-            path.display()
-        ),
+        );
     }
+    record_unpreserved(path, None, reason, error_kind, detail);
+    false
 }
 
-fn preserve_store_backup_bytes(path: &Path, bytes: &[u8], reason: &str) {
+/// Copy readable-but-unloadable store `bytes` (corrupt, lossy or
+/// duplicate-key) into the first usable backup slot. Returns
+/// whether the save may proceed: when no slot can take the copy
+/// — all sixteen blocked, or every slot write erroring — the
+/// failure is recorded for [`write_json_atomic`] and `false` is
+/// returned, so the save refuses with the original intact
+/// instead of destroying the only salvageable copy. `log` is
+/// off for the writer's own retry, whose refusal error carries
+/// the message instead.
+fn preserve_store_backup_bytes(path: &Path, bytes: &[u8], reason: &'static str, log: bool) -> bool {
     // Replace the chosen backup slot itself via tmp + rename,
     // never truncate in place and never write through it: a
     // symlinked slot would otherwise clobber its target with
@@ -636,16 +839,22 @@ fn preserve_store_backup_bytes(path: &Path, bytes: &[u8], reason: &str) {
         if fs::metadata(&bak).is_ok_and(|md| md.is_file() && md.len() == bytes.len() as u64)
             && read_store_bytes(&bak).is_ok_and(|existing| existing == bytes)
         {
-            return;
+            // Already preserved in a slot of our own (an earlier
+            // save, or the user freed/copied a slot by hand).
+            clear_unpreserved(path);
+            return true;
         }
         match atomic_replace(&bak, bytes, 0o600, false) {
             Ok(()) => {
-                crate::err_line!(
-                    "openrecorder: {} {reason}; original preserved at {}",
-                    path.display(),
-                    bak.display()
-                );
-                return;
+                if log {
+                    crate::err_line!(
+                        "openrecorder: {} {reason}; original preserved at {}",
+                        path.display(),
+                        bak.display()
+                    );
+                }
+                clear_unpreserved(path);
+                return true;
             }
             // As in `preserve_store_aside`: a slot that raced us
             // must not end the preserve while the bytes are still
@@ -653,17 +862,22 @@ fn preserve_store_backup_bytes(path: &Path, bytes: &[u8], reason: &str) {
             Err(e) => last_err = Some(e),
         }
     }
-    match last_err {
-        Some(e) => crate::err_line!(
-            "openrecorder: {} {reason}; preserving it failed: {e}",
-            path.display()
+    let (error_kind, detail) = match &last_err {
+        Some(e) => (e.kind(), e.to_string()),
+        None => (
+            io::ErrorKind::PermissionDenied,
+            "every backup slot is owned by another user or not a regular file".to_string(),
         ),
-        None => crate::err_line!(
-            "openrecorder: {} {reason}; preserving it failed: \
-             every backup slot is owned by another user or not a regular file",
+    };
+    if log {
+        crate::err_line!(
+            "openrecorder: {} {reason}; preserving it failed: {detail} — \
+             the save will refuse rather than replace it",
             path.display()
-        ),
+        );
     }
+    record_unpreserved(path, Some(bytes), reason, error_kind, detail);
+    false
 }
 
 /// Parse a store document, salvaging minor syntax damage.
@@ -2731,6 +2945,84 @@ fn existing_write_decision(len: u64, readable: Option<bool>) -> ExistingWriteDec
     }
 }
 
+/// Refuse a save that would overwrite a store original a
+/// preserve step needed to back up but could not (see
+/// [`UnpreservedStore`]). The preserve is retried first — the
+/// user may have freed a backup slot since, or this write may
+/// be the first since the failure — and only a still-failing
+/// preserve refuses, with the original byte-for-byte intact.
+/// A record whose bytes no longer match the file is stale (the
+/// file was fixed, replaced or removed underneath us) and is
+/// dropped; a file that has become unreadable, over-cap or
+/// non-regular since the record is left to
+/// [`write_json_atomic`]'s own guards, which refuse it with
+/// their message. No record, no cost beyond the lookup: writes
+/// that never went through a preserve step are unaffected.
+fn refuse_unpreserved_overwrite(path: &Path, effective: &Path) -> io::Result<()> {
+    let mut keys = store_identity_keys(path);
+    keys.extend(store_identity_keys(effective));
+    keys.sort();
+    keys.dedup();
+    let inode = store_inode(effective).or_else(|| store_inode(path));
+    let entry = unpreserved_stores()
+        .iter()
+        .find(|e| unpreserved_matches(e, &keys, inode))
+        .cloned();
+    let Some(entry) = entry else {
+        return Ok(());
+    };
+    let preserved = match &entry.bytes {
+        Some(bytes) => match read_store_bytes(effective) {
+            Ok(current) if current == *bytes => {
+                preserve_store_backup_bytes(&entry.slot_base, bytes, entry.reason, false)
+            }
+            Ok(_) => {
+                // Different content now: the recorded bytes are
+                // no longer what this save would destroy.
+                clear_unpreserved_matching(&entry.keys, entry.inode);
+                return Ok(());
+            }
+            Err(_) => {
+                if fs::metadata(effective).is_err() {
+                    // Gone entirely: nothing left to protect.
+                    clear_unpreserved_matching(&entry.keys, entry.inode);
+                }
+                // Unreadable/over-cap/non-regular now: the
+                // writer's own guard refuses it below.
+                return Ok(());
+            }
+        },
+        // Unreadable/over-cap at preserve time: retry the
+        // rename-aside (a slot may have freed). It also
+        // succeeds trivially when the file has since become
+        // missing/empty, and leaves another user's file for
+        // the refusal below.
+        None => preserve_store_aside(&entry.slot_base, entry.reason, false),
+    };
+    if preserved {
+        return Ok(());
+    }
+    // The failed retry re-recorded the failure; report its
+    // freshest kind/detail.
+    let (error_kind, error_detail) = unpreserved_stores()
+        .iter()
+        .find(|e| unpreserved_matches(e, &keys, inode))
+        .map(|e| (e.error_kind, e.error_detail.clone()))
+        .unwrap_or((entry.error_kind, entry.error_detail.clone()));
+    Err(io::Error::new(
+        error_kind,
+        format!(
+            "refusing to overwrite {}: the existing file {} and could not be \
+             preserved to a backup slot ({error_detail}); it was left unchanged — \
+             free or remove one of the backup slots ({} … {}) and save again",
+            effective.display(),
+            entry.reason,
+            bak_candidate(&entry.slot_base, 0).display(),
+            bak_candidate(&entry.slot_base, MAX_BAK_SLOTS - 1).display(),
+        ),
+    ))
+}
+
 /// Write `json` to `path` atomically (see [`atomic_replace`]): a
 /// crash mid-write leaves the previous store intact instead of a
 /// torn JSON file (the specified per-value registry writes were
@@ -2784,8 +3076,20 @@ fn existing_write_decision(len: u64, readable: Option<bool>) -> ExistingWriteDec
 /// owner can make it readable, shrink it, or remove it. A
 /// readable file within the cap, and an empty file, save as
 /// before.
+///
+/// The same refusal covers a READABLE original the preserve
+/// step needed to back up — corrupt, lossy or duplicate-key —
+/// but could not, because every backup slot was blocked or
+/// every slot write errored: the failed preserve is recorded
+/// (see [`UnpreservedStore`]) and this writer retries it, then
+/// refuses with the original intact if it still cannot land.
+/// Without this, the save destroyed the only salvageable copy
+/// precisely when no backup existed. Freeing or removing one
+/// backup slot and saving again is the recovery; the retry
+/// then preserves the original and the save proceeds.
 pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
     let effective = resolve_symlink_target(path)?;
+    refuse_unpreserved_overwrite(path, &effective)?;
     if let Ok(md) = fs::metadata(&effective) {
         if !md.is_file() {
             return Err(io::Error::new(
@@ -8881,6 +9185,308 @@ mod tests {
         let err = atomic_replace(&bak, b"clobber", 0o600, false).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read_to_string(&bak).unwrap(), "their backup");
+    }
+
+    /// Block backup slots with directories — non-regular nodes
+    /// the preserve must bypass, on every platform and uid.
+    fn block_bak_slots(path: &Path, slots: impl IntoIterator<Item = usize>) {
+        for slot in slots {
+            fs::create_dir_all(bak_candidate(path, slot)).unwrap();
+        }
+    }
+
+    /// A readable-corrupt store with every backup slot blocked
+    /// must NOT be overwritten: the original is the only
+    /// salvageable copy, so the save refuses (like the
+    /// unreadable/over-cap path always has) with the bytes
+    /// intact, until a slot is freed and the retry preserves
+    /// the original and proceeds.
+    #[test]
+    fn all_bak_slots_blocked_corrupt_store_save_refused_and_recovers() {
+        let path = temp_file("bak-full-corrupt");
+        let original = br#"{"PlaybackSpeed": 9, "NumberOfPlaybacks": 7"#;
+        fs::write(&path, original).unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+
+        assert!(!preserve_corrupt_store(&path, StoreShape::Object));
+        let err = save_settings_to(&path, &Settings::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let message = err.to_string();
+        assert!(
+            message.contains("could not be preserved") && message.contains("left unchanged"),
+            "{message}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), original, "original destroyed");
+        for slot in 0..MAX_BAK_SLOTS {
+            assert!(
+                bak_candidate(&path, slot).is_dir(),
+                "blocked slot {slot} was touched"
+            );
+        }
+
+        // Freeing one slot is the recovery: the next save
+        // preserves the original there and proceeds.
+        fs::remove_dir(bak_candidate(&path, MAX_BAK_SLOTS - 1)).unwrap();
+        save_settings_to(&path, &Settings::default()).unwrap();
+        assert_eq!(
+            fs::read(bak_candidate(&path, MAX_BAK_SLOTS - 1)).unwrap(),
+            original
+        );
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap()).is_ok()
+        );
+    }
+
+    /// The lossy-valid and duplicate-key preserve paths refuse
+    /// the same way when no backup slot can take the copy:
+    /// entries the load dropped, and shadowed spellings, are
+    /// exactly what the save would otherwise destroy.
+    #[test]
+    fn all_bak_slots_blocked_lossy_and_duplicate_stores_save_refused() {
+        // Lossy settings (wrong-typed field the load resets).
+        let path = temp_file("bak-full-lossy");
+        let original = br#"{"PlaybackSpeed":"9","NumberOfPlaybacks":7}"#;
+        fs::write(&path, original).unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+        assert!(save_settings_to(&path, &load_settings_from(&path)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::remove_dir(bak_candidate(&path, 0)).unwrap();
+        save_settings_to(&path, &load_settings_from(&path)).unwrap();
+        assert_eq!(fs::read(bak_candidate(&path, 0)).unwrap(), original);
+
+        // Duplicate-key license (shadowed first spelling).
+        let path = temp_file("bak-full-duplicate");
+        let original = br#"{"Email":"first@b.c","Email":"second@b.c","Code":"XYZ"}"#;
+        fs::write(&path, original).unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+        assert!(save_license_to(&path, &load_license_from(&path)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::remove_dir(bak_candidate(&path, 0)).unwrap();
+        save_license_to(&path, &load_license_from(&path)).unwrap();
+        assert_eq!(fs::read(bak_candidate(&path, 0)).unwrap(), original);
+
+        // Lossy recent list (entries the load drops).
+        let path = temp_file("bak-full-lossy-recent");
+        let original = br#"["/a.mcr",123,"/a.mcr"]"#;
+        fs::write(&path, original).unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+        assert!(save_recent_files_to(&path, &load_recent_files_from(&path)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::remove_dir(bak_candidate(&path, 0)).unwrap();
+        save_recent_files_to(&path, &load_recent_files_from(&path)).unwrap();
+        assert_eq!(fs::read(bak_candidate(&path, 0)).unwrap(), original);
+    }
+
+    /// Callers in sibling crates that cannot act on the preserve
+    /// return value are still protected: the writer itself
+    /// refuses while the original is unpreserved, retries the
+    /// preserve on each write, and proceeds once a slot frees.
+    /// A valid store needs no preserve, so blocked slots never
+    /// refuse its save.
+    #[test]
+    fn unpreserved_store_refuses_direct_write_until_slot_freed() {
+        let path = temp_file("bak-full-direct-write");
+        let original = b"{corrupt";
+        fs::write(&path, original).unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+        assert!(!preserve_corrupt_store(&path, StoreShape::Object));
+        let err = write_json_atomic(&path, "{\"a\":1}").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        // No second preserve call: the writer's retry lands the
+        // backup in the freed slot, then the write proceeds.
+        fs::remove_dir(bak_candidate(&path, 3)).unwrap();
+        write_json_atomic(&path, "{\"a\":1}").unwrap();
+        assert_eq!(fs::read(bak_candidate(&path, 3)).unwrap(), original);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":1}");
+
+        // Valid store, all slots blocked: nothing to preserve,
+        // the save proceeds as before.
+        let path = temp_file("bak-full-valid");
+        fs::write(&path, "{\"PlaybackSpeed\":9}").unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+        assert!(preserve_corrupt_store(&path, StoreShape::Object));
+        save_settings_to(&path, &Settings::default()).unwrap();
+    }
+
+    /// With a usable slot the old behaviour is unchanged: the
+    /// first usable slot wins (even the last one), an identical
+    /// own `.bak` is left alone, and a stale own `.bak` is
+    /// replaced by the newest original.
+    #[test]
+    fn bak_slot_search_and_own_bak_reuse_unchanged_when_slot_free() {
+        // Only the last slot free.
+        let path = temp_file("bak-last-slot-free");
+        let original = b"{corrupt";
+        fs::write(&path, original).unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS - 1);
+        save_settings_to(&path, &Settings::default()).unwrap();
+        assert_eq!(
+            fs::read(bak_candidate(&path, MAX_BAK_SLOTS - 1)).unwrap(),
+            original
+        );
+
+        // Identical own `.bak`, every other slot blocked: the
+        // backup already exists, so the save proceeds and the
+        // `.bak` is not rewritten.
+        let path = temp_file("bak-identical-reuse");
+        fs::write(&path, original).unwrap();
+        fs::write(bak_candidate(&path, 0), original).unwrap();
+        let bak_ino = fs::metadata(bak_candidate(&path, 0)).unwrap();
+        block_bak_slots(&path, 1..MAX_BAK_SLOTS);
+        assert!(preserve_corrupt_store(&path, StoreShape::Object));
+        save_settings_to(&path, &Settings::default()).unwrap();
+        assert_eq!(fs::read(bak_candidate(&path, 0)).unwrap(), original);
+        assert_eq!(
+            fs::metadata(bak_candidate(&path, 0)).unwrap().len(),
+            bak_ino.len()
+        );
+
+        // Stale own `.bak`, every other slot blocked: replaced
+        // by the newest original, save proceeds.
+        let path = temp_file("bak-stale-reuse");
+        fs::write(&path, original).unwrap();
+        fs::write(bak_candidate(&path, 0), b"stale backup").unwrap();
+        block_bak_slots(&path, 1..MAX_BAK_SLOTS);
+        save_settings_to(&path, &Settings::default()).unwrap();
+        assert_eq!(fs::read(bak_candidate(&path, 0)).unwrap(), original);
+    }
+
+    /// The rename-aside path (unreadable/over-cap) refuses the
+    /// same way when every slot is blocked — original intact —
+    /// and recovers when a slot frees.
+    #[test]
+    fn all_bak_slots_blocked_over_cap_store_save_refused_and_recovers() {
+        let path = temp_file("bak-full-over-cap");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_STORE_BYTES + 1).unwrap();
+        drop(file);
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+
+        let err = save_license_to(&path, &LicenseRecord::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::metadata(&path).unwrap().len(), MAX_STORE_BYTES + 1);
+        for slot in 0..MAX_BAK_SLOTS {
+            assert!(bak_candidate(&path, slot).is_dir());
+        }
+
+        fs::remove_dir(bak_candidate(&path, 0)).unwrap();
+        save_license_to(&path, &LicenseRecord::default()).unwrap();
+        assert_eq!(
+            fs::metadata(bak_candidate(&path, 0)).unwrap().len(),
+            MAX_STORE_BYTES + 1
+        );
+    }
+
+    /// Every slot blocked by a mix of another user's entries
+    /// (regular, symlink, hard link) and non-regular nodes:
+    /// the save refuses, the original and every blocking entry
+    /// stay exactly as they were, and freeing one node lets
+    /// the next save preserve and proceed. Setup needs
+    /// privilege to chown away, so unprivileged runs skip.
+    #[cfg(unix)]
+    #[test]
+    fn other_owned_and_non_regular_bak_slots_all_blocked_save_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let path = temp_file("bak-full-mixed");
+        let dir = path.parent().unwrap().to_path_buf();
+        let chown_away = |p: &Path| {
+            let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+            unsafe { libc::chown(c.as_ptr(), 1000, 1000) }
+        };
+        let lchown_away = |p: &Path| {
+            let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+            unsafe { libc::lchown(c.as_ptr(), 1000, 1000) }
+        };
+
+        // Slot 0: another user's regular backup.
+        fs::write(bak_candidate(&path, 0), "their backup").unwrap();
+        if chown_away(&bak_candidate(&path, 0)) != 0 {
+            return;
+        }
+        // Slot 1: another user's symlink at a victim file.
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "victim").unwrap();
+        std::os::unix::fs::symlink(&victim, bak_candidate(&path, 1)).unwrap();
+        assert_eq!(lchown_away(&bak_candidate(&path, 1)), 0);
+        // Slot 2: another user's hard-linked backup.
+        let alias = dir.join("alias.json");
+        fs::write(bak_candidate(&path, 2), "their linked backup").unwrap();
+        fs::hard_link(bak_candidate(&path, 2), &alias).unwrap();
+        assert_eq!(chown_away(&bak_candidate(&path, 2)), 0);
+        // Slots 3..: non-regular nodes of our own.
+        block_bak_slots(&path, 3..MAX_BAK_SLOTS);
+        let inos: Vec<u64> = (0..3)
+            .map(|slot| {
+                fs::symlink_metadata(bak_candidate(&path, slot))
+                    .unwrap()
+                    .ino()
+            })
+            .collect();
+
+        let original = b"{corrupt";
+        fs::write(&path, original).unwrap();
+        let err = save_settings_to(&path, &Settings::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&path).unwrap(), original, "original destroyed");
+        for (slot, ino) in inos.iter().enumerate() {
+            let md = fs::symlink_metadata(bak_candidate(&path, slot)).unwrap();
+            assert_eq!(md.ino(), *ino, "blocked slot {slot} was replaced");
+            assert_eq!(md.uid(), 1000, "blocked slot {slot} changed owner");
+        }
+        assert_eq!(
+            fs::read_to_string(bak_candidate(&path, 0)).unwrap(),
+            "their backup"
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "victim");
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "their linked backup");
+
+        // Freeing one node recovers: preserve lands there, the
+        // other-owned entries still untouched.
+        fs::remove_dir(bak_candidate(&path, 3)).unwrap();
+        save_settings_to(&path, &Settings::default()).unwrap();
+        assert_eq!(fs::read(bak_candidate(&path, 3)).unwrap(), original);
+        assert_eq!(
+            fs::read_to_string(bak_candidate(&path, 0)).unwrap(),
+            "their backup"
+        );
+    }
+
+    /// A symlinked store with every slot beside the LINK
+    /// blocked: the save refuses and the target stays intact;
+    /// freeing a slot preserves beside the link and the save
+    /// lands on the target, link still a link.
+    #[cfg(unix)]
+    #[test]
+    fn all_bak_slots_blocked_symlinked_store_save_refused_and_recovers() {
+        let link = temp_file("bak-full-symlink");
+        let dir = link.parent().unwrap().to_path_buf();
+        let target = dir.join("real-settings.json");
+        let original = b"{corrupt";
+        fs::write(&target, original).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        block_bak_slots(&link, 0..MAX_BAK_SLOTS);
+
+        assert!(save_settings_to(&link, &Settings::default()).is_err());
+        assert_eq!(fs::read(&target).unwrap(), original);
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        fs::remove_dir(bak_candidate(&link, 0)).unwrap();
+        save_settings_to(&link, &Settings::default()).unwrap();
+        assert_eq!(fs::read(bak_candidate(&link, 0)).unwrap(), original);
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&target).unwrap())
+                .is_ok()
+        );
     }
 
     /// Direct `write_json_atomic` (no preserve step first) also
