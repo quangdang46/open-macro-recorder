@@ -71,9 +71,11 @@ pub const MAX_RECENT_FILES: usize = 5;
 /// what stops a sync-duplicated or hand-mangled multi-hundred-MB
 /// store — or a symlink to an endless device — from being loaded
 /// into memory at startup. An over-cap file loads as defaults/empty
-/// like a corrupt one, and [`preserve_corrupt_store`] renames it
-/// aside to `.bak` before the first save replaces it, so the bytes
-/// stay recoverable by hand.
+/// like a corrupt one, and [`preserve_corrupt_store`] renames our
+/// own such file aside to `.bak` before the first save replaces it,
+/// so the bytes stay recoverable by hand; another user's over-cap
+/// file is left in place and the save refuses instead (see
+/// [`preserve_store_aside`]).
 const MAX_STORE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Read a store file's exact bytes with the guards every store load
@@ -158,17 +160,26 @@ pub enum StoreShape {
 /// same credentials) and warn on stderr, so the user can recover the
 /// original values. A valid-shaped file, an empty file and a missing
 /// file preserve nothing; an identical `.bak` is left alone, a stale
-/// one is replaced by the newest corrupt content. A non-empty
-/// regular file that cannot be read at all (permission/ACL denial,
-/// over [`MAX_STORE_BYTES`]) is renamed aside to `.bak` instead of
-/// copied — the load already fell back to defaults, and the save
+/// one is replaced by the newest corrupt content. A `.bak` entry
+/// owned by another user (regular, symlink or hard link alike) or
+/// a non-regular node is never renamed over, removed or rewritten:
+/// the copy lands in the first free backup slot of our own
+/// (`.bak.1`, `.bak.2`, …) instead. A non-empty regular file that
+/// cannot be read at all (permission/ACL denial, over
+/// [`MAX_STORE_BYTES`]) is renamed aside to a backup slot instead
+/// of copied — the load already fell back to defaults, and the save
 /// that follows would otherwise replace bytes nobody ever read,
-/// with no backup and no warning. A loadable document that still
+/// with no backup and no warning — unless the file (or the symlink
+/// naming it) belongs to another user: renaming it would steal
+/// their inode out from under its path and let the save mint a
+/// replacement of ours, so it is left exactly where it is and
+/// [`write_json_atomic`] then refuses the save rather than
+/// overwriting bytes nobody loaded. A loadable document that still
 /// contains a shadowed duplicate object key (at any depth) is
 /// preserved too: parsing keeps only the last value, so no
 /// parsed-document lossy check can see the shadowed spelling the
-/// save is about to destroy. Best-effort: a failed backup
-/// never blocks the save the user asked for.
+/// save is about to destroy. Best-effort: a failed backup of a
+/// readable store never blocks the save the user asked for.
 pub fn preserve_corrupt_store(path: &Path, shape: StoreShape) {
     let bytes = match read_store_bytes(path) {
         Ok(bytes) => bytes,
@@ -376,7 +387,8 @@ fn store_text_has_duplicate_keys(text: &str) -> bool {
 /// used to destroy that content silently because
 /// [`preserve_corrupt_store`] (correctly) saw a valid document.
 /// Same `.bak` discipline as [`preserve_corrupt_store`]: owner-only
-/// tmp+rename replace, identical `.bak` left alone, best-effort —
+/// tmp+rename replace, identical `.bak` left alone, another user's
+/// `.bak` entry bypassed for a backup slot of our own, best-effort —
 /// a failed backup never blocks the save.
 pub fn preserve_store_backup(path: &Path) {
     let bytes = match read_store_bytes(path) {
@@ -400,7 +412,8 @@ pub fn preserve_store_backup(path: &Path) {
 /// guard (which also catches shadowed duplicate keys). An
 /// unreadable/over-cap/non-regular file reads as
 /// not-lossy here and lands in the corrupt guard, which renames
-/// it aside or leaves the node for the save to refuse.
+/// our own file aside, or leaves another user's file (or a
+/// non-regular node) in place for the save to refuse.
 pub fn preserve_store_before_save(path: &Path, shape: StoreShape, is_lossy: fn(&str) -> bool) {
     let lossy_on_disk = read_store_text(path)
         .ok()
@@ -412,81 +425,243 @@ pub fn preserve_store_before_save(path: &Path, shape: StoreShape, is_lossy: fn(&
     }
 }
 
+/// Backup slots tried for one store: `<file>.bak`, then
+/// `<file>.bak.1` … `<file>.bak.15`. The numbered slots exist for
+/// the shared-directory case where `.bak` itself belongs to
+/// another user (or is a non-regular node): that entry is never
+/// renamed over, removed or rewritten, so our copy needs a name
+/// of its own. Sixteen slots bound the search when a directory is
+/// planted with other-owned entries; the first usable slot wins,
+/// so repeated preserves keep reusing the same numbered slot
+/// rather than littering a new one per save.
+const MAX_BAK_SLOTS: usize = 16;
+
+fn bak_candidate(path: &Path, slot: usize) -> PathBuf {
+    let mut bak_os = path.as_os_str().to_os_string();
+    if slot == 0 {
+        bak_os.push(".bak");
+    } else {
+        bak_os.push(format!(".bak.{slot}"));
+    }
+    PathBuf::from(bak_os)
+}
+
+/// Whether the directory entry described by `md` (from
+/// `symlink_metadata`, so a symlink reports its own owner, not its
+/// target's) belongs to another user. Non-unix platforms have no
+/// per-entry owner to protect here, so this is always false.
+fn entry_other_owned(md: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        is_other_owned(md)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        false
+    }
+}
+
+/// Whether a backup slot may be used for our copy / rename-aside:
+/// a missing slot, or our own regular file or symlink (replacing
+/// our own symlink replaces the link itself, never its target —
+/// a planted `.bak` symlink at a victim file stays harmless, and
+/// a hard link of ours keeps serving the old content under its
+/// other name). Another user's entry of ANY kind — regular,
+/// symlink, hard link, node — is never renamed over, removed or
+/// rewritten, and neither is a non-regular node of our own (a
+/// FIFO/directory planted at `.bak` is left for its owner; the
+/// copy goes to the next slot). Pure decision, split out so the
+/// owner cases are testable without a second uid.
+fn bak_slot_usable(exists: bool, other_owned: bool, regular_or_symlink: bool) -> bool {
+    !exists || (!other_owned && regular_or_symlink)
+}
+
+fn bak_slot_is_usable(bak: &Path) -> bool {
+    match fs::symlink_metadata(bak) {
+        Ok(md) => bak_slot_usable(
+            true,
+            entry_other_owned(&md),
+            md.file_type().is_file() || md.file_type().is_symlink(),
+        ),
+        // A missing slot is ours to create; any other metadata
+        // failure (directory search denied, …) is not proof the
+        // slot is free, so skip it like a blocked one.
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// What [`preserve_store_aside`] may do with an unreadable /
+/// over-cap store. Pure decision, split out so the owner cases
+/// are testable without a second uid (and without root, whose
+/// reads ignore the mode bits an unreadable test would set).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AsideDecision {
+    /// Our own non-empty regular file (directly, through our own
+    /// symlink to our own file, or one hard link of ours): rename
+    /// it aside as before.
+    RenameAside,
+    /// The entry at the store path, or the file it resolves to,
+    /// belongs to another user. Renaming it aside would move
+    /// their inode (or their link) out from under its path and
+    /// let the save mint a replacement of ours in its place —
+    /// exactly the takeover the other-owned in-place writer
+    /// exists to prevent. Leave it; [`write_json_atomic`]
+    /// refuses the save instead of overwriting unloaded bytes.
+    LeaveOtherOwned,
+    /// Missing/dangling, empty, or non-regular: nothing to move;
+    /// the save creates the file fresh or refuses the node.
+    NothingToPreserve,
+}
+
+fn aside_decision(
+    entry_other_owned: bool,
+    target_other_owned: bool,
+    target_is_regular: bool,
+    target_len: u64,
+) -> AsideDecision {
+    if !target_is_regular || target_len == 0 {
+        AsideDecision::NothingToPreserve
+    } else if entry_other_owned || target_other_owned {
+        AsideDecision::LeaveOtherOwned
+    } else {
+        AsideDecision::RenameAside
+    }
+}
+
 /// Rename a store that could not be read (see
-/// [`preserve_corrupt_store`]) aside to `<file>.bak` before the
-/// save replaces it. Only a non-empty regular file is moved —
-/// renaming needs directory write access, not file read access, so
-/// this preserves exactly the bytes a copy could not reach, and an
-/// over-cap file is preserved without being read or copied. A
-/// symlinked store moves the LINK (the target's bytes stay where
-/// they were, reachable through the `.bak` link); a hard-linked
-/// store moves one link and the other keeps serving the content.
-/// A missing/empty/non-regular path preserves nothing: the save
+/// [`preserve_corrupt_store`]) aside to a backup slot before the
+/// save replaces it. Only a non-empty regular file of our own is
+/// moved — renaming needs directory write access, not file read
+/// access, so this preserves exactly the bytes a copy could not
+/// reach, and an over-cap file is preserved without being read or
+/// copied. A symlinked store moves the LINK (the target's bytes
+/// stay where they were, reachable through the `.bak` link); a
+/// hard-linked store moves one link and the other keeps serving
+/// the content. Another user's store — the file itself, a hard
+/// link to it, their symlink, or our symlink to their file — is
+/// never moved (see [`AsideDecision::LeaveOtherOwned`]); the
+/// save that follows refuses instead. The destination slot is
+/// chosen by [`bak_slot_usable`], so an other-owned `.bak` is
+/// bypassed for `.bak.1` etc. rather than renamed over. A
+/// missing/empty/non-regular path preserves nothing: the save
 /// either creates the file fresh or refuses the node outright.
 fn preserve_store_aside(path: &Path, reason: &str) {
-    let Ok(md) = fs::metadata(path) else {
+    let (Ok(entry_md), Ok(target_md)) = (fs::symlink_metadata(path), fs::metadata(path)) else {
         return;
     };
-    if !md.is_file() || md.len() == 0 {
-        return;
-    }
-    let mut bak_os = path.as_os_str().to_os_string();
-    bak_os.push(".bak");
-    let bak = PathBuf::from(bak_os);
-    match fs::rename(path, &bak) {
-        Ok(()) => {
-            sync_parent_dir(path);
+    match aside_decision(
+        entry_other_owned(&entry_md),
+        entry_other_owned(&target_md),
+        target_md.is_file(),
+        target_md.len(),
+    ) {
+        AsideDecision::NothingToPreserve => return,
+        AsideDecision::LeaveOtherOwned => {
             crate::err_line!(
-                "openrecorder: {} {reason}; original preserved at {}",
-                path.display(),
-                bak.display()
+                "openrecorder: {} {reason} and is owned by another user; \
+                 leaving it in place — the save will refuse rather than replace it",
+                path.display()
             );
+            return;
         }
-        Err(e) => crate::err_line!(
-            "openrecorder: {} {reason}; preserving it at {} failed: {e}",
-            path.display(),
-            bak.display()
+        AsideDecision::RenameAside => {}
+    }
+    let mut last_err: Option<io::Error> = None;
+    for slot in 0..MAX_BAK_SLOTS {
+        let bak = bak_candidate(path, slot);
+        if !bak_slot_is_usable(&bak) {
+            continue;
+        }
+        match fs::rename(path, &bak) {
+            Ok(()) => {
+                sync_parent_dir(path);
+                crate::err_line!(
+                    "openrecorder: {} {reason}; original preserved at {}",
+                    path.display(),
+                    bak.display()
+                );
+                return;
+            }
+            // A slot that raced us (swapped for another user's
+            // entry, directory made read-only, …) must not end
+            // the preserve: the store is still in place, so try
+            // the next usable slot before giving up.
+            Err(e) => last_err = Some(e),
+        }
+    }
+    match last_err {
+        Some(e) => crate::err_line!(
+            "openrecorder: {} {reason}; preserving it aside failed: {e}",
+            path.display()
+        ),
+        None => crate::err_line!(
+            "openrecorder: {} {reason}; preserving it aside failed: \
+             every backup slot is owned by another user or not a regular file",
+            path.display()
         ),
     }
 }
 
 fn preserve_store_backup_bytes(path: &Path, bytes: &[u8], reason: &str) {
-    let mut bak_os = path.as_os_str().to_os_string();
-    bak_os.push(".bak");
-    let bak = PathBuf::from(bak_os);
-    // Identical `.bak` left alone — but only compare through the
-    // guarded read: a `.bak` symlinked at a FIFO/device must not
-    // block or stream forever here, and a different-length `.bak`
-    // cannot be identical anyway.
-    if fs::metadata(&bak).is_ok_and(|md| md.is_file() && md.len() == bytes.len() as u64)
-        && read_store_bytes(&bak).is_ok_and(|existing| existing == bytes)
-    {
-        return;
+    // Replace the chosen backup slot itself via tmp + rename,
+    // never truncate in place and never write through it: a
+    // symlinked slot would otherwise clobber its target with
+    // corrupt-store bytes, a hard-linked one would rewrite the
+    // other link, and a pre-existing group/world-readable slot
+    // would keep its loose mode around credential bytes (the
+    // 0600 creation mode only applies to a fresh file). The fresh
+    // tmp is owner-only from creation, so the replacement always
+    // is too. No attribute preservation: an ACL/xattr on a
+    // previous backup must not re-loosen the owner-only
+    // replacement. A slot owned by another user — regular,
+    // symlink or hard link — is not replaced, removed or
+    // rewritten in place either (rewriting it would destroy
+    // their backup and land credential bytes under whatever
+    // sharing its mode grants); the copy goes to the first
+    // usable slot of our own instead (see [`bak_slot_usable`]).
+    let mut last_err: Option<io::Error> = None;
+    for slot in 0..MAX_BAK_SLOTS {
+        let bak = bak_candidate(path, slot);
+        if !bak_slot_is_usable(&bak) {
+            continue;
+        }
+        // Identical backup left alone — but only compare through
+        // the guarded read: a slot symlinked at a FIFO/device
+        // must not block or stream forever here, and a
+        // different-length backup cannot be identical anyway.
+        // Only a usable (our own) slot is compared: an identical
+        // other-owned `.bak` is still bypassed, so the preserved
+        // bytes also exist in a copy we own.
+        if fs::metadata(&bak).is_ok_and(|md| md.is_file() && md.len() == bytes.len() as u64)
+            && read_store_bytes(&bak).is_ok_and(|existing| existing == bytes)
+        {
+            return;
+        }
+        match atomic_replace(&bak, bytes, 0o600, false) {
+            Ok(()) => {
+                crate::err_line!(
+                    "openrecorder: {} {reason}; original preserved at {}",
+                    path.display(),
+                    bak.display()
+                );
+                return;
+            }
+            // As in `preserve_store_aside`: a slot that raced us
+            // must not end the preserve while the bytes are still
+            // only in memory — try the next usable slot.
+            Err(e) => last_err = Some(e),
+        }
     }
-    // Replace the `.bak` itself via tmp + rename, never truncate in
-    // place: a symlinked `.bak` would otherwise clobber its target
-    // with corrupt-store bytes, a hard-linked one would rewrite the
-    // other link, and a pre-existing group/world-readable `.bak`
-    // would keep its loose mode around credential bytes (the 0600
-    // creation mode only applies to a fresh file). The fresh tmp is
-    // owner-only from creation, so the replacement always is too.
-    // No attribute preservation: an ACL/xattr on a previous `.bak`
-    // must not re-loosen the owner-only replacement. The one
-    // exception is a single-link `.bak` owned by another user,
-    // which `atomic_replace` rewrites in place: replacing it would
-    // lock its owner out of their own backup, and its mode is the
-    // owner's to set.
-    let written = atomic_replace(&bak, bytes, 0o600, false);
-    match written {
-        Ok(()) => crate::err_line!(
-            "openrecorder: {} {reason}; original preserved at {}",
-            path.display(),
-            bak.display()
+    match last_err {
+        Some(e) => crate::err_line!(
+            "openrecorder: {} {reason}; preserving it failed: {e}",
+            path.display()
         ),
-        Err(e) => crate::err_line!(
-            "openrecorder: {} {reason}; preserving it at {} failed: {e}",
-            path.display(),
-            bak.display()
+        None => crate::err_line!(
+            "openrecorder: {} {reason}; preserving it failed: \
+             every backup slot is owned by another user or not a regular file",
+            path.display()
         ),
     }
 }
@@ -2378,9 +2553,11 @@ fn copy_in_place_with_cap_stoppable(
 /// would be ours (at the JSON stores' owner-only mode, locking the
 /// owner out of their own file entirely), and the save would even
 /// succeed where the file was not writable by us at all. The
-/// writers below rewrite it in place instead, preserving inode,
-/// owner, mode and attributes; a file we cannot write then errors
-/// from the in-place open, like a truncating writer.
+/// store writer below rewrites it in place instead, preserving
+/// inode, owner, mode and attributes; a file we cannot write then
+/// errors from the in-place open, like a truncating writer. The
+/// backup-slot writer ([`atomic_replace`]) refuses it outright —
+/// its callers pick a slot of our own instead.
 #[cfg(unix)]
 fn is_other_owned(md: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -2397,16 +2574,20 @@ fn is_other_owned(md: &fs::Metadata) -> bool {
 /// collision errors rather than silently truncating another
 /// writer's tmp file; `mode` (unix) applies at that creation.
 ///
-/// A single-link regular file owned by another user (unix) is the
-/// exception: it is rewritten in place (see [`is_other_owned`]),
-/// keeping its owner's mode rather than the replacement `mode` —
-/// tightening another user's file to owner-only is not ours to do,
-/// and would cut off the sharing its mode grants. Symlinks and
-/// hard links keep the rename: following a planted `.bak` symlink
-/// in place would clobber its target, and rewriting a hard-linked
-/// `.bak` in place would rewrite the other link. There is no
-/// rename fallback when the in-place write fails — falling back
-/// would be exactly the silent replacement this avoids.
+/// An entry owned by another user (unix) is refused outright,
+/// whatever its kind: rename-replacing their regular file would
+/// destroy it, rename-replacing their symlink or hard link would
+/// steal the name (the inode surviving under another link does
+/// not make the path ours), and rewriting any of them in place
+/// would destroy their content — following a planted `.bak`
+/// symlink in place would clobber its target, and rewriting a
+/// hard-linked `.bak` in place would rewrite the other link.
+/// Callers that must land bytes regardless pick a name of their
+/// own first (the backup slots in [`preserve_store_backup_bytes`];
+/// [`write_json_atomic`] handles an other-owned store itself and
+/// never reaches here with one). Our own symlink/hard link keeps
+/// the rename, which replaces the link/name itself and leaves
+/// the target / other link untouched.
 fn atomic_replace(path: &Path, bytes: &[u8], mode: u32, preserve_attrs: bool) -> io::Result<()> {
     atomic_replace_with_rename(path, bytes, mode, preserve_attrs, &mut |tmp, path| {
         fs::rename(tmp, path)
@@ -2421,16 +2602,24 @@ fn atomic_replace_with_rename(
     preserve_attrs: bool,
     rename_tmp: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    // Other-owned single-link regular file: in place, never
-    // rename-replaced (see `atomic_replace`). `symlink_metadata`
-    // so a symlink at `path` still takes the rename that replaces
-    // the link itself.
+    // Other-owned entry of any kind: refuse, never rename-replace
+    // or rewrite it (see `atomic_replace`). `symlink_metadata` so
+    // a symlink at `path` is judged by the LINK's owner: our own
+    // link still takes the rename that replaces the link itself,
+    // another user's link is left exactly as it is. This is also
+    // the backstop for a backup slot that was ours when selected
+    // and another user's by the time we write.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         if let Ok(md) = fs::symlink_metadata(path) {
-            if md.file_type().is_file() && md.nlink() == 1 && is_other_owned(&md) {
-                return write_bytes_in_place(path, bytes);
+            if is_other_owned(&md) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to replace {}: owned by another user",
+                        path.display()
+                    ),
+                ));
             }
         }
     }
@@ -2515,6 +2704,33 @@ fn atomic_replace_with_rename(
     }
 }
 
+/// Whether [`write_json_atomic`] may overwrite an existing
+/// regular file of `len` bytes whose readability was probed
+/// (`None` when the size alone decides). Pure decision, split
+/// out so the unreadable case is testable without a second uid
+/// (and without root, whose reads ignore mode bits): only an
+/// empty file, or a readable one within [`MAX_STORE_BYTES`],
+/// may be overwritten — anything else holds bytes the load
+/// never saw and the preserve step could not move aside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExistingWriteDecision {
+    Allow,
+    RefuseUnreadable,
+    RefuseOverCap,
+}
+
+fn existing_write_decision(len: u64, readable: Option<bool>) -> ExistingWriteDecision {
+    if len == 0 {
+        ExistingWriteDecision::Allow
+    } else if len > MAX_STORE_BYTES {
+        ExistingWriteDecision::RefuseOverCap
+    } else if readable == Some(false) {
+        ExistingWriteDecision::RefuseUnreadable
+    } else {
+        ExistingWriteDecision::Allow
+    }
+}
+
 /// Write `json` to `path` atomically (see [`atomic_replace`]): a
 /// crash mid-write leaves the previous store intact instead of a
 /// torn JSON file (the specified per-value registry writes were
@@ -2554,6 +2770,20 @@ fn atomic_replace_with_rename(
 /// non-regular file (FIFO/device/directory at the store path) is
 /// refused rather than renamed over — the rename would silently
 /// destroy the node.
+///
+/// One more refusal, whatever the owner: an existing non-empty
+/// file this process cannot read, or one over
+/// [`MAX_STORE_BYTES`], is never overwritten. Its load fell back
+/// to defaults/empty, so the document about to land was built
+/// without ever seeing those bytes; overwriting them would
+/// destroy data nobody loaded and nobody backed up. The
+/// preserve-before-save callers rename OUR OWN such file aside
+/// first (so this guard then sees a missing path and the save
+/// proceeds fresh), while another user's is left in place by
+/// the preserve step and refused here with a clear error — the
+/// owner can make it readable, shrink it, or remove it. A
+/// readable file within the cap, and an empty file, save as
+/// before.
 pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
     let effective = resolve_symlink_target(path)?;
     if let Ok(md) = fs::metadata(&effective) {
@@ -2562,6 +2792,42 @@ pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
                 io::ErrorKind::InvalidInput,
                 format!("{} is not a regular file", effective.display()),
             ));
+        }
+        // Refuse to overwrite unloaded bytes (see the doc
+        // comment). The readability probe is one byte: permission
+        // denial surfaces at open, and a read error on the first
+        // byte is the same "nobody loaded this" signal. Only
+        // probed when the size alone does not already refuse.
+        let readable = (md.len() > 0 && md.len() <= MAX_STORE_BYTES).then(|| {
+            fs::File::open(&effective).is_ok_and(|mut f| {
+                let mut byte = [0u8; 1];
+                f.read(&mut byte).is_ok()
+            })
+        });
+        match existing_write_decision(md.len(), readable) {
+            ExistingWriteDecision::Allow => {}
+            ExistingWriteDecision::RefuseUnreadable => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to overwrite {}: the existing file could not be read \
+                         and was not preserved aside; it was left unchanged",
+                        effective.display()
+                    ),
+                ));
+            }
+            ExistingWriteDecision::RefuseOverCap => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "refusing to overwrite {}: the existing file is too large to load \
+                         ({} bytes, limit {MAX_STORE_BYTES} bytes) and was not preserved \
+                         aside; it was left unchanged",
+                        effective.display(),
+                        md.len()
+                    ),
+                ));
+            }
         }
         #[cfg(unix)]
         {
@@ -8259,10 +8525,8 @@ mod tests {
     /// sharing the mode grants); a not-writable store then errors
     /// from the in-place open. Own stores keep the owner-only
     /// rename (pinned by `json_stores_are_owner_only_on_unix` and
-    /// the hard-link test above). The `.bak` copy of a corrupt
-    /// store gets the same treatment when the existing `.bak` is
-    /// other-owned. Setup needs privilege to chown away, so
-    /// unprivileged runs skip like the macro test above.
+    /// the hard-link test above). Setup needs privilege to chown
+    /// away, so unprivileged runs skip like the macro test above.
     #[cfg(unix)]
     #[test]
     fn write_json_atomic_other_owned_writes_in_place() {
@@ -8329,9 +8593,10 @@ mod tests {
         assert_eq!(md.ino(), ino_before);
         assert_eq!(md.permissions().mode() & 0o7777, 0o664);
 
-        // An other-owned `.bak` is likewise rewritten in place
-        // when a corrupt store is preserved, not replaced by an
-        // owner-only file of ours.
+        // An other-owned `.bak` is never replaced, removed or
+        // rewritten in place when a corrupt store is preserved:
+        // their backup keeps its content/inode/owner/mode, and our
+        // copy lands owner-only in the next slot of our own.
         let store = dir.join("launcher.json");
         fs::write(&store, "{corrupt").unwrap();
         let bak = dir.join("launcher.json.bak");
@@ -8341,9 +8606,295 @@ mod tests {
         let ino_before = fs::metadata(&bak).unwrap().ino();
         preserve_corrupt_store(&store, StoreShape::Object);
         let md = fs::metadata(&bak).unwrap();
-        assert_eq!(fs::read_to_string(&bak).unwrap(), "{corrupt");
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "stale backup");
         assert_eq!(md.ino(), ino_before, "other-owned .bak was replaced");
         assert_eq!((md.uid(), md.gid()), (1000, 1000));
         assert_eq!(md.permissions().mode() & 0o7777, 0o664);
+        let ours = dir.join("launcher.json.bak.1");
+        assert_eq!(fs::read_to_string(&ours).unwrap(), "{corrupt");
+        assert_eq!(
+            fs::metadata(&ours).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+    }
+
+    /// The owner decisions behind preserve-aside / backup slots /
+    /// the overwrite guard, pinned at the pure layer: the
+    /// unreadable-other-owned case cannot be staged in one
+    /// process (chown needs privilege, and a privileged reader
+    /// ignores mode bits), so the decision tables carry it and
+    /// the integration tests below stage the over-cap twin.
+    #[test]
+    fn preserve_owner_decisions() {
+        // Aside: only our own non-empty regular file moves.
+        assert_eq!(
+            aside_decision(false, false, true, 10),
+            AsideDecision::RenameAside
+        );
+        // Other-owned regular / hard link (entry == target).
+        assert_eq!(
+            aside_decision(true, true, true, 10),
+            AsideDecision::LeaveOtherOwned
+        );
+        // Our symlink to another user's file: moving the link
+        // would abandon their store and mint ours in its place.
+        assert_eq!(
+            aside_decision(false, true, true, 10),
+            AsideDecision::LeaveOtherOwned
+        );
+        // Another user's symlink to our file: their link stays.
+        assert_eq!(
+            aside_decision(true, false, true, 10),
+            AsideDecision::LeaveOtherOwned
+        );
+        // Empty / non-regular: nothing to move, whoever owns it.
+        assert_eq!(
+            aside_decision(true, true, true, 0),
+            AsideDecision::NothingToPreserve
+        );
+        assert_eq!(
+            aside_decision(false, false, false, 10),
+            AsideDecision::NothingToPreserve
+        );
+
+        // Backup slots: missing or our own regular/symlink only.
+        assert!(bak_slot_usable(false, false, false));
+        assert!(bak_slot_usable(true, false, true));
+        // Other-owned regular / symlink / hard link: bypassed.
+        assert!(!bak_slot_usable(true, true, true));
+        // Non-regular node, ours or theirs: bypassed.
+        assert!(!bak_slot_usable(true, false, false));
+        assert!(!bak_slot_usable(true, true, false));
+
+        // Overwrite guard: empty and readable-within-cap only.
+        assert_eq!(
+            existing_write_decision(0, None),
+            ExistingWriteDecision::Allow
+        );
+        assert_eq!(
+            existing_write_decision(10, Some(true)),
+            ExistingWriteDecision::Allow
+        );
+        assert_eq!(
+            existing_write_decision(10, Some(false)),
+            ExistingWriteDecision::RefuseUnreadable
+        );
+        assert_eq!(
+            existing_write_decision(MAX_STORE_BYTES + 1, Some(true)),
+            ExistingWriteDecision::RefuseOverCap
+        );
+        assert_eq!(
+            existing_write_decision(MAX_STORE_BYTES, Some(true)),
+            ExistingWriteDecision::Allow
+        );
+    }
+
+    /// Another user's unreadable/over-cap store must never be
+    /// renamed aside (that steals their inode from its path and
+    /// the save then mints a file of ours), and the save must
+    /// refuse rather than overwrite bytes nobody loaded. Staged
+    /// with the over-cap trigger, which fires regardless of the
+    /// reader's privilege; the unreadable twin is pinned by
+    /// `preserve_owner_decisions`. Setup needs privilege to
+    /// chown away, so unprivileged runs skip.
+    #[cfg(unix)]
+    #[test]
+    fn other_owned_over_cap_store_left_in_place_and_save_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = temp_file("other-owned-over-cap")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let chown_away = |path: &Path| {
+            let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            unsafe { libc::chown(c_path.as_ptr(), 1000, 1000) }
+        };
+        let make_over_cap = |path: &Path| {
+            let file = fs::File::create(path).unwrap();
+            file.set_len(MAX_STORE_BYTES + 1).unwrap();
+            drop(file);
+            // Writable by us: without the guard the in-place save
+            // would happily destroy these unloaded bytes.
+            fs::set_permissions(path, fs::Permissions::from_mode(0o666)).unwrap();
+        };
+
+        // Direct other-owned store.
+        let store = dir.join("settings.json");
+        make_over_cap(&store);
+        if chown_away(&store) != 0 {
+            return;
+        }
+        let ino_before = fs::metadata(&store).unwrap().ino();
+        let err = save_settings_to(&store, &Settings::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let md = fs::metadata(&store).unwrap();
+        assert_eq!(md.ino(), ino_before, "other-owned store was moved");
+        assert_eq!((md.uid(), md.gid()), (1000, 1000));
+        assert_eq!(md.len(), MAX_STORE_BYTES + 1);
+        assert!(!dir.join("settings.json.bak").exists());
+
+        // Our symlink to another user's over-cap store: the link
+        // is not renamed aside either, and the save refuses.
+        let target = dir.join("real-recent.json");
+        make_over_cap(&target);
+        assert_eq!(chown_away(&target), 0);
+        let link = dir.join("recent.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let ino_before = fs::metadata(&target).unwrap().ino();
+        assert!(save_recent_files_to(&link, &["/a.mcr".to_string()]).is_err());
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::metadata(&target).unwrap().ino(), ino_before);
+        assert_eq!(fs::metadata(&target).unwrap().len(), MAX_STORE_BYTES + 1);
+        assert!(!dir.join("recent.json.bak").exists());
+
+        // Other-owned AND hard-linked over-cap store: neither
+        // name is moved, both keep serving the original bytes.
+        let a = dir.join("license.json");
+        let b = dir.join("license-link.json");
+        make_over_cap(&a);
+        fs::hard_link(&a, &b).unwrap();
+        assert_eq!(chown_away(&a), 0);
+        let ino_before = fs::metadata(&a).unwrap().ino();
+        assert!(save_license_to(
+            &a,
+            &LicenseRecord {
+                email: "a@b.c".to_string(),
+                code: "x".to_string(),
+            }
+        )
+        .is_err());
+        assert_eq!(fs::metadata(&a).unwrap().ino(), ino_before);
+        assert_eq!(fs::metadata(&b).unwrap().ino(), ino_before);
+        assert_eq!(fs::metadata(&b).unwrap().len(), MAX_STORE_BYTES + 1);
+        assert!(!dir.join("license.json.bak").exists());
+    }
+
+    /// A `.bak` slot owned by another user — symlink or hard
+    /// link — is never rename-replaced: their entry and its
+    /// target/other link keep their content, and our preserved
+    /// copy lands owner-only in `.bak.1`. The aside rename of
+    /// our own over-cap store likewise bypasses an other-owned
+    /// `.bak`. Setup needs privilege to chown away, so
+    /// unprivileged runs skip.
+    #[cfg(unix)]
+    #[test]
+    fn other_owned_bak_symlink_and_hardlink_bypassed_for_own_slot() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = temp_file("other-owned-bak-slots")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let chown_away = |path: &Path| {
+            let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            unsafe { libc::chown(c_path.as_ptr(), 1000, 1000) }
+        };
+        let lchown_away = |path: &Path| {
+            let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            unsafe { libc::lchown(c_path.as_ptr(), 1000, 1000) }
+        };
+
+        // Other-owned symlink `.bak` pointing at a victim file:
+        // neither the link nor the victim is touched.
+        let store = dir.join("settings.json");
+        fs::write(&store, "{corrupt").unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "victim").unwrap();
+        let bak = dir.join("settings.json.bak");
+        std::os::unix::fs::symlink(&victim, &bak).unwrap();
+        if lchown_away(&bak) != 0 {
+            return;
+        }
+        preserve_corrupt_store(&store, StoreShape::Object);
+        assert!(fs::symlink_metadata(&bak).unwrap().file_type().is_symlink());
+        assert_eq!(fs::symlink_metadata(&bak).unwrap().uid(), 1000);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "victim");
+        let ours = dir.join("settings.json.bak.1");
+        assert_eq!(fs::read_to_string(&ours).unwrap(), "{corrupt");
+        assert_eq!(
+            fs::metadata(&ours).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+
+        // Other-owned hard-linked `.bak`: the name is not stolen
+        // and the other link keeps the stale content.
+        let store = dir.join("recent.json");
+        fs::write(&store, "[corrupt").unwrap();
+        let bak = dir.join("recent.json.bak");
+        let alias = dir.join("recent-alias.json");
+        fs::write(&bak, "stale backup").unwrap();
+        fs::hard_link(&bak, &alias).unwrap();
+        assert_eq!(chown_away(&bak), 0);
+        let ino_before = fs::metadata(&bak).unwrap().ino();
+        preserve_corrupt_store(&store, StoreShape::Array);
+        assert_eq!(fs::metadata(&bak).unwrap().ino(), ino_before);
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "stale backup");
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "stale backup");
+        assert_eq!(
+            fs::read_to_string(dir.join("recent.json.bak.1")).unwrap(),
+            "[corrupt"
+        );
+
+        // Aside rename destination: our own over-cap store is
+        // renamed to `.bak.1`, never over their `.bak`, and the
+        // save then proceeds fresh as before.
+        let store = dir.join("license.json");
+        let file = fs::File::create(&store).unwrap();
+        file.set_len(MAX_STORE_BYTES + 1).unwrap();
+        drop(file);
+        let bak = dir.join("license.json.bak");
+        fs::write(&bak, "their backup").unwrap();
+        assert_eq!(chown_away(&bak), 0);
+        let ino_before = fs::metadata(&bak).unwrap().ino();
+        save_license_to(
+            &store,
+            &LicenseRecord {
+                email: "a@b.c".to_string(),
+                code: "x".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::metadata(&bak).unwrap().ino(), ino_before);
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "their backup");
+        assert_eq!(
+            fs::metadata(dir.join("license.json.bak.1")).unwrap().len(),
+            MAX_STORE_BYTES + 1
+        );
+
+        // The writer itself refuses an other-owned entry even
+        // when called directly (the race backstop): symlink and
+        // hard link alike stay exactly as they were.
+        let link = dir.join("direct.json.bak");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert_eq!(lchown_away(&link), 0);
+        let err = atomic_replace(&link, b"clobber", 0o600, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "victim");
+        let err = atomic_replace(&bak, b"clobber", 0o600, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "their backup");
+    }
+
+    /// Direct `write_json_atomic` (no preserve step first) also
+    /// refuses an over-cap existing file instead of replacing
+    /// unloaded bytes; the preserve-first store flow above is
+    /// what moves our own such file aside so saves proceed.
+    #[test]
+    fn write_json_atomic_refuses_over_cap_existing_file() {
+        let path = temp_file("write-json-over-cap");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_STORE_BYTES + 1).unwrap();
+        drop(file);
+        let err = write_json_atomic(&path, "{\"a\":1}").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::metadata(&path).unwrap().len(), MAX_STORE_BYTES + 1);
     }
 }
