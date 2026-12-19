@@ -6,6 +6,29 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Four more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head effa2d4: engine clipboard 66/0+1 ignored, engine
+  playback 65/0, ui resize_reveal 1/0, launcher bin 30/0 under
+  Xvfb): TYPE TEXT now warns once when restoring the previous
+  clipboard contents fails instead of silently leaving the typed
+  text (or cleared state) in place, its internal clear no longer
+  self-reports spuriously/duplicately, and the Linux portal set arm
+  warns once at the command; held input whose cleanup release
+  faults is retained in the registry and retried on restart or
+  interrupt instead of being forgotten while the key/button may
+  still be physically down, and a new run releases a previous
+  run's leftovers before injecting; deleting launcher rows reveals
+  a focused/selected survivor the delete shifted above the
+  viewport (or clamps a viewport stranded past the content end)
+  with minimum scroll, without fighting a manual scroll; and
+  shrinking the recorder main window likewise reveals the
+  selected/focused command row the shrink clipped. Residuals:
+  backend release failures that do not panic still look released
+  to the registry (needs a checked trait variant), dropping a
+  paused engine holding keys has no Drop release, an anchor
+  scrolled away can still mask a ghost-selection reveal in the
+  launcher, and real-desktop clipboard/key/list behaviour remains
+  DOC-20.
 - Three more audit slices merged 2026-12-19 (targeted tests green on
   the merged head 2ea59e0: engine clipboard 61/0+1 ignored, ui
   type_ahead lib 19/0 + launcher bin 28/0 under Xvfb): CLEAR
