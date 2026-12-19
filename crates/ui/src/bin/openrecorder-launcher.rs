@@ -142,9 +142,13 @@ struct LauncherState {
     /// ListView incremental-search buffer + last keystroke time.
     /// Cleared by the 1s timeout in `type_ahead` and by any
     /// intervening user action (click, arrow/Space keys, sort,
-    /// checkbox, delete, dialog) via `reset_type_ahead` — typing
-    /// "ab", clicking another row, then typing "c" must search
-    /// "c" from the clicked row, not "abc".
+    /// checkbox, delete, dialog, file drop) via `reset_type_ahead`
+    /// — typing "ab", clicking another row, then typing "c" must
+    /// search "c" from the clicked row, not "abc". Play and
+    /// minimise/restore deliberately keep the buffer: neither
+    /// moves the selection nor changes the rows, so the search
+    /// anchor is unchanged (there is no move/undo/paste/Find in
+    /// the launcher list).
     type_buf: String,
     type_at: std::time::Instant,
 }
@@ -3483,6 +3487,34 @@ mod tests {
             !type_ahead_fn.contains(reset),
             "type_ahead must not reset its own buffer"
         );
+
+        // Play and minimise/restore must NOT reset either: they
+        // leave selection and rows untouched, so a search prefix
+        // typed just before still anchors on the same row.
+        for (start, end) in [
+            (
+                concat!("on_play", "_request"),
+                concat!("on_settings", "_request"),
+            ),
+            (
+                concat!("on_minimize", "("),
+                concat!("on_maximize", "_toggle"),
+            ),
+            (
+                concat!("on_minimize_to", "_tray"),
+                concat!("on_show", "_requested"),
+            ),
+        ] {
+            let handler = src
+                .split(start)
+                .nth(1)
+                .and_then(|rest| rest.split(end).next())
+                .expect("handler body");
+            assert!(
+                !handler.contains(reset),
+                "{start} must keep the type-ahead buffer"
+            );
+        }
     }
 
     fn entry(vk: i32, path: &str) -> HotkeyEntry {
