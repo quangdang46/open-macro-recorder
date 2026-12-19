@@ -7,6 +7,33 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head 4b8bcef: app scheduler 108/0, engine
+  csharp_runner+settings_store 130/0): the probe-rotation sidecar
+  load is bounded (8192 entries / 4 MiB spelling bytes retained,
+  head kept so the starved tail heals over later batches, HashSet
+  dedup instead of quadratic scans), save/remove failures warn
+  once per batch instead of silently re-starving the tail every
+  launch, and empty-save no longer deletes a FIFO node squatting
+  on the sidecar path; RUN CSHARP build output no longer writes
+  an unbounded build.log into the temp dir (both streams pipe
+  through a capped 4 MiB-head drain) and probe/build no longer
+  inherit the terminal stdin (run phase keeps it); and macro
+  Save/Save As (plus COPY FILE) to a file owned by another user
+  in a writable shared folder now writes in place, preserving
+  inode/owner/xattr/ACL, instead of rename-replacing it with a
+  file the original owner can no longer write (a no-write
+  other-owned file now errors like a truncating writer instead
+  of reporting a false success). Residuals: sidecar parse still
+  materializes the capped 16 MiB JSON before retention caps
+  apply, symlink/hardlink sidecar destinations follow the shared
+  store convention, JSON stores owned by another user still
+  rename-replace (per-user config dir, mode-tighten decision
+  pending), save syscalls on a hard-dead share stay
+  FS-timeout-bound on the UI thread, a >256 MiB macro saves but
+  cannot be reopened (reader cap; refusing the save would lose
+  work), RUN CSHARP real-SDK and kill-tree behaviour remains
+  DOC-20, and real-desktop behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head 3551ec0: engine mcr_parse 42/0 +
   fuzz_fixtures 21/0 + corpus_roundtrip 7/0, app lib+bins
   240+15+6/0, ui file_watch 27/0 under Xvfb `-j1`): truncated
