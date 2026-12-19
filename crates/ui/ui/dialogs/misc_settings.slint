@@ -479,7 +479,7 @@ export component SettingsForm inherits DialogWindow {
             text: "Interface scale:";
             color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         }
-        WinSpinInt {
+        spin-ui-scale := WinSpinInt {
             high-contrast: root.chrome-high-contrast;
             hc-face: root.chrome-client-hc-face;
             hc-face-text: root.chrome-client-hc-face-text;
@@ -907,7 +907,7 @@ export component SettingsForm inherits DialogWindow {
                 color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             }
             // tbNumberOfPlaybacks NumericUpDown (146,19,66x20) max 99999.
-            WinSpinInt {
+            spin-playbacks := WinSpinInt {
                 high-contrast: root.chrome-high-contrast;
                 hc-face: root.chrome-client-hc-face;
                 hc-face-text: root.chrome-client-hc-face-text;
@@ -1110,5 +1110,39 @@ export component SettingsForm inherits DialogWindow {
     public function focus-primary() {
         dlg-keys.field-focus-claimed = true;
         btn-ok.focus-control();
+    }
+
+    /// OK validation failed on a field that may sit on a tab that
+    /// is not showing: switch to its tab and focus it (spin text
+    /// selected, kept verbatim for editing) so dismissing the
+    /// error message lands on the field to fix. Codes mirror
+    /// `SettingsErrorField::reveal_code` in dialogs_misc.rs:
+    /// 0 playbacks, 1 interface scale, 2..6 the hotkey controls
+    /// (play/pause, abort playback, record, abort record,
+    /// step-by-step).
+    public function reveal-error-field(field: int) {
+        dlg-keys.field-focus-claimed = true;
+        if (field == 0) {
+            root.current-tab = 2;
+            spin-playbacks.focus-input();
+            spin-playbacks.select-all-input();
+        } else if (field == 1) {
+            root.current-tab = 0;
+            spin-ui-scale.focus-input();
+            spin-ui-scale.select-all-input();
+        } else {
+            root.current-tab = 3;
+            if (field == 2) {
+                hk-pause-play.focus-input();
+            } else if (field == 3) {
+                hk-abort-play.focus-input();
+            } else if (field == 4) {
+                hk-record.focus-input();
+            } else if (field == 5) {
+                hk-abort-rec.focus-input();
+            } else if (field == 6) {
+                hk-step-by-step.focus-input();
+            }
+        }
     }
 }
