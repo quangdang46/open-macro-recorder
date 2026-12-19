@@ -689,10 +689,13 @@ impl PlatformHost for MacosHost {
     /// `(vk, mods)`; the tap stays alive while other hotkeys remain.
     fn unregister_hotkey(&self, vk: i32, mods: HotkeyModifiers) {
         let mods = mods.canonical();
+        // Effective-chord match, mirroring the register duplicate
+        // check: an alias spelling of the armed chord unregisters
+        // it instead of leaving the entry squatting the chord.
         self.hotkeys
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|h| !(h.vk == vk && h.mods == mods));
+            .retain(|h| !(canonical_hotkey_vk(h.vk) == canonical_hotkey_vk(vk) && h.mods == mods));
     }
 
     /// `MacHotkeyManager.UnregisterAll` — clear the list AND dispose the
