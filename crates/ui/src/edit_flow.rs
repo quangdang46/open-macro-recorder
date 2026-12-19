@@ -1159,10 +1159,16 @@ pub struct AppState {
     x_times_restore: Option<i32>,
     /// ListView incremental-search buffer + last keystroke (type-ahead).
     /// Cleared by the 1s timeout in `type_ahead` and by any
-    /// intervening user action (click, arrow/Space keys, delete,
-    /// dialog, menu selection ops) via `reset_type_ahead` — typing
-    /// "de", clicking another row, then typing "c" must search
-    /// "c" from the clicked row, not "dec".
+    /// intervening user action that moves the selection or changes
+    /// the rows (click, arrow/Space keys, delete, move/reorder,
+    /// undo/redo, paste, Find hit, dialog, menu selection ops,
+    /// insert, new/open, playback/record finish) via
+    /// `reset_type_ahead` — typing "de", clicking another row, then
+    /// typing "c" must search "c" from the clicked row, not "dec".
+    /// Actions that leave selection and rows untouched (copy,
+    /// Backspace, a no-op paste/Find, minimise/restore) keep the
+    /// buffer: the search anchor is unchanged, so the next char
+    /// legitimately extends the same prefix.
     type_buf: String,
     type_at: std::time::Instant,
     /// Set by the app tick while recording or playback is live — the
@@ -2165,6 +2171,8 @@ impl AppState {
         let Some((action_pos, action)) = self.undo.undo() else {
             return false;
         };
+        // Rows/selection are about to change under the search anchor.
+        self.reset_type_ahead();
         match action.kind {
             // Undo of an add = UndoDeleteAt: remove the added commands.
             // `DeleteAt` no-ops unless `length <= Items.Count - index`
@@ -2283,6 +2291,8 @@ impl AppState {
         let Some((action_pos, action)) = self.undo.redo() else {
             return false;
         };
+        // Rows/selection are about to change under the search anchor.
+        self.reset_type_ahead();
         match action.kind {
             UndoActionKind::DeleteCommands => {
                 // Same saved-state hazard as undo-of-add: delete ->
@@ -2374,6 +2384,9 @@ impl AppState {
     /// ListView (new/open/record-adopt), NOT `BulkAddCommands`/`DeleteAt`
     /// which preserve `ListViewItem` selection and focus.
     fn clear_list_view_state(&mut self) {
+        // The whole list is rebuilt — a live search prefix indexes
+        // rows that no longer exist.
+        self.reset_type_ahead();
         self.selection.clear();
         self.selection_anchor = None;
         self.current = None;
@@ -2549,6 +2562,10 @@ impl AppState {
 
     /// InsertCommand OK path: select the new row and log `AddCommands`.
     fn finish_insert(&mut self, at: usize, command: &SharedCommand, num: i64) {
+        // Inserting moves the selection to the new row; the dialog
+        // path already reset on open/close, the immediate
+        // (non-editable) insert has no dialog to do it.
+        self.reset_type_ahead();
         // C# the specification selects the row ONLY when
         // `IndexOf(final) >= 0` — a command that already left the
         // collection (record merge, file load while the modeless
@@ -2622,6 +2639,7 @@ impl AppState {
                 // NonEditable types — `EditCommandAt` treats that as an
                 // OK result: RefreshGrid + select/focus the row, which
                 // collapses any multi-selection to the edited row.
+                self.reset_type_ahead();
                 self.selection = vec![index];
                 self.selection_anchor = Some(index);
                 self.current = Some(index);
@@ -3194,6 +3212,10 @@ impl AppState {
         if self.pending_dialog_blocks() || self.transport_live {
             return MenuOutcome::Unhandled;
         }
+        // Reordering moves the selected rows under the search
+        // anchor (even a clamped/error move is an intervening
+        // action, like an arrow key at the edge).
+        self.reset_type_ahead();
         if self.selection.is_empty() || delta == 0 {
             return MenuOutcome::Handled;
         }
@@ -3310,6 +3332,10 @@ impl AppState {
         if self.pending_dialog_blocks() || self.transport_live {
             return;
         }
+        // Drag-reorder moves rows under the search anchor; the
+        // drag-start click does not always reset (dragging an
+        // already-selected row fires no selection change).
+        self.reset_type_ahead();
         if self.selection.is_empty() {
             return;
         }
@@ -3619,6 +3645,9 @@ impl AppState {
             // dirty flag, and the undo stack untouched.
             return MenuOutcome::Handled;
         }
+        // Rows insert and the selection jumps to them — a live
+        // search prefix must not extend from the pasted rows.
+        self.reset_type_ahead();
         let sel = self.selection.clone();
         let mut at = sel.first().map(|&i| i + 1).unwrap_or(self.collection.len());
         // Pasting over a multi-selection replaces it as ONE user
@@ -3763,6 +3792,12 @@ impl AppState {
             self.last_find = None;
             return None;
         }
+        // Find moved the selection to the match — the next typed
+        // char starts a fresh search there, not an extension of
+        // the pre-Find prefix. (The Find prompt dialog already
+        // reset on open; this covers a prompt-less repeat Find.
+        // A no-match Find above leaves selection and buffer as-is.)
+        self.reset_type_ahead();
         self.selection = vec![idx];
         self.last_find = Some((text.to_string(), pos, idx));
         Some(idx)
@@ -4492,6 +4527,10 @@ impl AppState {
         // live engine state anyway, so a still-running chained
         // transport (PlayThenRecord never reaches here) is unaffected.
         self.transport_live = false;
+        // Playback intervened and the selection restore below moves
+        // the anchor to the last-played row — a pre-play search
+        // prefix must not extend from there.
+        self.reset_type_ahead();
         if let Some(restore) = self.x_times_restore.take() {
             self.settings.number_of_playbacks = restore;
             self.persist_settings_now();
@@ -4653,6 +4692,8 @@ impl AppState {
         // Recording transport ended — release the synchronous
         // `transport_live` latch (see `playback_finished`).
         self.transport_live = false;
+        // The merge changes the rows under any live search prefix.
+        self.reset_type_ahead();
         let existing: Vec<SharedCommand> = self.collection.commands().to_vec();
         // `RecordAt`/`_pendingRecordAt`: InsertAtCursor anchors at
         // the first selected index captured when recording STARTED —
@@ -4774,6 +4815,8 @@ impl AppState {
         // Recording transport ended — release the synchronous
         // `transport_live` latch (see `playback_finished`).
         self.transport_live = false;
+        // The merge changes the rows under any live search prefix.
+        self.reset_type_ahead();
         // `pending_dialog` intentionally survives — see
         // `begin_record_confirmed`.
         self.pending_record_mode = None;
@@ -7717,6 +7760,137 @@ mod tests {
         assert_eq!(s.type_buf, "de");
         assert!(s.type_ahead("l"));
         assert_eq!(s.current_index(), Some(0));
+    }
+
+    #[test]
+    fn type_ahead_buffer_resets_on_content_and_transport_actions() {
+        // Second half of the intervention audit: move/reorder,
+        // undo/redo, paste, Find, playback/record finish, insert
+        // and new/open all move the selection or change the rows
+        // under a live search prefix, so the next typed char must
+        // start fresh there instead of extending the stale prefix
+        // ("de" + action + "c" searches "c", not "dec"). Actions
+        // that touch neither selection nor rows (copy, no-op
+        // paste/Find, empty undo) keep the buffer — the anchor is
+        // unchanged, so extending the prefix is still correct.
+        fn fixture() -> AppState {
+            // 0 DELAY, 1 COMMENT, 2 PASTE, 3 DELAY
+            let mut s = state_with_commands(&["DELAY : 1", "COMMENT : x", "PASTE", "DELAY : 2"]);
+            assert!(s.type_ahead("d"));
+            assert!(s.type_ahead("e"));
+            assert_eq!(s.current_index(), Some(0));
+            s
+        }
+
+        // Move selected down: COMMENT, DELAY, PASTE, DELAY.
+        let mut s = fixture();
+        let _ = s.move_selected(1);
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.selection(), &[0], "move must reset the buffer");
+
+        // Drag-reorder row 0 after row 2: COMMENT, PASTE, DELAY, DELAY.
+        let mut s = fixture();
+        s.reorder_drag(2, true);
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.selection(), &[0], "reorder must reset the buffer");
+
+        // Undo of an insert removes the row again.
+        let mut s = fixture();
+        let _ = s.insert_command("BREAKPOINT");
+        assert!(s.type_ahead("d"));
+        assert!(s.type_ahead("e"));
+        assert!(s.undo());
+        assert!(s.type_buf.is_empty(), "undo must reset the buffer");
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.selection(), &[1], "undo must reset the buffer");
+
+        // Redo re-adds and reselects the inserted row.
+        let mut s = fixture();
+        let _ = s.insert_command("BREAKPOINT");
+        assert!(s.undo());
+        assert!(s.type_ahead("d"));
+        assert!(s.type_ahead("e"));
+        assert!(s.redo());
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.selection(), &[2], "redo must reset the buffer");
+
+        // Paste inserts after the selection and selects the paste:
+        // DELAY, PASTE, COMMENT, PASTE, DELAY.
+        let mut s = fixture();
+        s.set_clipboard_text("PASTE\n");
+        let _ = s.paste();
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.selection(), &[2], "paste must reset the buffer");
+
+        // Find hit moves the selection to the match.
+        let mut s = fixture();
+        assert_eq!(s.find("PASTE"), Some(2));
+        assert!(s.type_ahead("c"));
+        // Fresh "c" from the focused row 0 lands on COMMENT (1);
+        // a stale "dec" would leave the Find selection [2] standing.
+        assert_eq!(s.selection(), &[1], "Find hit must reset the buffer");
+
+        // Playback finish restores the selection to the last-played
+        // row (start 0, last played 3 -> row 2).
+        let mut s = fixture();
+        let _ = s.playback_finished(3, 0, false);
+        assert_eq!(s.current_index(), Some(2));
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.selection(), &[1], "playback finish must reset");
+
+        // Immediate (non-editable) insert has no dialog to reset:
+        // DELAY, BREAKPOINT, COMMENT, PASTE, DELAY.
+        let mut s = fixture();
+        let _ = s.insert_command("BREAKPOINT");
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.selection(), &[2], "insert must reset the buffer");
+
+        // Activating a non-editable row collapses the selection
+        // onto it without a dialog.
+        let mut s = state_with_commands(&["DELAY : 1", "COMMENT : x", "ENDIF"]);
+        assert!(s.type_ahead("d"));
+        assert!(s.type_ahead("e"));
+        let _ = s.edit_command(2);
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.selection(), &[1], "edit-activate must reset");
+
+        // New/open rebuild the list wholesale.
+        let mut s = fixture();
+        s.new_macro();
+        assert!(s.type_buf.is_empty(), "new must reset the buffer");
+
+        // Record finish merges rows into the list.
+        let mut s = fixture();
+        let _ = s.finish_recording(Vec::new());
+        assert!(s.type_buf.is_empty(), "record finish must reset");
+
+        // --- Deliberately kept: anchor and rows unchanged. ---
+
+        // Copy touches neither selection nor rows.
+        let mut s = fixture();
+        assert!(s.copy());
+        assert!(s.type_ahead("l"));
+        assert_eq!(s.type_buf, "del", "copy must keep the buffer");
+        assert_eq!(s.current_index(), Some(0));
+
+        // Paste of non-macro text inserts nothing.
+        let mut s = fixture();
+        s.set_clipboard_text("hello\nworld\n");
+        let _ = s.paste();
+        assert!(s.type_ahead("l"));
+        assert_eq!(s.type_buf, "del", "no-op paste must keep the buffer");
+
+        // Find with no match leaves the selection standing.
+        let mut s = fixture();
+        assert_eq!(s.find("qqqq"), None);
+        assert!(s.type_ahead("l"));
+        assert_eq!(s.type_buf, "del", "no-match Find must keep buffer");
+
+        // Undo with an empty stack changes nothing.
+        let mut s = fixture();
+        assert!(!s.undo());
+        assert!(s.type_ahead("l"));
+        assert_eq!(s.type_buf, "del", "empty undo must keep the buffer");
     }
 
     #[test]
