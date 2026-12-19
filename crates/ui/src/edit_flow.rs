@@ -1088,8 +1088,12 @@ pub struct AppState {
     /// undoing back to the saved state is clean, undoing PAST a save
     /// (removing rows the file now contains) is dirty — the C#
     /// `DeleteAt`-never-dirties asymmetry lost that prompt and the
-    /// change with it.
-    saved_text: String,
+    /// change with it. `None` when the snapshot no longer describes
+    /// the current file at all — a Save-As to a new path whose write
+    /// failed re-points `file_path` before writing, so the old
+    /// snapshot must never read as "saved" for the new path; the
+    /// document stays dirty until a save/open/new re-anchors it.
+    saved_text: Option<String>,
     /// `InitFileSystemWatcher` — armed on the last real `.mcr` path;
     /// `New` leaves it running (C# quirk).
     file_watch: Option<crate::file_watch::FileWatch>,
@@ -1338,7 +1342,7 @@ impl AppState {
             title_set: false,
             title_license_suffix: true,
             dirty: false,
-            saved_text: String::new(),
+            saved_text: Some(String::new()),
             file_watch: None,
             clipboard_text: String::new(),
             clipboard_host: None,
@@ -2283,7 +2287,8 @@ impl AppState {
             self.dirty = true;
             return;
         }
-        self.dirty = Self::serialize_commands(self.collection.commands()) != self.saved_text;
+        self.dirty = self.saved_text.as_deref()
+            != Some(Self::serialize_commands(self.collection.commands()).as_str());
     }
 
     /// Port of `UndoEngine.Redo` — inverse of [`AppState::undo`].
@@ -3894,7 +3899,7 @@ impl AppState {
         self.title_set = true;
         self.title_license_suffix = false;
         self.dirty = false;
-        self.saved_text = String::new();
+        self.saved_text = Some(String::new());
         self.undo.reset();
         self.clear_list_view_state();
         self.pending_dialog = None;
@@ -4046,7 +4051,7 @@ impl AppState {
                 }
             }
             self.dirty = false;
-            self.saved_text = Self::serialize_commands(self.collection.commands());
+            self.saved_text = Some(Self::serialize_commands(self.collection.commands()));
             self.undo.reset();
             // `Items.Clear()` + `BulkAddCommands(.., 0)` — every
             // `ListViewItem` is fresh; the next book access rebuilds
@@ -4183,7 +4188,7 @@ impl AppState {
         self.file_path = Some(absolutize_path(path));
         self.title_set = true;
         self.dirty = false;
-        self.saved_text = Self::serialize_commands(self.collection.commands());
+        self.saved_text = Some(Self::serialize_commands(self.collection.commands()));
         Ok(())
     }
 
@@ -4200,10 +4205,25 @@ impl AppState {
         // the title, scheduler and edit-in-notepad paths derived from
         // it) never carry a cwd-relative spelling.
         let path = absolutize_path(path);
+        let previous_path = self.file_path.clone();
         self.file_path = Some(path.clone());
         self.title_set = true;
         self.title_license_suffix = false;
-        self.save_file(&path)
+        let result = self.save_file(&path);
+        if result.is_err() && previous_path.as_deref() != Some(path.as_path()) {
+            // The document now points at a file that was never
+            // written, while `saved_text` still describes the
+            // previous file. Keeping it would let an undo back to
+            // the previous content clear `dirty` — closing then
+            // skips the save prompt even though the current path
+            // holds something else (or nothing). Invalidate the
+            // snapshot and stay dirty until a save/open/new
+            // re-anchors it. A failed Save-As onto the SAME path
+            // keeps the snapshot: that file still holds it.
+            self.saved_text = None;
+            self.dirty = true;
+        }
+        result
     }
 
     /// `InitFileSystemWatcher` — (re)arm on `path`; a watcher already on
@@ -5977,7 +5997,7 @@ mod tests {
     /// dirty assertions measure the operation under test alone.
     fn mark_saved(state: &mut AppState) {
         state.dirty = false;
-        state.saved_text = AppState::serialize_commands(state.collection.commands());
+        state.saved_text = Some(AppState::serialize_commands(state.collection.commands()));
     }
 
     fn delay_values(state: &AppState) -> Vec<i32> {
@@ -8158,6 +8178,91 @@ mod tests {
         assert!(state.redo()); // deletes the saved ELSE again
         assert!(state.collection().is_empty());
         assert!(state.dirty(), "redo past the saved state must dirty");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_save_as_to_new_path_never_reads_clean_after_undo() {
+        // Save-As re-points the document at the picked path before
+        // writing. When that write fails, the saved-content snapshot
+        // still describes the OLD file — undoing back to the old
+        // content must not clear `dirty`, or closing skips the save
+        // prompt while the new file was never written.
+        let dir = std::env::temp_dir().join(format!("orr-ef-saveas-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mcr");
+        fs::write(&path, "DELAY : 5\n").unwrap();
+        // Parent directory does not exist: the write cannot land.
+        let bad = dir.join("missing").join("b.mcr");
+
+        let mut state = AppState::new();
+        assert!(matches!(state.open_file(&path), FileOutcome::Loaded { .. }));
+        assert!(!state.dirty());
+
+        // Even a clean document is unsaved w.r.t. the new path once
+        // Save-As to it has failed.
+        assert!(state.save_as_file(&bad).is_err());
+        assert!(state.dirty(), "failed save-as must not read clean");
+
+        // Delete + undo returns to the old file's exact content;
+        // that is still not what the current (new) path holds.
+        state.set_selection(&[0]);
+        state.delete_selected(false);
+        assert!(state.undo());
+        assert_eq!(state.collection().to_lines(), "DELAY : 5\n");
+        assert!(
+            state.dirty(),
+            "undo to the old file's content is not saved to the new path"
+        );
+
+        // A later successful Save-As re-anchors the snapshot: clean
+        // now, dirty after undoing past it, clean again on redo.
+        let good = dir.join("c.mcr");
+        state.save_as_file(&good).unwrap();
+        assert!(!state.dirty());
+        state.set_selection(&[0]);
+        state.delete_selected(false);
+        assert!(state.dirty());
+        assert!(state.undo());
+        assert!(!state.dirty(), "undo back to the save-as content is clean");
+        assert!(state.redo());
+        assert!(state.dirty(), "redo away from the save-as content is dirty");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_cap_eviction_keeps_dirty_honest() {
+        // Past the entry cap the oldest edits stop being undoable,
+        // so undoing every surviving entry cannot reach the saved
+        // content — `dirty` must stay set (no silent clean), and
+        // redoing back to the saved content clears it again.
+        let dir = std::env::temp_dir().join(format!("orr-ef-cap-dirty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mcr");
+
+        let mut state = AppState::new();
+        let total = MAX_UNDO_ENTRIES + 5;
+        for _ in 0..total {
+            let _ = state.insert_command("ENDIF");
+        }
+        state.save_file(&path).unwrap();
+        assert!(!state.dirty());
+        for _ in 0..MAX_UNDO_ENTRIES {
+            assert!(state.undo());
+        }
+        assert!(!state.undo(), "evicted inserts are not undoable");
+        assert_eq!(state.collection().len(), 5);
+        assert!(
+            state.dirty(),
+            "undo stopped short of the saved content: still dirty"
+        );
+        for _ in 0..MAX_UNDO_ENTRIES {
+            assert!(state.redo());
+        }
+        assert_eq!(state.collection().len(), total);
+        assert!(!state.dirty(), "redo back to the saved content is clean");
         let _ = fs::remove_dir_all(&dir);
     }
 
