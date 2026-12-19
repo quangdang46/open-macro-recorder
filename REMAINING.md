@@ -7,6 +7,34 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head 2261c80: engine settings_store+playback_hotkey
+  94/0, app compile_expectation 3/0, ui compile_pick/save_pick/
+  compile_dialog 5/0 under Xvfb `-j1`; slice cross-checks for
+  x86_64-pc-windows-gnu and aarch64-apple-darwin pass): the GUI
+  compile path now snapshots the output identity inside the pick
+  loop right before the overwrite confirm (re-pick re-snapshots),
+  so a file that appears or is swapped while the confirm or
+  trial-cap reminder is open is refused instead of clobbered on
+  the earlier file's confirmation, matching the CLI; abort/pause
+  hotkey registration failures are no longer silent — the
+  collision warning now queues after registration with wording
+  for abort-armed vs both-dead, each non-collision grab failure
+  warns once per effective chord, and unregister matches the
+  effective (alias-canonical) chord on X11/macOS/Windows/mock as
+  it already did on the Wayland portal; and settings-store loads
+  fail fast on non-regular files (FIFO/device symlink no longer
+  hangs or OOMs startup, 16 MiB cap), valid-but-lossy stores
+  (wrong-typed/out-of-range fields in settings/license/recent)
+  and unreadable stores are preserved as `.bak` before the first
+  save instead of being silently destroyed. Residuals: the native
+  macOS/Linux save picker's own confirm-to-return window cannot
+  be snapshotted before the final path is known, a file appearing
+  between capture and the confirm's exists-check can false-refuse
+  (safe side, same as CLI), `launcher_settings.json` still has no
+  lossy `.bak` (one bool, low impact), a shadowed duplicate JSON
+  key whose winning value is valid is still lost on save, and
+  real-desktop compile/hotkey/settings behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-19 (targeted tests green on
   the merged head f8706f0: app lib+bins 232+15+6/0, engine warning
   20/0+1 ignored, engine macos_pure 19/0; slice cross-checks for
   x86_64-pc-windows-gnu and aarch64-apple-darwin pass): compile-to-EXE
