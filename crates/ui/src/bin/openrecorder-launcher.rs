@@ -140,6 +140,11 @@ struct LauncherState {
     /// modal loop) must not stack a second save/confirm.
     exit_prompt_open: bool,
     /// ListView incremental-search buffer + last keystroke time.
+    /// Cleared by the 1s timeout in `type_ahead` and by any
+    /// intervening user action (click, arrow/Space keys, sort,
+    /// checkbox, delete, dialog) via `reset_type_ahead` — typing
+    /// "ab", clicking another row, then typing "c" must search
+    /// "c" from the clicked row, not "abc".
     type_buf: String,
     type_at: std::time::Instant,
 }
@@ -170,6 +175,16 @@ impl LauncherState {
             type_buf: String::new(),
             type_at: std::time::Instant::now() - std::time::Duration::from_secs(60),
         }
+    }
+
+    /// Drop the incremental-search buffer after an intervening
+    /// user action (see the `type_buf` field doc). The next typed
+    /// char starts a fresh search from wherever the action left
+    /// the focus. NOT called from `type_ahead`'s own selection
+    /// move or the mid-search Space extension — those are the
+    /// search itself, not an intervention.
+    fn reset_type_ahead(&mut self) {
+        self.type_buf.clear();
     }
 
     /// Recompute `view_order` from the current sort state and rebuild
@@ -1070,6 +1085,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 if state.borrow().dialog_open {
                     return;
                 }
+                // Mouse/a11y click — an intervening action, unlike
+                // `type_ahead`'s own call into `selection_changed`.
+                state.borrow_mut().reset_type_ahead();
                 selection_changed(&state, &win, row, ctrl, shift);
             });
         });
@@ -1143,6 +1161,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     let Some(&idx) = st.view_order.get(row) else {
                         return;
                     };
+                    st.reset_type_ahead();
                     let accepted = toggle_row_enabled(&mut st, idx, enabled);
                     // C# lstHotKeys_ItemChecked repaints the row via
                     // FormatListItem — refresh so the tick/enabled state
@@ -1194,6 +1213,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     return;
                 }
                 let mut st = state.borrow_mut();
+                st.reset_type_ahead();
                 // lstHotKeys_ColumnClick -> ListViewSorter + Sort() — the
                 // sort is applied to the CURRENT items right here; later
                 // refreshes keep this order until the next click.
@@ -1812,6 +1832,7 @@ fn selection_changed(
 /// focus rect in this list.
 fn focus_changed(state: &Rc<RefCell<LauncherState>>, row: i32) {
     let mut st = state.borrow_mut();
+    st.reset_type_ahead();
     st.anchor = focus_changed_anchor(&st.view_order, st.anchor, row);
 }
 
@@ -1940,6 +1961,9 @@ fn marquee_selection(
 /// Fires BEFORE the plain-click sentinel clears the selection.
 fn marquee_started(state: &Rc<RefCell<LauncherState>>) {
     let mut st = state.borrow_mut();
+    if !st.dialog_open {
+        st.reset_type_ahead();
+    }
     st.marquee_snapshot = if st.dialog_open {
         None
     } else {
@@ -1991,6 +2015,9 @@ fn marquee_cancelled(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow
 /// so Ctrl+arrow moves the anchor (selection untouched) — the closest
 /// observable equivalent. PageUp/PageDown step by the visible row count.
 fn key_navigate(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, key: i32, mods: i32) {
+    // Arrow/Page/Home/End ends any live search, even clamped at
+    // the edge with no visible move.
+    state.borrow_mut().reset_type_ahead();
     let (new_row, ctrl, shift) = {
         let st = state.borrow();
         if st.view_order.is_empty() {
@@ -2069,6 +2096,9 @@ fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
         type_ahead(state, window, " ");
         return;
     }
+    // Space as the checkbox toggle (not a search character) ends
+    // any expired-but-uncleared search.
+    state.borrow_mut().reset_type_ahead();
     let idx = {
         let st = state.borrow();
         let pos = st
@@ -2320,6 +2350,7 @@ fn handle_launcher_file_drop(
             };
             added.push(st.runtime.add_entry(entry));
         }
+        st.reset_type_ahead();
         // Select the new rows so the drop's effect is visible (and
         // Edit/Delete act on them immediately).
         st.selection = added.into_iter().collect();
@@ -2339,6 +2370,8 @@ fn handle_launcher_file_drop(
 /// positions. Replicated bug-for-bug: descending view positions keep
 /// the insertion indices valid as rows are removed.
 fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
+    // The confirm dialog intervenes even when the user cancels.
+    state.borrow_mut().reset_type_ahead();
     let positions: Vec<usize> = {
         let st = state.borrow();
         let mut v: Vec<usize> = st
@@ -2602,7 +2635,10 @@ fn apply_delete_remap(
 /// `dialog_shell::launcher_owner_disable_acquire`. Every open must
 /// pair with [`launcher_dialog_closed`] on all close paths.
 fn launcher_dialog_opened(state: &RefCell<LauncherState>) {
-    state.borrow_mut().dialog_open = true;
+    let mut st = state.borrow_mut();
+    st.dialog_open = true;
+    st.reset_type_ahead();
+    drop(st);
     openrecorder_ui::dialog_shell::launcher_owner_disable_acquire();
 }
 
@@ -2612,7 +2648,10 @@ fn launcher_dialog_opened(state: &RefCell<LauncherState>) {
 /// Saturating, so panic-recovery paths may call it after an inner
 /// close already did.
 fn launcher_dialog_closed(state: &RefCell<LauncherState>) {
-    state.borrow_mut().dialog_open = false;
+    let mut st = state.borrow_mut();
+    st.dialog_open = false;
+    st.reset_type_ahead();
+    drop(st);
     openrecorder_ui::dialog_shell::launcher_owner_disable_release();
 }
 
@@ -3144,11 +3183,12 @@ fn set_dock_icon() {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_delete_remap, click_selection, focus_changed_anchor, marquee_selection,
-        minimize_to_tray_action, recover_edit_dialog_open_failure, row_entry,
-        should_exit_after_save, sorted_row_order, type_ahead_active, type_ahead_extend,
-        type_ahead_target, type_ahead_texts, with_exit_prompt_latched, HotkeyEntry,
-        LauncherRuntime, LauncherState, MinimizeToTrayAction,
+        apply_delete_remap, click_selection, focus_changed, focus_changed_anchor,
+        marquee_selection, marquee_started, minimize_to_tray_action,
+        recover_edit_dialog_open_failure, row_entry, should_exit_after_save, sorted_row_order,
+        type_ahead_active, type_ahead_extend, type_ahead_target, type_ahead_texts,
+        with_exit_prompt_latched, HotkeyEntry, LauncherRuntime, LauncherState,
+        MinimizeToTrayAction,
     };
     use openrecorder_ui::launcher_runtime::GHOST_ROW_ID_BASE;
     use std::cell::RefCell;
@@ -3368,6 +3408,81 @@ mod tests {
         assert_eq!(type_ahead_target(&texts, "y", None), Some(0));
         assert_eq!(type_ahead_target(&texts, "z", None), Some(1));
         assert_eq!(type_ahead_target(&texts, "a", None), None);
+    }
+
+    #[test]
+    fn type_ahead_buffer_resets_on_user_intervention() {
+        // The incremental-search buffer must not survive an
+        // intervening user action: typing "ab", clicking another
+        // row, then typing "c" searches "c" from the clicked row,
+        // not "abc". Only the 1s timeout used to clear the
+        // buffer. The window-bound sites (row click, sort,
+        // checkbox, arrow/Space keys, delete, dialog open/close)
+        // are pinned at source level below; the windowless ones
+        // are exercised directly.
+        use openrecorder_engine::backends::MockHost;
+        use openrecorder_engine::settings::Settings;
+        use openrecorder_ui::launcher::LauncherStore;
+
+        fn live_buffer_state() -> Rc<RefCell<LauncherState>> {
+            let runtime = LauncherRuntime::with_hosts(
+                LauncherStore {
+                    entries: vec![entry(0x41, "a.mcr"), entry(0x42, "b.mcr")],
+                    start_minimized: true,
+                },
+                Arc::new(MockHost::new()),
+                Box::new(MockHost::new()),
+                Settings::default(),
+            );
+            let state = Rc::new(RefCell::new(LauncherState::new(runtime)));
+            let mut st = state.borrow_mut();
+            st.type_buf = "ab".to_string();
+            st.type_at = std::time::Instant::now();
+            drop(st);
+            state
+        }
+
+        // Right-click focus move on an already-selected row.
+        let state = live_buffer_state();
+        focus_changed(&state, 1);
+        assert!(
+            state.borrow().type_buf.is_empty(),
+            "focus move must reset the type-ahead buffer"
+        );
+
+        // Marquee drag start (empty-area mouse-down).
+        let state = live_buffer_state();
+        marquee_started(&state);
+        assert!(
+            state.borrow().type_buf.is_empty(),
+            "marquee start must reset the type-ahead buffer"
+        );
+
+        // Source pin for the sites that need a live window (or a
+        // native dialog) to exercise: row click, sort, checkbox
+        // toggle, arrow/Page/Home/End, Space toggle, delete,
+        // file drop, dialog open and close each reset the buffer
+        // — and `type_ahead` itself must NOT, or its own
+        // selection move would clear the buffer it just built
+        // and multi-char search would restart every keystroke.
+        // Needles are assembled so this test's own source does
+        // not match.
+        let src = include_str!("openrecorder-launcher.rs");
+        let reset = concat!("reset_type", "_ahead");
+        let sites = src.matches(reset).count();
+        assert!(
+            sites >= 12,
+            "every intervention site must reset the buffer, found {sites}"
+        );
+        let type_ahead_fn = src
+            .split(concat!("fn type", "_ahead("))
+            .nth(1)
+            .and_then(|rest| rest.split(concat!("fn type", "_ahead_extend")).next())
+            .expect("type_ahead fn body");
+        assert!(
+            !type_ahead_fn.contains(reset),
+            "type_ahead must not reset its own buffer"
+        );
     }
 
     fn entry(vk: i32, path: &str) -> HotkeyEntry {
