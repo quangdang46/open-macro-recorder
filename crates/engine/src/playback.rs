@@ -518,6 +518,23 @@ impl HeldInput {
         held.reverse();
         held
     }
+    /// Put back entries whose release injection faulted, ahead of
+    /// anything noted since (they were pressed first), skipping any
+    /// the worker re-pressed meanwhile. `failed` is in release
+    /// (reverse press) order.
+    fn restore_failed(&mut self, failed: &[Held]) {
+        let mut restored: Vec<Held> = failed
+            .iter()
+            .rev()
+            .copied()
+            .filter(|h| !self.held.contains(h))
+            .collect();
+        restored.append(&mut self.held);
+        self.held = restored;
+    }
+    fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
 }
 
 /// All state shared between the `PlaybackEngine` handle (UI thread), the
@@ -756,10 +773,18 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take_all();
+        // A release injection that faults (host panic) must not
+        // lose the entry: the input may still be physically held,
+        // and draining it here would leave nothing for the next
+        // cleanup pass (finish tail, restart, interrupt) to retry
+        // — the same reason a panicking macro KeyUp stays
+        // registered. Failed entries go back into the registry;
+        // the rest still release.
+        let mut failed: Vec<Held> = Vec::new();
         for item in held {
-            match item {
+            let released = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match item {
                 Held::Key(vk) => {
-                    self.quiet(|| self.host.send_key(vk, KeyboardEventType::KeyUp));
+                    self.host.send_key(vk, KeyboardEventType::KeyUp);
                 }
                 Held::Button(down) => {
                     let up = match down {
@@ -767,9 +792,18 @@ impl Shared {
                         MouseEventCodes::RightButtonDown => MouseEventCodes::RightButtonUp,
                         _ => MouseEventCodes::MiddleButtonUp,
                     };
-                    self.quiet(|| self.host.send_mouse_button(up, 0));
+                    self.host.send_mouse_button(up, 0);
                 }
+            }));
+            if released.is_err() {
+                failed.push(item);
             }
+        }
+        if !failed.is_empty() {
+            self.held_input
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .restore_failed(&failed);
         }
     }
 
@@ -831,7 +865,20 @@ impl Shared {
     /// holding. Pause still cleans up (a mid-drag pause holds the
     /// button down).
     fn interrupt_cleanup(&self) {
-        if !self.has_started.load(Ordering::SeqCst) || self.finished.load(Ordering::SeqCst) {
+        if !self.has_started.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.finished.load(Ordering::SeqCst)
+            && self
+                .held_input
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        {
+            // Idle/finished with nothing held: inject nothing. A
+            // finished run whose cleanup release faulted still has
+            // registry entries — fall through so the signal path
+            // retries them before the process exits.
             return;
         }
         self.is_stopped.store(true, Ordering::SeqCst);
@@ -1017,6 +1064,18 @@ impl Shared {
             this.last_cmd_played.store(0, Ordering::SeqCst);
             gen
         };
+
+        // Release anything a previous run still holds before this
+        // one injects: normally the registry is empty here (finish
+        // drained it), but a cleanup release that faulted, or a
+        // paused run abandoned for a fresh start, leaves entries
+        // whose keys/buttons are still physically down. Carrying
+        // them into the new run would let its paste chord suspend
+        // and re-press a stale modifier and keep the input held
+        // for the whole run; releasing now is the fresh run's
+        // clean slate. A release that faults again stays
+        // registered for this run's finish cleanup.
+        this.release_held_input();
 
         // _origMousePos = Host.GetCursorPos?.Invoke()
         let orig = this.host.get_cursor_pos();
@@ -2812,6 +2871,9 @@ mod tests {
         /// Result `block_input` reports; clear to simulate a host
         /// that cannot block physical input (macOS, Wayland-native).
         block_input_ok: Arc<AtomicBool>,
+        /// VK whose next KeyUp injection panics (one-shot) — a
+        /// backend fault during the stop/finish release.
+        fail_next_key_up: Arc<Mutex<Option<i32>>>,
         backend_warnings: Arc<Mutex<Vec<String>>>,
         warning_gate: Arc<Mutex<crate::host::WarningGate>>,
     }
@@ -2840,6 +2902,7 @@ mod tests {
                 tick_hook: Arc::new(Mutex::new(None)),
                 inject_hook: Arc::new(Mutex::new(None)),
                 block_input_ok: Arc::new(AtomicBool::new(true)),
+                fail_next_key_up: Arc::new(Mutex::new(None)),
                 backend_warnings: Arc::new(Mutex::new(Vec::new())),
                 warning_gate: Arc::new(Mutex::new(crate::host::WarningGate::default())),
             }
@@ -2925,6 +2988,20 @@ mod tests {
             *self.cursor.lock().unwrap() = Some((x, y));
         }
         fn send_key(&self, vk: i32, event: KeyboardEventType) {
+            if event == KeyboardEventType::KeyUp {
+                let fail = {
+                    let mut slot = self.fail_next_key_up.lock().unwrap();
+                    if *slot == Some(vk) {
+                        slot.take();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if fail {
+                    panic!("key up boom");
+                }
+            }
             if event == KeyboardEventType::KeyDown {
                 let hook = self.inject_hook.lock().unwrap().take();
                 if let Some(mut hook) = hook {
@@ -4139,6 +4216,161 @@ mod tests {
                 "send_key:162:KeyUp",
                 "send_key:161:KeyUp",
                 "send_key:164:KeyUp"
+            ]
+        );
+    }
+
+    #[test]
+    fn held_release_fault_is_retained_and_retried_on_restart() {
+        // The finish cleanup drains the held-input registry, then
+        // injects the releases: if a release itself faults (host
+        // panic), the entry must not be lost with the drain — the
+        // key may still be physically down and nothing would ever
+        // retry it. The retained entry is released when the next
+        // run starts, before that run injects anything.
+        let f = fixture(settings(), vec![kb(65)]);
+        *f.host.fail_next_key_up.lock().unwrap() = Some(65);
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(
+            send_keys(&f.host),
+            vec![
+                "send_key:65:KeyDown",
+                "send_key:162:KeyUp",
+                "send_key:161:KeyUp",
+                "send_key:164:KeyUp",
+                // The held 65 release faulted and was not recorded.
+            ]
+        );
+        f.engine.start();
+        assert!(wait_for(
+            || finished_events(&f.events).len() == 2 && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(
+            send_keys(&f.host),
+            vec![
+                "send_key:65:KeyDown",
+                "send_key:162:KeyUp",
+                "send_key:161:KeyUp",
+                "send_key:164:KeyUp",
+                // Leftover from the faulted cleanup, released at
+                // restart before the new run's own KeyDown.
+                "send_key:65:KeyUp",
+                "send_key:65:KeyDown",
+                "send_key:162:KeyUp",
+                "send_key:161:KeyUp",
+                "send_key:164:KeyUp",
+                "send_key:65:KeyUp",
+            ]
+        );
+    }
+
+    #[test]
+    fn pause_keeps_held_key_and_stop_while_paused_releases_it() {
+        // Pause must not release held input (resume continues the
+        // same chord/drag), but stop from the paused state must:
+        // the worker has already exited, so stop's own cleanup is
+        // the only release path.
+        let f = fixture(settings(), vec![kb(65), delay(60000), kb(66)]);
+        f.engine.start();
+        assert!(wait_for(|| f.host.has_call("send_key:65:KeyDown"), 3000));
+        f.engine.pause();
+        assert!(wait_for(|| f.engine.is_paused(), 3000));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !f.host.has_call("send_key:65:KeyUp"),
+            "pause released the held key: {:?}",
+            send_keys(&f.host)
+        );
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        assert!(
+            f.host.has_call("send_key:65:KeyUp"),
+            "stop while paused left the key held: {:?}",
+            send_keys(&f.host)
+        );
+        assert!(!f.host.has_call("send_key:66:KeyDown"));
+    }
+
+    #[test]
+    fn double_down_single_up_and_stray_up_add_no_cleanup_releases() {
+        // A repeated KeyDown for one key is one held entry: the
+        // macro's single KeyUp releases it, and finish must not
+        // emit a second release for it. A KeyUp for a key that was
+        // never pressed is injected as authored, once, and likewise
+        // leaves nothing for the cleanup.
+        let up = |vk: i32| {
+            sc(KeyboardCommand {
+                key_code: vk,
+                key_event_type: KeyboardEventType::KeyUp,
+            })
+        };
+        let f = fixture(settings(), vec![kb(65), kb(65), up(65), up(66)]);
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(
+            send_keys(&f.host),
+            vec![
+                "send_key:65:KeyDown",
+                "send_key:65:KeyDown",
+                "send_key:65:KeyUp",
+                "send_key:66:KeyUp",
+                "send_key:162:KeyUp",
+                "send_key:161:KeyUp",
+                "send_key:164:KeyUp",
+            ]
+        );
+    }
+
+    #[test]
+    fn command_fault_between_down_and_up_keeps_held_state() {
+        // A command faulting while a key is held is reported and
+        // playback continues; the held state must survive it so
+        // the macro's later KeyUp is the release that lands, with
+        // no extra cleanup release at finish.
+        struct PanicCommand;
+        impl MacroCommand for PanicCommand {
+            fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
+                panic!("boom");
+            }
+            fn command_name(&self) -> &'static str {
+                "PANIC"
+            }
+            fn to_line(&self) -> String {
+                "PANIC".into()
+            }
+        }
+        let f = fixture(
+            settings(),
+            vec![
+                kb(65),
+                sc(PanicCommand),
+                sc(KeyboardCommand {
+                    key_code: 65,
+                    key_event_type: KeyboardEventType::KeyUp,
+                }),
+            ],
+        );
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(
+            send_keys(&f.host),
+            vec![
+                "send_key:65:KeyDown",
+                "send_key:65:KeyUp",
+                "send_key:162:KeyUp",
+                "send_key:161:KeyUp",
+                "send_key:164:KeyUp",
             ]
         );
     }
