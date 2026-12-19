@@ -63,9 +63,9 @@ pub const MAX_HOTKEYS: usize = 255;
 /// allows at most 4096 distinct chords, and real lists hold dozens —
 /// so a normal file loads unchanged; only a pathological one is
 /// truncated (first entries win, warning on stderr).
-pub const MAX_LAUNCHER_ENTRIES: usize = 4096;
+pub const MAX_LAUNCHER_ENTRIES: usize = openrecorder_engine::settings_store::MAX_LAUNCHER_ENTRIES;
 
-const LAUNCHER_FILE: &str = "launcher.json";
+const LAUNCHER_FILE: &str = openrecorder_engine::settings_store::LAUNCHER_FILE;
 
 /// `<config>/OpenMacroRecorder/launcher.json`.
 pub fn launcher_path() -> Option<PathBuf> {
@@ -458,18 +458,14 @@ impl LauncherStore {
         // round-trip through the lenient load; a clean file (the
         // normal case, including legitimate in-app deletions)
         // preserves nothing.
-        let lossy_on_disk = openrecorder_engine::read_store_text(path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .is_some_and(|v| store_value_is_lossy(&v));
-        if lossy_on_disk {
-            openrecorder_engine::preserve_store_backup(path);
-        } else {
-            openrecorder_engine::preserve_corrupt_store(
-                path,
-                openrecorder_engine::StoreShape::Object,
-            );
-        }
+        // The predicate lives in the engine, shared with the
+        // shared writer, so a direct write that never ran this
+        // preserve step is judged the same way.
+        openrecorder_engine::settings_store::preserve_store_before_save(
+            path,
+            openrecorder_engine::StoreShape::Object,
+            openrecorder_engine::settings_store::launcher_document_is_lossy,
+        );
         // Serialize a sanitized clone (caller untouched), mirroring
         // the settings save-side sanitize: an in-memory garbage
         // chord must not let the app itself mint `Key:999999` /
@@ -878,72 +874,6 @@ fn parse_entry_lenient(value: serde_json::Value) -> Option<HotkeyEntry> {
         }
     }
     Some(entry)
-}
-
-/// Whether a strict-parsed store document would lose content going
-/// through [`parse_store_lenient`] + save: unknown keys (top-level
-/// or per-entry), a non-array `Hotkeys`, non-object elements,
-/// entries past [`MAX_LAUNCHER_ENTRIES`], fields that fall back to
-/// their default instead of coercing, modifier bits the load
-/// masks away, and out-of-byte VKs the load drops to unbound.
-/// Value-preserving coercions (`"88"`, `88.0`,
-/// `Enabled: 0`) and relative-path absolutizing are NOT lossy — the
-/// loaded value is the stored value. Used by
-/// [`LauncherStore::save_to`] to `.bak`-preserve a lossy original
-/// before the save-on-close overwrites it.
-fn store_value_is_lossy(value: &serde_json::Value) -> bool {
-    let serde_json::Value::Object(map) = value else {
-        return false; // non-object: preserve_corrupt_store's case
-    };
-    for (key, value) in map {
-        match key.as_str() {
-            "Hotkeys" => {
-                let serde_json::Value::Array(arr) = value else {
-                    return true;
-                };
-                if arr.len() > MAX_LAUNCHER_ENTRIES {
-                    return true;
-                }
-                for element in arr {
-                    let serde_json::Value::Object(fields) = element else {
-                        return true;
-                    };
-                    for (field, field_value) in fields {
-                        let lossy = match field.as_str() {
-                            // A coercible-but-out-of-byte VK is dropped
-                            // to unbound on load — lossy like masked
-                            // modifier bits, so the original is
-                            // `.bak`-preserved before save heals it.
-                            "Key" => {
-                                coerce_i32(field_value).is_none_or(|vk| !(0..=255).contains(&vk))
-                            }
-                            "Modifier" => {
-                                coerce_i32(field_value).is_none_or(|mods| mods & !0xF != 0)
-                            }
-                            // Plain string (the historical form)
-                            // and this platform's tagged unit array
-                            // both round-trip; anything else (incl.
-                            // a foreign platform tag) loads as the
-                            // empty path, so preserve the original.
-                            "Path" => entry_path_from_json(field_value).is_none(),
-                            "Enabled" => coerce_bool(field_value).is_none(),
-                            _ => true,
-                        };
-                        if lossy {
-                            return true;
-                        }
-                    }
-                }
-            }
-            "StartLauncherMinimized" => {
-                if coerce_bool(value).is_none() {
-                    return true;
-                }
-            }
-            _ => return true,
-        }
-    }
-    false
 }
 
 /// `MainForm_Load`/`MainForm_Shown`: `Settings.StartMinimized &&
