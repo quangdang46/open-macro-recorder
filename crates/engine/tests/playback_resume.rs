@@ -5,6 +5,11 @@
 //!    `start()` must not stall or misread liveness during teardown.
 //! 2. `resume()` calls `block_input(true)` BEFORE clearing `is_paused`,
 //!    matching the specified `ResumePlayback` order.
+//! 3. A pause landing inside a DELAY freezes the delay's deadline: the
+//!    worker stays alive inside the command (it does NOT exit at the
+//!    would-be boundary) and the same worker continues on resume, with
+//!    only unpaused time counting toward the delay. The worker only
+//!    exits on pause at a command boundary reached while paused.
 //!
 //! Harness: `MockHost` records every host call in order (`calls()` /
 //! `call_names()` / `calls_named()`), so `block_input` ordering and the
@@ -13,7 +18,7 @@
 //! side gets its own `MockHost` (its log is not needed — engine state is
 //! observed through `PlaybackEvent`s and `PlaybackEngine` getters).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,7 +27,7 @@ use openrecorder_engine::host::PlaybackHost;
 use openrecorder_engine::playback::{PlaybackEngine, PlaybackEvent};
 use openrecorder_engine::primitives::KeyboardEventType;
 use openrecorder_engine::settings::Settings;
-use openrecorder_engine::{MockHost, SharedCommand};
+use openrecorder_engine::{CommandContext, MacroCommand, MockHost, SharedCommand};
 
 // ---------- helpers ----------
 
@@ -97,13 +102,54 @@ fn send_key_count(host: &MockHost, vk: i32, kind: &str) -> usize {
         .count()
 }
 
+/// A command that blocks inside `process()` until released, WITHOUT
+/// freezing on pause (unlike DELAY/WAIT): a pause landing while it runs
+/// is only observed at the next command boundary, where the worker
+/// exits — the deterministic way to reach the paused-worker-exited
+/// state now that DELAY's deadline freezes while paused.
+struct GateCommand {
+    entered: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+}
+
+impl MacroCommand for GateCommand {
+    fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
+        self.entered.store(true, Ordering::SeqCst);
+        // Bounded so a panicking test cannot wedge the worker forever.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.release.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "GATE"
+    }
+    fn to_line(&self) -> String {
+        "GATE".to_string()
+    }
+}
+
+fn gate() -> (SharedCommand, Arc<AtomicBool>, Arc<AtomicBool>) {
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    (
+        Arc::new(Mutex::new(GateCommand {
+            entered: entered.clone(),
+            release: release.clone(),
+        })),
+        entered,
+        release,
+    )
+}
+
 // ---------- tests ----------
 
-/// pause -> resume -> pause -> resume in rapid succession: the first
-/// resume lands while the specified behaviour worker is still alive inside a DELAY
-/// (must NOT spawn a second worker — the live worker observes
-/// `is_paused == false` at its next boundary), the second pause lets the
-/// worker exit and the second resume respawns exactly one worker. The
+/// pause -> resume -> pause -> resume in rapid succession, all inside
+/// the first DELAY: DELAY's deadline freezes while paused, so the
+/// worker stays alive inside the command across both pauses (it must
+/// NOT exit at the delay's would-be end, and resume must NOT spawn a
+/// second worker — the live worker continues once unpaused). The
 /// whole macro must still finish once, with every key injected exactly
 /// once (a double-spawn would double the `send_key` stream).
 #[test]
@@ -138,19 +184,31 @@ fn rapid_pause_resume_cycles_do_not_stall_or_double_play() {
     assert!(!f.engine.is_paused());
     assert!(f.engine.worker_alive());
 
-    // Cycle 2: pause again inside the same delay window; the worker exits
-    // at the next command boundary (~2s mark). Resume only after the
-    // worker is gone so the respawn path is exercised too.
+    // Cycle 2: pause again inside the same delay and hold the pause
+    // PAST the delay's would-be end (~2s mark; only ~160ms of unpaused
+    // time has counted so far). The deadline is frozen, so the worker
+    // must still be alive inside DELAY 0 and no key may have fired —
+    // if the delay kept counting behind the pause, the worker would
+    // have exited at the boundary (or fired key 65) by now.
     std::thread::sleep(Duration::from_millis(80));
     f.engine.pause();
     assert!(f.engine.is_paused());
-    assert!(wait_for(|| !f.engine.worker_alive(), 8000));
+    std::thread::sleep(Duration::from_millis(2400));
+    assert!(f.engine.is_paused());
+    assert!(
+        f.engine.worker_alive(),
+        "worker exited during a paused DELAY — deadline not frozen"
+    );
+    assert_eq!(send_key_count(&f.platform, 65, "KeyDown"), 0);
+    assert_eq!(finished_count(&f.events), 0);
     // Drive the hotkey entry point this time (pause_resume -> resume).
+    // The same live worker continues; no respawn.
     f.engine.pause_resume();
     assert!(!f.engine.is_paused());
 
     // No stall: playback runs to completion and emits Finished once.
-    // ~4s of delay remain after the respawn — generous CI slack.
+    // ~5.8s of delay remain (the frozen remainder of DELAY 0 plus the
+    // two later delays) — generous CI slack.
     assert!(
         wait_for(|| finished_count(&f.events) == 1, 20000),
         "playback did not finish after pause/resume cycles"
@@ -160,8 +218,7 @@ fn rapid_pause_resume_cycles_do_not_stall_or_double_play() {
     assert_eq!(finished_count(&f.events), 1);
 
     // Each key injected exactly once — a duplicate worker would replay
-    // the already-run prefix (DELAY 0 was consumed before cycle 2's pause,
-    // so curr resumes at command 1).
+    // commands or double-inject.
     for vk in [65, 66, 67] {
         assert_eq!(
             send_key_count(&f.platform, vk, "KeyDown"),
@@ -245,12 +302,12 @@ fn resume_reblocks_input_before_unpausing() {
     );
 }
 
-/// `stop()` landing while a paused worker is still alive (inside its
-/// in-flight DELAY — the pause flag is only checked at command
-/// boundaries) must still finish cleanly: the worker observes `is_stopped`
-/// via the playback proxy, runs `finish()` itself, and `Finished` fires
-/// exactly once (stop() did not inline-finish because the worker was
-/// alive and `worker_done` was still false).
+/// `stop()` landing while a paused worker is still alive (frozen
+/// inside its in-flight DELAY) must still finish cleanly: stop breaks
+/// the freeze, the worker observes `is_stopped`, runs `finish()`
+/// itself, and `Finished` fires exactly once (stop() did not
+/// inline-finish because the worker was alive and `worker_done` was
+/// still false).
 #[test]
 fn stop_during_pause_teardown_window_finishes_once() {
     let s = Settings {
@@ -263,8 +320,8 @@ fn stop_during_pause_teardown_window_finishes_once() {
 
     f.engine.pause();
     assert!(f.engine.is_paused());
-    // Worker is still sleeping in DELAY 0 — this is the pause-teardown
-    // window: is_paused is set but the worker hasn't reached a boundary.
+    // Worker is frozen inside DELAY 0: is_paused is set and the worker
+    // stays alive until stop breaks the freeze.
     f.engine.stop();
     assert!(f.engine.is_stopped());
 
@@ -292,13 +349,16 @@ fn stop_after_paused_worker_exited_finishes_once() {
         block_input_on_playback: true,
         ..Default::default()
     };
-    let f = fixture(s, vec![delay(2000), key(65)]);
+    let (gate_cmd, entered, release) = gate();
+    let f = fixture(s, vec![gate_cmd, key(65)]);
     f.engine.start();
-    std::thread::sleep(Duration::from_millis(50));
+    assert!(wait_for(|| entered.load(Ordering::SeqCst), 5000));
 
     f.engine.pause();
-    // Wait for the worker to observe the pause and exit (the in-flight
-    // DELAY completes first — pause_execution only checks is_stopped).
+    assert!(f.engine.is_paused());
+    // Let the in-flight command return: the worker reaches the next
+    // boundary still paused and exits there.
+    release.store(true, Ordering::SeqCst);
     assert!(wait_for(|| !f.engine.worker_alive(), 8000));
     assert!(f.engine.is_paused());
 
@@ -419,4 +479,55 @@ fn worker_panic_sets_worker_done_and_finish_still_runs() {
     );
     assert!(wait_for(|| !engine.worker_alive(), 5000));
     assert_eq!(send_key_count(&platform, 65, "KeyDown"), 1);
+}
+
+/// Companion to the frozen-DELAY case: when the paused worker HAS
+/// exited at a command boundary, `resume()` must respawn exactly one
+/// successor worker that continues at the next command — the key after
+/// the gate fires exactly once and `Finished` fires exactly once.
+#[test]
+fn resume_respawns_after_paused_worker_exited_at_boundary() {
+    let s = Settings {
+        block_input_on_playback: true,
+        ..Default::default()
+    };
+    let (gate_cmd, entered, release) = gate();
+    let f = fixture(s, vec![gate_cmd, key(65), key(66)]);
+    f.engine.start();
+    assert!(wait_for(|| entered.load(Ordering::SeqCst), 5000));
+
+    f.engine.pause();
+    assert!(f.engine.is_paused());
+    release.store(true, Ordering::SeqCst);
+    // Worker exits at the boundary after the gate; nothing after it ran.
+    assert!(wait_for(|| !f.engine.worker_alive(), 8000));
+    assert!(f.engine.is_paused());
+    assert_eq!(send_key_count(&f.platform, 65, "KeyDown"), 0);
+    assert_eq!(finished_count(&f.events), 0);
+
+    f.engine.resume();
+    assert!(!f.engine.is_paused());
+    assert!(
+        wait_for(|| finished_count(&f.events) == 1, 8000),
+        "resume after paused worker exit did not respawn/finish"
+    );
+    assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+    assert_eq!(finished_count(&f.events), 1);
+    for vk in [65, 66] {
+        assert_eq!(
+            send_key_count(&f.platform, vk, "KeyDown"),
+            1,
+            "vk {vk} KeyDown count"
+        );
+    }
+    // Input-block lifecycle: start(T), pause(F), resume(T), finish(F).
+    assert_eq!(
+        block_input_args(&f.platform),
+        vec![
+            "(block=true)".to_string(),
+            "(block=false)".to_string(),
+            "(block=true)".to_string(),
+            "(block=false)".to_string(),
+        ]
+    );
 }
