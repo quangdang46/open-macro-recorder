@@ -162,7 +162,11 @@ pub enum StoreShape {
 /// over [`MAX_STORE_BYTES`]) is renamed aside to `.bak` instead of
 /// copied — the load already fell back to defaults, and the save
 /// that follows would otherwise replace bytes nobody ever read,
-/// with no backup and no warning. Best-effort: a failed backup
+/// with no backup and no warning. A loadable document that still
+/// contains a shadowed duplicate object key (at any depth) is
+/// preserved too: parsing keeps only the last value, so no
+/// parsed-document lossy check can see the shadowed spelling the
+/// save is about to destroy. Best-effort: a failed backup
 /// never blocks the save the user asked for.
 pub fn preserve_corrupt_store(path: &Path, shape: StoreShape) {
     let bytes = match read_store_bytes(path) {
@@ -182,9 +186,185 @@ pub fn preserve_corrupt_store(path: &Path, shape: StoreShape) {
             | (Ok(serde_json::Value::Array(_)), StoreShape::Array)
     );
     if loadable {
+        if store_text_has_duplicate_keys(&text) {
+            preserve_store_backup_bytes(
+                path,
+                &bytes,
+                "contains duplicate keys that could not all be loaded",
+            );
+        }
         return;
     }
     preserve_store_backup_bytes(path, &bytes, "is corrupt and could not be loaded");
+}
+
+/// Whether a STRICT-parsed store document contains a duplicate
+/// object key at any depth. `serde_json::Value` keeps only the
+/// last value for a repeated key, so every check that works on
+/// the parsed document is blind to the shadowed spelling — yet
+/// the next save re-serializes the parsed form and destroys it.
+/// A token scan of the raw text is the only place the duplicate
+/// is still visible; keys compare after escape decoding, so
+/// `"Email"` and `"Em\u0061il"` collide like they do in the
+/// parser. The caller guarantees the text strict-parsed, so the
+/// scan may assume well-formed JSON and bail out (not lossy) on
+/// anything unexpected — that input is the corrupt guard's case.
+fn store_text_has_duplicate_keys(text: &str) -> bool {
+    struct Scan<'a> {
+        text: &'a str,
+        pos: usize,
+    }
+    impl Scan<'_> {
+        fn peek(&self) -> Option<u8> {
+            self.text.as_bytes().get(self.pos).copied()
+        }
+        fn skip_ws(&mut self) {
+            while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+                self.pos += 1;
+            }
+        }
+        /// Scan one value; `Ok(true)` once a duplicate key is
+        /// found (the rest need not be scanned), `Err` on input
+        /// that is not the well-formed JSON the caller promised.
+        fn value(&mut self, depth: usize) -> Result<bool, ()> {
+            if depth > MAX_SALVAGE_DEPTH {
+                return Err(());
+            }
+            self.skip_ws();
+            match self.peek().ok_or(())? {
+                b'{' => {
+                    self.pos += 1;
+                    let mut seen = std::collections::HashSet::new();
+                    self.skip_ws();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        return Ok(false);
+                    }
+                    loop {
+                        self.skip_ws();
+                        let key = self.string()?;
+                        if !seen.insert(key) {
+                            return Ok(true);
+                        }
+                        self.skip_ws();
+                        if self.peek() != Some(b':') {
+                            return Err(());
+                        }
+                        self.pos += 1;
+                        if self.value(depth + 1)? {
+                            return Ok(true);
+                        }
+                        self.skip_ws();
+                        match self.peek().ok_or(())? {
+                            b',' => self.pos += 1,
+                            b'}' => {
+                                self.pos += 1;
+                                return Ok(false);
+                            }
+                            _ => return Err(()),
+                        }
+                    }
+                }
+                b'[' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Ok(false);
+                    }
+                    loop {
+                        if self.value(depth + 1)? {
+                            return Ok(true);
+                        }
+                        self.skip_ws();
+                        match self.peek().ok_or(())? {
+                            b',' => self.pos += 1,
+                            b']' => {
+                                self.pos += 1;
+                                return Ok(false);
+                            }
+                            _ => return Err(()),
+                        }
+                    }
+                }
+                b'"' => {
+                    self.string()?;
+                    Ok(false)
+                }
+                // Number / `true` / `false` / `null`: runs to the
+                // next structural delimiter.
+                _ => {
+                    let start = self.pos;
+                    while matches!(self.peek(), Some(b) if !matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'))
+                    {
+                        self.pos += 1;
+                    }
+                    if self.pos == start {
+                        return Err(());
+                    }
+                    Ok(false)
+                }
+            }
+        }
+        /// Scan one string, returning it escape-decoded so key
+        /// comparison matches the parser's.
+        fn string(&mut self) -> Result<String, ()> {
+            if self.peek() != Some(b'"') {
+                return Err(());
+            }
+            self.pos += 1;
+            let mut out = String::new();
+            loop {
+                let ch = self.text[self.pos..].chars().next().ok_or(())?;
+                self.pos += ch.len_utf8();
+                match ch {
+                    '"' => return Ok(out),
+                    '\\' => {
+                        let esc = self.text[self.pos..].chars().next().ok_or(())?;
+                        self.pos += esc.len_utf8();
+                        match esc {
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            '/' => out.push('/'),
+                            'b' => out.push('\u{8}'),
+                            'f' => out.push('\u{c}'),
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            'u' => {
+                                let unit = self.hex4()?;
+                                if (0xD800..0xDC00).contains(&unit) {
+                                    // High surrogate: a strict parse
+                                    // guarantees the `\uDC00`-`\uDFFF`
+                                    // partner follows.
+                                    if !self.text[self.pos..].starts_with("\\u") {
+                                        return Err(());
+                                    }
+                                    self.pos += 2;
+                                    let low = self.hex4()?;
+                                    let c = 0x10000
+                                        + ((unit - 0xD800) << 10)
+                                        + low.checked_sub(0xDC00).ok_or(())?;
+                                    out.push(char::from_u32(c).ok_or(())?);
+                                } else {
+                                    out.push(char::from_u32(unit).ok_or(())?);
+                                }
+                            }
+                            _ => return Err(()),
+                        }
+                    }
+                    _ => out.push(ch),
+                }
+            }
+        }
+        fn hex4(&mut self) -> Result<u32, ()> {
+            let digits = self.text.get(self.pos..self.pos + 4).ok_or(())?;
+            let value = u32::from_str_radix(digits, 16).map_err(|_| ())?;
+            self.pos += 4;
+            Ok(value)
+        }
+    }
+    Scan { text, pos: 0 }.value(0).unwrap_or(false)
 }
 
 /// Preserve a store file's exact bytes as `<file>.bak` before a save
@@ -211,14 +391,16 @@ pub fn preserve_store_backup(path: &Path) {
     preserve_store_backup_bytes(path, &bytes, "contains entries that could not be loaded");
 }
 
-/// Preserve-before-save for the stores in this module: a
+/// Preserve-before-save for this module's stores and sibling
+/// stores in other crates (ui `launcher_settings.json`): a
 /// valid-shaped but LOSSY document (entries load drops/clamps —
 /// see the `*_document_is_lossy` checks) is `.bak`-preserved like
 /// the launcher store's, anything else goes through the corrupt
-/// guard. An unreadable/over-cap/non-regular file reads as
+/// guard (which also catches shadowed duplicate keys). An
+/// unreadable/over-cap/non-regular file reads as
 /// not-lossy here and lands in the corrupt guard, which renames
 /// it aside or leaves the node for the save to refuse.
-fn preserve_store_before_save(path: &Path, shape: StoreShape, is_lossy: fn(&str) -> bool) {
+pub fn preserve_store_before_save(path: &Path, shape: StoreShape, is_lossy: fn(&str) -> bool) {
     let lossy_on_disk = read_store_text(path)
         .ok()
         .is_some_and(|text| is_lossy(&text));
@@ -4826,6 +5008,71 @@ mod tests {
             fs::read(path.with_file_name("data.json.bak")).unwrap(),
             original
         );
+    }
+
+    #[test]
+    fn duplicate_key_store_preserved_as_bak_on_save() {
+        // A shadowed duplicate key is invisible after parsing
+        // (last value wins), so the lossy checks — which compare
+        // the parsed document — cannot see that the first spelling
+        // would be destroyed by the save. Even when the winning
+        // value is perfectly valid, the original must be
+        // `.bak`-preserved.
+        let path = temp_file("dup-settings-bak");
+        let original = br#"{"PlaybackSpeed":3,"PlaybackSpeed":9}"#;
+        fs::write(&path, original).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 9);
+        save_settings_to(&path, &loaded).unwrap();
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            original
+        );
+
+        // An escaped spelling of the same key is still a duplicate.
+        let path = temp_file("dup-license-bak");
+        let original = br#"{"Email":"a@b.c","Em\u0061il":"x@y.z","Code":"XYZ"}"#;
+        fs::write(&path, original).unwrap();
+        let record = load_license_from(&path);
+        assert_eq!(record.email, "x@y.z");
+        save_license_to(&path, &record).unwrap();
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            original
+        );
+
+        // Duplicates nested inside a foreign key collapse the same
+        // way when the merge re-serializes the document.
+        let path = temp_file("dup-nested-bak");
+        let original = br#"{"ForeignKey":{"x":1,"x":2}}"#;
+        fs::write(&path, original).unwrap();
+        save_settings_to(&path, &load_settings_from(&path)).unwrap();
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            original
+        );
+
+        // Array stores (scheduler list): a duplicate key inside an
+        // element is preserved through the shared corrupt guard.
+        let path = temp_file("dup-array-bak");
+        let original = br#"[{"File":"a.mcr","File":"b.mcr"}]"#;
+        fs::write(&path, original).unwrap();
+        preserve_corrupt_store(&path, StoreShape::Array);
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            original
+        );
+
+        // Same key in sibling objects, and key-like text inside a
+        // string value, are not duplicates: no `.bak` litter.
+        let path = temp_file("dup-siblings-no-bak");
+        fs::write(
+            &path,
+            br#"{"A":{"x":1},"B":{"x":2},"Email":"\"},{\"Email\":1"}"#,
+        )
+        .unwrap();
+        preserve_corrupt_store(&path, StoreShape::Object);
+        assert!(!path.with_file_name("data.json.bak").exists());
     }
 
     #[test]

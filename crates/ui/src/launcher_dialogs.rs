@@ -1604,11 +1604,30 @@ pub fn save_launcher_settings(store: &LauncherSettingsStore) -> io::Result<()> {
     }
 }
 
+/// Whether a STRICT-parsed launcher-settings document would lose
+/// content on save: [`save_launcher_settings_to`] writes only
+/// `AutoStart`, so a wrong-typed `AutoStart` (dropped to the
+/// `false` default by the lenient load — including a numeric
+/// `0`/`1` spelling) or any foreign/future key would be destroyed
+/// silently. A non-object document is the corrupt guard's case,
+/// and a shadowed duplicate key is caught there too.
+fn launcher_settings_document_is_lossy(text: &str) -> bool {
+    let Ok(serde_json::Value::Object(raw)) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    raw.iter()
+        .any(|(key, value)| key != "AutoStart" || !value.is_boolean())
+}
+
 pub fn save_launcher_settings_to(path: &Path, store: &LauncherSettingsStore) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    settings_store::preserve_corrupt_store(path, settings_store::StoreShape::Object);
+    settings_store::preserve_store_before_save(
+        path,
+        settings_store::StoreShape::Object,
+        launcher_settings_document_is_lossy,
+    );
     let json = serde_json::to_string_pretty(store)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     settings_store::write_json_atomic(path, &json)
@@ -2865,6 +2884,39 @@ mod tests {
             load_launcher_settings_from(&path),
             LauncherSettingsStore::default()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_settings_lossy_preserved_as_bak_on_save() {
+        // A valid-shaped but lossy document (wrong-typed or unknown
+        // keys load as dropped/defaulted) must be `.bak`-preserved
+        // before the first save rewrites it, like the other stores;
+        // the corrupt guard alone saw a valid object and let the
+        // original spelling be destroyed silently.
+        let dir = temp_dir("lossy-bak");
+        let path = dir.join("launcher_settings.json");
+        let bak = dir.join("launcher_settings.json.bak");
+        for original in [
+            r#"{"AutoStart":"yes-please"}"#,
+            r#"{"AutoStart":1}"#,
+            r#"{"AutoStart":true,"FutureKey":1}"#,
+            // Shadowed duplicate: the winning value is valid, the
+            // shadowed one would still be lost on save.
+            r#"{"AutoStart":false,"AutoStart":true}"#,
+        ] {
+            let _ = fs::remove_file(&bak);
+            fs::write(&path, original).unwrap();
+            save_launcher_settings_to(&path, &LauncherSettingsStore { auto_start: true }).unwrap();
+            assert_eq!(fs::read_to_string(&bak).unwrap(), original, "{original}");
+            assert!(load_launcher_settings_from(&path).auto_start);
+        }
+
+        // A clean document preserves nothing.
+        let _ = fs::remove_file(&bak);
+        fs::write(&path, r#"{"AutoStart":true}"#).unwrap();
+        save_launcher_settings_to(&path, &load_launcher_settings_from(&path)).unwrap();
+        assert!(!bak.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
