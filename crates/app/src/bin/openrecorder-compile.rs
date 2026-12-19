@@ -464,6 +464,12 @@ fn run() -> Result<()> {
     if output.is_dir() {
         bail!("output path is a directory: {}", output.display());
     }
+    // `-o` naming this compiler binary (or a shipped sibling: GUI,
+    // launcher, runner) must never be rename-replaced by the
+    // compiled macro — reject before the overwrite prompt below
+    // asks to confirm it, and `--force` does not override it
+    // (`compile_commands` guards this too for API/UI callers).
+    app::ensure_compile_output_not_app_binary(&output)?;
 
     // `MainForm.CompileToEXE` shows the trial reminder BEFORE touching
     // the runner template (the specification precedes
