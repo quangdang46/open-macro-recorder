@@ -7,7 +7,7 @@
 use regex::Regex;
 
 use crate::command::{fold_case_simple, like};
-use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes};
+use crate::primitives::{canonical_hotkey_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes};
 
 // ---- Win32 constant values (kept as plain ints so this file needs no
 // `windows` crate on non-Windows targets) ----
@@ -461,7 +461,13 @@ pub fn pending_unregister_matches(
 ) -> bool {
     match op {
         HotkeyUnregister::All => true,
-        HotkeyUnregister::Chord(v, m) => v == target_vk && m.canonical() == target_mods.canonical(),
+        // Effective-chord match: a pending unregister spelled with
+        // an alias VK still clears the way for registering the
+        // same physical chord under the other spelling.
+        HotkeyUnregister::Chord(v, m) => {
+            canonical_hotkey_vk(v) == canonical_hotkey_vk(target_vk)
+                && m.canonical() == target_mods.canonical()
+        }
         HotkeyUnregister::NotUnregister => false,
     }
 }
@@ -1416,6 +1422,19 @@ mod tests {
         assert!(pending_unregister_matches(
             HotkeyUnregister::Chord(vk, HotkeyModifiers(mods.0 | 0x4000)),
             vk,
+            mods
+        ));
+        // Alias VK spellings are one effective chord: a pending
+        // unregister for generic Menu clears the way for the
+        // left-Menu spelling (and vice versa).
+        assert!(pending_unregister_matches(
+            HotkeyUnregister::Chord(0x12, mods),
+            0xA4,
+            mods
+        ));
+        assert!(pending_unregister_matches(
+            HotkeyUnregister::Chord(0xA4, mods),
+            0x12,
             mods
         ));
         // Register/CancelRegister/Shutdown stay queued.

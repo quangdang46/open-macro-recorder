@@ -4232,10 +4232,14 @@ fn hotkey_loop(rx: std::sync::mpsc::Receiver<HotkeyOp>, ready_tx: std::sync::mps
                     }
                 }
                 Ok(HotkeyOp::Unregister { vk, mods }) => {
-                    if let Some(pos) = entries
-                        .iter()
-                        .position(|e| e.vk == vk && e.mods == mods.canonical())
-                    {
+                    // Effective-chord match, mirroring the register
+                    // duplicate check: an alias spelling of the
+                    // armed chord unregisters it instead of leaving
+                    // the grab squatting the chord.
+                    if let Some(pos) = entries.iter().position(|e| {
+                        canonical_hotkey_vk(e.vk) == canonical_hotkey_vk(vk)
+                            && e.mods == mods.canonical()
+                    }) {
                         let e = entries.remove(pos);
                         ungrab_hotkey(&conn, root, &e);
                     }

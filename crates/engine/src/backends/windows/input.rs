@@ -357,7 +357,15 @@ fn drain_entries(
             .entries
             .iter()
             .filter(|(_, e)| {
-                e.owner == owner && vk_mods.map_or(true, |(v, m)| e.vk == v && e.mods == m)
+                // Effective-chord match, mirroring the register
+                // duplicate check: an alias spelling of the armed
+                // chord unregisters it instead of leaving the entry
+                // squatting the chord.
+                e.owner == owner
+                    && vk_mods.map_or(true, |(v, m)| {
+                        canonical_hotkey_vk(e.vk) == canonical_hotkey_vk(v)
+                            && e.mods.canonical() == m.canonical()
+                    })
             })
             .map(|(id, _)| *id)
             .collect();

@@ -1559,26 +1559,15 @@ impl Shared {
         // one warning per conflicting chord naming the winner.
         let chord_conflict = hotkey_chords_collide(abort_vk, abort_mods, pause_vk, pause_mods);
         let mut pause_dropped = false;
-        if chord_conflict {
-            if pause_pending.is_none() {
-                let tracked = self.playback_lock_chord(&self.playback_pause_chord).take();
-                if let Some((vk, mods)) = tracked {
-                    self.host.unregister_hotkey(vk, mods);
-                    pause_dropped = true;
-                }
+        if chord_conflict && pause_pending.is_none() {
+            let tracked = self.playback_lock_chord(&self.playback_pause_chord).take();
+            if let Some((vk, mods)) = tracked {
+                self.host.unregister_hotkey(vk, mods);
+                pause_dropped = true;
             }
-            let (eff_vk, eff_mods) = effective_hotkey_chord(abort_vk, abort_mods);
-            self.host.queue_backend_warning(
-                &format!("playback-hotkey-chord-conflict:{eff_vk}:{}", eff_mods.0),
-                format!(
-                    "Abort playback and Play/Pause are assigned the same \
-                     hotkey ({}), so only Abort playback is armed — pressing \
-                     it stops playback and the Play/Pause hotkey will not \
-                     respond. Assign different hotkeys in Settings.",
-                    hotkey_string(abort_vk, abort_mods)
-                ),
-            );
         }
+        let abort_attempted = abort_pending.is_some();
+        let pause_attempted = !chord_conflict && pause_pending.is_some();
         let abort_registered = abort_pending.is_some_and(|(vk, mods)| {
             let weak = weak.clone();
             self.register_prepared_playback_chord(&self.playback_abort_chord, vk, mods, {
@@ -1602,6 +1591,72 @@ impl Shared {
                     }),
                 )
             });
+        // Report what actually armed, once per chord through the
+        // host warning gate. The conflict warning used to be queued
+        // before the abort registration was attempted, so when that
+        // grab also failed (another app holds the chord, missing
+        // permission) it claimed "only Abort playback is armed"
+        // while BOTH actions were dead. A plain registration
+        // failure outside a conflict was silent for the same
+        // reason — the user pressed a dead chord mid-playback with
+        // no diagnostic. `abort_attempted && !abort_registered`
+        // is exactly the failed-grab case; an already-tracked
+        // chord was not attempted and stays armed.
+        if chord_conflict {
+            let (eff_vk, eff_mods) = effective_hotkey_chord(abort_vk, abort_mods);
+            let msg = if abort_attempted && !abort_registered {
+                format!(
+                    "Abort playback and Play/Pause are assigned the same \
+                     hotkey ({}), so the Play/Pause hotkey was not armed — \
+                     and the Abort playback hotkey could not be registered \
+                     either (another app may already use that chord), so \
+                     neither hotkey will respond. Use the playback strip \
+                     stop button, and assign different hotkeys in Settings.",
+                    hotkey_string(abort_vk, abort_mods)
+                )
+            } else {
+                format!(
+                    "Abort playback and Play/Pause are assigned the same \
+                     hotkey ({}), so only Abort playback is armed — pressing \
+                     it stops playback and the Play/Pause hotkey will not \
+                     respond. Assign different hotkeys in Settings.",
+                    hotkey_string(abort_vk, abort_mods)
+                )
+            };
+            self.host.queue_backend_warning(
+                &format!("playback-hotkey-chord-conflict:{eff_vk}:{}", eff_mods.0),
+                msg,
+            );
+        } else {
+            if abort_attempted && !abort_registered {
+                let (eff_vk, eff_mods) = effective_hotkey_chord(abort_vk, abort_mods);
+                self.host.queue_backend_warning(
+                    &format!("playback-abort-hotkey-unavailable:{eff_vk}:{}", eff_mods.0),
+                    format!(
+                        "The Abort playback hotkey ({}) could not be \
+                         registered (another app may already use that \
+                         chord), so it will not stop playback. Use the \
+                         playback strip stop button, or assign a different \
+                         hotkey in Settings.",
+                        hotkey_string(abort_vk, abort_mods)
+                    ),
+                );
+            }
+            if pause_attempted && !pause_registered {
+                let (eff_vk, eff_mods) = effective_hotkey_chord(pause_vk, pause_mods);
+                self.host.queue_backend_warning(
+                    &format!("playback-pause-hotkey-unavailable:{eff_vk}:{}", eff_mods.0),
+                    format!(
+                        "The Play/Pause hotkey ({}) could not be \
+                         registered (another app may already use that \
+                         chord), so it will not pause or resume playback. \
+                         Use the playback strip buttons, or assign a \
+                         different hotkey in Settings.",
+                        hotkey_string(pause_vk, pause_mods)
+                    ),
+                );
+            }
+        }
         abort_registered || pause_registered || pause_dropped
     }
 
@@ -3843,6 +3898,76 @@ mod tests {
             .collect();
         assert_eq!(armed, vec![0x2A], "abort spelling only");
         assert_eq!(f.host.take_backend_warnings().len(), 1);
+    }
+
+    #[test]
+    fn playback_hotkey_registration_failure_warns_once_per_chord() {
+        // A failed grab (another app holds the chord) used to be
+        // silent outside WAIT FOR USER: the chord was simply dead
+        // for the run. Each failed chord now warns once; repeats
+        // re-attempt (so a freed chord recovers) without re-warning.
+        let f = fixture(settings(), vec![kb(65)]);
+        f.host.hotkey_ok.store(false, Ordering::SeqCst);
+        f.engine.register_playback_hotkeys();
+        f.engine.register_playback_hotkeys();
+        let warnings = f.host.take_backend_warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("Abort playback hotkey")
+                    && w.contains("could not be registered")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("Play/Pause hotkey") && w.contains("could not be registered")),
+            "{warnings:?}"
+        );
+        // The chord frees up: the next re-arm registers both.
+        f.host.hotkey_ok.store(true, Ordering::SeqCst);
+        f.engine.register_playback_hotkeys();
+        assert_eq!(f.host.hotkeys.lock().unwrap().len(), 2);
+        assert!(f.host.take_backend_warnings().is_empty());
+    }
+
+    #[test]
+    fn playback_hotkey_conflict_with_failed_abort_grab_warns_both_dead() {
+        // Conflict + the winning abort grab itself fails: the
+        // warning must not claim "only Abort playback is armed"
+        // when neither action has a live chord.
+        let mut s = settings();
+        s.abort_play_key = 0x10; // generic Shift
+        s.abort_play_key_mod = HotkeyModifiers::CONTROL;
+        s.pause_play_key = 0xA0; // left Shift, same effective chord
+        s.pause_play_key_mod = HotkeyModifiers::CONTROL;
+        let f = fixture(s, vec![kb(65)]);
+        f.host.hotkey_ok.store(false, Ordering::SeqCst);
+        f.engine.register_playback_hotkeys();
+        f.engine.register_playback_hotkeys();
+        assert!(f.host.hotkeys.lock().unwrap().is_empty());
+        let warnings = f.host.take_backend_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("neither hotkey will respond"),
+            "{warnings:?}"
+        );
+        assert!(
+            !warnings[0].contains("only Abort playback is armed"),
+            "{warnings:?}"
+        );
+        // Once the grab succeeds, abort arms and the (different)
+        // conflict warning states the new reality once.
+        f.host.hotkey_ok.store(true, Ordering::SeqCst);
+        f.engine.register_playback_hotkeys();
+        assert_eq!(f.host.hotkeys.lock().unwrap().len(), 1);
+        let warnings = f.host.take_backend_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("only Abort playback is armed"),
+            "{warnings:?}"
+        );
     }
 
     #[test]

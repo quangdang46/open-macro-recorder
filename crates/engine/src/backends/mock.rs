@@ -477,18 +477,28 @@ impl PlatformHost for MockHost {
         // A chord mid-dispatch has no table entry; flag it so
         // `press_hotkey_inner` does not re-arm it afterwards — Win32
         // `UnregisterHotKey` succeeds and the hotkey stays gone.
-        if self.hotkeys_in_flight.lock().unwrap().contains(&chord) {
-            self.hotkeys_cancelled.lock().unwrap().insert(chord);
-            return;
-        }
-        // Stored entries carry canonical mods; compare against the
-        // canonical form so unregistering via the stray-bits
-        // spelling that registered the chord removes it, like the
-        // real backends.
-        self.hotkeys
+        // Match on the effective chord (alias VK spellings are one
+        // physical chord, like the register duplicate check), and
+        // flag the in-flight entry's own spelling so the dispatch
+        // tail recognises the cancellation.
+        let in_flight = self
+            .hotkeys_in_flight
             .lock()
             .unwrap()
-            .retain(|(k, m, _)| !(*k == vk && *m == chord.1));
+            .iter()
+            .find(|(k, m)| canonical_hotkey_vk(*k) == canonical_hotkey_vk(vk) && *m == chord.1)
+            .copied();
+        if let Some(in_flight) = in_flight {
+            self.hotkeys_cancelled.lock().unwrap().insert(in_flight);
+            return;
+        }
+        // Stored entries carry canonical mods; compare the
+        // effective chord so unregistering via a stray-bits or
+        // alias-VK spelling removes the registration, like the
+        // real backends.
+        self.hotkeys.lock().unwrap().retain(|(k, m, _)| {
+            !(canonical_hotkey_vk(*k) == canonical_hotkey_vk(vk) && *m == chord.1)
+        });
     }
 
     fn unregister_hotkeys(&self) {
@@ -1078,6 +1088,11 @@ mod tests {
         // Unregistering via a stray-bits spelling removes the chord
         // it registered (promote-duplicate relies on this).
         host.unregister_hotkey(0x10, HotkeyModifiers(0x4000 | 2));
+        assert!(host.try_register_hotkey(0xA0, HotkeyModifiers::CONTROL, Box::new(|| {}),));
+        // Unregistering via the OTHER alias spelling removes the
+        // registration too — dedup is effective-chord based, so
+        // removal must be, or the entry squats the chord.
+        host.unregister_hotkey(0x10, HotkeyModifiers::CONTROL);
         assert!(host.try_register_hotkey(0xA0, HotkeyModifiers::CONTROL, Box::new(|| {}),));
         assert!(host.try_register_hotkey(0x51, HotkeyModifiers::CONTROL, Box::new(|| {}),));
     }
