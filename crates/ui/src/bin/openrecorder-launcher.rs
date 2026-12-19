@@ -3015,8 +3015,9 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
                         }
                         Err(LauncherSettingsCommitError::Persist(e)) => {
                             // U6: never close as if saved — tell the
-                            // user (the error names any partial
-                            // commit) and keep the dialog open so
+                            // user (earlier steps rolled back, or
+                            // the error names what could not be)
+                            // and keep the dialog open so
                             // OK can be retried after fixing the
                             // cause (read-only config, full disk...).
                             openrecorder_engine::err_line!(

@@ -488,7 +488,8 @@ pub enum LauncherSettingsCommitError {
     /// Abort chord duplicates Play/Pause — verbatim MessageBox text.
     /// Nothing was persisted or applied.
     Conflict(&'static str),
-    /// Persisting failed (the message names any partial commit).
+    /// Persisting failed; earlier steps were rolled back unless
+    /// the message names what could not be.
     Persist(io::Error),
 }
 
@@ -511,6 +512,58 @@ pub enum LauncherSettingsCommitError {
 /// registry values only in `SaveHotkeysToRegistry` on `FormClosing`,
 /// so the HKCU hotkey export is deferred to the close path — the JSON
 /// store and `StartLauncherMinimized` still persist immediately.
+/// One persist step of [`commit_settings`]: name, apply, and the
+/// rollback that restores the pre-commit value if a later step
+/// fails.
+type CommitStep = (
+    &'static str,
+    Box<dyn FnMut() -> io::Result<()>>,
+    Box<dyn FnMut() -> io::Result<()>>,
+);
+
+/// Run commit steps in order; on failure roll the already-applied
+/// steps back newest-first (best effort). A failed OK therefore
+/// leaves no partial commit behind — the dialog's "Cancel to
+/// discard" is true, disk matches the live runtime, and reopening
+/// shows the old values — unless a rollback itself fails, in
+/// which case the error names what is still saved. Every step is
+/// idempotent, so pressing OK again after fixing the cause is
+/// always safe.
+fn run_commit_steps(steps: Vec<CommitStep>) -> io::Result<()> {
+    let mut done: Vec<CommitStep> = Vec::new();
+    for (name, mut apply, rollback) in steps {
+        match apply() {
+            Ok(()) => done.push((name, apply, rollback)),
+            Err(e) => {
+                let had_done = !done.is_empty();
+                let mut unrolled: Vec<String> = Vec::new();
+                for (done_name, _, mut rollback) in done.into_iter().rev() {
+                    if let Err(re) = rollback() {
+                        unrolled.push(format!("{done_name}: {re}"));
+                    }
+                }
+                let detail = if unrolled.is_empty() {
+                    if had_done {
+                        " (earlier changes were rolled back)".to_string()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    format!(
+                        " (already saved and could not be rolled back: {})",
+                        unrolled.join(", ")
+                    )
+                };
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("{name} failed: {e}{detail}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn commit_settings(
     runtime: &LauncherRuntime,
     draft: &LauncherSettingsDraft,
@@ -519,57 +572,65 @@ pub fn commit_settings(
     // registration LAST. Previously `apply_auto_start` ran first and
     // its failure was only logged, so a save error midway left the OS
     // registration flipped while the dialog closed as if saved.
-    // Every step is idempotent, so the caller can keep the dialog
-    // open on error and let the user fix the cause and press OK
-    // again; the error names what already persisted (partial commit
-    // is reported, never silent).
-    let mut done: Vec<&str> = Vec::new();
-    let mut step = |name: &'static str, r: io::Result<()>| -> io::Result<()> {
-        match r {
-            Ok(()) => {
-                done.push(name);
-                Ok(())
-            }
-            Err(e) => Err(io::Error::new(
-                e.kind(),
-                if done.is_empty() {
-                    format!("{name} failed: {e}")
-                } else {
-                    format!("{name} failed: {e} (already saved: {})", done.join(", "))
-                },
-            )),
-        }
-    };
-    let mut settings = settings_store::load_settings();
+    // Each store step snapshots its pre-commit value and rolls back
+    // if a later step (above all the autostart registration) fails,
+    // so a failed OK commits nothing instead of half the dialog:
+    // without the rollback, Cancel after the error still kept the
+    // new abort chord/hide-play-wnd on disk (live engine on the old
+    // values until restart) and the new StartMinimized in
+    // launcher.json while the runtime — and the reopened dialog,
+    // which seeds from it — showed the old one, until save-on-exit
+    // silently reverted the file.
+    let old_settings = settings_store::load_settings();
     // Validate BEFORE the first write: a conflict must leave every
     // store (and the live engine) untouched, not half-saved.
-    validate_settings_draft(draft, &settings).map_err(LauncherSettingsCommitError::Conflict)?;
+    validate_settings_draft(draft, &old_settings).map_err(LauncherSettingsCommitError::Conflict)?;
+    let mut settings = old_settings.clone();
     settings.abort_play_key = sanitize_hotkey_vk(draft.abort_play_key);
     settings.abort_play_key_mod = HotkeyModifiers(draft.abort_play_key_mod & LAUNCHER_MOD_MASK);
     settings.hide_play_wnd = draft.hide_play_wnd;
-    step("settings.json", settings_store::save_settings(&settings))
-        .map_err(LauncherSettingsCommitError::Persist)?;
-    step(
-        "launcher_settings.json",
-        save_launcher_settings(&LauncherSettingsStore {
-            auto_start: draft.auto_start,
-        }),
-    )
-    .map_err(LauncherSettingsCommitError::Persist)?;
+    let old_launcher_settings = load_launcher_settings();
+    let new_launcher_settings = LauncherSettingsStore {
+        auto_start: draft.auto_start,
+    };
     // Persist `StartLauncherMinimized` through a store CLONE: mutating
     // the runtime first meant a failed save + Cancel still left the
     // new value in memory, and the save-on-exit then persisted the
-    // cancelled change. The runtime only adopts it once the write
-    // (and every later step) succeeded.
-    let mut store = runtime.store();
-    store.start_minimized = draft.start_minimized;
-    step("launcher.json", store.save_store()).map_err(LauncherSettingsCommitError::Persist)?;
-    // `Settings.AutoStart` setter — writes/deletes the OS login-item
-    // registration, now only once every store above persisted.
-    step(
-        "autostart registration",
-        apply_auto_start_platform(draft.auto_start),
-    )
+    // cancelled change. The runtime only adopts it once every step
+    // succeeded.
+    let old_store = runtime.store();
+    let mut new_store = old_store.clone();
+    new_store.start_minimized = draft.start_minimized;
+    let auto_start = draft.auto_start;
+    let settings_to_save = settings.clone();
+    run_commit_steps(vec![
+        (
+            "settings.json",
+            Box::new(move || settings_store::save_settings(&settings_to_save)),
+            Box::new(move || settings_store::save_settings(&old_settings)),
+        ),
+        (
+            "launcher_settings.json",
+            Box::new(move || save_launcher_settings(&new_launcher_settings)),
+            Box::new(move || save_launcher_settings(&old_launcher_settings)),
+        ),
+        (
+            "launcher.json",
+            Box::new(move || new_store.save_store()),
+            Box::new(move || old_store.save_store()),
+        ),
+        // `Settings.AutoStart` setter — writes/deletes the OS
+        // login-item registration, only once every store above
+        // persisted. Last step, so its own rollback never runs; a
+        // failure inside it (e.g. Run value written, StartupApproved
+        // flip refused) leaves the probe showing the real state and
+        // a retry idempotently completes it.
+        (
+            "autostart registration",
+            Box::new(move || apply_auto_start_platform(auto_start)),
+            Box::new(|| Ok(())),
+        ),
+    ])
     .map_err(LauncherSettingsCommitError::Persist)?;
     runtime.set_start_minimized(draft.start_minimized);
     // Live engine settings likewise apply only after every persist
@@ -2303,6 +2364,112 @@ mod tests {
             LauncherSettingsStore::default()
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A failed Settings OK must not partially commit: steps that
+    /// already persisted roll back (newest first) so Cancel after
+    /// the error really discards, and the error says so instead of
+    /// naming a half-saved state the user cannot undo.
+    #[test]
+    fn settings_commit_rolls_back_earlier_steps_on_failure() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let log: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+        let step = |name: &'static str, fail: bool| -> CommitStep {
+            let apply_log = Rc::clone(&log);
+            let rollback_log = Rc::clone(&log);
+            (
+                name,
+                Box::new(move || {
+                    apply_log.borrow_mut().push(name);
+                    if fail {
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+                    } else {
+                        Ok(())
+                    }
+                }),
+                Box::new(move || {
+                    rollback_log.borrow_mut().push(match name {
+                        "settings.json" => "undo settings.json",
+                        "launcher.json" => "undo launcher.json",
+                        _ => "undo other",
+                    });
+                    Ok(())
+                }),
+            )
+        };
+        let err = run_commit_steps(vec![
+            step("settings.json", false),
+            step("launcher.json", false),
+            step("autostart registration", true),
+        ])
+        .unwrap_err();
+        assert_eq!(
+            *log.borrow(),
+            [
+                "settings.json",
+                "launcher.json",
+                "autostart registration",
+                "undo launcher.json",
+                "undo settings.json"
+            ]
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("autostart registration failed"), "{msg}");
+        assert!(msg.contains("rolled back"), "{msg}");
+        assert!(!msg.contains("already saved"), "{msg}");
+    }
+
+    /// When a rollback itself fails the error must name what is
+    /// still saved — claiming a clean discard would be a lie.
+    #[test]
+    fn settings_commit_reports_failed_rollback() {
+        let steps: Vec<CommitStep> = vec![
+            (
+                "settings.json",
+                Box::new(|| Ok(())),
+                Box::new(|| Err(io::Error::new(io::ErrorKind::PermissionDenied, "ro"))),
+            ),
+            (
+                "autostart registration",
+                Box::new(|| Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))),
+                Box::new(|| Ok(())),
+            ),
+        ];
+        let msg = run_commit_steps(steps).unwrap_err().to_string();
+        assert!(msg.contains("autostart registration failed"), "{msg}");
+        assert!(msg.contains("could not be rolled back"), "{msg}");
+        assert!(msg.contains("settings.json"), "{msg}");
+    }
+
+    /// Success applies every step and rolls nothing back; a
+    /// first-step failure has nothing to roll back.
+    #[test]
+    fn settings_commit_success_and_first_step_failure() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let rolled_back: Rc<RefCell<bool>> = Rc::default();
+        let flag = Rc::clone(&rolled_back);
+        run_commit_steps(vec![(
+            "settings.json",
+            Box::new(|| Ok(())),
+            Box::new(move || {
+                *flag.borrow_mut() = true;
+                Ok(())
+            }),
+        )])
+        .unwrap();
+        assert!(!*rolled_back.borrow());
+
+        let msg = run_commit_steps(vec![(
+            "settings.json",
+            Box::new(|| Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))),
+            Box::new(|| Ok(())),
+        )])
+        .unwrap_err()
+        .to_string();
+        assert!(msg.contains("settings.json failed"), "{msg}");
+        assert!(!msg.contains("rolled back"), "{msg}");
     }
 
     /// U7: Linux autostart writes a real XDG `.desktop` entry and
