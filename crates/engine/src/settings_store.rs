@@ -5175,16 +5175,40 @@ const RECENT_CANONICALIZE_BUDGET: Duration = Duration::from_millis(500);
 /// Without this, every file open would pay the full budget again
 /// while the dead entry sits in the list, and each attempt would
 /// leave another worker thread parked inside the filesystem call.
-/// With it, at most one parked worker per distinct dead spelling
-/// per TTL window; if the share comes back, alias dedupe resumes
-/// on its own (the entry itself opens from the menu either way —
-/// only alias-spelling dedupe is degraded while skipped).
+/// The TTL alone does not bound those parked workers, though: on a
+/// hard-mounted share the abandoned call may still be parked when
+/// the TTL expires, and re-probing then parks a second worker on
+/// the same spelling — one more every TTL window for as long as
+/// the session keeps opening files. So a spelling is only probed
+/// again once BOTH the TTL has expired and the worker that timed
+/// out on it has actually returned (see
+/// [`RecentCanonicalizeSkip::worker_done`]): at most one parked
+/// worker per distinct dead spelling, ever. If the share comes
+/// back the parked call returns, and alias dedupe resumes on its
+/// own after the TTL (the entry itself opens from the menu either
+/// way — only alias-spelling dedupe is degraded while skipped).
 const RECENT_CANONICALIZE_SKIP_TTL: Duration = Duration::from_secs(300);
 
-/// Spellings whose canonicalisation timed out, mapped to when they
-/// may be probed again. Process-wide: the load at startup and the
-/// record on each file open share it.
-static RECENT_CANONICALIZE_TIMED_OUT: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+/// One timed-out spelling's skip state.
+struct RecentCanonicalizeSkip {
+    /// Earliest time the spelling may be probed again.
+    retry_at: Instant,
+    /// Set by the worker when its canonicalisation call for this
+    /// spelling finally returns, however long that takes. While
+    /// this is unset the worker is still parked inside the
+    /// filesystem and the spelling stays skipped past `retry_at`,
+    /// so a re-probe can never park a second worker on it. (If the
+    /// call returned between the budget expiring and the skip
+    /// being recorded, the flag is already set and the TTL alone
+    /// governs — no worker is parked in that case.)
+    worker_done: Arc<AtomicBool>,
+}
+
+/// Spellings whose canonicalisation timed out, mapped to their
+/// skip state. Process-wide: the load at startup and the record
+/// on each file open share it.
+type RecentCanonicalizeRegistry = Mutex<Option<HashMap<String, RecentCanonicalizeSkip>>>;
+static RECENT_CANONICALIZE_TIMED_OUT: RecentCanonicalizeRegistry = Mutex::new(None);
 
 enum RecentCanonicalizeMsg {
     Started(usize),
@@ -5210,16 +5234,16 @@ fn recent_path_keys_within(spellings: &[String], budget: Duration) -> Vec<Recent
 /// the in-flight spelling is recorded as timed out — the ones
 /// behind it were never probed and must not be poisoned; the next
 /// load/record probes them with the dead one skipped. The worker
-/// is detached, never joined: if the filesystem call eventually
-/// returns it observes the cancellation flag (or the closed
-/// channel) and exits, so a hung share parks at most the one
-/// thread per distinct dead spelling per skip-TTL window instead
-/// of hanging startup. A zero budget (or a failed thread spawn)
-/// keys everything lexically without probing.
+/// is detached, never joined (and process exit does not wait for
+/// it): if the filesystem call eventually returns it observes the
+/// cancellation flag (or the closed channel) and exits, so a hung
+/// share parks at most one thread per distinct dead spelling
+/// instead of hanging startup. A zero budget (or a failed thread
+/// spawn) keys everything lexically without probing.
 fn recent_path_keys_bounded<F>(
     spellings: &[String],
     budget: Duration,
-    timed_out: &Mutex<Option<HashMap<String, Instant>>>,
+    timed_out: &RecentCanonicalizeRegistry,
     canonicalize: F,
 ) -> Vec<RecentPathKey>
 where
@@ -5233,12 +5257,16 @@ where
     // keys (identical spellings canonicalise once). Spellings
     // still inside their skip window are left lexical.
     let now = Instant::now();
-    let mut work: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut work: Vec<(String, Vec<usize>, Arc<AtomicBool>)> = Vec::new();
     let mut work_pos: HashMap<&str, usize> = HashMap::new();
     {
         let mut registry = timed_out.lock().unwrap_or_else(|e| e.into_inner());
         let registry = registry.get_or_insert_with(HashMap::new);
-        registry.retain(|_, retry_at| *retry_at > now);
+        // A skip lifts only when the TTL has expired AND the
+        // worker that timed out has returned; expiring on the TTL
+        // alone would park another worker on a spelling whose
+        // first call is still stuck in the filesystem.
+        registry.retain(|_, skip| skip.retry_at > now || !skip.worker_done.load(Ordering::Relaxed));
         for (idx, spelling) in spellings.iter().enumerate() {
             if registry.contains_key(spelling.as_str()) {
                 continue;
@@ -5247,7 +5275,11 @@ where
                 Some(&pos) => work[pos].1.push(idx),
                 None => {
                     work_pos.insert(spelling.as_str(), work.len());
-                    work.push((spelling.clone(), vec![idx]));
+                    work.push((
+                        spelling.clone(),
+                        vec![idx],
+                        Arc::new(AtomicBool::new(false)),
+                    ));
                 }
             }
         }
@@ -5263,7 +5295,7 @@ where
     let spawned = std::thread::Builder::new()
         .name("recent-canonicalize".to_string())
         .spawn(move || {
-            for (pos, (spelling, _)) in worker_work.iter().enumerate() {
+            for (pos, (spelling, _, worker_done)) in worker_work.iter().enumerate() {
                 if worker_cancelled.load(Ordering::Relaxed) {
                     break;
                 }
@@ -5271,6 +5303,7 @@ where
                     break;
                 }
                 let resolved = canonicalize(spelling);
+                worker_done.store(true, Ordering::Relaxed);
                 if tx.send(RecentCanonicalizeMsg::Done(pos, resolved)).is_err() {
                     break;
                 }
@@ -5317,7 +5350,10 @@ where
             let mut registry = timed_out.lock().unwrap_or_else(|e| e.into_inner());
             registry.get_or_insert_with(HashMap::new).insert(
                 work[pos].0.clone(),
-                Instant::now() + RECENT_CANONICALIZE_SKIP_TTL,
+                RecentCanonicalizeSkip {
+                    retry_at: Instant::now() + RECENT_CANONICALIZE_SKIP_TTL,
+                    worker_done: Arc::clone(&work[pos].2),
+                },
             );
         }
     }
@@ -6691,7 +6727,7 @@ mod tests {
         // lexically, and remember ONLY the stuck spelling so the
         // next call neither pays the budget again nor parks
         // another worker thread in the dead filesystem.
-        let timed_out: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+        let timed_out: RecentCanonicalizeRegistry = Mutex::new(None);
         let spellings: Vec<String> = ["fast-a", "slow", "fast-b"]
             .iter()
             .map(|s| s.to_string())
@@ -6752,11 +6788,13 @@ mod tests {
         // back), a missing file (canonicalise fails) keys lexically
         // exactly as before, identical spellings probe once, and a
         // zero budget probes nothing at all.
-        let timed_out: Mutex<Option<HashMap<String, Instant>>> =
-            Mutex::new(Some(HashMap::from([(
-                "back".to_string(),
-                Instant::now() - Duration::from_secs(1),
-            )])));
+        let timed_out: RecentCanonicalizeRegistry = Mutex::new(Some(HashMap::from([(
+            "back".to_string(),
+            RecentCanonicalizeSkip {
+                retry_at: Instant::now() - Duration::from_secs(1),
+                worker_done: Arc::new(AtomicBool::new(true)),
+            },
+        )])));
         let spellings: Vec<String> = ["back", "missing", "missing", "/macros/./missing"]
             .iter()
             .map(|s| s.to_string())
@@ -6787,6 +6825,89 @@ mod tests {
             panic!("zero budget must not probe")
         });
         assert!(keys.iter().all(|k| matches!(k, RecentPathKey::Lexical(_))));
+    }
+
+    #[test]
+    fn recent_canonicalize_skip_outlives_ttl_while_worker_still_parked() {
+        // The skip TTL expiring must not re-probe a spelling whose
+        // timed-out worker is STILL parked inside the filesystem
+        // call (a hard-mounted share can hold it indefinitely):
+        // each such re-probe would park one more worker thread on
+        // the same dead spelling, accumulating for the whole
+        // session. The spelling is probed again only after the
+        // parked call finally returns.
+        use std::sync::Condvar;
+        let gate: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
+        let timed_out: RecentCanonicalizeRegistry = Mutex::new(None);
+        let spellings: Vec<String> = vec!["slow".to_string()];
+
+        // First probe parks on the gate and times out.
+        let gate_in_worker = Arc::clone(&gate);
+        let keys = recent_path_keys_bounded(
+            &spellings,
+            Duration::from_millis(200),
+            &timed_out,
+            move |p| {
+                let (lock, cvar) = &*gate_in_worker;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cvar.wait(released).unwrap();
+                }
+                Some(PathBuf::from(format!("/canonical/{p}")))
+            },
+        );
+        assert_eq!(keys[0], lexical_recent_key("slow"));
+
+        // Expire the skip TTL while the worker is still parked.
+        let worker_done = {
+            let mut registry = timed_out.lock().unwrap();
+            let skip = registry
+                .as_mut()
+                .unwrap()
+                .get_mut("slow")
+                .expect("timed-out spelling recorded");
+            skip.retry_at = Instant::now() - Duration::from_secs(1);
+            Arc::clone(&skip.worker_done)
+        };
+        assert!(!worker_done.load(Ordering::Relaxed));
+
+        // Past the TTL but worker still parked: no re-probe (the
+        // canonicaliser must not be called for "slow" at all),
+        // while other spellings still resolve normally.
+        let probed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let probed_in_worker = Arc::clone(&probed);
+        let spellings: Vec<String> = vec!["slow".to_string(), "fast".to_string()];
+        let keys =
+            recent_path_keys_bounded(&spellings, Duration::from_secs(5), &timed_out, move |p| {
+                probed_in_worker.lock().unwrap().push(p.to_string());
+                Some(PathBuf::from(format!("/canonical/{p}")))
+            });
+        assert_eq!(*probed.lock().unwrap(), ["fast".to_string()]);
+        assert_eq!(keys[0], lexical_recent_key("slow"));
+        assert_eq!(
+            keys[1],
+            RecentPathKey::Canonical(PathBuf::from("/canonical/fast"))
+        );
+
+        // Release the parked call; once it has returned, the
+        // expired skip lifts and the spelling probes again.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !worker_done.load(Ordering::Relaxed) {
+            assert!(Instant::now() < deadline, "parked worker never returned");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let keys = recent_path_keys_bounded(&spellings, Duration::from_secs(5), &timed_out, |p| {
+            Some(PathBuf::from(format!("/canonical/{p}")))
+        });
+        assert_eq!(
+            keys[0],
+            RecentPathKey::Canonical(PathBuf::from("/canonical/slow"))
+        );
     }
 
     #[test]
