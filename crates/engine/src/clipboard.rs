@@ -48,12 +48,34 @@ pub fn snapshot_all(host: &dyn PlatformHost) -> ClipboardSnapshot {
 }
 
 /// Port of `ClipboardHelper.Restore()`: string snapshots go back through
-/// `clipboard_set_text`; format snapshots through `clipboard_restore_formats`.
-pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) {
+/// the fallible restore write; format snapshots through the fallible
+/// format restore. Returns whether the restore was issued — `false`
+/// means the backend knows it did not land and the clipboard no
+/// longer holds the snapshot contents, so the TYPE TEXT dance
+/// surfaces a one-time warning. A null text snapshot restores
+/// nothing and reports success, exactly like `Restore(null)`.
+pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) -> bool {
     match snapshot {
-        ClipboardSnapshot::Formats(snap) => host.clipboard_restore_formats(snap),
-        ClipboardSnapshot::Text(Some(text)) => host.clipboard_set_text(&text),
-        ClipboardSnapshot::Text(None) => {}
+        ClipboardSnapshot::Formats(snap) => host.clipboard_try_restore_formats(snap),
+        ClipboardSnapshot::Text(Some(text)) => host.clipboard_try_restore_text(&text),
+        ClipboardSnapshot::Text(None) => true,
+    }
+}
+
+/// Restore the dance's snapshot, warning once when the restore
+/// write did not land: the user's previous clipboard contents are
+/// then gone (the clipboard holds the typed text or the cleared
+/// state), which must not happen silently. Distinct from the
+/// write-failed warning — a failed write AND a failed restore
+/// queue both, since they report different losses.
+fn restore_or_warn(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) {
+    if !restore(snapshot, host) {
+        host.queue_backend_warning(
+            "type-text-clipboard-restore-failed",
+            "TYPE TEXT could not restore the previous clipboard \
+             contents, so the clipboard may no longer hold them"
+                .to_string(),
+        );
     }
 }
 
@@ -401,15 +423,23 @@ pub fn type_text_via_clipboard(
     if playback.is_stopped() {
         return;
     }
-    host.clipboard_clear();
+    // Fallible clear, result deliberately ignored: a failed clear
+    // is moot when the set below lands (the write replaces the
+    // clipboard contents either way, so the paste still gets the
+    // typed text), and when the set also fails that failure warns
+    // once and the snapshot restore runs. The plain clear would
+    // additionally self-report on some backends — a spurious
+    // warning when the set then succeeds, a duplicate when it
+    // fails — the same split CLEAR CLIPBOARD uses.
+    let _ = host.clipboard_try_clear();
     let text = text();
     if playback.is_stopped() {
-        restore(snapshot, host);
+        restore_or_warn(snapshot, host);
         return;
     }
     let written = set_clipboard_value_stoppable(&text, host, Some(&*playback));
     if playback.is_stopped() {
-        restore(snapshot, host);
+        restore_or_warn(snapshot, host);
         return;
     }
     if !written {
@@ -426,17 +456,17 @@ pub fn type_text_via_clipboard(
              nothing was pasted"
                 .to_string(),
         );
-        restore(snapshot, host);
+        restore_or_warn(snapshot, host);
         return;
     }
     pause_execution(100, 0, Some(&*playback));
     if playback.is_stopped() {
-        restore(snapshot, host);
+        restore_or_warn(snapshot, host);
         return;
     }
     send_control_v(host, playback);
     pause_execution(1000, 0, None);
-    restore(snapshot, host);
+    restore_or_warn(snapshot, host);
 }
 
 /// Port of `PasteCommand.ProcessCommand` — just the Ctrl+V sequence.
@@ -613,6 +643,13 @@ mod tests {
         /// When set, injecting 'V' KeyDown panics — a backend fault
         /// mid-chord.
         panic_on_v_down: AtomicBool,
+        /// When set, `clipboard_try_clear` fails and leaves the
+        /// contents in place (the clipboard would not open).
+        clear_fails: AtomicBool,
+        /// When set, the fallible snapshot restore (text or
+        /// formats) fails and leaves the current contents in
+        /// place.
+        restore_fails: AtomicBool,
         /// `(key, message)` pairs queued via `queue_backend_warning`
         /// (recorded verbatim; dedup is the real hosts' job).
         warnings: Mutex<Vec<(String, String)>>,
@@ -630,6 +667,8 @@ mod tests {
                 reads: AtomicU64::new(0),
                 stop_on_modifier_down: Mutex::new(None),
                 panic_on_v_down: AtomicBool::new(false),
+                clear_fails: AtomicBool::new(false),
+                restore_fails: AtomicBool::new(false),
                 warnings: Mutex::new(Vec::new()),
             }
         }
@@ -647,6 +686,14 @@ mod tests {
         }
         fn stop_on_modifier_down(self, flag: Arc<AtomicBool>) -> Self {
             *self.stop_on_modifier_down.lock().unwrap() = Some(flag);
+            self
+        }
+        fn clear_fails(self) -> Self {
+            self.clear_fails.store(true, Ordering::Relaxed);
+            self
+        }
+        fn restore_fails(self) -> Self {
+            self.restore_fails.store(true, Ordering::Relaxed);
             self
         }
         fn panic_on_v_down(self) -> Self {
@@ -705,6 +752,32 @@ mod tests {
         fn clipboard_clear(&self) {
             self.log.lock().unwrap().push("clear".to_string());
             self.text.lock().unwrap().clear();
+        }
+        fn clipboard_try_clear(&self) -> bool {
+            self.log.lock().unwrap().push("clear".to_string());
+            if self.clear_fails.load(Ordering::Relaxed) {
+                return false;
+            }
+            self.text.lock().unwrap().clear();
+            true
+        }
+        fn clipboard_try_restore_text(&self, text: &str) -> bool {
+            self.log.lock().unwrap().push(format!("set_text({text})"));
+            if self.restore_fails.load(Ordering::Relaxed) {
+                return false;
+            }
+            *self.text.lock().unwrap() = text.to_string();
+            true
+        }
+        fn clipboard_try_restore_formats(&self, snapshot: Box<dyn Any + Send>) -> bool {
+            self.log.lock().unwrap().push("restore_formats".to_string());
+            if self.restore_fails.load(Ordering::Relaxed) {
+                return false;
+            }
+            if let Ok(saved) = snapshot.downcast::<String>() {
+                *self.text.lock().unwrap() = *saved;
+            }
+            true
         }
         fn clipboard_snapshot_formats(&self) -> Option<Box<dyn Any + Send>> {
             if !self.formats_supported {
@@ -925,6 +998,123 @@ mod tests {
         assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
         assert_eq!(warnings[0].0, "type-text-clipboard-write-failed");
         assert!(!warnings[0].1.contains("typed"));
+    }
+
+    #[test]
+    fn type_text_clear_fails_but_set_lands_pastes_without_warning() {
+        // The dance's internal clear is best-effort: when it fails
+        // but the set lands, the write has replaced the contents
+        // either way, so the paste gets the typed text and no
+        // warning is due (the plain clear used to self-report on
+        // some backends — spurious here, duplicate when the set
+        // also failed).
+        let host = MockHost::new(false).with_text("keep").clear_fails();
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        let entries = host.entries();
+        assert!(
+            entries.iter().any(|e| e == "keybd_event(86,KeyDown)"),
+            "paste chord must fire: {entries:?}"
+        );
+        assert_eq!(host.text.lock().unwrap().clone(), "keep");
+        assert!(host.warnings().is_empty(), "warnings {:?}", host.warnings());
+    }
+
+    #[test]
+    fn type_text_clear_and_set_fail_warns_once_and_restores() {
+        // Clear fails AND the write never lands (contention gate):
+        // no paste of the stale contents, exactly one warning
+        // (the write failure — the clear must not add its own),
+        // and the snapshot restore still runs.
+        let host = MockHost::new(false)
+            .with_text("keep")
+            .clear_fails()
+            .contended();
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        assert_eq!(
+            host.entries(),
+            vec!["clear".to_string(), "set_text(keep)".to_string()]
+        );
+        assert_eq!(host.text.lock().unwrap().clone(), "keep");
+        assert!(playback.noted_keys.is_empty());
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "type-text-clipboard-write-failed");
+    }
+
+    #[test]
+    fn type_text_restore_fails_after_paste_warns_once() {
+        // Set + paste succeed but the snapshot restore does not
+        // land: the user's previous contents are lost and the
+        // typed text stays on the clipboard. That must surface
+        // once instead of happening silently (the plain restore
+        // write reported nothing on most backends).
+        for formats in [false, true] {
+            let host = MockHost::new(formats).with_text("keep").restore_fails();
+            let mut playback = MockPlayback::running();
+            type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+            let entries = host.entries();
+            assert!(
+                entries.iter().any(|e| e == "keybd_event(86,KeyDown)"),
+                "paste chord must fire (formats={formats}): {entries:?}"
+            );
+            assert_eq!(host.text.lock().unwrap().clone(), "typed");
+            let warnings = host.warnings();
+            assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+            assert_eq!(warnings[0].0, "type-text-clipboard-restore-failed");
+            assert!(!warnings[0].1.contains("typed"));
+            assert!(!warnings[0].1.contains("keep"));
+        }
+    }
+
+    #[test]
+    fn type_text_write_and_restore_fail_warn_both_losses() {
+        // Write never lands AND the restore does not either: the
+        // two warnings report different losses (nothing pasted;
+        // previous contents gone), so both queue, in that order.
+        let host = MockHost::new(false)
+            .with_text("keep")
+            .contended()
+            .restore_fails();
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        assert!(playback.noted_keys.is_empty());
+        assert_eq!(host.text.lock().unwrap().clone(), "");
+        let keys: Vec<String> = host.warnings().into_iter().map(|w| w.0).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "type-text-clipboard-write-failed".to_string(),
+                "type-text-clipboard-restore-failed".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn type_text_stop_after_clear_restore_fails_still_warns() {
+        // Abort observed after the clear: no write, no paste, and
+        // the restore attempt still runs — its failure loses the
+        // previous contents just the same, so it warns even
+        // though playback stopped (unlike the write warning,
+        // which a stop suppresses because the write may have
+        // been abandoned on purpose).
+        let host = MockHost::new(false).with_text("keep").restore_fails();
+        let mut playback = MockPlayback::running();
+        let flag = playback.stop_flag();
+        type_text_via_clipboard(
+            move || {
+                flag.store(true, Ordering::Relaxed);
+                "typed".to_string()
+            },
+            &host,
+            &mut playback,
+        );
+        assert!(playback.noted_keys.is_empty());
+        assert_eq!(host.text.lock().unwrap().clone(), "");
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "type-text-clipboard-restore-failed");
     }
 
     #[test]

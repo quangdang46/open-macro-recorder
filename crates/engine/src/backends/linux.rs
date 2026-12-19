@@ -967,22 +967,53 @@ impl LinuxHost {
         }
     }
 
-    fn portal_clipboard_set_text(&self, text: &str) -> bool {
+    /// `report` queues the portal warning here (plain set); the
+    /// fallible paths pass `false` and let the command/dance
+    /// caller queue its own one-time warning, so one failure does
+    /// not warn twice — the same split `portal_clipboard_clear`
+    /// uses. `false` = the write did not land.
+    fn portal_clipboard_set_text(&self, text: &str, report: bool) -> bool {
         match self.with_portal(|p| Ok::<_, String>(p.clipboard_set_text(text))) {
             Some(Ok(())) => true,
             Some(Err(e)) => {
-                self.warn_backend(
-                    "portal-clipboard",
-                    format!(
-                        "Wayland portal clipboard unavailable ({e}) — clipboard \
-                         commands will be no-ops; enable XWayland or use an \
-                         X11 session for full function"
-                    ),
-                );
+                if report {
+                    self.warn_backend(
+                        "portal-clipboard",
+                        format!(
+                            "Wayland portal clipboard unavailable ({e}) — clipboard \
+                             commands will be no-ops; enable XWayland or use an \
+                             X11 session for full function"
+                        ),
+                    );
+                }
                 false
             }
+            // No session: `with_portal` already warned why.
             None => false,
         }
+    }
+
+    /// Shared set for the plain and fallible trait paths; see
+    /// `portal_clipboard_set_text` for `report`. `false` = the
+    /// write did not land (including no clipboard backend at
+    /// all, which `with_clipboard`/`with_portal` already warned
+    /// about — the same split `clipboard_clear_inner` uses).
+    fn clipboard_set_text_inner(&self, text: &str, report: bool) -> bool {
+        if portal_enabled() {
+            return self.portal_clipboard_set_text(text, report);
+        }
+        // Helper first: its selection survives this process. The
+        // new helper taking ownership makes any previous helper
+        // exit on its own. In-process fallback is the old path.
+        if self.spawn_clipboard_helper(text) {
+            return true;
+        }
+        let result = self.with_clipboard(|c| c.set_text(text.to_owned()));
+        let written = matches!(result, Some(Ok(())));
+        if report {
+            self.report_clipboard_write("clipboard-set-failed", "set", result);
+        }
+        written
     }
 
     /// `report` queues the portal warning here (plain clear);
@@ -5149,18 +5180,7 @@ impl PlatformHost for LinuxHost {
         self.with_clipboard(|c| c.get_text().unwrap_or_default())
     }
     fn clipboard_set_text(&self, text: &str) {
-        if portal_enabled() {
-            self.portal_clipboard_set_text(text);
-            return;
-        }
-        // Helper first: its selection survives this process. The
-        // new helper taking ownership makes any previous helper
-        // exit on its own. In-process fallback is the old path.
-        if self.spawn_clipboard_helper(text) {
-            return;
-        }
-        let result = self.with_clipboard(|c| c.set_text(text.to_owned()));
-        self.report_clipboard_write("clipboard-set-failed", "set", result);
+        self.clipboard_set_text_inner(text, true);
     }
     fn clipboard_clear(&self) {
         self.clipboard_clear_inner(true);
@@ -5172,14 +5192,18 @@ impl PlatformHost for LinuxHost {
         self.clipboard_clear_inner(false)
     }
     fn clipboard_try_set_text(&self, text: &str) -> bool {
-        if portal_enabled() {
-            return self.portal_clipboard_set_text(text);
-        }
-        if self.spawn_clipboard_helper(text) {
-            return true;
-        }
-        self.with_clipboard(|c| c.set_text(text.to_owned()).is_ok())
-            .unwrap_or(false)
+        // Inner report suppressed: every caller of the retry loop
+        // (SET/INCREMENT/TYPE TEXT) warns once on failure, like
+        // the clear path — the portal arm used to warn here too.
+        self.clipboard_set_text_inner(text, false)
+    }
+    /// `false` when the restore write did not land — the TYPE
+    /// TEXT dance warns that the previous contents may be lost.
+    /// The inner report is suppressed so the failure warns once,
+    /// at the dance (the plain set used to warn here instead,
+    /// unlike the other backends' silent restore).
+    fn clipboard_try_restore_text(&self, text: &str) -> bool {
+        self.clipboard_set_text_inner(text, false)
     }
 
     // ---- screen geometry + capture ----
