@@ -7533,6 +7533,13 @@ mod tests {
     /// the second recv proves exactly one reply arrived.
     #[test]
     fn guarded_reply_rfd_panic_delivers_unit_fallback() {
+        // The panic path reports through a real exception
+        // dialog, which initializes the Slint platform:
+        // run on the shared UI thread (see ui_test_harness).
+        crate::ui_test_harness::run_on_ui_thread(guarded_reply_rfd_panic_delivers_unit_fallback_body);
+    }
+
+    fn guarded_reply_rfd_panic_delivers_unit_fallback_body() {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         guarded_reply_rfd(tx, (), || panic!("dialog construction blew up"));
         assert_eq!(
@@ -7548,6 +7555,13 @@ mod tests {
     /// panic -> the dismissed-dialog answer (`false`), not a lost reply.
     #[test]
     fn guarded_reply_rfd_panic_delivers_bool_fallback() {
+        // The panic path reports through a real exception
+        // dialog, which initializes the Slint platform:
+        // run on the shared UI thread (see ui_test_harness).
+        crate::ui_test_harness::run_on_ui_thread(guarded_reply_rfd_panic_delivers_bool_fallback_body);
+    }
+
+    fn guarded_reply_rfd_panic_delivers_bool_fallback_body() {
         let (tx, rx) = std::sync::mpsc::channel::<bool>();
         guarded_reply_rfd(tx, false, || -> bool { panic!("rfd show panicked") });
         assert!(!rx.recv().unwrap());
@@ -7557,6 +7571,13 @@ mod tests {
     /// panic path (not a lucky `Ok`) produced it.
     #[test]
     fn guarded_reply_rfd_fallback_is_not_the_show_answer() {
+        // The panic path reports through a real exception
+        // dialog, which initializes the Slint platform:
+        // run on the shared UI thread (see ui_test_harness).
+        crate::ui_test_harness::run_on_ui_thread(guarded_reply_rfd_fallback_is_not_the_show_answer_body);
+    }
+
+    fn guarded_reply_rfd_fallback_is_not_the_show_answer_body() {
         let (tx, rx) = std::sync::mpsc::channel::<i32>();
         guarded_reply_rfd(tx, -1, || -> i32 { panic!("boom") });
         assert_eq!(rx.recv().unwrap(), -1);

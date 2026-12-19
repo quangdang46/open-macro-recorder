@@ -49,6 +49,8 @@ pub(crate) mod record_tap;
 pub mod strips;
 pub mod tray;
 pub mod ui_scale;
+#[cfg(test)]
+pub(crate) mod ui_test_harness;
 
 #[cfg(test)]
 mod stdio_panic_guard {

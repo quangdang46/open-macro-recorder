@@ -3766,6 +3766,13 @@ mod tests {
     /// control while the menu hangs over it.
     #[test]
     fn text_field_context_menu_closes_on_tab_away() {
+        // Real-component body: run it on the shared UI thread
+        // (see ui_test_harness) so the Slint platform/event
+        // loop is initialized once for the whole suite.
+        crate::ui_test_harness::run_on_ui_thread(text_field_context_menu_closes_on_tab_away_body);
+    }
+
+    fn text_field_context_menu_closes_on_tab_away_body() {
         use slint::platform::{Key, PointerEventButton, WindowEvent};
         use slint::ComponentHandle as _;
         fn pump() {
