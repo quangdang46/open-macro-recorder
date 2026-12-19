@@ -4950,10 +4950,8 @@ impl AppState {
     /// (even an empty recording truncates the redo tail, like the specified)
     /// and marks dirty.
     pub fn finish_recording(&mut self, recorded: Vec<SharedCommand>) -> MenuOutcome {
-        let mode = self
-            .pending_record_mode
-            .take()
-            .unwrap_or(RecordMergeMode::Replace);
+        let pending_mode = self.pending_record_mode.take();
+        let mode = pending_mode.unwrap_or(RecordMergeMode::Replace);
         // Recording transport ended — release the synchronous
         // `transport_live` latch (see `playback_finished`).
         self.transport_live = false;
@@ -5013,6 +5011,16 @@ impl AppState {
                 self.collection.add(cmd);
             }
             indent_redraw_from(&self.collection, book_at);
+        }
+        // A Replace session cleared the document at record start,
+        // so history logged against the pre-replace rows no longer
+        // describes this document: undoing past the recorded rows
+        // would walk phantom entries, and redoing them would
+        // re-insert the replaced macro next to the new recording.
+        // Start a fresh history, like New/Open. (No pending mode
+        // means no session cleared anything — keep history.)
+        if pending_mode == Some(RecordMergeMode::Replace) {
+            self.undo.reset();
         }
         self.undo.log(
             UndoActionKind::AddCommands,
@@ -5129,6 +5137,17 @@ impl AppState {
         // membership to line up).
         if let Some(at) = adopt_redraw {
             indent_redraw_from(&self.collection, at);
+        }
+        // A Replace adopt swaps the whole document, so history
+        // logged against the pre-replace rows no longer describes
+        // it: undoing past the recorded rows would walk phantom
+        // entries, and redoing them would re-insert the replaced
+        // macro next to the new recording. Start a fresh history,
+        // like New/Open. InsertAtCursor keeps history even when
+        // the selection collapsed — its merged rows still contain
+        // the document the history describes.
+        if mode == RecordMergeMode::Replace {
+            self.undo.reset();
         }
         self.undo.log(
             UndoActionKind::AddCommands,
@@ -9764,6 +9783,7 @@ mod tests {
         // Selection straddles the insert point: index 1 stays put,
         // indices >= 2 shift by the recorded count.
         state.set_selection(&[1, 2, 3]);
+        state.selection_anchor = Some(3);
         state.set_current_index(Some(3));
 
         // RecorderApp's InsertAtCursor merge: recorded commands land
@@ -9788,6 +9808,7 @@ mod tests {
         // remap_after_insert(2, recorded_count=2): [1,2,3] -> [1,4,5],
         // current 3 -> 5; index 1 below the insert point is untouched.
         assert_eq!(state.selection(), &[1, 4, 5]);
+        assert_eq!(state.selection_anchor, Some(5));
         assert_eq!(state.current_index(), Some(5));
         // `BulkAddCommands` -> EnsureVisible fires for a mid-list insert.
         assert_eq!(state.take_ensure_visible(), Some(2));
@@ -9798,7 +9819,150 @@ mod tests {
         state.undo();
         assert_eq!(names(&state), vec!["DELAY", "DELAY", "DELAY", "DELAY"]);
         assert_eq!(state.selection(), &[1, 2, 3]);
+        assert_eq!(state.selection_anchor, Some(3));
         assert_eq!(state.current_index(), Some(3));
+    }
+
+    #[test]
+    fn adopt_replace_does_not_resurrect_pre_replace_history() {
+        // Two adopts in a row: Append, then Replace. The Replace
+        // adopt swaps the whole document, so undo history logged
+        // against the pre-replace rows must not survive it —
+        // otherwise undoing past the recorded rows walks phantom
+        // entries whose rows are gone, and redoing them re-inserts
+        // the replaced macro alongside the new recording.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
+        let mut merged = state.collection().commands().to_vec();
+        merged.extend(mcr::parse_multiline("COMMENT : a").unwrap());
+        state.adopt_recording(
+            merged,
+            2,
+            "COMMENT : a\n".to_string(),
+            RecordMergeMode::Append,
+            1,
+        );
+        state.set_selection(&[2]);
+        let recorded = mcr::parse_multiline("COMMENT : b").unwrap();
+        state.adopt_recording(
+            recorded,
+            0,
+            "COMMENT : b\n".to_string(),
+            RecordMergeMode::Replace,
+            1,
+        );
+        assert_eq!(names(&state), vec!["COMMENT"]);
+        assert!(state.selection().is_empty());
+        assert!(state.dirty());
+        assert!(state.needs_discard_confirm());
+
+        // Undo removes only the recorded row; nothing older is
+        // left to undo, and redo brings back only that row.
+        assert!(state.undo());
+        assert!(state.collection().is_empty());
+        assert!(!state.undo_engine().undo_enabled());
+        assert!(!state.undo());
+        assert!(state.redo());
+        assert_eq!(names(&state), vec!["COMMENT"]);
+        assert!(!state.undo_engine().redo_enabled());
+        assert!(state.dirty());
+    }
+
+    #[test]
+    fn finish_recording_replace_does_not_resurrect_pre_replace_history() {
+        // Same history boundary on the AppState merge path: a
+        // confirmed Replace clears the document at record start, so
+        // the finish merge starts a fresh undo history.
+        let mut state = state_with_commands(&["DELAY : 1"]);
+        let mut merged = state.collection().commands().to_vec();
+        merged.extend(mcr::parse_multiline("COMMENT : a").unwrap());
+        state.adopt_recording(
+            merged,
+            1,
+            "COMMENT : a\n".to_string(),
+            RecordMergeMode::Append,
+            1,
+        );
+        let _ = state.begin_record_confirmed(RecordMergeMode::Replace);
+        let recorded = mcr::parse_multiline("COMMENT : b").unwrap();
+        let _ = state.finish_recording(recorded);
+        assert_eq!(names(&state), vec!["COMMENT"]);
+
+        assert!(state.undo());
+        assert!(state.collection().is_empty());
+        assert!(!state.undo_engine().undo_enabled());
+        assert!(state.redo());
+        assert_eq!(names(&state), vec!["COMMENT"]);
+        assert!(!state.undo_engine().redo_enabled());
+    }
+
+    #[test]
+    fn adopt_append_twice_keeps_selection_and_undo_redo_round_trips() {
+        // Clean saved document: two Append adopts leave the
+        // selection/anchor/focus on the same rows, mark dirty, and
+        // undoing both returns to the exact saved content (clean,
+        // no unsaved prompt); redoing both re-applies in order.
+        let mut state = AppState::new();
+        for cmd in mcr::parse_multiline("DELAY : 1\nDELAY : 2").unwrap() {
+            state.collection_mut().add(cmd);
+        }
+        state.saved_text = Some(AppState::serialize_commands(state.collection().commands()));
+        assert!(!state.dirty());
+        state.set_selection(&[1]);
+        state.selection_anchor = Some(1);
+        state.set_current_index(Some(1));
+
+        for (index, line) in [(2, "COMMENT : a"), (3, "COMMENT : b")] {
+            let mut merged = state.collection().commands().to_vec();
+            merged.extend(mcr::parse_multiline(line).unwrap());
+            state.adopt_recording(
+                merged,
+                index,
+                format!("{line}\n"),
+                RecordMergeMode::Append,
+                1,
+            );
+            assert_eq!(state.selection(), &[1]);
+            assert_eq!(state.selection_anchor, Some(1));
+            assert_eq!(state.current_index(), Some(1));
+            assert!(state.dirty());
+            assert!(state.needs_discard_confirm());
+        }
+        assert_eq!(names(&state), vec!["DELAY", "DELAY", "COMMENT", "COMMENT"]);
+
+        assert!(state.undo());
+        assert!(state.undo());
+        assert_eq!(names(&state), vec!["DELAY", "DELAY"]);
+        assert_eq!(state.selection(), &[1]);
+        assert!(!state.dirty());
+        assert!(!state.needs_discard_confirm());
+
+        assert!(state.redo());
+        assert!(state.redo());
+        assert_eq!(names(&state), vec!["DELAY", "DELAY", "COMMENT", "COMMENT"]);
+        assert!(state.dirty());
+    }
+
+    #[test]
+    fn adopt_empty_append_keeps_document_and_selection_but_marks_dirty() {
+        // A recording whose commands were all filtered/trimmed
+        // adopts as a no-op merge: rows and selection untouched,
+        // dirty still set so the unsaved prompt fires.
+        let mut state = AppState::new();
+        for cmd in mcr::parse_multiline("DELAY : 1\nDELAY : 2").unwrap() {
+            state.collection_mut().add(cmd);
+        }
+        state.saved_text = Some(AppState::serialize_commands(state.collection().commands()));
+        state.set_selection(&[0, 1]);
+        state.selection_anchor = Some(0);
+        state.set_current_index(Some(1));
+        let merged = state.collection().commands().to_vec();
+        state.adopt_recording(merged, 2, String::new(), RecordMergeMode::Append, 0);
+        assert_eq!(names(&state), vec!["DELAY", "DELAY"]);
+        assert_eq!(state.selection(), &[0, 1]);
+        assert_eq!(state.selection_anchor, Some(0));
+        assert_eq!(state.current_index(), Some(1));
+        assert!(state.dirty());
+        assert!(state.needs_discard_confirm());
     }
 
     #[test]
