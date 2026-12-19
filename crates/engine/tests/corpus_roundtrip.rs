@@ -643,7 +643,7 @@ fn every_fixture_command_count_is_pinned() {
         ("73-fuzz-multiline-crlf.mcr", 23),
         ("74-fuzz-encoding-boms.mcr", 2),
         ("74-fuzz-encoding-boms-lone-surrogate.mcr", 1),
-        ("74-fuzz-encoding-boms-ufeff-mid.mcr", 1),
+        ("74-fuzz-encoding-boms-ufeff-mid.mcr", 2), // line-start BOM stripped
         ("74-fuzz-encoding-boms-utf16-odd-tail.mcr", 2),
         ("74-fuzz-encoding-boms-utf16be.mcr", 2),
         ("74-fuzz-encoding-boms-utf16le.mcr", 2),
