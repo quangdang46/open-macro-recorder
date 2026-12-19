@@ -63,6 +63,64 @@ const LICENSE_FILE: &str = "license.json";
 /// Specified recent-files cap (`RecentFile1..5`).
 pub const MAX_RECENT_FILES: usize = 5;
 
+/// Largest store file a load will read whole. Every store here is a
+/// small config document (settings/license/recent/launcher JSON, the
+/// scheduler list, `mimeapps.list`); even a launcher at its entry
+/// cap or thousands of schedules stays far below this. The cap is
+/// what stops a sync-duplicated or hand-mangled multi-hundred-MB
+/// store — or a symlink to an endless device — from being loaded
+/// into memory at startup. An over-cap file loads as defaults/empty
+/// like a corrupt one, and [`preserve_corrupt_store`] renames it
+/// aside to `.bak` before the first save replaces it, so the bytes
+/// stay recoverable by hand.
+const MAX_STORE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read a store file's exact bytes with the guards every store load
+/// and preserve-before-save needs: a non-regular file (FIFO,
+/// device, socket, directory — including through a symlink, e.g. a
+/// dotfiles-managed `settings.json` link repointed at `/dev/zero`)
+/// fails fast instead of blocking the open/read indefinitely or
+/// streaming without end, and a regular file over
+/// [`MAX_STORE_BYTES`] fails instead of being read whole. The size
+/// is checked from metadata before reading and again on the bytes
+/// actually read, so a file that grows between the two still fails
+/// with a clear error. A missing path (or dangling symlink) falls
+/// through to the open so its error stays the OS "not found".
+fn read_store_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    if let Ok(md) = fs::metadata(path) {
+        if !md.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        if md.len() > MAX_STORE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{} is too large to load ({} bytes, limit {MAX_STORE_BYTES} bytes)",
+                    path.display(),
+                    md.len()
+                ),
+            ));
+        }
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_STORE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_STORE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} is too large to load (over {MAX_STORE_BYTES} bytes)",
+                path.display()
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Read a user-touchable text store (settings/recent/license JSON,
 /// scheduler/launcher stores, shared config files) tolerating the
 /// encodings a Windows editor may save it in: UTF-8 BOM, UTF-16/32
@@ -71,9 +129,11 @@ pub const MAX_RECENT_FILES: usize = 5;
 /// defaults/empty and the next save overwrote the user's real values
 /// (for `mimeapps.list`, every other app's defaults). Decoding is
 /// the same BOM-sniff + lossy fallback `.mcr` loading uses; valid
-/// UTF-8 without BOM decodes identically.
+/// UTF-8 without BOM decodes identically. Non-regular and
+/// over-[`MAX_STORE_BYTES`] files error instead of blocking or
+/// being read whole — see [`read_store_bytes`].
 pub fn read_store_text(path: &Path) -> io::Result<String> {
-    Ok(crate::mcr::decode_csharp_bytes(&fs::read(path)?))
+    Ok(crate::mcr::decode_csharp_bytes(&read_store_bytes(path)?))
 }
 
 /// Top-level JSON shape a store file must have to be loadable.
@@ -97,11 +157,20 @@ pub enum StoreShape {
 /// same credentials) and warn on stderr, so the user can recover the
 /// original values. A valid-shaped file, an empty file and a missing
 /// file preserve nothing; an identical `.bak` is left alone, a stale
-/// one is replaced by the newest corrupt content. Best-effort: a
-/// failed backup never blocks the save the user asked for.
+/// one is replaced by the newest corrupt content. A non-empty
+/// regular file that cannot be read at all (permission/ACL denial,
+/// over [`MAX_STORE_BYTES`]) is renamed aside to `.bak` instead of
+/// copied — the load already fell back to defaults, and the save
+/// that follows would otherwise replace bytes nobody ever read,
+/// with no backup and no warning. Best-effort: a failed backup
+/// never blocks the save the user asked for.
 pub fn preserve_corrupt_store(path: &Path, shape: StoreShape) {
-    let Ok(bytes) = fs::read(path) else {
-        return;
+    let bytes = match read_store_bytes(path) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            preserve_store_aside(path, "could not be read");
+            return;
+        }
     };
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return;
@@ -129,8 +198,12 @@ pub fn preserve_corrupt_store(path: &Path, shape: StoreShape) {
 /// tmp+rename replace, identical `.bak` left alone, best-effort —
 /// a failed backup never blocks the save.
 pub fn preserve_store_backup(path: &Path) {
-    let Ok(bytes) = fs::read(path) else {
-        return;
+    let bytes = match read_store_bytes(path) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            preserve_store_aside(path, "could not be read");
+            return;
+        }
     };
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return;
@@ -138,11 +211,73 @@ pub fn preserve_store_backup(path: &Path) {
     preserve_store_backup_bytes(path, &bytes, "contains entries that could not be loaded");
 }
 
+/// Preserve-before-save for the stores in this module: a
+/// valid-shaped but LOSSY document (entries load drops/clamps —
+/// see the `*_document_is_lossy` checks) is `.bak`-preserved like
+/// the launcher store's, anything else goes through the corrupt
+/// guard. An unreadable/over-cap/non-regular file reads as
+/// not-lossy here and lands in the corrupt guard, which renames
+/// it aside or leaves the node for the save to refuse.
+fn preserve_store_before_save(path: &Path, shape: StoreShape, is_lossy: fn(&str) -> bool) {
+    let lossy_on_disk = read_store_text(path)
+        .ok()
+        .is_some_and(|text| is_lossy(&text));
+    if lossy_on_disk {
+        preserve_store_backup(path);
+    } else {
+        preserve_corrupt_store(path, shape);
+    }
+}
+
+/// Rename a store that could not be read (see
+/// [`preserve_corrupt_store`]) aside to `<file>.bak` before the
+/// save replaces it. Only a non-empty regular file is moved —
+/// renaming needs directory write access, not file read access, so
+/// this preserves exactly the bytes a copy could not reach, and an
+/// over-cap file is preserved without being read or copied. A
+/// symlinked store moves the LINK (the target's bytes stay where
+/// they were, reachable through the `.bak` link); a hard-linked
+/// store moves one link and the other keeps serving the content.
+/// A missing/empty/non-regular path preserves nothing: the save
+/// either creates the file fresh or refuses the node outright.
+fn preserve_store_aside(path: &Path, reason: &str) {
+    let Ok(md) = fs::metadata(path) else {
+        return;
+    };
+    if !md.is_file() || md.len() == 0 {
+        return;
+    }
+    let mut bak_os = path.as_os_str().to_os_string();
+    bak_os.push(".bak");
+    let bak = PathBuf::from(bak_os);
+    match fs::rename(path, &bak) {
+        Ok(()) => {
+            sync_parent_dir(path);
+            crate::err_line!(
+                "openrecorder: {} {reason}; original preserved at {}",
+                path.display(),
+                bak.display()
+            );
+        }
+        Err(e) => crate::err_line!(
+            "openrecorder: {} {reason}; preserving it at {} failed: {e}",
+            path.display(),
+            bak.display()
+        ),
+    }
+}
+
 fn preserve_store_backup_bytes(path: &Path, bytes: &[u8], reason: &str) {
     let mut bak_os = path.as_os_str().to_os_string();
     bak_os.push(".bak");
     let bak = PathBuf::from(bak_os);
-    if fs::read(&bak).is_ok_and(|existing| existing == bytes) {
+    // Identical `.bak` left alone — but only compare through the
+    // guarded read: a `.bak` symlinked at a FIFO/device must not
+    // block or stream forever here, and a different-length `.bak`
+    // cannot be identical anyway.
+    if fs::metadata(&bak).is_ok_and(|md| md.is_file() && md.len() == bytes.len() as u64)
+        && read_store_bytes(&bak).is_ok_and(|existing| existing == bytes)
+    {
         return;
     }
     // Replace the `.bak` itself via tmp + rename, never truncate in
@@ -804,21 +939,29 @@ pub fn load_settings() -> Settings {
 /// [`parse_settings_lenient`]. Also records the per-path snapshot that
 /// [`save_settings_to`] diffs against for the per-key merge (W4-H1).
 pub fn load_settings_from(path: &Path) -> Settings {
-    let (mut settings, raw_text) = match read_store_text(path) {
-        Ok(text) => {
-            let mut s = parse_settings_lenient(&text);
-            normalize_stored_window_origin(&text, &mut s);
-            (s, Some(text))
-        }
+    let (settings, raw_text) = match read_store_text(path) {
+        Ok(text) => (settings_from_store_text(&text), Some(text)),
         Err(_) => (Settings::default(), None),
     };
-    apply_pause_play_key_migration(&mut settings);
-    sanitize_loaded_settings(&mut settings);
     let garbage = raw_text
         .as_deref()
         .map(|text| garbage_settings_values(text, &settings))
         .unwrap_or_default();
     record_settings_snapshot(path, &settings, garbage);
+    settings
+}
+
+/// The full load pipeline for one store document: per-field lenient
+/// parse, stored-origin normalization, the `PausePlayKey == 19`
+/// migration, and range sanitizing. Shared by
+/// [`load_settings_from`] and [`settings_document_is_lossy`] so the
+/// lossy check compares the raw document against exactly what a
+/// load of it produces.
+fn settings_from_store_text(text: &str) -> Settings {
+    let mut settings = parse_settings_lenient(text);
+    normalize_stored_window_origin(text, &mut settings);
+    apply_pause_play_key_migration(&mut settings);
+    sanitize_loaded_settings(&mut settings);
     settings
 }
 
@@ -850,6 +993,121 @@ fn garbage_settings_values(text: &str, settings: &Settings) -> SettingsDocument 
             known && loaded.get(key) != Some(value)
         })
         .collect()
+}
+
+/// Whether a STRICT-parsed settings document would lose content
+/// going through load + the next save: a known key whose raw value
+/// load had to drop, clamp, reset or mask (`PlaybackSpeed: "9"` or
+/// `1000`, `EnableKeyboardRecording: "false"`, a garbage hotkey VK,
+/// unmasked modifier bits, an unusable window size) is healed to
+/// the loaded value by the garbage-heal merge — destroying the
+/// original spelling silently, because [`preserve_corrupt_store`]
+/// (correctly) saw a valid document. The launcher store already
+/// `.bak`-preserves its lossy-but-valid documents; this is the same
+/// guard for settings. NOT lossy: foreign/unknown keys (the per-key
+/// merge preserves them verbatim), absent keys, value-preserving
+/// numeric spellings (`7.0`, `0`/`1` for a bool — the coercions
+/// [`coerce_numeric_spelling`] applies), a stored `Window*` `-1`
+/// (the unset/clamp-to-0 sentinel the load normalizes), and the
+/// deliberate `PausePlayKey == 19` migration. A document that does
+/// not strict-parse as an object is not lossy here — that is
+/// [`preserve_corrupt_store`]'s case.
+fn settings_document_is_lossy(text: &str) -> bool {
+    let Ok(serde_json::Value::Object(raw)) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    let Ok(loaded) = settings_to_json_map(&settings_from_store_text(text)) else {
+        return false;
+    };
+    // The migration rewrites PausePlayKey (and its modifier) by
+    // design; only a modifier the migration itself overwrote with
+    // a different chord counts as lost.
+    let migrating = raw.get("PausePlayKey").and_then(serde_json::Value::as_f64) == Some(19.0);
+    raw.iter().any(|(key, value)| {
+        let known = loaded.contains_key(key)
+            || matches!(
+                key.as_str(),
+                "WindowTop" | "WindowLeft" | "WindowWidth" | "WindowHeight"
+            );
+        if !known || (migrating && key == "PausePlayKey") {
+            return false;
+        }
+        !stored_value_is_preserving(key, value, loaded.get(key))
+    })
+}
+
+/// Whether `raw` denotes exactly the loaded value `loaded` for
+/// `key`, under the spellings load coerces without losing
+/// information (see [`settings_document_is_lossy`]).
+fn stored_value_is_preserving(
+    key: &str,
+    raw: &serde_json::Value,
+    loaded: Option<&serde_json::Value>,
+) -> bool {
+    // A stored Window* -1 is the unset sentinel: size keys omit it
+    // on save, origin keys normalize it to the clamped 0. Either
+    // way the stored -1 and the loaded form mean the same thing.
+    if matches!(
+        key,
+        "WindowTop" | "WindowLeft" | "WindowWidth" | "WindowHeight"
+    ) && raw.as_f64() == Some(-1.0)
+    {
+        return true;
+    }
+    let Some(loaded) = loaded else {
+        return false;
+    };
+    if raw == loaded {
+        return true;
+    }
+    // Integral-float spelling of an integer field (`7.0` loads as
+    // 7); the loaded side is always an in-range integer or bool,
+    // so the f64 comparison cannot round a distinct raw value onto
+    // it — a raw magnitude that large clamps/defaults far away.
+    if let (Some(raw_n), Some(loaded_n)) = (raw.as_f64(), loaded.as_f64()) {
+        return raw_n == loaded_n;
+    }
+    // Numeric spelling of a boolean field (`0`/`1`/`2` load as
+    // false/true/true).
+    if let (Some(raw_n), Some(loaded_b)) = (raw.as_f64(), loaded.as_bool()) {
+        return raw_n.is_finite() && raw_n.fract() == 0.0 && (raw_n != 0.0) == loaded_b;
+    }
+    false
+}
+
+/// Whether a STRICT-parsed license document would lose content on
+/// save: [`save_license_to`] writes only `Email`/`Code`, so a
+/// wrong-typed credential field (dropped to empty by the lenient
+/// load) or any foreign/future key would be destroyed silently —
+/// the same lossy-but-valid class [`settings_document_is_lossy`]
+/// guards. A non-object document is [`preserve_corrupt_store`]'s
+/// case, not this one's.
+fn license_document_is_lossy(text: &str) -> bool {
+    let Ok(serde_json::Value::Object(raw)) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    raw.iter()
+        .any(|(key, value)| !matches!(key.as_str(), "Email" | "Code") || !value.is_string())
+}
+
+/// Whether a STRICT-parsed recent-files document would lose
+/// content on save: the load keeps only the first
+/// [`MAX_RECENT_FILES`] unique non-blank string entries, so a
+/// non-string element, a blank/duplicate entry, or entries past
+/// the cap would be destroyed by the next save with no trace. A
+/// non-array document is [`preserve_corrupt_store`]'s case.
+fn recent_document_is_lossy(text: &str) -> bool {
+    let Ok(serde_json::Value::Array(raw)) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    let mut entries = Vec::with_capacity(raw.len());
+    for value in &raw {
+        let Some(entry) = value.as_str() else {
+            return true;
+        };
+        entries.push(entry.to_string());
+    }
+    clean_recent_files(entries.clone()) != entries
 }
 
 /// Coerce the unambiguous numeric spellings a hand editor or sync
@@ -3292,7 +3550,7 @@ pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    preserve_corrupt_store(path, StoreShape::Object);
+    preserve_store_before_save(path, StoreShape::Object, settings_document_is_lossy);
     let _save_lock = acquire_settings_save_lock(path);
     // Sanitize a clone before serializing: load already clamps
     // hand-edited garbage, but an in-memory value set after load
@@ -3539,7 +3797,7 @@ pub fn save_recent_files_to(path: &Path, files: &[String]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    preserve_corrupt_store(path, StoreShape::Array);
+    preserve_store_before_save(path, StoreShape::Array, recent_document_is_lossy);
     let json =
         serde_json::to_string(files).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     write_json_atomic(path, &json)
@@ -3734,7 +3992,7 @@ pub fn save_license_to(path: &Path, record: &LicenseRecord) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    preserve_corrupt_store(path, StoreShape::Object);
+    preserve_store_before_save(path, StoreShape::Object, license_document_is_lossy);
     let json =
         serde_json::to_string(record).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     // Email+Code credentials: `write_json_atomic` creates the tmp file
@@ -4501,6 +4759,151 @@ mod tests {
             fs::read(path.with_file_name("data.json.bak")).unwrap(),
             b"[{\"PlaybackSpeed\": 9}]"
         );
+    }
+
+    #[test]
+    fn lossy_valid_store_preserved_as_bak_on_save() {
+        // A syntactically valid document can still load LOSSY: a
+        // wrong-typed or out-of-range known field falls back /
+        // clamps at load and the garbage-heal merge then rewrites
+        // it on the first save. That used to destroy the original
+        // spelling silently (the corrupt guard saw a valid
+        // document); it must be `.bak`-preserved with a warning,
+        // like the launcher store's lossy documents.
+        let path = temp_file("lossy-settings-bak");
+        let original =
+            br#"{"PlaybackSpeed":"9","EnableKeyboardRecording":"false","NumberOfPlaybacks":7,"ForeignKey":1}"#;
+        fs::write(&path, original).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.playback_speed, 5);
+        assert!(loaded.enable_keyboard_recording);
+        assert_eq!(loaded.number_of_playbacks, 7);
+        save_settings_to(&path, &loaded).unwrap();
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            original
+        );
+        // The save still healed the garbage and kept the foreign
+        // key and the intact sibling.
+        let healed = fs::read_to_string(&path).unwrap();
+        assert!(healed.contains("\"ForeignKey\":1"), "{healed}");
+        assert_eq!(load_settings_from(&path).number_of_playbacks, 7);
+
+        // Out-of-range values the sanitize clamps are lossy too.
+        let path = temp_file("lossy-settings-clamp-bak");
+        let original = br#"{"PlaybackSpeed":1000,"AbortPlayKey":999999}"#;
+        fs::write(&path, original).unwrap();
+        save_settings_to(&path, &load_settings_from(&path)).unwrap();
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            original
+        );
+
+        // License: a wrong-typed credential field and a foreign
+        // key would both be dropped by the save.
+        let path = temp_file("lossy-license-bak");
+        let original = br#"{"Email":123,"Code":"XYZ","FutureKey":true}"#;
+        fs::write(&path, original).unwrap();
+        let record = load_license_from(&path);
+        assert_eq!(record.email, "");
+        assert_eq!(record.code, "XYZ");
+        save_license_to(&path, &record).unwrap();
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            original
+        );
+        assert_eq!(load_license_from(&path).code, "XYZ");
+
+        // Recent: non-string / duplicate / over-cap entries are
+        // dropped by the load and must not vanish silently.
+        let path = temp_file("lossy-recent-bak");
+        let original = br#"["/a.mcr",123,"/a.mcr","/b.mcr","/c.mcr","/d.mcr","/e.mcr","/f.mcr"]"#;
+        fs::write(&path, original).unwrap();
+        let files = load_recent_files_from(&path);
+        assert_eq!(files, ["/a.mcr", "/b.mcr", "/c.mcr", "/d.mcr", "/e.mcr"]);
+        save_recent_files_to(&path, &files).unwrap();
+        assert_eq!(
+            fs::read(path.with_file_name("data.json.bak")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn clean_and_coerced_stores_not_preserved_on_save() {
+        // Value-preserving spellings load as the value they denote,
+        // so rewriting them loses nothing and must not litter a
+        // `.bak`: integral floats, numeric bools, a stored
+        // `Window*` -1 sentinel, the PausePlayKey migration, and
+        // foreign keys (preserved verbatim by the merge).
+        let path = temp_file("coerced-no-bak");
+        fs::write(
+            &path,
+            br#"{"PlaybackSpeed":9.0,"EnableKeyboardRecording":0,"WindowTop":-1,"WindowWidth":-1,"PausePlayKey":19,"PausePlayKeyMod":2,"ForeignKey":"x"}"#,
+        )
+        .unwrap();
+        save_settings_to(&path, &load_settings_from(&path)).unwrap();
+        assert!(!path.with_file_name("data.json.bak").exists());
+
+        let path = temp_file("clean-license-no-bak");
+        fs::write(&path, br#"{"Email":"a@b.c","Code":"XYZ"}"#).unwrap();
+        save_license_to(&path, &load_license_from(&path)).unwrap();
+        assert!(!path.with_file_name("data.json.bak").exists());
+
+        let path = temp_file("clean-recent-no-bak");
+        fs::write(&path, br#"["/a.mcr","/b.mcr"]"#).unwrap();
+        save_recent_files_to(&path, &load_recent_files_from(&path)).unwrap();
+        assert!(!path.with_file_name("data.json.bak").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_regular_store_fails_fast_and_is_never_clobbered() {
+        // A store path that is a FIFO (or a symlink repointed at a
+        // device) used to block the load's read indefinitely — or
+        // stream `/dev/zero` into memory without end — and the
+        // preserve-before-save read hung the same way before the
+        // write could refuse the node. Loads must fall back to
+        // defaults immediately, saves must error, and the node
+        // itself must survive untouched.
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        let path = temp_file("fifo-settings");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+        assert_eq!(load_settings_from(&path).playback_speed, 5);
+        assert!(save_settings_to(&path, &Settings::default()).is_err());
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
+        assert!(!path.with_file_name("data.json.bak").exists());
+
+        let path = temp_file("devzero-settings");
+        std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
+        assert_eq!(load_settings_from(&path).playback_speed, 5);
+        assert!(save_settings_to(&path, &Settings::default()).is_err());
+        assert!(fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
+    fn oversized_store_renamed_aside_on_save() {
+        // An over-cap store (sync-duplicated into tens of MB) must
+        // not be read whole at load, and the first save must not
+        // silently replace bytes nobody loaded: the original is
+        // renamed aside to `.bak` intact.
+        let path = temp_file("oversized-settings");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_STORE_BYTES + 1).unwrap();
+        drop(file);
+        assert_eq!(load_settings_from(&path).playback_speed, 5);
+        save_settings_to(&path, &Settings::default()).unwrap();
+        assert_eq!(
+            fs::metadata(path.with_file_name("data.json.bak"))
+                .unwrap()
+                .len(),
+            MAX_STORE_BYTES + 1
+        );
+        assert_eq!(load_settings_from(&path).playback_speed, 5);
     }
 
     #[test]
