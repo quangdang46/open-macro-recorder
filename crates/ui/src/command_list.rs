@@ -757,14 +757,21 @@ pub const COMMAND_ROW_H: f32 = 17.0;
 /// must not fight a manual scroll — and a row that stays fully
 /// visible needs no scroll at all.
 ///
-/// Candidates, in order: the first selected row (the
-/// Edit/Play-from-cursor target, and the head of the Delete set),
-/// then the focused row (`current`, the keyboard/Space target —
-/// e.g. the bottom end of a Shift range whose head stays
-/// visible, or a Ctrl+arrow focus move away from the selection).
-/// The first candidate the shrink actually hid wins; the reveal
-/// itself is the list's minimum-scroll `scroll-request`, pinning
-/// the row to the viewport bottom for the rest of a drag-shrink.
+/// Every selected row and the focused row (`current`, the
+/// keyboard/Space target) are candidates: examining only the
+/// selection head and `current` let a visible head/focus mask a
+/// selected row the shrink had clipped — a non-contiguous
+/// selection whose last Ctrl+click landed on the visible row, a
+/// Shift+Up range whose focus sits at its visible top end, or a
+/// Select All (which leaves `current` unset) viewed from its
+/// bottom rows. The bottommost candidate the shrink actually
+/// hid wins: the reveal is the list's minimum-scroll
+/// `scroll-request`, so pinning that row to the viewport bottom
+/// keeps every clipped candidate above it visible too, and it
+/// stays pinned for the rest of a drag-shrink. A span taller
+/// than the viewport only reveals rows that were visible before
+/// the shrink — rows already below the viewport are never
+/// yanked into view.
 pub fn resize_reveal_target(
     selection: &[usize],
     current: Option<usize>,
@@ -786,10 +793,99 @@ pub fn resize_reveal_target(
         was_visible && now_clipped
     };
     selection
-        .first()
+        .iter()
         .copied()
+        .chain(current)
         .filter(|&row| hid(row))
-        .or_else(|| current.filter(|&row| hid(row)))
+        .max()
+}
+
+/// Row a stranded viewport should reveal to clamp back to the
+/// content bottom, or `None` when the scroll offset is in range.
+/// The Flickable does not clamp its content offset when the
+/// content shrinks, so loading a shorter macro (or New, or
+/// deleting through the end) while scrolled deep leaves the
+/// viewport past the last row, showing blank space. Revealing
+/// the first row at/past the maximum scroll offset with the
+/// minimum-scroll `scroll-request` clamps the offset to that
+/// maximum. Manual scrolling cannot pass the maximum, so the
+/// clamp never fights the user. An empty list has no row to
+/// reveal (the next insert queues its own reveal), and an
+/// unlaid-out viewport (non-positive/NaN height) never clamps.
+pub fn stranded_clamp_target(row_count: usize, viewport_h: f32, scroll_y: f32) -> Option<usize> {
+    if row_count == 0 || !(viewport_h > 0.5) {
+        return None;
+    }
+    let max_scroll = (row_count as f32 * COMMAND_ROW_H - viewport_h).max(0.0);
+    (scroll_y > max_scroll + 0.5)
+        .then(|| ((max_scroll / COMMAND_ROW_H).ceil() as usize).min(row_count - 1))
+}
+
+/// Row a row REMOVAL should reveal, or `None` to leave the scroll
+/// position alone. Removing rows shifts every surviving row
+/// below them up while the scroll offset stays put, so a
+/// surviving selected/focused row near the viewport top can
+/// slide above it — Edit/Delete/Play-from-cursor then act on a
+/// row the user cannot see. (Direct delete/cut select the
+/// neighbour and queue its reveal unconditionally; this covers
+/// the removal-only undo/redo paths, where part of the selection
+/// survives and no reveal was queued.) Reveal only when the
+/// removal itself hid the row: it shifted up (a removed row sat
+/// at/above it), was (at least partly) visible before, and is
+/// clipped at the viewport top after. A row the user had
+/// already scrolled away from — or had left partly clipped at
+/// the top, with the removal only taking rows below it — stays
+/// put: undo/redo must not fight a manual scroll. Every
+/// selected row and the focused row are candidates (a visible
+/// head must not mask a hidden focus, or vice versa); the
+/// topmost hidden one wins, since the minimum-scroll reveal
+/// top-aligns it and brings the rest back below it.
+/// `removed_positions` are the pre-removal indices actually
+/// removed, ascending. Failing a hidden candidate, a viewport
+/// stranded past the shrunken content clamps via
+/// [`stranded_clamp_target`].
+pub fn removal_reveal_target(
+    selection: &[usize],
+    current: Option<usize>,
+    removed_positions: &[usize],
+    row_count: usize,
+    scroll_y: f32,
+    viewport_h: f32,
+) -> Option<usize> {
+    if row_count == 0 || !(viewport_h > 0.5) {
+        return None;
+    }
+    if !removed_positions.is_empty() {
+        let hid = |row: usize| {
+            // The candidate's pre-removal index: each removed row
+            // at/above it pushed it one row up.
+            let mut before = row;
+            for &pos in removed_positions {
+                if pos <= before {
+                    before += 1;
+                }
+            }
+            let before_top = before as f32 * COMMAND_ROW_H;
+            let was_visible = before_top + COMMAND_ROW_H > scroll_y + 0.5
+                && before_top < scroll_y + viewport_h - 0.5;
+            let now_clipped_top = row as f32 * COMMAND_ROW_H < scroll_y - 0.5;
+            // `before > row`: the removal actually shifted this
+            // row up. Without it, a row already partly clipped at
+            // the top would be revealed by a removal that only
+            // took rows below it.
+            before > row && was_visible && now_clipped_top
+        };
+        if let Some(row) = selection
+            .iter()
+            .copied()
+            .chain(current)
+            .filter(|&row| hid(row))
+            .min()
+        {
+            return Some(row);
+        }
+    }
+    stranded_clamp_target(row_count, viewport_h, scroll_y)
 }
 
 #[cfg(test)]
@@ -1435,14 +1531,47 @@ mod tests {
             resize_reveal_target(&[9], Some(2), 170.0, 136.0, 0.0),
             Some(9)
         );
-        // Both candidates clipped: selection head wins (the
-        // Edit/Play-from-cursor target).
+        // Both candidates clipped: the bottommost clipped row
+        // wins — pinning it to the viewport bottom keeps the
+        // head visible above it, while revealing the head alone
+        // would leave the row below it clipped.
         assert_eq!(
             resize_reveal_target(&[8, 9], Some(9), 170.0, 102.0, 0.0),
-            Some(8)
+            Some(9)
+        );
+        // A visible head/focus must not mask a clipped selected
+        // row: non-contiguous selection whose last Ctrl+click
+        // landed on the visible row, and a Shift+Up range whose
+        // focus sits at its visible top end.
+        assert_eq!(
+            resize_reveal_target(&[2, 9], Some(2), 170.0, 136.0, 0.0),
+            Some(9)
+        );
+        assert_eq!(
+            resize_reveal_target(&[7, 8, 9], Some(7), 170.0, 136.0, 0.0),
+            Some(9)
+        );
+        // Span taller than the viewport (Select All, current
+        // unset): only rows visible before the shrink count.
+        // From the top, the bottommost of those is row 9 — the
+        // rows already below the viewport are not yanked in.
+        let all: Vec<usize> = (0..20).collect();
+        assert_eq!(resize_reveal_target(&all, None, 170.0, 136.0, 0.0), Some(9));
+        // Viewed from the bottom rows, the shrink clips the last
+        // row even though the selection head is far above.
+        assert_eq!(
+            resize_reveal_target(&all, None, 170.0, 136.0, 170.0),
+            Some(19)
+        );
+        // A selected row already scrolled away below is not
+        // yanked back by a shrink that leaves the visible
+        // selection untouched.
+        assert_eq!(
+            resize_reveal_target(&[2, 19], Some(2), 170.0, 136.0, 0.0),
+            None
         );
         // No focused row (Select All leaves current unset): the
-        // selection head alone decides.
+        // selection alone decides.
         assert_eq!(resize_reveal_target(&[9], None, 170.0, 136.0, 0.0), Some(9));
         // No selection, focused row clipped: reveal the focus.
         assert_eq!(
@@ -1517,6 +1646,111 @@ mod tests {
         assert!(
             list.contains(concat!("out property <length> list-", "scroll-y")),
             "command list must expose its rows scroll offset"
+        );
+    }
+
+    /// Removing rows above a surviving selected/focused row
+    /// (removal-only undo/redo) shifts it up under a fixed scroll
+    /// offset, so it can slide above the viewport and
+    /// Edit/Delete/Play-from-cursor then act on it invisibly.
+    /// The removal must reveal it (minimum scroll) — but only
+    /// when the removal itself hid it, never yanking back a row
+    /// the user scrolled away from. Row pitch 17px; the viewport
+    /// below is 170px (10 rows) scrolled to row 5 (85px), so
+    /// rows 5..15 are visible.
+    #[test]
+    fn removal_reveals_shifted_selection() {
+        // Five rows above the selection removed: the head was
+        // row 8 (visible), now row 3 (above the viewport).
+        // Reveal the head; top-aligning it brings row 7 back too.
+        assert_eq!(
+            removal_reveal_target(&[3, 7], Some(7), &[0, 1, 2, 3, 4], 100, 85.0, 170.0),
+            Some(3)
+        );
+        // A scrolled-away head must not mask the focused row the
+        // removal hid: head row 0 was already above the viewport
+        // before, focus was row 12 (visible) and is now row 4.
+        assert_eq!(
+            removal_reveal_target(
+                &[0, 4],
+                Some(4),
+                &[1, 2, 3, 4, 5, 6, 7, 8],
+                100,
+                85.0,
+                170.0
+            ),
+            Some(4)
+        );
+        // Selection still visible after the shift: no scroll.
+        assert_eq!(
+            removal_reveal_target(&[6], Some(6), &[0], 100, 85.0, 170.0),
+            None
+        );
+        // Already scrolled away above before the removal: the
+        // removal shifted it further up, but undo/redo must not
+        // fight the manual scroll.
+        assert_eq!(
+            removal_reveal_target(&[2], Some(2), &[0, 1], 100, 85.0, 170.0),
+            None
+        );
+        // Removal only below the selection: it did not move, so
+        // a row left partly clipped at the top stays put.
+        assert_eq!(
+            removal_reveal_target(&[5], Some(5), &[20, 21], 100, 93.0, 170.0),
+            None
+        );
+        // Nothing removed / nothing left / unlaid-out viewport:
+        // no reveal.
+        assert_eq!(
+            removal_reveal_target(&[3], Some(3), &[], 100, 85.0, 170.0),
+            None
+        );
+        assert_eq!(removal_reveal_target(&[], None, &[0], 0, 85.0, 170.0), None);
+        assert_eq!(
+            removal_reveal_target(&[3], Some(3), &[0], 100, 85.0, 0.0),
+            None
+        );
+        assert_eq!(
+            removal_reveal_target(&[3], Some(3), &[0], 100, 85.0, f32::NAN),
+            None
+        );
+        // Failing a hidden candidate, a viewport stranded past
+        // the shrunken content clamps to the content bottom:
+        // 12 rows, max scroll 34px, first row at/past it is 2.
+        assert_eq!(
+            removal_reveal_target(&[11], Some(11), &[0], 12, 300.0, 170.0),
+            Some(2)
+        );
+
+        // The stranded clamp on its own (shorter macro loaded /
+        // New while scrolled deep): a one-row list reveals row 0
+        // so it is not left above a blank viewport.
+        assert_eq!(stranded_clamp_target(1, 170.0, 500.0), Some(0));
+        assert_eq!(stranded_clamp_target(12, 170.0, 300.0), Some(2));
+        // In-range offsets, an empty list and an unlaid-out
+        // viewport never clamp.
+        assert_eq!(stranded_clamp_target(100, 170.0, 85.0), None);
+        assert_eq!(stranded_clamp_target(12, 170.0, 34.0), None);
+        assert_eq!(stranded_clamp_target(0, 170.0, 500.0), None);
+        assert_eq!(stranded_clamp_target(1, 0.0, 500.0), None);
+        assert_eq!(stranded_clamp_target(1, f32::NAN, 500.0), None);
+
+        // The shell-tick wiring is pinned at source level: it
+        // must consume the recorded removal positions and run the
+        // stranded clamp (needles assembled so this test's own
+        // source does not count).
+        let main = include_str!("main.rs");
+        assert!(
+            main.contains(concat!("take_pending_removal_", "positions()")),
+            "shell tick must consume recorded removal positions for the reveal"
+        );
+        assert!(
+            main.contains(concat!("removal_reveal_", "target(")),
+            "shell tick must reveal a selection a removal hid above the viewport"
+        );
+        assert!(
+            main.contains(concat!("stranded_clamp_", "target(")),
+            "shell tick must clamp a viewport stranded past shrunken content"
         );
     }
 }
