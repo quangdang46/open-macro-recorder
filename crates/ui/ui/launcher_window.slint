@@ -259,8 +259,13 @@ export component LauncherWindow inherits DialogWindow {
     // EnsureVisible). Rust sets the row index; the Flickable recentres.
     in-out property <int> scroll-request: -1;
     /// Rows viewport height (listview minus the 21px header) — Rust reads
-    /// this for PageUp/PageDown step size.
+    /// this for PageUp/PageDown step size and to spot a viewport shrink
+    /// that would hide the focused/selected row.
     out property <length> list-viewport-h: listview.height - 21px;
+    /// Rows scroll offset (content y at the viewport top) — Rust reads
+    /// this on a viewport shrink to tell a row the shrink hid from one
+    /// the user had already scrolled away from.
+    out property <length> list-scroll-y: listview.scroll-y;
 
     /// `lstHotKeys` is TabIndex 1 — the first tabbable control, so it
     /// owns focus whenever the form is shown. Called by the bin after
@@ -431,6 +436,8 @@ export component LauncherWindow inherits DialogWindow {
             private property <length> col1-w: 270px;
             private property <length> content-h: root.rows.length * listview.row-h;
             private property <length> view-h: flick.height;
+            // Exposed for `root.list-scroll-y` (see there).
+            out property <length> scroll-y: -flick.content-y;
             private property <length> max-scroll: max(listview.content-h - listview.view-h, 0px);
             private property <length> arrow-h: 17px;
             // Track height between the arrow buttons — the proportional
