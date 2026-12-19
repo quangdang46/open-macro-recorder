@@ -3265,7 +3265,11 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
         .and_then(|path| {
             let mut store = app::scheduler::ScheduledMacros::platform_default()?;
             store.load();
-            dialogs_misc::existing_schedule_spec(&store.all, path)
+            // One bounded identity batch for every stored
+            // spelling that can still win (unknown stays
+            // not-the-same), not a pairwise probe per entry.
+            app::scheduler::matching_scheduled_entry(&store.all, path)
+                .map(dialogs_misc::ScheduleSpec::from_entry)
         })
         .unwrap_or_else(dialogs_misc::ScheduleSpec::new);
     let draft = dialogs_misc::ScheduleDraft::from_spec(

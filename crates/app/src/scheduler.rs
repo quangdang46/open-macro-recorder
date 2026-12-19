@@ -5437,12 +5437,12 @@ fn same_sched_file_with_keys(
 /// The probe is bounded ([`sched_file_keys`]): a spelling on a
 /// dead network share cannot hang the caller, and an
 /// unverifiable pair is conservatively NOT the same file (see
-/// [`same_sched_file_with_keys`]). Batch callers (`apply_all`,
-/// `register`, [`colliding_schedule_entry`]) probe the whole
-/// store once in one bounded batch instead of pairwise;
-/// the dialog prefill's per-entry calls share the skip registry,
-/// so a dead spelling costs the budget at most once per TTL
-/// window. Empty spellings never match.
+/// [`same_sched_file_with_keys`]). Callers comparing one spelling
+/// against many — dialog prefill ([`matching_scheduled_entry`]),
+/// collision confirm ([`colliding_schedule_entry`]) — use the
+/// batch form ([`scheduled_files_match`]) so the whole comparison
+/// set probes once instead of pairwise. Empty spellings never
+/// match.
 pub fn same_scheduled_file(a: &str, b: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
@@ -5452,6 +5452,119 @@ pub fn same_scheduled_file(a: &str, b: &str) -> bool {
     }
     let keys = sched_file_keys(&[a, b]);
     same_sched_file_with_keys(&keys, a, b)
+}
+
+/// Batch form of [`same_scheduled_file`]: whether each spelling
+/// in `spellings` names the same file as `candidate`, in input
+/// order. Every spelling that needs identity probing — distinct,
+/// non-empty, not already the candidate's exact spelling — plus
+/// the candidate itself goes through ONE bounded probe batch
+/// ([`sched_file_keys`]: one worker, progress deadline, total
+/// ceiling, skip registry and rotation shared with every other
+/// scheduler batch), instead of one pairwise batch per spelling
+/// re-probing the candidate every time: on a slow share the
+/// pairwise form paid the candidate probe (and a fresh progress
+/// budget) per distinct spelling, with no total ceiling across
+/// the set. Exact spellings match and empty spellings (or an
+/// empty candidate) never match, both without probing, exactly
+/// as [`same_scheduled_file`]. A spelling the batch could not
+/// verify is conservatively NOT the same file. Nothing is
+/// cached across calls — verdicts live only in the returned
+/// vector, so the next dialog open re-probes (the skip registry
+/// alone remembers a spelling proven stuck, as for every batch).
+/// Input order is the probe priority (subject to the rotation
+/// putting previously starved spellings first), so callers that
+/// prefer one end of the set under truncation order it first.
+pub fn scheduled_files_match(candidate: &str, spellings: &[&str]) -> Vec<bool> {
+    scheduled_files_match_with(candidate, spellings, sched_file_keys)
+}
+
+/// [`scheduled_files_match`] with the probe batch injected, so
+/// the one-batch behaviour is testable without a slow filesystem.
+fn scheduled_files_match_with<F>(candidate: &str, spellings: &[&str], batch: F) -> Vec<bool>
+where
+    F: FnOnce(&[&str]) -> HashMap<String, Option<SchedFileKey>>,
+{
+    if candidate.is_empty() {
+        return vec![false; spellings.len()];
+    }
+    // Distinct spellings needing a probe, first-seen order, the
+    // candidate first: every verdict needs its key, and if its
+    // share is the dead one the batch gives up at the progress
+    // deadline without probing spellings whose verdicts are
+    // already decided (unknown candidate = not-the-same). Exact
+    // and empty spellings never enter the batch.
+    let mut probe: Vec<&str> = vec![candidate];
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    seen.insert(candidate);
+    for spelling in spellings {
+        if !spelling.is_empty() && seen.insert(spelling) {
+            probe.push(spelling);
+        }
+    }
+    if probe.len() == 1 {
+        // Every spelling is the exact candidate or empty.
+        return spellings.iter().map(|s| *s == candidate).collect();
+    }
+    let keys = batch(&probe);
+    spellings
+        .iter()
+        .map(|s| same_sched_file_with_keys(&keys, s, candidate))
+        .collect()
+}
+
+/// The stored entry scheduling `candidate` would edit — the
+/// schedule-dialog prefill lookup. Matching is by file identity
+/// ([`scheduled_files_match`]), not task name and not exact
+/// spelling: a symlink/`./`/case-variant spelling of a stored
+/// file IS that file and must prefill its schedule, while a
+/// same-basename macro in another folder is a different file.
+/// With duplicate entries for the file (hand-edited store) the
+/// last one wins, matching `apply_all`. An unverifiable entry
+/// is conservatively not the same file, so it never prefills on
+/// a guess.
+///
+/// Identity for every spelling that can still win is probed as
+/// ONE bounded batch. Entries before the last exact-spelling
+/// entry can never win (the exact entry beats them whatever
+/// their identity), so they are not probed at all — with the
+/// exact entry last, prefill probes nothing and still hits
+/// while its share is dead. The remaining spellings probe
+/// latest-first, so a batch truncated at the total ceiling
+/// starves the earliest (lowest-priority) entries, never the
+/// effective last one.
+pub fn matching_scheduled_entry<'a>(
+    entries: &'a [ScheduledMacro],
+    candidate: &str,
+) -> Option<&'a ScheduledMacro> {
+    matching_scheduled_entry_with(entries, candidate, sched_file_keys)
+}
+
+/// [`matching_scheduled_entry`] with the probe batch injected.
+fn matching_scheduled_entry_with<'a, F>(
+    entries: &'a [ScheduledMacro],
+    candidate: &str,
+    batch: F,
+) -> Option<&'a ScheduledMacro>
+where
+    F: FnOnce(&[&str]) -> HashMap<String, Option<SchedFileKey>>,
+{
+    if candidate.is_empty() {
+        return None;
+    }
+    let start = entries
+        .iter()
+        .rposition(|e| e.file == candidate)
+        .unwrap_or(0);
+    let considered = &entries[start..];
+    let spellings: Vec<&str> = considered.iter().rev().map(|e| e.file.as_str()).collect();
+    let verdicts = scheduled_files_match_with(candidate, &spellings, batch);
+    considered
+        .iter()
+        .rev()
+        .zip(verdicts)
+        .find(|(_, same)| *same)
+        .map(|(entry, _)| entry)
 }
 
 /// The stored entry that registering `macro_file_path` would silently
@@ -5472,10 +5585,14 @@ pub fn same_scheduled_file(a: &str, b: &str) -> bool {
 /// the last one is the effective registration, so it is the one
 /// returned.
 ///
-/// Identity is probed as ONE bounded batch over the entries plus
-/// the candidate: an unverifiable entry is conservatively not
-/// the same file, so a same-slot entry still surfaces for the
-/// confirm instead of being silently overwritten on a guess.
+/// Identity is probed as ONE bounded batch
+/// ([`scheduled_files_match`]) over the candidate plus the
+/// same-slot entries — the only spellings whose identity can
+/// change the verdict — latest first, so truncation starves
+/// the earliest entries: an unverifiable entry is
+/// conservatively not the same file, so a same-slot entry still
+/// surfaces for the confirm instead of being silently
+/// overwritten on a guess.
 pub fn colliding_schedule_entry<'a>(
     entries: &'a [ScheduledMacro],
     macro_file_path: &str,
@@ -5485,13 +5602,18 @@ pub fn colliding_schedule_entry<'a>(
         ..ScheduledMacro::default()
     };
     let name = task_name(&probe);
-    let mut spellings: Vec<&str> = entries.iter().map(|e| e.file.as_str()).collect();
-    spellings.push(macro_file_path);
-    let keys = sched_file_keys(&spellings);
-    entries.iter().rev().find(|e| {
-        !same_sched_file_with_keys(&keys, &e.file, macro_file_path)
-            && task_names_same_slot(&task_name(e), &name)
-    })
+    let considered: Vec<&ScheduledMacro> = entries
+        .iter()
+        .rev()
+        .filter(|e| task_names_same_slot(&task_name(e), &name))
+        .collect();
+    let spellings: Vec<&str> = considered.iter().map(|e| e.file.as_str()).collect();
+    let verdicts = scheduled_files_match(macro_file_path, &spellings);
+    considered
+        .into_iter()
+        .zip(verdicts)
+        .find(|(_, same)| !same)
+        .map(|(entry, _)| entry)
 }
 
 /// `Path.GetFileName` equivalent: substring after the last platform
@@ -9747,6 +9869,184 @@ mod tests {
         );
     }
 
+    fn fake_sched_key(resolved: &str, hard: Option<(u64, u64)>) -> Option<SchedFileKey> {
+        Some(SchedFileKey {
+            is_file: true,
+            hard,
+            resolved: PathBuf::from(resolved),
+        })
+    }
+
+    /// The batch identity API submits every distinct spelling
+    /// needing comparison — plus the candidate, once — as ONE
+    /// probe batch, however many entries spell it, instead of a
+    /// pairwise batch per spelling re-probing the candidate.
+    /// Exact/empty spellings never probe, an unverifiable
+    /// spelling (unknown or missing key) is NOT the same file,
+    /// and resolved-path / hard-link aliases still match.
+    #[test]
+    fn scheduled_files_match_batches_distinct_spellings_once() {
+        let mut keys: HashMap<String, Option<SchedFileKey>> = HashMap::new();
+        keys.insert(
+            "/tmp/x.mcr".into(),
+            fake_sched_key("/tmp/x.mcr", Some((1, 7))),
+        );
+        keys.insert("/alias/x.mcr".into(), fake_sched_key("/tmp/x.mcr", None));
+        keys.insert(
+            "/hard/x.mcr".into(),
+            fake_sched_key("/hard/x.mcr", Some((1, 7))),
+        );
+        keys.insert(
+            "/other/x.mcr".into(),
+            fake_sched_key("/other/x.mcr", Some((1, 9))),
+        );
+        keys.insert("/slow/x.mcr".into(), None);
+        // "/missing/x.mcr" deliberately absent from the batch result.
+
+        let mut calls = 0;
+        let mut probed: Vec<String> = Vec::new();
+        let spellings = [
+            "/other/x.mcr",
+            "/alias/x.mcr",
+            "/other/x.mcr",
+            "/tmp/x.mcr",
+            "",
+            "/hard/x.mcr",
+            "/slow/x.mcr",
+            "/missing/x.mcr",
+            "/alias/x.mcr",
+        ];
+        let verdicts = scheduled_files_match_with("/tmp/x.mcr", &spellings, |probe| {
+            calls += 1;
+            probed = probe.iter().map(|s| s.to_string()).collect();
+            keys.clone()
+        });
+        assert_eq!(calls, 1, "one batch for the whole comparison set");
+        assert_eq!(
+            probed,
+            [
+                "/tmp/x.mcr",
+                "/other/x.mcr",
+                "/alias/x.mcr",
+                "/hard/x.mcr",
+                "/slow/x.mcr",
+                "/missing/x.mcr"
+            ],
+            "candidate once, then each distinct non-exact spelling once"
+        );
+        assert_eq!(
+            verdicts,
+            [false, true, false, true, false, true, false, false, true],
+            "different / alias / exact / hard-link / unknown / missing"
+        );
+
+        // Exact and empty spellings only: no batch at all, so an
+        // exact-match prefill still hits while its share is dead.
+        let mut calls = 0;
+        let verdicts = scheduled_files_match_with("/tmp/x.mcr", &["", "/tmp/x.mcr"], |_| {
+            calls += 1;
+            HashMap::new()
+        });
+        assert_eq!(verdicts, [false, true]);
+        assert_eq!(calls, 0);
+
+        // Empty candidate never matches and never probes.
+        let verdicts = scheduled_files_match_with("", &["", "/tmp/x.mcr"], |_| {
+            calls += 1;
+            HashMap::new()
+        });
+        assert_eq!(verdicts, [false, false]);
+        assert_eq!(calls, 0);
+    }
+
+    /// Prefill selection over the batch API: last matching entry
+    /// wins, entries before the last exact entry are not probed
+    /// (they cannot win), an exact entry last probes nothing, an
+    /// unknown alias never beats the exact entry, and nothing is
+    /// cached across calls — a second open submits a fresh batch.
+    #[test]
+    fn matching_scheduled_entry_batches_and_last_wins() {
+        let mut keys: HashMap<String, Option<SchedFileKey>> = HashMap::new();
+        keys.insert("/tmp/x.mcr".into(), fake_sched_key("/tmp/x.mcr", None));
+        keys.insert("/alias/x.mcr".into(), fake_sched_key("/tmp/x.mcr", None));
+        keys.insert("/other/x.mcr".into(), fake_sched_key("/other/x.mcr", None));
+        keys.insert("/slow/x.mcr".into(), None);
+
+        // Alias after the exact entry wins; the alias before it
+        // is never probed. Spellings probe latest-first.
+        let entries = vec![
+            file_entry("/alias/x.mcr", Frequency::Daily),
+            file_entry("/tmp/x.mcr", Frequency::Weekly),
+            file_entry("/other/x.mcr", Frequency::Daily),
+            file_entry("/alias/x.mcr", Frequency::Monthly),
+        ];
+        let mut calls = 0;
+        let mut probed: Vec<String> = Vec::new();
+        let hit = matching_scheduled_entry_with(&entries, "/tmp/x.mcr", |probe| {
+            calls += 1;
+            probed = probe.iter().map(|s| s.to_string()).collect();
+            keys.clone()
+        })
+        .expect("later alias entry prefills");
+        assert_eq!(hit.frequency, Frequency::Monthly);
+        assert_eq!(calls, 1);
+        assert_eq!(probed, ["/tmp/x.mcr", "/alias/x.mcr", "/other/x.mcr"]);
+
+        // Unknown alias after the exact entry: NOT the same, so
+        // the exact entry still prefills.
+        let entries = vec![
+            file_entry("/tmp/x.mcr", Frequency::Weekly),
+            file_entry("/slow/x.mcr", Frequency::Monthly),
+        ];
+        let hit = matching_scheduled_entry_with(&entries, "/tmp/x.mcr", |_| keys.clone())
+            .expect("exact entry prefills");
+        assert_eq!(hit.frequency, Frequency::Weekly);
+
+        // Exact entry last: no batch, earlier alias irrelevant.
+        let entries = vec![
+            file_entry("/alias/x.mcr", Frequency::Monthly),
+            file_entry("/tmp/x.mcr", Frequency::Weekly),
+        ];
+        let mut calls = 0;
+        let hit = matching_scheduled_entry_with(&entries, "/tmp/x.mcr", |_| {
+            calls += 1;
+            keys.clone()
+        })
+        .expect("exact entry prefills");
+        assert_eq!(hit.frequency, Frequency::Weekly);
+        assert_eq!(calls, 0, "exact-last prefill probes nothing");
+
+        // No exact entry: one batch, last alias wins, duplicates
+        // of one spelling probe once; a second call re-batches
+        // (no verdict cache across dialog opens).
+        let entries = vec![
+            file_entry("/alias/x.mcr", Frequency::Daily),
+            file_entry("/other/x.mcr", Frequency::Weekly),
+            file_entry("/alias/x.mcr", Frequency::Monthly),
+        ];
+        let mut calls = 0;
+        for _ in 0..2 {
+            let hit = matching_scheduled_entry_with(&entries, "/tmp/x.mcr", |probe| {
+                calls += 1;
+                assert_eq!(probe, ["/tmp/x.mcr", "/alias/x.mcr", "/other/x.mcr"]);
+                keys.clone()
+            })
+            .expect("alias entry prefills");
+            assert_eq!(hit.frequency, Frequency::Monthly);
+        }
+        assert_eq!(calls, 2, "each open submits its own batch");
+
+        // Only unknown/different/empty entries: no prefill.
+        let entries = vec![
+            file_entry("", Frequency::Daily),
+            file_entry("/slow/x.mcr", Frequency::Weekly),
+            file_entry("/other/x.mcr", Frequency::Monthly),
+        ];
+        assert!(matching_scheduled_entry_with(&entries, "/tmp/x.mcr", |_| keys.clone()).is_none());
+        assert!(matching_scheduled_entry_with(&entries, "", |_| keys.clone()).is_none());
+        assert!(matching_scheduled_entry(&[], "/tmp/x.mcr").is_none());
+    }
+
     /// Schedule identity is the file, not the spelling: a symlink
     /// (even under another basename), a `./` or `sub/../` detour
     /// and a deleted file's normalized spelling all match the
@@ -9816,6 +10116,23 @@ mod tests {
             colliding_schedule_entry(&entries, &alias).is_none(),
             "different basename never collides"
         );
+
+        // The batch API and the prefill lookup agree on the real
+        // filesystem: symlink alias matches, a different file and
+        // the empty spelling do not, exact spelling does.
+        assert_eq!(
+            scheduled_files_match(&alias, &[&real, &ghost, &alias, ""]),
+            [true, false, true, false]
+        );
+        let entries = vec![
+            file_entry(&ghost, Frequency::Weekly),
+            file_entry(&real, Frequency::Daily),
+        ];
+        let hit = matching_scheduled_entry(&entries, &alias)
+            .expect("symlink spelling prefills the stored entry");
+        assert_eq!(hit.file, real);
+        assert!(matching_scheduled_entry(&entries, &ghost).is_some());
+        assert!(matching_scheduled_entry(&entries, "").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
