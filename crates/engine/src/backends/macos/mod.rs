@@ -208,6 +208,21 @@ impl MacosHost {
         }
     }
 
+    /// Whether posted synthetic input will actually be
+    /// delivered; queues the warn-once GUI warning when it will
+    /// not. Checked per injection attempt (never cached): the
+    /// user may grant Accessibility while the app runs, and a
+    /// cached denial would keep reporting every release as
+    /// failed — and the held-input cleanup retrying it — for
+    /// the rest of the process.
+    fn post_event_access(&self) -> bool {
+        let access = permissions::preflight_post_event_access();
+        if let Some((key, msg)) = crate::backends::macos_pure::post_event_access_warning(access) {
+            self.queue_backend_warning(key, msg.to_string());
+        }
+        access
+    }
+
     /// C6 improvement: union of ALL active displays as an absolute rect
     /// `(left, top, right, bottom)` — right/bottom EXCLUSIVE — in global
     /// screen coords (bead open-recorder-rs-0uv). `left`/`top` can be
@@ -432,7 +447,20 @@ impl PlatformHost for MacosHost {
         // generates: plain moved for hover, dragged while a button
         // is held — without it a recorded drag shows apps only the
         // down/up endpoints and selection/drag-and-drop never starts.
-        input::warp_cursor(x, y);
+        // A failed warp leaves the physical cursor behind while
+        // the motion event below reports the target point — the
+        // next button event posts at the queried (old) position
+        // and clicks the wrong spot, silently. Warn once.
+        if let Some((key, msg)) =
+            crate::backends::macos_pure::mouse_warp_warning(input::warp_cursor(x, y))
+        {
+            self.queue_backend_warning(key, msg.to_string());
+        }
+        // The warp lands without post-event permission, but the
+        // motion event does not; surface a denied permission
+        // here too so a move-only macro is not silent either
+        // (same warn-once key as the key/button arms).
+        self.post_event_access();
         let (kind, click_state) = self
             .mouse_tracker
             .lock()
@@ -497,7 +525,16 @@ impl PlatformHost for MacosHost {
             let click_state = tracker.note_button(code, x, y, tick_ms());
             (saved, *tracker, click_state)
         };
-        if !input::post_mouse_button(code, delta, click_state, (x, y)) {
+        let posted = input::post_mouse_button(code, delta, click_state, (x, y));
+        // Creation succeeding is not delivery: without post-event
+        // (Accessibility) permission the OS silently drops the
+        // posted event, so a denied permission is the same
+        // not-landed failure as a creation error — warn once
+        // (inside `post_event_access`), roll the tracker back
+        // and report `false` so the held-input cleanup keeps
+        // the entry and retries the release.
+        let access = self.post_event_access();
+        if !crate::backends::macos_pure::injection_checked_result(access, posted) {
             let mut tracker = self.mouse_tracker.lock().unwrap_or_else(|e| e.into_inner());
             // Restore only if nothing else noted a transition in
             // between (injection is single-threaded in practice,
@@ -506,12 +543,14 @@ impl PlatformHost for MacosHost {
                 *tracker = saved;
             }
             drop(tracker);
-            self.queue_backend_warning(
-                "macos-mouse-post-failed",
-                "Mouse button event could not be posted (event \
-                 creation failed); the click was skipped"
-                    .to_string(),
-            );
+            if !posted {
+                self.queue_backend_warning(
+                    "macos-mouse-post-failed",
+                    "Mouse button event could not be posted (event \
+                     creation failed); the click was skipped"
+                        .to_string(),
+                );
+            }
             return false;
         }
         true
@@ -534,7 +573,8 @@ impl PlatformHost for MacosHost {
     }
     fn send_key_checked(&self, vk: i32, event: KeyboardEventType) -> bool {
         self.stamp_injected();
-        if !input::post_key(vk, event) {
+        let posted = input::post_key(vk, event);
+        if !posted {
             // Unmapped VK or event-creation failure: the key never
             // landed, but playback carried on as if it had — the
             // same silent drop the mouse-button arm already warns
@@ -554,7 +594,15 @@ impl PlatformHost for MacosHost {
             // real failure the held-input cleanup must retry.
             return input::vk_to_nx_keytype(vk).is_none() && input::vk_to_mac_keycode(vk).is_none();
         }
-        true
+        // Posted is not delivered: without post-event
+        // (Accessibility) permission the OS silently drops the
+        // event while creation succeeds. Warn once (inside
+        // `post_event_access`) and report the release as not
+        // landed so the held-input cleanup keeps the entry and
+        // retries instead of believing the key was let go.
+        // `send_keybd_event_checked` routes here, so the
+        // clipboard chord gets the same verdict.
+        crate::backends::macos_pure::injection_checked_result(self.post_event_access(), posted)
     }
 
     /// macOS paste chord is Cmd+V, not Ctrl+V: VK_LWIN maps to
@@ -2064,6 +2112,7 @@ pub mod permissions {
         fn AXIsProcessTrusted() -> bool;
         fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
         fn CGPreflightListenEventAccess() -> bool;
+        fn CGPreflightPostEventAccess() -> bool;
         fn CGRequestListenEventAccess() -> bool;
         static kAXTrustedCheckOptionPrompt: CFStringRef;
     }
@@ -2072,6 +2121,16 @@ pub mod permissions {
     /// `CGEventTap` listeners (hotkeys, watch_any_input, recorder).
     pub fn preflight_accessibility() -> bool {
         unsafe { AXIsProcessTrusted() }
+    }
+
+    /// Post-event permission — whether synthetic `CGEvent`s this
+    /// process posts are actually delivered. Without it event
+    /// creation still succeeds and the OS silently drops the
+    /// posted event, so the injection arms check this to tell a
+    /// landed key/click from a swallowed one. Granted through
+    /// the same Accessibility pane as [`preflight_accessibility`].
+    pub fn preflight_post_event_access() -> bool {
+        unsafe { CGPreflightPostEventAccess() }
     }
 
     /// Prompt for Accessibility if needed; returns current trust status

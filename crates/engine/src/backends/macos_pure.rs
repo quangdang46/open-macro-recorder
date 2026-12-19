@@ -340,6 +340,66 @@ pub fn mouse_move_post_warning(posted: bool) -> Option<(&'static str, &'static s
     }
 }
 
+/// Warn-once `(key, message)` for synthetic-input injection
+/// without post-event permission, or `None` when permission is
+/// granted. Event creation succeeds either way and the OS then
+/// silently drops the posted event, so without this check a
+/// macro whose Accessibility access was denied (or never
+/// granted) plays back doing nothing while every checked arm
+/// reports success. One key for the key, mouse-button and
+/// mouse-move arms alike: the cause and the remedy are the
+/// same, so whichever arm runs first reports it and the rest
+/// stay deduplicated instead of spamming one warning per key
+/// press. Pure so the decision is testable off macOS; the
+/// caller queues it through the backend-warning queue.
+pub fn post_event_access_warning(access_granted: bool) -> Option<(&'static str, &'static str)> {
+    if access_granted {
+        None
+    } else {
+        Some((
+            "macos-post-event-access-denied",
+            "Key and mouse events may not be delivered: this app \
+             does not have permission to post synthetic input. \
+             Grant Accessibility access in System Settings > \
+             Privacy & Security > Accessibility, then try again \
+             (restart the app if it still does not work)",
+        ))
+    }
+}
+
+/// Checked-injection verdict for one key/mouse-button attempt:
+/// the event only counts as landed when it was created/posted
+/// AND the process may post synthetic input. A posted event
+/// the OS drops for lack of permission must report `false` so
+/// the held-input cleanup keeps the registry entry and retries
+/// the release instead of believing a still-held key or button
+/// was let go. Vacuous arms (unmapped key, no-op code) never
+/// reach here — their press could not have landed either, so
+/// the caller reports success for them directly.
+pub fn injection_checked_result(access_granted: bool, posted: bool) -> bool {
+    access_granted && posted
+}
+
+/// Warn-once `(key, message)` for a failed cursor warp, or
+/// `None` when the warp landed. The motion event posted after
+/// the warp carries the target point, so hover/drag still
+/// report the right place — but the physical cursor stays
+/// where it was, and the next mouse-button event posts at the
+/// queried (old) position, silently clicking the wrong spot.
+/// Pure so the decision is testable off macOS; the caller
+/// queues it through the backend-warning queue.
+pub fn mouse_warp_warning(warped: bool) -> Option<(&'static str, &'static str)> {
+    if warped {
+        None
+    } else {
+        Some((
+            "macos-mouse-warp-failed",
+            "The cursor could not be moved to the target \
+             position; the next click may land at the wrong place",
+        ))
+    }
+}
+
 /// Warn-once `(key, message)` for a CLOSE/SWITCH/MOVE WINDOW title
 /// pattern that is invalid as a regular expression in every
 /// engine, or `None` otherwise. Such a pattern can never match, so
@@ -679,6 +739,37 @@ mod tests {
         let (key, msg) = mouse_move_post_warning(false).expect("failure warns");
         assert_eq!(key, "macos-mouse-move-post-failed");
         assert!(msg.contains("could not be posted"), "{msg}");
+    }
+
+    #[test]
+    fn denied_post_event_access_warns_once_by_key() {
+        // Without post-event (Accessibility) permission the OS
+        // silently drops every posted CGEvent while creation
+        // still succeeds, so the checked arms must warn once
+        // through the GUI queue instead of reporting success.
+        assert_eq!(post_event_access_warning(true), None);
+        let (key, msg) = post_event_access_warning(false).expect("denied access warns");
+        assert_eq!(key, "macos-post-event-access-denied");
+        assert!(msg.contains("may not be delivered"), "{msg}");
+        assert!(msg.contains("Accessibility"), "{msg}");
+    }
+
+    #[test]
+    fn checked_injection_needs_access_and_a_posted_event() {
+        assert!(injection_checked_result(true, true));
+        // Posted but dropped by the OS for lack of permission:
+        // the held-input cleanup must keep the entry and retry.
+        assert!(!injection_checked_result(false, true));
+        assert!(!injection_checked_result(true, false));
+        assert!(!injection_checked_result(false, false));
+    }
+
+    #[test]
+    fn mouse_warp_failure_warns_once_by_key() {
+        assert_eq!(mouse_warp_warning(true), None);
+        let (key, msg) = mouse_warp_warning(false).expect("warp failure warns");
+        assert_eq!(key, "macos-mouse-warp-failed");
+        assert!(msg.contains("could not be moved"), "{msg}");
     }
 
     #[test]
