@@ -7,6 +7,35 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head 3af66a5: engine playback_resume 6/0,
+  wait_for_cursor_edge 1/0, unmatchable 2/0, ui reveal 8/0 and
+  bins 19+32/0 under Xvfb; slice-level cross-checks for
+  x86_64-pc-windows-gnu and aarch64-apple-darwin pass): the two
+  pre-existing failures noted below are closed as stale tests, not
+  product bugs — `playback_resume` still assumed a DELAY expires
+  behind a pause (the deadline now freezes while paused by design,
+  stop still breaks the freeze) and the wait-cursor rigs never
+  declared cursor-query support, so the command took the
+  unsupported warn-once path instead of polling; both suites now
+  pin the current semantics deterministically. Selection-reveal
+  candidates (recorder reorder/removal/ensure-visible) are no
+  longer consumed by a tick while the window is minimized, hidden
+  or unlaid-out — they defer to the first presented tick, stale
+  ensure requests drop on list rebuild, and the recorder/launcher
+  resize-shrink baseline survives minimize/hide instead of
+  resetting. An unmatchable window/process regex now warns once
+  per pattern across IF/WAIT/CLOSE/SWITCH/MOVE (and IF/WAIT
+  PROCESS) instead of once per command, with the pattern named in
+  the message. Residuals: a newly found pre-existing failure
+  `playback_hotkeys::nonpositive_vk_leaves_tracking_untouched`
+  (fails identically on the base head, still needs a fix), the ui
+  lib suite has 6 pre-existing harness failures
+  (`dialogs_edit4`/`dialogs_misc`, Slint platform initialized in
+  another thread; the tests pass individually under Xvfb), Linux
+  block-release join after a confirmed reply is theoretically
+  unbounded, and real-desktop pause/reveal/warning behaviour
+  remains DOC-20.
+- Three more audit slices merged 2026-12-19 (targeted tests green on
   the merged head 857100c: engine block 19/0+1 ignored, engine
   playback 75/0, launcher bin 32/0, ui undo/redo/move/reorder 55/0
   under Xvfb; macOS/Windows cross-checks pass): input-block release
