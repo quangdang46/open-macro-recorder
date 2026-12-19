@@ -348,10 +348,11 @@ impl Manager {
                     if self.is_session(&session) {
                         self.activation_id = None;
                         self.set_state(PortalCaptureState::Disabled);
-                        crate::err_line!(
+                        super::linux::warn_pending_once(
+                            "portal-input-capture-disabled",
                             "openrecorder: warning: the desktop disabled Wayland \
                              input capture — recording will capture nothing further; \
-                             stop and restart recording to ask again"
+                             stop and restart recording to ask again",
                         );
                     }
                 }
@@ -368,10 +369,13 @@ impl Manager {
                         // session) and re-Enable.
                         if let Err(e) = self.install_barriers().and_then(|()| self.enable()) {
                             self.set_failed(e.clone());
-                            crate::err_line!(
-                                "openrecorder: warning: Wayland input capture could \
-                                 not re-establish barriers after a zone change ({e}) \
-                                 — recording will capture nothing further"
+                            super::linux::warn_pending_once(
+                                "portal-input-capture-barriers",
+                                &format!(
+                                    "openrecorder: warning: Wayland input capture could \
+                                     not re-establish barriers after a zone change ({e}) \
+                                     — recording will capture nothing further"
+                                ),
                             );
                         }
                     }
@@ -381,10 +385,11 @@ impl Manager {
                         self.session = None;
                         self.activation_id = None;
                         self.set_state(PortalCaptureState::Revoked);
-                        crate::err_line!(
+                        super::linux::warn_pending_once(
+                            "portal-input-capture-revoked",
                             "openrecorder: warning: the desktop closed the Wayland \
                              input-capture session (revoked) — recording will capture \
-                             nothing further; stop and restart recording to ask again"
+                             nothing further; stop and restart recording to ask again",
                         );
                         break;
                     }
@@ -393,10 +398,13 @@ impl Manager {
                     if !self.stop_flag.load(Ordering::SeqCst) {
                         let reason = error.unwrap_or_else(|| "EIS stream closed".to_owned());
                         self.set_failed(reason.clone());
-                        crate::err_line!(
-                            "openrecorder: warning: Wayland input capture event \
-                             stream ended ({reason}) — recording will capture \
-                             nothing further"
+                        super::linux::warn_pending_once(
+                            "portal-input-capture-stream-ended",
+                            &format!(
+                                "openrecorder: warning: Wayland input capture event \
+                                 stream ended ({reason}) — recording will capture \
+                                 nothing further"
+                            ),
                         );
                     }
                     break;
@@ -512,15 +520,17 @@ impl Manager {
             return Err("portal granted neither keyboard nor pointer capture".to_owned());
         }
         if capabilities & CAP_KEYBOARD == 0 {
-            crate::err_line!(
+            super::linux::warn_pending_once(
+                "portal-input-capture-pointer-only",
                 "openrecorder: warning: the desktop granted pointer-only Wayland \
-                 input capture — keystrokes will not be recorded"
+                 input capture — keystrokes will not be recorded",
             );
         }
         if capabilities & CAP_POINTER == 0 {
-            crate::err_line!(
+            super::linux::warn_pending_once(
+                "portal-input-capture-keyboard-only",
                 "openrecorder: warning: the desktop granted keyboard-only Wayland \
-                 input capture — mouse events will not be recorded"
+                 input capture — mouse events will not be recorded",
             );
         }
         self.status
@@ -744,11 +754,14 @@ impl Manager {
             return Err("the desktop refused every pointer barrier".to_owned());
         }
         if !failed.is_empty() {
-            crate::err_line!(
-                "openrecorder: warning: the desktop refused {} of {} input-capture \
-                 pointer barriers — capture triggers on the remaining screen edges",
-                failed.len(),
-                barriers.len()
+            super::linux::warn_pending_once(
+                "portal-input-capture-barriers-refused",
+                &format!(
+                    "openrecorder: warning: the desktop refused {} of {} input-capture \
+                     pointer barriers — capture triggers on the remaining screen edges",
+                    failed.len(),
+                    barriers.len()
+                ),
             );
         }
         Ok(())
