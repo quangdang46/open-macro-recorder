@@ -374,6 +374,15 @@ impl KeepAwakeState {
 }
 
 impl LinuxHost {
+    /// Identity of the re-block warning queued by
+    /// `note_block_input_failure`; shared with
+    /// `note_block_input_success`, which re-arms it.
+    const BLOCK_INPUT_REBLOCK_KEY: &'static str = "block-input-reblock-failed";
+    const BLOCK_INPUT_REBLOCK_WARNING: &'static str =
+        "Linux block_input could not re-block physical input \
+         after blocking had succeeded earlier — physical input \
+         is no longer blocked while the macro plays";
+
     pub fn new() -> Self {
         Self::new_with_session(
             linux_session(),
@@ -504,6 +513,27 @@ impl LinuxHost {
         }
     }
 
+    /// A `block_input(true)` just succeeded. Arm the
+    /// success-to-failure transition warning and re-arm the
+    /// re-block identity in the gate: blocking demonstrably
+    /// works again, so a later failure is a fresh degradation
+    /// the user must hear about, not a repeat of the state an
+    /// earlier warning described. Repeated failures without an
+    /// intervening success still warn once (the flag is cleared
+    /// by the first failure), and the gate caps still bound
+    /// dialogs if the grab flaps.
+    fn note_block_input_success(&self) {
+        self.block_succeeded_since_failure
+            .store(true, Ordering::SeqCst);
+        self.warning_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget(
+                Self::BLOCK_INPUT_REBLOCK_KEY,
+                Self::BLOCK_INPUT_REBLOCK_WARNING,
+            );
+    }
+
     /// A `block_input(true)` just failed. When blocking has
     /// never succeeded (or has not succeeded since the last
     /// failure) this stays silent: playback queues the generic
@@ -521,6 +551,14 @@ impl LinuxHost {
     /// own key instead. Either way stderr keeps a line for
     /// headless runs, and clearing the success flag bounds this
     /// to one warning per success-to-failure transition.
+    /// `note_block_input_success` re-arms the re-block identity,
+    /// so a SECOND transition after a fresh success warns
+    /// again instead of staying silent for the host's lifetime
+    /// (the generic identity stays spent: playback's own queue
+    /// for a plain initial failure must not re-dialog after
+    /// every successful run). The gate's dialog caps still
+    /// bound a flapping grab: past them each transition is
+    /// log-only.
     fn note_block_input_failure(&self) {
         if !self
             .block_succeeded_since_failure
@@ -541,11 +579,8 @@ impl LinuxHost {
             }
             WarningClaim::Duplicate => {
                 self.warn_backend(
-                    "block-input-reblock-failed",
-                    "Linux block_input could not re-block physical input \
-                     after blocking had succeeded earlier — physical input \
-                     is no longer blocked while the macro plays"
-                        .to_string(),
+                    Self::BLOCK_INPUT_REBLOCK_KEY,
+                    Self::BLOCK_INPUT_REBLOCK_WARNING.to_string(),
                 );
             }
             WarningClaim::Capped { summary } => {
@@ -555,11 +590,8 @@ impl LinuxHost {
                     self.push_backend_warning(summary.to_string());
                 }
                 self.warn_backend(
-                    "block-input-reblock-failed",
-                    "Linux block_input could not re-block physical input \
-                     after blocking had succeeded earlier — physical input \
-                     is no longer blocked while the macro plays"
-                        .to_string(),
+                    Self::BLOCK_INPUT_REBLOCK_KEY,
+                    Self::BLOCK_INPUT_REBLOCK_WARNING.to_string(),
                 );
             }
         }
@@ -5384,8 +5416,7 @@ impl PlatformHost for LinuxHost {
         if block {
             let alive = slot.as_ref().is_some_and(|c| c.is_alive());
             if block_true_action(slot.is_some(), alive) == BlockTrueAction::AlreadyBlocked {
-                self.block_succeeded_since_failure
-                    .store(true, Ordering::SeqCst);
+                self.note_block_input_success();
                 return true;
             }
             // A dead client's thread already exited, so dropping
@@ -5394,8 +5425,7 @@ impl PlatformHost for LinuxHost {
             match BlockClient::spawn() {
                 Some(client) => {
                     *slot = Some(client);
-                    self.block_succeeded_since_failure
-                        .store(true, Ordering::SeqCst);
+                    self.note_block_input_success();
                     true
                 }
                 None => {
@@ -6271,8 +6301,7 @@ mod tests {
         assert_eq!(drain_warnings(&host).len(), 1);
         // Success, then a failed re-grab: the re-block warning
         // queues under its own key.
-        host.block_succeeded_since_failure
-            .store(true, Ordering::SeqCst);
+        host.note_block_input_success();
         host.note_block_input_failure();
         let warnings = drain_warnings(&host);
         assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
@@ -6281,12 +6310,34 @@ mod tests {
         // silent instead of dialoguing per resume attempt.
         host.note_block_input_failure();
         assert!(drain_warnings(&host).is_empty());
-        // Another success-to-failure transition is still bounded
-        // by the warn-once gate for the re-block kind.
-        host.block_succeeded_since_failure
-            .store(true, Ordering::SeqCst);
+        // A second success-to-failure transition warns again:
+        // blocking demonstrably worked in between, so this
+        // failure is fresh information, not a repeat — it used
+        // to stay silent once both warnings were spent.
+        host.note_block_input_success();
         host.note_block_input_failure();
-        assert!(drain_warnings(&host).is_empty());
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("could not re-block"), "{warnings:?}");
+        // But re-arming does not refund the gate's per-kind
+        // dialog cap: a flapping grab dialogs a bounded number
+        // of times, queues the cap summary once, then goes
+        // log-only instead of dialoguing per transition forever.
+        let mut dialogs = 2; // the two re-block warnings above
+        let mut summaries = 0;
+        for _ in 0..10 {
+            host.note_block_input_success();
+            host.note_block_input_failure();
+            for warning in drain_warnings(&host) {
+                if warning.contains("could not re-block") {
+                    dialogs += 1;
+                } else {
+                    summaries += 1;
+                }
+            }
+        }
+        assert_eq!(dialogs, crate::host::MAX_WARNING_DIALOGS_PER_KIND);
+        assert_eq!(summaries, 1);
     }
 
     #[test]
@@ -6296,8 +6347,7 @@ mod tests {
         // the identical generic right after must show exactly
         // one dialog, not two for the same refusal.
         let host = LinuxHost::new();
-        host.block_succeeded_since_failure
-            .store(true, Ordering::SeqCst);
+        host.note_block_input_success();
         host.note_block_input_failure();
         host.queue_backend_warning(
             "block-input-unavailable",
@@ -6309,6 +6359,21 @@ mod tests {
         let warnings = drain_warnings(&host);
         assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
         assert!(warnings[0].contains("unavailable"), "{warnings:?}");
+        // The next success-to-failure transition still warns,
+        // under the re-block key (the generic stays spent, so
+        // playback's identical queue remains the duplicate).
+        host.note_block_input_success();
+        host.note_block_input_failure();
+        host.queue_backend_warning(
+            "block-input-unavailable",
+            "Block keyboard/mouse input during playback is unavailable \
+             on this host — physical input will not be blocked while \
+             the macro plays"
+                .to_string(),
+        );
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("could not re-block"), "{warnings:?}");
     }
 
     #[test]

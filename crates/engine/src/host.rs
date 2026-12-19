@@ -850,6 +850,21 @@ impl WarningGate {
         };
         WarningClaim::Capped { summary }
     }
+
+    /// Re-arm one warning identity: the next claim of the same
+    /// kind+subject is judged afresh instead of `Duplicate`.
+    /// For a degradation that recovered and then recurred — the
+    /// recurrence is new information, not a repeat of a state
+    /// the user already knows about. Dialog counts are NOT
+    /// refunded, so the per-kind and total caps still bound how
+    /// many dialogs a flapping degradation can queue; past the
+    /// cap each recurrence is log-only (with the usual one
+    /// summary). Forgetting an unclaimed identity is a no-op.
+    /// (Only the Linux block-input re-grab re-arms today.)
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn forget(&mut self, key: &str, msg: &str) {
+        self.seen.remove(&warning_identity(key, msg));
+    }
 }
 
 /// Hash pair of a warning's kind+subject identity: the key
@@ -1031,6 +1046,40 @@ mod tests {
         );
         assert_eq!(
             gate.claim("unmatchable-window-regex:)*", "bad pattern"),
+            WarningClaim::Show
+        );
+    }
+
+    #[test]
+    fn warning_gate_forget_rearms_without_refunding_caps() {
+        // A degradation that recovered and recurred warns again
+        // after `forget`, but the dialog counts are not
+        // refunded: re-arming the same identity repeatedly still
+        // hits the per-kind cap instead of dialoguing forever.
+        let mut gate = WarningGate::default();
+        // Forgetting an unclaimed identity is a no-op.
+        gate.forget("reblock-failed", "could not re-block");
+        for _ in 0..MAX_WARNING_DIALOGS_PER_KIND {
+            assert_eq!(
+                gate.claim("reblock-failed", "could not re-block"),
+                WarningClaim::Show
+            );
+            // Without a forget in between it stays a duplicate.
+            assert_eq!(
+                gate.claim("reblock-failed", "could not re-block"),
+                WarningClaim::Duplicate
+            );
+            gate.forget("reblock-failed", "could not re-block");
+        }
+        assert_eq!(
+            gate.claim("reblock-failed", "could not re-block"),
+            WarningClaim::Capped {
+                summary: Some(WARNING_DIALOG_LIMIT_SUMMARY)
+            }
+        );
+        // A different identity is untouched by the forget.
+        assert_eq!(
+            gate.claim("other-kind", "could not re-block"),
             WarningClaim::Show
         );
     }

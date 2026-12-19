@@ -1904,6 +1904,40 @@ mod tests {
     }
 
     #[test]
+    fn window_exists_step_limit_pattern_with_zero_titles_does_not_warn() {
+        // Same pinned verdict as the process-name scan: the
+        // step limit is a property of (pattern, title), so
+        // zero titles means no evaluation and no warning —
+        // "window does not exist" is simply correct, and a
+        // synthetic probe title could only false-warn (or
+        // miss) depending on its shape. A benign real title
+        // likewise evaluates without warning.
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let sink = |key: &str, msg: String| {
+            warnings.borrow_mut().push((key.to_string(), msg));
+        };
+        for pat in [r"^(a+)+\1$", r"(?n)^(a+)+$"] {
+            assert!(!window_exists_in_titles_warned(
+                std::iter::empty(),
+                pat,
+                true,
+                Some(&sink)
+            ));
+            assert!(!window_exists_in_titles_warned(
+                ["Notepad"],
+                pat,
+                true,
+                Some(&sink)
+            ));
+        }
+        assert!(
+            warnings.borrow().is_empty(),
+            "warnings: {:?}",
+            warnings.borrow()
+        );
+    }
+
+    #[test]
     fn integer_and_numeric_match_dotnet_try_parse() {
         // int.TryParse: whitespace/sign OK, no group separators, i32 range.
         assert!(is_integer(" 5 "));
