@@ -14,7 +14,7 @@ use crate::command::{
 };
 use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::keys_representation;
-use crate::primitives::HotkeyModifiers;
+use crate::primitives::{canonical_hotkey_vk, HotkeyModifiers};
 
 /// Port of `RepeatCommand`. Runtime loop state lives in `RepeatState` on
 /// `CommandContext::repeaters` (the specified keeps it on the command object).
@@ -407,8 +407,24 @@ impl MacroCommand for WaitForUserCommand {
             // throws → `GetCanRegister` false; Windows `RegisterHotKey`
             // fails) — macOS `try_register_hotkey` would otherwise accept
             // the dead chord and wait forever.
+            // A stored resume chord identical to the abort chord
+            // (alias spellings of one physical key included) can
+            // still arrive from a hand-edited or older macro file:
+            // the edit dialog only rejects creating the conflict.
+            // Arming resume first made the abort registration fail
+            // as a duplicate, so pressing the chord resumed instead
+            // of stopping and no abort chord existed for the whole
+            // wait. Give the abort chord the single registration
+            // slot and warn once; the wait then ends via that chord
+            // (as a stop), its timeout, or playback stop.
+            let abort_chord_conflict = self.key > 0
+                && ctx.settings.abort_play_key > 0
+                && canonical_hotkey_vk(self.key)
+                    == canonical_hotkey_vk(ctx.settings.abort_play_key)
+                && self.modifiers == ctx.settings.abort_play_key_mod;
             let flag = return_flow.clone();
-            let ok = self.key > 0
+            let ok = !abort_chord_conflict
+                && self.key > 0
                 && ctx.host.try_register_hotkey(
                     self.key,
                     self.modifiers,
@@ -416,7 +432,7 @@ impl MacroCommand for WaitForUserCommand {
                         flag.store(true, Ordering::SeqCst);
                     }),
                 );
-            if !ok {
+            if !ok && !abort_chord_conflict {
                 // C# sets `_returnFlow = true` and FALLS THROUGH to the
                 // unregister + PauseExecution(100) + ResumePlayWaitForUser
                 // tail — it does not return early.
@@ -440,6 +456,31 @@ impl MacroCommand for WaitForUserCommand {
                         resume_flag.store(true, Ordering::SeqCst);
                     }),
                 );
+            if abort_chord_conflict {
+                ctx.host.queue_backend_warning(
+                    "wait-for-user-abort-chord-conflict",
+                    "WAIT FOR USER: the resume hotkey is the same chord as \
+                     the abort-playback hotkey, so it was not armed as a \
+                     resume key — pressing it stops playback instead; \
+                     change one of the two hotkeys"
+                        .to_string(),
+                );
+            }
+            if ctx.settings.abort_play_key > 0 && !abort_registered {
+                // The playback abort/pause chords are unarmed for
+                // the whole wait, so a failed registration here
+                // leaves no abort hotkey at all until the wait
+                // ends — say so once instead of leaving the user
+                // pressing a dead chord during an unbounded wait.
+                ctx.host.queue_backend_warning(
+                    "wait-for-user-abort-chord-unavailable",
+                    "WAIT FOR USER: the abort-playback hotkey could not \
+                     be registered, so it will not stop this wait — \
+                     use the playback strip stop button, or set a \
+                     timeout on the command"
+                        .to_string(),
+                );
+            }
             registered = Some((ok, abort_registered));
         }
 
@@ -918,6 +959,8 @@ mod tests {
         registered: Mutex<Vec<(i32, HotkeyModifiers)>>,
         unregistered: Mutex<Vec<(i32, HotkeyModifiers)>>,
         register_result: bool,
+        /// VK codes whose registration fails while others succeed.
+        register_fail_vks: Vec<i32>,
         /// Artificial registration latency (a first-use event-tap
         /// spawn can block for seconds on some backends).
         register_delay_ms: u64,
@@ -953,6 +996,7 @@ mod tests {
                 registered: Mutex::new(Vec::new()),
                 unregistered: Mutex::new(Vec::new()),
                 register_result: true,
+                register_fail_vks: Vec::new(),
                 register_delay_ms: 0,
                 fire_on_register: Vec::new(),
                 poll_events: Mutex::new(Vec::new()),
@@ -978,10 +1022,11 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(self.register_delay_ms));
             }
             self.registered.lock().unwrap().push((vk, mods));
-            if self.register_result && self.fire_on_register.contains(&vk) {
+            let ok = self.register_result && !self.register_fail_vks.contains(&vk);
+            if ok && self.fire_on_register.contains(&vk) {
                 on_press();
             }
-            self.register_result
+            ok
         }
 
         fn unregister_hotkey(&self, vk: i32, mods: HotkeyModifiers) {
@@ -1547,6 +1592,71 @@ mod tests {
         cmd.process(&mut f.ctx());
         assert_eq!(f.playback.stop_calls.get(), 1);
         assert_eq!(f.playback.resume_wait_calls.get(), 1);
+    }
+
+    #[test]
+    fn wait_for_user_resume_chord_equal_to_abort_stops_instead_of_resuming() {
+        // A stored resume chord identical to the abort chord (the
+        // edit dialog only rejects creating the conflict; a file
+        // can still carry it) used to arm resume first, so the
+        // abort registration failed as a duplicate and pressing
+        // the chord resumed playback instead of stopping it. The
+        // abort chord must get the single registration slot.
+        for (resume_vk, abort_vk) in [(0x51, 0x51), (0x11, 0xA2)] {
+            // Second pair: generic vs left-hand Control spellings
+            // of one physical key grab the same chord.
+            let mut f = Fixture::new();
+            f.settings.abort_play_key = abort_vk;
+            f.settings.abort_play_key_mod = HotkeyModifiers::CONTROL;
+            f.host.fire_on_register = vec![abort_vk];
+            let mut cmd = WaitForUserCommand::new();
+            cmd.wait_for_anything = false;
+            cmd.key = resume_vk;
+            cmd.modifiers = HotkeyModifiers::CONTROL;
+            cmd.process(&mut f.ctx());
+            assert_eq!(
+                f.host.registered.lock().unwrap().clone(),
+                vec![(abort_vk, HotkeyModifiers::CONTROL)],
+                "resume {resume_vk:#x} vs abort {abort_vk:#x}: abort only"
+            );
+            assert_eq!(f.playback.stop_calls.get(), 1, "chord must stop");
+            assert_eq!(f.playback.resume_wait_calls.get(), 1);
+            assert_eq!(
+                crate::command::take_wait_user_pending_unregisters(),
+                vec![(abort_vk, HotkeyModifiers::CONTROL)]
+            );
+            let warnings = f.host.backend_warnings.lock().unwrap();
+            assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+            assert_eq!(warnings[0].0, "wait-for-user-abort-chord-conflict");
+        }
+    }
+
+    #[test]
+    fn wait_for_user_abort_chord_registration_failure_warns_once() {
+        // Playback abort/pause chords are unarmed during the wait,
+        // so a failed abort registration leaves no abort hotkey
+        // until the wait ends. That must surface once instead of
+        // leaving a dead chord during an unbounded wait; the wait
+        // itself still ends via the resume chord.
+        let mut f = Fixture::new();
+        f.host.register_fail_vks = vec![f.settings.abort_play_key];
+        f.host.fire_on_register = vec![88]; // resume chord ends the wait
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false;
+        cmd.process(&mut f.ctx());
+        assert_eq!(f.host.registered.lock().unwrap().len(), 2);
+        assert_eq!(f.playback.stop_calls.get(), 0);
+        // Only the resume chord is deferred-unregistered.
+        assert_eq!(
+            crate::command::take_wait_user_pending_unregisters(),
+            vec![(88, HotkeyModifiers::ALT | HotkeyModifiers::CONTROL)]
+        );
+        cmd.process(&mut f.ctx());
+        let _ = crate::command::take_wait_user_pending_unregisters();
+        let warnings = f.host.backend_warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert_eq!(warnings[0].0, "wait-for-user-abort-chord-unavailable");
+        assert!(warnings[0].1.contains("WAIT FOR USER"), "{warnings:?}");
     }
 
     #[test]
