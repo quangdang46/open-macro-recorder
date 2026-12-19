@@ -1158,6 +1158,11 @@ pub struct AppState {
     /// `_tmpXTimesPlayback` — restores `NumberOfPlaybacks` on finish.
     x_times_restore: Option<i32>,
     /// ListView incremental-search buffer + last keystroke (type-ahead).
+    /// Cleared by the 1s timeout in `type_ahead` and by any
+    /// intervening user action (click, arrow/Space keys, delete,
+    /// dialog, menu selection ops) via `reset_type_ahead` — typing
+    /// "de", clicking another row, then typing "c" must search
+    /// "c" from the clicked row, not "dec".
     type_buf: String,
     type_at: std::time::Instant,
     /// Set by the app tick while recording or playback is live — the
@@ -1475,6 +1480,9 @@ impl AppState {
         if self.pending_dialog_blocks() || self.transport_live {
             return;
         }
+        // Arrow/Page/Home/End ends any live search, even clamped
+        // at the edge with no visible move.
+        self.reset_type_ahead();
         let len = self.collection.len();
         if len == 0 {
             return;
@@ -1560,6 +1568,9 @@ impl AppState {
             self.type_ahead(" ");
             return;
         }
+        // Space as a selection key (not a search character) ends
+        // any live/expired-but-uncleared search.
+        self.reset_type_ahead();
         let len = self.collection.len();
         let Some(cur) = self.current else {
             return;
@@ -1589,6 +1600,16 @@ impl AppState {
         // Plain Space: collapse the selection to the focused row.
         self.selection = vec![cur];
         self.selection_anchor = Some(cur);
+    }
+
+    /// Drop the incremental-search buffer after an intervening
+    /// user action (see the `type_buf` field doc). The next typed
+    /// char starts a fresh search from wherever the action left
+    /// the focus. NOT called from `type_ahead`'s own selection
+    /// move or the mid-search Space extension — those are the
+    /// search itself, not an intervention.
+    fn reset_type_ahead(&mut self) {
+        self.type_buf.clear();
     }
 
     /// Whether a type-ahead buffer is live (non-empty, within the
@@ -2714,12 +2735,14 @@ impl AppState {
     /// [`AppState::modal_dialog_closed`] on EVERY close path.
     pub fn modal_dialog_opened(&mut self) {
         self.modal_dialogs_open += 1;
+        self.reset_type_ahead();
     }
 
     /// Modal-dialog close — saturating so a stray extra close can't
     /// underflow into a phantom "open" count.
     pub fn modal_dialog_closed(&mut self) {
         self.modal_dialogs_open = self.modal_dialogs_open.saturating_sub(1);
+        self.reset_type_ahead();
     }
 
     /// Panic recovery only: zero the modal count outright — looping
@@ -2728,6 +2751,7 @@ impl AppState {
     /// count; the recovery path must not guess per-dialog).
     pub fn modal_dialogs_reset(&mut self) {
         self.modal_dialogs_open = 0;
+        self.reset_type_ahead();
     }
 
     /// Dialog OK — InsertCommand logs undo + selects; EditCommandAt marks
@@ -2736,6 +2760,7 @@ impl AppState {
         let Some(pending) = self.pending_dialog.take() else {
             return MenuOutcome::Unhandled;
         };
+        self.reset_type_ahead();
         match pending {
             PendingDialog::Insert {
                 index,
@@ -2783,6 +2808,7 @@ impl AppState {
         let Some(pending) = self.pending_dialog.take() else {
             return MenuOutcome::Unhandled;
         };
+        self.reset_type_ahead();
         if let PendingDialog::Insert {
             command,
             was_dirty,
@@ -2912,6 +2938,7 @@ impl AppState {
         if self.pending_dialog_blocks() || self.transport_live {
             return;
         }
+        self.reset_type_ahead();
         // `selection-changed(-1)` is the command list's empty-area
         // sentinel (command_list.slint `empty-ta`): a plain left-down on
         // empty client space is the desktop UI `WM_LBUTTONDOWN` outside any
@@ -2955,6 +2982,7 @@ impl AppState {
         if self.pending_dialog_blocks() || self.transport_live {
             return;
         }
+        self.reset_type_ahead();
         if self.collection.is_empty() {
             self.current = None;
             return;
@@ -2973,6 +3001,7 @@ impl AppState {
             self.marquee_snapshot = None;
             return;
         }
+        self.reset_type_ahead();
         let rows: Vec<SharedCommand> = self
             .selection
             .iter()
@@ -3051,11 +3080,13 @@ impl AppState {
 
     /// Select-all (`SelectAll`).
     pub fn select_all(&mut self) {
+        self.reset_type_ahead();
         self.selection = (0..self.collection.len()).collect();
     }
 
     /// Select-none (`SelectNone`).
     pub fn select_none(&mut self) {
+        self.reset_type_ahead();
         self.selection.clear();
     }
 
@@ -3065,6 +3096,7 @@ impl AppState {
     where
         F: Fn(&dyn MacroCommand) -> bool,
     {
+        self.reset_type_ahead();
         let mut selection = Vec::new();
         for (i, cmd) in self.collection.commands().iter().enumerate() {
             let c = cmd.lock().unwrap_or_else(|e| e.into_inner());
@@ -3087,6 +3119,7 @@ impl AppState {
 
     /// `InvertSelection`.
     pub fn invert_selection(&mut self) {
+        self.reset_type_ahead();
         let selected: std::collections::HashSet<usize> = self.selection.iter().copied().collect();
         self.selection = (0..self.collection.len())
             .filter(|i| !selected.contains(i))
@@ -3112,6 +3145,7 @@ impl AppState {
         if self.selection.is_empty() {
             return;
         }
+        self.reset_type_ahead();
         let sel = self.selection.clone();
         if !skip_undo {
             // Pair each index with its row so a stale selection
@@ -7588,6 +7622,101 @@ mod tests {
         assert!(s.type_ahead("c"));
         assert_eq!(s.current_index(), Some(1));
         assert_eq!(s.selection(), &[1]);
+    }
+
+    #[test]
+    fn type_ahead_buffer_resets_on_user_intervention() {
+        // The incremental-search buffer must not survive an
+        // intervening user action: typing "de", clicking another
+        // row, then typing "c" searches "c" from the clicked row,
+        // not "dec" (which matches nothing and leaves the click
+        // selection standing). Same for arrow navigation, the
+        // Space selection toggle, delete, a modal dialog, and the
+        // menu selection ops. Only the 1s timeout used to clear
+        // the buffer, so every scenario below kept searching the
+        // stale prefix.
+        fn fixture() -> AppState {
+            // 0 DELAY, 1 COMMENT, 2 PASTE, 3 DELAY
+            let mut s = state_with_commands(&["DELAY : 1", "COMMENT : x", "PASTE", "DELAY : 2"]);
+            assert!(s.type_ahead("d"));
+            assert!(s.type_ahead("e"));
+            assert_eq!(s.current_index(), Some(0));
+            s
+        }
+
+        // Mouse click on another row.
+        let mut s = fixture();
+        s.on_selection_changed(2, false, false);
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.current_index(), Some(1), "click must reset the buffer");
+
+        // Right-click focus move on an already-selected row.
+        let mut s = fixture();
+        s.on_focus_changed(2);
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.current_index(), Some(1), "focus move must reset");
+
+        // Marquee drag start (empty-area mouse-down).
+        let mut s = fixture();
+        s.on_marquee_started();
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.current_index(), Some(1), "marquee must reset");
+
+        // Arrow navigation.
+        let mut s = fixture();
+        s.navigate_key(1, 0, 10.0, 0);
+        assert_eq!(s.current_index(), Some(1));
+        assert!(s.type_ahead("p"));
+        assert_eq!(s.current_index(), Some(2), "arrow must reset the buffer");
+
+        // Ctrl+Space selection toggle (plain Space mid-search is a
+        // search character — pinned by the test above).
+        let mut s = fixture();
+        s.space_key(1);
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.current_index(), Some(1), "Space toggle must reset");
+
+        // Delete: rows become COMMENT, PASTE, DELAY; "p" is fresh.
+        let mut s = fixture();
+        s.delete_selected(false);
+        assert!(s.type_ahead("p"));
+        assert_eq!(s.current_index(), Some(1), "delete must reset the buffer");
+
+        // Modal dialog open/close.
+        let mut s = fixture();
+        s.modal_dialog_opened();
+        s.modal_dialog_closed();
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.current_index(), Some(1), "dialog must reset the buffer");
+
+        // Edit-dialog cancel (pending insert removed again).
+        let mut s = fixture();
+        let _ = s.insert_command("CommentCommand");
+        let _ = s.cancel_dialog();
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.current_index(), Some(1), "dialog close must reset");
+
+        // Menu selection op.
+        let mut s = fixture();
+        s.select_all();
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.current_index(), Some(1), "select-all must reset");
+    }
+
+    #[test]
+    fn type_ahead_backspace_leaves_buffer_untouched() {
+        // Backspace is not a search character and does not edit
+        // the buffer either (native incremental search only
+        // accumulates printable chars until the timeout or an
+        // intervening action): it falls through unconsumed and
+        // the next char keeps extending the same prefix.
+        let mut s = state_with_commands(&["DELAY : 1", "COMMENT : x"]);
+        assert!(s.type_ahead("d"));
+        assert!(s.type_ahead("e"));
+        assert!(!s.type_ahead("\u{8}"));
+        assert_eq!(s.type_buf, "de");
+        assert!(s.type_ahead("l"));
+        assert_eq!(s.current_index(), Some(0));
     }
 
     #[test]
