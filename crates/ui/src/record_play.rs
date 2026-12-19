@@ -64,9 +64,10 @@ use openrecorder_engine::LinuxRecordedEvent;
 #[cfg(windows)]
 use openrecorder_engine::WINDOWS_WHEEL_DELTA;
 use openrecorder_engine::{
-    create_host, merge_recorded, HotkeyModifiers, InputRecorder, KeyboardEventType,
-    MacroCommandsCollection, MouseEventCodes, PlatformHost, PlaybackEngine, PlaybackEvent,
-    PlaybackHost, RecordMergeMode, Recorder, Settings, SharedCommand, WheelScroll,
+    create_host, effective_hotkey_chord, hotkey_chords_collide, merge_recorded, HotkeyModifiers,
+    InputRecorder, KeyboardEventType, MacroCommandsCollection, MouseEventCodes, PlatformHost,
+    PlaybackEngine, PlaybackEvent, PlaybackHost, RecordMergeMode, Recorder, Settings,
+    SharedCommand, WheelScroll,
 };
 #[cfg(target_os = "macos")]
 use openrecorder_engine::{RecordedInputEvent, MACOS_SCROLL_UNITS_PER_NOTCH};
@@ -258,12 +259,24 @@ enum StopTrim {
 /// and the dispatch table in one place. (The engine registers its own
 /// playback abort/pause hotkeys directly on the host; those never reach
 /// this enum.)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum HotkeyAction {
     PlayAll,
     RecordToggle,
     StepPlayback,
     AbortRecording,
+}
+
+impl HotkeyAction {
+    /// User-facing name used in hotkey-conflict diagnostics.
+    fn label(self) -> &'static str {
+        match self {
+            HotkeyAction::PlayAll => "PLAY",
+            HotkeyAction::RecordToggle => "RECORD",
+            HotkeyAction::StepPlayback => "STEP PLAYBACK",
+            HotkeyAction::AbortRecording => "STOP RECORDING",
+        }
+    }
 }
 
 /// `IPlaybackHost` for the engine — implementation of the Avalonia `PlaybackHost`
@@ -579,6 +592,13 @@ pub(crate) struct Inner {
     /// already held (by us or another app) fails `RegisterHotKey`, so
     /// duplicate chords resolve first-wins like the specified behaviour.
     armed_hotkeys: Mutex<Vec<(HotkeyAction, i32, HotkeyModifiers)>>,
+    /// Effective-chord conflicts already diagnosed, keyed by
+    /// (winner, loser, effective vk, effective mods): re-arm cycles
+    /// (dialog close, settings apply, finish tails) must not repeat
+    /// the same modal warning, while a different pairing or chord
+    /// is a different subject and warns on its own.
+    hotkey_conflicts_warned:
+        Mutex<std::collections::HashSet<(HotkeyAction, HotkeyAction, i32, i32)>>,
     /// Modal-dialog suspend DEPTH for the main hotkeys — C#
     /// `UnregisterHotKeys()`/`RegisterHotKeys()` pairs around
     /// `SettingsForm.ShowDialog` and `OpenSelectedItemForEditing`.
@@ -761,6 +781,40 @@ impl Inner {
             .iter()
             .any(|(a, _, _)| *a == action)
         {
+            return;
+        }
+        // Effective-chord duplicate against an already-armed action
+        // (hand-edited settings: alias VK spellings and stray
+        // modifier bits included). Decide here instead of relying
+        // on the OS grab failing — some backends accept both
+        // spellings and a press would dispatch unpredictably, the
+        // others fail with a misleading "taken by another app" (or
+        // silently, for the recording chords). First registration
+        // wins deterministically; the loser is not attempted and
+        // the user gets one diagnostic per conflict subject naming
+        // both actions, even on the silent recording paths.
+        let winner = lock(&self.armed_hotkeys)
+            .iter()
+            .find(|(_, avk, amods)| hotkey_chords_collide(*avk, *amods, vk, mods))
+            .map(|(a, _, _)| *a);
+        if let Some(winner) = winner {
+            let (eff_vk, eff_mods) = effective_hotkey_chord(vk, mods);
+            if lock(&self.hotkey_conflicts_warned).insert((winner, action, eff_vk, eff_mods.0)) {
+                let warning = format!(
+                    "Warning: the {name} hotkey is the same chord as the {} \
+                     hotkey, so {name} was not registered — pressing it \
+                     triggers {} only. Please assign a different key in \
+                     'Settings'.",
+                    winner.label(),
+                    winner.label()
+                );
+                *lock(&self.hotkey_warning) = Some(warning.clone());
+                lock(&self.ui_requests).push(UiRequest::ShowMessageTitled {
+                    text: warning,
+                    title: String::new(),
+                });
+            }
+            self.notify();
             return;
         }
         // No unregister-first: `GetCanRegister` probes `Register()`
@@ -2560,6 +2614,7 @@ impl RecorderApp {
             playback_result_generation: AtomicU64::new(0),
             hotkey_warning: Mutex::new(None),
             armed_hotkeys: Mutex::new(Vec::new()),
+            hotkey_conflicts_warned: Mutex::new(std::collections::HashSet::new()),
             main_hotkey_suspend: AtomicU64::new(0),
             state_listener: Mutex::new(None),
         });
@@ -4165,17 +4220,20 @@ mod tests {
         let (app, host) = test_app();
         host.clear_calls();
         app.set_settings(settings);
-        // RECORD's chord collides with PLAY's -> its register attempt
-        // failed and produced the specified warning; PLAY and STEP armed.
+        // RECORD's chord collides with PLAY's -> RECORD is refused
+        // before any OS grab (first-wins decided here, not by grab
+        // failure) with a diagnostic naming both; PLAY and STEP armed.
         let chord = format!("vk={chord_vk}");
         let attempts = host
             .calls_named("try_register_hotkey")
             .iter()
             .filter(|c| c.args.contains(&chord))
             .count();
-        // PLAY re-register + RECORD's failed probe.
-        assert_eq!(attempts, 2);
-        assert!(app.take_hotkey_warning().is_some());
+        // PLAY re-register only — no RECORD probe reaches the OS.
+        assert_eq!(attempts, 1);
+        let warning = app.take_hotkey_warning().expect("conflict warning");
+        assert!(warning.contains("RECORD"), "{warning}");
+        assert!(warning.contains("triggers PLAY only"), "{warning}");
         // Exactly one live registration holds the chord (first-wins):
         // the mock is level-triggered like a real OS hotkey, so every
         // press re-fires PLAY's callback — RECORD's failed probe never
@@ -4214,12 +4272,13 @@ mod tests {
             "tap failure must fail the record start"
         );
         assert!(!app.is_recording());
-        // Rollback restores the idle outcome: PLAY holds the chord,
-        // RECORD is the one that fails + warns.
+        // Rollback restores the idle outcome: PLAY holds the chord
+        // and RECORD loses again — but that exact conflict subject
+        // was already diagnosed above, so warn-once keeps the
+        // rollback silent instead of repeating the modal.
         assert!(
-            app.take_hotkey_warning()
-                .is_some_and(|w| w.contains("RECORD")),
-            "rollback must warn RECORD (idle first-wins), not PLAY"
+            app.take_hotkey_warning().is_none(),
+            "rollback must not repeat the already-shown conflict warning"
         );
         assert!(host.press_registered_hotkey(chord_vk));
         assert!(
@@ -4227,6 +4286,80 @@ mod tests {
             "shared chord must dispatch PLAY after rollback, not RECORD"
         );
         assert!(!app.is_recording());
+    }
+
+    #[test]
+    fn alias_main_hotkey_chords_first_wins_and_warns_once() {
+        // Alias VK spellings + stray modifier bits are one effective
+        // chord: RECORD (left Shift) must lose to PLAY (generic
+        // Shift) deterministically without reaching the OS grab,
+        // with one diagnostic per conflict subject across re-arms.
+        let mut settings = Settings::default();
+        settings.pause_play_key = 0x10;
+        settings.pause_play_key_mod = HotkeyModifiers(0x4000 | 2);
+        settings.record_key = 0xA0;
+        settings.record_key_mod = HotkeyModifiers::CONTROL;
+        let (app, host) = test_app();
+        host.clear_calls();
+        app.set_settings(settings.clone());
+        assert!(
+            !host
+                .calls_named("try_register_hotkey")
+                .iter()
+                .any(|c| c.args.contains("vk=160")),
+            "alias loser must not reach the OS grab"
+        );
+        let warning = app.take_hotkey_warning().expect("conflict warning");
+        assert!(warning.contains("RECORD"), "{warning}");
+        assert!(warning.contains("triggers PLAY only"), "{warning}");
+        let dialogs = app
+            .take_ui_requests()
+            .iter()
+            .filter(|r| matches!(r, UiRequest::ShowMessageTitled { .. }))
+            .count();
+        assert_eq!(dialogs, 1);
+        // Same conflict subject on the next settings cycle: silent.
+        app.set_settings(settings);
+        assert!(app.take_hotkey_warning().is_none());
+        assert!(app
+            .take_ui_requests()
+            .iter()
+            .all(|r| !matches!(r, UiRequest::ShowMessageTitled { .. })));
+    }
+
+    #[test]
+    fn abort_rec_alias_chord_wins_over_record_pause_and_warns() {
+        // Recording arms STOP RECORDING before the RECORD pause
+        // chord; an alias-spelling duplicate must keep abort,
+        // refuse pause, and still diagnose (the recording paths are
+        // otherwise silent on registration failure).
+        let mut settings = Settings::default();
+        settings.record_key = 0x2A; // Print
+        settings.record_key_mod = HotkeyModifiers::CONTROL;
+        settings.abort_rec_key = 0x2C; // Snapshot, same physical key
+        settings.abort_rec_key_mod = HotkeyModifiers(0x4000 | 2);
+        settings.hide_recording_confirmation = true;
+        let (app, host) = test_app();
+        app.set_settings(settings);
+        let _ = app.take_hotkey_warning();
+        let _ = app.take_ui_requests();
+        host.clear_calls();
+        app.record_start_replace();
+        assert!(app.is_recording());
+        assert!(
+            !host
+                .calls_named("try_register_hotkey")
+                .iter()
+                .any(|c| c.args.contains("vk=42")),
+            "record-pause alias loser must not reach the OS grab"
+        );
+        let warning = app.take_hotkey_warning().expect("conflict warning");
+        assert!(warning.contains("RECORD"), "{warning}");
+        assert!(
+            warning.contains("triggers STOP RECORDING only"),
+            "{warning}"
+        );
+        app.record_stop_from_strip();
     }
 
     #[test]

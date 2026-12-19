@@ -54,7 +54,9 @@ use crate::host::{
     InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24, WarningClaim,
     WarningGate,
 };
-use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
+use crate::primitives::{
+    canonical_hotkey_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect,
+};
 
 /// Millisecond tick count — monotonic like `GetTickCount64`, NOT the
 /// unix-epoch default. The audit flagged epoch-based ticks going
@@ -577,7 +579,13 @@ impl PlatformHost for MacosHost {
             .unwrap_or_else(|e| e.into_inner());
         {
             let list = self.hotkeys.lock().unwrap_or_else(|e| e.into_inner());
-            if list.iter().any(|h| h.vk == vk && h.mods == mods) {
+            // Alias VK spellings map to the same keycode: compare
+            // the effective chord or both spellings arm and a press
+            // dispatches whichever entry matches first.
+            if list
+                .iter()
+                .any(|h| canonical_hotkey_vk(h.vk) == canonical_hotkey_vk(vk) && h.mods == mods)
+            {
                 return false;
             }
         }
@@ -593,7 +601,10 @@ impl PlatformHost for MacosHost {
         let mut list = self.hotkeys.lock().unwrap_or_else(|e| e.into_inner());
         // Re-check under the lock: a concurrent registration of the same
         // chord may have landed while `ensure_hotkey_tap` ran.
-        if list.iter().any(|h| h.vk == vk && h.mods == mods) {
+        if list
+            .iter()
+            .any(|h| canonical_hotkey_vk(h.vk) == canonical_hotkey_vk(vk) && h.mods == mods)
+        {
             return false;
         }
         list.push(HotkeyEntry {

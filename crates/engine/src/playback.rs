@@ -74,7 +74,10 @@ use crate::command::{
 };
 use crate::commands::flow::{skip_to_else_or_endif, skip_to_endif};
 use crate::host::{PlatformHost, PlaybackHost};
-use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes};
+use crate::primitives::{
+    effective_hotkey_chord, hotkey_chords_collide, HotkeyModifiers, KeyboardEventType,
+    MouseEventCodes,
+};
 use crate::settings::Settings;
 
 /// Cursor moves closer together than this are ignored by the pause-on-mouse
@@ -1303,6 +1306,40 @@ impl Shared {
             self.prepare_playback_chord(&self.playback_abort_chord, abort_vk, abort_mods);
         let pause_pending =
             self.prepare_playback_chord(&self.playback_pause_chord, pause_vk, pause_mods);
+        // Hand-edited settings / macro trailers can assign abort and
+        // pause the same EFFECTIVE chord (alias VK spellings and
+        // stray modifier bits included) even though the settings
+        // dialog refuses to create that state. Arming both left the
+        // outcome to whichever grab the OS happened to accept: on
+        // some backends pause failed silently and was dead with no
+        // diagnostic, on others both spellings armed and a press
+        // could dispatch either action. Decide here instead: abort
+        // wins deterministically (stopping is the safety action),
+        // pause is not armed — including dropping a pause chord
+        // armed earlier under an alias spelling — and the user gets
+        // one warning per conflicting chord naming the winner.
+        let chord_conflict = hotkey_chords_collide(abort_vk, abort_mods, pause_vk, pause_mods);
+        let mut pause_dropped = false;
+        if chord_conflict {
+            if pause_pending.is_none() {
+                let tracked = self.playback_lock_chord(&self.playback_pause_chord).take();
+                if let Some((vk, mods)) = tracked {
+                    self.host.unregister_hotkey(vk, mods);
+                    pause_dropped = true;
+                }
+            }
+            let (eff_vk, eff_mods) = effective_hotkey_chord(abort_vk, abort_mods);
+            self.host.queue_backend_warning(
+                &format!("playback-hotkey-chord-conflict:{eff_vk}:{}", eff_mods.0),
+                format!(
+                    "Abort playback and Play/Pause are assigned the same \
+                     hotkey ({}), so only Abort playback is armed — pressing \
+                     it stops playback and the Play/Pause hotkey will not \
+                     respond. Assign different hotkeys in Settings.",
+                    hotkey_string(abort_vk, abort_mods)
+                ),
+            );
+        }
         let abort_registered = abort_pending.is_some_and(|(vk, mods)| {
             let weak = weak.clone();
             self.register_prepared_playback_chord(&self.playback_abort_chord, vk, mods, {
@@ -1313,19 +1350,20 @@ impl Shared {
                 })
             })
         });
-        let pause_registered = pause_pending.is_some_and(|(vk, mods)| {
-            self.register_prepared_playback_chord(
-                &self.playback_pause_chord,
-                vk,
-                mods,
-                Box::new(move || {
-                    if let Some(shared) = weak.upgrade() {
-                        Shared::pause_resume(&shared);
-                    }
-                }),
-            )
-        });
-        abort_registered || pause_registered
+        let pause_registered = !chord_conflict
+            && pause_pending.is_some_and(|(vk, mods)| {
+                self.register_prepared_playback_chord(
+                    &self.playback_pause_chord,
+                    vk,
+                    mods,
+                    Box::new(move || {
+                        if let Some(shared) = weak.upgrade() {
+                            Shared::pause_resume(&shared);
+                        }
+                    }),
+                )
+            });
+        abort_registered || pause_registered || pause_dropped
     }
 
     /// Phase 1 of one chord's re-arm: drop the tracked registration
@@ -3352,6 +3390,73 @@ mod tests {
             vec![(0x51, HotkeyModifiers::CONTROL)],
             "unbinding abort must unregister its old chord, pause stays"
         );
+    }
+
+    #[test]
+    fn playback_hotkey_effective_duplicate_abort_wins_and_warns_once() {
+        // Hand-edited settings can spell abort and pause as alias
+        // VKs with stray modifier bits: one effective chord. The
+        // outcome must not depend on which grab the OS accepts —
+        // abort is armed, pause is not attempted, and one warning
+        // per conflicting chord names the winner (repeat re-arms
+        // stay silent through the host warning gate).
+        let mut s = settings();
+        s.abort_play_key = 0x10; // generic Shift
+        s.abort_play_key_mod = HotkeyModifiers(0x4000 | 2);
+        s.pause_play_key = 0xA0; // left Shift, same physical key
+        s.pause_play_key_mod = HotkeyModifiers::CONTROL;
+        let f = fixture(s, vec![kb(65)]);
+        f.engine.register_playback_hotkeys();
+        f.engine.register_playback_hotkeys();
+        let armed: Vec<(i32, HotkeyModifiers)> = f
+            .host
+            .hotkeys
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(vk, mods, _)| (*vk, *mods))
+            .collect();
+        assert_eq!(armed, vec![(0x10, HotkeyModifiers(0x4000 | 2))]);
+        assert!(
+            !f.host.has_call("try_register_hotkey:160:"),
+            "pause alias spelling must not reach the OS grab"
+        );
+        let warnings = f.host.take_backend_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("only Abort playback is armed"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("Play/Pause hotkey will not"),
+            "{warnings:?}"
+        );
+
+        // A pause chord armed while the settings were distinct is
+        // dropped when abort is edited onto its effective chord,
+        // instead of squatting the grab abort needs.
+        let mut distinct = settings();
+        distinct.pause_play_key = 0x2C; // Snapshot
+        distinct.pause_play_key_mod = HotkeyModifiers::CONTROL;
+        let f = fixture(distinct, vec![kb(65)]);
+        f.engine.register_playback_hotkeys();
+        let mut edited = settings();
+        edited.abort_play_key = 0x2A; // Print, same physical key
+        edited.abort_play_key_mod = HotkeyModifiers(0x4000 | 2);
+        edited.pause_play_key = 0x2C;
+        edited.pause_play_key_mod = HotkeyModifiers::CONTROL;
+        f.engine.set_settings(edited);
+        f.engine.register_playback_hotkeys();
+        let armed: Vec<i32> = f
+            .host
+            .hotkeys
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(vk, _, _)| *vk)
+            .collect();
+        assert_eq!(armed, vec![0x2A], "abort spelling only");
+        assert_eq!(f.host.take_backend_warnings().len(), 1);
     }
 
     #[test]

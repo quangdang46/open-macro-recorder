@@ -62,7 +62,7 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::MatchRule;
 
 use super::linux_wayland::{handle_token, portal_request, PortalResult, PORTAL_DEST, PORTAL_PATH};
-use crate::primitives::HotkeyModifiers;
+use crate::primitives::{canonical_hotkey_vk, HotkeyModifiers};
 
 const GLOBAL_SHORTCUTS_IFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
 const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
@@ -195,7 +195,10 @@ impl PortalHotkeyClient {
         }
         {
             let mut desired = self.desired.lock().unwrap_or_else(|e| e.into_inner());
-            if !desired.insert((vk, mods.0)) {
+            // Alias VK spellings name the same trigger key: key the
+            // desired set by the effective chord so the second
+            // spelling fails as a duplicate instead of binding twice.
+            if !desired.insert((canonical_hotkey_vk(vk), mods.0)) {
                 return false; // already ours — RegisterHotKey fails the same way
             }
         }
@@ -203,7 +206,7 @@ impl PortalHotkeyClient {
             self.desired
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&(vk, mods.0));
+                .remove(&(canonical_hotkey_vk(vk), mods.0));
             return false;
         }
         true
@@ -215,7 +218,7 @@ impl PortalHotkeyClient {
             .desired
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(vk, mods.0));
+            .remove(&(canonical_hotkey_vk(vk), mods.0));
         if removed {
             let _ = self.tx.send(Msg::Unregister { vk, mods });
         }
@@ -276,7 +279,9 @@ struct Manager {
 }
 
 fn shortcut_id(vk: i32, mods: HotkeyModifiers) -> String {
-    format!("vk{vk}_mods{}", mods.0)
+    // Effective chord identity: an alias spelling unregisters (and
+    // dedupes against) the registration made under either spelling.
+    format!("vk{}_mods{}", canonical_hotkey_vk(vk), mods.0)
 }
 
 impl Manager {
