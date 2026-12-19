@@ -649,9 +649,18 @@ pub trait PlatformHost: Send + Sync {
     /// shutdown/logoff (the SHUTDOWN command still has to work).
     fn set_keep_awake(&self, _awake: bool) {}
     /// Block/unblock physical keyboard+mouse input (Win32 BlockInput).
-    /// Returns whether the call succeeded; default false = unsupported.
-    fn block_input(&self, _block: bool) -> bool {
-        false
+    /// `block=true` returns whether input is now blocked.
+    /// `block=false` returns whether input is now confirmed
+    /// unblocked — including when this host never blocked it, so
+    /// a backend with no blocking mechanism reports `true` for
+    /// the release and `false` only for the block. A `false`
+    /// release therefore means a block this host took may still
+    /// be in effect; playback retains it and retries the release
+    /// on its cleanup passes instead of forgetting it. The
+    /// default never blocks, so its release is a confirmed
+    /// no-op.
+    fn block_input(&self, block: bool) -> bool {
+        !block
     }
     /// Tick count of the last input event WE injected (playback). Used by the
     /// pause-on-mouse poller to ignore self-inflicted cursor moves.

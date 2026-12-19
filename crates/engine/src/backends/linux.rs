@@ -4577,27 +4577,54 @@ impl BlockClient {
         }
     }
 
-    /// Ungrab everything and stop the thread. `true` once input is
-    /// unblocked — including when the thread/connection already
-    /// died, since the server releases grabs with the connection.
-    fn release(mut self) -> bool {
+    /// Ungrab everything and stop the thread. `true` once input
+    /// is confirmed unblocked — including when the
+    /// thread/connection already died, since the server releases
+    /// grabs with the connection. `false` keeps `self` usable:
+    /// the caller retains the client in its slot so a later
+    /// `block_input(false)` retries instead of reporting a
+    /// spurious success while the grab thread may still hold
+    /// every device (the slot used to be emptied before the
+    /// attempt, so the retry found nothing and claimed success).
+    /// A retry queues a second request behind the first; the
+    /// thread ungrabs on the first, exits, and the join-finished
+    /// check below confirms the release even though the second
+    /// request is never answered.
+    fn release(&mut self) -> bool {
+        self.release_with_timeout(std::time::Duration::from_secs(5))
+    }
+
+    fn release_with_timeout(&mut self, timeout: std::time::Duration) -> bool {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel::<bool>();
-        let released = if self.tx.send(reply_tx).is_ok() {
-            reply_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap_or(false)
-        } else {
-            true // thread gone => connection closed => grabs released
-        };
-        if released {
-            if let Some(join) = self.join.take() {
-                let _ = join.join();
+        // A failed send means the request channel is closed: the
+        // thread is gone or exiting, which closes the connection
+        // and releases the grabs server-side — confirmed by the
+        // join check below, not assumed.
+        let _ = self.tx.send(reply_tx);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match reply_rx.try_recv() {
+                Ok(true) => break,
+                // Ungrab flush failed: the thread still exits and
+                // drops the connection, releasing the grabs
+                // server-side — fall through to the join check
+                // instead of reporting a stuck block.
+                Ok(false) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
+            if !self.is_alive() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        // On timeout the join handle drops detached; the thread
-        // still owns the connection and exits on its own error path
-        // or process end, which releases the grabs server-side.
-        released
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+        true
     }
 }
 
@@ -4744,7 +4771,12 @@ impl Drop for LinuxHost {
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(client) = client {
+        if let Some(mut client) = client {
+            // Final attempt; the result cannot be retried past
+            // the host's life. Even on failure the client (and
+            // its request sender) drops here, so the grab thread
+            // exits and the server releases the grabs with its
+            // connection.
             client.release();
         }
     }
@@ -5169,8 +5201,23 @@ impl PlatformHost for LinuxHost {
                 None => false,
             }
         } else {
-            match slot.take() {
-                Some(client) => client.release(),
+            match slot.as_mut() {
+                // Retain the client when the release is not
+                // confirmed: emptying the slot first made every
+                // retry a spurious success (and a fresh
+                // `block_input(true)` spawn against grabs the old
+                // thread still held). The next
+                // `block_input(false)` re-attempts through the
+                // same client; a thread that died meanwhile
+                // confirms via its join handle.
+                Some(client) => {
+                    if client.release() {
+                        *slot = None;
+                        true
+                    } else {
+                        false
+                    }
+                }
                 None => true,
             }
         }
@@ -6046,6 +6093,49 @@ mod tests {
         );
         assert_eq!(block_true_action(true, false), BlockTrueAction::Spawn);
         assert_eq!(block_true_action(false, false), BlockTrueAction::Spawn);
+    }
+
+    #[test]
+    fn block_release_failure_retains_client_for_retry() {
+        // A grab thread that does not answer the ungrab request
+        // in time: the release reports failure and the client
+        // stays usable, so the next `block_input(false)` retries
+        // through it instead of finding an emptied slot and
+        // claiming success while devices may still be grabbed.
+        let (tx, rx) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<bool>>();
+        let join = std::thread::spawn(move || {
+            // First request: wedged past the caller's timeout,
+            // then dropped unanswered.
+            let first = rx.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(first);
+            // The retry queues behind it and is answered.
+            if let Ok(reply) = rx.recv() {
+                let _ = reply.send(true);
+            }
+        });
+        let mut client = BlockClient {
+            tx,
+            join: Some(join),
+        };
+        assert!(!client.release_with_timeout(std::time::Duration::from_millis(50)));
+        assert!(client.is_alive(), "failed release must retain the client");
+        assert!(client.release_with_timeout(std::time::Duration::from_secs(5)));
+        assert!(!client.is_alive());
+
+        // A flush failure still confirms once the thread exits:
+        // dropping its connection releases the grabs server-side.
+        let (tx, rx) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<bool>>();
+        let join = std::thread::spawn(move || {
+            if let Ok(reply) = rx.recv() {
+                let _ = reply.send(false);
+            }
+        });
+        let mut client = BlockClient {
+            tx,
+            join: Some(join),
+        };
+        assert!(client.release_with_timeout(std::time::Duration::from_secs(5)));
     }
 
     #[test]

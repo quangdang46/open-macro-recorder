@@ -631,6 +631,22 @@ struct Shared {
     /// for exactly that retry (see `release_fixed_modifier`).
     /// Reset by `start_inner` per run.
     input_cleanup_done: AtomicBool,
+    /// A `block_input(true)` this engine requested was confirmed
+    /// (or faulted mid-call, so it may have taken effect) and no
+    /// `block_input(false)` has confirmed the release since.
+    /// While set, a failed/panicking unblock is retained and
+    /// retried by the next cleanup pass (finish tail, repeated
+    /// stop, restart, interrupt, engine drop) instead of being
+    /// forgotten with physical input possibly still blocked —
+    /// the input-block analogue of a held-input registry entry
+    /// whose checked release failed. Deliberately NOT reset by
+    /// `start_inner`: a pending release survives into the next
+    /// run, whose start retries it before injecting. Only a
+    /// confirmed unblock clears it, so hosts that can never
+    /// block (their `block_input(true)` already warned) never
+    /// set it and their unconditional cleanup unblocks stay
+    /// silent no-ops.
+    input_block_held: AtomicBool,
     last_cmd_played: AtomicIsize,
     dont_restore_mouse_position: AtomicBool,
 
@@ -867,6 +883,12 @@ impl Shared {
     /// passes only drain held input injected after it.
     fn cleanup_input_and_cursor(&self) {
         if self.input_cleanup_done.swap(true, Ordering::SeqCst) {
+            // Second pass: the fixed modifiers / cursor restore
+            // stay single-shot, but a first-pass unblock that
+            // failed is retried here (before the held drain, like
+            // the first pass) — forgetting it would leave
+            // physical input blocked with nothing left to retry.
+            self.retry_input_block_release();
             self.release_held_input();
             return;
         }
@@ -880,10 +902,11 @@ impl Shared {
             .unwrap_or_else(|e| e.into_inner());
         // BlockInput(false) BEFORE the KeyUps/button releases — the
         // releases must not be swallowed by the block itself.
-        // Unconditional — also clears a stale block.
-        self.quiet(|| {
-            self.host.block_input(false);
-        });
+        // Unconditional — also clears a stale block — but checked:
+        // a failed/panicking release of a block this engine holds
+        // is retained for the retry passes (see
+        // `input_block_held`), not discarded.
+        self.release_input_block();
         // Release any stuck modifiers. Shift is released as VK_RSHIFT
         // (0xA1), not VK_LSHIFT (0xA0): `KeyboardCommand` remaps
         // 16/160 to 161 before injecting, so 161 is the key actually
@@ -921,11 +944,13 @@ impl Shared {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty()
+            && !self.input_block_held.load(Ordering::SeqCst)
         {
             // Idle/finished with nothing held: inject nothing. A
             // finished run whose cleanup release faulted still has
-            // registry entries — fall through so the signal path
-            // retries them before the process exits.
+            // registry entries (or a pending input-block release)
+            // — fall through so the signal path retries them
+            // before the process exits.
             return;
         }
         self.is_stopped.store(true, Ordering::SeqCst);
@@ -942,6 +967,55 @@ impl Shared {
         self.settings_lock().block_input_on_playback
     }
 
+    /// One checked `block_input(false)`, unconditional like the
+    /// specified call sites (it also clears a stale block). The
+    /// result used to be discarded everywhere, so a release the
+    /// host refused — a Windows `BlockInput(FALSE)` that fails,
+    /// a Linux grab thread that does not ungrab in time, a
+    /// backend panic — left physical input blocked while every
+    /// later pass believed it released. Now a confirmed release
+    /// clears `input_block_held`; a failed/panicking one keeps
+    /// it set (the retry passes re-attempt) and queues one
+    /// backend warning so the user knows input may still be
+    /// blocked instead of finding a dead keyboard/mouse with no
+    /// explanation. A failure with nothing held by this engine
+    /// stays silent: it can only be a stale block this engine
+    /// did not take (or a host whose block attempt already
+    /// warned at start/resume), and warning on every cleanup
+    /// for a block that is not ours would be spurious.
+    /// Panic-contained: cleanup callers must still
+    /// release modifiers/held input after this.
+    fn release_input_block(&self) {
+        let released = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.host.block_input(false)
+        }));
+        if matches!(released, Ok(true)) {
+            self.input_block_held.store(false, Ordering::SeqCst);
+        } else if self.input_block_held.load(Ordering::SeqCst) {
+            self.quiet(|| {
+                self.host.queue_backend_warning(
+                    "block-input-release-failed",
+                    "Could not release the keyboard/mouse input block — \
+                     physical input may still be blocked; the release \
+                     will be retried (on Windows, Ctrl+Alt+Del also \
+                     releases it)"
+                        .to_string(),
+                );
+            });
+        }
+    }
+
+    /// Retry a retained input-block release (see
+    /// `input_block_held`); a no-op — no host call at all — when
+    /// this engine holds no confirmed block, so the single-shot
+    /// cleanup guarantees and other engines sharing the host are
+    /// unaffected on the normal path.
+    fn retry_input_block_release(&self) {
+        if self.input_block_held.load(Ordering::SeqCst) {
+            self.release_input_block();
+        }
+    }
+
     /// Apply the `BlockInputOnPlayback` setting at start/resume,
     /// preserving the unconditional call (a `false` actively
     /// unblocks, clearing a stale block). A requested block the
@@ -953,16 +1027,49 @@ impl Shared {
     /// by the host) instead; playback itself continues unblocked,
     /// like WAIT FOR CURSOR on a host that cannot query it.
     fn apply_block_input(&self, enabled: bool) {
-        if enabled && !self.host.block_input(true) {
-            self.host.queue_backend_warning(
-                "block-input-unavailable",
-                "Block keyboard/mouse input during playback is unavailable \
-                 on this host — physical input will not be blocked while \
-                 the macro plays"
-                    .to_string(),
-            );
-        } else if !enabled {
-            self.host.block_input(false);
+        if !enabled {
+            self.release_input_block();
+            return;
+        }
+        // Mark held BEFORE the call: a backend that faults
+        // mid-block may already have blocked input, and the
+        // cleanup that follows the unwind (start) or the finish
+        // tail (resume, whose caller contains the panic) must
+        // attempt the release. A clean refusal restores the
+        // previous state — it blocked nothing new, but a release
+        // retained from an earlier run is still pending.
+        let previously_held = self.input_block_held.swap(true, Ordering::SeqCst);
+        let blocked =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.host.block_input(true)));
+        match blocked {
+            Ok(true) => {}
+            Ok(false) => {
+                self.input_block_held
+                    .store(previously_held, Ordering::SeqCst);
+                self.host.queue_backend_warning(
+                    "block-input-unavailable",
+                    "Block keyboard/mouse input during playback is unavailable \
+                     on this host — physical input will not be blocked while \
+                     the macro plays"
+                        .to_string(),
+                );
+            }
+            Err(payload) => {
+                // Warn like a refusal (the block is unconfirmed),
+                // then propagate: `start` runs its finish cleanup
+                // on unwind and re-raises, `resume` contains it.
+                // `input_block_held` stays set either way.
+                self.quiet(|| {
+                    self.host.queue_backend_warning(
+                        "block-input-unavailable",
+                        "Block keyboard/mouse input during playback is unavailable \
+                         on this host — physical input will not be blocked while \
+                         the macro plays"
+                            .to_string(),
+                    );
+                });
+                std::panic::resume_unwind(payload);
+            }
         }
     }
 
@@ -1113,6 +1220,11 @@ impl Shared {
             gen
         };
 
+        // A previous run's input-block release may still be
+        // pending (its cleanup unblock failed): retry it before
+        // this run injects or re-blocks, like the held-input
+        // drain below. No-op when nothing is held.
+        this.retry_input_block_release();
         // Release anything a previous run still holds before this
         // one injects: normally the registry is empty here (finish
         // drained it), but a cleanup release that faulted, or a
@@ -1189,11 +1301,19 @@ impl Shared {
             // Never played — the specified engine has no worker/commands and
             // cross-platform design guards on `Commands != null`. Without this, stop()
             // would inject modifier KeyUps and emit a spurious
-            // `Finished { last_cmd_played: 0 }`.
+            // `Finished { last_cmd_played: 0 }`. A block taken by a
+            // start that faulted before `has_started` is still
+            // released, though.
+            self.retry_input_block_release();
             self.is_stopped.store(true, Ordering::SeqCst);
             return;
         }
         if self.is_stopped.swap(true, Ordering::SeqCst) {
+            // Repeated stop: the cleanup already ran, but if its
+            // unblock failed the abort press is the user's manual
+            // retry lever — re-attempt the retained release
+            // instead of dropping the press entirely.
+            self.retry_input_block_release();
             return;
         }
         self.is_paused.store(false, Ordering::SeqCst);
@@ -1278,9 +1398,10 @@ impl Shared {
         }
         // Specified PausePlayback releases the input block while paused —
         // `BlockInput(false)` unconditionally, like `StopPlayback`.
-        self.quiet(|| {
-            self.host.block_input(false);
-        });
+        // Checked: a failed release leaves input blocked for the
+        // whole pause, so it is retained (resume re-blocks, stop
+        // retries the release) and warned about once.
+        self.release_input_block();
         let status = self.pause_status();
         self.emit(PlaybackEvent::StatusChanged(status));
     }
@@ -1331,10 +1452,12 @@ impl Shared {
             // have landed AFTER it (stop completed between our flag
             // checks and the claim). Undo our block or input stays
             // blocked forever.
-            if this.is_stopped.load(Ordering::SeqCst) && this.block_input_enabled() {
-                this.quiet(|| {
-                    this.host.block_input(false);
-                });
+            if this.is_stopped.load(Ordering::SeqCst) {
+                // Keyed on the held flag, not the current setting:
+                // the setting may have been toggled off after our
+                // `block_input(true)` landed, and the block still
+                // has to come off.
+                this.retry_input_block_release();
             }
             return;
         }
@@ -1348,11 +1471,7 @@ impl Shared {
         // We won the claim, but `stop()` may have completed between the
         // flag checks and the swap — same undo needed before bailing.
         if this.is_stopped.load(Ordering::SeqCst) {
-            if this.block_input_enabled() {
-                this.quiet(|| {
-                    this.host.block_input(false);
-                });
-            }
+            this.retry_input_block_release();
             return;
         }
         let status = this.play_status();
@@ -1727,6 +1846,12 @@ impl Shared {
     /// Port of `PlaybackEngine.Finish` — idempotent.
     fn finish(&self) {
         if self.finished.swap(true, Ordering::SeqCst) {
+            // Already finished: the tail ran, but a retained
+            // input-block release still gets its retry here —
+            // `stop()` funnels into `finish()` when the worker is
+            // done, and that press must not be dropped while
+            // input may still be blocked.
+            self.retry_input_block_release();
             return;
         }
         // `StopPlayback` sets `IsStopped = true` BEFORE the cleanup
@@ -2606,11 +2731,16 @@ impl Drop for PlaybackEngine {
                 && (shared.is_paused.load(Ordering::SeqCst)
                     || shared.is_stopped.load(Ordering::SeqCst)
                     || shared.finished.load(Ordering::SeqCst))
-                && !shared
+                && (!shared
                     .held_input
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .is_empty()
+                    // A pending input-block release (cleanup
+                    // unblock failed) is held state too: dropping
+                    // the handle must retry it even when no
+                    // key/button is held.
+                    || shared.input_block_held.load(Ordering::SeqCst))
         };
         if !cleanup {
             return;
@@ -2673,6 +2803,7 @@ impl PlaybackEngine {
             count_playbacks: AtomicI64::new(0),
             first_screen_pause_done: AtomicBool::new(false),
             input_cleanup_done: AtomicBool::new(false),
+            input_block_held: AtomicBool::new(false),
             last_cmd_played: AtomicIsize::new(0),
             dont_restore_mouse_position: AtomicBool::new(false),
             orig_mouse_pos: Mutex::new(None),
@@ -2985,9 +3116,16 @@ mod tests {
         /// recorded — lets a test land a `stop()` in the window
         /// between the held-input registry note and the injection.
         inject_hook: Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
-        /// Result `block_input` reports; clear to simulate a host
-        /// that cannot block physical input (macOS, Wayland-native).
+        /// Result `block_input(true)` reports; clear to simulate a
+        /// host that cannot block physical input (macOS,
+        /// Wayland-native).
         block_input_ok: Arc<AtomicBool>,
+        /// Result `block_input(false)` reports; clear to simulate
+        /// a host that took the block but refuses the release.
+        block_input_release_ok: Arc<AtomicBool>,
+        /// Next `block_input(false)` panics (one-shot) — a backend
+        /// fault during the cleanup release.
+        panic_next_block_input_release: Arc<AtomicBool>,
         /// VK whose next KeyUp injection panics (one-shot) — a
         /// backend fault during the stop/finish release.
         fail_next_key_up: Arc<Mutex<Option<i32>>>,
@@ -3026,6 +3164,8 @@ mod tests {
                 tick_hook: Arc::new(Mutex::new(None)),
                 inject_hook: Arc::new(Mutex::new(None)),
                 block_input_ok: Arc::new(AtomicBool::new(true)),
+                block_input_release_ok: Arc::new(AtomicBool::new(true)),
+                panic_next_block_input_release: Arc::new(AtomicBool::new(false)),
                 fail_next_key_up: Arc::new(Mutex::new(None)),
                 fail_next_key_up_checked: Arc::new(Mutex::new(Vec::new())),
                 fail_next_button_up_checked: Arc::new(AtomicBool::new(false)),
@@ -3276,7 +3416,17 @@ mod tests {
         }
         fn block_input(&self, block: bool) -> bool {
             self.rec(format!("block_input:{block}"));
-            self.block_input_ok.load(Ordering::SeqCst)
+            if block {
+                self.block_input_ok.load(Ordering::SeqCst)
+            } else {
+                if self
+                    .panic_next_block_input_release
+                    .swap(false, Ordering::SeqCst)
+                {
+                    panic!("block_input release fault");
+                }
+                self.block_input_release_ok.load(Ordering::SeqCst)
+            }
         }
         fn queue_backend_warning(&self, key: &str, msg: String) {
             // Dedup by kind+subject and cap dialogs for the
@@ -4126,6 +4276,173 @@ mod tests {
             3000
         ));
         assert!(f.host.take_backend_warnings().is_empty());
+    }
+
+    #[test]
+    fn failed_block_release_is_retained_warned_and_retried() {
+        // The host took the block but refuses the release at
+        // stop: the result used to be discarded, so physical
+        // input stayed blocked with nothing left to retry and no
+        // explanation. The failure must warn once, the finish
+        // tail's second cleanup pass must retry, and a repeated
+        // stop must retry again until the release lands — after
+        // which further stops make no spurious host call.
+        let mut s = settings();
+        s.block_input_on_playback = true;
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![delay(60000), kb(65)]);
+        f.engine.start();
+        assert!(f.host.has_call("block_input:true"));
+        f.host.block_input_release_ok.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(120));
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        assert_eq!(finished_events(&f.events).len(), 1);
+        // Stop's cleanup + finish tail's second pass both tried.
+        assert_eq!(
+            f.host
+                .calls("block_input:")
+                .iter()
+                .filter(|b| *b == "block_input:false")
+                .count(),
+            2,
+            "calls: {:?}",
+            f.host.calls("block_input:")
+        );
+        let warnings = f.host.take_backend_warnings();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(
+            warnings[0].contains("block-input-release-failed"),
+            "warnings: {warnings:?}"
+        );
+        // Repeated stop is the manual retry lever.
+        f.host.block_input_release_ok.store(true, Ordering::SeqCst);
+        f.engine.stop();
+        assert_eq!(
+            f.host
+                .calls("block_input:")
+                .iter()
+                .filter(|b| *b == "block_input:false")
+                .count(),
+            3
+        );
+        f.engine.stop();
+        assert_eq!(
+            f.host
+                .calls("block_input:")
+                .iter()
+                .filter(|b| *b == "block_input:false")
+                .count(),
+            3,
+            "confirmed release must not be re-attempted"
+        );
+    }
+
+    #[test]
+    fn failed_pause_block_release_warns_and_resume_reblocks() {
+        // Pause must unblock; when that release fails the user
+        // sits paused with input still blocked. Warn once,
+        // retain the block, and let resume re-block (idempotent)
+        // and the finish cleanup release it.
+        let mut s = settings();
+        s.block_input_on_playback = true;
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![delay(2000), kb(65)]);
+        f.engine.start();
+        std::thread::sleep(Duration::from_millis(120));
+        f.host.block_input_release_ok.store(false, Ordering::SeqCst);
+        f.engine.pause();
+        assert!(f.engine.is_paused());
+        let warnings = f.host.take_backend_warnings();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("block-input-release-failed"));
+        f.host.block_input_release_ok.store(true, Ordering::SeqCst);
+        f.engine.resume();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            5000
+        ));
+        // start block, pause release (failed), resume re-block,
+        // finish release (landed).
+        assert_eq!(
+            f.host.calls("block_input:"),
+            vec![
+                "block_input:true",
+                "block_input:false",
+                "block_input:true",
+                "block_input:false",
+            ]
+        );
+        assert!(f.host.take_backend_warnings().is_empty());
+    }
+
+    #[test]
+    fn panicking_block_release_is_contained_and_retried_at_finish() {
+        // A backend panic in the stop cleanup's unblock must not
+        // skip the modifier releases, and the retained block is
+        // retried by the finish tail's second pass.
+        let mut s = settings();
+        s.block_input_on_playback = true;
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![delay(60000), kb(65)]);
+        f.engine.start();
+        std::thread::sleep(Duration::from_millis(120));
+        f.host
+            .panic_next_block_input_release
+            .store(true, Ordering::SeqCst);
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        assert_eq!(finished_events(&f.events).len(), 1);
+        for vk in [162, 161, 164] {
+            assert!(
+                f.host.has_call(&format!("send_key:{vk}:KeyUp")),
+                "modifier {vk} release skipped after unblock panic"
+            );
+        }
+        // Panicking attempt at stop + successful retry at finish.
+        assert_eq!(
+            f.host
+                .calls("block_input:")
+                .iter()
+                .filter(|b| *b == "block_input:false")
+                .count(),
+            2
+        );
+        let warnings = f.host.take_backend_warnings();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("block-input-release-failed"));
+    }
+
+    #[test]
+    fn dropping_paused_engine_retries_pending_block_release() {
+        // Pause's unblock failed and no key/button is held:
+        // dropping the handle abandons the run, so the drop
+        // itself must retry the retained release instead of
+        // leaving input blocked with nobody left to release it.
+        let mut s = settings();
+        s.block_input_on_playback = true;
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![delay(60000), kb(65)]);
+        f.engine.start();
+        std::thread::sleep(Duration::from_millis(120));
+        f.host.block_input_release_ok.store(false, Ordering::SeqCst);
+        f.engine.pause();
+        assert!(f.engine.is_paused());
+        let before = f
+            .host
+            .calls("block_input:")
+            .iter()
+            .filter(|b| *b == "block_input:false")
+            .count();
+        f.host.block_input_release_ok.store(true, Ordering::SeqCst);
+        let Fixture { engine, host, .. } = f;
+        drop(engine);
+        let after = host
+            .calls("block_input:")
+            .iter()
+            .filter(|b| *b == "block_input:false")
+            .count();
+        assert_eq!(after, before + 1, "drop did not retry the release");
     }
 
     #[test]
