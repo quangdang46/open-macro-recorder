@@ -1783,6 +1783,15 @@ mod tests {
     /// still cancels.
     #[test]
     fn settings_tab_header_click_keeps_dialog_keyboard() {
+        // Real-component body: run it on the shared UI thread
+        // (see ui_test_harness) so the Slint platform/event
+        // loop is initialized once for the whole suite.
+        crate::ui_test_harness::run_on_ui_thread(
+            settings_tab_header_click_keeps_dialog_keyboard_body,
+        );
+    }
+
+    fn settings_tab_header_click_keeps_dialog_keyboard_body() {
         use slint::platform::{Key, PointerEventButton, WindowEvent};
         use slint::ComponentHandle as _;
         fn pump() {
@@ -1948,6 +1957,15 @@ mod tests {
     /// focuses it (spin text selected, kept verbatim for editing).
     #[test]
     fn settings_validation_error_reveals_bad_field_tab_and_focus() {
+        // Real-component body: run it on the shared UI thread
+        // (see ui_test_harness) so the Slint platform/event
+        // loop is initialized once for the whole suite.
+        crate::ui_test_harness::run_on_ui_thread(
+            settings_validation_error_reveals_bad_field_tab_and_focus_body,
+        );
+    }
+
+    fn settings_validation_error_reveals_bad_field_tab_and_focus_body() {
         use slint::platform::{Key, WindowEvent};
         use slint::ComponentHandle as _;
         fn pump() {
@@ -2044,6 +2062,15 @@ mod tests {
     /// `value` writes still rewrite the buffer canonically.
     #[test]
     fn spin_typed_text_stays_in_buffer_until_ok_validation() {
+        // Real-component body: run it on the shared UI thread
+        // (see ui_test_harness) so the Slint platform/event
+        // loop is initialized once for the whole suite.
+        crate::ui_test_harness::run_on_ui_thread(
+            spin_typed_text_stays_in_buffer_until_ok_validation_body,
+        );
+    }
+
+    fn spin_typed_text_stays_in_buffer_until_ok_validation_body() {
         use slint::ComponentHandle as _;
         // Slint `changed` handlers run on frame evaluation, so the
         // form must be shown and pumped between keystrokes like a
@@ -2755,6 +2782,15 @@ mod tests {
     /// committing the focus day.
     #[test]
     fn schedule_calendar_dropdown_click_keeps_dialog_keyboard() {
+        // Real-component body: run it on the shared UI thread
+        // (see ui_test_harness) so the Slint platform/event
+        // loop is initialized once for the whole suite.
+        crate::ui_test_harness::run_on_ui_thread(
+            schedule_calendar_dropdown_click_keeps_dialog_keyboard_body,
+        );
+    }
+
+    fn schedule_calendar_dropdown_click_keeps_dialog_keyboard_body() {
         use slint::platform::{Key, PointerEventButton, WindowEvent};
         use slint::ComponentHandle as _;
         fn pump() {
@@ -2835,6 +2871,15 @@ mod tests {
     /// cancelling the dialog.
     #[test]
     fn schedule_calendar_tab_away_keeps_dialog_keyboard() {
+        // Real-component body: run it on the shared UI thread
+        // (see ui_test_harness) so the Slint platform/event
+        // loop is initialized once for the whole suite.
+        crate::ui_test_harness::run_on_ui_thread(
+            schedule_calendar_tab_away_keeps_dialog_keyboard_body,
+        );
+    }
+
+    fn schedule_calendar_tab_away_keeps_dialog_keyboard_body() {
         use slint::platform::{Key, PointerEventButton, WindowEvent};
         use slint::ComponentHandle as _;
         fn pump() {
