@@ -7,6 +7,33 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head ef57e3e: engine warn/process_match/block_/
+  macos_pure/session filters 103/0+2 ignored `-j1`; engine
+  `--lib --tests` cross-check for aarch64-apple-darwin pass):
+  macOS key-injection failures now warn per cause and per key —
+  unmapped keys and event-creation failures no longer share one
+  warning kind whose dialog cap a run of unmapped keys could
+  exhaust, hiding a later real creation failure, and a mapped
+  creation failure also raises the Accessibility warning like the
+  mouse arm already did; IF PROCESS EXISTS / WAIT FOR PROCESS
+  unsupported-regex and step-limit warnings were audited already
+  warn-once via the GUI queue per pattern (shared across IF/WAIT,
+  dialog Test stays stderr-deduped) and are now pinned end to
+  end at command level, as are CLOSE/SWITCH/MOVE WINDOW sharing
+  the IF/WAIT WINDOW warning; and on Linux a block-input
+  re-grab that fails after an earlier success (e.g. another
+  client grabbed during pause) now warns in the GUI even when
+  the generic block-input-unavailable warning was already spent
+  by an earlier run, the hotplug-watch failure got its own
+  warning kind, and the session diagnostic was audited already
+  queued for the GUI (pending buffer drained when a window is
+  presented, headless keeps stderr) and pinned against swallowing
+  the separate portal warnings. Residuals: a second
+  success-to-failure block-input transition after both warnings
+  are spent stays silent by the warn-once policy, a step-limit
+  regex with zero candidates never evaluates so does not warn,
+  and real Windows/macOS/desktop warning display remains DOC-20.
+- Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head ed08820: engine settings_store+csharp_runner
   165/0, app scheduler 117/0, ui schedule_/launcher 112/0 under
   Xvfb `-j1`; slice cross-checks for x86_64-pc-windows-gnu and
