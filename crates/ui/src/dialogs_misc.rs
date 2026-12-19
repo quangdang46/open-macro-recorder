@@ -304,6 +304,7 @@ impl SettingsDraft {
                 stored_chords.map(|c| c.0),
                 stored_chords.map(|c| c.2),
                 "Sorry, you can't assign the same hotkey to 'Record' and 'Play/Pause'",
+                SettingsErrorField::RecordHotkey,
             ),
             (
                 self.step_by_step,
@@ -311,6 +312,7 @@ impl SettingsDraft {
                 stored_chords.map(|c| c.4),
                 stored_chords.map(|c| c.0),
                 "Sorry, you can't assign the same hotkey to 'Step-by-step play' and 'Play/Pause'",
+                SettingsErrorField::StepByStepHotkey,
             ),
             (
                 self.step_by_step,
@@ -318,6 +320,7 @@ impl SettingsDraft {
                 stored_chords.map(|c| c.4),
                 stored_chords.map(|c| c.2),
                 "Sorry, you can't assign the same hotkey to 'Record' and 'Step-by-step play'",
+                SettingsErrorField::RecordHotkey,
             ),
             (
                 self.pause_play,
@@ -325,6 +328,7 @@ impl SettingsDraft {
                 stored_chords.map(|c| c.0),
                 stored_chords.map(|c| c.1),
                 "Sorry, you can't assign the same hotkey to 'Abort playback' and 'Play/Pause'",
+                SettingsErrorField::AbortPlayHotkey,
             ),
             (
                 self.record,
@@ -332,15 +336,16 @@ impl SettingsDraft {
                 stored_chords.map(|c| c.2),
                 stored_chords.map(|c| c.3),
                 "Sorry, you can't assign the same hotkey to 'Record' and 'Abort record'",
+                SettingsErrorField::RecordHotkey,
             ),
         ];
-        for (a, b, stored_a, stored_b, message) in pairs {
+        for (a, b, stored_a, stored_b, message, field) in pairs {
             if a.vk != 0
                 && canonical_hotkey_vk(a.vk) == canonical_hotkey_vk(b.vk)
                 && a.mods == b.mods
                 && !(unchanged(a, stored_a) && unchanged(b, stored_b))
             {
-                return Err(HotkeyConflict { message });
+                return Err(HotkeyConflict { message, field });
             }
         }
         Ok(())
@@ -363,6 +368,7 @@ impl SettingsDraft {
                 .map(|v| v.trunc().clamp(0.0, MAX_NUMBER_OF_PLAYBACKS as f64) as i32)
                 .ok_or(HotkeyConflict {
                     message: "Invalid number in \"Number of playbacks\".",
+                    field: SettingsErrorField::NumberOfPlaybacks,
                 })?;
         let ui_scale_percent = parse_spin_text(
             &self.ui_scale_percent_text,
@@ -371,6 +377,7 @@ impl SettingsDraft {
         )
         .ok_or(HotkeyConflict {
             message: "Invalid number in \"Interface scale\".",
+            field: SettingsErrorField::InterfaceScale,
         })?;
         self.validate_hotkey_changes(settings)?;
         let mut draft = self.clone();
@@ -440,11 +447,66 @@ pub fn playback_speed_from_position(position: i32) -> i32 {
     }
 }
 
-/// First failing pair of [`SettingsDraft::validate_hotkeys`].
+/// First failing check of a Settings OK (hotkey pair or spin text).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HotkeyConflict {
     /// Verbatim `MessageBox.Show` text (title is always `"Error"`).
     pub message: &'static str,
+    /// The field to reveal after the message: OK validates every
+    /// tab at once, so the bad field may sit on a tab that is not
+    /// showing — naming it in the message alone left the user
+    /// hunting through tabs. For a hotkey pair this is the first
+    /// action the message names (both live on the same tab).
+    pub field: SettingsErrorField,
+}
+
+/// A Settings field an OK validation error can point at, with the
+/// tab holding it (General 0, Recording 1, Playback 2, Keyboard
+/// shortcuts 3 — designer add-order in `misc_settings.slint`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsErrorField {
+    /// "Number of playbacks" spin — Playback tab.
+    NumberOfPlaybacks,
+    /// "Interface scale" spin — General tab.
+    InterfaceScale,
+    /// Play/Pause hotkey control — Keyboard shortcuts tab.
+    PausePlayHotkey,
+    /// Abort playback hotkey control — Keyboard shortcuts tab.
+    AbortPlayHotkey,
+    /// Record hotkey control — Keyboard shortcuts tab.
+    RecordHotkey,
+    /// Abort record hotkey control — Keyboard shortcuts tab.
+    AbortRecHotkey,
+    /// Step-by-step hotkey control — Keyboard shortcuts tab.
+    StepByStepHotkey,
+}
+
+impl SettingsErrorField {
+    /// Tab index holding this field.
+    pub fn tab(self) -> i32 {
+        match self {
+            Self::InterfaceScale => 0,
+            Self::NumberOfPlaybacks => 2,
+            Self::PausePlayHotkey
+            | Self::AbortPlayHotkey
+            | Self::RecordHotkey
+            | Self::AbortRecHotkey
+            | Self::StepByStepHotkey => 3,
+        }
+    }
+
+    /// Code for the form's `reveal-error-field` function.
+    fn reveal_code(self) -> i32 {
+        match self {
+            Self::NumberOfPlaybacks => 0,
+            Self::InterfaceScale => 1,
+            Self::PausePlayHotkey => 2,
+            Self::AbortPlayHotkey => 3,
+            Self::RecordHotkey => 4,
+            Self::AbortRecHotkey => 5,
+            Self::StepByStepHotkey => 6,
+        }
+    }
 }
 
 // ---- Slint wrappers -------------------------------------------------------
@@ -558,6 +620,14 @@ pub fn save_settings_form(
     settings: &mut Settings,
 ) -> Result<(), HotkeyConflict> {
     settings_draft_from_form(form).commit(settings)
+}
+
+/// After a Settings OK validation error: switch to the tab holding
+/// the bad field and focus it (spin text selected but kept verbatim
+/// for editing), so dismissing the error message lands the user on
+/// the field to fix instead of whichever tab happened to be showing.
+pub fn reveal_settings_error(form: &SettingsForm, conflict: &HotkeyConflict) {
+    form.invoke_reveal_error_field(conflict.field.reveal_code());
 }
 
 // ===========================================================================
@@ -1867,6 +1937,99 @@ mod tests {
             SettingsDraft::from_settings(&back).number_of_playbacks_text,
             "1"
         );
+    }
+
+    /// A validation error must take the user to the bad field: OK
+    /// validates every tab at once (playbacks on Playback, scale on
+    /// General, hotkey pairs on Keyboard shortcuts), so an error
+    /// raised while another tab is showing used to leave the user
+    /// hunting through tabs for a field the message only named.
+    /// `reveal_settings_error` switches to the field's tab and
+    /// focuses it (spin text selected, kept verbatim for editing).
+    #[test]
+    fn settings_validation_error_reveals_bad_field_tab_and_focus() {
+        use slint::platform::{Key, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = SettingsForm::new().unwrap();
+        apply_settings_draft_to_form(&SettingsDraft::from_settings(&Settings::default()), &form);
+        form.show().unwrap();
+        pump();
+        let type_key = |form: &SettingsForm, text: &str| {
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.into() });
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: text.into() });
+            pump();
+        };
+
+        // Bad playbacks count (Playback tab) while General shows.
+        form.set_current_tab(0);
+        form.set_number_of_playbacks_text("-5".into());
+        pump();
+        let err = settings_draft_from_form(&form)
+            .commit(&mut Settings::default())
+            .unwrap_err();
+        assert_eq!(err.field, SettingsErrorField::NumberOfPlaybacks);
+        reveal_settings_error(&form, &err);
+        pump();
+        assert_eq!(form.get_current_tab(), 2, "must switch to Playback tab");
+        assert_eq!(
+            form.get_number_of_playbacks_text().as_str(),
+            "-5",
+            "bad text stays verbatim for editing"
+        );
+        // Focus + selection proof: typing replaces the whole text.
+        type_key(&form, "7");
+        assert_eq!(form.get_number_of_playbacks_text().as_str(), "7");
+
+        // Bad interface scale (General tab) while Playback shows.
+        form.set_ui_scale_percent_text("abc".into());
+        pump();
+        let err = settings_draft_from_form(&form)
+            .commit(&mut Settings::default())
+            .unwrap_err();
+        assert_eq!(err.field, SettingsErrorField::InterfaceScale);
+        reveal_settings_error(&form, &err);
+        pump();
+        assert_eq!(form.get_current_tab(), 0, "must switch to General tab");
+        assert_eq!(form.get_ui_scale_percent_text().as_str(), "abc");
+        type_key(&form, "9");
+        assert_eq!(form.get_ui_scale_percent_text().as_str(), "9");
+
+        // Duplicate hotkey (Keyboard shortcuts tab) while General
+        // shows: Record set to the Play/Pause chord.
+        form.set_ui_scale_percent_text("100".into());
+        form.set_hk_record_vk(form.get_hk_pause_play_vk());
+        form.set_hk_record_mods(form.get_hk_pause_play_mods());
+        pump();
+        let err = settings_draft_from_form(&form)
+            .commit(&mut Settings::default())
+            .unwrap_err();
+        assert_eq!(err.field, SettingsErrorField::RecordHotkey);
+        reveal_settings_error(&form, &err);
+        pump();
+        assert_eq!(form.get_current_tab(), 3, "must switch to hotkeys tab");
+        // Focus proof: a bare F9 lands in the Record control.
+        form.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::F9.into(),
+        });
+        form.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::F9.into(),
+        });
+        pump();
+        assert_eq!(
+            form.get_hk_record_vk(),
+            0x78,
+            "Record control must hold focus"
+        );
+        form.hide().unwrap();
     }
 
     /// WinSpinInt buffer discipline (same class as the Schedule

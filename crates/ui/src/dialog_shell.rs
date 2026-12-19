@@ -3146,6 +3146,10 @@ fn open_settings_dialog(ctx: &ShellCtx) {
                         Err(dialogs_misc::SettingsCommitError::Conflict(conflict)) => {
                             // C# shows conflict.message and keeps the dialog open.
                             notify_user_titled(conflict.message, "Error");
+                            // The bad field may sit on a tab that is
+                            // not showing: land on it once the
+                            // message is dismissed.
+                            dialogs_misc::reveal_settings_error(&f, &conflict);
                             false
                         }
                     }
