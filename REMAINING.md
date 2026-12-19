@@ -6,6 +6,28 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head 2aa482a: engine checked-release/drop 4/0, ui
+  find_ 14/0, launcher bin 31/0): held-input release now goes
+  through checked host variants, so a backend release that reports
+  failure (Linux enigo/portal, macOS post, Windows SendInput short
+  count) keeps the registry entry for retry instead of forgetting a
+  key/button that may still be down, and dropping a paused/stopped
+  engine holding input runs the stop cleanup instead of leaking it
+  (a running engine is left to its worker); deleting or shrinking
+  the launcher now considers every anchor/selection candidate, so a
+  scrolled-away or still-visible anchor no longer masks revealing a
+  selection the delete shifted above the viewport or the shrink
+  clipped, still without fighting a manual scroll; and recorder
+  Find now folds case per character with the engine's simple fold
+  (no more false match inside an expanding lowercase, and ſ/µ fold
+  like elsewhere) and treats a repeat query differing only in case
+  as a repeat that advances. Residuals: fixed-modifier cleanup
+  stays unchecked by design, drop of a running engine waits for
+  finish, a launcher anchor/selection span wider than the viewport
+  reveals the bottommost candidate only, Find searches the
+  serialized form (no find-prev/replace exists), and real-desktop
+  key/list behaviour remains DOC-20.
 - Four more audit slices merged 2026-12-19 (targeted tests green on
   the merged head effa2d4: engine clipboard 66/0+1 ignored, engine
   playback 65/0, ui resize_reveal 1/0, launcher bin 30/0 under
