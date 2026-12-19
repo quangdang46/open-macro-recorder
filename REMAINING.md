@@ -6,6 +6,41 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-19/20 (targeted tests green
+  on the merged head d0f6709: app scheduler 104/0, ui file_watch
+  29/0, ui launcher lib 101/0 and launcher bin 33/0 under Xvfb
+  `-j1`; app slice cross-checks for x86_64-pc-windows-gnu and
+  aarch64-apple-darwin pass): the dead-share hang class left open
+  by the Recent slice is now bounded in the scheduler, launcher
+  and file-watch too — scheduler identity/presence checks
+  (`apply_all` dedup and superseded sweep, register upsert,
+  collision/prefill, `apply` presence) probe every spelling once
+  in one batch (one worker, 500ms budget, 5-minute skip-registry)
+  with a conservative fallback: unknown identity is NOT-SAME (no
+  entry merge, no displaced/superseded registration removal; a
+  temporary double entry/registration can persist until a later
+  startup/register answers) and unknown presence is unverifiable
+  (no new registration written, the old one kept, no guessed
+  "not found" warning), while the shared compile-guard
+  `paths_same` stays unbounded; launcher startup probes
+  (relative-path migration `is_file()` per entry, autostart
+  self-heal `exists()`) share one bounded batch where unknown is
+  never missing (spelling/registration kept, retried next launch,
+  no probe when a heal cannot happen), with the explicit
+  Play/EditHotkey existence gates deliberately staying synchronous;
+  and file-watch canonicalisation is bounded (500ms worker budget,
+  skip-registry, 5s result cache, dual canonical+lexical keys so
+  self-write echo suppression survives the lexical fallback) and
+  the notify callback no longer canonicalizes the watched parent
+  per sibling event. Residuals: a very large/slow scheduler store
+  can starve tail spellings past one batch budget, UI schedule
+  prefill still re-probes healthy spellings per entry, inherent
+  file read/write and watcher-arm IO on a dead share stays
+  unbounded, a lexical-fallback watch can miss an external-change
+  prompt (or prompt once for an own save) until the skip window
+  expires and the next open/save re-arms, and real SMB/NFS timeout
+  plus real-desktop scheduler/launcher/watch behaviour remains
+  DOC-20.
 - Three more audit slices merged 2026-12-19 (targeted tests green on
   the merged head e03ec9d: engine settings_store 93/0, regex
   step-limit/unsupported/unmatchable 16/0, app applied_marker 1/0,
