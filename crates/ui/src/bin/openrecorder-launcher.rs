@@ -2053,9 +2053,10 @@ fn key_navigate(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, key
 
 /// Whether a type-ahead buffer is live (non-empty, within the 1s
 /// incremental-search window) — mid-search Space is a search
-/// character (hotkey text contains spaces, "Ctrl + F9"), not the
-/// checkbox toggle. Slint's Space KeyBinding wins over the list's
-/// key-pressed handler, so the space never reaches `type_ahead`
+/// character, not the checkbox toggle (same rule as the command
+/// list, whose names do contain spaces). Slint's Space KeyBinding
+/// wins over the list's key-pressed handler, so the space never
+/// reaches `type_ahead`
 /// on its own.
 fn type_ahead_active(buf: &str, at: std::time::Instant) -> bool {
     !buf.is_empty() && at.elapsed() <= std::time::Duration::from_millis(1000)
@@ -2121,8 +2122,15 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
     if chars.is_empty() {
         return false;
     }
-    let text: String = chars.into_iter().collect();
     let mut st = state.borrow_mut();
+    // Space joins the buffer only mid-search; a leading/standalone
+    // space is the checkbox-toggle key and must fall through
+    // unconsumed — accepting it would leave a live " " buffer that
+    // makes the next Space extend the search instead of toggling
+    // (same rule as the command list).
+    if chars.iter().all(|c| *c == ' ') && !type_ahead_active(&st.type_buf, st.type_at) {
+        return false;
+    }
     if st.view_order.is_empty() {
         return true;
     }
@@ -2130,17 +2138,7 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
         st.type_buf.clear();
     }
     st.type_at = std::time::Instant::now();
-    // A repeated final char restarts the search so "sss" cycles
-    // S-items (the desktop UI incremental-search behaviour).
-    let ch = text
-        .chars()
-        .next()
-        .map(|c| c.to_lowercase().next().unwrap_or(c))
-        .unwrap_or_default();
-    if st.type_buf.chars().all(|b| b == ch) {
-        st.type_buf.clear();
-    }
-    st.type_buf.push(ch);
+    type_ahead_extend(&mut st.type_buf, &chars);
     let needle = st.type_buf.clone();
     let entries = st.runtime.entries();
     // Start searching AFTER the focused/anchored row, wrap around.
@@ -2154,17 +2152,7 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
                 .iter()
                 .find_map(|s| st.view_order.iter().position(|&e| e == *s))
         });
-    // Ghost rows match on their snapshot's stale hotkey text —
-    // incremental search reads the item text verbatim.
-    let texts: Vec<String> = st
-        .view_order
-        .iter()
-        .map(|&id| {
-            row_entry(&entries, &st.ghosts, id)
-                .map(|e| e.hotkey_display())
-                .unwrap_or_default()
-        })
-        .collect();
+    let texts = type_ahead_texts(&entries, &st.ghosts, &st.view_order);
     if let Some(row) = type_ahead_target(&texts, &needle, cur) {
         drop(st);
         window.set_scroll_request(row as i32);
@@ -2173,12 +2161,58 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
     true
 }
 
+/// Fold typed chars into the type-ahead buffer. Every char counts —
+/// a key event can carry several (IME commit, dead-key composition),
+/// and taking only the first silently searched a shorter prefix than
+/// the user typed. Each char is lowercased in full: truncating a
+/// multi-char lowercase expansion (e.g. 'İ' -> "i̇") to its first
+/// char made the needle match rows it should not ("I..."). A run of
+/// the same char restarts the search so "sss" cycles S-items (the
+/// desktop UI incremental-search behaviour); a space only extends a
+/// live buffer, never starts one.
+fn type_ahead_extend(buf: &mut String, chars: &[char]) {
+    for &c in chars {
+        if c == ' ' && buf.is_empty() {
+            continue;
+        }
+        let lc: String = c.to_lowercase().collect();
+        let mut lc_chars = lc.chars();
+        if let (Some(only), None) = (lc_chars.next(), lc_chars.next()) {
+            if buf.chars().all(|b| b == only) {
+                buf.clear();
+            }
+        }
+        buf.push_str(&lc);
+    }
+}
+
+/// Hotkey column texts in view (display/sorted) order — the rows
+/// incremental search walks. Ghost rows match on their snapshot's
+/// stale hotkey text and disabled (unchecked) rows still match:
+/// incremental search reads the item text verbatim, and the
+/// checkbox state does not disable the item. Hidden orphans have
+/// no row in `view_order`, so they never match.
+fn type_ahead_texts(
+    entries: &[HotkeyEntry],
+    ghosts: &[HotkeyEntry],
+    view_order: &[usize],
+) -> Vec<String> {
+    view_order
+        .iter()
+        .map(|&id| {
+            row_entry(entries, ghosts, id)
+                .map(|e| e.hotkey_display())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
 /// Pure type-ahead target over the Hotkey column texts: the next row
 /// after `cur` (wrapping) whose text starts with `needle`,
 /// case-insensitively. Extending the buffer ("c" -> "ct") stays on
 /// `cur` while it still matches — searching after it on every
-/// keystroke ping-pongs between same-prefix rows ("Ctrl + F9" /
-/// "Ctrl + F10") and never settles. A fresh or same-char-restarted
+/// keystroke ping-pongs between same-prefix rows ("Ctrl+F9" /
+/// "Ctrl+F10") and never settles. A fresh or same-char-restarted
 /// buffer (one char) still cycles. `cur: None` (nothing
 /// focused/selected) starts AT the first row — defaulting to row 0
 /// and searching after it skipped a matching first row until
@@ -3112,9 +3146,9 @@ mod tests {
     use super::{
         apply_delete_remap, click_selection, focus_changed_anchor, marquee_selection,
         minimize_to_tray_action, recover_edit_dialog_open_failure, row_entry,
-        should_exit_after_save, sorted_row_order, type_ahead_active, type_ahead_target,
-        with_exit_prompt_latched, HotkeyEntry, LauncherRuntime, LauncherState,
-        MinimizeToTrayAction,
+        should_exit_after_save, sorted_row_order, type_ahead_active, type_ahead_extend,
+        type_ahead_target, type_ahead_texts, with_exit_prompt_latched, HotkeyEntry,
+        LauncherRuntime, LauncherState, MinimizeToTrayAction,
     };
     use openrecorder_ui::launcher_runtime::GHOST_ROW_ID_BASE;
     use std::cell::RefCell;
@@ -3221,7 +3255,7 @@ mod tests {
 
     #[test]
     fn space_extends_live_type_ahead_only() {
-        // Mid-search Space searches ("ctrl + f9"); standalone or
+        // Mid-search Space extends the buffer; standalone or
         // expired-buffer Space keeps toggling the checkbox.
         let now = std::time::Instant::now();
         assert!(type_ahead_active("ctrl", now));
@@ -3234,7 +3268,7 @@ mod tests {
 
     #[test]
     fn type_ahead_extending_prefix_stays_on_match() {
-        let texts: Vec<String> = ["Ctrl + F9", "Ctrl + F10", "Shift + F9"]
+        let texts: Vec<String> = ["Ctrl+F9", "Ctrl+F10", "Shift+F9"]
             .iter()
             .map(|t| t.to_string())
             .collect();
@@ -3254,6 +3288,86 @@ mod tests {
         // No match / empty list.
         assert_eq!(type_ahead_target(&texts, "zzz", Some(1)), None);
         assert_eq!(type_ahead_target(&[], "c", None), None);
+    }
+
+    #[test]
+    fn type_ahead_wraps_from_last_row_and_cycles_repeated_char() {
+        let texts: Vec<String> = ["Ctrl+F9", "Shift+F9", "Ctrl+F10"]
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        // Selection on the last row: a fresh char wraps to the
+        // first match; the only match being the current row wraps
+        // back onto itself; an extended prefix that no longer
+        // matches the current row searches onward (wrapping).
+        assert_eq!(type_ahead_target(&texts, "c", Some(2)), Some(0));
+        assert_eq!(type_ahead_target(&texts, "s", Some(1)), Some(1));
+        assert_eq!(type_ahead_target(&texts, "shift", Some(2)), Some(1));
+        assert_eq!(type_ahead_target(&texts, "ctrl", Some(2)), Some(2));
+        // A stale out-of-range anchor behaves like no anchor.
+        assert_eq!(type_ahead_target(&texts, "c", Some(99)), Some(0));
+        // Repeated same char restarts the buffer each time, so
+        // "ccc" cycles through the Ctrl rows and wraps.
+        let mut buf = String::new();
+        let mut cur = None;
+        for want in [0, 2, 0] {
+            type_ahead_extend(&mut buf, &['c']);
+            assert_eq!(buf, "c");
+            cur = type_ahead_target(&texts, &buf, cur);
+            assert_eq!(cur, Some(want));
+        }
+        // Case does not break the run: 'C' after 'c' still cycles.
+        type_ahead_extend(&mut buf, &['C']);
+        assert_eq!(buf, "c");
+    }
+
+    #[test]
+    fn type_ahead_extend_keeps_every_char_and_full_lowercase() {
+        // A multi-char key event (IME commit) folds in whole —
+        // taking only the first char searched a shorter prefix.
+        let mut buf = String::new();
+        type_ahead_extend(&mut buf, &['C', 't', 'r']);
+        assert_eq!(buf, "ctr");
+        // A leading space never starts a buffer (it is the toggle
+        // key); mid-buffer it extends like any other char.
+        let mut buf = String::new();
+        type_ahead_extend(&mut buf, &[' ', 'c']);
+        assert_eq!(buf, "c");
+        type_ahead_extend(&mut buf, &[' ']);
+        assert_eq!(buf, "c ");
+        // Diacritics fold case-insensitively, and a multi-char
+        // lowercase expansion is kept whole: 'İ' -> "i̇" must not
+        // match an "I..." row the way the truncated "i" did.
+        let mut buf = String::new();
+        type_ahead_extend(&mut buf, &['É']);
+        assert_eq!(buf, "é");
+        let texts: Vec<String> = ["Éclair", "Iota", "İstanbul"]
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        assert_eq!(type_ahead_target(&texts, &buf, None), Some(0));
+        let mut buf = String::new();
+        type_ahead_extend(&mut buf, &['İ']);
+        assert_eq!(buf, "i̇");
+        assert_eq!(type_ahead_target(&texts, &buf, None), Some(2));
+    }
+
+    #[test]
+    fn type_ahead_texts_follow_view_order_including_ghost_and_disabled() {
+        // Sorted view rows: ghost "Y", disabled live "Z", live "X".
+        // Entry 0 ("A") is a hidden orphan — absent from view_order,
+        // so it can never match. Disabled (unchecked) and ghost
+        // rows keep their item text and stay searchable.
+        let mut disabled = entry(0x5A, "z.mcr");
+        disabled.enabled = false;
+        let entries = vec![entry(0x41, "a.mcr"), entry(0x58, "x.mcr"), disabled];
+        let ghosts = vec![entry(0x59, "y.mcr")];
+        let view_order = vec![GHOST_ROW_ID_BASE, 2, 1];
+        let texts = type_ahead_texts(&entries, &ghosts, &view_order);
+        assert_eq!(texts, ["Y", "Z", "X"]);
+        assert_eq!(type_ahead_target(&texts, "y", None), Some(0));
+        assert_eq!(type_ahead_target(&texts, "z", None), Some(1));
+        assert_eq!(type_ahead_target(&texts, "a", None), None);
     }
 
     fn entry(vk: i32, path: &str) -> HotkeyEntry {
