@@ -1353,6 +1353,12 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         // cadence for a transient startup tray failure (see
         // `tray_creation_retry_due`).
         let mut tray_retry_ticks = 0u32;
+        // Last rows-viewport height seen while presented — the
+        // baseline a shrink is measured against (see the tick's
+        // resize reveal below). `None` until the first presented
+        // tick, and reset while hidden/minimised so a restore is
+        // never mistaken for a shrink.
+        let mut last_list_viewport_h: Option<f32> = None;
         let last_caption_theme = std::cell::Cell::new(strips::chrome_theme());
         let tick = slint::Timer::default();
         tick.start(slint::TimerMode::Repeated, TICK, move || {
@@ -1522,6 +1528,49 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     && !state.borrow().dialog_open
                     && !win.window().is_minimized()
                     && !strips::native_window_minimized(win.window());
+
+                // Viewport shrink reveal: shrinking the window keeps
+                // the scroll offset, so a focused/selected row near
+                // the bottom is cut off and Edit/Delete/Play/Space
+                // would act on it invisibly. There is no resize
+                // callback, so poll the viewport height here (same
+                // pattern as the minimise poll above) and reveal
+                // with minimum scroll — but only a row the shrink
+                // itself hid (`resize_reveal_target`): a row the
+                // user scrolled away from is left alone. Runs even
+                // while a dialog is modal (the owner can still be
+                // resized by the window manager on some platforms;
+                // scrolling behind the dialog is harmless), but not
+                // while hidden/minimised, where the height is stale.
+                if win.get_hidden() || !win.window().is_visible() || win.window().is_minimized() {
+                    last_list_viewport_h = None;
+                } else {
+                    let viewport_h = win.get_list_viewport_h();
+                    match last_list_viewport_h {
+                        None => last_list_viewport_h = Some(viewport_h),
+                        Some(old_h) if viewport_h >= old_h => {
+                            last_list_viewport_h = Some(viewport_h)
+                        }
+                        Some(old_h) if old_h - viewport_h > 0.5 => {
+                            let st = state.borrow();
+                            if let Some(id) = resize_reveal_target(
+                                &st.view_order,
+                                &st.selection,
+                                st.anchor,
+                                old_h,
+                                viewport_h,
+                                win.get_list_scroll_y(),
+                            ) {
+                                scroll_to_row_id(&win, &st.view_order, id);
+                            }
+                            last_list_viewport_h = Some(viewport_h);
+                        }
+                        // Sub-pixel shrink: keep the baseline so a
+                        // slow drag accumulates past the threshold
+                        // instead of resetting it every tick.
+                        Some(_) => {}
+                    }
+                }
 
                 // PlaybackForm strip: drain engine events into
                 // `PlaybackStripState`, then show/hide + push on change —
@@ -2050,7 +2099,9 @@ fn key_navigate(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, key
         let cur = focus_pos.unwrap_or(0) as i32;
         // Page step = visible rows (17px pitch — the desktop UI ListView
         // font-driven item height, same as command_list.slint).
-        let page = (window.get_list_viewport_h() / 17.0).floor().max(1.0) as i32;
+        let page = (window.get_list_viewport_h() / LAUNCHER_ROW_H)
+            .floor()
+            .max(1.0) as i32;
         let len = st.view_order.len() as i32;
         let new = if !has_focus {
             // No focused item: arrows/Home land on row 0, End/Page on last.
@@ -2360,6 +2411,45 @@ fn sort_reveal_target(
     anchor
         .filter(|&a| view_order.contains(&a))
         .or_else(|| view_order.iter().copied().find(|id| selection.contains(id)))
+}
+
+/// Row pitch of the launcher list (mirrors `row-h` in
+/// launcher_window.slint; also the PageUp/PageDown step basis).
+const LAUNCHER_ROW_H: f32 = 17.0;
+
+/// Row id a viewport SHRINK should reveal, or `None` to leave the
+/// scroll position alone. Shrinking the window keeps the scroll
+/// offset, so a focused/selected row near the viewport bottom is
+/// cut off and Edit/Delete/Play/Space then act on a row the user
+/// cannot see (same invisible-selection trap the re-sort reveal
+/// fixed). Reveal only when the shrink itself hid the row: it was
+/// (at least partly) visible at `old_h` and is no longer fully
+/// visible at `new_h`, given the current `scroll_y`. A row the
+/// user had already scrolled away from stays put — resizing must
+/// not fight a manual scroll — and a row that stays fully visible
+/// needs no scroll at all. The reveal itself is minimum-scroll
+/// (`scroll_to_row_id`), pinning the row to the viewport bottom
+/// for the rest of a drag-shrink.
+fn resize_reveal_target(
+    view_order: &[usize],
+    selection: &BTreeSet<usize>,
+    anchor: Option<usize>,
+    old_h: f32,
+    new_h: f32,
+    scroll_y: f32,
+) -> Option<usize> {
+    // Sub-pixel height jitter is not a shrink (the tick keeps its
+    // baseline then, so a slow drag still accumulates past this).
+    if !(new_h < old_h - 0.5) {
+        return None;
+    }
+    let id = sort_reveal_target(view_order, selection, anchor)?;
+    let row = view_position_of(view_order, id)? as f32;
+    let row_top = row * LAUNCHER_ROW_H;
+    let row_bottom = row_top + LAUNCHER_ROW_H;
+    let was_visible = row_bottom > scroll_y + 0.5 && row_top < scroll_y + old_h - 0.5;
+    let now_clipped = row_bottom > scroll_y + new_h + 0.5;
+    (was_visible && now_clipped).then_some(id)
 }
 
 /// OS file drop onto the launcher: add an entry (no hotkey yet, like
@@ -3255,11 +3345,10 @@ mod tests {
     use super::{
         apply_delete_remap, click_selection, focus_changed, focus_changed_anchor,
         marquee_selection, marquee_started, minimize_to_tray_action,
-        recover_edit_dialog_open_failure, row_entry, should_exit_after_save, sort_reveal_target,
-        sorted_row_order,
-        type_ahead_active, type_ahead_extend, type_ahead_target, type_ahead_texts,
-        view_position_of, with_exit_prompt_latched, HotkeyEntry, LauncherRuntime, LauncherState,
-        MinimizeToTrayAction,
+        recover_edit_dialog_open_failure, resize_reveal_target, row_entry, should_exit_after_save,
+        sort_reveal_target, sorted_row_order, type_ahead_active, type_ahead_extend,
+        type_ahead_target, type_ahead_texts, view_position_of, with_exit_prompt_latched,
+        HotkeyEntry, LauncherRuntime, LauncherState, MinimizeToTrayAction,
     };
     use openrecorder_ui::launcher_runtime::GHOST_ROW_ID_BASE;
     use std::cell::RefCell;
@@ -4276,6 +4365,86 @@ mod tests {
         assert!(
             src.matches(call).count() >= 2,
             "sort handler must reveal the focused/selected row"
+        );
+    }
+
+    /// Shrinking the window keeps the scroll offset, so a
+    /// focused/selected row near the viewport bottom is cut off
+    /// and Edit/Delete/Play/Space act on it invisibly. The tick
+    /// must reveal it (minimum scroll) — but only when the shrink
+    /// itself hid it, never yanking back a row the user scrolled
+    /// away from. Row pitch 17px: row 9 spans y 153..170.
+    #[test]
+    fn shrink_reveals_selection() {
+        let view: Vec<usize> = (0..20).collect();
+        let sel = BTreeSet::from([9]);
+        // Exactly fitting at 170px, cut off at 136px: reveal.
+        assert_eq!(
+            resize_reveal_target(&view, &sel, Some(9), 170.0, 136.0, 0.0),
+            Some(9)
+        );
+        // Partly clipped already, shrink clips more: reveal.
+        assert_eq!(
+            resize_reveal_target(&view, &sel, Some(9), 160.0, 136.0, 0.0),
+            Some(9)
+        );
+        // Scrolled viewport (rows 5..15 visible), anchor last
+        // visible row: reveal; anchor wins over the selection.
+        assert_eq!(
+            resize_reveal_target(&view, &BTreeSet::from([0]), Some(14), 170.0, 136.0, 85.0),
+            Some(14)
+        );
+        // No anchor: first selected row is the target.
+        assert_eq!(
+            resize_reveal_target(&view, &sel, None, 170.0, 136.0, 0.0),
+            Some(9)
+        );
+        // Still fully visible after the shrink: no scroll.
+        assert_eq!(
+            resize_reveal_target(&view, &BTreeSet::from([5]), Some(5), 170.0, 136.0, 0.0),
+            None
+        );
+        // Grow, same height and sub-pixel shrink: no scroll.
+        assert_eq!(
+            resize_reveal_target(&view, &sel, Some(9), 136.0, 170.0, 0.0),
+            None
+        );
+        assert_eq!(
+            resize_reveal_target(&view, &sel, Some(9), 170.0, 170.0, 0.0),
+            None
+        );
+        assert_eq!(
+            resize_reveal_target(&view, &sel, Some(9), 170.0, 169.8, 0.0),
+            None
+        );
+        // Already scrolled away below / above before the shrink:
+        // resizing must not fight the manual scroll.
+        assert_eq!(
+            resize_reveal_target(&view, &sel, Some(9), 85.0, 68.0, 0.0),
+            None
+        );
+        assert_eq!(
+            resize_reveal_target(&view, &sel, Some(9), 170.0, 136.0, 170.0),
+            None
+        );
+        // Nothing selected or focused: keep the viewport as-is.
+        assert_eq!(
+            resize_reveal_target(&view, &BTreeSet::new(), None, 170.0, 136.0, 0.0),
+            None
+        );
+
+        // The window-bound tick wiring is pinned at source level:
+        // it must poll the viewport height against a baseline and
+        // read the scroll offset (needles assembled so this test's
+        // own source does not count).
+        let src = include_str!("openrecorder-launcher.rs");
+        assert!(
+            src.contains(concat!("last_list_", "viewport_h")),
+            "tick must track a viewport-height baseline for shrink detection"
+        );
+        assert!(
+            src.contains(concat!("get_list_scroll", "_y()")),
+            "tick must read the scroll offset so a manually scrolled-away row is left alone"
         );
     }
 }
