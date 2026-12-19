@@ -2556,6 +2556,360 @@ fn probe_rotation_path(store_path: &Path) -> PathBuf {
     store_path.with_extension("probe-rotation.json")
 }
 
+/// Retention state for one probe-rotation load: the bounded
+/// head in first-seen order, deduped. Shared by the streaming
+/// parse and the salvage fallback so both retain identically:
+/// empty and over-byte-budget spellings are skipped (a later,
+/// smaller spelling can still fit), duplicates keep their
+/// first position.
+#[derive(Default)]
+struct ProbeRotationCollector {
+    seen: std::collections::HashSet<String>,
+    rotation: Vec<String>,
+    bytes: usize,
+}
+
+impl ProbeRotationCollector {
+    /// Nothing further can be retained: the entry cap is hit,
+    /// or the byte budget is exactly spent (every later
+    /// non-empty spelling would exceed it, empties drop).
+    fn full(&self) -> bool {
+        self.rotation.len() >= MAX_PROBE_ROTATION_ENTRIES || self.bytes >= MAX_PROBE_ROTATION_BYTES
+    }
+
+    fn offer_str(&mut self, spelling: &str) {
+        if spelling.is_empty()
+            || self.bytes + spelling.len() > MAX_PROBE_ROTATION_BYTES
+            || self.seen.contains(spelling)
+        {
+            return;
+        }
+        self.bytes += spelling.len();
+        self.seen.insert(spelling.to_string());
+        self.rotation.push(spelling.to_string());
+    }
+
+    fn offer_string(&mut self, spelling: String) {
+        if spelling.is_empty()
+            || self.bytes + spelling.len() > MAX_PROBE_ROTATION_BYTES
+            || self.seen.contains(&spelling)
+        {
+            return;
+        }
+        self.bytes += spelling.len();
+        self.seen.insert(spelling.clone());
+        self.rotation.push(spelling);
+    }
+}
+
+/// A value walked only to validate it, retaining nothing:
+/// nested containers, and every element past the retention
+/// caps. Deliberately not `serde::de::IgnoredAny`: that
+/// walks with the parser's iterative ignore path, which
+/// accepts nesting past the recursion limit, non-finite
+/// numbers (`1e999`) and lone-surrogate escapes that the
+/// old materializing parse rejected — a malformed tail
+/// would silently start accepting a head the old load
+/// salvaged or refused. Going through `deserialize_any`
+/// keeps validation identical to the materialized parse
+/// (grammar, escapes and surrogate pairing, finite numbers,
+/// recursion limit, string object keys) while still
+/// allocating nothing per entry: strings arrive borrowed
+/// unless escaped, and an escaped one is decoded into the
+/// parser's reused scratch and dropped. Duplicate keys in
+/// a nested object are irrelevant because the element is
+/// dropped either way.
+struct ProbeRotationIgnored;
+
+impl<'de> serde::de::DeserializeSeed<'de> for ProbeRotationIgnored {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an ignored probe-rotation entry")
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_unit<E>(self) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element_seed(ProbeRotationIgnored)?.is_some() {}
+                Ok(())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry_seed(ProbeRotationIgnored, ProbeRotationIgnored)?
+                    .is_some()
+                {}
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// One array element, deserialized into the collector. String
+/// elements arrive borrowed when they carry no escapes, so a
+/// skipped spelling (duplicate, empty, over budget) costs no
+/// allocation at all; an escaped spelling is decoded by the
+/// parser into one transient string and dropped if skipped.
+/// Every other element shape is consumed and dropped
+/// per-entry, so one hand-mangled element cannot take the
+/// whole list down. Nested containers are walked with
+/// [`ProbeRotationIgnored`], so they validate exactly as
+/// they did under the materializing parse but retain and
+/// allocate nothing per entry.
+struct ProbeRotationElement<'a>(&'a mut ProbeRotationCollector);
+
+impl<'de> serde::de::DeserializeSeed<'de> for ProbeRotationElement<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor<'a>(&'a mut ProbeRotationCollector);
+
+        impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a probe-rotation entry")
+            }
+
+            fn visit_str<E>(self, spelling: &str) -> Result<(), E> {
+                self.0.offer_str(spelling);
+                Ok(())
+            }
+
+            fn visit_string<E>(self, spelling: String) -> Result<(), E> {
+                self.0.offer_string(spelling);
+                Ok(())
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_unit<E>(self) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element_seed(ProbeRotationIgnored)?.is_some() {}
+                Ok(())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry_seed(ProbeRotationIgnored, ProbeRotationIgnored)?
+                    .is_some()
+                {}
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_any(Visitor(self.0))
+    }
+}
+
+/// The whole sidecar array, streamed into the bounded
+/// collector. Once retention is full the remaining elements
+/// are still walked with [`ProbeRotationIgnored`] — the tail must
+/// validate exactly as it did when the whole document was
+/// materialized first, or a malformed tail would silently
+/// start accepting a head the old load rejected/salvaged —
+/// but no tail spelling is allocated or retained.
+struct ProbeRotationArray;
+
+impl<'de> serde::de::DeserializeSeed<'de> for ProbeRotationArray {
+    type Value = Vec<String>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Vec<String>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Vec<String>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a probe-rotation array")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Vec<String>, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut collector = ProbeRotationCollector::default();
+                loop {
+                    let present = if collector.full() {
+                        seq.next_element_seed(ProbeRotationIgnored)?.is_some()
+                    } else {
+                        seq.next_element_seed(ProbeRotationElement(&mut collector))?
+                            .is_some()
+                    };
+                    if !present {
+                        break;
+                    }
+                }
+                Ok(collector.rotation)
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Salvage bound mirrored from the engine store parser
+/// (`parse_store_value` refuses to repair text larger than
+/// this, keeping the whole-document fallback). The streaming
+/// load needs it to decide when a strict-parse failure can
+/// still salvage — and, just as importantly, when it cannot,
+/// so a bloated malformed sidecar is never materialized just
+/// to discover the repair would have refused it. Keep in
+/// sync with the engine bound.
+const PROBE_ROTATION_SALVAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// The pre-streaming load, kept only for text the strict
+/// streaming parse cannot accept but the store salvage can
+/// still repair (comments, a BOM, stray leading punctuation,
+/// missing commas, a torn tail, damaged tokens): at most
+/// [`PROBE_ROTATION_SALVAGE_MAX_BYTES`] of text, because the
+/// salvage itself refuses anything larger. Retention goes
+/// through the same collector, so the retained head is
+/// identical to the streaming path's.
+fn salvage_probe_rotation_text(text: &str) -> Vec<String> {
+    if text.len() > PROBE_ROTATION_SALVAGE_MAX_BYTES {
+        return Vec::new();
+    }
+    let entries = match eng::parse_store_value(text) {
+        Some(serde_json::Value::Array(entries)) => entries,
+        _ => return Vec::new(),
+    };
+    let mut collector = ProbeRotationCollector::default();
+    for entry in entries {
+        if collector.full() {
+            break;
+        }
+        if let serde_json::Value::String(spelling) = entry {
+            collector.offer_string(spelling);
+        }
+    }
+    collector.rotation
+}
+
+/// Parse one sidecar document without materializing it: a
+/// strict array streams into the bounded collector (the
+/// guarded store read already caps the text itself), and
+/// only a strict failure within the salvage bound falls back
+/// to the repairing parse. The outcome matches the old
+/// materialize-then-retain load in every case:
+///
+/// - valid array: the retained head, tail validated but not
+///   allocated;
+/// - complete array plus trailing garbage/a spliced second
+///   document: salvage keeps the first document, which is
+///   exactly the streamed head — unless the text exceeds the
+///   salvage bound, where salvage refuses and the load is
+///   empty;
+/// - malformed array within the salvage bound: the repairing
+///   parse decides (missing commas inserted, torn tail
+///   closed, damaged tokens dropped per-entry); beyond it,
+///   empty;
+/// - a leading comment/BOM/stray punctuation can still
+///   salvage into an array, so those go through the
+///   repairing parse; any other leading token (object,
+///   string, number, literal, garbage word) can only ever
+///   produce a non-array or nothing, so it is empty without
+///   materializing a document that would be dropped whole.
+fn parse_probe_rotation_text(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let Some(first) = bytes
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+    else {
+        return Vec::new();
+    };
+    match bytes[first] {
+        b'[' => {
+            let mut deserializer = serde_json::Deserializer::from_str(text);
+            match serde::de::DeserializeSeed::deserialize(ProbeRotationArray, &mut deserializer) {
+                Ok(rotation) => {
+                    if deserializer.end().is_ok() || text.len() <= PROBE_ROTATION_SALVAGE_MAX_BYTES
+                    {
+                        rotation
+                    } else {
+                        Vec::new()
+                    }
+                }
+                Err(_) => salvage_probe_rotation_text(text),
+            }
+        }
+        b'/' | b',' | b']' | b'}' | b':' => salvage_probe_rotation_text(text),
+        0xef if bytes[first..].starts_with(&[0xef, 0xbb, 0xbf]) => {
+            salvage_probe_rotation_text(text)
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Deferred spellings persisted by the last store-backed batch;
 /// missing/corrupt/non-array sidecar -> empty (the batch then
 /// probes in store order, exactly as before rotation existed).
@@ -2567,34 +2921,89 @@ fn probe_rotation_path(store_path: &Path) -> PathBuf {
 /// hand-mangled element cannot take the whole list down, and
 /// retention is bounded (see [`MAX_PROBE_ROTATION_ENTRIES`]):
 /// an over-budget spelling is skipped, not fatal to the rest.
+/// The parse itself is bounded too (see
+/// [`parse_probe_rotation_text`]): a bloated sidecar no
+/// longer materializes every spelling before the retention
+/// caps apply, so startup cost tracks the retained head plus
+/// a validation scan of the tail, not the planted size.
 fn load_probe_rotation(store_path: &Path) -> Vec<String> {
-    let entries = match eng::read_store_text(&probe_rotation_path(store_path))
-        .ok()
-        .and_then(|t| eng::parse_store_value(&t))
-    {
-        Some(serde_json::Value::Array(entries)) => entries,
-        _ => return Vec::new(),
-    };
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut rotation: Vec<String> = Vec::new();
-    let mut bytes = 0usize;
-    for entry in entries {
-        if rotation.len() >= MAX_PROBE_ROTATION_ENTRIES {
-            break;
+    match eng::read_store_text(&probe_rotation_path(store_path)) {
+        Ok(text) => parse_probe_rotation_text(&text),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Allocation counter for the streaming-load regression test:
+/// counts allocations on the calling thread only while armed,
+/// so parallel tests on other threads cannot pollute a
+/// measurement. Test-only; production keeps the system
+/// allocator untouched.
+#[cfg(test)]
+mod probe_rotation_alloc_count {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    thread_local! {
+        static COUNT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// Fast path so unarmed allocations (every other test)
+    /// pay one relaxed atomic load, not a TLS access.
+    static ARMED: AtomicBool = AtomicBool::new(false);
+
+    fn count() {
+        if !ARMED.load(Ordering::Relaxed) {
+            return;
         }
-        if let serde_json::Value::String(spelling) = entry {
-            if spelling.is_empty()
-                || bytes + spelling.len() > MAX_PROBE_ROTATION_BYTES
-                || !seen.insert(spelling.clone())
-            {
-                continue;
+        let _ = COUNT.try_with(|c| {
+            if let Some(n) = c.get() {
+                c.set(Some(n + 1));
             }
-            bytes += spelling.len();
-            rotation.push(spelling);
+        });
+    }
+
+    pub struct CountingAllocator;
+
+    // SAFETY: every operation forwards unchanged to `System`;
+    // the only addition is a thread-local counter bump that
+    // cannot allocate or panic (`try_with` + `Cell`).
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count();
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            count();
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            count();
+            unsafe { System.alloc_zeroed(layout) }
         }
     }
-    rotation
+
+    pub fn start() {
+        COUNT.with(|c| c.set(Some(0)));
+        ARMED.store(true, Ordering::Relaxed);
+    }
+
+    pub fn take() -> usize {
+        ARMED.store(false, Ordering::Relaxed);
+        COUNT.with(|c| c.take().unwrap_or(0))
+    }
 }
+
+#[cfg(test)]
+#[global_allocator]
+static PROBE_ROTATION_COUNTING_ALLOCATOR: probe_rotation_alloc_count::CountingAllocator =
+    probe_rotation_alloc_count::CountingAllocator;
 
 /// Persist the deferred spellings for the next startup;
 /// an empty rotation removes the sidecar so no stale file
@@ -7785,6 +8194,208 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Serializes the two heavyweight streaming-parse tests
+    /// against each other: together they saturate a small
+    /// VM's CPUs long enough to starve the probe timing
+    /// tests' 50-90ms budgets running in parallel, while
+    /// either one alone does not.
+    fn heavy_probe_rotation_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The streaming sidecar parse must retain exactly what
+    /// the old materialize-then-retain load retained,
+    /// including every salvage outcome: a malformed tail is
+    /// repaired or rejected exactly as before, never silently
+    /// accepted as a clean head, and the salvage size bound
+    /// still decides which malformed documents recover.
+    #[test]
+    fn sched_probe_rotation_streaming_parse_preserves_salvage_semantics() {
+        let _guard = heavy_probe_rotation_test_guard();
+        // Order, dedup (including an escaped duplicate),
+        // empties and wrong types (nested duplicate keys and
+        // all) drop per-entry.
+        assert_eq!(
+            parse_probe_rotation_text(
+                r#"["b", "a", "b", 1, null, "", {"k": 1, "k": 2}, ["x"], "a", "\u0062"]"#
+            ),
+            ["b", "a"]
+        );
+
+        // Byte budget: an exact fit is retained, one byte over
+        // is skipped, and a later spelling that fits the
+        // remaining budget is still retained. Driven through
+        // the collector with the budget nearly spent, so the
+        // boundary needs no multi-MB fixture; the parse-level
+        // over-budget skip is covered by the giant cases
+        // below and the bounded-load test.
+        let mut collector = ProbeRotationCollector {
+            bytes: MAX_PROBE_ROTATION_BYTES - 1,
+            ..Default::default()
+        };
+        collector.offer_str("yz");
+        assert!(collector.rotation.is_empty());
+        collector.offer_str("z");
+        assert_eq!(collector.rotation, ["z"]);
+        collector.offer_str("q");
+        assert_eq!(collector.rotation, ["z"]);
+        // Decoded length counts, not the escaped spelling:
+        // "é" is two bytes however it is written.
+        assert_eq!(parse_probe_rotation_text("[\"\\u00e9\", \"é\"]"), ["é"]);
+
+        // Entry cap keeps the head; a damaged tail token
+        // within the salvage bound still salvages (dropped
+        // per-entry) instead of rejecting the head.
+        let many: Vec<String> = (0..9000).map(|i| format!("spelling-{i}")).collect();
+        let mut text = serde_json::to_string(&many).unwrap();
+        text.truncate(text.len() - 1);
+        text.push_str(",@@@]");
+        let loaded = parse_probe_rotation_text(&text);
+        assert_eq!(loaded.len(), 8192);
+        assert_eq!(loaded.last().map(String::as_str), Some("spelling-8191"));
+
+        // Trailing garbage / a spliced second document keeps
+        // the first, as salvage always has.
+        assert_eq!(
+            parse_probe_rotation_text(r#"["a", "b"] trailing"#),
+            ["a", "b"]
+        );
+        assert_eq!(parse_probe_rotation_text("[\"a\"]\n[\"b\"]"), ["a"]);
+
+        // Repairs inside the array: missing comma, torn tail,
+        // comments, a non-finite number, a lone surrogate and
+        // an invalid escape all salvage per-entry.
+        assert_eq!(parse_probe_rotation_text(r#"["a" "b"]"#), ["a", "b"]);
+        assert_eq!(parse_probe_rotation_text(r#"["a", "b""#), ["a", "b"]);
+        assert_eq!(
+            parse_probe_rotation_text(r#"["a", /* note */ "b"]"#),
+            ["a", "b"]
+        );
+        assert_eq!(
+            parse_probe_rotation_text(r#"["a", 1e999, "b"]"#),
+            ["a", "b"]
+        );
+        assert_eq!(
+            parse_probe_rotation_text(r#"["a", "\ud800", "b"]"#),
+            ["a", "\u{fffd}", "b"]
+        );
+        assert_eq!(
+            parse_probe_rotation_text(r#"["C:\users", "b"]"#),
+            ["C:\\users", "b"]
+        );
+
+        // A leading comment, BOM or stray punctuation can
+        // still salvage into the array.
+        assert_eq!(parse_probe_rotation_text("// note\n[\"a\"]"), ["a"]);
+        assert_eq!(parse_probe_rotation_text("\u{feff}[\"a\"]"), ["a"]);
+        for prefix in [",", "]", "}", ":"] {
+            assert_eq!(
+                parse_probe_rotation_text(&format!("{prefix}[\"a\"]")),
+                ["a"],
+                "stray prefix {prefix:?}"
+            );
+        }
+
+        // Any other leading token can only be a non-array or
+        // nothing: empty, including a garbage word in front
+        // of an array (salvage refuses to guess there).
+        for text in [
+            r#"{"a": 1}"#,
+            r#""a""#,
+            "123",
+            "true",
+            "null",
+            "garbage [\"a\"]",
+            "",
+            "   ",
+        ] {
+            assert!(
+                parse_probe_rotation_text(text).is_empty(),
+                "non-array {text:?}"
+            );
+        }
+
+        // Nesting past the parser recursion limit rejects the
+        // whole document (salvage cannot resurrect it either);
+        // shallow nesting is just a dropped element.
+        let shallow = format!("[\"a\", {}1{}, \"b\"]", "[".repeat(32), "]".repeat(32));
+        assert_eq!(parse_probe_rotation_text(&shallow), ["a", "b"]);
+        let deep = format!("[\"a\", {}1{}, \"b\"]", "[".repeat(200), "]".repeat(200));
+        assert!(parse_probe_rotation_text(&deep).is_empty());
+
+        // Beyond the salvage bound a malformed document is
+        // empty, exactly as the repairing parse always
+        // refused it: trailing garbage after a complete array,
+        // a missing comma, and a comment prefix alike. The
+        // same giant spelling in a valid array is skipped
+        // over-budget and the rest still loads.
+        let giant = "x".repeat(PROBE_ROTATION_SALVAGE_MAX_BYTES + 64 * 1024);
+        let valid = serde_json::to_string(&[giant.as_str(), "after"]).unwrap();
+        assert_eq!(parse_probe_rotation_text(&valid), ["after"]);
+        assert!(parse_probe_rotation_text(&format!("{valid} trailing")).is_empty());
+        let missing_comma = format!("[\"{giant}\" \"after\"]");
+        assert!(parse_probe_rotation_text(&missing_comma).is_empty());
+        assert!(parse_probe_rotation_text(&format!("// note\n{valid}")).is_empty());
+        // The ignored tail validates as strictly as the old
+        // materialized parse: a non-finite number or a
+        // lone-surrogate escape past the salvage bound
+        // refuses the whole document instead of being
+        // skipped over, while the same tokens within the
+        // bound salvage per-entry (above), and a nested
+        // finite float is simply a dropped element.
+        assert_eq!(
+            parse_probe_rotation_text(r#"["a", [1.5, {"k": -2.5e3}], "b"]"#),
+            ["a", "b"]
+        );
+        assert_eq!(
+            parse_probe_rotation_text(r#"["a", {1: 2}, "b"]"#),
+            ["a", "b"]
+        );
+        assert!(
+            parse_probe_rotation_text(&format!("[\"{giant}\", {{1: 2}}, \"after\"]")).is_empty()
+        );
+        assert!(parse_probe_rotation_text(&format!("[\"{giant}\", 1e999, \"after\"]")).is_empty());
+        assert!(
+            parse_probe_rotation_text(&format!("[\"{giant}\", \"\\ud800\", \"after\"]")).is_empty()
+        );
+    }
+
+    /// A bloated valid sidecar must not materialize every
+    /// spelling before the retention caps apply: allocations
+    /// during the parse track the retained head (8192
+    /// spellings, each held by the rotation and the dedup
+    /// set, plus container growth), not the planted entry
+    /// count. The old whole-document parse allocated one
+    /// string per entry — over 50k here.
+    #[test]
+    fn sched_probe_rotation_streaming_parse_allocations_track_retained_head() {
+        let _guard = heavy_probe_rotation_test_guard();
+        let mut text = String::with_capacity(900_000);
+        text.push('[');
+        for i in 0..50_000 {
+            if i > 0 {
+                text.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(text, "\"spelling-{i}\"");
+        }
+        text.push(']');
+
+        super::probe_rotation_alloc_count::start();
+        let loaded = parse_probe_rotation_text(&text);
+        let allocations = super::probe_rotation_alloc_count::take();
+
+        assert_eq!(loaded.len(), 8192);
+        assert_eq!(loaded.first().map(String::as_str), Some("spelling-0"));
+        assert_eq!(loaded.last().map(String::as_str), Some("spelling-8191"));
+        assert!(
+            allocations < 25_000,
+            "parse allocated {allocations} times for 50k entries; \
+             the tail must validate without materializing"
+        );
     }
 
     /// An expired skip entry is probed again (the share may be
