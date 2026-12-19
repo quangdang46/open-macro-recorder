@@ -731,9 +731,15 @@ impl PlatformHost for MacosHost {
             .is_ok()
     }
 
-    /// `ClipboardClear = () => ClipboardSet("")`.
+    /// Clearing is setting the empty text.
     fn clipboard_clear(&self) {
         self.clipboard_set_text("");
+    }
+
+    /// `false` when the pasteboard write itself failed — CLEAR
+    /// CLIPBOARD warns instead of failing silently.
+    fn clipboard_try_clear(&self) -> bool {
+        self.clipboard_try_set_text("")
     }
     // clipboard_snapshot_formats / restore stay `None` — text-only, like
     // the specified backend (pbcopy/pbpaste can't round-trip arbitrary types).

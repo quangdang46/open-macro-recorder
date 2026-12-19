@@ -444,10 +444,12 @@ pub fn paste(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
     send_control_v(host, playback);
 }
 
-/// Port of `ClearClipboardCommand.ProcessCommand` /
-/// `ClipboardHelper.EmptyClipboard`.
-pub fn empty_clipboard(host: &dyn PlatformHost) {
-    host.clipboard_clear();
+/// Clear the clipboard through the fallible host path. Returns
+/// whether the clear was issued; `false` means the backend could not
+/// clear it and the previous contents are still in place, so the
+/// CLEAR CLIPBOARD command caller surfaces a one-time warning.
+pub fn empty_clipboard(host: &dyn PlatformHost) -> bool {
+    host.clipboard_try_clear()
 }
 
 /// Port of `IncrementClpbrdCommand.ProcessCommand`: parse the clipboard text

@@ -985,19 +985,54 @@ impl LinuxHost {
         }
     }
 
-    fn portal_clipboard_clear(&self) {
+    /// `report` queues the portal warning here (plain clear);
+    /// the fallible path passes `false` and lets the command
+    /// caller queue its own one-time warning, so one failure
+    /// does not warn twice. `false` = the clear did not land.
+    fn portal_clipboard_clear(&self, report: bool) -> bool {
         match self.with_portal(|p| Ok::<_, String>(p.clipboard_clear())) {
-            Some(Ok(())) => {}
-            Some(Err(e)) => self.warn_backend(
-                "portal-clipboard",
-                format!(
-                    "Wayland portal clipboard unavailable ({e}) — clipboard \
-                     commands will be no-ops; enable XWayland or use an \
-                     X11 session for full function"
-                ),
-            ),
-            None => {}
+            Some(Ok(())) => true,
+            Some(Err(e)) => {
+                if report {
+                    self.warn_backend(
+                        "portal-clipboard",
+                        format!(
+                            "Wayland portal clipboard unavailable ({e}) — clipboard \
+                             commands will be no-ops; enable XWayland or use an \
+                             X11 session for full function"
+                        ),
+                    );
+                }
+                false
+            }
+            // No session: `with_portal` already warned why.
+            None => false,
         }
+    }
+
+    /// Shared clear for the plain and fallible trait paths; see
+    /// `portal_clipboard_clear` for `report`. `false` = the clear
+    /// did not land (including no clipboard backend at all, which
+    /// `with_clipboard`/`with_portal` already warned about — the
+    /// same split `clipboard_try_set_text` uses).
+    fn clipboard_clear_inner(&self, report: bool) -> bool {
+        if portal_enabled() {
+            return self.portal_clipboard_clear(report);
+        }
+        // An empty-text helper replaces the old owner and keeps a
+        // clipboard manager from restoring the previous content
+        // when this process exits. If no helper can run, kill any
+        // serving helper first so its text cannot come back.
+        if self.spawn_clipboard_helper("") {
+            return true;
+        }
+        self.kill_clipboard_helpers();
+        let result = self.with_clipboard(|c| c.clear());
+        let cleared = matches!(result, Some(Ok(())));
+        if report {
+            self.report_clipboard_write("clipboard-clear-failed", "clear", result);
+        }
+        cleared
     }
 }
 
@@ -5128,20 +5163,13 @@ impl PlatformHost for LinuxHost {
         self.report_clipboard_write("clipboard-set-failed", "set", result);
     }
     fn clipboard_clear(&self) {
-        if portal_enabled() {
-            self.portal_clipboard_clear();
-            return;
-        }
-        // An empty-text helper replaces the old owner and keeps a
-        // clipboard manager from restoring the previous content
-        // when this process exits. If no helper can run, kill any
-        // serving helper first so its text cannot come back.
-        if self.spawn_clipboard_helper("") {
-            return;
-        }
-        self.kill_clipboard_helpers();
-        let result = self.with_clipboard(|c| c.clear());
-        self.report_clipboard_write("clipboard-clear-failed", "clear", result);
+        self.clipboard_clear_inner(true);
+    }
+    /// `false` when the clear did not land — CLEAR CLIPBOARD
+    /// warns instead of failing silently. The inner report is
+    /// suppressed so the failure warns once, at the command.
+    fn clipboard_try_clear(&self) -> bool {
+        self.clipboard_clear_inner(false)
     }
     fn clipboard_try_set_text(&self, text: &str) -> bool {
         if portal_enabled() {

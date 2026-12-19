@@ -266,15 +266,26 @@ pub fn clipboard_try_set_text(text: &str) -> bool {
     ok
 }
 
-/// `ClipboardClear` — open + EmptyClipboard + close.
-pub fn clipboard_clear() {
-    if open_clipboard() {
-        // SAFETY: clipboard is open.
-        unsafe {
-            let _ = EmptyClipboard();
-        }
-        close_clipboard();
+/// Clear attempt for `PlatformHost::clipboard_try_clear` — open
+/// (with the usual brief retry) + EmptyClipboard + close. `false`
+/// when the clipboard would not open or the empty failed, so the
+/// previous contents are still in place and the caller can warn
+/// instead of failing silently.
+pub fn clipboard_try_clear() -> bool {
+    if !open_clipboard() {
+        return false;
     }
+    // SAFETY: clipboard is open.
+    let ok = unsafe { EmptyClipboard() }.is_ok();
+    close_clipboard();
+    ok
+}
+
+/// Fire-and-forget clear for callers that cannot act on failure
+/// (the clipboard dance overwrites right after, and its write
+/// failure already warns).
+pub fn clipboard_clear() {
+    let _ = clipboard_try_clear();
 }
 
 /// One clipboard format payload — `(format, raw bytes)` pairs, the Rust
