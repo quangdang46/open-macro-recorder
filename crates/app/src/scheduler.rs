@@ -1538,6 +1538,11 @@ impl ScheduledMacros {
             return;
         }
         if map.is_empty() {
+            // Deleting the file would also destroy a shadowed
+            // duplicate key the parsed map never showed; the guard
+            // `.bak`-preserves that (and only that — a clean
+            // single-entry sidecar preserves nothing).
+            eng::preserve_corrupt_store(&path, eng::StoreShape::Object);
             let _ = fs::remove_file(&path);
             return;
         }
@@ -6778,6 +6783,35 @@ mod tests {
             assert_eq!(markers.len(), 1, "{markers:?}");
             assert_eq!(markers["x.mcr - Macro"], "spec-y");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn applied_marker_removal_preserves_shadowed_duplicate_key() {
+        // Removing the last marker deletes the sidecar; a shadowed
+        // duplicate key in it (invisible in the parsed map) must be
+        // `.bak`-preserved first, while a clean sidecar leaves no
+        // backup behind.
+        let dir = tmpdir("marker_dup_bak");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let sidecar = store.applied_markers_path();
+        let bak = dir.join("scheduled.applied.json.bak");
+
+        fs::write(&sidecar, r#"{"X.mcr - Macro":"old","X.mcr - Macro":"new"}"#).unwrap();
+        store.remove_applied_marker("X.mcr - Macro");
+        assert!(!sidecar.exists());
+        assert_eq!(
+            fs::read_to_string(&bak).unwrap(),
+            r#"{"X.mcr - Macro":"old","X.mcr - Macro":"new"}"#
+        );
+
+        let _ = fs::remove_file(&bak);
+        fs::write(&sidecar, r#"{"X.mcr - Macro":"spec"}"#).unwrap();
+        store.remove_applied_marker("X.mcr - Macro");
+        assert!(!sidecar.exists());
+        assert!(!bak.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
