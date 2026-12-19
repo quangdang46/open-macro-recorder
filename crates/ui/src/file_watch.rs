@@ -62,6 +62,15 @@
 //!   [`FileWatch::end_self_write`] rechecks the disk against both
 //!   the pre-write snapshot and the written bytes and queues the
 //!   prompt itself when neither matches.
+//! - Canonicalisation is bounded and cached ([`canon`]): the
+//!   gratuitous callers — every notify event for a sibling file,
+//!   answering No after the share died while the prompt was up —
+//!   must not park the notify or UI thread inside `canonicalize`
+//!   for a dead share's filesystem timeout. A timed-out spelling
+//!   falls back to its lexical absolute form and is skipped for a
+//!   few minutes; the next open/save after the skip expires
+//!   re-probes and re-arms on the canonical path, so the fallback
+//!   never strands the watch permanently.
 //! - The shell tick defers the reload prompt while a modal dialog,
 //!   the Welcome dialog, or playback/recording is live
 //!   ([`should_prompt_file_watch`]): answering Yes mid-dialog would
@@ -78,23 +87,21 @@ use std::sync::{Arc, Mutex};
 use notify::event::{ModifyKind, RemoveKind, RenameMode};
 use notify::{EventKind, RecursiveMode, Watcher};
 
-/// Canonicalize so watcher event paths, `begin_self_write` keys and the
-/// `watched_path` comparison all agree — macOS `/tmp`, `/var` are
-/// symlinks and `notify` reports resolved paths. When the file itself
-/// does not exist yet (first Save-As), canonicalize the PARENT — which
-/// does exist — and re-append the file name, so the self-write key
-/// still matches the resolved path `notify` will report for the echo.
-/// `pub(crate)` so `AppState::sync_file_watch` resolves candidate paths
-/// with the exact same rules before comparing against `watched_path`.
-pub(crate) fn canon(path: &Path) -> PathBuf {
-    // Absolutize FIRST: `notify` reports absolute paths, so a bare
-    // relative input must not slip through the raw-path fallback arms
-    // below as a relative key — self-write suppression lookups and the
-    // `watched_path` comparison would silently miss. `absolute` only
-    // prepends the cwd (no `.`/`..`/symlink resolution); the
-    // canonicalize calls below handle that. All current callers pass
-    // absolute paths, so this only hardens the latent gap.
-    let path = &std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+/// Lexical absolute spelling of `path` — `absolute` only prepends
+/// the cwd (no `.`/`..`/symlink resolution, no filesystem probe
+/// beyond the cwd lookup), so it never blocks on a dead share.
+/// This is the fallback identity when canonicalisation times out.
+fn lexical(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The synchronous canonicalisation [`canon`] bounds: resolve
+/// `path` itself, else (first Save-As, file not created yet)
+/// canonicalize the PARENT — which does exist — and re-append the
+/// file name, so the self-write key still matches the resolved
+/// path `notify` will report for the echo. `path` is already
+/// lexical-absolute.
+fn canon_uncached(path: &Path) -> PathBuf {
     if let Ok(c) = std::fs::canonicalize(path) {
         return c;
     }
@@ -106,6 +113,158 @@ pub(crate) fn canon(path: &Path) -> PathBuf {
             }
         }
         _ => path.to_path_buf(),
+    }
+}
+
+/// Total time one [`canon`] probe may spend canonicalising before
+/// falling back to the lexical spelling. Local canonicalisation
+/// is sub-millisecond and a healthy LAN share answers in a few
+/// round trips, so this never bites in normal use; it exists for
+/// the spelling on a dead network share, where a synchronous
+/// `canonicalize` blocks for the filesystem's own timeout — tens
+/// of seconds on SMB, potentially unbounded on a hard-mounted
+/// NFS export. The open/save callers sit next to inherent IO to
+/// the same path, but the notify callback (per sibling event)
+/// and the declined-prompt path (share may have died while the
+/// prompt was up) have no such excuse to hang.
+const CANON_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long a successful [`canon`] result is reused for the same
+/// spelling. One open/save/decline operation canonicalises the
+/// same spelling several times (sync, begin-self-write, the
+/// post-save comparison, note-known) and a burst of notify events
+/// canonicalises the same parent per event; the cache collapses
+/// those to one probe. It is deliberately short: a symlink
+/// retargeted between operations is re-probed on the next one,
+/// so the watch never keeps pointing at the old target.
+const CANON_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a spelling whose canonicalisation timed out is
+/// skipped (lexical fallback without probing) before it is tried
+/// again. Without this, every notify event / save would pay the
+/// full budget again while the share stays dead, and each attempt
+/// would leave another worker thread parked inside the
+/// filesystem call. With it, at most one parked worker per
+/// distinct dead spelling per TTL window; once it expires the
+/// next open/save re-probes, and a now-canonical result that
+/// differs from a lexical-fallback `watched_path` re-arms the
+/// watch on the canonical path.
+const CANON_SKIP_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Process-wide [`canon`] cache + timed-out registry, keyed by
+/// lexical absolute spelling. Process-wide because the UI thread
+/// (open/save/decline) and the notify backend thread share it.
+#[derive(Default)]
+struct CanonState {
+    cache: HashMap<PathBuf, (PathBuf, std::time::Instant)>,
+    skip: HashMap<PathBuf, std::time::Instant>,
+}
+
+static CANON_STATE: Mutex<Option<CanonState>> = Mutex::new(None);
+
+/// Canonicalize so watcher event paths, `begin_self_write` keys and the
+/// `watched_path` comparison all agree — macOS `/tmp`, `/var` are
+/// symlinks and `notify` reports resolved paths. Bounded and
+/// cached per the constants above: on timeout the lexical
+/// absolute spelling is the identity instead. That fallback is
+/// still watchable (the OS resolves the parent when arming) and
+/// still matches event paths reported in the as-watched spelling
+/// ([`event_path_matches`]); only a backend that reports a
+/// differently-resolved spelling (FSEvents through a symlinked
+/// parent) can miss prompts until the skip expires and the next
+/// open/save re-arms canonically — degraded, never permanent,
+/// and only while the share is too slow to canonicalise at all.
+/// `pub(crate)` so `AppState::sync_file_watch` resolves candidate paths
+/// with the exact same rules before comparing against `watched_path`.
+pub(crate) fn canon(path: &Path) -> PathBuf {
+    canon_with(
+        path,
+        &CANON_STATE,
+        CANON_BUDGET,
+        CANON_CACHE_TTL,
+        CANON_SKIP_TTL,
+        std::time::Instant::now(),
+        |p| canon_uncached(&p),
+    )
+}
+
+/// [`canon`] with the state, budget/TTLs, clock and probe injected,
+/// so the slow-filesystem behaviour is testable without a real
+/// dead share. The probe runs on ONE detached worker thread per
+/// uncached, unskipped spelling (never joined: a hung share parks
+/// at most that thread per skip-TTL window); a zero budget or a
+/// failed spawn falls back lexically without probing.
+fn canon_with<F>(
+    path: &Path,
+    state: &Mutex<Option<CanonState>>,
+    budget: std::time::Duration,
+    cache_ttl: std::time::Duration,
+    skip_ttl: std::time::Duration,
+    now: std::time::Instant,
+    probe: F,
+) -> PathBuf
+where
+    F: FnOnce(PathBuf) -> PathBuf + Send + 'static,
+{
+    // Absolutize FIRST: `notify` reports absolute paths, so a bare
+    // relative input must not slip through as a relative key —
+    // self-write suppression lookups and the `watched_path`
+    // comparison would silently miss.
+    let spelling = lexical(path);
+    {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = guard.get_or_insert_with(CanonState::default);
+        st.cache
+            .retain(|_, (_, at)| now.duration_since(*at) < cache_ttl);
+        st.skip.retain(|_, retry_at| *retry_at > now);
+        if let Some((resolved, _)) = st.cache.get(&spelling) {
+            return resolved.clone();
+        }
+        if st.skip.contains_key(&spelling) || budget.is_zero() {
+            return spelling;
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
+    let probe_spelling = spelling.clone();
+    let spawned = std::thread::Builder::new()
+        .name("file-watch-canon".to_string())
+        .spawn(move || {
+            let _ = tx.send(probe(probe_spelling));
+        });
+    if spawned.is_err() {
+        return spelling;
+    }
+    match rx.recv_timeout(budget) {
+        Ok(resolved) => {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = guard.get_or_insert_with(CanonState::default);
+            // Bound the cache: spellings are few (one watched file
+            // plus its parents/aliases), so a flood means churn —
+            // drop it rather than grow without limit.
+            if st.cache.len() > 128 {
+                st.cache.clear();
+            }
+            st.skip.remove(&spelling);
+            // Cache the identity too: the declined-prompt path
+            // canonicalises the already-canonical queued spelling,
+            // and that must not re-probe a share that died while
+            // the prompt was up.
+            st.cache.insert(resolved.clone(), (resolved.clone(), now));
+            st.cache.insert(spelling, (resolved.clone(), now));
+            resolved
+        }
+        Err(_) => {
+            // Timeout (or a panicking probe): only this spelling
+            // is known-slow — record just it and fall back
+            // lexically. The detached worker exits whenever the
+            // filesystem call eventually returns.
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get_or_insert_with(CanonState::default)
+                .skip
+                .insert(spelling.clone(), now + skip_ttl);
+            spelling
+        }
     }
 }
 
@@ -169,13 +328,29 @@ fn dir_id(path: &Path) -> Option<(u64, u64)> {
 /// leaves nothing to reload.
 fn is_self_write_echo(
     path: &Path,
+    candidate: &Path,
     self_writes: &Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>>,
     respect_ttl: bool,
 ) -> bool {
     let writes = self_writes.lock().unwrap_or_else(|e| e.into_inner());
+    // `begin_self_write`/`note_known_content` store under both the
+    // canonical key and the lexical spelling, and the caller
+    // passes the parent-canonicalised candidate — so the common
+    // spellings all hit without probing the filesystem. The
+    // `canon` fallback (bounded + cached) covers a final-component
+    // symlink spelling; it is skipped entirely when nothing is
+    // stored, instead of canonicalising on every matching event.
     let stored = writes
         .get(path)
-        .or_else(|| writes.get(&canon(path)))
+        .or_else(|| writes.get(candidate))
+        .or_else(|| writes.get(&lexical(path)))
+        .or_else(|| {
+            if writes.is_empty() {
+                None
+            } else {
+                writes.get(&canon(path))
+            }
+        })
         .filter(|(_, at)| !respect_ttl || at.elapsed() < SELF_WRITE_TTL);
     match stored {
         Some((bytes, _)) => std::fs::read(path)
@@ -293,7 +468,7 @@ fn notify_cb(
     // from sibling files long after the last load/save/decline
     // prompts for content that provably has not changed.
     if event.need_rescan() {
-        if !is_self_write_echo(watched, self_writes, false) {
+        if !is_self_write_echo(watched, watched, self_writes, false) {
             queue_pending(pending, watched.to_path_buf());
         }
         return;
@@ -313,11 +488,16 @@ fn notify_cb(
         // Only react to the watched file itself (the watcher
         // covers the whole directory, like FSW's Filter). Match
         // the full path, not just the name: a same-named file in
-        // a subdirectory must not prompt for the open macro.
-        if !event_path_matches(&p, watched) {
+        // a subdirectory must not prompt for the open macro. The
+        // candidate is computed ONCE and reused for the match, the
+        // echo check and the queued spelling — canonicalising the
+        // parent separately for each tripled the filesystem probes
+        // on this thread per event.
+        let candidate = event_candidate(&p, watched);
+        if !candidate_matches(&p, &candidate, watched) {
             continue;
         }
-        if is_self_write_echo(&p, self_writes, true) {
+        if is_self_write_echo(&p, &candidate, self_writes, true) {
             continue;
         }
         // Queue the parent-canonicalised spelling, not the raw event
@@ -326,7 +506,7 @@ fn notify_cb(
         // on raw spellings queued the identical prompt twice. The
         // final component stays unresolved, matching
         // `event_path_matches`.
-        queue_pending(pending, event_candidate(&p));
+        queue_pending(pending, candidate);
     }
 }
 
@@ -338,26 +518,53 @@ fn notify_cb(
 /// the `\\?\` prefix `canonicalize` adds. On case-insensitive
 /// filesystems the event may also carry a different case than the
 /// path the file was opened with.
-fn event_candidate(event_path: &Path) -> PathBuf {
+fn event_candidate(event_path: &Path, watched: &Path) -> PathBuf {
     match (event_path.parent(), event_path.file_name()) {
-        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => canon(parent).join(name),
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            // The backend reports paths under the directory as it
+            // was armed, so the common case — parent already
+            // spelled exactly like the watched parent — needs no
+            // filesystem probe at all. Without this, EVERY event
+            // in the watched directory (each sibling save, build
+            // artifact, …) canonicalised the same parent on the
+            // notify thread, serialising event delivery behind
+            // share latency and dropping events to queue overflow
+            // on a slow share. Only a differently-spelled parent
+            // (symlink alias, missing `\\?\` prefix) probes, and
+            // that probe is bounded + cached by `canon`.
+            if Some(parent) == watched.parent() {
+                event_path.to_path_buf()
+            } else {
+                canon(parent).join(name)
+            }
+        }
         _ => event_path.to_path_buf(),
     }
 }
 
-fn event_path_matches(event_path: &Path, watched: &Path) -> bool {
-    let candidate = event_candidate(event_path);
-    if candidate == watched {
+fn candidate_matches(event_path: &Path, candidate: &Path, watched: &Path) -> bool {
+    // The raw spelling too: when `canon` fell back lexically for
+    // a dead share, `watched` IS the as-armed spelling and the
+    // backend reports events in exactly that spelling, while the
+    // candidate may have canonicalised the parent in the
+    // meantime (share recovered) — either spelling is the file.
+    if candidate == watched || lexical(event_path) == watched {
         return true;
     }
     #[cfg(any(windows, target_os = "macos"))]
     {
         candidate.to_string_lossy().to_lowercase() == watched.to_string_lossy().to_lowercase()
+            || lexical(event_path).to_string_lossy().to_lowercase()
+                == watched.to_string_lossy().to_lowercase()
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         false
     }
+}
+
+fn event_path_matches(event_path: &Path, watched: &Path) -> bool {
+    candidate_matches(event_path, &event_candidate(event_path, watched), watched)
 }
 
 /// Whether `sync_file_watch` must (re)arm for `target`: no watcher
@@ -501,14 +708,20 @@ impl FileWatch {
         self.writing.store(true, Ordering::SeqCst);
         // Pre-write snapshot for the end-of-write recheck (see
         // `write_snapshot`): taken here, before the caller writes.
+        // Canonicalise ONCE (this used to probe twice for the
+        // snapshot and the entry) and store under the lexical
+        // spelling too, so the echo check hits whichever spelling
+        // the backend reports even when `canon` fell back
+        // lexically on a slow share.
+        let key = canon(path);
         *self
             .write_snapshot
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((canon(path), std::fs::read(path).ok()));
-        self.self_writes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(canon(path), (content.to_vec(), std::time::Instant::now()));
+            .unwrap_or_else(|e| e.into_inner()) = Some((key.clone(), std::fs::read(path).ok()));
+        let mut writes = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        writes.insert(lexical(path), (content.to_vec(), now));
+        writes.insert(key, (content.to_vec(), now));
     }
 
     /// Re-arm event delivery after [`FileWatch::begin_self_write`].
@@ -574,10 +787,13 @@ impl FileWatch {
     /// different bytes on disk and must still prompt.
     pub fn note_known_content(&self, path: &Path, content: &[u8]) {
         let key = canon(path);
-        self.self_writes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.clone(), (content.to_vec(), std::time::Instant::now()));
+        let lexical_key = lexical(path);
+        {
+            let mut writes = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            writes.insert(lexical_key.clone(), (content.to_vec(), now));
+            writes.insert(key.clone(), (content.to_vec(), now));
+        }
         if std::fs::read(path)
             .map(|cur| cur == content)
             .unwrap_or(false)
@@ -585,7 +801,7 @@ impl FileWatch {
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .retain(|p| p != &key && canon(p) != key);
+                .retain(|p| p != &key && p != &lexical_key && canon(p) != key);
         }
     }
 
@@ -1602,6 +1818,267 @@ mod tests {
             1,
             "same file under two spellings queued duplicate prompts"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Bounded `canon`: a probe stuck inside the filesystem (dead
+    /// share) must return the lexical spelling within the budget,
+    /// register the spelling as skipped so repeats do not re-probe
+    /// (or park another worker), and probe again once the skip
+    /// expires — recovery is what re-arms a lexical-fallback watch
+    /// canonically on the next open/save. Deterministic: the fake
+    /// probe blocks on a channel the test releases, no network.
+    #[test]
+    fn canon_timeout_falls_back_lexically_and_is_remembered() {
+        use std::sync::atomic::AtomicUsize;
+        let state: Mutex<Option<CanonState>> = Mutex::new(None);
+        let probes = Arc::new(AtomicUsize::new(0));
+        let slow = Arc::new(AtomicBool::new(true));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let path = Path::new("/dead-share/macros/macro.mcr");
+        let budget = Duration::from_millis(30);
+        let skip_ttl = Duration::from_secs(300);
+        let now = std::time::Instant::now();
+        let make_probe = |probes: &Arc<AtomicUsize>, slow: &Arc<AtomicBool>| {
+            let probes = Arc::clone(probes);
+            let slow = Arc::clone(slow);
+            let release_rx = Arc::clone(&release_rx);
+            move |spelling: PathBuf| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                if slow.load(Ordering::SeqCst) {
+                    // Parked inside the filesystem call until the
+                    // test releases it (bounded so a failed assert
+                    // cannot leak a thread forever).
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10));
+                    spelling
+                } else {
+                    PathBuf::from("/resolved/macros/macro.mcr")
+                }
+            }
+        };
+
+        let started = std::time::Instant::now();
+        let got = canon_with(
+            path,
+            &state,
+            budget,
+            CANON_CACHE_TTL,
+            skip_ttl,
+            now,
+            make_probe(&probes, &slow),
+        );
+        assert_eq!(got, path, "timeout must fall back to the lexical spelling");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "canon blocked past its budget on a dead share"
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // Still inside the skip window: no re-probe, no second
+        // parked worker, same lexical identity.
+        let got = canon_with(
+            path,
+            &state,
+            budget,
+            CANON_CACHE_TTL,
+            skip_ttl,
+            now + Duration::from_secs(60),
+            make_probe(&probes, &slow),
+        );
+        assert_eq!(got, path);
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            1,
+            "skipped spelling re-probed"
+        );
+
+        // Skip expired and the share is back: probe again and get
+        // the canonical identity (which differs from the lexical
+        // fallback, so `sync_file_watch` re-arms).
+        slow.store(false, Ordering::SeqCst);
+        let _ = release_tx.send(());
+        let got = canon_with(
+            path,
+            &state,
+            budget,
+            CANON_CACHE_TTL,
+            skip_ttl,
+            now + skip_ttl + Duration::from_secs(1),
+            make_probe(&probes, &slow),
+        );
+        assert_eq!(got, PathBuf::from("/resolved/macros/macro.mcr"));
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+    }
+
+    /// Successful `canon` results are cached per spelling (one
+    /// open/save canonicalises the same spelling repeatedly, a
+    /// notify burst the same parent), including the identity
+    /// mapping for the already-canonical spelling the
+    /// declined-prompt path passes — but only for the short TTL,
+    /// so a retargeted symlink is re-probed by the next operation.
+    /// A zero budget never probes at all.
+    #[test]
+    fn canon_caches_within_ttl_and_zero_budget_never_probes() {
+        use std::sync::atomic::AtomicUsize;
+        let state: Mutex<Option<CanonState>> = Mutex::new(None);
+        let probes = Arc::new(AtomicUsize::new(0));
+        let path = Path::new("/link/macros/macro.mcr");
+        let resolved = PathBuf::from("/real/macros/macro.mcr");
+        let now = std::time::Instant::now();
+        let make_probe = |probes: &Arc<AtomicUsize>, resolved: &PathBuf| {
+            let probes = Arc::clone(probes);
+            let resolved = resolved.clone();
+            move |_: PathBuf| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                resolved
+            }
+        };
+        let budget = Duration::from_millis(500);
+
+        assert_eq!(
+            canon_with(
+                path,
+                &state,
+                budget,
+                CANON_CACHE_TTL,
+                CANON_SKIP_TTL,
+                now,
+                make_probe(&probes, &resolved)
+            ),
+            resolved
+        );
+        assert_eq!(
+            canon_with(
+                path,
+                &state,
+                budget,
+                CANON_CACHE_TTL,
+                CANON_SKIP_TTL,
+                now + Duration::from_secs(1),
+                make_probe(&probes, &resolved)
+            ),
+            resolved
+        );
+        // Identity: canonicalising the canonical spelling (the
+        // declined-prompt queued path) hits the cache too.
+        assert_eq!(
+            canon_with(
+                &resolved,
+                &state,
+                budget,
+                CANON_CACHE_TTL,
+                CANON_SKIP_TTL,
+                now + Duration::from_secs(1),
+                make_probe(&probes, &resolved)
+            ),
+            resolved
+        );
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            1,
+            "cached spelling re-probed"
+        );
+
+        // Past the TTL the spelling is re-probed.
+        assert_eq!(
+            canon_with(
+                path,
+                &state,
+                budget,
+                CANON_CACHE_TTL,
+                CANON_SKIP_TTL,
+                now + CANON_CACHE_TTL + Duration::from_secs(1),
+                make_probe(&probes, &resolved)
+            ),
+            resolved
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+
+        // Zero budget: lexical fallback, probe untouched.
+        let fresh: Mutex<Option<CanonState>> = Mutex::new(None);
+        assert_eq!(
+            canon_with(
+                path,
+                &fresh,
+                Duration::ZERO,
+                CANON_CACHE_TTL,
+                CANON_SKIP_TTL,
+                now,
+                make_probe(&probes, &resolved)
+            ),
+            path
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 2, "zero budget probed");
+    }
+
+    /// A watch armed on the lexical-fallback spelling (canonicalise
+    /// timed out on a slow share) still matches events reported in
+    /// the as-armed spelling, its own save echo is suppressed via
+    /// the dual lexical+canonical self-write keys, and a sibling
+    /// event under the exact watched parent is not canonicalised
+    /// at all (the candidate keeps the unresolved spelling).
+    #[cfg(unix)]
+    #[test]
+    fn lexical_fallback_watch_matches_and_suppresses_echo() {
+        let dir = std::env::temp_dir().join(format!("orw-lexical-{}", std::process::id()));
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let file = real.join("macro.mcr");
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // The spelling `canon` would have returned on timeout.
+        let watched = link.join("macro.mcr");
+
+        // Sibling under the exact watched parent: candidate is the
+        // raw spelling, NOT resolved through the symlink — no
+        // filesystem probe per sibling event.
+        let sibling = link.join("sibling.mcr");
+        assert_eq!(event_candidate(&sibling, &watched), sibling);
+        assert_ne!(event_candidate(&sibling, &watched), canon(&sibling));
+
+        let pending: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let self_writes: Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>> =
+            Mutex::new(HashMap::new());
+        let writing = AtomicBool::new(false);
+        let fire =
+            |pending: &Mutex<Vec<PathBuf>>,
+             self_writes: &Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>>| {
+                let ev = notify::Event::new(EventKind::Modify(ModifyKind::Any))
+                    .add_path(watched.clone());
+                notify_cb(
+                    Ok(ev),
+                    &watched,
+                    pending,
+                    self_writes,
+                    &writing,
+                    &AtomicBool::new(false),
+                );
+            };
+
+        // External change in the as-armed spelling queues.
+        fire(&pending, &self_writes);
+        assert_eq!(pending.lock().unwrap().as_slice(), [watched.clone()]);
+        pending.lock().unwrap().clear();
+
+        // Our own save, stored under both spellings exactly as
+        // `begin_self_write` does: the echo is suppressed.
+        let bytes = std::fs::read(&file).unwrap();
+        {
+            let mut writes = self_writes.lock().unwrap();
+            let now = std::time::Instant::now();
+            writes.insert(watched.clone(), (bytes.clone(), now));
+            writes.insert(canon(&file), (bytes, now));
+        }
+        fire(&pending, &self_writes);
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "lexical-fallback self-write echo prompted"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4474,15 +4474,18 @@ impl AppState {
     /// `InitFileSystemWatcher` — (re)arm on `path`; a watcher already on
     /// the same file is kept. No-op for paths with no watchable parent.
     fn sync_file_watch(&mut self, path: &Path) {
-        // Resolve like `FileWatch::canon` — canonicalize, else
-        // canonicalize the PARENT and re-append the name. `absolute()`
-        // alone does NOT resolve symlinks, so for a not-yet-existing
-        // file `/tmp/x.mcr` compared unequal to the watcher's stored
-        // `/private/tmp/x.mcr` and tore the watcher down on EVERY
-        // `save_file` attempt while the file stayed missing.
-        let abs = std::fs::canonicalize(path)
-            .or_else(|_| std::path::absolute(path).map(|p| crate::file_watch::canon(&p)))
-            .unwrap_or_else(|_| path.to_path_buf());
+        // Resolve through `FileWatch::canon` itself — canonicalize,
+        // else canonicalize the PARENT and re-append the name.
+        // `absolute()` alone does NOT resolve symlinks, so for a
+        // not-yet-existing file `/tmp/x.mcr` compared unequal to the
+        // watcher's stored `/private/tmp/x.mcr` and tore the watcher
+        // down on EVERY `save_file` attempt while the file stayed
+        // missing. Going through `canon` (instead of a synchronous
+        // `canonicalize` first) also bounds this probe against a
+        // dead share and populates its cache, so the comparisons
+        // and `begin_self_write` that follow in the same open/save
+        // do not re-probe the same spelling.
+        let abs = crate::file_watch::canon(path);
         let current = self
             .file_watch
             .as_ref()
