@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head f8706f0: app lib+bins 232+15+6/0, engine warning
+  20/0+1 ignored, engine macos_pure 19/0; slice cross-checks for
+  x86_64-pc-windows-gnu and aarch64-apple-darwin pass): compile-to-EXE
+  now snapshots the output identity before the overwrite prompt and
+  re-verifies it before the rename, so a file that appears or is
+  swapped in after the check is refused instead of clobbered, and a
+  missing output is created with a no-replace rename where the
+  platform offers one (Linux renameat2, macOS renamex_np, Windows
+  MoveFileExW without REPLACE_EXISTING); macOS injection now checks
+  post-event (Accessibility) access on every send, so input the OS
+  would silently drop queues a warn-once GUI warning and reports
+  not-landed to the held-input registry instead of success, and a
+  failed cursor warp warns once; and portal-thread Linux warnings
+  (hotkey session closed/unbound/unrepresentable chord, input-capture
+  start/disabled/revoked/barrier/EIS/partial-grant failures) now queue
+  per-kind warn-once GUI warnings instead of stderr only, with the
+  earlier session-diagnostic and block-input re-grab residuals
+  confirmed already closed. Residuals: a confirmed-existing compile
+  output swapped in the final verify-to-rename window can still be
+  clobbered (no portable compare-and-replace; app-binary/hardlink
+  re-checks still apply), the GUI compile path snapshots at entry
+  rather than at its confirm dialog, and real-desktop
+  compile/Accessibility/portal behaviour remains DOC-20.
+
+- Three more audit slices merged 2026-12-19 (targeted tests green on
   the merged head 008c3f0: engine block 16/0+1 ignored and
   join_bounded 1/0, app lib+bins 250/0, ui type_ahead 19/0 plus
   recorder/launcher bins 1/0 and 7/0 under Xvfb `-j1`): Linux
