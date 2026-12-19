@@ -4547,6 +4547,34 @@ fn block_true_action(has_client: bool, thread_alive: bool) -> BlockTrueAction {
     }
 }
 
+/// How long cleanup waits for the grab thread to actually exit
+/// before detaching it. Normal teardown after a confirmed reply
+/// is microseconds; the grace only bounds the pathological case.
+const BLOCK_JOIN_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Join `join` if it finishes within `grace`, otherwise detach it
+/// (dropping the handle) and return. Callers must already have
+/// their confirmation — a flushed ungrab reply, a dead thread, or
+/// an abandoned spawn whose request channel is closed — so
+/// detaching never fabricates a result: it only stops a wedged
+/// teardown (or a spawn stuck in a blocking X reply) from hanging
+/// playback cleanup / `block_input(true)` without bound. A
+/// detached grab thread still owns its connection, so its grabs
+/// release when it eventually exits or the process dies; an
+/// abandoned spawn that finishes setup sees the closed request
+/// channel and exits the same way.
+fn join_bounded(join: std::thread::JoinHandle<()>, grace: std::time::Duration) {
+    let deadline = std::time::Instant::now() + grace;
+    while !join.is_finished() {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return; // detach
+        }
+        std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(5)));
+    }
+    let _ = join.join();
+}
+
 impl BlockClient {
     fn is_alive(&self) -> bool {
         self.join.as_ref().is_some_and(|j| !j.is_finished())
@@ -4570,8 +4598,15 @@ impl BlockClient {
                 join: Some(join),
             }),
             _ => {
+                // Abandon, bounded: setup can wedge indefinitely
+                // in a blocking X reply (hung server), and an
+                // unbounded join here would defeat the 5s timeout
+                // and hang `block_input(true)` forever. Closing
+                // the request channel makes a setup that does
+                // finish exit at once, releasing any grabs with
+                // its connection.
                 drop(tx);
-                let _ = join.join();
+                join_bounded(join, BLOCK_JOIN_GRACE);
                 None
             }
         }
@@ -4621,8 +4656,15 @@ impl BlockClient {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        // Confirmed unblocked: either the ungrab flush replied
+        // `true` or the thread (and its connection) is already
+        // gone. Only teardown remains, so join with a bounded
+        // grace and detach a wedged teardown instead of hanging
+        // cleanup without bound — detaching cannot resurrect the
+        // grabs, which the flushed ungrab / closed connection
+        // already released.
         if let Some(join) = self.join.take() {
-            let _ = join.join();
+            join_bounded(join, BLOCK_JOIN_GRACE);
         }
         true
     }
@@ -6140,6 +6182,69 @@ mod tests {
             join: Some(join),
         };
         assert!(client.release_with_timeout(std::time::Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn block_release_confirmed_reply_does_not_join_wedged_teardown() {
+        // The ungrab flush already replied `true`, so input is
+        // confirmed unblocked; a teardown that then wedges must
+        // not hang cleanup on an unbounded join. The thread is
+        // detached after the grace and still runs to completion.
+        let (tx, rx) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<bool>>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let join = std::thread::spawn(move || {
+            if let Ok(reply) = rx.recv() {
+                let _ = reply.send(true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            let _ = done_tx.send(());
+        });
+        let mut client = BlockClient {
+            tx,
+            join: Some(join),
+        };
+        let started = std::time::Instant::now();
+        assert!(client.release_with_timeout(std::time::Duration::from_secs(5)));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "confirmed release joined the wedged teardown: {:?}",
+            started.elapsed()
+        );
+        assert!(!client.is_alive(), "join handle must be taken/detached");
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("detached thread still completes");
+    }
+
+    #[test]
+    fn join_bounded_detaches_wedged_thread_and_joins_finished() {
+        // Spawn abandonment relies on this: a setup wedged in a
+        // blocking X reply must not hang `block_input(true)`
+        // past its timeout, while a finished thread joins at
+        // once.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let wedged = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            let _ = done_tx.send(());
+        });
+        let started = std::time::Instant::now();
+        join_bounded(wedged, BLOCK_JOIN_GRACE);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "join_bounded waited on a wedged thread: {:?}",
+            started.elapsed()
+        );
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("detached thread still completes");
+
+        let finished = std::thread::spawn(|| {});
+        while !finished.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let started = std::time::Instant::now();
+        join_bounded(finished, BLOCK_JOIN_GRACE);
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
     }
 
     #[test]
