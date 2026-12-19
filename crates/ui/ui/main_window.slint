@@ -501,6 +501,12 @@ export component MainWindow inherits Window {
     in-out property <bool> command-has-selection: false;
     // the desktop UI EnsureVisible — Rust sets a row index to scroll into view.
     in-out property <int> command-scroll-request: -1;
+    /// Command-list rows viewport height / scroll offset — Rust
+    /// polls these to reveal the selected/focused row when a
+    /// window shrink would otherwise hide it (see
+    /// command_list.slint `list-viewport-h`/`list-scroll-y`).
+    out property <length> command-list-viewport-h: command-list.list-viewport-h;
+    out property <length> command-list-scroll-y: command-list.list-scroll-y;
     // Row click — parent recomputes selection via command_list::click_selection.
     callback command-selection-changed(int, bool, bool);
     // Marquee (selection rectangle) drag from the command list's

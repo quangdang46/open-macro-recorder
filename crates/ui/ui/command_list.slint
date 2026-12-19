@@ -105,6 +105,14 @@ export component CommandList inherits Rectangle {
     /// keyboard nav / type-ahead / Find / post-playback selection / bulk
     /// insert; the component scrolls it into view then resets to -1.
     in-out property <int> scroll-request: -1;
+    /// Rows viewport height (the flick area below the header) —
+    /// Rust polls this to spot a window shrink that would hide
+    /// the selected/focused row.
+    out property <length> list-viewport-h: root.view-h;
+    /// Rows scroll offset (content y at the viewport top) — Rust
+    /// reads this on a viewport shrink to tell a row the shrink
+    /// hid from one the user had already scrolled away from.
+    out property <length> list-scroll-y: -flick.content-y;
     /// While a MenuStrip menu is open or in keyboard menu mode, the
     /// list's Enter/Backspace/Escape bindings stand down so the menu's
     /// own key handling (MainWindow `kb` FocusScope) sees the keys —

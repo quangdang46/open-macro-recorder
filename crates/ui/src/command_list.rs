@@ -741,6 +741,57 @@ pub fn marquee_selection(
     selection
 }
 
+/// Row pitch of the command list (mirrors `row-h` in
+/// command_list.slint).
+pub const COMMAND_ROW_H: f32 = 17.0;
+
+/// Row index a viewport SHRINK should reveal, or `None` to leave
+/// the scroll position alone. Shrinking the main window keeps the
+/// scroll offset, so a selected/focused row near the viewport
+/// bottom is cut off and Edit/Delete/Play-from-cursor then act on
+/// a row the user cannot see. Reveal only when the shrink itself
+/// hid the row: it was (at least partly) visible at `old_h` and
+/// is no longer fully visible at `new_h`, given the current
+/// `scroll_y`. A row the user had already scrolled away from
+/// (wheel, scrollbar, marquee auto-scroll) stays put — resizing
+/// must not fight a manual scroll — and a row that stays fully
+/// visible needs no scroll at all.
+///
+/// Candidates, in order: the first selected row (the
+/// Edit/Play-from-cursor target, and the head of the Delete set),
+/// then the focused row (`current`, the keyboard/Space target —
+/// e.g. the bottom end of a Shift range whose head stays
+/// visible, or a Ctrl+arrow focus move away from the selection).
+/// The first candidate the shrink actually hid wins; the reveal
+/// itself is the list's minimum-scroll `scroll-request`, pinning
+/// the row to the viewport bottom for the rest of a drag-shrink.
+pub fn resize_reveal_target(
+    selection: &[usize],
+    current: Option<usize>,
+    old_h: f32,
+    new_h: f32,
+    scroll_y: f32,
+) -> Option<usize> {
+    // Sub-pixel height jitter is not a shrink (the shell tick
+    // keeps its baseline then, so a slow drag still accumulates
+    // past this).
+    if !(new_h < old_h - 0.5) {
+        return None;
+    }
+    let hid = |row: usize| {
+        let row_top = row as f32 * COMMAND_ROW_H;
+        let row_bottom = row_top + COMMAND_ROW_H;
+        let was_visible = row_bottom > scroll_y + 0.5 && row_top < scroll_y + old_h - 0.5;
+        let now_clipped = row_bottom > scroll_y + new_h + 0.5;
+        was_visible && now_clipped
+    };
+    selection
+        .first()
+        .copied()
+        .filter(|&row| hid(row))
+        .or_else(|| current.filter(|&row| hid(row)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1344,5 +1395,128 @@ mod tests {
         assert_eq!(rows[0].col2, "5");
         assert_eq!(rows[1].name, "TYPE TEXT");
         assert_eq!(rows[1].col2, "step 0");
+    }
+
+    /// Shrinking the main window keeps the scroll offset, so a
+    /// selected/focused row near the viewport bottom is cut off
+    /// and Edit/Delete/Play-from-cursor act on it invisibly. The
+    /// shell tick must reveal it (minimum scroll) — but only
+    /// when the shrink itself hid it, never yanking back a row
+    /// the user scrolled away from. Row pitch 17px: row 9 spans
+    /// y 153..170.
+    #[test]
+    fn resize_reveal_on_shrink() {
+        // Exactly fitting at 170px, cut off at 136px: reveal.
+        assert_eq!(
+            resize_reveal_target(&[9], Some(9), 170.0, 136.0, 0.0),
+            Some(9)
+        );
+        // Partly clipped already, shrink clips more: reveal.
+        assert_eq!(
+            resize_reveal_target(&[9], Some(9), 160.0, 136.0, 0.0),
+            Some(9)
+        );
+        // Scrolled viewport (rows 5..15 visible), selection head
+        // is the last visible row: reveal it.
+        assert_eq!(
+            resize_reveal_target(&[14], Some(14), 170.0, 136.0, 85.0),
+            Some(14)
+        );
+        // Shift range 2..=9: head stays visible, focused bottom
+        // end is clipped — reveal the focused row.
+        assert_eq!(
+            resize_reveal_target(&[2, 3, 4, 5, 6, 7, 8, 9], Some(9), 170.0, 136.0, 0.0),
+            Some(9)
+        );
+        // Ctrl+arrow focus moved up to a visible row while the
+        // selection sits at the clipped bottom: the selection
+        // head (Edit/Delete/Play target) is revealed.
+        assert_eq!(
+            resize_reveal_target(&[9], Some(2), 170.0, 136.0, 0.0),
+            Some(9)
+        );
+        // Both candidates clipped: selection head wins (the
+        // Edit/Play-from-cursor target).
+        assert_eq!(
+            resize_reveal_target(&[8, 9], Some(9), 170.0, 102.0, 0.0),
+            Some(8)
+        );
+        // No focused row (Select All leaves current unset): the
+        // selection head alone decides.
+        assert_eq!(resize_reveal_target(&[9], None, 170.0, 136.0, 0.0), Some(9));
+        // No selection, focused row clipped: reveal the focus.
+        assert_eq!(
+            resize_reveal_target(&[], Some(9), 170.0, 136.0, 0.0),
+            Some(9)
+        );
+        // Still fully visible after the shrink: no scroll.
+        assert_eq!(resize_reveal_target(&[5], Some(5), 170.0, 136.0, 0.0), None);
+        // Grow, same height and sub-pixel shrink: no scroll.
+        assert_eq!(resize_reveal_target(&[9], Some(9), 136.0, 170.0, 0.0), None);
+        assert_eq!(resize_reveal_target(&[9], Some(9), 170.0, 170.0, 0.0), None);
+        assert_eq!(resize_reveal_target(&[9], Some(9), 170.0, 169.8, 0.0), None);
+        // Already scrolled away below / above before the shrink
+        // (wheel, scrollbar or marquee auto-scroll): resizing
+        // must not fight the manual scroll.
+        assert_eq!(resize_reveal_target(&[9], Some(9), 85.0, 68.0, 0.0), None);
+        assert_eq!(
+            resize_reveal_target(&[9], Some(9), 170.0, 136.0, 170.0),
+            None
+        );
+        // Nothing selected or focused: keep the viewport as-is.
+        assert_eq!(resize_reveal_target(&[], None, 170.0, 136.0, 0.0), None);
+        // Row clipped at the TOP edge only (scrolled so just its
+        // bottom 10px show): a shrink does not clip its bottom,
+        // so no yank either.
+        assert_eq!(
+            resize_reveal_target(&[9], Some(9), 170.0, 136.0, 160.0),
+            None
+        );
+        // Continuous drag-shrink: each step reveals again. Step 1
+        // (170 -> 153) reveals row 9; minimum scroll pins its
+        // bottom to the viewport bottom (scroll 17). Step 2
+        // (153 -> 136, baseline updated to 153) finds it visible
+        // at the old height and clipped at the new one.
+        assert_eq!(
+            resize_reveal_target(&[9], Some(9), 170.0, 153.0, 0.0),
+            Some(9)
+        );
+        assert_eq!(
+            resize_reveal_target(&[9], Some(9), 153.0, 136.0, 17.0),
+            Some(9)
+        );
+        // Grow then shrink back: the grow itself never scrolls,
+        // and the shrink is judged from the grown baseline.
+        assert_eq!(
+            resize_reveal_target(&[9], Some(9), 136.0, 170.0, 17.0),
+            None
+        );
+        assert_eq!(
+            resize_reveal_target(&[9], Some(9), 170.0, 136.0, 17.0),
+            Some(9)
+        );
+
+        // The window-bound tick wiring is pinned at source level:
+        // it must poll the viewport height against a baseline and
+        // read the scroll offset (needles assembled so this
+        // test's own source does not count).
+        let main = include_str!("main.rs");
+        assert!(
+            main.contains(concat!("last_list_", "viewport_h")),
+            "shell tick must track a viewport-height baseline for shrink detection"
+        );
+        assert!(
+            main.contains(concat!("get_command_list_scroll", "_y()")),
+            "shell tick must read the scroll offset so a manually scrolled-away row is left alone"
+        );
+        let list = include_str!("../ui/command_list.slint");
+        assert!(
+            list.contains(concat!("out property <length> list-", "viewport-h")),
+            "command list must expose its rows viewport height"
+        );
+        assert!(
+            list.contains(concat!("out property <length> list-", "scroll-y")),
+            "command list must expose its rows scroll offset"
+        );
     }
 }
