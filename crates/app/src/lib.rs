@@ -1544,14 +1544,35 @@ pub fn read_payload_file(path: &Path) -> Result<(String, PayloadSource)> {
 /// the analogue of the specified `Path.Combine(AppContext.BaseDirectory, "extp.etl")`
 /// lookup. `.exe` suffix on Windows.
 pub fn default_runner_template() -> Option<std::path::PathBuf> {
-    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    runner_template_next_to(&std::env::current_exe().ok()?)
+}
+
+/// [`default_runner_template`] against an explicit executable path.
+/// The shipped runner sits next to the REAL binary: when the
+/// executable was reached through a symlink (`current_exe` does
+/// not resolve it on every platform) its own directory holds no
+/// runner, so the canonicalized directory is tried as a fallback.
+/// The executable's own directory wins when both hold a runner.
+fn runner_template_next_to(exe: &Path) -> Option<std::path::PathBuf> {
     let name = if cfg!(windows) {
         "openrecorder-run.exe"
     } else {
         "openrecorder-run"
     };
-    let candidate = dir.join(name);
-    candidate.is_file().then_some(candidate)
+    let mut dirs = Vec::new();
+    if let Some(dir) = exe.parent() {
+        dirs.push(dir.to_path_buf());
+    }
+    if let Ok(real) = exe.canonicalize() {
+        if let Some(dir) = real.parent() {
+            if !dirs.iter().any(|d| d == dir) {
+                dirs.push(dir.to_path_buf());
+            }
+        }
+    }
+    dirs.into_iter()
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Absolute, lexically-normalized form of `path` for equality checks:
@@ -1834,7 +1855,10 @@ const APP_BINARY_NAMES: [&str; 4] = [
 /// (including a dangling link whose target is the protected path,
 /// resolved via `resolve_symlink_target` — the path the rename
 /// would actually land on), hard links and Windows case variants
-/// all match. A same-named file in a DIFFERENT directory, and a
+/// all match, including when the running executable itself was
+/// reached through a symlink (the siblings next to the real
+/// binary are protected, not just names next to the link). A
+/// same-named file in a DIFFERENT directory, and a
 /// symlink onto an ordinary file, stay allowed. When the running
 /// executable cannot be located there is nothing definite to
 /// protect, so the check passes rather than guessing.
@@ -1858,7 +1882,29 @@ fn ensure_output_not_app_binary(output: &Path, exe: &Path) -> Result<()> {
         }
     }
     let mut protected = vec![exe.to_path_buf()];
+    // The shipped siblings live next to the REAL binary. When the
+    // executable was reached through a symlink (`current_exe`
+    // does not resolve it on every platform), the link's directory
+    // holds no siblings, so deriving the protected names from it
+    // alone left the real GUI/launcher/compiler/runner
+    // overwritable. Protect the canonicalized executable and its
+    // directory too; a deleted-while-running executable simply
+    // fails to canonicalize and keeps the original spelling.
+    let mut dirs = Vec::new();
     if let Some(dir) = exe.parent() {
+        dirs.push(dir.to_path_buf());
+    }
+    if let Ok(real) = exe.canonicalize() {
+        if real != exe {
+            protected.push(real.clone());
+        }
+        if let Some(dir) = real.parent() {
+            if !dirs.iter().any(|d| d == dir) {
+                dirs.push(dir.to_path_buf());
+            }
+        }
+    }
+    for dir in &dirs {
         for name in APP_BINARY_NAMES {
             let file_name = if cfg!(windows) {
                 format!("{name}.exe")
@@ -3040,6 +3086,152 @@ mod tests {
             std::os::unix::fs::symlink(&ordinary, &ordinary_link).unwrap();
             assert!(ensure_output_not_app_binary(&ordinary_link, &exe).is_ok());
         }
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// The running executable may be reached through a symlink
+    /// (`current_exe` does not resolve it on every platform): the
+    /// shipped siblings live next to the REAL binary, not next to
+    /// the link, so deriving the protected directory from the
+    /// unresolved path left the real GUI/launcher/runner
+    /// overwritable — and the default runner template unfound.
+    #[cfg(unix)]
+    #[test]
+    fn app_binary_guard_and_runner_lookup_follow_symlinked_exe() {
+        let tmp = std::env::temp_dir().join(format!("or_selfout_symexe_{}", std::process::id()));
+        let install = tmp.join("install");
+        let elsewhere = tmp.join("elsewhere");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let exe = install.join("openrecorder-compile");
+        std::fs::write(&exe, b"compiler").unwrap();
+        for name in APP_BINARY_NAMES {
+            let sibling = install.join(name);
+            if sibling != exe {
+                std::fs::write(&sibling, b"sibling").unwrap();
+            }
+            // Output naming the real sibling, exe spelled via link.
+            let link = elsewhere.join("compile-link");
+            if !link.exists() {
+                std::os::unix::fs::symlink(&exe, &link).unwrap();
+            }
+            assert!(
+                ensure_output_not_app_binary(&sibling, &link).is_err(),
+                "real {name} must be protected when exe is a symlink"
+            );
+        }
+        // A dangling output link onto a real sibling is refused too.
+        let dangling = elsewhere.join("dangling.exe");
+        std::os::unix::fs::symlink(install.join("openrecorder"), &dangling).unwrap();
+        let link = elsewhere.join("compile-link");
+        assert!(ensure_output_not_app_binary(&dangling, &link).is_err());
+        // Names in the link's own directory stay protected too
+        // (union of both directories); a same-named file in an
+        // unrelated directory is allowed.
+        assert!(ensure_output_not_app_binary(&elsewhere.join("openrecorder"), &link).is_err());
+        let unrelated = tmp.join("unrelated");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        assert!(ensure_output_not_app_binary(&unrelated.join("openrecorder"), &link).is_ok());
+        // The runner template is found next to the real binary.
+        assert_eq!(
+            runner_template_next_to(&link),
+            Some(install.join("openrecorder-run"))
+        );
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Symlinked outputs onto the source macro, the runner
+    /// template or a directory are refused before any write, and
+    /// a symlink loop fails cleanly — the link and its target
+    /// survive every rejection.
+    #[cfg(unix)]
+    #[test]
+    fn compile_output_symlink_to_source_runner_or_dir_rejected() {
+        let tmp = std::env::temp_dir().join(format!("or_compile_symout_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = fake_runner_template(&tmp);
+        let runner_bytes = std::fs::read(&runner).unwrap();
+        let mcr = tmp.join("in.mcr");
+        std::fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let settings = eng::CompiledExeSettings::default();
+
+        // Output link -> source .mcr.
+        let out = tmp.join("out.exe");
+        std::os::unix::fs::symlink(&mcr, &out).unwrap();
+        let err = compile_macro(&mcr, &out, &runner, &settings, true).unwrap_err();
+        assert!(format!("{err:#}").contains("identical"), "{err:#}");
+        assert_eq!(std::fs::read(&mcr).unwrap(), b"DELAY : 1\n");
+        std::fs::remove_file(&out).unwrap();
+
+        // Output link -> runner template.
+        std::os::unix::fs::symlink(&runner, &out).unwrap();
+        let err = compile_commands(&commands, &out, &runner, &settings, true).unwrap_err();
+        assert!(format!("{err:#}").contains("runner template"), "{err:#}");
+        assert_eq!(std::fs::read(&runner).unwrap(), runner_bytes);
+        std::fs::remove_file(&out).unwrap();
+
+        // Output link -> directory.
+        let dir = tmp.join("a-dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&dir, &out).unwrap();
+        let err = compile_commands(&commands, &out, &runner, &settings, true).unwrap_err();
+        assert!(format!("{err:#}").contains("is a directory"), "{err:#}");
+        assert!(dir.is_dir());
+        std::fs::remove_file(&out).unwrap();
+
+        // Output symlink loop: clean error, link untouched.
+        std::os::unix::fs::symlink(&out, &out).unwrap();
+        let err = compile_commands(&commands, &out, &runner, &settings, true).unwrap_err();
+        assert!(format!("{err:#}").contains("cannot write"), "{err:#}");
+        assert!(std::fs::symlink_metadata(&out)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// A failed compile must never leave a truncated or partial
+    /// exe behind, nor destroy the previous output: template
+    /// rejection and an unwritable destination (parent is a
+    /// regular file) both error with the old bytes intact and no
+    /// tmp litter. (The write itself is tmp+rename; these pin
+    /// the failure paths around it.)
+    #[test]
+    fn compile_failure_preserves_previous_output() {
+        let tmp = std::env::temp_dir().join(format!("or_compile_keep_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let settings = eng::CompiledExeSettings::default();
+        let out = tmp.join("out.exe");
+        std::fs::write(&out, b"PREVIOUS-EXE").unwrap();
+
+        // Foreign template: rejected before any write.
+        let foreign = tmp.join("foreign");
+        std::fs::write(&foreign, b"\x7fELF\x02\x01\x01\x00FAKE-ELF").unwrap();
+        assert!(compile_commands(&commands, &out, &foreign, &settings, true).is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), b"PREVIOUS-EXE");
+
+        // Missing template: same.
+        assert!(
+            compile_commands(&commands, &out, &tmp.join("no-runner"), &settings, true).is_err()
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b"PREVIOUS-EXE");
+
+        // Destination under a regular file: tmp creation fails,
+        // the parent file and the previous output stay intact.
+        let runner = fake_runner_template(&tmp);
+        let nested = out.join("nested.exe");
+        let err = compile_commands(&commands, &nested, &runner, &settings, true).unwrap_err();
+        assert!(format!("{err:#}").contains("cannot write"), "{err:#}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"PREVIOUS-EXE");
+
+        let litter: Vec<_> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(litter.is_empty(), "tmp litter: {litter:?}");
         std::fs::remove_dir_all(&tmp).ok();
     }
 
