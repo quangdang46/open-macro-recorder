@@ -7,6 +7,33 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head cc2f2a5: engine commands_wait 44/0, copy 12/0,
+  delete_file 3/0, canonical 5/0, ui type_ahead lib 17/0 + launcher
+  bin 6/0 under Xvfb): hotkey chord comparison and registration now
+  canonicalize modifier bits to the Alt|Ctrl|Shift|Win mask, so a
+  WAIT FOR USER resume chord carrying stray bits (or MOD_NOREPEAT, or
+  a negative hand-edited value) can no longer slip past the abort
+  chord collision check and arm a second registration the OS treats
+  as the same chord — stored .mcr/settings values still round-trip
+  verbatim, only compare/register canonicalize, on every backend;
+  COPY FILE now observes stop in its final phase (pre-rename and
+  in-place fallback commit points roll back instead of committing
+  after stop; rename remains the point of no return) and DELETE
+  FILE gained the stop gates every sibling file command already
+  had; and the launcher and recorder list type-ahead buffers now
+  reset on intervening user actions (click, focus move, marquee,
+  arrow navigation, sort, checkbox toggle, delete, dialog
+  open/close, select-all family) instead of only on the 1 s timeout,
+  so typing after a click searches from the new anchor. Residuals:
+  alias-VK chords registered directly still rely on OS grab failure
+  for dedup outside the WAIT conflict check, an abort/pause
+  effective collision from hand-edited settings fails registration
+  without a dedicated warning, COPY FILE sync/rename on a hung
+  mount is still uninterruptible (rollback happens after the
+  syscall returns), type-ahead buffer survives recorder
+  move/reorder/undo/redo/paste/find and launcher play/minimize, and
+  real-desktop hotkey/file/list behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-19 (targeted tests green on
   the merged head 6db0d1c: engine commands_wait 44/0, app scheduler
   94/0, ui launcher type_ahead/space_extends 5/0 under Xvfb):
   launcher type-ahead now keeps every typed character (IME/dead-key
