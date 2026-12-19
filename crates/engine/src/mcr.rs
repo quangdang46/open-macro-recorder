@@ -490,12 +490,15 @@ pub fn parse_line(
     line: &str,
     factories: &[Box<dyn CommandParser>],
 ) -> Result<Vec<ParsedCommand>, ParseError> {
+    // Already-decoded text handed straight to the parser gets the
+    // same line-start U+FEFF rescue as the byte-decode path.
+    let line = strip_line_start_boms(line);
     parse_raw_line(
-        line,
+        &line,
         factories,
         &LineCtx {
             number: 1,
-            raw: line,
+            raw: &line,
         },
     )
 }
@@ -518,12 +521,17 @@ pub fn parse_command_string(
     text: &str,
     factories: &[Box<dyn CommandParser>],
 ) -> Result<Option<ParsedCommand>, ParseError> {
+    // Same line-start U+FEFF rescue as the byte-decode path: this
+    // text is one already-split line, so a leading U+FEFF can
+    // never be payload. (The internal delay-prefix remainder is
+    // NOT a line start and is not stripped.)
+    let text = strip_line_start_boms(text);
     command_from_string(
-        text,
+        &text,
         factories,
         &LineCtx {
             number: 1,
-            raw: text,
+            raw: &text,
         },
     )
 }
@@ -534,12 +542,14 @@ pub fn parse_command_string(
 pub fn parse_command_string_auto(text: &str) -> Result<Option<SharedCommand>, ParseError> {
     crate::command_parsers::register_all();
     let factories = parsers().lock().unwrap_or_else(|e| e.into_inner());
+    // Line-start U+FEFF strip, as in [`parse_command_string`].
+    let text = strip_line_start_boms(text);
     Ok(command_from_string(
-        text,
+        &text,
         &factories,
         &LineCtx {
             number: 1,
-            raw: text,
+            raw: &text,
         },
     )?
     .map(|p| p.command))
@@ -576,13 +586,15 @@ pub fn parse_command_string_auto(text: &str) -> Result<Option<SharedCommand>, Pa
 ///   line-start U+FEFFs are stripped, while a U+FEFF inside a line
 ///   (e.g. in a `TYPE TEXT` payload) is left alone — the format is
 ///   line-based, so a line-start U+FEFF can never be payload.
-/// * A truncated UTF-16 tail (one lone trailing byte) is dropped
-///   instead of decoded as U+FFFD: the byte carries no complete
-///   character, and a U+FFFD glued to the last line would corrupt
-///   it (a numeric field then aborts the whole load) or bake into
-///   a text payload on Save. The no-BOM sniff likewise judges the
-///   even prefix, so an odd-length no-BOM UTF-16 file still
-///   rescues instead of opening EMPTY.
+/// * A truncated UTF-16/UTF-32 tail (a lone trailing byte, or
+///   1-3 trailing bytes) is dropped instead of decoded as U+FFFD:
+///   those bytes carry no complete character, and a U+FFFD glued
+///   to the last line would corrupt it (a numeric field then
+///   aborts the whole load) or bake into a text payload on Save.
+///   The no-BOM sniffs likewise judge the whole-unit prefix, so
+///   a truncated no-BOM UTF-16/UTF-32 file still rescues instead
+///   of opening EMPTY. The parse entry points apply the same
+///   line-start U+FEFF strip to already-decoded text.
 /// * A byte that is not valid UTF-8 (a macro hand-edited and saved as
 ///   Windows-1252/ANSI, e.g. `é` = `0xE9` in `TYPE TEXT`) decodes as
 ///   Windows-1252 instead of U+FFFD. Valid UTF-8 spans are kept verbatim,
@@ -699,15 +711,17 @@ fn decode_stream_reader(bytes: &[u8]) -> String {
     // `LABEL`/`COMMENT` payload. A macro line can never
     // legitimately start with U+FEFF, so strip them all at line
     // starts only; U+FEFF inside a line is payload and untouched.
-    strip_line_start_boms(text)
+    strip_line_start_boms(&text).into_owned()
 }
 
 /// Strip every U+FEFF at the start of a line (file start, or right
 /// after a `\r`/`\n` terminator). U+FEFF anywhere else — inside a
-/// `TYPE TEXT`/`COMMENT` payload, after leading spaces — is kept.
-fn strip_line_start_boms(text: String) -> String {
+/// `TYPE TEXT`/`COMMENT` payload, after leading spaces, after a
+/// `<int> : ` delay prefix — is kept. Borrows when there is no
+/// U+FEFF at all, so the common parse path allocates nothing.
+fn strip_line_start_boms(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.contains('\u{FEFF}') {
-        return text;
+        return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     let mut at_line_start = true;
@@ -718,7 +732,7 @@ fn strip_line_start_boms(text: String) -> String {
         out.push(ch);
         at_line_start = matches!(ch, '\r' | '\n');
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 /// UTF-8 decode where each byte that cannot start/continue a valid
@@ -781,7 +795,7 @@ fn cp1252_char(b: u8) -> char {
 /// Sniff UTF-32 without a BOM from the NUL pattern of its byte quads:
 /// macro keywords/punctuation are ASCII/Latin-1, so in LE text the top
 /// three bytes of most units are `0x00` (BE: the bottom three).
-/// Requires a multiple-of-four length, no U+0000 unit, at least 3/4 of
+/// Requires no U+0000 unit, at least 3/4 of
 /// units matching one direction (the rest may be e.g. astral or
 /// high-BMP characters in TYPE TEXT), a first char a macro could start
 /// with, and either a line break or all-printable text — the same
@@ -789,7 +803,11 @@ fn cp1252_char(b: u8) -> char {
 /// quads to be three-quarters NUL to false-positive, and such a file
 /// parses to ~nothing as UTF-8 anyway. Returns `Some(little_endian)`.
 fn sniff_utf32_no_bom(bytes: &[u8]) -> Option<bool> {
-    if bytes.len() < 16 || !bytes.len().is_multiple_of(4) {
+    // A truncated final unit (1-3 trailing bytes) must not reject
+    // the whole file — sniff the whole-unit prefix; `decode_utf32`
+    // drops the partial unit.
+    let bytes = &bytes[..bytes.len() & !3];
+    if bytes.len() < 16 {
         return None;
     }
     let quads = bytes.len() / 4;
@@ -988,9 +1006,12 @@ fn decode_utf32(bytes: &[u8], little_endian: bool) -> String {
         };
         out.push(char::from_u32(v).unwrap_or(char::REPLACEMENT_CHARACTER));
     }
-    if !bytes.len().is_multiple_of(4) {
-        out.push(char::REPLACEMENT_CHARACTER);
-    }
+    // A 1-3 byte tail is a truncated final unit: it carries no
+    // complete character, so drop it rather than appending
+    // U+FFFD, which would corrupt the last line (a numeric field
+    // then aborts the whole load) or bake into a text payload.
+    // A complete but invalid unit (surrogate, above U+10FFFF)
+    // still decodes as U+FFFD, like a lone UTF-16 surrogate.
     out
 }
 
@@ -1069,8 +1090,11 @@ fn parse_commands_detailed_capped(
     factories: &[Box<dyn CommandParser>],
     cap: usize,
 ) -> Result<Vec<ParsedCommand>, ParseError> {
+    // Already-decoded text gets the byte-decode path's line-start
+    // U+FEFF strip (concatenated files, clipboard/import text).
+    let text = strip_line_start_boms(text);
     let mut out = Vec::new();
-    for (i, line) in csharp_lines(text).into_iter().enumerate() {
+    for (i, line) in csharp_lines(&text).into_iter().enumerate() {
         let ctx = LineCtx {
             number: i + 1,
             raw: line,
@@ -1103,8 +1127,9 @@ fn parse_commands_detailed_capped(
 pub fn parse_commands_lossy(text: &str) -> Vec<SharedCommand> {
     crate::command_parsers::register_all();
     let factories = parsers().lock().unwrap_or_else(|e| e.into_inner());
+    let text = strip_line_start_boms(text);
     let mut out = Vec::new();
-    for (i, line) in csharp_lines(text).into_iter().enumerate() {
+    for (i, line) in csharp_lines(&text).into_iter().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
@@ -1166,6 +1191,9 @@ fn parse_multiline_capped(
     factories: &[Box<dyn CommandParser>],
     cap: usize,
 ) -> Result<Vec<ParsedCommand>, ParseError> {
+    // Line-start U+FEFF strip, as at every parse entry point;
+    // the raw-segment `\r` behaviour below is unchanged.
+    let text = strip_line_start_boms(text);
     let mut out = Vec::new();
     for (i, segment) in text.split('\n').enumerate() {
         // `ReadCommandsFromMultilineString`: `IsNullOrWhiteSpace`
@@ -1643,6 +1671,66 @@ mod tests {
         let p = parse_command_string("GOTO : x", &f).unwrap().unwrap();
         assert_eq!(p.play_macro_file, None);
         assert_eq!(dump(&log), vec!["fields:GOTO:GOTO|x"]);
+    }
+
+    #[test]
+    fn line_start_boms_stripped_at_every_parse_entry() {
+        // Already-decoded text (clipboard/import/concatenated files)
+        // handed straight to a parser gets the byte-decode path's
+        // line-start U+FEFF strip at every public entry point;
+        // payload U+FEFF and non-line-start U+FEFF are kept.
+        let log = new_log();
+        let f = std_factories(&log);
+        // Whole-text entries, incl. the explicit-factory variants.
+        let cmds = parse_commands_with(
+            "\u{FEFF}DELAY : 5\n\u{FEFF}\u{FEFF}ENDIF\r\u{FEFF}LABEL : x\n",
+            &f,
+        )
+        .unwrap();
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(
+            dump(&log),
+            vec!["fields:DELAY:DELAY|5", "bare:ENDIF", "prefix:LABEL:x"]
+        );
+        let log = new_log();
+        let f = std_factories(&log);
+        let detailed = parse_commands_detailed_with("DELAY : 5\r\n\u{FEFF}DELAY : 6", &f).unwrap();
+        assert_eq!(detailed.len(), 2);
+        let cmds = parse_multiline_with("\u{FEFF}DELAY : 5\n\u{FEFF}ENDIF\n", &f).unwrap();
+        assert_eq!(cmds.len(), 2);
+        // Single-line entries.
+        let log = new_log();
+        let f = std_factories(&log);
+        assert_eq!(parse_line("\u{FEFF}100 : DELAY : 6", &f).unwrap().len(), 2);
+        assert!(parse_command_string("\u{FEFF}GOTO : x", &f)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            dump(&log),
+            vec![
+                "fields:DELAY:DELAY|100",
+                "fields:DELAY:DELAY|6",
+                "fields:GOTO:GOTO|x"
+            ]
+        );
+        // Payload U+FEFF is verbatim; a U+FEFF after leading spaces
+        // or after a delay prefix is not at a line start and stays
+        // (that command remains unknown, the delay still emits).
+        let log = new_log();
+        let f = std_factories(&log);
+        let cmds = parse_commands_with(
+            "TYPE TEXT : \u{FEFF}hi\n \u{FEFF}DELAY : 6\n100 : \u{FEFF}DELAY : 7\n",
+            &f,
+        )
+        .unwrap();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            dump(&log),
+            vec![
+                "fields:TYPE TEXT:TYPE TEXT|\u{FEFF}hi",
+                "fields:DELAY:DELAY|100"
+            ]
+        );
     }
 
     // -- multiline variant ----------------------------------------------------
