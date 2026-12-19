@@ -570,8 +570,48 @@ fn descendant_pids(_root: u32) -> Vec<u32> {
 /// descendant whose intermediate parent lives even briefly
 /// (the usual daemonise-then-exit shape) without scanning
 /// continuously.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 const DESCENDANT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Sweep interval for the first [`DESCENDANT_EARLY_POLL_WINDOW`]
+/// of a phase. A short-lived phase child can spawn a daemon,
+/// orphan it, and exit inside one steady-state 50 ms interval,
+/// before any sweep records the daemon; on Linux the orphan is
+/// adopted by the phase child (see `arm_linux_child_backstops`)
+/// but that only helps while the child lives, and on macOS
+/// there is no adoption at all. Sweeping densely at phase
+/// start — on top of the synchronous sweep `DescendantTracker`
+/// runs at spawn — narrows that window to a few milliseconds.
+/// The cost is bounded: at most ~50 extra sweeps on one thread
+/// per phase. macOS sweeps cost more per process (one libproc
+/// query each), so its early interval is wider.
+#[cfg(target_os = "linux")]
+const DESCENDANT_EARLY_POLL_INTERVAL: Duration = Duration::from_millis(5);
+#[cfg(target_os = "macos")]
+const DESCENDANT_EARLY_POLL_INTERVAL: Duration = Duration::from_millis(10);
+#[cfg(all(test, not(any(target_os = "linux", target_os = "macos"))))]
+const DESCENDANT_EARLY_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// How long the dense early sweeping lasts. Long enough to
+/// cover a phase child that daemonises and exits immediately;
+/// after it, a daemon spawned mid-phase is still recorded by
+/// the steady-state sweeps (and, on Linux, kept visible by
+/// subreaper adoption until the child dies), so dense sweeping
+/// for the whole phase would buy little for its cost.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+const DESCENDANT_EARLY_POLL_WINDOW: Duration = Duration::from_millis(250);
+
+/// Sweep interval `elapsed` after the tracker started: dense
+/// early, steady-state after. Pure so the schedule is
+/// unit-testable everywhere.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn descendant_poll_interval(elapsed: Duration) -> Duration {
+    if elapsed < DESCENDANT_EARLY_POLL_WINDOW {
+        DESCENDANT_EARLY_POLL_INTERVAL
+    } else {
+        DESCENDANT_POLL_INTERVAL
+    }
+}
 
 /// Cap on recorded descendants per phase, so a script spawning
 /// processes in a loop cannot grow the record without bound.
@@ -611,13 +651,25 @@ struct RecordedDescendants {
 /// parent before the first sweep is adopted by the child and
 /// recorded by the next sweep — or by the final sweep the
 /// stop/timeout/interrupt paths run before killing — for as
-/// long as the child lives. What still escapes on Linux: a
-/// grandchild whose phase child itself exits before any sweep
-/// could record it (indistinguishable from a detached helper
-/// left by a normally finishing script, which must survive),
-/// and a script that clears the subreaper flag on its own
-/// process. On macOS there is no subreaper, so the
-/// daemonise-before-first-sweep window remains there; the
+/// long as the child lives. Dense sweeping in the first
+/// 250 ms of a phase (see `descendant_poll_interval`) plus
+/// [`wait_child`] honouring a stop/timeout that was already
+/// pending when the child's exit is observed narrow the
+/// phase-exit window, but do not close it: what still escapes
+/// on Linux is a grandchild that is daemonised and whose phase
+/// child itself exits inside a single sweep interval (5 ms
+/// early, 50 ms steady-state), before any sweep could record
+/// it — once the child is dead the orphan reparents to init
+/// and is indistinguishable from a detached helper left by a
+/// normally finishing script, which must survive — and a
+/// script that clears the subreaper flag on its own process.
+/// Closing that last interval would need a supervisor process
+/// holding the subreaper flag past the phase child's exit (or
+/// marking the recorder itself, which would adopt unrelated
+/// orphans); both were judged more risk than the remaining
+/// window. On macOS there is no subreaper, so the
+/// daemonise-and-orphan-inside-one-sweep-interval window
+/// remains there at the same narrowed width; the
 /// sweep also only sees processes we may inspect, so a
 /// descendant that changes owner (setuid helper) drops out of
 /// the record's view, though the `ps` ppid net and the process
@@ -908,9 +960,10 @@ impl DescendantTracker {
                     }
                 }
                 let _guard = StoppedGuard(std::sync::Arc::clone(&thread_shared));
+                let started = Instant::now();
                 loop {
                     let (lock, wake) = &thread_shared.stop;
-                    let deadline = Instant::now() + DESCENDANT_POLL_INTERVAL;
+                    let deadline = Instant::now() + descendant_poll_interval(started.elapsed());
                     let mut stop = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !*stop {
                         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1382,6 +1435,19 @@ enum WaitOutcome {
 /// too (the `setsid` net — run after `kill_tree` so the poller
 /// can still record anything forked during the tree kill); on normal
 /// completion the record is discarded and nothing extra is killed.
+///
+/// A stop/timeout that is already pending when the child's exit
+/// is observed wins over the exit. The child may have daemonised
+/// a `setsid` grandchild and exited inside one poll interval,
+/// after the user pressed stop (or the timeout expired) but
+/// before this loop next checked: treating that as normal
+/// completion discarded the tracker record and let the daemon
+/// escape to init even though stop/timeout had been requested
+/// while the phase was still running. The recorded descendants
+/// (starttime-pinned) and any process-group members are killed
+/// exactly as on the live-child stop/timeout paths; only a
+/// genuinely unrequested completion leaves detached helpers
+/// running.
 fn wait_child(
     child: &mut Child,
     is_stopped: &dyn Fn() -> bool,
@@ -1390,15 +1456,45 @@ fn wait_child(
     tracker: &mut DescendantTracker,
 ) -> WaitOutcome {
     let start = Instant::now();
+    let timed_out = |start: Instant| timeout.is_some_and(|t| start.elapsed() >= t);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                let stopped = is_stopped();
+                if stopped || timed_out(start) {
+                    // The child is already reaped, so there is
+                    // no ppid tree to enumerate and its pid must
+                    // not be signalled directly; the group id
+                    // (the child's pid) still names any group
+                    // members it left behind, and the tracker
+                    // record names the `setsid` escapees. Scan
+                    // first so children forked by a recorded
+                    // descendant are recorded through it as a
+                    // seed before anything is killed.
+                    tracker.scan_now();
+                    if own_process_group {
+                        kill_process_group(child.id());
+                    }
+                    tracker.stop_and_kill_recorded();
+                    return if stopped {
+                        WaitOutcome::Stopped
+                    } else {
+                        WaitOutcome::TimedOut
+                    };
+                }
                 tracker.finish();
                 return WaitOutcome::Finished(status);
             }
             Ok(None) => {}
             Err(_) => {
-                tracker.finish();
+                // The child's state is unknown; it may still be
+                // alive with descendants. Kill like a timeout
+                // rather than discarding the record and possibly
+                // orphaning a running script.
+                tracker.scan_now();
+                kill_tree(child.id(), own_process_group);
+                tracker.stop_and_kill_recorded();
+                let _ = child.wait();
                 return WaitOutcome::TimedOut;
             }
         }
@@ -1412,14 +1508,12 @@ fn wait_child(
             let _ = child.wait();
             return WaitOutcome::Stopped;
         }
-        if let Some(t) = timeout {
-            if start.elapsed() >= t {
-                tracker.scan_now();
-                kill_tree(child.id(), own_process_group);
-                tracker.stop_and_kill_recorded();
-                let _ = child.wait();
-                return WaitOutcome::TimedOut;
-            }
+        if timed_out(start) {
+            tracker.scan_now();
+            kill_tree(child.id(), own_process_group);
+            tracker.stop_and_kill_recorded();
+            let _ = child.wait();
+            return WaitOutcome::TimedOut;
         }
         std::thread::sleep(POLL_INTERVAL);
     }
@@ -2045,6 +2139,35 @@ mod tests {
         assert_eq!(parse_stat_ppid("garbage"), None);
         // Truncated before starttime: no pin, no record.
         assert_eq!(parse_stat_ppid_starttime("123 (dotnet) S 45 123 0"), None);
+    }
+
+    #[test]
+    fn descendant_polling_is_dense_early_then_steady() {
+        // The phase-exit window (daemonise + orphan + phase
+        // child exit before any sweep records the daemon) is
+        // narrowed by dense sweeping at phase start; after the
+        // early window the steady interval bounds sweep cost
+        // for the rest of a long phase.
+        assert_eq!(
+            descendant_poll_interval(Duration::ZERO),
+            DESCENDANT_EARLY_POLL_INTERVAL
+        );
+        assert_eq!(
+            descendant_poll_interval(DESCENDANT_EARLY_POLL_WINDOW - Duration::from_millis(1)),
+            DESCENDANT_EARLY_POLL_INTERVAL
+        );
+        assert_eq!(
+            descendant_poll_interval(DESCENDANT_EARLY_POLL_WINDOW),
+            DESCENDANT_POLL_INTERVAL
+        );
+        assert_eq!(
+            descendant_poll_interval(Duration::from_secs(60)),
+            DESCENDANT_POLL_INTERVAL
+        );
+        assert!(
+            DESCENDANT_EARLY_POLL_INTERVAL < DESCENDANT_POLL_INTERVAL,
+            "early sweeping must be denser than steady-state"
+        );
     }
 
     #[test]
@@ -2951,8 +3074,9 @@ esac
             // process group (which `setsid` escapes). Timeout is
             // 900 ms from marker appearance: the intermediate
             // exits at 0.4 s, orphaning the grandchild well
-            // before the timeout, and the tracker polls every
-            // 50 ms throughout the window.
+            // before the timeout, and the tracker polls
+            // throughout the window (densely at first, then
+            // every 50 ms).
             let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let dir = fresh_temp_dir().expect("temp dir");
             let marker = dir.join("grandchild-pid");
@@ -3283,6 +3407,90 @@ esac
                 unrelated_alive,
                 "normal completion killed an unrelated process"
             );
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn stop_or_timeout_pending_at_phase_exit_kills_instant_setsid_daemon() {
+            // The phase-exit race: stop is pressed (or the
+            // timeout expires) while the phase child is still
+            // alive, but the child — which has just daemonised a
+            // `setsid` grandchild and exits immediately — is
+            // observed exited before the wait loop next checks
+            // stop/timeout. The pending stop/timeout must win
+            // over the exit: the recorded daemon dies instead of
+            // escaping to init as if the phase had completed
+            // normally. The test reaps the child itself before
+            // calling `wait_child`, which is exactly the state
+            // the wait loop sees when exit beats its next poll;
+            // that makes the race deterministic. An unrelated
+            // sleeper and an unrelated child's exit status must
+            // be untouched.
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            for arm in ["stop", "timeout"] {
+                let dir = fresh_temp_dir().expect("temp dir");
+                let marker = dir.join("grandchild-pid");
+                let mut cmd = Command::new("/bin/sh");
+                cmd.arg("-c")
+                    .arg("( setsid sleep 30 & echo $! > \"$1\" ); sleep 0.3")
+                    .arg("sh")
+                    .arg(&marker)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let mut unrelated_sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+                let unrelated_sleeper_pid = unrelated_sleeper.id() as i32;
+                let mut unrelated_exiter = Command::new("/bin/sh")
+                    .args(["-c", "sleep 0.1; exit 7"])
+                    .spawn()
+                    .unwrap();
+                let (mut child, mut tracker) =
+                    spawn_dotnet(&mut cmd, Some(dir.clone()), true).expect("spawn sh");
+                let root_pid = child.id();
+                // Phase child exits on its own; reap it here so
+                // `wait_child` first observes the exit with the
+                // stop/timeout already pending.
+                let status = child.wait().unwrap();
+                assert!(status.success(), "{arm}: phase child failed: {status}");
+                let grandchild: i32 = std::fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                    .expect("grandchild pid recorded");
+                let outcome = wait_child(
+                    &mut child,
+                    &|| arm == "stop",
+                    (arm == "timeout").then_some(Duration::ZERO),
+                    true,
+                    &mut tracker,
+                );
+                clear_active_child(root_pid);
+                let grandchild_alive = poll_pid_dead(grandchild);
+                let sleeper_alive = pid_alive(unrelated_sleeper_pid);
+                // Clean up whatever survived before asserting.
+                // SAFETY: pid recorded by our own stub child.
+                unsafe { libc::kill(grandchild, libc::SIGKILL) };
+                let _ = unrelated_sleeper.kill();
+                let _ = unrelated_sleeper.wait();
+                let exiter_status = unrelated_exiter.wait().unwrap();
+                let _ = std::fs::remove_dir_all(&dir);
+                assert!(
+                    matches!(
+                        (&arm, &outcome),
+                        (&"stop", WaitOutcome::Stopped) | (&"timeout", WaitOutcome::TimedOut)
+                    ),
+                    "{arm}: pending {arm} lost to phase exit"
+                );
+                assert!(
+                    !grandchild_alive,
+                    "{arm}: instant setsid grandchild {grandchild} survived phase exit"
+                );
+                assert!(sleeper_alive, "{arm}: unrelated sleeper was killed");
+                assert_eq!(
+                    exiter_status.code(),
+                    Some(7),
+                    "{arm}: unrelated child's exit status was stolen or lost"
+                );
+            }
         }
 
         /// Run the stub with stop landing `delay` after start;
