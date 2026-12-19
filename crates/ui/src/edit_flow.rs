@@ -1173,7 +1173,9 @@ pub struct AppState {
     /// intervening user action that moves the selection or changes
     /// the rows (click, arrow/Space keys, delete, move/reorder,
     /// undo/redo, paste, Find hit, dialog, menu selection ops,
-    /// insert, new/open, playback/record finish) via
+    /// insert/import, bulk edit, command replace, marquee drag,
+    /// programmatic selection/collection access, new/open,
+    /// playback/record finish) via
     /// `reset_type_ahead` — typing "de", clicking another row, then
     /// typing "c" must search "c" from the clicked row, not "dec".
     /// Actions that leave selection and rows untouched (copy,
@@ -1398,8 +1400,13 @@ impl AppState {
 
     /// Direct collection access for the dialog layer — mutations through
     /// it bypass dirty tracking, so call [`AppState::touch`] afterwards
-    /// (C# marks `WasChanged` inside the edit-form save path).
+    /// (C# marks `WasChanged` inside the edit-form save path). Taking
+    /// the mutable handle ends any live type-ahead search: the rows may
+    /// change under the anchor, and there is no later hook to notice.
+    /// (Read-only access goes through [`AppState::collection`] and
+    /// keeps the buffer.)
     pub fn collection_mut(&mut self) -> &mut MacroCommandsCollection {
+        self.reset_type_ahead();
         &mut self.collection
     }
 
@@ -1465,7 +1472,11 @@ impl AppState {
     }
 
     /// Replace the selection (sorted, deduped, clamped to the list).
+    /// An external selection move ends any live type-ahead search
+    /// (the search's own move writes the fields directly, so prefix
+    /// extension is unaffected).
     pub fn set_selection(&mut self, indices: &[usize]) {
+        self.reset_type_ahead();
         let len = self.collection.len();
         self.selection = indices.iter().copied().filter(|&i| i < len).collect();
         self.selection.sort_unstable();
@@ -1741,7 +1752,10 @@ impl AppState {
         self.pending_ensure_visible.take()
     }
 
+    /// Move the focused row from outside the list's own input paths —
+    /// ends any live type-ahead search, like [`AppState::set_selection`].
     pub fn set_current_index(&mut self, index: Option<usize>) {
+        self.reset_type_ahead();
         self.current = index.filter(|&i| i < self.collection.len());
     }
 
@@ -2924,6 +2938,10 @@ impl AppState {
     /// (`edited != cmd` -> `_commands[idx] = edited`). Dirty marking is
     /// the caller's job via [`AppState::touch`].
     pub fn replace_command(&mut self, index: usize, command: SharedCommand) {
+        // The row's content (possibly its name) changes under the
+        // search anchor. The dialog path resets on confirm/cancel
+        // anyway; this covers a standalone/live-commit replace.
+        self.reset_type_ahead();
         // Batch-3 INSERT dialogs: the pending row may have shifted under
         // a record merge while the modeless dialog was open — resolve
         // the LIVE index of the pending command (`IndexOf(cmd)`)
@@ -3081,6 +3099,11 @@ impl AppState {
         let Some((base_rows, base_anchor, base_current)) = self.marquee_snapshot.clone() else {
             return;
         };
+        // The drag moves selection/focus under the search anchor —
+        // `on_marquee_started` already reset, but a prefix typed
+        // mid-drag (keyboard while the button is held) must not
+        // extend from the rectangle's landing row.
+        self.reset_type_ahead();
         // Resolve the snapshot rows against the CURRENT document —
         // rows that left it (reload/merge under the drag) drop out
         // instead of resurrecting as stale indices.
@@ -3107,13 +3130,19 @@ impl AppState {
 
     /// Marquee released — keep the live selection, drop the snapshot.
     pub fn on_marquee_finished(&mut self) {
-        self.marquee_snapshot = None;
+        // Mouse-up lands the selection wherever the rectangle left
+        // it — an intervening action for any prefix typed mid-drag.
+        if self.marquee_snapshot.take().is_some() {
+            self.reset_type_ahead();
+        }
     }
 
     /// Escape / pointer-cancel mid-marquee — restore the pre-drag
     /// selection state (comctl32 cancels the rectangle).
     pub fn on_marquee_cancelled(&mut self) {
         if let Some((rows, anchor, current)) = self.marquee_snapshot.take() {
+            // Restoring the pre-drag selection moves the anchor back.
+            self.reset_type_ahead();
             let mut selection: Vec<usize> = rows
                 .iter()
                 .filter_map(|cmd| self.collection.position_of(cmd))
@@ -3857,6 +3886,13 @@ impl AppState {
         if self.pending_dialog_blocks() || self.transport_live {
             return;
         }
+        // Bulk-apply rewrites row content under the search anchor
+        // (the prompt dialog already reset on open/close; this
+        // covers the apply step itself). An empty selection applies
+        // to nothing and keeps the buffer, like a no-op paste.
+        if !self.selection.is_empty() {
+            self.reset_type_ahead();
+        }
         let sel = self.selection.clone();
         for i in sel {
             let Some(cmd) = self.collection.get(i).cloned() else {
@@ -3886,6 +3922,10 @@ impl AppState {
         // Same owner-disabled guards as `bulk_set_delays`.
         if self.pending_dialog_blocks() || self.transport_live {
             return;
+        }
+        // Same anchor reasoning as `bulk_set_delays`.
+        if !self.selection.is_empty() {
+            self.reset_type_ahead();
         }
         let sel = self.selection.clone();
         for i in sel {
@@ -4101,6 +4141,15 @@ impl AppState {
             // `playback_finished`; dropping it here would make the
             // persisted X-times count permanent.
         } else {
+            // Import inserts rows under the search anchor (selection
+            // remaps onto the same rows, but the names around it
+            // change) — a live prefix must not extend across it.
+            // An empty import inserts nothing and keeps the buffer,
+            // like a no-op paste. (The fresh-open branch resets via
+            // `clear_list_view_state`.)
+            if count > 0 {
+                self.reset_type_ahead();
+            }
             // `BulkAddCommands(parsed, ensure_at)` — fresh
             // `ListViewItem`s then `RedrawListViewIndent(ensure_at)`.
             indent_note_insert(&self.collection, ensure_at, &parsed);
@@ -8076,6 +8125,123 @@ mod tests {
         assert!(!s.undo());
         assert!(s.type_ahead("l"));
         assert_eq!(s.type_buf, "del", "empty undo must keep the buffer");
+    }
+
+    #[test]
+    fn type_ahead_buffer_resets_on_remaining_mutators() {
+        // Third pass over the intervention audit: the mutators the
+        // first two passes missed — import (insert-branch load),
+        // bulk delay/coordinate apply, standalone command replace,
+        // marquee drag move/release/cancel, and the programmatic
+        // selection/focus/collection handles. Each moves the
+        // selection/focus or changes the rows under a live prefix,
+        // so "de" + action + "c" must search "c", not "dec" (which
+        // matches nothing and leaves the post-action state standing).
+        // A no-op variant (empty import) keeps the buffer.
+        fn fixture() -> AppState {
+            // 0 DELAY, 1 COMMENT, 2 PASTE, 3 DELAY
+            let mut s = state_with_commands(&["DELAY : 1", "COMMENT : x", "PASTE", "DELAY : 2"]);
+            assert!(s.type_ahead("d"));
+            assert!(s.type_ahead("e"));
+            assert_eq!(s.current_index(), Some(0));
+            s
+        }
+
+        // Import inserts after the selection:
+        // DELAY, PASTE(imported), COMMENT, PASTE, DELAY.
+        let dir = std::env::temp_dir().join(format!("orr-ef-ta3-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let inc = dir.join("inc.mcr");
+        fs::write(&inc, "PASTE\n").unwrap();
+        let mut s = fixture();
+        assert!(matches!(
+            s.import_file(&inc),
+            FileOutcome::Loaded { count: 1 }
+        ));
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.selection(), &[2], "import must reset the buffer");
+
+        // Empty import inserts nothing — buffer kept.
+        let empty = dir.join("empty.mcr");
+        fs::write(&empty, "").unwrap();
+        let mut s = fixture();
+        assert!(matches!(
+            s.import_file(&empty),
+            FileOutcome::Loaded { count: 0 }
+        ));
+        assert!(s.type_ahead("l"));
+        assert_eq!(s.type_buf, "del", "empty import must keep the buffer");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Bulk delay apply rewrites the selected row.
+        let mut s = fixture();
+        s.bulk_set_delays(DelayResetMode::All, 50);
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.selection(), &[1], "bulk delays must reset");
+
+        // Bulk coordinate apply likewise.
+        let mut s = fixture();
+        s.bulk_shift_coords(true, 5);
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.selection(), &[1], "bulk coords must reset");
+
+        // Standalone replace swaps the anchored row's content.
+        let mut s = fixture();
+        let replacement = mcr::parse_multiline("COMMENT : y").unwrap().remove(0);
+        s.replace_command(0, replacement);
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.selection(), &[1], "replace must reset the buffer");
+
+        // Marquee drag move: prefix typed mid-drag, then the
+        // rectangle lands on row 2.
+        let mut s = fixture();
+        s.on_marquee_started();
+        assert!(s.type_ahead("d"));
+        assert!(s.type_ahead("e"));
+        s.on_marquee_changed(2, 2, false);
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.selection(), &[1], "marquee move must reset");
+
+        // Marquee release after typing mid-drag.
+        let mut s = fixture();
+        s.on_marquee_started();
+        s.on_marquee_changed(2, 2, false);
+        assert!(s.type_ahead("d"));
+        assert!(s.type_ahead("e"));
+        assert_eq!(s.current_index(), Some(3));
+        s.on_marquee_finished();
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.selection(), &[1], "marquee release must reset");
+
+        // Marquee cancel restores the pre-drag selection.
+        let mut s = fixture();
+        s.on_marquee_started();
+        s.on_marquee_changed(2, 2, false);
+        assert!(s.type_ahead("d"));
+        assert!(s.type_ahead("e"));
+        assert_eq!(s.current_index(), Some(3));
+        s.on_marquee_cancelled();
+        assert_eq!(s.selection(), &[0]);
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.selection(), &[1], "marquee cancel must reset");
+
+        // Programmatic selection / focus moves.
+        let mut s = fixture();
+        s.set_selection(&[2]);
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.selection(), &[1], "set_selection must reset");
+
+        let mut s = fixture();
+        s.set_current_index(Some(2));
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.current_index(), Some(1), "set_current_index must reset");
+
+        // Taking the mutable collection handle.
+        let mut s = fixture();
+        let extra = mcr::parse_multiline("COMMENT : z").unwrap().remove(0);
+        s.collection_mut().add(extra);
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.selection(), &[1], "collection_mut must reset");
     }
 
     #[test]
