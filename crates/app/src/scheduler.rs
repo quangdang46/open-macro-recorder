@@ -845,6 +845,55 @@ impl ScheduledMacros {
                 openrecorder_engine::err_line!("{warning}");
             }
         }
+        // A superseded entry whose task name DIFFERS from the
+        // winner's (the same file under a symlink/other spelling,
+        // registered before same-file identity or hand-edited into
+        // the store) still has its own OS task installed: merely
+        // skipping it above left that task firing the macro at the
+        // stale schedule alongside the winner's, forever.
+        // `register` already removes such a displaced entry's
+        // registration for exactly this reason; do the same here,
+        // after the winners have applied. Only when a registration
+        // is actually recorded (applied-spec marker, or the plist
+        // on macOS): removal clears that record, so later startups
+        // do not re-issue the delete (a legacy registration with no
+        // marker is left alone rather than spawning a delete on
+        // every launch). Never remove when a later entry shares
+        // this entry's task slot — that task is the later entry's
+        // registration, not this one's.
+        for (i, m) in self.all.iter().enumerate() {
+            let later = &self.all[i + 1..];
+            if !later.iter().any(|e| same_scheduled_file(&e.file, &m.file))
+                || later
+                    .iter()
+                    .any(|e| task_names_same_slot(&task_name(e), &task_name(m)))
+                || !self.os_registration_recorded(m, env)
+            {
+                continue;
+            }
+            openrecorder_engine::err_line!(
+                "openrecorder: scheduled macro {} is superseded by a later \
+                 entry for the same file; removing its scheduled task so \
+                 the macro does not run at both schedules",
+                m.file
+            );
+            self.remove_os_registration(m, env);
+        }
+    }
+
+    /// Whether an OS registration for `m` is on record: the plist
+    /// itself on macOS (the launchd gate's probe), the applied-spec
+    /// marker on Windows/Linux. Used to remove a superseded
+    /// entry's registration exactly once — removal clears the
+    /// record, so the next startup sees nothing to do.
+    fn os_registration_recorded(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
+        if cfg!(target_os = "macos") {
+            Self::plist_path(m, &env.launchd_dir).exists()
+        } else if cfg!(any(windows, target_os = "linux")) {
+            self.applied_marker(&task_name(m)).is_some()
+        } else {
+            false
+        }
     }
 
     /// Remove `m`'s OS registration when its OneTime boundary is
@@ -4784,6 +4833,96 @@ mod tests {
         store.apply_all(&env);
         assert_eq!(rec.calls().len(), 1, "only the last spelling applies");
         assert!(rec.calls()[0].1.contains("30 9 * * *"), "{:?}", rec.calls());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The superseded spelling above may already have its OWN OS
+    /// task installed (both spellings registered before same-file
+    /// identity): skipping it in `apply_all` left that task firing
+    /// at the stale schedule alongside the winner's. Startup must
+    /// remove the stale registration — exactly once (removal
+    /// clears its marker, so later startups stay quiet) — while
+    /// leaving the winner's registration untouched.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_removes_superseded_same_file_registration_once() {
+        let dir = tmpdir("apply_all_same_file_remove");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.mcr");
+        fs::write(&real, "DELAY : 1\n").unwrap();
+        let alias = dir.join("alias.mcr");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let mut stale = file_entry(&real.to_string_lossy(), Frequency::Daily);
+        stale.time = "08:00".into();
+        let mut fresh = file_entry(&alias.to_string_lossy(), Frequency::Daily);
+        fresh.time = "09:30".into();
+        // Both registrations installed (block + marker each), as a
+        // pre-identity build left them.
+        assert_eq!(store.apply(&stale, &env), ApplyOutcome::Applied);
+        assert_eq!(store.apply(&fresh, &env), ApplyOutcome::Applied);
+        store.all.push(stale.clone());
+        store.all.push(fresh.clone());
+        let before = rec.calls().len();
+
+        store.apply_all(&env);
+        let calls = rec.calls();
+        assert_eq!(
+            calls.len(),
+            before + 1,
+            "exactly the stale removal runs: {:?}",
+            &calls[before..]
+        );
+        assert_eq!(calls[before].1, cron_remove_script(&stale));
+        // Second startup: stale marker is gone and the winner's
+        // spec is current — no repeat delete, no re-install.
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), before + 1, "{:?}", rec.calls());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Slot guard for the removal above: when a later entry shares
+    /// the superseded entry's task name (same basename, different
+    /// file), that task is the later entry's registration and must
+    /// NOT be removed, even though an even later entry also
+    /// supersedes the stale one by file identity.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_keeps_superseded_registration_whose_slot_was_taken() {
+        let dir = tmpdir("apply_all_same_file_slot");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("other")).unwrap();
+        let real = dir.join("real.mcr");
+        fs::write(&real, "DELAY : 1\n").unwrap();
+        let alias = dir.join("alias.mcr");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let other_alias = dir.join("other").join("alias.mcr");
+        fs::write(&other_alias, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        // Stale: same file as `fresh`, same task name as `other`.
+        let stale = file_entry(&alias.to_string_lossy(), Frequency::Daily);
+        let fresh = file_entry(&real.to_string_lossy(), Frequency::Daily);
+        let other = file_entry(&other_alias.to_string_lossy(), Frequency::Weekly);
+        for e in [&stale, &fresh, &other] {
+            assert_eq!(store.apply(e, &env), ApplyOutcome::Applied);
+        }
+        store.all = vec![stale, fresh, other];
+        let before = rec.calls().len();
+
+        store.apply_all(&env);
+        assert_eq!(
+            rec.calls().len(),
+            before,
+            "no removal or re-install: {:?}",
+            &rec.calls()[before..]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
