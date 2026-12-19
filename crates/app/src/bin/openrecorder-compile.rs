@@ -537,6 +537,17 @@ fn run() -> Result<()> {
     // guards this too for API callers) — reject before the
     // overwrite prompt asks the user to confirm a doomed compile.
     app::ensure_compile_hotkeys_distinct(&args.settings)?;
+    // Snapshot the output BEFORE the overwrite prompt: the
+    // compile re-verifies it before the final rename, so a file
+    // created after a "no existing output" check — or swapped
+    // in while the user reads the prompt — fails the compile
+    // instead of being clobbered unasked. `--force`
+    // pre-authorizes replacing whatever is there.
+    let expectation = if args.force {
+        app::CompileOutputExpectation::any()
+    } else {
+        app::CompileOutputExpectation::capture(&output)
+    };
     // Overwrite confirmation (UI compatibility: `confirm_save_overwrite`) —
     // after every validation error above, before any work is done.
     // A non-interactive stdin (EOF) declines rather than hanging.
@@ -552,7 +563,14 @@ fn run() -> Result<()> {
         );
     }
 
-    let report = app::compile_commands(&commands, &output, &runner, &args.settings, licensed)?;
+    let report = app::compile_commands_with_expectation(
+        &commands,
+        &output,
+        &runner,
+        &args.settings,
+        licensed,
+        &expectation,
+    )?;
     openrecorder_engine::out_line!(
         "Build successful: {} command(s) compiled to {}",
         report.compiled_commands,
