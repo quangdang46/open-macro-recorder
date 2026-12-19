@@ -3820,4 +3820,123 @@ mod tests {
         // no one-shot TCC prompt may fire.
         assert!(!gui_instance_should_prompt(GuiInstanceOutcome::Forwarded));
     }
+
+    /// Type-ahead must survive its own shell round-trip: each typed
+    /// char moves the selection in `AppState`, the shell tick then
+    /// republishes rows/current/scroll-request into the Slint shell
+    /// (`refresh_window` + EnsureVisible forwarding), and none of
+    /// that may echo back through `command-selection-changed` /
+    /// `command-focus-changed` — those handlers (like the
+    /// programmatic selection handles) reset the incremental-search
+    /// buffer, so an echo would kill the prefix and the second char
+    /// would restart the search instead of extending it. Pins the
+    /// audit residual: today the publish path is one-way (property
+    /// and model writes only, no `changed` handler in the list
+    /// reports selection/focus), so a multi-char prefix keeps
+    /// narrowing. A real intervening click still resets — pinned in
+    /// edit_flow's intervention tests.
+    #[test]
+    fn type_ahead_survives_shell_publish_without_selection_echo() {
+        ui::ui_test_harness::run_on_ui_thread(
+            type_ahead_survives_shell_publish_without_selection_echo_body,
+        );
+    }
+
+    fn type_ahead_survives_shell_publish_without_selection_echo_body() {
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        // 0 DELAY, 1 COMMENT, 2 DELAY — "del" must settle on one
+        // DELAY row; if the buffer died after "d", "e" would search
+        // fresh, match nothing, and leave the row standing with an
+        // "e" buffer the assertions below catch via "l" landing.
+        let state = Rc::new(RefCell::new(AppState::new()));
+        for line in ["DELAY : 1", "COMMENT : x", "DELAY : 2"] {
+            for cmd in eng::mcr::parse_multiline(line).unwrap() {
+                state.borrow_mut().collection_mut().add(cmd);
+            }
+        }
+        let window = ui::MainWindow::new().unwrap();
+        // Selection/focus callbacks wired exactly as the shell wires
+        // them, plus a counter: any publish echo lands here and
+        // resets the buffer through `on_selection_changed` /
+        // `on_focus_changed`.
+        let echoes = Rc::new(Cell::new(0));
+        {
+            let state = Rc::clone(&state);
+            let echoes = Rc::clone(&echoes);
+            window.on_command_selection_changed(move |i, c, s| {
+                echoes.set(echoes.get() + 1);
+                state.borrow_mut().on_selection_changed(i as usize, c, s);
+            });
+        }
+        {
+            let state = Rc::clone(&state);
+            let echoes = Rc::clone(&echoes);
+            window.on_command_focus_changed(move |i| {
+                echoes.set(echoes.get() + 1);
+                state.borrow_mut().on_focus_changed(i as usize);
+            });
+        }
+        {
+            let state = Rc::clone(&state);
+            window.on_command_type_ahead(move |text| {
+                let mut s = state.borrow_mut();
+                let consumed = s.type_ahead(&text);
+                if consumed {
+                    if let Some(i) = s.current_index() {
+                        s.request_ensure_visible(i);
+                    }
+                }
+                consumed
+            });
+        }
+        let rows_sync = RefCell::new(RowsSync {
+            model: None,
+            rows: Vec::new(),
+            recent: Vec::new(),
+            command_idents: Vec::new(),
+            dialog_was_pending: false,
+        });
+        let rows_stale = Cell::new(false);
+        // One shell tick: republish, then forward EnsureVisible as
+        // the tick does once the rows are published.
+        let tick = |window: &ui::MainWindow| {
+            refresh_window(window, &state.borrow(), &rows_sync, &rows_stale);
+            if let Some(idx) = state.borrow_mut().take_ensure_visible() {
+                window.set_command_scroll_request(idx as i32);
+            }
+            pump();
+        };
+        window.show().unwrap();
+        tick(&window);
+        let mut landed = None;
+        for text in ["d", "e", "l"] {
+            assert!(window.invoke_command_type_ahead(text.into()), "{text:?}");
+            tick(&window);
+            assert_eq!(
+                echoes.get(),
+                0,
+                "publishing the type-ahead selection must not echo \
+                 through the selection/focus callbacks"
+            );
+            let current = state.borrow().current_index();
+            assert!(current == Some(0) || current == Some(2), "{text:?}");
+            match landed {
+                None => landed = current,
+                Some(row) => assert_eq!(
+                    current,
+                    Some(row),
+                    "extending the prefix must stay on the matched row"
+                ),
+            }
+            assert_eq!(state.borrow().selection(), &[current.unwrap()]);
+            assert_eq!(window.get_command_current_index(), current.unwrap() as i32);
+        }
+        window.hide().unwrap();
+    }
 }

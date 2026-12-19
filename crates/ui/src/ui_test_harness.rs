@@ -62,7 +62,7 @@ fn job_sender() -> &'static Mutex<mpsc::Sender<Job>> {
 
 /// Run `body` on the dedicated UI thread and wait for it to finish,
 /// resuming any panic it raised on the calling thread.
-pub(crate) fn run_on_ui_thread(body: impl FnOnce() + Send + 'static) {
+pub fn run_on_ui_thread(body: impl FnOnce() + Send + 'static) {
     if ON_UI_THREAD.with(|flag| flag.get()) {
         body();
         return;

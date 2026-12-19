@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Exposes `ui_test_harness` to the bin tests (see lib.rs); enabled
+# only through the self dev-dependency below.
+ui-test-harness = []
+
 [dependencies]
 openrecorder-app = { path = "../app" }
 # Generated Slint code, split out for BUILD-1 (see those crates).
@@ -67,3 +72,6 @@ path = "src/main.rs"
 # specified embeds MainForm.ico as resource 0 so .mcr files show the macro
 # icon. Compiles on every host; build.rs only invokes it for Windows.
 winresource = "0.1.34"
+
+[dev-dependencies]
+openrecorder-ui = { path = ".", features = ["ui-test-harness"] }
