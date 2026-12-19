@@ -609,6 +609,14 @@ pub fn compile_commands(
     if output.is_dir() {
         bail!("output path is a directory: {}", output.display());
     }
+    // `-o` naming the running executable (the compiler CLI, or the
+    // GUI on the `file.compile-exe` path) or a shipped sibling
+    // binary would rename-replace the installed application with
+    // the compiled macro. Checked before reading the template so
+    // the rejection is immediate; the CLI checks before its
+    // overwrite prompt too, and neither `--force` nor a prompt
+    // "yes" overrides it.
+    ensure_compile_output_not_app_binary(output)?;
     ensure_compile_hotkeys_distinct(settings)?;
 
     let payload = eng::serialize_with_trailer(compiled, settings);
@@ -767,10 +775,14 @@ pub fn compile_commands(
     // guard above ran before the (potentially large) tmp write, so
     // a hard link created — or a non-regular node swapped in —
     // during the write would otherwise be silently broken /
-    // destroyed by the rename below. This narrows the race to the
-    // rename itself; on rejection the tmp is removed and both
-    // names keep the old inode.
-    if let Err(e) = ensure_compile_output_replaceable(output, &effective_output) {
+    // destroyed by the rename below. The application-binary guard
+    // re-runs for the same reason (output swapped for a symlink
+    // onto the running executable during the write). This narrows
+    // the race to the rename itself; on rejection the tmp is
+    // removed and both names keep the old inode.
+    if let Err(e) = ensure_compile_output_replaceable(output, &effective_output)
+        .and_then(|()| ensure_compile_output_not_app_binary(output))
+    {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
@@ -1786,6 +1798,86 @@ fn normalized_symlink_aware(path: &Path) -> std::path::PathBuf {
 pub fn ensure_output_differs(input: &Path, output: &Path) -> Result<()> {
     if paths_same(input, output) {
         bail!("input and output paths are identical: {}", input.display());
+    }
+    Ok(())
+}
+
+/// File names of the shipped application binaries. The compile
+/// output must never land on any of them in the running
+/// executable's directory (see
+/// [`ensure_compile_output_not_app_binary`]).
+const APP_BINARY_NAMES: [&str; 4] = [
+    "openrecorder",
+    "openrecorder-launcher",
+    "openrecorder-compile",
+    "openrecorder-run",
+];
+
+/// Reject a compile output that would overwrite an application
+/// binary: the running executable itself, or one of its shipped
+/// siblings (GUI / launcher / compiler / runner) in the same
+/// directory.
+///
+/// The compile write is tmp+rename, and renaming over a running
+/// image SUCCEEDS on unix — the process keeps the old inode, but
+/// the file on disk becomes a compiled macro, so the next launch
+/// runs the macro instead of the application. On Windows the
+/// rename onto a running image fails instead, but only after the
+/// whole tmp exe was written and with a generic "cannot write"
+/// error. The overwrite prompt / `--force` (CLI) and the save
+/// dialog's overwrite confirm (UI) are not a guard here: they ask
+/// about replacing *a* file, not about destroying the installed
+/// application, and `--force` skips even that. Reject up front,
+/// unconditionally.
+///
+/// Identity is [`paths_same`], so `./`/`..` spellings, symlinks
+/// (including a dangling link whose target is the protected path,
+/// resolved via `resolve_symlink_target` — the path the rename
+/// would actually land on), hard links and Windows case variants
+/// all match. A same-named file in a DIFFERENT directory, and a
+/// symlink onto an ordinary file, stay allowed. When the running
+/// executable cannot be located there is nothing definite to
+/// protect, so the check passes rather than guessing.
+pub fn ensure_compile_output_not_app_binary(output: &Path) -> Result<()> {
+    match std::env::current_exe() {
+        Ok(exe) => ensure_output_not_app_binary(output, &exe),
+        Err(_) => Ok(()),
+    }
+}
+
+/// [`ensure_compile_output_not_app_binary`] against an explicit
+/// running-executable path (testable without a real install).
+fn ensure_output_not_app_binary(output: &Path, exe: &Path) -> Result<()> {
+    // The rename lands on the symlink-resolved target, so check
+    // that spelling too: a dangling symlink pointing at a
+    // protected path does not canonicalize to it.
+    let mut candidates = vec![output.to_path_buf()];
+    if let Ok(resolved) = eng::resolve_symlink_target(output) {
+        if resolved != output {
+            candidates.push(resolved);
+        }
+    }
+    let mut protected = vec![exe.to_path_buf()];
+    if let Some(dir) = exe.parent() {
+        for name in APP_BINARY_NAMES {
+            let file_name = if cfg!(windows) {
+                format!("{name}.exe")
+            } else {
+                name.to_string()
+            };
+            protected.push(dir.join(file_name));
+        }
+    }
+    for candidate in &candidates {
+        for path in &protected {
+            if paths_same(candidate, path) {
+                bail!(
+                    "output path would overwrite an application binary: {} \
+                     — choose a different output path",
+                    output.display()
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -2807,6 +2899,147 @@ mod tests {
             "unexpected error: {err:#}"
         );
         assert_eq!(std::fs::read(&mcr).unwrap(), b"DELAY : 1\n");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// `-o` naming an application binary next to the running
+    /// executable (the GUI/launcher/compiler/runner siblings) must
+    /// be rejected before anything is written: the tmp+rename
+    /// write replaces the file on disk even while it is running
+    /// (unix rename over a running image succeeds), so the user
+    /// silently loses the application binary to a compiled macro.
+    /// The overwrite prompt / `--force` must not override this.
+    /// Simulated with a dummy sibling file next to the test binary
+    /// so the test never touches a real application binary.
+    #[test]
+    fn compile_rejects_output_over_app_binary_sibling() {
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap().to_path_buf();
+        let sibling_name = if cfg!(windows) {
+            "openrecorder.exe"
+        } else {
+            "openrecorder"
+        };
+        let sibling = dir.join(sibling_name);
+        if sibling.exists() {
+            // A real application binary sits there (shared target
+            // dir) — never overwrite it even to prove the guard.
+            return;
+        }
+        std::fs::write(&sibling, b"APP-BINARY-SENTINEL").unwrap();
+
+        let tmp = std::env::temp_dir().join(format!("or_compile_selfout_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = tmp.join("runner-fake");
+        let mut fake_runner = b"\xcf\xfa\xed\xfeFAKE-RUNNER".to_vec();
+        fake_runner.extend_from_slice(RUNNER_TEMPLATE_MARKER);
+        std::fs::write(&runner, &fake_runner).unwrap();
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+
+        let result = compile_commands(
+            &commands,
+            &sibling,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+        );
+        let sibling_after = std::fs::read(&sibling).unwrap();
+        std::fs::remove_file(&sibling).ok();
+        std::fs::remove_dir_all(&tmp).ok();
+
+        let err = result.expect_err("compiling over an app binary sibling must fail");
+        assert!(
+            err.to_string().contains("application binary"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(sibling_after, b"APP-BINARY-SENTINEL");
+    }
+
+    /// Identity spellings for the application-binary guard: the
+    /// running executable itself and every shipped sibling name
+    /// in its directory are protected under `./`/`..` spellings,
+    /// symlinks (live and dangling) and hard links, while an
+    /// ordinary output — including a same-named file in another
+    /// directory and a symlink onto an ordinary file — is allowed.
+    #[test]
+    fn output_not_app_binary_identity_spellings() {
+        let tmp = std::env::temp_dir().join(format!("or_selfout_id_{}", std::process::id()));
+        let install = tmp.join("install");
+        let elsewhere = tmp.join("elsewhere");
+        std::fs::create_dir_all(install.join("sub")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let exe_name = if cfg!(windows) {
+            "openrecorder-compile.exe"
+        } else {
+            "openrecorder-compile"
+        };
+        let exe = install.join(exe_name);
+        std::fs::write(&exe, b"compiler").unwrap();
+        for name in APP_BINARY_NAMES {
+            let file_name = if cfg!(windows) {
+                format!("{name}.exe")
+            } else {
+                name.to_string()
+            };
+            let sibling = install.join(&file_name);
+            if sibling != exe {
+                std::fs::write(&sibling, b"sibling").unwrap();
+            }
+            // Direct, `./` and `sub/..` spellings of every sibling.
+            assert!(
+                ensure_output_not_app_binary(&sibling, &exe).is_err(),
+                "{sibling:?} must be protected"
+            );
+            assert!(
+                ensure_output_not_app_binary(&install.join(".").join(&file_name), &exe).is_err(),
+                "./ spelling of {file_name} must be protected"
+            );
+            assert!(
+                ensure_output_not_app_binary(
+                    &install.join("sub").join("..").join(&file_name),
+                    &exe
+                )
+                .is_err(),
+                "sub/.. spelling of {file_name} must be protected"
+            );
+        }
+        // The running executable under a name that is not a shipped
+        // sibling name (dev/test binary) is protected too.
+        let dev_exe = install.join("some-dev-binary");
+        std::fs::write(&dev_exe, b"dev").unwrap();
+        assert!(ensure_output_not_app_binary(&dev_exe, &dev_exe).is_err());
+
+        // Ordinary outputs stay allowed: fresh name in the install
+        // dir, same binary name in a different directory, and (on
+        // unix) the `.exe`-suffixed name the CLI's DefaultExt
+        // append produces, which is not a shipped binary there.
+        assert!(ensure_output_not_app_binary(&install.join("my-macro.exe"), &exe).is_ok());
+        assert!(ensure_output_not_app_binary(&elsewhere.join(exe_name), &exe).is_ok());
+        #[cfg(not(windows))]
+        assert!(ensure_output_not_app_binary(&install.join("openrecorder.exe"), &exe).is_ok());
+
+        #[cfg(unix)]
+        {
+            // Symlink onto the running executable, dangling symlink
+            // onto a sibling path, and hard link to the executable.
+            let gui = install.join("openrecorder");
+            let link = elsewhere.join("link.exe");
+            std::os::unix::fs::symlink(&exe, &link).unwrap();
+            assert!(ensure_output_not_app_binary(&link, &exe).is_err());
+            std::fs::remove_file(&gui).unwrap();
+            let dangling = elsewhere.join("dangling.exe");
+            std::os::unix::fs::symlink(&gui, &dangling).unwrap();
+            assert!(ensure_output_not_app_binary(&dangling, &exe).is_err());
+            let hard = elsewhere.join("hard.exe");
+            std::fs::hard_link(&exe, &hard).unwrap();
+            assert!(ensure_output_not_app_binary(&hard, &exe).is_err());
+            // Symlink onto an ordinary file is fine.
+            let ordinary = elsewhere.join("ordinary.exe");
+            std::fs::write(&ordinary, b"old macro").unwrap();
+            let ordinary_link = elsewhere.join("ordinary-link.exe");
+            std::os::unix::fs::symlink(&ordinary, &ordinary_link).unwrap();
+            assert!(ensure_output_not_app_binary(&ordinary_link, &exe).is_ok());
+        }
         std::fs::remove_dir_all(&tmp).ok();
     }
 

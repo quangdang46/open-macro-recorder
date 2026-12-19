@@ -333,3 +333,66 @@ fn output_equal_to_runner_is_rejected() {
 
     std::fs::remove_dir_all(&tmp).ok();
 }
+
+/// `-o` naming the compiler binary itself must be rejected even
+/// with `--force`: the tmp+rename write would replace the
+/// installed compiler on disk with the compiled macro (unix
+/// rename over a running image succeeds). On Windows the binary
+/// name already carries `.exe`, so `-o` can name it directly; on
+/// unix the CLI's DefaultExt append turns `-o openrecorder-compile`
+/// into `openrecorder-compile.exe`, so the reachable spelling is
+/// a symlink with an extension pointing at the binary.
+#[test]
+fn output_over_compiler_binary_is_rejected_even_with_force() {
+    let dir = target_dir();
+    let compile = dir.join(if cfg!(windows) {
+        "openrecorder-compile.exe"
+    } else {
+        "openrecorder-compile"
+    });
+    assert!(compile.is_file(), "missing {}", compile.display());
+    let compile_len_before = std::fs::metadata(&compile).unwrap().len();
+
+    let tmp = std::env::temp_dir().join(format!("or_compile_selfout_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mcr = tmp.join("macro.mcr");
+    std::fs::write(&mcr, "DELAY : 10\n").unwrap();
+
+    #[cfg(windows)]
+    let output = compile.clone();
+    #[cfg(unix)]
+    let output = {
+        let link = tmp.join("out.exe");
+        std::os::unix::fs::symlink(&compile, &link).unwrap();
+        link
+    };
+
+    let out = run_with_timeout(
+        hermetic_env(
+            Command::new(&compile)
+                .arg(&mcr)
+                .arg("-o")
+                .arg(&output)
+                .arg("--force"),
+            &tmp,
+        ),
+        30,
+    );
+    assert!(
+        !out.status.success(),
+        "compiling over the compiler binary must fail: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("application binary"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The compiler binary is untouched.
+    assert_eq!(
+        std::fs::metadata(&compile).unwrap().len(),
+        compile_len_before
+    );
+
+    std::fs::remove_dir_all(&tmp).ok();
+}
