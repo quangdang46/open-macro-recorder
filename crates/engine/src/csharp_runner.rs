@@ -104,7 +104,7 @@ struct ActiveChild {
     pid: u32,
     temp_dir: Option<PathBuf>,
     own_process_group: bool,
-    /// Linux descendant tracker for this child (see
+    /// Descendant tracker for this child (Linux/macOS; see
     /// [`DescendantTracker`]), shared so interrupt cleanup can
     /// kill recorded `setsid` descendants too, not just the
     /// process group / ppid tree.
@@ -214,12 +214,12 @@ fn kill_pid(_pid: u32) {}
 ///   or the temp project open survived stop/timeout that way). It
 ///   also reaches anything forked in the scan-to-kill window below.
 ///   Only a descendant that calls `setsid` itself (and is then
-///   orphaned) escapes it — on Linux the [`DescendantTracker`]
-///   recorded it while its ppid chain was intact and the
+///   orphaned) escapes it — on Linux and macOS the
+///   [`DescendantTracker`] recorded it (pid + process start
+///   time) while its ppid chain was intact and the
 ///   stop/timeout/interrupt paths kill it from that record; on
-///   macOS that shape still escapes (no safe start-time source
-///   to record against), and on Windows the kill-on-close job
-///   (no breakaway permitted) already covers it.
+///   Windows the kill-on-close job (no breakaway permitted)
+///   already covers it.
 /// - ppid enumeration: descendants are collected BEFORE any kill —
 ///   killing an intermediate first reparents its children to init
 ///   and the ppid chain that identifies them is lost — then killed
@@ -315,6 +315,136 @@ fn proc_starttime(pid: u32) -> Option<u64> {
     parse_stat_ppid_starttime(&stat).map(|(_, starttime)| starttime)
 }
 
+/// Pack a macOS process start time (`pbi_start_tvsec` /
+/// `pbi_start_tvusec`, wall-clock) into the single `u64` pin the
+/// tracker records, in microseconds. `None` for a value that
+/// cannot be a real start time (microseconds out of range, or
+/// overflow) — no pin, no record, so a malformed reading can
+/// never alias a different incarnation. Microsecond resolution
+/// is the pin's strength: a reused pid would have to start in
+/// the same microsecond as the recorded process to alias it,
+/// and pid reuse itself requires the pid space to wrap first.
+#[cfg(any(target_os = "macos", test))]
+fn pack_macos_start_time(sec: u64, usec: u64) -> Option<u64> {
+    if usec >= 1_000_000 {
+        return None;
+    }
+    sec.checked_mul(1_000_000)?.checked_add(usec)
+}
+
+/// Validate one `proc_bsdinfo` reading into a snapshot entry
+/// `(pid, ppid, starttime)`: the record must name the pid that
+/// was asked about (a mismatch means the table changed under
+/// us — drop it rather than record against the wrong process)
+/// and carry a packable start time. Pure over the raw fields
+/// so the validation is unit-testable off macOS.
+#[cfg(any(target_os = "macos", test))]
+fn bsdinfo_snapshot_entry(
+    requested_pid: u32,
+    pbi_pid: u32,
+    pbi_ppid: u32,
+    start_sec: u64,
+    start_usec: u64,
+) -> Option<(u32, u32, u64)> {
+    if requested_pid == 0 || pbi_pid != requested_pid {
+        return None;
+    }
+    Some((
+        requested_pid,
+        pbi_ppid,
+        pack_macos_start_time(start_sec, start_usec)?,
+    ))
+}
+
+/// One process's `(pid, ppid, starttime)` via libproc
+/// `proc_pidinfo(PROC_PIDTBSDINFO)`, or `None` if it is gone,
+/// not ours to inspect (other users' processes are refused —
+/// descendants of our child are ours, so tracking is
+/// unaffected), or the reading does not validate. The struct
+/// layout comes from `libc`, and the byte count must match it
+/// exactly before any field is read.
+#[cfg(target_os = "macos")]
+fn macos_proc_entry(pid: u32) -> Option<(u32, u32, u64)> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    // SAFETY: proc_bsdinfo is plain C data (integers and char
+    // arrays), so an all-zero value is valid; proc_pidinfo
+    // either fills it completely (returning its size) or the
+    // reading is discarded below without touching the fields.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>();
+    // SAFETY: buffer is exactly `size` bytes, as passed.
+    let returned = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut info as *mut libc::proc_bsdinfo as *mut libc::c_void,
+            size as libc::c_int,
+        )
+    };
+    if returned != size as libc::c_int {
+        return None;
+    }
+    bsdinfo_snapshot_entry(
+        pid,
+        info.pbi_pid,
+        info.pbi_ppid,
+        info.pbi_start_tvsec,
+        info.pbi_start_tvusec,
+    )
+}
+
+/// One libproc sweep: `(pid, ppid, starttime)` for every
+/// process visible to us. Entries that vanish or refuse
+/// inspection mid-scan are skipped. `proc_listallpids`
+/// returns a count of pids (not bytes — the buffer size
+/// argument is the byte count); a buffer that comes back
+/// exactly full may have been truncated, so it is doubled
+/// and retried, bounded, rather than silently tracking a
+/// partial table.
+#[cfg(target_os = "macos")]
+fn proc_snapshot() -> Vec<(u32, u32, u64)> {
+    let mut capacity = 1024usize;
+    let pids = loop {
+        let mut buf = vec![0 as libc::pid_t; capacity];
+        let bytes = match i32::try_from(capacity * std::mem::size_of::<libc::pid_t>()) {
+            Ok(bytes) => bytes,
+            Err(_) => return Vec::new(),
+        };
+        // SAFETY: buf holds `capacity` pid_t values and `bytes`
+        // is its size in bytes, as the API expects.
+        let written =
+            unsafe { libc::proc_listallpids(buf.as_mut_ptr() as *mut libc::c_void, bytes) };
+        if written <= 0 {
+            return Vec::new();
+        }
+        let written = written as usize;
+        if written < capacity {
+            buf.truncate(written);
+            break buf;
+        }
+        if capacity >= 1 << 20 {
+            // Implausibly large table: track what fit rather
+            // than grow without bound.
+            break buf;
+        }
+        capacity *= 2;
+    };
+    pids.into_iter()
+        .filter(|&pid| pid > 0)
+        .filter_map(|pid| macos_proc_entry(pid as u32))
+        .collect()
+}
+
+/// The starttime of one process, or `None` if it is gone (or
+/// not ours to inspect).
+#[cfg(target_os = "macos")]
+fn proc_starttime(pid: u32) -> Option<u64> {
+    macos_proc_entry(pid).map(|(_, _, starttime)| starttime)
+}
+
 /// The ppid field of a `/proc/<pid>/stat` line (see below).
 /// Test-only: production sweeps use the starttime-pinning parse.
 #[cfg(test)]
@@ -341,8 +471,11 @@ fn parse_stat_ppid_starttime(stat: &str) -> Option<(u32, u64)> {
 
 #[cfg(target_os = "macos")]
 fn descendant_pids(root: u32) -> Vec<u32> {
-    // No /proc, and the kinfo_proc ppid offset is not pinned by the
-    // existing layout asserts — `ps` output is the stable interface.
+    // Kill-time ppid enumeration stays on `ps`: it covers every
+    // user, while the libproc snapshot the tracker sweeps with
+    // (above) only returns processes we may inspect. That is
+    // enough for tracking — descendants of our own child are
+    // ours — but the one-shot kill net keeps the wider view.
     // A failed scan degrades to the old direct-child kill.
     let output = Command::new("/bin/ps")
         .args(["-axo", "pid=,ppid="])
@@ -408,22 +541,24 @@ fn descendant_pids(_root: u32) -> Vec<u32> {
     Vec::new()
 }
 
-/// How often the Linux descendant tracker sweeps `/proc` while a
-/// `dotnet` phase child is alive. Each sweep reads one small
-/// `stat` file per visible process, so this bounds the cost to
-/// one sweep per interval on one thread, only while a phase is
-/// running; 50 ms is dense enough to record a descendant whose
-/// intermediate parent lives even briefly (the usual
-/// daemonise-then-exit shape) without scanning continuously.
-#[cfg(target_os = "linux")]
+/// How often the descendant tracker sweeps the process table
+/// while a `dotnet` phase child is alive (Linux: one small
+/// `/proc` `stat` read per visible process; macOS: one
+/// libproc query per visible process). This bounds the cost
+/// to one sweep per interval on one thread, only while a
+/// phase is running; 50 ms is dense enough to record a
+/// descendant whose intermediate parent lives even briefly
+/// (the usual daemonise-then-exit shape) without scanning
+/// continuously.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const DESCENDANT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Cap on recorded descendants per phase, so a script spawning
 /// processes in a loop cannot grow the record without bound.
-/// At the cap, entries no longer present in `/proc` are pruned
+/// At the cap, entries no longer present in the sweep are pruned
 /// first (they are dead and cannot need killing); only if the
 /// record is still full of live processes are new ones skipped.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 const MAX_TRACKED_DESCENDANTS: usize = 8192;
 
 /// Recorded descendants: pid -> (starttime, discovery sequence).
@@ -431,7 +566,7 @@ const MAX_TRACKED_DESCENDANTS: usize = 8192;
 /// a different one and is never killed or used as a seed); the
 /// sequence lets the kill run newest-first, so children are
 /// killed before the parents that could respawn them.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 #[derive(Default)]
 struct RecordedDescendants {
     map: std::collections::HashMap<u32, (u64, u64)>,
@@ -439,10 +574,11 @@ struct RecordedDescendants {
 }
 
 /// Shared state of one phase child's descendant tracker. On
-/// Linux a poller thread records every descendant of the child
-/// (pid + starttime) while it runs; on stop/timeout/interrupt
-/// the recorded pids whose starttime still matches are killed,
-/// which reaches a descendant that called `setsid` and was
+/// Linux and macOS a poller thread records every descendant
+/// of the child (pid + starttime) while it runs; on
+/// stop/timeout/interrupt the recorded pids whose starttime
+/// still matches are killed, which reaches a descendant that
+/// called `setsid` and was
 /// orphaned — invisible to both the process-group kill (new
 /// session) and ppid enumeration at kill time (reparented to
 /// init). On normal completion the record is discarded and
@@ -456,29 +592,33 @@ struct RecordedDescendants {
 /// [`DESCENDANT_POLL_INTERVAL`]) is never recorded and still
 /// escapes; closing that needs cgroup/ptrace-grade tracking,
 /// not polling. A hard kill of the recorder itself
-/// (`SIGKILL`) runs no cleanup at all — `PR_SET_PDEATHSIG`
-/// still terminates the direct child, but a recorded `setsid`
-/// grandchild survives it. Off Linux this is a no-op: Windows
-/// is covered by the kill-on-close job, and macOS keeps the
-/// group/ppid nets (a `setsid` + orphaned descendant escapes
-/// there; `ps` offers no start-time field stable enough to
-/// record against pid reuse).
+/// (`SIGKILL`) runs no cleanup at all — on Linux
+/// `PR_SET_PDEATHSIG` still terminates the direct child, but
+/// a recorded `setsid` grandchild survives it, and macOS has
+/// no equivalent backstop at all. On macOS the sweep only
+/// sees processes we may inspect, so a descendant that
+/// changes owner (setuid helper) drops out of the record's
+/// view; the `ps` ppid net and the process group still apply
+/// at kill time. The macOS sweep is compile-checked and its
+/// pure logic unit-tested, but not yet exercised on a real
+/// Mac. Elsewhere this is a no-op: Windows is covered by the
+/// kill-on-close job.
 struct TrackerShared {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     root: u32,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     root_starttime: Option<u64>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     recorded: std::sync::Mutex<RecordedDescendants>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     stop: (std::sync::Mutex<bool>, std::sync::Condvar),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     stopped: (std::sync::Mutex<bool>, std::sync::Condvar),
 }
 
 impl TrackerShared {
     fn new(root: u32) -> std::sync::Arc<Self> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             std::sync::Arc::new(TrackerShared {
                 root,
@@ -491,7 +631,7 @@ impl TrackerShared {
                 stopped: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = root;
             std::sync::Arc::new(TrackerShared {})
@@ -499,7 +639,7 @@ impl TrackerShared {
     }
 
     fn request_stop(&self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let (lock, wake) = &self.stop;
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -512,7 +652,7 @@ impl TrackerShared {
     /// reads the record. Used by interrupt cleanup, which does
     /// not own the thread handle.
     fn wait_stopped(&self, timeout: Duration) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let (lock, wake) = &self.stopped;
             let deadline = Instant::now() + timeout;
@@ -528,7 +668,7 @@ impl TrackerShared {
                 stopped = guard;
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = timeout;
         }
@@ -541,7 +681,7 @@ impl TrackerShared {
     /// phase child (already tree-killed), and pid 1 are never
     /// targets even if a sweep somehow recorded them.
     fn kill_recorded(&self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let mut entries: Vec<(u32, u64, u64)> = {
                 let recorded = self.recorded.lock().unwrap_or_else(|e| e.into_inner());
@@ -564,100 +704,139 @@ impl TrackerShared {
         }
     }
 
-    /// One `/proc` sweep: record every current descendant of
-    /// the phase child — and of every already-recorded
-    /// descendant still matching its starttime, so children
-    /// forked by a `setsid` grandchild after it was orphaned
-    /// are recorded too. Seeds are starttime-verified against
-    /// this sweep, so a reused pid never adopts an unrelated
-    /// subtree into the record.
-    #[cfg(target_os = "linux")]
+    /// One process-table sweep: record every current
+    /// descendant of the phase child — and of every
+    /// already-recorded descendant still matching its
+    /// starttime, so children forked by a `setsid` grandchild
+    /// after it was orphaned are recorded too. Seeds are
+    /// starttime-verified against this sweep, so a reused pid
+    /// never adopts an unrelated subtree into the record.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn scan_and_record(&self) {
         let snapshot = proc_snapshot();
-        let by_pid: std::collections::HashMap<u32, (u32, u64)> = snapshot
-            .iter()
-            .map(|&(pid, ppid, starttime)| (pid, (ppid, starttime)))
-            .collect();
-        let mut children: std::collections::HashMap<u32, Vec<u32>> =
-            std::collections::HashMap::new();
-        for &(pid, ppid, _) in &snapshot {
-            children.entry(ppid).or_default().push(pid);
-        }
-        let mut frontier: Vec<u32> = Vec::new();
-        if self.root_starttime.is_some()
-            && by_pid.get(&self.root).map(|&(_, starttime)| starttime) == self.root_starttime
-        {
-            frontier.push(self.root);
-        }
-        {
+        let present: std::collections::HashSet<u32> =
+            snapshot.iter().map(|&(pid, _, _)| pid).collect();
+        let found = {
             let recorded = self.recorded.lock().unwrap_or_else(|e| e.into_inner());
-            for (&pid, &(starttime, _)) in &recorded.map {
-                if by_pid.get(&pid).map(|&(_, current)| current) == Some(starttime) {
-                    frontier.push(pid);
-                }
-            }
-        }
-        let self_pid = std::process::id();
-        let mut visited: std::collections::HashSet<u32> = frontier.iter().copied().collect();
-        let mut found: Vec<(u32, u64)> = Vec::new();
-        // Breadth-first (index-walked queue) so parents are
-        // recorded before their children.
-        let mut head = 0;
-        while head < frontier.len() {
-            let parent = frontier[head];
-            head += 1;
-            if let Some(kids) = children.get(&parent) {
-                for &pid in kids {
-                    if !visited.insert(pid) {
-                        continue;
-                    }
-                    // Never record or traverse through the
-                    // recorder itself: its other children are
-                    // not the script's.
-                    if pid == self_pid {
-                        continue;
-                    }
-                    if pid > 1 && pid != self.root {
-                        if let Some(&(_, starttime)) = by_pid.get(&pid) {
-                            found.push((pid, starttime));
-                        }
-                    }
-                    frontier.push(pid);
-                }
-            }
-        }
+            descendants_to_record(
+                self.root,
+                self.root_starttime,
+                &recorded.map,
+                &snapshot,
+                std::process::id(),
+            )
+        };
         if found.is_empty() {
             return;
         }
         let mut recorded = self.recorded.lock().unwrap_or_else(|e| e.into_inner());
-        for (pid, starttime) in found {
-            match recorded.map.get(&pid) {
-                Some(&(known, _)) if known == starttime => {}
-                Some(_) => {
-                    // Same pid, new incarnation, genuinely a
-                    // descendant again: re-pin it.
-                    let seq = recorded.next_seq;
-                    recorded.next_seq += 1;
-                    recorded.map.insert(pid, (starttime, seq));
+        merge_recorded(&mut recorded, found, &present);
+    }
+}
+
+/// Pure sweep logic: which `(pid, starttime)` pairs one
+/// snapshot proves are descendants of the phase child (or of
+/// an already-recorded descendant), breadth-first so parents
+/// precede children. The root and every recorded seed must
+/// still match their recorded starttime in this snapshot —
+/// a reused pid is never a seed, so its (unrelated) children
+/// are never adopted. The recorder itself is never recorded
+/// or traversed through: its other children are not the
+/// script's.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn descendants_to_record(
+    root: u32,
+    root_starttime: Option<u64>,
+    recorded: &std::collections::HashMap<u32, (u64, u64)>,
+    snapshot: &[(u32, u32, u64)],
+    self_pid: u32,
+) -> Vec<(u32, u64)> {
+    let by_pid: std::collections::HashMap<u32, (u32, u64)> = snapshot
+        .iter()
+        .map(|&(pid, ppid, starttime)| (pid, (ppid, starttime)))
+        .collect();
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for &(pid, ppid, _) in snapshot {
+        children.entry(ppid).or_default().push(pid);
+    }
+    let mut frontier: Vec<u32> = Vec::new();
+    if root_starttime.is_some()
+        && by_pid.get(&root).map(|&(_, starttime)| starttime) == root_starttime
+    {
+        frontier.push(root);
+    }
+    for (&pid, &(starttime, _)) in recorded {
+        if by_pid.get(&pid).map(|&(_, current)| current) == Some(starttime) {
+            frontier.push(pid);
+        }
+    }
+    let mut visited: std::collections::HashSet<u32> = frontier.iter().copied().collect();
+    let mut found: Vec<(u32, u64)> = Vec::new();
+    // Breadth-first (index-walked queue) so parents are
+    // recorded before their children.
+    let mut head = 0;
+    while head < frontier.len() {
+        let parent = frontier[head];
+        head += 1;
+        if let Some(kids) = children.get(&parent) {
+            for &pid in kids {
+                if !visited.insert(pid) {
+                    continue;
                 }
-                None => {
-                    if recorded.map.len() >= MAX_TRACKED_DESCENDANTS {
-                        recorded.map.retain(|pid, _| by_pid.contains_key(pid));
-                        if recorded.map.len() >= MAX_TRACKED_DESCENDANTS {
-                            continue;
-                        }
+                if pid == self_pid {
+                    continue;
+                }
+                if pid > 1 && pid != root {
+                    if let Some(&(_, starttime)) = by_pid.get(&pid) {
+                        found.push((pid, starttime));
                     }
-                    let seq = recorded.next_seq;
-                    recorded.next_seq += 1;
-                    recorded.map.insert(pid, (starttime, seq));
                 }
+                frontier.push(pid);
+            }
+        }
+    }
+    found
+}
+
+/// Pure record update: merge one sweep's finds into the
+/// record. A pid already recorded with the same starttime
+/// keeps its discovery sequence; the same pid with a new
+/// starttime is a new incarnation that is genuinely a
+/// descendant again, so it is re-pinned. At the cap, entries
+/// absent from this sweep (`present`) are pruned first; only
+/// if the record is still full of live processes are new
+/// finds skipped.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn merge_recorded(
+    recorded: &mut RecordedDescendants,
+    found: Vec<(u32, u64)>,
+    present: &std::collections::HashSet<u32>,
+) {
+    for (pid, starttime) in found {
+        match recorded.map.get(&pid) {
+            Some(&(known, _)) if known == starttime => {}
+            Some(_) => {
+                let seq = recorded.next_seq;
+                recorded.next_seq += 1;
+                recorded.map.insert(pid, (starttime, seq));
+            }
+            None => {
+                if recorded.map.len() >= MAX_TRACKED_DESCENDANTS {
+                    recorded.map.retain(|pid, _| present.contains(pid));
+                    if recorded.map.len() >= MAX_TRACKED_DESCENDANTS {
+                        continue;
+                    }
+                }
+                let seq = recorded.next_seq;
+                recorded.next_seq += 1;
+                recorded.map.insert(pid, (starttime, seq));
             }
         }
     }
 }
 
-/// Owner of one phase child's descendant poller thread (Linux;
-/// a no-op shell elsewhere). Started by [`spawn_dotnet`] for
+/// Owner of one phase child's descendant poller thread
+/// (Linux/macOS; a no-op shell elsewhere). Started by [`spawn_dotnet`] for
 /// every phase — probe, build, and run, including the run
 /// phase on a terminal where there is no process group to
 /// kill — and stopped by [`wait_child`] on every outcome, so
@@ -665,14 +844,14 @@ impl TrackerShared {
 /// also stops and joins the thread (without killing anything).
 struct DescendantTracker {
     shared: std::sync::Arc<TrackerShared>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl DescendantTracker {
     fn start(root: u32) -> Self {
         let shared = TrackerShared::new(root);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             // Initial sweep synchronously, before the caller
             // starts waiting: narrows the window in which a
@@ -718,7 +897,7 @@ impl DescendantTracker {
                 handle: Some(handle),
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             DescendantTracker { shared }
         }
@@ -732,7 +911,7 @@ impl DescendantTracker {
     /// (normal completion: nothing recorded is killed).
     fn finish(&mut self) {
         self.shared.request_stop();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -859,8 +1038,8 @@ fn assign_to_kill_on_close_job(child: &Child) {
 fn assign_to_kill_on_close_job(_child: &Child) {}
 
 /// Spawn a `dotnet` phase child: install the interrupt handler,
-/// arm the die-with-parent backstop, start the Linux descendant
-/// tracker, and register the child (with its temp dir, when it
+/// arm the die-with-parent backstop, start the descendant
+/// tracker (Linux/macOS), and register the child (with its temp dir, when it
 /// has one) for interrupt cleanup. The caller must
 /// `clear_active_child` once the child is waited on, and pass
 /// the tracker to [`wait_child`].
@@ -1115,7 +1294,7 @@ enum WaitOutcome {
 /// stop or on `timeout` (when `Some`). The child is waited on afterwards
 /// so no zombie is left behind. The descendant tracker is stopped on
 /// every outcome: on stop/timeout its recorded descendants are killed
-/// too (the Linux `setsid` net — run after `kill_tree` so the poller
+/// too (the `setsid` net — run after `kill_tree` so the poller
 /// can still record anything forked during the tree kill); on normal
 /// completion the record is discarded and nothing extra is killed.
 fn wait_child(
@@ -1547,8 +1726,8 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
     // Own process group (so stop reaches daemonised grandchildren)
     // unless stdin is a terminal: then the script must stay in the
     // foreground group for `Console.ReadLine`, and stop relies on
-    // ppid enumeration plus, on Linux, the descendant tracker
-    // (see `kill_tree`).
+    // ppid enumeration plus the descendant tracker on
+    // Linux/macOS (see `kill_tree`).
     let run_own_group = {
         use std::io::IsTerminal as _;
         !std::io::stdin().is_terminal()
@@ -1787,6 +1966,111 @@ mod tests {
     }
 
     #[test]
+    fn macos_start_time_packing_pins_the_incarnation() {
+        // Distinct start instants pack distinctly, down to the
+        // microsecond; the same instant packs identically.
+        assert_eq!(
+            pack_macos_start_time(1_700_000_000, 123_456),
+            Some(1_700_000_000_123_456)
+        );
+        assert_eq!(
+            pack_macos_start_time(1_700_000_000, 123_457),
+            Some(1_700_000_000_123_457)
+        );
+        assert_eq!(pack_macos_start_time(0, 0), Some(0));
+        // Out-of-range microseconds would alias the next second,
+        // and an overflowing second cannot be a real start time:
+        // no pin rather than a colliding one.
+        assert_eq!(pack_macos_start_time(1_700_000_000, 1_000_000), None);
+        assert_eq!(pack_macos_start_time(u64::MAX, 0), None);
+    }
+
+    #[test]
+    fn bsdinfo_entry_requires_the_requested_pid() {
+        assert_eq!(
+            bsdinfo_snapshot_entry(42, 42, 7, 1_700_000_000, 5),
+            Some((42, 7, 1_700_000_000_000_005))
+        );
+        // Record naming a different pid (table changed under the
+        // sweep), pid 0, and an un-packable start time all drop.
+        assert_eq!(bsdinfo_snapshot_entry(42, 43, 7, 1_700_000_000, 5), None);
+        assert_eq!(bsdinfo_snapshot_entry(0, 0, 0, 1_700_000_000, 5), None);
+        assert_eq!(
+            bsdinfo_snapshot_entry(42, 42, 7, 1_700_000_000, 1_000_000),
+            None
+        );
+    }
+
+    #[test]
+    fn descendants_to_record_follows_seeds_past_orphaning() {
+        // Root 10 (start 100) -> 11 -> 12; 13 was recorded in an
+        // earlier sweep, then orphaned (ppid now 1) and forked
+        // 14. 99/15 unrelated; 16 is the recorder itself under
+        // the root, with its own child 17.
+        let snapshot = [
+            (10, 1, 100),
+            (11, 10, 110),
+            (12, 11, 120),
+            (13, 1, 130),
+            (14, 13, 140),
+            (99, 1, 990),
+            (15, 99, 150),
+            (16, 10, 160),
+            (17, 16, 170),
+        ];
+        let recorded = std::collections::HashMap::from([(13, (130, 0))]);
+        let found = descendants_to_record(10, Some(100), &recorded, &snapshot, 16);
+        // Parents before children; the orphaned seed's child is
+        // found; unrelated and the recorder's subtree are not.
+        assert_eq!(found, vec![(11, 110), (14, 140), (12, 120)]);
+    }
+
+    #[test]
+    fn descendants_to_record_never_seeds_from_a_reused_pid() {
+        // Root pid reused (start 200, not the pinned 100): its
+        // children are an unrelated subtree and must not be
+        // adopted. Same for a recorded seed whose pid was reused.
+        let snapshot = [(10, 1, 200), (11, 10, 110), (13, 1, 300), (14, 13, 140)];
+        let recorded = std::collections::HashMap::from([(13, (130, 0))]);
+        assert!(descendants_to_record(10, Some(100), &recorded, &snapshot, 16).is_empty());
+        // No root pin at all (root already gone at spawn): the
+        // root is not a seed either.
+        assert!(descendants_to_record(10, None, &recorded, &snapshot, 16).is_empty());
+    }
+
+    #[test]
+    fn merge_recorded_repins_reuse_and_prunes_at_the_cap() {
+        let present: std::collections::HashSet<u32> = [11, 12].into_iter().collect();
+        let mut recorded = RecordedDescendants::default();
+        merge_recorded(&mut recorded, vec![(11, 110), (12, 120)], &present);
+        assert_eq!(recorded.map[&11], (110, 0));
+        assert_eq!(recorded.map[&12], (120, 1));
+        // Same incarnation again: sequence (kill order) is kept.
+        merge_recorded(&mut recorded, vec![(11, 110)], &present);
+        assert_eq!(recorded.map[&11], (110, 0));
+        // Same pid, new incarnation, genuinely a descendant
+        // again: re-pinned with a fresh sequence.
+        merge_recorded(&mut recorded, vec![(11, 210)], &present);
+        assert_eq!(recorded.map[&11], (210, 2));
+
+        // At the cap, absent (dead) entries are pruned to make
+        // room; a record full of live processes skips new finds.
+        let mut full = RecordedDescendants::default();
+        for pid in 0..MAX_TRACKED_DESCENDANTS as u32 {
+            full.map.insert(10_000 + pid, (1, u64::from(pid)));
+        }
+        full.next_seq = MAX_TRACKED_DESCENDANTS as u64;
+        let live: std::collections::HashSet<u32> = full.map.keys().copied().collect();
+        merge_recorded(&mut full, vec![(42, 420)], &live);
+        assert!(!full.map.contains_key(&42), "live-full record grew");
+        let mut mostly_dead = live.clone();
+        mostly_dead.remove(&10_000);
+        merge_recorded(&mut full, vec![(42, 420)], &mostly_dead);
+        assert_eq!(full.map[&42].0, 420);
+        assert!(!full.map.contains_key(&10_000), "dead entry not pruned");
+    }
+
+    #[test]
     fn parse_compile_errors_extracts_line_and_message() {
         let out = "  Program.cs(3,5): error CS1002: ; expected\n\
                    Program.cs(7,1): error CS1513: } expected\n\
@@ -1890,9 +2174,12 @@ mod tests {
     ///   `grandchild-setsid`: that phase spawns a `setsid sleep 30`
     ///   (pid in `$STUB_MARKER`) under an intermediate that lives
     ///   0.4 s then exits, orphaning it in its own session — past
-    ///   both the group kill and ppid enumeration (Linux tracker
-    ///   test). The 0.4 s window is what lets the tracker record
-    ///   it while the ppid chain is intact.
+    ///   both the group kill and ppid enumeration (tracker test;
+    ///   Linux-only here because the stub needs a `setsid`
+    ///   utility, which macOS does not ship — the macOS tracker
+    ///   path still needs a real-Mac run). The 0.4 s window is
+    ///   what lets the tracker record it while the ppid chain
+    ///   is intact.
     /// - `setsid-detached`: running a DLL spawns the same setsid
     ///   grandchild, then exits 0 normally after 0.6 s (normal
     ///   completion must not kill it).
