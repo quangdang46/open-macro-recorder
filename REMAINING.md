@@ -7,6 +7,41 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head 449e003: engine settings_store+csharp_runner
+  153/0, app scheduler 115/0; slice cross-checks for
+  x86_64-pc-windows-gnu and aarch64-apple-darwin pass): a JSON
+  store that needs preserving (readable-corrupt, lossy-valid or
+  duplicate-key) is no longer overwritten when all 16 backup
+  slots (`.bak`…`.bak.15`) are blocked or every slot write fails
+  — the shared store writer retries the preserve, then refuses
+  the save with the original bytes intact and an error naming
+  the slots to free, and freeing one slot lets the next save
+  preserve and proceed (valid stores still save with all slots
+  blocked; `.bak.N` litter is deliberately not auto-cleaned, the
+  slots are bounded and first-usable-reused); RUN CSHARP on
+  macOS now tracks descendants like Linux (libproc
+  `proc_listallpids`/`proc_pidinfo`, pid+starttime, 50ms sweeps
+  in probe/build/run including the terminal-stdin run) so
+  stop/timeout/interrupt also kill setsid+orphan grandchildren,
+  without killing pid-reused or unrelated processes and without
+  killing anything on normal completion, degrading to the old
+  process-group + `ps` nets if a snapshot fails; and the
+  probe-rotation sidecar salvage path now streams like the
+  strict load instead of materializing the repaired document
+  (a 3.67 MiB malformed fixture that peaked over 21 MiB live now
+  peaks under 1 MiB, pinned by counting-allocator tests, with
+  retention/dedup/malformed-tail/refusal semantics unchanged
+  and differentially tested against the materializing parse).
+  Residuals: the unpreserved-store registry is per-process (a
+  direct writer call in another process that never ran the
+  preserve step can still overwrite, as before) and holds the
+  exact bytes (≤16 MiB) until preserved or stale, a grandchild
+  that daemonizes and loses its parent chain before the first
+  50ms sweep still escapes polling on Linux and macOS, a
+  SIGKILLed recorder cannot clean up setsid grandchildren, the
+  macOS libproc tracking is compile-checked only, and real
+  Windows/macOS/desktop behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head ceb4845: engine settings_store+csharp_runner
   159/0, app scheduler 113/0; slice cross-checks for
   x86_64-pc-windows-gnu and aarch64-apple-darwin pass): another
