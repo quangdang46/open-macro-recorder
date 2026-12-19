@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head 33c4383: app scheduler 97/0, ui dirty/bulk lib
+  18/0 + launcher added_rows 1/0 under Xvfb): every recorder content
+  mutator now recomputes dirty from the saved snapshot — bulk
+  delays/shift-coords previously changed content without ever
+  setting dirty (closing lost the edit with no prompt), and
+  restoring the exact saved content without undo (paste-then-delete,
+  move-there-and-back, edit-back, unchanged edit OK, empty import)
+  no longer prompts spuriously; a failed Save-As to a new path
+  still stays dirty. Scheduler startup heal now removes a legacy
+  superseded same-file registration that has no applied marker
+  exactly once (tombstone marker; unconfirmed Linux removal retries
+  next startup, a re-winning entry re-registers) instead of leaving
+  the old OS task running the macro on its old schedule forever,
+  and a missing macro file with a recorded registration now warns
+  at startup (registration kept). Launcher rows just added by file
+  drop or New-hotkey OK now scroll into view instead of being
+  selected invisibly at the end of a long list. Residuals: record
+  append-empty/adopt-identical still dirty and insert-Cancel after a
+  failed validation still prompts (deliberate), a refused Windows
+  scheduler delete tombstones after one log line, sort does not
+  scroll to the selection and launcher state persists only at exit
+  (parity), and real-desktop editor/scheduler/launcher behaviour
+  remains DOC-20.
+- Three more audit slices merged 2026-12-19 (targeted tests green on
   the merged head cc2f2a5: engine commands_wait 44/0, copy 12/0,
   delete_file 3/0, canonical 5/0, ui type_ahead lib 17/0 + launcher
   bin 6/0 under Xvfb): hotkey chord comparison and registration now
