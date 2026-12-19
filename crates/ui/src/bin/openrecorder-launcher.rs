@@ -2452,6 +2452,78 @@ fn resize_reveal_target(
     (was_visible && now_clipped).then_some(id)
 }
 
+/// Row id a DELETE should reveal, or `None` to leave the scroll
+/// position alone. Deleting rows shifts every surviving row below
+/// them up while the scroll offset stays put, so a focused/selected
+/// survivor near the viewport top (the anchor when it was not itself
+/// selected, or a ghost-converted selection) can slide above the
+/// viewport — Edit/Delete/Play/Space then act on a row the user
+/// cannot see, the same trap the re-sort/shrink reveals fixed.
+/// Reveal only when the delete itself hid the row: it shifted up
+/// (a removed row sat at/above it), was (at least partly) visible
+/// before, and is clipped at the viewport top after. A row the
+/// user had already scrolled away from — or had left partly
+/// clipped at the top, with the delete only removing rows below
+/// it — stays put: deleting must not fight a manual scroll.
+/// `deleted_positions` are the view positions actually removed,
+/// descending (the delete loop's order; a partial delete passes
+/// only the processed prefix, an aborted one none at all).
+///
+/// Failing that, a delete that shrinks the content past the scroll
+/// offset strands the viewport beyond the last row (the Flickable
+/// does not clamp `content-y` when the content shrinks): reveal the
+/// first row at/past the maximum scroll offset, whose
+/// minimum-scroll EnsureVisible clamps the viewport back to the
+/// content bottom. Manual scrolling cannot pass that maximum, so
+/// the clamp never fights the user. The reveal itself is
+/// minimum-scroll (`scroll_to_row_id`).
+fn delete_reveal_target(
+    view_order: &[usize],
+    selection: &BTreeSet<usize>,
+    anchor: Option<usize>,
+    deleted_positions: &[usize],
+    scroll_y: f32,
+    viewport_h: f32,
+) -> Option<usize> {
+    // Nothing removed (aborted delete), nothing left, or no laid-out
+    // viewport yet (`list-viewport-h` is list height minus the 21px
+    // header, so pre-layout it is negative; NaN fails the comparison
+    // too): the delete hid nothing, leave the scroll alone.
+    if view_order.is_empty() || deleted_positions.is_empty() || !(viewport_h > 0.5) {
+        return None;
+    }
+    if let Some(id) = sort_reveal_target(view_order, selection, anchor) {
+        let row = view_position_of(view_order, id)? as usize;
+        // The survivor's pre-delete view position: each removed row
+        // at/above it pushed it one row up. Deleted positions are
+        // descending, so walk them ascending; a removed row below
+        // the survivor never counts (positions are distinct rows).
+        let mut before = row;
+        for &pos in deleted_positions.iter().rev() {
+            if pos <= before {
+                before += 1;
+            }
+        }
+        let before_top = before as f32 * LAUNCHER_ROW_H;
+        let was_visible = before_top + LAUNCHER_ROW_H > scroll_y + 0.5
+            && before_top < scroll_y + viewport_h - 0.5;
+        let now_clipped_top = row as f32 * LAUNCHER_ROW_H < scroll_y - 0.5;
+        // `before > row`: the delete actually shifted this row up.
+        // Without it, a row already partly clipped at the top would
+        // be revealed by a delete that only removed rows below it.
+        if before > row && was_visible && now_clipped_top {
+            return Some(id);
+        }
+    }
+    let content_h = view_order.len() as f32 * LAUNCHER_ROW_H;
+    let max_scroll = (content_h - viewport_h).max(0.0);
+    if scroll_y > max_scroll + 0.5 {
+        let row = ((max_scroll / LAUNCHER_ROW_H).ceil() as usize).min(view_order.len() - 1);
+        return Some(view_order[row]);
+    }
+    None
+}
+
 /// OS file drop onto the launcher: add an entry (no hotkey yet, like
 /// `btnNew_Click`'s blank entry with the path filled in) for every
 /// dropped `.mcr` that is not already listed; everything not added is
@@ -2583,6 +2655,9 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
     // length) — unhandled, it surfaces through the exception path and
     // the REMAINING selected items are NOT deleted that click.
     let mut remove_out_of_range = false;
+    // View positions actually removed (descending, like `positions`)
+    // — the reveal below must only count rows this delete took.
+    let mut deleted_positions: Vec<usize> = Vec::new();
     for &pos in &positions {
         // `HotkeyCollection.RemoveAt(val.Index)`: `val.Index` is the
         // ListView ROW index, used directly as a HotkeyCollection index
@@ -2630,8 +2705,24 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
             runtime.remove_ghost(victim);
         }
         store_len = after;
+        deleted_positions.push(pos);
     }
     st.refresh_rows(window);
+    // Surviving rows shifted up under a fixed scroll offset: reveal
+    // the focused/selected survivor this delete hid above the
+    // viewport (or clamp a viewport stranded past the shrunken
+    // content) — minimum scroll, and a row already scrolled away
+    // from is left alone (`delete_reveal_target`).
+    if let Some(id) = delete_reveal_target(
+        &st.view_order,
+        &st.selection,
+        st.anchor,
+        &deleted_positions,
+        window.get_list_scroll_y(),
+        window.get_list_viewport_h(),
+    ) {
+        scroll_to_row_id(window, &st.view_order, id);
+    }
     if remove_out_of_range {
         // Surface the specified `ArgumentOutOfRangeException` through the same
         // ExceptionForm path as the other fatal errors — its close
@@ -3343,8 +3434,8 @@ fn set_dock_icon() {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_delete_remap, click_selection, focus_changed, focus_changed_anchor,
-        marquee_selection, marquee_started, minimize_to_tray_action,
+        apply_delete_remap, click_selection, delete_reveal_target, focus_changed,
+        focus_changed_anchor, marquee_selection, marquee_started, minimize_to_tray_action,
         recover_edit_dialog_open_failure, resize_reveal_target, row_entry, should_exit_after_save,
         sort_reveal_target, sorted_row_order, type_ahead_active, type_ahead_extend,
         type_ahead_target, type_ahead_texts, view_position_of, with_exit_prompt_latched,
@@ -4445,6 +4536,269 @@ mod tests {
         assert!(
             src.contains(concat!("get_list_scroll", "_y()")),
             "tick must read the scroll offset so a manually scrolled-away row is left alone"
+        );
+    }
+
+    /// Deleting rows above a surviving focused/selected row shifts
+    /// it up under a fixed scroll offset, so it can slide above the
+    /// viewport and Edit/Delete/Play/Space then act on it invisibly.
+    /// The delete must reveal it (minimum scroll) — but only when
+    /// the delete itself hid it, never yanking back a row the user
+    /// scrolled away from. Row pitch 17px, viewport 170px (10 rows);
+    /// ids are offset from view rows so the two are not confused.
+    #[test]
+    fn delete_reveals_shifted_selection() {
+        // Anchor id 120 sits at view row 20 after the delete.
+        let view: Vec<usize> = (100..160).collect();
+        let anchor = Some(120);
+        let none = BTreeSet::new();
+        // Five rows above it deleted (descending, as the loop
+        // processes them): it was row 25, exactly at the viewport
+        // top (scroll 425), now row 20 is above it — reveal.
+        assert_eq!(
+            delete_reveal_target(&view, &none, anchor, &[19, 18, 17, 16, 15], 425.0, 170.0),
+            Some(120)
+        );
+        // One row above deleted, partly clipped at the top after:
+        // was row 21 (357..374, visible from scroll 348), now row
+        // 20 starts at 340 — reveal.
+        assert_eq!(
+            delete_reveal_target(&view, &none, anchor, &[19], 348.0, 170.0),
+            Some(120)
+        );
+        // Ghost-converted selection survivor (no anchor): same
+        // shift, revealed under its ghost id.
+        let mut ghost_view = view.clone();
+        ghost_view[20] = GHOST_ROW_ID_BASE;
+        assert_eq!(
+            delete_reveal_target(
+                &ghost_view,
+                &BTreeSet::from([GHOST_ROW_ID_BASE]),
+                None,
+                &[19, 18],
+                374.0,
+                170.0
+            ),
+            Some(GHOST_ROW_ID_BASE)
+        );
+        // Still fully visible after shifting up: no scroll.
+        assert_eq!(
+            delete_reveal_target(&view, &none, anchor, &[0], 340.0, 170.0),
+            None
+        );
+        // Deleted rows only below the anchor: it does not move.
+        assert_eq!(
+            delete_reveal_target(&view, &none, anchor, &[25, 24], 340.0, 170.0),
+            None
+        );
+        // Already scrolled away above / below before the delete:
+        // deleting must not fight the manual scroll.
+        assert_eq!(
+            delete_reveal_target(&view, &none, anchor, &[19, 18, 17, 16, 15], 680.0, 170.0),
+            None
+        );
+        assert_eq!(
+            delete_reveal_target(&view, &none, anchor, &[19, 18, 17, 16, 15], 0.0, 170.0),
+            None
+        );
+        // Nothing selected or focused and the viewport is within
+        // the content: keep it as-is. Empty view: nothing to reveal.
+        assert_eq!(
+            delete_reveal_target(&view, &none, None, &[19], 340.0, 170.0),
+            None
+        );
+        assert_eq!(
+            delete_reveal_target(&[], &none, None, &[0], 340.0, 170.0),
+            None
+        );
+        // Stranded viewport: bottom rows deleted while scrolled to
+        // row 15 of a now-20-row list (max scroll 170) — reveal
+        // the row at the maximum offset so EnsureVisible clamps
+        // the viewport back to the content bottom, selection or not.
+        let short: Vec<usize> = (100..120).collect();
+        assert_eq!(
+            delete_reveal_target(&short, &none, None, &[24, 23, 22, 21, 20], 255.0, 170.0),
+            Some(110)
+        );
+        // Content now fits the viewport entirely: back to the top.
+        assert_eq!(
+            delete_reveal_target(&short[..5], &none, None, &[9, 8, 7, 6, 5], 85.0, 170.0),
+            Some(100)
+        );
+        // Exactly at (or within half a pixel past) the maximum
+        // scroll offset is not stranded: no clamp.
+        assert_eq!(
+            delete_reveal_target(&short, &none, None, &[24, 23, 22, 21, 20], 170.5, 170.0),
+            None
+        );
+        // Non-row-aligned viewport: the revealed row is the first
+        // at/past the maximum offset (165px here); the handler
+        // clamps its top-align to that maximum, landing exactly on
+        // the content bottom with no blank strip.
+        assert_eq!(
+            delete_reveal_target(&short, &none, None, &[24, 23, 22, 21, 20], 255.0, 175.0),
+            Some(110)
+        );
+
+        // Already partly clipped at the top before the delete
+        // (row 20 spans 340..357, scroll 348): removing only rows
+        // below it — or nothing at all (aborted delete) — must not
+        // yank the scroll up to fully show it.
+        assert_eq!(
+            delete_reveal_target(&view, &none, anchor, &[25, 24], 348.0, 170.0),
+            None
+        );
+        assert_eq!(
+            delete_reveal_target(&view, &none, anchor, &[], 348.0, 170.0),
+            None
+        );
+        // But a delete above it worsens that partial clip into a
+        // full hide (was row 21 at 357..374, scroll 366): reveal.
+        assert_eq!(
+            delete_reveal_target(&view, &none, anchor, &[19], 366.0, 170.0),
+            Some(120)
+        );
+        // Partial delete: only the processed prefix counts. The
+        // anchor (row 20, 340..357) was already above the viewport
+        // at scroll 357; counting the unprocessed rows above it
+        // would wrongly claim it had been visible.
+        assert_eq!(
+            delete_reveal_target(&view, &none, anchor, &[25], 357.0, 170.0),
+            None
+        );
+        // Under an active sort the ids are permuted; positions, not
+        // ids, drive the shift. Anchor id 139 sits at view row 20.
+        let sorted: Vec<usize> = (100..160).rev().collect();
+        assert_eq!(
+            delete_reveal_target(
+                &sorted,
+                &none,
+                Some(139),
+                &[19, 18, 17, 16, 15],
+                425.0,
+                170.0
+            ),
+            Some(139)
+        );
+        // Anchor gone (deleted row / stale id): fall back to the
+        // first selected survivor in view order.
+        assert_eq!(
+            delete_reveal_target(
+                &view,
+                &BTreeSet::from([120]),
+                Some(999),
+                &[19, 18, 17, 16, 15],
+                425.0,
+                170.0
+            ),
+            Some(120)
+        );
+        // Viewport not laid out yet (negative/zero/NaN height) or a
+        // NaN scroll offset: never reveal on bogus geometry, even
+        // when the offset looks stranded.
+        for viewport_h in [-21.0, 0.0, f32::NAN] {
+            assert_eq!(
+                delete_reveal_target(
+                    &short,
+                    &none,
+                    None,
+                    &[24, 23, 22, 21, 20],
+                    255.0,
+                    viewport_h
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            delete_reveal_target(&view, &none, anchor, &[19], f32::NAN, 170.0),
+            None
+        );
+
+        // The window-bound delete wiring is pinned at source level:
+        // it must read the scroll offset/viewport and reveal after
+        // refreshing (needles assembled so this test's own source
+        // does not count).
+        let src = include_str!("openrecorder-launcher.rs");
+        let delete_fn = src
+            .split(concat!("fn delete", "_selected("))
+            .nth(1)
+            .and_then(|rest| rest.split(concat!("fn apply", "_delete_remap(")).next())
+            .expect("delete_selected fn body");
+        assert!(
+            delete_fn.contains(concat!("delete_reveal", "_target(")),
+            "delete must reveal a survivor it hid / clamp a stranded viewport"
+        );
+        assert!(
+            delete_fn.contains(concat!("get_list_scroll", "_y()")),
+            "delete must read the scroll offset so a manually scrolled-away row is left alone"
+        );
+    }
+
+    /// The remaining launcher mutators do not move rows, so they
+    /// need no reveal and must not steal the scroll position:
+    /// Edit OK on an existing entry updates its row in place (the
+    /// view order is sticky — only a column click re-sorts, even
+    /// when the rename/hotkey would sort elsewhere), the checkbox
+    /// toggle (mouse or Space; there is no bulk toggle) touches
+    /// neither order nor selection, and a multi-file drop selects
+    /// every added row while revealing the first (pinned in
+    /// `added_rows_scroll_into_view`).
+    #[test]
+    fn edit_toggle_drop_mutators_keep_view_position() {
+        let src = include_str!("openrecorder-launcher.rs");
+        // Re-sort call sites: the definition, the column-click
+        // handler and the two sorted-order unit tests. Edit/toggle
+        // adding one would move the edited row under a fixed
+        // viewport. (Needle assembled so this test does not count.)
+        assert_eq!(
+            src.matches(concat!("sorted_row", "_order(")).count(),
+            4,
+            "only the column-click handler may re-sort the view"
+        );
+        // Edit dialog: exactly one scroll reveal, on the New path
+        // (the appended row); editing an existing entry neither
+        // scrolls nor re-selects.
+        let edit_fn = src
+            .split(concat!("fn edit_dialog", "_modal("))
+            .nth(1)
+            .and_then(|rest| rest.split(concat!("fn cancel", "_new_entry(")).next())
+            .expect("edit_dialog_modal fn body");
+        assert_eq!(
+            edit_fn.matches(concat!("scroll_to", "_row_id(")).count(),
+            1,
+            "only New-hotkey OK reveals; existing-entry Edit OK keeps the viewport"
+        );
+        // Checkbox toggle: no view-order, selection or scroll
+        // mutation in the shared toggle path.
+        let toggle_fn = src
+            .split(concat!("fn toggle_row", "_enabled("))
+            .nth(1)
+            .and_then(|rest| {
+                rest.split(concat!("fn show_duplicate", "_chord_message("))
+                    .next()
+            })
+            .expect("toggle_row_enabled fn body");
+        for needle in ["view_order", "selection", "scroll"] {
+            assert!(
+                !toggle_fn.contains(needle),
+                "toggle must not touch {needle}"
+            );
+        }
+        // Multi-file drop: every added row becomes the selection
+        // (anchor on the first added), revealed by the existing
+        // first-added scroll.
+        let drop_fn = src
+            .split(concat!("fn handle_launcher", "_file_drop("))
+            .nth(1)
+            .and_then(|rest| rest.split(concat!("fn delete", "_selected(")).next())
+            .expect("handle_launcher_file_drop fn body");
+        assert!(
+            drop_fn.contains(concat!("st.selection = added", ".into_iter().collect();")),
+            "drop must select all added rows"
+        );
+        assert!(
+            drop_fn.contains(concat!("scroll_to", "_row_id(window, &st.view_order, id)")),
+            "drop must reveal the first added row"
         );
     }
 }
