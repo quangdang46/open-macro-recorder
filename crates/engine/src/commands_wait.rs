@@ -711,11 +711,7 @@ impl MacroCommand for WaitForWindowCommand {
         // the GUI like IF WINDOW EXISTS; the wait behaviour itself
         // keeps the specified silent-false parity.
         if self.treat_as_regex {
-            crate::commands_if::warn_unmatchable_window_regex(
-                Some(ctx.host),
-                &self.window_caption,
-                "WAIT FOR WINDOW",
-            );
+            crate::commands_if::warn_unmatchable_window_regex(Some(ctx.host), &self.window_caption);
         }
         let caption = self.window_caption.clone();
         let regex = self.treat_as_regex;
@@ -1885,19 +1881,14 @@ mod tests {
         // outcomes were indistinguishable from a real result (and
         // appear at timeout 0 hung until stop, unexplained).
         assert!(crate::commands_if::warn_unmatchable_window_regex(
-            None,
-            "([",
-            "WAIT FOR WINDOW"
+            None, "(["
         ));
         assert!(crate::commands_if::warn_unmatchable_window_regex(
             None,
-            "(?(a|b)c|d)Notepad",
-            "WAIT FOR WINDOW"
+            "(?(a|b)c|d)Notepad"
         ));
         assert!(!crate::commands_if::warn_unmatchable_window_regex(
-            None,
-            "Note.*",
-            "WAIT FOR WINDOW"
+            None, "Note.*"
         ));
 
         // Disappear + unmatchable: false == target, immediate return.
@@ -1917,7 +1908,7 @@ mod tests {
             let warnings = f.host.backend_warnings.lock().unwrap();
             assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
             assert!(
-                warnings[0].1.contains("WAIT FOR WINDOW pattern"),
+                warnings[0].1.contains("Window title pattern \"([\""),
                 "warnings: {warnings:?}"
             );
         }

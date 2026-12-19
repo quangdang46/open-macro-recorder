@@ -560,11 +560,7 @@ pub struct CloseWindowCommand {
 impl MacroCommand for CloseWindowCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         if self.treat_as_regex {
-            crate::commands_if::warn_unsupported_window_regex(
-                ctx.host,
-                &self.window_caption,
-                "CLOSE WINDOW",
-            );
+            crate::commands_if::warn_unsupported_window_regex(ctx.host, &self.window_caption);
         }
         ctx.host
             .close_window_by_title(&self.window_caption, self.treat_as_regex);
@@ -612,11 +608,7 @@ pub struct SwitchToWindowCommand {
 impl MacroCommand for SwitchToWindowCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         if self.treat_as_regex {
-            crate::commands_if::warn_unsupported_window_regex(
-                ctx.host,
-                &self.window_caption,
-                "SWITCH TO WINDOW",
-            );
+            crate::commands_if::warn_unsupported_window_regex(ctx.host, &self.window_caption);
         }
         ctx.host
             .switch_to_window_by_title(&self.window_caption, self.treat_as_regex);
@@ -725,11 +717,7 @@ impl MacroCommand for MoveWindowCommand {
             None
         };
         if self.treat_as_regex {
-            crate::commands_if::warn_unsupported_window_regex(
-                ctx.host,
-                &self.window_caption,
-                "MOVE WINDOW",
-            );
+            crate::commands_if::warn_unsupported_window_regex(ctx.host, &self.window_caption);
         }
         ctx.host.set_window_rect_by_title(
             &self.window_caption,
@@ -1975,8 +1963,10 @@ mod tests {
         // evaluate used to log to stderr per execution in the
         // backend find_window (twice for MOVE, never on macOS).
         // The command layer now queues the warn-once GUI warning
-        // under a per-command+pattern key — the host dedupes by
-        // key, so repeats carry the identical key — while the op
+        // under a per-pattern key with a command-free message —
+        // the host gate dedupes by key + message, so the same
+        // pattern via CLOSE, SWITCH and MOVE warns once in total,
+        // not once per command — while the op
         // still dispatches (backend no-match) and valid/literal
         // captions queue nothing.
         let host = MockHost::new(10, 10);
@@ -2032,10 +2022,10 @@ mod tests {
         assert_eq!(
             keys,
             [
-                format!("unmatchable-window-regex:CLOSE WINDOW:{pat}"),
-                format!("unmatchable-window-regex:CLOSE WINDOW:{pat}"),
-                format!("unmatchable-window-regex:SWITCH TO WINDOW:{pat}"),
-                format!("unmatchable-window-regex:MOVE WINDOW:{pat}"),
+                format!("unmatchable-window-regex:{pat}"),
+                format!("unmatchable-window-regex:{pat}"),
+                format!("unmatchable-window-regex:{pat}"),
+                format!("unmatchable-window-regex:{pat}"),
             ]
             .iter()
             .map(String::as_str)
@@ -2044,6 +2034,9 @@ mod tests {
         assert!(warnings
             .iter()
             .all(|(_, m)| m.contains("treating as no match")));
+        // Identical messages too: key alone would not dedupe in
+        // the real gate, whose identity is key + message.
+        assert!(warnings.iter().all(|(_, m)| m == &warnings[0].1));
         // Every op still dispatched to the host.
         assert_eq!(host.window_ops.lock().unwrap().len(), 6);
     }
