@@ -741,6 +741,13 @@ impl PlatformHost for MacosHost {
     fn clipboard_try_clear(&self) -> bool {
         self.clipboard_try_set_text("")
     }
+
+    /// `false` when the pasteboard write itself failed — the TYPE
+    /// TEXT dance warns that the previous contents may be lost
+    /// instead of failing silently.
+    fn clipboard_try_restore_text(&self, text: &str) -> bool {
+        self.clipboard_try_set_text(text)
+    }
     // clipboard_snapshot_formats / restore stay `None` — text-only, like
     // the specified backend (pbcopy/pbpaste can't round-trip arbitrary types).
 

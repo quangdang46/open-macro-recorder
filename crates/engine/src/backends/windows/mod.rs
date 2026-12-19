@@ -533,11 +533,20 @@ impl PlatformHost for WindowsHost {
         Some(Box::new(clipboard::clipboard_snapshot_formats()))
     }
     fn clipboard_restore_formats(&self, snapshot: Box<dyn std::any::Any + Send>) {
+        let _ = self.clipboard_try_restore_formats(snapshot);
+    }
+    /// `false` when the clipboard would not open or the empty
+    /// failed — the TYPE TEXT dance warns that the previous
+    /// contents may be lost instead of failing silently.
+    fn clipboard_try_restore_text(&self, text: &str) -> bool {
+        clipboard::clipboard_try_restore_text(text)
+    }
+    fn clipboard_try_restore_formats(&self, snapshot: Box<dyn std::any::Any + Send>) -> bool {
         match snapshot.downcast::<clipboard::ClipboardSnapshot>() {
             Ok(list) => clipboard::clipboard_restore_formats(*list),
             // Foreign snapshot payload — the specified `is not List<ClipFormat>`
-            // guard equivalent: silently ignore.
-            Err(_) => {}
+            // guard equivalent: nothing was restored.
+            Err(_) => false,
         }
     }
 

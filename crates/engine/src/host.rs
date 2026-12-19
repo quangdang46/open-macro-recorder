@@ -209,6 +209,39 @@ pub trait PlatformHost: Send + Sync {
         None
     }
     fn clipboard_restore_formats(&self, _snapshot: Box<dyn Any + Send>) {}
+    /// ONE snapshot-restore attempt of the text fallback, the
+    /// [`clipboard_try_clear`](Self::clipboard_try_clear) counterpart
+    /// for the TYPE TEXT dance's tail. Returns `false` ONLY when the
+    /// backend knows the restore write could not be issued, so the
+    /// clipboard no longer holds the user's previous contents (it
+    /// holds the typed text, or the cleared state); the dance then
+    /// queues a one-time warning instead of losing the snapshot
+    /// silently. Unlike `clipboard_try_set_text` this is a single
+    /// best-effort attempt with no caller retry loop, so a backend
+    /// may keep the plain set's brief open-retry.
+    ///
+    /// The default delegates to [`clipboard_set_text`](Self::clipboard_set_text)
+    /// and reports success — backends without a fallible set, test
+    /// doubles, and the headless host keep fire-and-forget behavior
+    /// and never warn. Real backends override to surface the
+    /// open/write failure (with any inner report suppressed, so the
+    /// failure warns once, at the dance).
+    fn clipboard_try_restore_text(&self, text: &str) -> bool {
+        self.clipboard_set_text(text);
+        true
+    }
+    /// ONE snapshot-restore attempt of an all-formats snapshot, the
+    /// [`clipboard_try_restore_text`](Self::clipboard_try_restore_text)
+    /// counterpart. `false` = the backend knows the restore could
+    /// not be issued (the clipboard would not open, the empty
+    /// failed); per-format results are unobservable, like the set
+    /// path. The default delegates to
+    /// [`clipboard_restore_formats`](Self::clipboard_restore_formats)
+    /// and reports success.
+    fn clipboard_try_restore_formats(&self, snapshot: Box<dyn Any + Send>) -> bool {
+        self.clipboard_restore_formats(snapshot);
+        true
+    }
 
     // ---- screen ----
     /// Absolute right/bottom clamp bound. On Windows this is the PRIMARY

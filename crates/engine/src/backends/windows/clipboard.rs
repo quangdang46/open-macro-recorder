@@ -235,15 +235,23 @@ unsafe fn publish_text_formats(text: &str) -> bool {
 /// family, close. NO `GetOpenClipboardWindow` gate and NO write retry —
 /// those belong to `SetClipboardValue` alone.
 pub fn clipboard_set_text(text: &str) {
+    let _ = clipboard_try_restore_text(text);
+}
+
+/// Restore attempt for `PlatformHost::clipboard_try_restore_text` —
+/// the plain set above with its result surfaced: `false` when the
+/// clipboard would not open or the empty failed, so the snapshot
+/// text did not land and the caller can warn instead of losing
+/// the user's previous contents silently. Keeps the plain set's
+/// brief open-retry (no caller retry loop on this path).
+pub fn clipboard_try_restore_text(text: &str) -> bool {
     if !open_clipboard() {
-        return;
+        return false;
     }
-    // SAFETY: clipboard is open for the whole block; the specified ignores
-    // EmptyClipboard's result here too.
-    unsafe {
-        let _ = publish_text_formats(text);
-    }
+    // SAFETY: clipboard is open for the whole block.
+    let ok = unsafe { publish_text_formats(text) };
     close_clipboard();
+    ok
 }
 
 /// ONE `Clipboard.SetDataObject` attempt for `SetClipboardValue`
@@ -334,20 +342,27 @@ pub fn clipboard_snapshot_formats() -> ClipboardSnapshot {
 }
 
 /// `ClipboardRestoreAll` — EmptyClipboard then re-set every snapshotted
-/// format from freshly allocated HGLOBALs.
-pub fn clipboard_restore_formats(snapshot: ClipboardSnapshot) {
+/// format from freshly allocated HGLOBALs. `false` when the
+/// clipboard would not open or the empty failed (the formats are
+/// still re-set best-effort in the latter case), so the TYPE TEXT
+/// dance can warn that the snapshot may not have landed instead
+/// of losing it silently; per-format results stay unobservable,
+/// like the set path.
+pub fn clipboard_restore_formats(snapshot: ClipboardSnapshot) -> bool {
     if !open_clipboard() {
-        return;
+        return false;
     }
     // SAFETY: clipboard is open.
-    unsafe {
-        let _ = EmptyClipboard();
+    let ok = unsafe {
+        let ok = EmptyClipboard().is_ok();
         for (format, data) in snapshot {
             // `set_clipboard_hglobal` allocates `max(1)` bytes and skips
             // the copy for empty payloads — identical to the previous
             // inline alloc/lock/copy/set/free block.
             set_clipboard_hglobal(format, &data);
         }
-    }
+        ok
+    };
     close_clipboard();
+    ok
 }
