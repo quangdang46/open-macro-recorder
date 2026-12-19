@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use openrecorder_engine::clipboard;
 use openrecorder_engine::collection::{FileMacroParser, MacroCommandsCollection};
-use openrecorder_engine::command::{CommandKind, MacroCommand, SharedCommand};
+use openrecorder_engine::command::{simple_fold_char, CommandKind, MacroCommand, SharedCommand};
 use openrecorder_engine::commands::flow::{
     CommentCommand, GotoCommand, LabelCommand, PlayMacroCommand,
 };
@@ -3798,15 +3798,19 @@ impl AppState {
         self.find_query = text.to_string();
         let all = self.collection.to_lines();
         // Case-insensitive search that returns a byte offset into `all`
-        // itself — `to_lowercase()` can change byte length (e.g. 'İ'),
-        // so an offset into the lowercased haystack is NOT safe to slice
-        // `all` with (`IndexOf` is UTF-16-based and can't panic).
-        let needle: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
+        // itself. Folding is per-char simple case folding (the same
+        // basis as the engine's case-insensitive comparisons), NOT
+        // full `to_lowercase()`: full folding expands 'İ' to
+        // 'i' + combining dot, so a plain "i" query matched it, and
+        // it leaves 'ſ'/'µ' unfolded, so "secret"/"μ" missed rows
+        // containing them. Simple folding is 1:1 per char, so match
+        // offsets slice `all` directly.
+        let needle: Vec<char> = text.chars().map(simple_fold_char).collect();
         let matches_at = |i: usize| {
             all[i..]
                 .chars()
-                .flat_map(|c| c.to_lowercase())
                 .take(needle.len())
+                .map(simple_fold_char)
                 .eq(needle.iter().copied())
         };
         // Continue past the previous match only for an unchanged
@@ -3818,7 +3822,10 @@ impl AppState {
         // the recorded row, otherwise restart from the top.
         let start = match &self.last_find {
             Some((query, pos, row))
-                if query == text
+                // The search is case-insensitive, so a repeat that
+                // differs only in query case is the same search and
+                // advances instead of restarting at the first match.
+                if query.chars().map(simple_fold_char).eq(needle.iter().copied())
                     && self.selection == [*row]
                     && *pos < all.len()
                     && all.is_char_boundary(*pos)
@@ -7427,6 +7434,27 @@ mod tests {
         assert_eq!(state.find("needle"), Some(2));
         state.set_selection(&[1]);
         assert_eq!(state.find("needle"), Some(0));
+    }
+
+    #[test]
+    fn find_case_fold_is_simple_and_repeat_ignores_query_case() {
+        // Matching is per-char simple case folding, not full
+        // lowercasing: 'İ' (U+0130) has no simple fold, so a plain
+        // "i" query must not match it (full lowercasing expands it
+        // to 'i' + combining dot and the flattened comparison hit
+        // the 'i' half). Conversely 'ſ' folds to 's' and 'µ' to 'μ'
+        // even though plain lowercasing leaves both unchanged.
+        let mut state = state_with_commands(&["COMMENT : İstanbul", "COMMENT : ſecret µ"]);
+        assert_eq!(state.find("i"), None);
+        assert_eq!(state.find("secret"), Some(1));
+        assert_eq!(state.find("μ"), Some(1));
+        // The search itself is case-insensitive, so a repeat that
+        // differs only in query case is the same search and must
+        // advance to the next match, not restart at the first.
+        let mut state = state_with_commands(&["COMMENT : needle one", "COMMENT : needle two"]);
+        assert_eq!(state.find("needle"), Some(0));
+        assert_eq!(state.find("NEEDLE"), Some(1));
+        assert_eq!(state.find("Needle"), Some(0));
     }
 
     #[test]
