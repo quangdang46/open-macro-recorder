@@ -155,7 +155,7 @@ pub(crate) fn interrupt_cleanup() {
     if let Some(tracker) = &tracker {
         // Final sweep while the child is still alive: on Linux
         // an instantly daemonised `setsid` grandchild is adopted
-        // by the child (see `arm_linux_child_backstops`), so it
+        // by the supervisor (see `arm_linux_supervisor`), so it
         // is visible here even if no poll sweep ever ran; once
         // the child is dead it reparents to init and the chain
         // is lost.
@@ -248,9 +248,10 @@ fn kill_pid(_pid: u32) {}
 ///   one whenever stdin is not a terminal (GUI, headless).
 ///   On Linux this enumeration also reaches an instantly
 ///   daemonised `setsid` grandchild: the phase child is a child
-///   subreaper (see `arm_linux_child_backstops`), so the orphan
-///   reparents to the child, not to init, and stays in its ppid
-///   tree for as long as the child lives.
+///   supervisor is a child subreaper (see
+///   `arm_linux_supervisor`), so the orphan reparents to the
+///   supervisor, not to init, and stays in its ppid tree
+///   until the recorder decides kill vs release.
 fn kill_tree(pid: u32, own_process_group: bool) {
     let mut descendants = descendant_pids(pid);
     if own_process_group {
@@ -577,8 +578,8 @@ const DESCENDANT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// of a phase. A short-lived phase child can spawn a daemon,
 /// orphan it, and exit inside one steady-state 50 ms interval,
 /// before any sweep records the daemon; on Linux the orphan is
-/// adopted by the phase child (see `arm_linux_child_backstops`)
-/// but that only helps while the child lives, and on macOS
+/// adopted by the supervisor (see `arm_linux_supervisor`),
+/// which holds it past the phase exit, and on macOS
 /// there is no adoption at all. Sweeping densely at phase
 /// start — on top of the synchronous sweep `DescendantTracker`
 /// runs at spawn — narrows that window to a few milliseconds.
@@ -645,43 +646,42 @@ struct RecordedDescendants {
 /// nothing is killed: a helper the script deliberately left
 /// running stays running, exactly as before.
 ///
-/// Residuals, honestly: on Linux the phase child is a child
-/// subreaper (see `arm_linux_child_backstops`), so a descendant
-/// that daemonises, calls `setsid`, and loses its intermediate
-/// parent before the first sweep is adopted by the child and
-/// recorded by the next sweep — or by the final sweep the
-/// stop/timeout/interrupt paths run before killing — for as
-/// long as the child lives. Dense sweeping in the first
-/// 250 ms of a phase (see `descendant_poll_interval`) plus
-/// [`wait_child`] honouring a stop/timeout that was already
-/// pending when the child's exit is observed narrow the
-/// phase-exit window, but do not close it: what still escapes
-/// on Linux is a grandchild that is daemonised and whose phase
-/// child itself exits inside a single sweep interval (5 ms
-/// early, 50 ms steady-state), before any sweep could record
-/// it — once the child is dead the orphan reparents to init
-/// and is indistinguishable from a detached helper left by a
-/// normally finishing script, which must survive — and a
-/// script that clears the subreaper flag on its own process.
-/// Closing that last interval would need a supervisor process
-/// holding the subreaper flag past the phase child's exit (or
-/// marking the recorder itself, which would adopt unrelated
-/// orphans); both were judged more risk than the remaining
-/// window. On macOS there is no subreaper, so the
+/// Residuals, honestly: on Linux a supervisor process (see
+/// `arm_linux_supervisor`) holds the child-subreaper flag for
+/// the phase, so a descendant that daemonises, calls `setsid`,
+/// and loses its intermediate parent is adopted by the
+/// supervisor — including when the phase child itself exits
+/// inside the same sweep interval. The supervisor then stays
+/// alive past the phase exit, reporting it over a control
+/// socket, until [`wait_child`] decides: a stop/timeout
+/// pending at that decision kills the adopted daemon from the
+/// tracker record / ppid enumeration (the daemon is still the
+/// supervisor's child, so the final sweep cannot miss it),
+/// while a genuinely normal completion releases the
+/// supervisor and the detached helper reparents to init and
+/// survives. A stop pressed after that release decision is a
+/// stop for the next command, exactly as a stop pressed after
+/// a normally observed exit was before. The supervisor gives
+/// up waiting for the decision after a bounded fallback
+/// (recorder wedged) and exits mirroring the phase status,
+/// and an external kill of the supervisor itself (or of the
+/// recorder, `SIGKILL` included — `PR_SET_PDEATHSIG` then
+/// terminates the supervisor and the phase child, but an
+/// adopted `setsid` grandchild reparents to init and
+/// survives) still escapes, as does a kernel too old for
+/// `PR_SET_CHILD_SUBREAPER` or a failed control socketpair,
+/// which degrade to the previous polling-only tracking. On
+/// macOS there is no subreaper, so the
 /// daemonise-and-orphan-inside-one-sweep-interval window
-/// remains there at the same narrowed width; the
-/// sweep also only sees processes we may inspect, so a
-/// descendant that changes owner (setuid helper) drops out of
-/// the record's view, though the `ps` ppid net and the process
-/// group still apply at kill time. The macOS sweep is
-/// compile-checked and its pure logic unit-tested, but not yet
-/// exercised on a real Mac. A hard kill of the recorder itself
-/// (`SIGKILL`) runs no cleanup at all — on Linux
-/// `PR_SET_PDEATHSIG` still terminates the direct child, but
-/// a recorded `setsid` grandchild survives it (adopted orphans
-/// reparent to init when the child dies), and macOS has no
-/// equivalent backstop at all. Elsewhere this is a no-op:
-/// Windows is covered by the kill-on-close job.
+/// remains there at the dense-sweep width; the sweep also
+/// only sees processes we may inspect, so a descendant that
+/// changes owner (setuid helper) drops out of the record's
+/// view, though the `ps` ppid net and the process group still
+/// apply at kill time. The macOS sweep is compile-checked
+/// and its pure logic unit-tested, but not yet exercised on a
+/// real Mac, and macOS has no PDEATHSIG equivalent at all.
+/// Elsewhere this is a no-op: Windows is covered by the
+/// kill-on-close job.
 struct TrackerShared {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     root: u32,
@@ -693,12 +693,33 @@ struct TrackerShared {
     stop: (std::sync::Mutex<bool>, std::sync::Condvar),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     stopped: (std::sync::Mutex<bool>, std::sync::Condvar),
+    /// Recorder end of the Linux supervisor control socket
+    /// (see `arm_linux_supervisor`); owned here so interrupt
+    /// cleanup and `wait_child` share it, closed on drop.
+    #[cfg(target_os = "linux")]
+    control_fd: Option<i32>,
+    #[cfg(target_os = "linux")]
+    control_state: std::sync::Mutex<ControlState>,
+}
+
+/// Parsed supervisor control messages (Linux): a hello naming
+/// the supervisor/phase pids, then — only when adopted
+/// children are still live at phase exit — the phase-exit
+/// report the supervisor then waits on a decision for.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct ControlState {
+    buf: Vec<u8>,
+    phase_exited: bool,
+    eof: bool,
 }
 
 impl TrackerShared {
-    fn new(root: u32) -> std::sync::Arc<Self> {
+    fn new(root: u32, control_fd: Option<i32>) -> std::sync::Arc<Self> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
+            #[cfg(not(target_os = "linux"))]
+            let _ = control_fd;
             std::sync::Arc::new(TrackerShared {
                 root,
                 // Pin the child's incarnation: after it is
@@ -708,11 +729,15 @@ impl TrackerShared {
                 recorded: std::sync::Mutex::new(RecordedDescendants::default()),
                 stop: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
                 stopped: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+                #[cfg(target_os = "linux")]
+                control_fd,
+                #[cfg(target_os = "linux")]
+                control_state: std::sync::Mutex::new(ControlState::default()),
             })
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = root;
+            let _ = (root, control_fd);
             std::sync::Arc::new(TrackerShared {})
         }
     }
@@ -793,6 +818,69 @@ impl TrackerShared {
         self.scan_and_record();
     }
 
+    /// Linux supervisor: drain the control socket
+    /// (non-blocking) and report whether the phase-exit
+    /// message has arrived — the phase child is dead, adopted
+    /// children are still live, and the supervisor is holding
+    /// them until [`Self::release_supervisor`] or a kill.
+    /// `false` everywhere else / without a supervisor.
+    fn poll_phase_exit(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(fd) = self.control_fd else {
+                return false;
+            };
+            let mut state = self.control_state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.phase_exited || state.eof {
+                return state.phase_exited;
+            }
+            let mut chunk = [0u8; 64];
+            loop {
+                // SAFETY: read on the control socket we own.
+                let n =
+                    unsafe { libc::read(fd, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
+                if n > 0 {
+                    state.buf.extend_from_slice(&chunk[..n as usize]);
+                    while state.buf.len() >= SUPERVISOR_MSG_LEN {
+                        let msg: Vec<u8> = state.buf.drain(..SUPERVISOR_MSG_LEN).collect();
+                        if let Some((_, _, status)) = parse_supervisor_msg(&msg) {
+                            if status != SUPERVISOR_HELLO_STATUS {
+                                state.phase_exited = true;
+                            }
+                        }
+                    }
+                    if state.phase_exited {
+                        return true;
+                    }
+                } else if n == 0 {
+                    state.eof = true;
+                    return state.phase_exited;
+                } else {
+                    return state.phase_exited;
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Linux supervisor: release it after a normal-completion
+    /// decision. It exits mirroring the phase status and its
+    /// adopted children reparent to init, unharmed. No-op
+    /// elsewhere / without a supervisor; a failed write means
+    /// it is already gone, which try_wait observes.
+    fn release_supervisor(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = self.control_fd {
+            // SAFETY: write on the control socket we own.
+            unsafe {
+                libc::write(fd, b"R".as_ptr() as *const libc::c_void, 1);
+            }
+        }
+    }
+
     /// One process-table sweep: record every current
     /// descendant of the phase child — and of every
     /// already-recorded descendant still matching its
@@ -820,6 +908,20 @@ impl TrackerShared {
         }
         let mut recorded = self.recorded.lock().unwrap_or_else(|e| e.into_inner());
         merge_recorded(&mut recorded, found, &present);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TrackerShared {
+    fn drop(&mut self) {
+        if let Some(fd) = self.control_fd.take() {
+            // SAFETY: closing the control socket we own; the
+            // supervisor sees EOF and exits if it was still
+            // holding adopted children.
+            unsafe {
+                libc::close(fd);
+            }
+        }
     }
 }
 
@@ -938,8 +1040,8 @@ struct DescendantTracker {
 }
 
 impl DescendantTracker {
-    fn start(root: u32) -> Self {
-        let shared = TrackerShared::new(root);
+    fn start(root: u32, control_fd: Option<i32>) -> Self {
+        let shared = TrackerShared::new(root, control_fd);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             // Initial sweep synchronously, before the caller
@@ -1003,6 +1105,14 @@ impl DescendantTracker {
         self.shared.scan_now();
     }
 
+    fn poll_phase_exit(&self) -> bool {
+        self.shared.poll_phase_exit()
+    }
+
+    fn release_supervisor(&self) {
+        self.shared.release_supervisor();
+    }
+
     /// Stop the poller and join it, discarding the record
     /// (normal completion: nothing recorded is killed).
     fn finish(&mut self) {
@@ -1036,44 +1146,178 @@ impl Drop for DescendantTracker {
 #[cfg(target_os = "linux")]
 const PR_SET_CHILD_SUBREAPER: libc::c_int = 36;
 
-/// Linux backstops armed on the phase child itself, in the
-/// forked child before exec:
+/// Supervisor control message: `[magic, supervisor_pid,
+/// phase_pid, status]` as native-endian `i32`s. The hello
+/// (sent right after the supervisor forks the phase child)
+/// carries [`SUPERVISOR_HELLO_STATUS`]; the phase-exit report
+/// carries the phase child's raw wait status.
+#[cfg(target_os = "linux")]
+const SUPERVISOR_MSG_MAGIC: i32 = 0x4f4d_5253;
+#[cfg(target_os = "linux")]
+const SUPERVISOR_MSG_LEN: usize = 16;
+#[cfg(target_os = "linux")]
+const SUPERVISOR_HELLO_STATUS: i32 = i32::MIN;
+
+/// How long the supervisor holds adopted children past the
+/// phase exit waiting for the recorder's release/kill
+/// decision before giving up and exiting (mirroring the
+/// phase status, helpers unharmed). The decision normally
+/// lands within one [`POLL_INTERVAL`] of the exit report;
+/// this bound only fires if the recorder is wedged, so a
+/// supervisor (and the playback thread's `Child`) can never
+/// leak forever.
+#[cfg(target_os = "linux")]
+const SUPERVISOR_DECISION_FALLBACK_MS: i64 = 30_000;
+
+#[cfg(target_os = "linux")]
+fn parse_supervisor_msg(msg: &[u8]) -> Option<(u32, u32, i32)> {
+    if msg.len() < SUPERVISOR_MSG_LEN {
+        return None;
+    }
+    let field = |i: usize| -> Option<i32> {
+        Some(i32::from_ne_bytes(msg[i * 4..i * 4 + 4].try_into().ok()?))
+    };
+    if field(0)? != SUPERVISOR_MSG_MAGIC {
+        return None;
+    }
+    Some((field(1)? as u32, field(2)? as u32, field(3)?))
+}
+
+/// Linux supervisor: a lightweight process between the
+/// recorder and the phase child that holds the
+/// child-subreaper flag past the phase child's exit, closing
+/// the daemonise-and-exit-inside-one-sweep-interval escape.
 ///
-/// - `PR_SET_PDEATHSIG`: the child gets SIGTERM when the thread
-///   that spawned it dies, so a `kill -9` of the recorder
-///   (which no handler can catch) cannot orphan a running
-///   script either. The temp dir still leaks in that case —
-///   nothing can run cleanup after SIGKILL.
-/// - `PR_SET_CHILD_SUBREAPER`: the child adopts its own
-///   orphaned descendants. A grandchild that daemonises and
-///   calls `setsid` before any tracker sweep could see its
-///   ppid chain would otherwise reparent to init and escape
-///   stop/timeout/interrupt entirely; with the flag it
-///   reparents to the phase child instead, stays in the
-///   child's ppid tree, and the tracker (poll sweeps plus the
-///   final sweep before a kill) and `kill_tree`'s enumeration
-///   both reach it for as long as the child lives.
+/// Shape: `spawn_dotnet` creates a control socketpair and
+/// arms a `pre_exec` hook on the phase `Command`. std has
+/// already applied cwd/env/stdio/process-group in the forked
+/// child when the hook runs, so the hook forks once more:
 ///
-/// The flag is set on the phase child, deliberately not on the
+/// - the original forked process becomes the supervisor. It
+///   is the `Child` the recorder holds (its pid is the
+///   tracker root and the process-group leader when one was
+///   requested), it sets `PR_SET_CHILD_SUBREAPER` before
+///   forking so every orphaned descendant of the phase —
+///   `setsid` daemons included, whenever their intermediate
+///   parent dies — is adopted by it rather than init, and it
+///   waits for the phase child. If no adopted children are
+///   live at phase exit it exits at once, mirroring the
+///   phase status (exit code, or re-raising the signal), so
+///   an ordinary phase pays no delay. If adopted children
+///   are live it reports the phase exit on the control
+///   socket and holds them until [`wait_child`] decides:
+///   pending stop/timeout kills them while they are still
+///   the supervisor's children (final sweep + enumeration
+///   cannot miss them); normal completion releases the
+///   supervisor, which exits mirroring the status and lets
+///   the detached helpers reparent to init, unharmed.
+/// - the new fork returns from the hook and std execs
+///   `dotnet` in it, inheriting exactly the cwd/env/stdio/
+///   group the `Command` specified. It is deliberately not
+///   a subreaper itself, so orphans adopt straight to the
+///   supervisor even while the phase lives (a script
+///   clearing its own subreaper flag therefore changes
+///   nothing), and it carries `PR_SET_PDEATHSIG=SIGTERM`
+///   against the supervisor so a killed supervisor cannot
+///   orphan a running script. The supervisor carries
+///   `PR_SET_PDEATHSIG=SIGKILL` against the recorder (it
+///   ignores SIGTERM/SIGINT/SIGQUIT/job-control signals, so
+///   terminal Ctrl-C reaches the script and the recorder
+///   but cannot kill the holder mid-decision; every
+///   recorder kill path uses SIGKILL).
+///
+/// The flag is on the supervisor, deliberately not on the
 /// recorder: marking the recorder would adopt orphans from
 /// every other launch it makes (opened files, scheduler
 /// helpers), leaving zombies nobody reaps — or forcing a
 /// generic `waitpid(-1)` reaper that could steal the exit
-/// status of an unrelated direct child. Scoped to the phase
-/// child, adoption covers only the script's own subtree, the
-/// recorder's children and their exit statuses are untouched,
-/// and there is no process-global state to restore: the flag
-/// is preserved across the child's `exec` of `dotnet`, is not
-/// inherited by the child's own children, and dies with the
-/// child. On normal completion a detached helper the script
-/// left running reparents to init exactly as before and is not
-/// killed. The one cost is inside the script's own tree:
-/// adopted orphans that exit while the child lives become its
-/// zombies until it reaps them or exits — bounded by the
-/// phase, and they were never the script's direct children, so
-/// no `Process` exit status it could collect is affected.
-/// A failed `prctl` (ancient kernel) degrades to the previous
-/// polling-only tracking, never to a failed spawn.
+/// status of an unrelated direct child. Scoped to the
+/// supervisor, adoption covers only the script's subtree,
+/// the recorder's other children and their exit statuses
+/// are untouched, and there is no process-global state to
+/// restore. The one cost is inside the script's tree:
+/// adopted orphans that exit while the supervisor lives
+/// become its zombies until it reaps them (it does, at phase
+/// exit and while holding) or exits — they were never the
+/// script's direct children, so no `Process` exit status it
+/// could collect is affected.
+///
+/// Safety of the fork: the supervisor branch runs in a
+/// forked copy of a multithreaded process, so it uses only
+/// async-signal-safe libc calls on stack buffers — no
+/// allocation, no locks, no panics — and `_exit`s. It closes
+/// every inherited fd except the control socket (stdio
+/// included, so pipe EOF still means phase+helpers closed
+/// it; the std spawn error pipe included, so `spawn()`
+/// returns on the phase exec instead of blocking on the
+/// supervisor). The control socket is `SOCK_CLOEXEC`, so the
+/// script and its helpers never inherit it. A failed
+/// socketpair degrades to arming the phase child itself as
+/// subreaper (the previous behaviour); a failed `prctl`
+/// (ancient kernel) degrades to polling-only tracking;
+/// neither fails the spawn.
+#[cfg(target_os = "linux")]
+fn arm_linux_supervisor(cmd: &mut Command) -> Option<(i32, i32)> {
+    use std::os::unix::process::CommandExt as _;
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: socketpair into a 2-element array we own.
+    if unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        )
+    } != 0
+    {
+        arm_linux_child_backstops(cmd);
+        return None;
+    }
+    // Keep both ends above stdio: the supervisor closes
+    // 0/1/2, and a control fd aliasing one of them would be
+    // closed (or kept as a fake stdio) by mistake.
+    for fd in &mut fds {
+        if *fd <= 2 {
+            // SAFETY: fcntl dup of an fd we own.
+            let dup = unsafe { libc::fcntl(*fd, libc::F_DUPFD_CLOEXEC, 3) };
+            if dup < 0 {
+                // SAFETY: closing fds we own.
+                unsafe {
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                }
+                arm_linux_child_backstops(cmd);
+                return None;
+            }
+            // SAFETY: closing the original we own.
+            unsafe { libc::close(*fd) };
+            *fd = dup;
+        }
+    }
+    let (recorder_fd, child_fd) = (fds[0], fds[1]);
+    // Recorder end non-blocking: wait_child polls it.
+    // SAFETY: fcntl on an fd we own.
+    unsafe {
+        let flags = libc::fcntl(recorder_fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(recorder_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    let parent_pid = std::process::id() as libc::pid_t;
+    // SAFETY: pre_exec runs in the forked child before exec;
+    // supervisor_pre_exec uses only async-signal-safe calls
+    // in the supervisor branch and returns Ok in the phase
+    // branch for std to exec.
+    unsafe {
+        cmd.pre_exec(move || supervisor_pre_exec(child_fd, parent_pid));
+    }
+    Some((recorder_fd, child_fd))
+}
+
+/// Previous Linux backstop, kept as the degradation path
+/// when no control socketpair could be created: the phase
+/// child itself is the subreaper (adoption then only lasts
+/// while it lives) and dies with the spawning thread.
 #[cfg(target_os = "linux")]
 fn arm_linux_child_backstops(cmd: &mut Command) {
     use std::os::unix::process::CommandExt as _;
@@ -1094,8 +1338,315 @@ fn arm_linux_child_backstops(cmd: &mut Command) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn arm_linux_child_backstops(_cmd: &mut Command) {}
+/// The `pre_exec` hook body (Linux supervisor). Runs in the
+/// forked child; the phase branch returns `Ok` for std to
+/// exec, the supervisor branch never returns. Only
+/// async-signal-safe libc calls, stack buffers only.
+#[cfg(target_os = "linux")]
+fn supervisor_pre_exec(control_fd: i32, parent_pid: libc::pid_t) -> std::io::Result<()> {
+    // SAFETY: prctl/getppid/raise/fork are async-signal-safe.
+    // The getppid recheck closes the race where the recorder
+    // died between fork and prctl (then PDEATHSIG would never
+    // fire). Subreaper is set before the phase fork so no
+    // orphan can slip past to init in between.
+    let supervisor_pid = unsafe {
+        libc::prctl(PR_SET_CHILD_SUBREAPER, 1);
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+        if libc::getppid() != parent_pid {
+            libc::raise(libc::SIGKILL);
+        }
+        libc::getpid()
+    };
+    // SAFETY: fork in the pre_exec child; both branches use
+    // only async-signal-safe calls from here.
+    let phase_pid = unsafe { libc::fork() };
+    if phase_pid < 0 {
+        // SAFETY: reading errno right after the failed fork.
+        let errno = unsafe { *libc::__errno_location() };
+        return Err(std::io::Error::from_raw_os_error(errno));
+    }
+    if phase_pid == 0 {
+        // Phase branch: die if the supervisor dies, drop the
+        // control socket, let std exec dotnet.
+        // SAFETY: prctl/getppid/raise/close are
+        // async-signal-safe.
+        unsafe {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            if libc::getppid() != supervisor_pid {
+                libc::raise(libc::SIGTERM);
+            }
+            libc::close(control_fd);
+        }
+        return Ok(());
+    }
+    // Supervisor branch: never returns.
+    supervisor_main(control_fd, parent_pid, supervisor_pid, phase_pid)
+}
+
+/// Supervisor body: report hello, wait the phase child,
+/// hold adopted children for the recorder's decision when
+/// any are live, exit mirroring the phase status.
+/// Async-signal-safe calls only; `_exit`s.
+#[cfg(target_os = "linux")]
+fn supervisor_main(
+    control_fd: i32,
+    parent_pid: libc::pid_t,
+    supervisor_pid: libc::pid_t,
+    phase_pid: libc::pid_t,
+) -> ! {
+    // SAFETY: every call below is async-signal-safe (signal,
+    // write, close/close_range, waitpid, poll, read, kill,
+    // raise, _exit) on stack buffers; no allocation, locks,
+    // or panics in this forked copy of a multithreaded
+    // process.
+    unsafe {
+        // Terminal/job-control signals are for the script and
+        // the recorder; the holder must survive them to keep
+        // adopted children attributable. Recorder kill paths
+        // use SIGKILL, and PDEATHSIG is SIGKILL, so ignoring
+        // SIGTERM orphans nothing.
+        for sig in [
+            libc::SIGINT,
+            libc::SIGQUIT,
+            libc::SIGTSTP,
+            libc::SIGTTIN,
+            libc::SIGTTOU,
+            libc::SIGHUP,
+            libc::SIGTERM,
+            libc::SIGPIPE,
+        ] {
+            libc::signal(sig, libc::SIG_IGN);
+        }
+        supervisor_write_msg(
+            control_fd,
+            supervisor_pid,
+            phase_pid,
+            SUPERVISOR_HELLO_STATUS,
+        );
+        // Close stdio and every inherited fd except the
+        // control socket: pipe EOF must mean the phase and
+        // its helpers closed the pipe, and std's spawn error
+        // pipe must close so spawn() returns on phase exec.
+        libc::close(0);
+        libc::close(1);
+        libc::close(2);
+        if control_fd > 3 {
+            libc::syscall(libc::SYS_close_range, 3u32, (control_fd - 1) as u32, 0u32);
+        }
+        if libc::syscall(
+            libc::SYS_close_range,
+            (control_fd + 1) as u32,
+            u32::MAX,
+            0u32,
+        ) != 0
+        {
+            // Pre-5.9 kernel: bounded close loop (the error
+            // pipe is a low fd and closes early in the sweep).
+            let mut fd = 3;
+            while fd < 65536 {
+                if fd != control_fd {
+                    libc::close(fd);
+                }
+                fd += 1;
+            }
+        }
+        // Wait the phase child specifically: adopted orphans
+        // that exit meanwhile stay zombies until the reap
+        // below, bounded by the phase.
+        let mut status: libc::c_int = 0;
+        loop {
+            let waited = libc::waitpid(phase_pid, &mut status, 0);
+            if waited == phase_pid {
+                break;
+            }
+            if waited < 0 && *libc::__errno_location() != libc::EINTR {
+                status = 127 << 8;
+                break;
+            }
+        }
+        if !supervisor_reap_adopted() {
+            supervisor_exit_mirroring(status);
+        }
+        // Adopted children are live: report the phase exit
+        // and hold them for the recorder's decision. Release
+        // byte, control EOF, recorder death, all adopted
+        // children exiting, or the fallback bound end the
+        // hold; a pending stop/timeout instead kills this
+        // supervisor (SIGKILL) as part of the tree kill,
+        // after the final sweep recorded the adoptees.
+        supervisor_write_msg(control_fd, supervisor_pid, phase_pid, status);
+        let mut waited_ms: i64 = 0;
+        loop {
+            if libc::getppid() != parent_pid {
+                break;
+            }
+            let mut pfd = libc::pollfd {
+                fd: control_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = libc::poll(&mut pfd, 1, 20);
+            if ready > 0 && pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                let mut byte = [0u8; 1];
+                // Any byte is the release; EOF (0) means the
+                // recorder let go. Either ends the hold.
+                let _ = libc::read(control_fd, byte.as_mut_ptr() as *mut libc::c_void, 1);
+                break;
+            }
+            if !supervisor_reap_adopted() {
+                break;
+            }
+            waited_ms += 20;
+            if waited_ms >= SUPERVISOR_DECISION_FALLBACK_MS {
+                break;
+            }
+        }
+        supervisor_exit_mirroring(status);
+    }
+}
+
+/// Write one control message, retrying short writes/EINTR.
+/// Best-effort: a dead recorder is handled by PDEATHSIG/EOF.
+#[cfg(target_os = "linux")]
+unsafe fn supervisor_write_msg(
+    control_fd: i32,
+    supervisor_pid: libc::pid_t,
+    phase_pid: libc::pid_t,
+    status: i32,
+) {
+    let fields = [SUPERVISOR_MSG_MAGIC, supervisor_pid, phase_pid, status];
+    let mut bytes = [0u8; SUPERVISOR_MSG_LEN];
+    let mut i = 0;
+    while i < 4 {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&fields[i].to_ne_bytes());
+        i += 1;
+    }
+    let mut sent = 0usize;
+    while sent < SUPERVISOR_MSG_LEN {
+        // SAFETY: write on the control socket, stack buffer.
+        let n = unsafe {
+            libc::write(
+                control_fd,
+                bytes[sent..].as_ptr() as *const libc::c_void,
+                SUPERVISOR_MSG_LEN - sent,
+            )
+        };
+        if n > 0 {
+            sent += n as usize;
+        } else if n < 0 && unsafe { *libc::__errno_location() } == libc::EINTR {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Reap exited adopted children; returns whether any adopted
+/// child is still live. `waitpid(-1, WNOHANG)`: 0 means
+/// children exist but none exited, -1/ECHILD means none.
+#[cfg(target_os = "linux")]
+unsafe fn supervisor_reap_adopted() -> bool {
+    loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: waitpid on our own (adopted) children.
+        let waited = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+        if waited > 0 {
+            continue;
+        }
+        return waited == 0;
+    }
+}
+
+/// Exit exactly as the phase child did: same exit code, or
+/// re-raise the same signal (reset to default first — the
+/// supervisor ignores several) so the recorder's
+/// `ExitStatus` is indistinguishable from waiting the phase
+/// child directly.
+#[cfg(target_os = "linux")]
+unsafe fn supervisor_exit_mirroring(status: libc::c_int) -> ! {
+    // SAFETY: signal/raise/_exit are async-signal-safe.
+    unsafe {
+        if libc::WIFEXITED(status) {
+            libc::_exit(libc::WEXITSTATUS(status));
+        }
+        if libc::WIFSIGNALED(status) {
+            let sig = libc::WTERMSIG(status);
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+            libc::_exit(128 + sig);
+        }
+        libc::_exit(127);
+    }
+}
+
+/// Spawn failed after the supervisor may have forked (phase
+/// exec error): the hello names the supervisor, which exits
+/// once the failed phase child does — reap it specifically
+/// so no zombie leaks per failed probe. Bounded; a missing
+/// hello (pre_exec failed before the fork, std already
+/// reaped that child) is EOF and nothing to reap. Only ever
+/// waits the named supervisor pid, never `waitpid(-1)`, so
+/// no unrelated child's status can be stolen.
+#[cfg(target_os = "linux")]
+fn reap_supervisor_after_spawn_error(control_fd: i32) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut supervisor_pid: Option<u32> = None;
+    while supervisor_pid.is_none() && Instant::now() < deadline {
+        let mut pfd = libc::pollfd {
+            fd: control_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll/read on the control socket we own.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+        if ready <= 0 {
+            continue;
+        }
+        let mut chunk = [0u8; 64];
+        let n = unsafe {
+            libc::read(
+                control_fd,
+                chunk.as_mut_ptr() as *mut libc::c_void,
+                chunk.len(),
+            )
+        };
+        if n <= 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n as usize]);
+        while buf.len() >= SUPERVISOR_MSG_LEN {
+            let msg: Vec<u8> = buf.drain(..SUPERVISOR_MSG_LEN).collect();
+            if let Some((supervisor, _, _)) = parse_supervisor_msg(&msg) {
+                supervisor_pid = Some(supervisor);
+            }
+        }
+    }
+    let Some(supervisor_pid) = supervisor_pid else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: waitpid/kill on the supervisor we spawned.
+        let waited =
+            unsafe { libc::waitpid(supervisor_pid as libc::pid_t, &mut status, libc::WNOHANG) };
+        if waited == supervisor_pid as libc::pid_t {
+            return;
+        }
+        if Instant::now() >= deadline {
+            // SAFETY: as above; then reap blocking (EINTR-safe).
+            unsafe {
+                libc::kill(supervisor_pid as libc::pid_t, libc::SIGKILL);
+                while libc::waitpid(supervisor_pid as libc::pid_t, &mut status, 0) < 0
+                    && *libc::__errno_location() == libc::EINTR
+                {}
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 /// Windows backstop for a hard kill of the recorder (Task Manager
 /// "End task", `TerminateProcess`): no handler can run then, so the
@@ -1175,12 +1726,17 @@ fn assign_to_kill_on_close_job(child: &Child) {
 #[cfg(not(windows))]
 fn assign_to_kill_on_close_job(_child: &Child) {}
 
-/// Spawn a `dotnet` phase child: install the interrupt handler,
-/// arm the die-with-parent backstop, start the descendant
-/// tracker (Linux/macOS), and register the child (with its temp dir, when it
-/// has one) for interrupt cleanup. The caller must
-/// `clear_active_child` once the child is waited on, and pass
-/// the tracker to [`wait_child`].
+/// Spawn a `dotnet` phase child: install the interrupt
+/// handler, arm the Linux supervisor (elsewhere the
+/// die-with-parent backstop is the job object / nothing),
+/// start the descendant tracker (Linux/macOS), and register
+/// the child (with its temp dir, when it has one) for
+/// interrupt cleanup. On Linux the returned `Child` is the
+/// supervisor process and the phase child is its child (see
+/// `arm_linux_supervisor`); the supervisor mirrors the phase
+/// exit status, so callers wait it exactly as before. The
+/// caller must `clear_active_child` once the child is waited
+/// on, and pass the tracker to [`wait_child`].
 ///
 /// `own_process_group` puts the child in a fresh process group
 /// (Unix `setpgid` in the child before exec) so [`kill_tree`] can
@@ -1193,7 +1749,13 @@ fn spawn_dotnet(
     own_process_group: bool,
 ) -> std::io::Result<(Child, DescendantTracker)> {
     crate::interrupt::install();
-    arm_linux_child_backstops(cmd);
+    #[cfg(target_os = "linux")]
+    let (control_fd, control_child_fd) = match arm_linux_supervisor(cmd) {
+        Some((recorder_fd, child_fd)) => (Some(recorder_fd), Some(child_fd)),
+        None => (None, None),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let control_fd: Option<i32> = None;
     #[cfg(unix)]
     if own_process_group {
         use std::os::unix::process::CommandExt as _;
@@ -1201,9 +1763,30 @@ fn spawn_dotnet(
     }
     #[cfg(not(unix))]
     let _ = own_process_group;
-    let child = cmd.spawn()?;
+    let spawn_result = cmd.spawn();
+    // Our copy of the supervisor's end closes either way, so
+    // control EOF means the supervisor is really gone.
+    #[cfg(target_os = "linux")]
+    if let Some(fd) = control_child_fd {
+        // SAFETY: closing our copy of the control socket end.
+        unsafe { libc::close(fd) };
+    }
+    let child = match spawn_result {
+        Ok(child) => child,
+        Err(e) => {
+            // The supervisor may have forked before the phase
+            // exec failed; reap it so no zombie leaks.
+            #[cfg(target_os = "linux")]
+            if let Some(fd) = control_fd {
+                reap_supervisor_after_spawn_error(fd);
+                // SAFETY: closing the control socket we own.
+                unsafe { libc::close(fd) };
+            }
+            return Err(e);
+        }
+    };
     assign_to_kill_on_close_job(&child);
-    let tracker = DescendantTracker::start(child.id());
+    let tracker = DescendantTracker::start(child.id(), control_fd);
     register_active_child(
         child.id(),
         temp_dir,
@@ -1458,6 +2041,44 @@ fn wait_child(
     let start = Instant::now();
     let timed_out = |start: Instant| timeout.is_some_and(|t| start.elapsed() >= t);
     loop {
+        // Linux supervisor: the phase child exited with
+        // adopted children still live and the supervisor is
+        // holding them for this decision (see
+        // `arm_linux_supervisor`). A stop/timeout pending now
+        // kills them while they are still the supervisor's
+        // children — the final sweep and enumeration cannot
+        // miss a daemon that daemonised and lost its phase
+        // child inside one sweep interval. No pending
+        // stop/timeout is a genuine normal completion:
+        // release the supervisor (it exits mirroring the
+        // phase status) and detached helpers survive.
+        if tracker.poll_phase_exit() {
+            let stopped = is_stopped();
+            if stopped || timed_out(start) {
+                tracker.scan_now();
+                kill_tree(child.id(), own_process_group);
+                tracker.stop_and_kill_recorded();
+                let _ = child.wait();
+                return if stopped {
+                    WaitOutcome::Stopped
+                } else {
+                    WaitOutcome::TimedOut
+                };
+            }
+            tracker.release_supervisor();
+            match child.wait() {
+                Ok(status) => {
+                    tracker.finish();
+                    return WaitOutcome::Finished(status);
+                }
+                Err(_) => {
+                    tracker.scan_now();
+                    kill_tree(child.id(), own_process_group);
+                    tracker.stop_and_kill_recorded();
+                    return WaitOutcome::TimedOut;
+                }
+            }
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 let stopped = is_stopped();
@@ -3447,11 +4068,11 @@ esac
                 let (mut child, mut tracker) =
                     spawn_dotnet(&mut cmd, Some(dir.clone()), true).expect("spawn sh");
                 let root_pid = child.id();
-                // Phase child exits on its own; reap it here so
-                // `wait_child` first observes the exit with the
-                // stop/timeout already pending.
-                let status = child.wait().unwrap();
-                assert!(status.success(), "{arm}: phase child failed: {status}");
+                // Phase child exits on its own (0.3 s); the
+                // supervisor then holds the adopted daemon for
+                // the decision, so `wait_child` first observes
+                // the phase exit with stop/timeout pending.
+                std::thread::sleep(Duration::from_millis(600));
                 let grandchild: i32 = std::fs::read_to_string(&marker)
                     .ok()
                     .and_then(|s| s.trim().parse().ok())
@@ -3491,6 +4112,122 @@ esac
                     "{arm}: unrelated child's exit status was stolen or lost"
                 );
             }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn supervisor_holds_instant_daemon_past_phase_exit_until_decision() {
+            // The residual this closes: the phase child
+            // daemonises a `setsid` grandchild, orphans it, and
+            // exits immediately — inside one sweep interval, so
+            // no poll sweep can be relied on to have recorded
+            // the daemon, and with the subreaper on the phase
+            // child it reparented to init at phase exit. The
+            // supervisor must adopt it and hold it past the
+            // phase exit until the recorder decides: pending
+            // stop/timeout kills it, normal completion leaves
+            // it running. The tracker poller is stopped right
+            // after spawn so the kill cannot be credited to a
+            // lucky sweep recording the daemon in time; the
+            // daemon must still be the supervisor's child long
+            // after the phase exited.
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let subreaper_before = own_subreaper_state();
+            for arm in ["stop", "timeout", "normal"] {
+                let dir = fresh_temp_dir().expect("temp dir");
+                let marker = dir.join("grandchild-pid");
+                let mut cmd = Command::new("/bin/sh");
+                cmd.arg("-c")
+                    .arg("( setsid sleep 30 >/dev/null 2>&1 & echo $! > \"$1\" ); exit 0")
+                    .arg("sh")
+                    .arg(&marker)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let mut unrelated_sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+                let unrelated_sleeper_pid = unrelated_sleeper.id() as i32;
+                let mut unrelated_exiter = Command::new("/bin/sh")
+                    .args(["-c", "sleep 0.1; exit 7"])
+                    .spawn()
+                    .unwrap();
+                let (mut child, mut tracker) =
+                    spawn_dotnet(&mut cmd, Some(dir.clone()), true).expect("spawn sh");
+                let root_pid = child.id();
+                tracker.finish();
+                // Phase exits at once; wait well past every
+                // sweep interval, then prove the daemon is
+                // still held by the supervisor (ppid == root),
+                // not orphaned to init.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let grandchild: i32 = loop {
+                    if let Some(pid) = std::fs::read_to_string(&marker)
+                        .ok()
+                        .and_then(|text| text.trim().parse().ok())
+                    {
+                        break pid;
+                    }
+                    assert!(Instant::now() < deadline, "{arm}: daemon never recorded");
+                    std::thread::sleep(Duration::from_millis(10));
+                };
+                std::thread::sleep(Duration::from_millis(400));
+                let held_ppid = std::fs::read_to_string(format!("/proc/{grandchild}/stat"))
+                    .ok()
+                    .and_then(|stat| parse_stat_ppid(&stat));
+                assert_eq!(
+                    held_ppid,
+                    Some(root_pid),
+                    "{arm}: daemon not held by supervisor past phase exit (ppid {held_ppid:?})"
+                );
+                let outcome = wait_child(
+                    &mut child,
+                    &|| arm == "stop",
+                    (arm == "timeout").then_some(Duration::ZERO),
+                    true,
+                    &mut tracker,
+                );
+                clear_active_child(root_pid);
+                let grandchild_alive = if arm == "normal" {
+                    std::thread::sleep(Duration::from_millis(300));
+                    pid_alive(grandchild)
+                } else {
+                    poll_pid_dead(grandchild)
+                };
+                let sleeper_alive = pid_alive(unrelated_sleeper_pid);
+                // Clean up whatever survived before asserting.
+                // SAFETY: pid recorded by our own stub child.
+                unsafe { libc::kill(grandchild, libc::SIGKILL) };
+                let _ = unrelated_sleeper.kill();
+                let _ = unrelated_sleeper.wait();
+                let exiter_status = unrelated_exiter.wait().unwrap();
+                let _ = std::fs::remove_dir_all(&dir);
+                match arm {
+                    "stop" => assert!(matches!(outcome, WaitOutcome::Stopped), "stop arm outcome"),
+                    "timeout" => assert!(
+                        matches!(outcome, WaitOutcome::TimedOut),
+                        "timeout arm outcome"
+                    ),
+                    _ => assert!(
+                        matches!(outcome, WaitOutcome::Finished(status) if status.success()),
+                        "normal arm outcome"
+                    ),
+                }
+                assert_eq!(
+                    grandchild_alive,
+                    arm == "normal",
+                    "{arm}: daemon alive={grandchild_alive}"
+                );
+                assert!(sleeper_alive, "{arm}: unrelated sleeper was killed");
+                assert_eq!(
+                    exiter_status.code(),
+                    Some(7),
+                    "{arm}: unrelated child's exit status was stolen or lost"
+                );
+            }
+            assert_eq!(
+                own_subreaper_state(),
+                subreaper_before,
+                "recorder process subreaper state changed"
+            );
         }
 
         /// Run the stub with stop landing `delay` after start;
