@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head 2ea59e0: engine clipboard 61/0+1 ignored, ui
+  type_ahead lib 19/0 + launcher bin 28/0 under Xvfb): CLEAR
+  CLIPBOARD now warns once when the clear actually fails on
+  Windows/macOS/Linux instead of silently leaving the old content
+  (headless/mock no-op stays silent, stop-gate kept); the recorder
+  type-ahead buffer now resets on the remaining list mutators
+  (import insert, bulk delays/shift-coords, standalone replace,
+  marquee change/finish/cancel, programmatic selection handles) so
+  typing after them searches from the new anchor — move/undo/paste/
+  find already reset and are now pinned; and shrinking the launcher
+  window reveals the anchor/selection with minimum scroll when the
+  shrink clips a previously visible row, without fighting a manual
+  scroll-away. Residuals: the recorder main window has the same
+  shrink-hides-selection shape, TYPE TEXT's internal clear stays
+  plain (the following set warns on failure), a shell echo through
+  the programmatic selection handles would kill the type-ahead
+  buffer, and real-desktop clipboard/list/launcher behaviour
+  remains DOC-20.
+- Three more audit slices merged 2026-12-19 (targeted tests green on
   the merged head 3dd9806: engine clipboard 60/0+1 ignored, ui
   edit_cancel/cancel_after_failed/insert_ok_after_failed 5/0 +
   launcher bin 27/0 under Xvfb): a failed SET CLIPBOARD write now
