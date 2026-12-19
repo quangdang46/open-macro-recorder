@@ -7,6 +7,37 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head 3551ec0: engine mcr_parse 42/0 +
+  fuzz_fixtures 21/0 + corpus_roundtrip 7/0, app lib+bins
+  240+15+6/0, ui file_watch 27/0 under Xvfb `-j1`): truncated
+  UTF-32 macros now rescue every complete command like UTF-16 —
+  no-BOM sniffing runs on the whole-unit prefix and a partial
+  tail unit is dropped instead of opening empty or gluing U+FFFD
+  onto the last line, and every public parser entry point strips
+  line-start U+FEFF in already-decoded text (payload U+FEFF kept;
+  truncated UTF-8 tails stay Windows-1252, pinned, since they are
+  indistinguishable from legacy payload); scheduler identity
+  probes rotate — spellings a batch left unresolved past the 10s
+  total ceiling go first next batch, persisted across restarts in
+  a best-effort `scheduled.probe-rotation.json` sidecar, so a
+  store whose total probe time exceeds the ceiling heals its tail
+  over successive startups instead of leaving the same tail
+  unknown forever (unknown stays NOT-SAME, a real hang still
+  skip-registers only itself); and macro reads fail fast on
+  non-regular paths everywhere — CLI `--play`/runner/compile
+  inputs reject device/socket/dir (incl. symlinks to them) before
+  opening instead of reading a full cap of zeros or hanging, the
+  runner's own-exe read is bounded, and file-watch snapshot
+  reads are regular-file-and-cap bounded so a watched path
+  swapped for a FIFO/device/huge file cannot hang or OOM the
+  notify/UI thread (explicit CLI FIFO/`/dev/stdin` playback stays,
+  documented and pinned). Residuals: rotation sidecar save is
+  best-effort (unwritable config degrades to in-process rotation),
+  metadata-to-open TOCTOU can still block on a path swapped
+  mid-probe, reads on a dead share stay time-unbounded, Windows
+  named-pipe/device metadata behaviour is unverified, and
+  real-desktop behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head 6335d2e: app scheduler 106/0, engine
   mcr_parse 39/0 + fuzz_fixtures 21/0 + corpus_roundtrip 7/0, ui
   existing_schedule_spec 3/0 under Xvfb `-j1`): scheduler identity
