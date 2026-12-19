@@ -2956,8 +2956,10 @@ fn existing_write_decision(len: u64, readable: Option<bool>) -> ExistingWriteDec
 /// dropped; a file that has become unreadable, over-cap or
 /// non-regular since the record is left to
 /// [`write_json_atomic`]'s own guards, which refuse it with
-/// their message. No record, no cost beyond the lookup: writes
-/// that never went through a preserve step are unaffected.
+/// their message. No record is not proof nothing needs
+/// preserving — the record is per-process — so
+/// [`write_json_atomic`] follows this with its own on-disk
+/// check ([`preserve_existing_store_before_overwrite`]).
 fn refuse_unpreserved_overwrite(path: &Path, effective: &Path) -> io::Result<()> {
     let mut keys = store_identity_keys(path);
     keys.extend(store_identity_keys(effective));
@@ -3023,6 +3025,126 @@ fn refuse_unpreserved_overwrite(path: &Path, effective: &Path) -> io::Result<()>
     ))
 }
 
+/// The store shape a payload being written implies, when it
+/// implies one: every JSON store save writes a top-level object
+/// or array document, so the payload itself tells the writer
+/// which shape the file on disk must have to be loadable. An
+/// opaque payload (a portal restore token, a `"W,H"` size)
+/// implies nothing — its predecessor is the same kind of opaque
+/// bytes, legitimately replaced wholesale, and guessing a shape
+/// for it would `.bak`-preserve (and, with slots blocked,
+/// refuse) every routine rotation.
+fn payload_store_shape(json: &str) -> Option<StoreShape> {
+    match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(serde_json::Value::Object(_)) => Some(StoreShape::Object),
+        Ok(serde_json::Value::Array(_)) => Some(StoreShape::Array),
+        _ => None,
+    }
+}
+
+/// Whether the valid-shaped document `text` is lossy for one of
+/// the stores THIS module owns, identified by its canonical
+/// file name (the addressed path first, then the resolved
+/// target — a `settings.json` symlink to a dotfiles target is
+/// still the settings store). The lossy predicates live here,
+/// beside the loads they mirror, so the name is a safe identity.
+/// Sibling stores whose lossy predicate lives with their caller
+/// (the launcher stores) are deliberately not guessed at from
+/// content: a document that is lossy for one store (a foreign
+/// key in `license.json`) is preserved verbatim by another's
+/// merge, and misjudging it would refuse healthy saves whenever
+/// the backup slots happen to be blocked. Those stores keep
+/// relying on their caller's preserve step (recorded for
+/// [`refuse_unpreserved_overwrite`] when it fails); their
+/// corrupt, wrong-shaped and duplicate-key originals are still
+/// caught by [`preserve_existing_store_before_overwrite`]
+/// itself, which needs no store identity.
+fn known_store_document_is_lossy(path: &Path, effective: &Path, text: &str) -> bool {
+    for candidate in [path, effective] {
+        let Some(name) = candidate.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        // Case-insensitive: the canonical names are matched on
+        // case-insensitive filesystems too, where `Settings.json`
+        // IS the settings store.
+        if name.eq_ignore_ascii_case(SETTINGS_FILE) {
+            return settings_document_is_lossy(text);
+        }
+        if name.eq_ignore_ascii_case(RECENT_FILE) {
+            return recent_document_is_lossy(text);
+        }
+        if name.eq_ignore_ascii_case(LICENSE_FILE) {
+            return license_document_is_lossy(text);
+        }
+    }
+    false
+}
+
+/// The writer's own preserve check, run on the bytes actually
+/// on disk before any overwrite — not only when this process
+/// recorded a failed preserve. The registry is per-process: a
+/// store whose preserve failed in ANOTHER process (every backup
+/// slot blocked there), a direct writer call that never ran a
+/// preserve step, or a file turned corrupt/lossy between the
+/// caller's preserve step and this write would otherwise be
+/// overwritten with the original bytes lost. So, when the
+/// payload implies a store shape (see [`payload_store_shape`])
+/// and the existing file is readable, judge it exactly as the
+/// preserve step would — corrupt or wrong-shaped, lossy for a
+/// store this module owns, or carrying a shadowed duplicate
+/// key — and `.bak`-preserve it under the same slot discipline,
+/// refusing with the standard slot-naming error when no slot
+/// can take the copy. A valid store needs no preserve and saves
+/// even with every slot blocked; an identical backup already in
+/// a slot of our own (the caller's preserve step just landed
+/// it) is left alone, so the normal preserve-first flow neither
+/// churns nor double-logs. Missing, empty, non-regular,
+/// unreadable and over-cap files are left to
+/// [`write_json_atomic`]'s own guards, which already refuse the
+/// ones holding unloaded bytes (the preserve-first flow renames
+/// our own unreadable/over-cap file aside before this writer
+/// runs, so it sees a missing path and proceeds fresh).
+fn preserve_existing_store_before_overwrite(
+    path: &Path,
+    effective: &Path,
+    json: &str,
+) -> io::Result<()> {
+    let Some(shape) = payload_store_shape(json) else {
+        return Ok(());
+    };
+    let Ok(bytes) = read_store_bytes(effective) else {
+        return Ok(());
+    };
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(());
+    }
+    let text = crate::mcr::decode_csharp_bytes(&bytes);
+    let loadable = matches!(
+        (serde_json::from_str::<serde_json::Value>(&text), shape),
+        (Ok(serde_json::Value::Object(_)), StoreShape::Object)
+            | (Ok(serde_json::Value::Array(_)), StoreShape::Array)
+    );
+    let reason = if !loadable {
+        "is corrupt and could not be loaded"
+    } else if known_store_document_is_lossy(path, effective, &text) {
+        "contains entries that could not be loaded"
+    } else if store_text_has_duplicate_keys(&text) {
+        "contains duplicate keys that could not all be loaded"
+    } else {
+        return Ok(());
+    };
+    // Backup slots sit beside the addressed path, exactly as
+    // the caller's preserve step places them (beside a symlinked
+    // store's link, not its target).
+    if preserve_store_backup_bytes(path, &bytes, reason, true) {
+        return Ok(());
+    }
+    // The failed preserve recorded itself; the registry path
+    // retries it once (a slot may have freed in between) and
+    // otherwise produces the standard refusal naming the slots.
+    refuse_unpreserved_overwrite(path, effective)
+}
+
 /// Write `json` to `path` atomically (see [`atomic_replace`]): a
 /// crash mid-write leaves the previous store intact instead of a
 /// torn JSON file (the specified per-value registry writes were
@@ -3077,19 +3199,25 @@ fn refuse_unpreserved_overwrite(path: &Path, effective: &Path) -> io::Result<()>
 /// readable file within the cap, and an empty file, save as
 /// before.
 ///
-/// The same refusal covers a READABLE original the preserve
-/// step needed to back up — corrupt, lossy or duplicate-key —
-/// but could not, because every backup slot was blocked or
-/// every slot write errored: the failed preserve is recorded
-/// (see [`UnpreservedStore`]) and this writer retries it, then
-/// refuses with the original intact if it still cannot land.
-/// Without this, the save destroyed the only salvageable copy
-/// precisely when no backup existed. Freeing or removing one
+/// The same refusal covers a READABLE original that needs a
+/// backup — corrupt, wrong-shaped, lossy or duplicate-key —
+/// but could not get one, because every backup slot was
+/// blocked or every slot write errored. A preserve step that
+/// already failed in this process is recorded (see
+/// [`UnpreservedStore`]) and retried here; and because that
+/// record is per-process, this writer ALSO judges the bytes on
+/// disk itself before overwriting (see
+/// [`preserve_existing_store_before_overwrite`]), so a preserve
+/// that failed in another process, a direct call that never ran
+/// one, or a file damaged after the caller's preserve step is
+/// preserved-or-refused the same way instead of being destroyed
+/// precisely when no backup exists. Freeing or removing one
 /// backup slot and saving again is the recovery; the retry
 /// then preserves the original and the save proceeds.
 pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
     let effective = resolve_symlink_target(path)?;
     refuse_unpreserved_overwrite(path, &effective)?;
+    preserve_existing_store_before_overwrite(path, &effective, json)?;
     if let Ok(md) = fs::metadata(&effective) {
         if !md.is_file() {
             return Err(io::Error::new(
@@ -9487,6 +9615,198 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&target).unwrap())
                 .is_ok()
         );
+    }
+
+    /// Cross-process / direct-writer case: this process never ran
+    /// a preserve step for the store (its unpreserved registry is
+    /// empty for the path), yet the writer must not overwrite a
+    /// corrupt or wrong-shaped original when every backup slot is
+    /// blocked — the shape it must preserve is inferred from the
+    /// document being written. Freeing a slot lets the retry
+    /// preserve the original there and proceed.
+    #[test]
+    fn direct_write_refuses_corrupt_store_when_all_bak_slots_blocked() {
+        // Corrupt object store, object payload.
+        let path = temp_file("xproc-corrupt-object");
+        let original = br#"{"PlaybackSpeed": 9, "NumberOfPlaybacks": 7"#;
+        fs::write(&path, original).unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+        let err = write_json_atomic(&path, "{\"a\":1}").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let message = err.to_string();
+        assert!(
+            message.contains("could not be preserved")
+                && message.contains("left unchanged")
+                && message.contains(&bak_candidate(&path, 0).display().to_string())
+                && message.contains(
+                    &bak_candidate(&path, MAX_BAK_SLOTS - 1)
+                        .display()
+                        .to_string()
+                ),
+            "{message}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), original, "original destroyed");
+        fs::remove_dir(bak_candidate(&path, 2)).unwrap();
+        write_json_atomic(&path, "{\"a\":1}").unwrap();
+        assert_eq!(fs::read(bak_candidate(&path, 2)).unwrap(), original);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":1}");
+
+        // Wrong-shaped store: a valid object where the array
+        // payload's store must hold an array is unloadable for
+        // that store, so it is preserved/refused the same way.
+        let path = temp_file("xproc-wrong-shape");
+        let original = br#"{"not":"an array"}"#;
+        fs::write(&path, original).unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+        assert!(write_json_atomic(&path, "[1]").is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::remove_dir(bak_candidate(&path, 0)).unwrap();
+        write_json_atomic(&path, "[1]").unwrap();
+        assert_eq!(fs::read(bak_candidate(&path, 0)).unwrap(), original);
+
+        // Corrupt with a slot free and no preserve step at all:
+        // the writer itself lands the backup, then writes.
+        let path = temp_file("xproc-corrupt-slot-free");
+        fs::write(&path, b"{corrupt").unwrap();
+        write_json_atomic(&path, "{\"a\":1}").unwrap();
+        assert_eq!(fs::read(bak_candidate(&path, 0)).unwrap(), b"{corrupt");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":1}");
+    }
+
+    /// The direct writer also refuses the valid-but-unloadable
+    /// classes for the stores this module owns (identified by
+    /// their canonical file names): a lossy settings/recent
+    /// document and a duplicate-key license document, when no
+    /// backup slot can take the original.
+    #[test]
+    fn direct_write_refuses_lossy_and_duplicate_known_stores_when_slots_blocked() {
+        for (tag, name, original, payload) in [
+            (
+                "xproc-lossy-settings",
+                "settings.json",
+                br#"{"PlaybackSpeed":"9","NumberOfPlaybacks":7}"#.as_slice(),
+                "{\"PlaybackSpeed\":9}",
+            ),
+            (
+                "xproc-lossy-recent",
+                "recent.json",
+                br#"["/a.mcr",123,"/a.mcr"]"#.as_slice(),
+                "[\"/a.mcr\"]",
+            ),
+            (
+                "xproc-duplicate-license",
+                "license.json",
+                br#"{"Email":"first@b.c","Email":"second@b.c","Code":"XYZ"}"#.as_slice(),
+                "{\"Email\":\"second@b.c\",\"Code\":\"XYZ\"}",
+            ),
+            // Duplicate keys need no store identity: any object
+            // store's shadowed spelling is preserved/refused.
+            (
+                "xproc-duplicate-generic",
+                "data.json",
+                br#"{"a":1,"a":2}"#.as_slice(),
+                "{\"a\":2}",
+            ),
+        ] {
+            let dir = temp_file(tag).parent().unwrap().to_path_buf();
+            let path = dir.join(name);
+            fs::write(&path, original).unwrap();
+            block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+            let err = write_json_atomic(&path, payload).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{tag}");
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                original,
+                "{tag}: original destroyed"
+            );
+            fs::remove_dir(bak_candidate(&path, 0)).unwrap();
+            write_json_atomic(&path, payload).unwrap();
+            assert_eq!(
+                fs::read(bak_candidate(&path, 0)).unwrap(),
+                original,
+                "{tag}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), payload, "{tag}");
+        }
+    }
+
+    /// The writer's own disk check must not turn healthy saves
+    /// into refusals: a valid store saves with every slot
+    /// blocked (nothing needs preserving), and an opaque
+    /// non-JSON payload (a restore token, a "W,H" size — no
+    /// shape can be inferred from it) replaces the previous
+    /// opaque payload exactly as before.
+    #[test]
+    fn direct_write_valid_store_and_opaque_payload_save_when_slots_blocked() {
+        let path = temp_file("xproc-valid-blocked");
+        fs::write(&path, "{\"PlaybackSpeed\":9}").unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+        write_json_atomic(&path, "{\"PlaybackSpeed\":10}").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"PlaybackSpeed\":10}");
+
+        let path = temp_file("xproc-valid-array-blocked");
+        fs::write(&path, "[\"/a.mcr\"]").unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+        write_json_atomic(&path, "[\"/b.mcr\"]").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[\"/b.mcr\"]");
+
+        let path = temp_file("xproc-opaque-blocked");
+        fs::write(&path, "old-token").unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+        write_json_atomic(&path, "new-token").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new-token");
+        write_json_atomic(&path, "800,600").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "800,600");
+    }
+
+    /// Hard-linked and symlinked corrupt stores, direct writer,
+    /// every slot blocked: refuse before any in-place truncate
+    /// or mode tighten, both names keep the original bytes;
+    /// freeing a slot preserves beside the addressed path and
+    /// the write then lands through the link as before.
+    #[cfg(unix)]
+    #[test]
+    fn direct_write_corrupt_hardlink_and_symlink_refused_when_slots_blocked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_file("xproc-hardlink").parent().unwrap().to_path_buf();
+        let a = dir.join("settings.json");
+        let b = dir.join("settings-link.json");
+        fs::write(&a, "{corrupt").unwrap();
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        block_bak_slots(&a, 0..MAX_BAK_SLOTS);
+        assert!(write_json_atomic(&a, "{\"a\":1}").is_err());
+        assert_eq!(fs::read_to_string(&b).unwrap(), "{corrupt");
+        assert_eq!(
+            fs::metadata(&b).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "mode tightened on a refused write"
+        );
+        fs::remove_dir(bak_candidate(&a, 0)).unwrap();
+        write_json_atomic(&a, "{\"a\":1}").unwrap();
+        assert_eq!(fs::read(bak_candidate(&a, 0)).unwrap(), b"{corrupt");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "{\"a\":1}");
+        assert_eq!(
+            fs::metadata(&b).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let dir = temp_file("xproc-symlink").parent().unwrap().to_path_buf();
+        let target = dir.join("real-settings.json");
+        fs::write(&target, "{corrupt").unwrap();
+        let link = dir.join("settings.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        block_bak_slots(&link, 0..MAX_BAK_SLOTS);
+        assert!(write_json_atomic(&link, "{\"a\":1}").is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{corrupt");
+        fs::remove_dir(bak_candidate(&link, 0)).unwrap();
+        write_json_atomic(&link, "{\"a\":1}").unwrap();
+        assert_eq!(fs::read(bak_candidate(&link, 0)).unwrap(), b"{corrupt");
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"a\":1}");
     }
 
     /// Direct `write_json_atomic` (no preserve step first) also
