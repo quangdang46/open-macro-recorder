@@ -2500,6 +2500,113 @@ mod tests {
     }
 
     #[test]
+    fn if_process_exists_bad_regex_warns_once_via_gui_queue() {
+        // Pin the whole playback wiring for the two unevaluatable
+        // process-pattern classes: a pattern using syntax no engine
+        // here can evaluate, and a catastrophic pattern aborting at
+        // the step limit. Both used to reach stderr only (the abort
+        // once per candidate name), invisible in GUI playback. The
+        // host below mirrors the GUI backends exactly — checked
+        // matcher for the edit-dialog Test, warned matcher queueing
+        // through `queue_backend_warning` for playback — so this
+        // fails if the command ever routes playback back through
+        // the btnTest surface. Branch behaviour is unchanged (ELSE),
+        // btnTest queues nothing, and the WAIT FOR PROCESS leg
+        // (`process_exists`) shares the same key + message, so the
+        // warn-once gate dialogs once across both commands.
+        struct ProcessWarnHost {
+            names: Vec<String>,
+            backend_warnings: Mutex<Vec<(String, String)>>,
+        }
+        impl PlatformHost for ProcessWarnHost {
+            fn queue_backend_warning(&self, key: &str, msg: String) {
+                let mut warnings = self.backend_warnings.lock().unwrap();
+                if !warnings.iter().any(|(k, m)| k == key && m == &msg) {
+                    warnings.push((key.to_string(), msg));
+                }
+            }
+            fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
+                crate::backends::process_match::process_name_matches_warned(
+                    &self.names,
+                    name,
+                    treat_as_regex,
+                    Some(&|key, msg| self.queue_backend_warning(key, msg)),
+                )
+            }
+            fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
+                crate::backends::process_match::process_name_matches_checked(
+                    &self.names,
+                    name,
+                    treat_as_regex,
+                )
+            }
+            fn process_exists_checked_for_playback(
+                &self,
+                name: &str,
+                treat_as_regex: bool,
+            ) -> Option<bool> {
+                crate::backends::process_match::process_name_matches_checked_warned(
+                    &self.names,
+                    name,
+                    treat_as_regex,
+                    Some(&|key, msg| self.queue_backend_warning(key, msg)),
+                )
+            }
+        }
+        let host = ProcessWarnHost {
+            names: vec!["chrome".into(), format!("{}b", "a".repeat(24))],
+            backend_warnings: Mutex::new(Vec::new()),
+        };
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            confirm: false,
+        };
+        let settings = Settings::default();
+        let unsupported = "(?(a|b)c|d)chrome";
+        let catastrophic = r"^(a+)+\1$";
+        for pat in [unsupported, catastrophic] {
+            let mut c = IfProcessExistsCommand {
+                process_name: pat.into(),
+                treat_as_regex: true,
+            };
+            // btnTest: same FALSE answer, no queued dialog stacked
+            // on the edit dialog (stderr-deduped surface).
+            assert_eq!(c.eval_condition_checked(&host), Some(false));
+            for _ in 0..2 {
+                // `base_parts` is typed to the module MockHost; build
+                // the same tuple for this host directly.
+                let parts = (
+                    commands.as_slice(),
+                    &labels,
+                    &mut repeaters,
+                    &host as &dyn PlatformHost,
+                    &mut playback as &mut dyn PlaybackHost,
+                    &settings,
+                );
+                assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+            }
+        }
+        // WAIT FOR PROCESS polls the unchecked leg: same pattern,
+        // same key + message, so still no second warning.
+        for _ in 0..2 {
+            assert!(!host.process_exists(unsupported, true));
+        }
+        let warnings = host.backend_warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 2, "warnings: {warnings:?}");
+        assert_eq!(
+            warnings[0].0,
+            format!("unmatchable-process-regex:{unsupported}")
+        );
+        assert_eq!(warnings[1].0, format!("regex-match-aborted:{catastrophic}"));
+        assert!(warnings
+            .iter()
+            .all(|(_, m)| m.contains("treating as no match")));
+    }
+
+    #[test]
     fn if_window_in_focus_nonmatching_lookahead_takes_false_branch() {
         // DOC-4/AC20: a lookahead is valid .NET and `fancy-regex`
         // evaluates it now — "Notepad" has no 'x', so the pattern simply
