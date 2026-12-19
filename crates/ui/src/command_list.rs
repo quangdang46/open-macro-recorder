@@ -745,6 +745,22 @@ pub fn marquee_selection(
 /// command_list.slint).
 pub const COMMAND_ROW_H: f32 = 17.0;
 
+/// Whether the shell tick may consume queued reveal candidates
+/// (reorder / removal / explicit `EnsureVisible`) this tick: the
+/// list must be presented — window shown, not minimised, not
+/// hidden for recording/playback — with a laid-out viewport.
+/// Consuming them on a hidden/minimised tick discarded the
+/// reveal (or let the list apply it against stale geometry), so
+/// restoring left the selection outside the viewport with
+/// nothing queued; deferring keeps the candidates for the first
+/// presented tick, where they are judged against the live
+/// scroll offset and consumed exactly once. A modal dialog over
+/// a presented window does not defer: the geometry is valid and
+/// scrolling behind the dialog is harmless.
+pub fn reveal_tick_presented(list_visible: bool, viewport_h: f32) -> bool {
+    list_visible && viewport_h > 0.5
+}
+
 /// Row index a viewport SHRINK should reveal, or `None` to leave
 /// the scroll position alone. Shrinking the main window keeps the
 /// scroll offset, so a selected/focused row near the viewport
@@ -1994,6 +2010,60 @@ mod tests {
         assert!(
             main.contains(concat!("reorder_reveal_", "target(")),
             "shell tick must reveal a selection a reorder hid outside the viewport"
+        );
+    }
+
+    /// Minimising/hiding inside the tick window used to consume
+    /// the reorder/removal candidates (and forward the explicit
+    /// `EnsureVisible`) on a tick that could not reveal, so the
+    /// restore left the selection outside the viewport with no
+    /// reveal queued. Candidates must defer to the first
+    /// presented tick and be consumed exactly once there.
+    #[test]
+    fn reveal_candidates_defer_until_presented() {
+        // Presented: shown with a laid-out viewport.
+        assert!(reveal_tick_presented(true, 170.0));
+        // Hidden/minimised/tray/transport-hidden: defer, whatever
+        // stale height the layout still reports.
+        assert!(!reveal_tick_presented(false, 170.0));
+        assert!(!reveal_tick_presented(false, 0.0));
+        // Shown but not laid out yet (first restore tick): defer
+        // rather than judge against a zero/NaN viewport and drop
+        // the candidates.
+        assert!(!reveal_tick_presented(true, 0.0));
+        assert!(!reveal_tick_presented(true, f32::NAN));
+
+        // Source pin: every queued-reveal consumption in the
+        // shell tick sits behind the presented guard, and the
+        // resize baseline is not reset by hidden ticks (a
+        // restore at a smaller size must still measure the
+        // shrink). Needles assembled so this test's own source
+        // does not count.
+        let main = include_str!("main.rs");
+        let guard = main
+            .find(concat!("reveal_tick_", "presented("))
+            .expect("shell tick must gate reveal consumption on presented");
+        for take in [
+            concat!("take_pending_reorder_", "candidates()"),
+            concat!("take_pending_removal_", "positions()"),
+            concat!("take_ensure_", "visible()"),
+        ] {
+            let at = main.find(take).expect("shell tick must consume the queue");
+            assert!(
+                guard < at,
+                "queued reveal must only be consumed on a presented tick"
+            );
+            // The consumption itself is conditional, not a bare
+            // take whose result is then discarded while hidden.
+            let window = &main[at.saturating_sub(200)..at];
+            assert!(
+                window.contains(concat!("if ", "presented")),
+                "queued reveal consumption must be guarded by presented"
+            );
+        }
+        assert!(
+            !main.contains(concat!("last_list_viewport_h = ", "None;")),
+            "hidden ticks must not consume the resize baseline"
         );
     }
 }
