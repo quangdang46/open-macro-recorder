@@ -380,6 +380,53 @@ pub fn injection_checked_result(access_granted: bool, posted: bool) -> bool {
     access_granted && posted
 }
 
+/// Warn-once `(key, message)` for a key event that never posted,
+/// or `None` when it posted. Two distinct causes must not share
+/// one warning kind: an unmapped VK (no keycode and no media-key
+/// mapping — the key has no macOS equivalent, so nothing was ever
+/// attempted) and a mapped key whose event could not be created
+/// (a real injection failure the held-input cleanup retries).
+/// Sharing a kind would let a macro sending several unmapped
+/// keys exhaust that kind's dialog cap and reduce a later
+/// creation failure to log-only, and the conflated wording told
+/// the user neither cause. The VK rides in both key and message
+/// so each distinct key warns once (dialog-capped per kind)
+/// instead of the first failure swallowing every later key, and
+/// repeats of the same key in a loop stay deduplicated. A denied
+/// post-event permission is a third cause with its own warning
+/// ([`post_event_access_warning`]); it is not folded in here.
+/// Pure so the decision is testable off macOS; the caller queues
+/// it through the backend-warning queue.
+pub fn key_post_failure_warning(vk: i32, mapped: bool, posted: bool) -> Option<(String, String)> {
+    if posted {
+        return None;
+    }
+    // Negative VKs come from hand-edited files; `0x-1` would be
+    // nonsense in the dialog, so name those in decimal.
+    let name = if vk >= 0 {
+        format!("VK 0x{vk:02X}")
+    } else {
+        format!("VK {vk}")
+    };
+    if mapped {
+        Some((
+            format!("macos-key-post-failed:{vk}"),
+            format!(
+                "Key event ({name}) could not be posted (event \
+                 creation failed); the key was skipped"
+            ),
+        ))
+    } else {
+        Some((
+            format!("macos-key-unmapped:{vk}"),
+            format!(
+                "Key event ({name}) was skipped: this key has no \
+                 macOS equivalent"
+            ),
+        ))
+    }
+}
+
 /// Warn-once `(key, message)` for a failed cursor warp, or
 /// `None` when the warp landed. The motion event posted after
 /// the warp carries the target point, so hover/drag still
@@ -762,6 +809,38 @@ mod tests {
         assert!(!injection_checked_result(false, true));
         assert!(!injection_checked_result(true, false));
         assert!(!injection_checked_result(false, false));
+    }
+
+    #[test]
+    fn key_post_failure_warns_per_key_and_cause() {
+        // A posted event never warns, mapped or not.
+        assert_eq!(key_post_failure_warning(0x41, true, true), None);
+        assert_eq!(key_post_failure_warning(0xFF, false, true), None);
+        // Unmapped: its own kind, naming the key and the cause.
+        let (key, msg) = key_post_failure_warning(0xFF, false, false).expect("unmapped warns");
+        assert_eq!(key, "macos-key-unmapped:255");
+        assert!(msg.contains("VK 0xFF"), "{msg}");
+        assert!(msg.contains("no macOS equivalent"), "{msg}");
+        // A different unmapped key is a different warning, not
+        // swallowed by the first.
+        let (key2, msg2) = key_post_failure_warning(0xFE, false, false).expect("unmapped warns");
+        assert_ne!(key, key2);
+        assert!(msg2.contains("VK 0xFE"), "{msg2}");
+        // Creation failure on a mapped key: a separate kind from
+        // unmapped, so neither cause can exhaust the other's
+        // dialog cap, and the wording names the real cause.
+        let (key3, msg3) = key_post_failure_warning(0x41, true, false).expect("failure warns");
+        assert_eq!(key3, "macos-key-post-failed:65");
+        assert!(msg3.contains("VK 0x41"), "{msg3}");
+        assert!(msg3.contains("event creation failed"), "{msg3}");
+        assert_ne!(
+            key.split(':').next(),
+            key3.split(':').next(),
+            "causes must not share a warning kind"
+        );
+        // Hand-edited negative VKs are named in decimal.
+        let (_, msg4) = key_post_failure_warning(-1, false, false).expect("unmapped warns");
+        assert!(msg4.contains("VK -1"), "{msg4}");
     }
 
     #[test]

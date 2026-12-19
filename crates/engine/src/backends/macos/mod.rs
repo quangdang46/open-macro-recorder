@@ -574,25 +574,34 @@ impl PlatformHost for MacosHost {
     fn send_key_checked(&self, vk: i32, event: KeyboardEventType) -> bool {
         self.stamp_injected();
         let posted = input::post_key(vk, event);
-        if !posted {
-            // Unmapped VK or event-creation failure: the key never
-            // landed, but playback carried on as if it had — the
-            // same silent drop the mouse-button arm already warns
-            // about. Warn once per unmapped key (dialog-capped),
-            // not per press in a loop.
-            self.queue_backend_warning(
-                "macos-key-post-failed",
-                format!(
-                    "Key event (VK 0x{vk:02X}) could not be posted \
-                     (unmapped key or event creation failed); the key \
-                     was skipped"
-                ),
-            );
+        // Mapped = a keycode or a media-key (aux-control) mapping
+        // exists, so an event creation was actually attempted.
+        let mapped =
+            input::vk_to_nx_keytype(vk).is_some() || input::vk_to_mac_keycode(vk).is_some();
+        if let Some((key, msg)) =
+            crate::backends::macos_pure::key_post_failure_warning(vk, mapped, posted)
+        {
+            // The key never landed, but playback carried on as if
+            // it had — the same silent drop the mouse-button arm
+            // already warns about. Warn once per key and cause
+            // (unmapped vs event-creation failure are separate
+            // kinds, dialog-capped), not per press in a loop.
+            self.queue_backend_warning(&key, msg);
+            if mapped {
+                // A real injection was attempted and failed; a
+                // denied post-event permission is a separate
+                // cause with its own warn-once key, so surface it
+                // too instead of letting this failure defer it —
+                // the mouse-button arm reports both. An unmapped
+                // key attempted nothing, so permission is not
+                // reported on its behalf.
+                self.post_event_access();
+            }
             // An unmapped VK could never have landed its press
             // either — vacuous success, nothing to retry. A
             // mapped key whose event could not be created is a
             // real failure the held-input cleanup must retry.
-            return input::vk_to_nx_keytype(vk).is_none() && input::vk_to_mac_keycode(vk).is_none();
+            return !mapped;
         }
         // Posted is not delivered: without post-event
         // (Accessibility) permission the OS silently drops the
@@ -2443,8 +2452,21 @@ mod tests {
         host.send_key(0xFF, crate::primitives::KeyboardEventType::KeyUp);
         let warnings = host.take_backend_warnings();
         assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
-        assert!(warnings[0].contains("could not be posted"), "{warnings:?}");
+        assert!(warnings[0].contains("VK 0xFF"), "{warnings:?}");
+        assert!(warnings[0].contains("no macOS equivalent"), "{warnings:?}");
         assert!(host.take_backend_warnings().is_empty());
+        // A different unmapped key gets its own warning instead
+        // of being swallowed by the first, whichever entry point
+        // sends it: `send_keybd_event` (the clipboard-chord arm)
+        // routes through `send_key`, and the checked release of
+        // an unmapped key is a vacuous success (nothing to retry).
+        host.send_key(0xFE, crate::primitives::KeyboardEventType::KeyDown);
+        host.send_keybd_event(0xFD, crate::primitives::KeyboardEventType::KeyDown);
+        assert!(host.send_key_checked(0xFF, crate::primitives::KeyboardEventType::KeyUp));
+        let warnings = host.take_backend_warnings();
+        assert_eq!(warnings.len(), 2, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("VK 0xFE"), "{warnings:?}");
+        assert!(warnings[1].contains("VK 0xFD"), "{warnings:?}");
     }
 
     #[test]
