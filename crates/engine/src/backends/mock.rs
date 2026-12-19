@@ -114,7 +114,14 @@ pub struct MockHost {
     /// to `tick_ms` in `tick_count` — the `&self` way to move the frozen
     /// clock through a shared `Arc<MockHost>`.
     tick_offset: AtomicI64,
+    /// Result `block_input(true)` reports (default `false` =
+    /// cannot block, like the trait default).
     pub block_input_result: bool,
+    /// Result `block_input(false)` reports (default `true` =
+    /// release confirmed, like a host that never blocked).
+    /// Clear it (with `block_input_result` set) to script a
+    /// release the host refuses.
+    pub block_input_release_result: bool,
     last_injected_ms: AtomicI64,
     pub hotkey_registration_ok: bool,
     pub watch_supported: bool,
@@ -190,6 +197,7 @@ impl MockHost {
             tick_ms: 0,
             tick_offset: AtomicI64::new(0),
             block_input_result: false,
+            block_input_release_result: true,
             last_injected_ms: AtomicI64::new(0),
             hotkey_registration_ok: false,
             watch_supported: false,
@@ -798,7 +806,11 @@ impl PlatformHost for MockHost {
 
     fn block_input(&self, block: bool) -> bool {
         self.record("block_input", format!("(block={block})"));
-        self.block_input_result
+        if block {
+            self.block_input_result
+        } else {
+            self.block_input_release_result
+        }
     }
 
     fn last_injected_input_ms(&self) -> i64 {

@@ -1541,9 +1541,12 @@ impl PlatformHost for MacosHost {
 
     /// No macOS equivalent of Win32 BlockInput. `CGEventTap` posting
     /// could theoretically suppress HID events but requires Accessibility
-    /// and is fragile; documented as unsupported (returns false).
-    fn block_input(&self, _block: bool) -> bool {
-        false
+    /// and is fragile; documented as unsupported. The block reports
+    /// `false` (playback warns once); the release reports `true` —
+    /// this host never blocked anything, so input is confirmed
+    /// unblocked and cleanup must not retain/retry a phantom block.
+    fn block_input(&self, block: bool) -> bool {
+        !block
     }
 
     /// `Environment.TickCount64`/`timeGetTime` are monotonic — the

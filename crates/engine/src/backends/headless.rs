@@ -1668,6 +1668,9 @@ mod tests {
         // like .NET's full-scan fallback, not panic).
         assert!(!host.process_exists("zzz_no_such_process_zzz", false));
         assert!(!host.block_input(true));
+        // Never blocked anything, so the release is a confirmed
+        // no-op — cleanup must not retain a phantom block.
+        assert!(host.block_input(false));
         assert!(!host.mouse_buttons_swapped());
     }
 
