@@ -477,6 +477,13 @@ impl HeldInput {
     fn release(&mut self, item: Held) {
         self.held.retain(|h| *h != item);
     }
+    /// Track `item` as held without disturbing the press order of
+    /// an entry already present (unlike `press`, which re-orders).
+    fn ensure(&mut self, item: Held) {
+        if !self.held.contains(&item) {
+            self.held.push(item);
+        }
+    }
     fn note_key(&mut self, vk: i32, event: KeyboardEventType) {
         match event {
             KeyboardEventType::KeyDown => self.press(Held::Key(vk)),
@@ -619,7 +626,10 @@ struct Shared {
     /// be physically held by then) or re-release the input block
     /// (another engine may have taken it). Only the held-input
     /// drain repeats, for inputs the in-flight command injected
-    /// after the first pass. Reset by `start_inner` per run.
+    /// after the first pass — plus any fixed modifier whose first
+    /// release reported failure and was retained in the registry
+    /// for exactly that retry (see `release_fixed_modifier`).
+    /// Reset by `start_inner` per run.
     input_cleanup_done: AtomicBool,
     last_cmd_played: AtomicIsize,
     dont_restore_mouse_position: AtomicBool,
@@ -817,6 +827,33 @@ impl Shared {
         }
     }
 
+    /// One fixed-modifier KeyUp of the `StopPlayback` cleanup.
+    /// These releases are unconditional (the modifier may be stuck
+    /// without a registry entry — pressed before this run, or by a
+    /// path that never noted it) and single-shot per run, so a
+    /// release that faults or reports failure through the checked
+    /// variant must not simply be forgotten: the modifier may
+    /// still be physically down and no later pass would retry it
+    /// (the second cleanup pass deliberately does not re-release
+    /// the fixed modifiers). Retain it in the held registry
+    /// instead — the drain right after this in the same cleanup
+    /// retries it at once, and if that fails too the entry stays
+    /// for the finish/restart/interrupt/drop passes, exactly like
+    /// a macro-held key. A successful release changes nothing:
+    /// no entry is added, and an existing entry still drains as
+    /// before.
+    fn release_fixed_modifier(&self, vk: i32) {
+        let released = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.host.send_key_checked(vk, KeyboardEventType::KeyUp)
+        }));
+        if !matches!(released, Ok(true)) {
+            self.held_input
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ensure(Held::Key(vk));
+        }
+    }
+
     /// Shared `StopPlayback` cleanup for `stop()` and `finish_tail()`:
     /// release the input block, the fixed modifiers and anything else
     /// the macro still holds, THEN restore the pre-playback cursor
@@ -852,9 +889,9 @@ impl Shared {
         // 16/160 to 161 before injecting, so 161 is the key actually
         // held on every platform (Linux/macOS map 160/161 to distinct
         // physical keys; releasing 160 left RSHIFT stuck there).
-        self.quiet(|| self.host.send_key(0xA2, KeyboardEventType::KeyUp)); // LCONTROL
-        self.quiet(|| self.host.send_key(0xA1, KeyboardEventType::KeyUp)); // RSHIFT (see above)
-        self.quiet(|| self.host.send_key(0xA4, KeyboardEventType::KeyUp)); // LMENU
+        self.release_fixed_modifier(0xA2); // LCONTROL
+        self.release_fixed_modifier(0xA1); // RSHIFT (see above)
+        self.release_fixed_modifier(0xA4); // LMENU
         // Anything else the macro still holds (RCONTROL, ordinary
         // keys, a mid-drag mouse button) — see `HeldInput`.
         self.release_held_input();
@@ -2954,10 +2991,10 @@ mod tests {
         /// VK whose next KeyUp injection panics (one-shot) — a
         /// backend fault during the stop/finish release.
         fail_next_key_up: Arc<Mutex<Option<i32>>>,
-        /// VK whose next checked KeyUp reports failure without
-        /// landing (one-shot) — a backend release error that does
-        /// not panic.
-        fail_next_key_up_checked: Arc<Mutex<Option<i32>>>,
+        /// VKs whose upcoming checked KeyUps report failure without
+        /// landing, one failure per queued entry — a backend
+        /// release error that does not panic.
+        fail_next_key_up_checked: Arc<Mutex<Vec<i32>>>,
         /// Next checked button-up reports failure without landing
         /// (one-shot).
         fail_next_button_up_checked: Arc<AtomicBool>,
@@ -2990,7 +3027,7 @@ mod tests {
                 inject_hook: Arc::new(Mutex::new(None)),
                 block_input_ok: Arc::new(AtomicBool::new(true)),
                 fail_next_key_up: Arc::new(Mutex::new(None)),
-                fail_next_key_up_checked: Arc::new(Mutex::new(None)),
+                fail_next_key_up_checked: Arc::new(Mutex::new(Vec::new())),
                 fail_next_button_up_checked: Arc::new(AtomicBool::new(false)),
                 backend_warnings: Arc::new(Mutex::new(Vec::new())),
                 warning_gate: Arc::new(Mutex::new(crate::host::WarningGate::default())),
@@ -3117,8 +3154,8 @@ mod tests {
         fn send_key_checked(&self, vk: i32, event: KeyboardEventType) -> bool {
             if event == KeyboardEventType::KeyUp {
                 let mut slot = self.fail_next_key_up_checked.lock().unwrap();
-                if *slot == Some(vk) {
-                    slot.take();
+                if let Some(pos) = slot.iter().position(|&v| v == vk) {
+                    slot.remove(pos);
                     return false;
                 }
             }
@@ -4401,7 +4438,7 @@ mod tests {
             settings(),
             vec![kb(65), mouse(MouseEventCodes::LeftButtonDown)],
         );
-        *f.host.fail_next_key_up_checked.lock().unwrap() = Some(65);
+        *f.host.fail_next_key_up_checked.lock().unwrap() = vec![65];
         f.host
             .fail_next_button_up_checked
             .store(true, Ordering::SeqCst);
@@ -4457,7 +4494,7 @@ mod tests {
             key_event_type: KeyboardEventType::KeyUp,
         });
         let f = fixture(settings(), vec![kb(65), up]);
-        *f.host.fail_next_key_up_checked.lock().unwrap() = Some(65);
+        *f.host.fail_next_key_up_checked.lock().unwrap() = vec![65];
         f.engine.start();
         assert!(wait_for(
             || f.engine.is_stopped() && !f.engine.worker_alive(),
@@ -4472,6 +4509,88 @@ mod tests {
                 // fixed modifiers.
                 "send_key:162:KeyUp",
                 "send_key:161:KeyUp",
+                "send_key:164:KeyUp",
+                "send_key:65:KeyUp",
+            ]
+        );
+    }
+
+    #[test]
+    fn fixed_modifier_checked_failure_is_retained_and_retried() {
+        // The fixed-modifier KeyUps are unconditional and
+        // single-shot per run: a checked failure (backend reports
+        // the release never landed) used to be forgotten, so a
+        // modifier stuck without a registry entry stayed down
+        // with nothing left to retry it. The failed modifier must
+        // be retained like a macro-held key: the drain in the
+        // same cleanup retries it, and if that fails too the
+        // entry survives to the restart.
+        let f = fixture(settings(), vec![kb(65)]);
+        // LCONTROL fails the fixed release AND the same-cleanup
+        // drain retry.
+        *f.host.fail_next_key_up_checked.lock().unwrap() = vec![162, 162];
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(
+            send_keys(&f.host),
+            vec![
+                "send_key:65:KeyDown",
+                // No 162 KeyUp landed; 161/164 released as usual
+                // and the macro's held 65 drained after them.
+                "send_key:161:KeyUp",
+                "send_key:164:KeyUp",
+                "send_key:65:KeyUp",
+            ]
+        );
+        // Restart retries the retained modifier before the new
+        // run injects anything.
+        f.engine.start();
+        assert!(wait_for(
+            || finished_events(&f.events).len() == 2 && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(
+            send_keys(&f.host),
+            vec![
+                "send_key:65:KeyDown",
+                "send_key:161:KeyUp",
+                "send_key:164:KeyUp",
+                "send_key:65:KeyUp",
+                // Retained fixed modifier, released at restart.
+                "send_key:162:KeyUp",
+                "send_key:65:KeyDown",
+                "send_key:162:KeyUp",
+                "send_key:161:KeyUp",
+                "send_key:164:KeyUp",
+                "send_key:65:KeyUp",
+            ]
+        );
+    }
+
+    #[test]
+    fn fixed_modifier_release_fault_is_retried_in_same_cleanup() {
+        // Same retention for a fixed-modifier release that
+        // faults (host panic) instead of reporting failure: the
+        // drain right after retries it in the same cleanup pass.
+        let f = fixture(settings(), vec![kb(65)]);
+        *f.host.fail_next_key_up.lock().unwrap() = Some(164);
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(
+            send_keys(&f.host),
+            vec![
+                "send_key:65:KeyDown",
+                "send_key:162:KeyUp",
+                "send_key:161:KeyUp",
+                // The fixed 164 release faulted; the held drain
+                // retries it (ahead of 65: retained last, drained
+                // first) instead of forgetting it.
                 "send_key:164:KeyUp",
                 "send_key:65:KeyUp",
             ]

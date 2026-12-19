@@ -292,8 +292,17 @@ impl Drop for PasteChordGuard<'_> {
                 let host = self.host;
                 let playback = &mut *self.playback;
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    host.send_keybd_event(vk, KeyboardEventType::KeyUp);
-                    playback.note_injected_key(vk, KeyboardEventType::KeyUp);
+                    // Checked, like `release`: a release the backend
+                    // reports as not landed must keep the registry
+                    // entry for the stop cleanup — noting the KeyUp
+                    // anyway would forget a key that may still be
+                    // physically held ('V' and the macOS Command
+                    // modifier are not covered by the fixed-modifier
+                    // releases). A faulting release likewise keeps
+                    // the entry: the note is never reached.
+                    if host.send_keybd_event_checked(vk, KeyboardEventType::KeyUp) {
+                        playback.note_injected_key(vk, KeyboardEventType::KeyUp);
+                    }
                 }));
             }
         }
@@ -657,6 +666,9 @@ mod tests {
         /// When set, injecting 'V' KeyDown panics — a backend fault
         /// mid-chord.
         panic_on_v_down: AtomicBool,
+        /// VKs whose upcoming checked keybd KeyUps report failure
+        /// without landing, one failure per queued entry.
+        fail_keybd_up_checked: Mutex<Vec<i32>>,
         /// When set, `clipboard_try_clear` fails and leaves the
         /// contents in place (the clipboard would not open).
         clear_fails: AtomicBool,
@@ -681,6 +693,7 @@ mod tests {
                 reads: AtomicU64::new(0),
                 stop_on_modifier_down: Mutex::new(None),
                 panic_on_v_down: AtomicBool::new(false),
+            fail_keybd_up_checked: Mutex::new(Vec::new()),
                 clear_fails: AtomicBool::new(false),
                 restore_fails: AtomicBool::new(false),
                 warnings: Mutex::new(Vec::new()),
@@ -708,6 +721,10 @@ mod tests {
         }
         fn restore_fails(self) -> Self {
             self.restore_fails.store(true, Ordering::Relaxed);
+            self
+        }
+        fn fail_keybd_up_checked(self, vk: i32) -> Self {
+            self.fail_keybd_up_checked.lock().unwrap().push(vk);
             self
         }
         fn panic_on_v_down(self) -> Self {
@@ -831,6 +848,17 @@ mod tests {
             {
                 panic!("backend fault on V down");
             }
+        }
+        fn send_keybd_event_checked(&self, vk: i32, event: KeyboardEventType) -> bool {
+            if event == KeyboardEventType::KeyUp {
+                let mut slot = self.fail_keybd_up_checked.lock().unwrap();
+                if let Some(pos) = slot.iter().position(|&v| v == vk) {
+                    slot.remove(pos);
+                    return false;
+                }
+            }
+            self.send_keybd_event(vk, event);
+            true
         }
     }
 
@@ -1218,6 +1246,33 @@ mod tests {
                 (162, KeyboardEventType::KeyUp),
             ]
         );
+    }
+
+    #[test]
+    fn paste_drop_checked_release_failure_keeps_registry_entry() {
+        // The drop path is the last release attempt for a chord
+        // interrupted by a backend fault: if that release reports
+        // failure (checked, no panic), the registry entry must
+        // survive for the stop cleanup instead of being noted up
+        // and forgotten while the modifier may still be held.
+        let host = MockHost::new(false)
+            .panic_on_v_down()
+            .fail_keybd_up_checked(162);
+        let mut playback = MockPlayback::running();
+        let r =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| paste(&host, &mut playback)));
+        assert!(r.is_err());
+        assert_eq!(
+            host.entries(),
+            vec![
+                "keybd_event(162,KeyDown)".to_string(),
+                "keybd_event(86,KeyDown)".to_string(),
+                // 'V' released on drop; the modifier release
+                // reported failure and landed nothing.
+                "keybd_event(86,KeyUp)".to_string(),
+            ]
+        );
+        assert_eq!(playback.held_injected_keys(), vec![162]);
     }
 
     #[test]
