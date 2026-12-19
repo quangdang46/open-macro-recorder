@@ -971,7 +971,7 @@ impl ScheduledMacros {
     ) -> Option<String> {
         // Only a PROVEN-missing file warns: `presence` is `None`
         // when the bounded probe could not verify the spelling
-        // (dead share / budget spent), and claiming "not found"
+        // (dead share / probe budget spent), and claiming "not found"
         // then would be a guess. The registration is left
         // untouched either way.
         if presence != Some(false) || !self.os_registration_recorded(m, env) {
@@ -1196,9 +1196,9 @@ impl ScheduledMacros {
     /// already probed by the caller's bounded batch: `Some(true)`
     /// present, `Some(false)` proven missing (or not a regular
     /// file), `None` unverifiable within the probe budget (dead
-    /// network share, skip window, budget spent on earlier
-    /// spellings). Unverifiable is treated like missing — no new
-    /// registration is written and any existing one is left
+    /// network share, skip window, batch total ceiling spent
+    /// on earlier spellings). Unverifiable is treated like
+    /// missing — no new registration is written and any existing one is left
     /// untouched, so the schedule heals on a later startup once
     /// the share answers — but logged distinctly, since the file
     /// may well exist.
@@ -2335,7 +2335,7 @@ fn task_names_same_slot_fold(a: &str, b: &str, fold_case: bool) -> bool {
 /// hard identities match or their resolved paths are equal under
 /// the platform's case rules — the same verdict the pairwise
 /// [`crate::paths_same`] gave, computed per spelling so a whole
-/// store can be keyed once under one budget.
+/// store can be keyed once in one bounded batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SchedFileKey {
     is_file: bool,
@@ -2357,19 +2357,33 @@ fn probe_sched_file(spelling: &str) -> SchedFileKey {
     }
 }
 
-/// Total time one scheduler identity/presence batch (startup
-/// `apply_all`, dialog prefill/collision, `register`) may spend
-/// probing stored spellings before the rest are treated as
-/// unknown. Local probes are sub-millisecond and a healthy LAN
-/// share answers in a few round trips, so this never bites in
-/// normal use; it exists for the stored entry whose network
-/// share is dead, where a synchronous canonicalise on the
-/// startup path blocks for the filesystem's own timeout — tens
-/// of seconds on SMB, potentially unbounded on a hard-mounted
-/// NFS export. The shared [`crate::paths_same`] deliberately
-/// does NOT gain this timeout: the compile overwrite guards
-/// rely on its unbounded verdict.
+/// How long one scheduler identity/presence batch (startup
+/// `apply_all`, dialog prefill/collision, `register`) waits
+/// without a probe completing before the in-flight spelling is
+/// treated as timed out. Each completed probe renews this
+/// progress budget, so a large store on a slow-but-healthy
+/// share still resolves its tail spellings instead of starving
+/// them behind one batch-wide deadline; only a probe that
+/// stops making progress (the stored entry whose network share
+/// is dead, where a synchronous canonicalise on the startup
+/// path blocks for the filesystem's own timeout — tens of
+/// seconds on SMB, potentially unbounded on a hard-mounted NFS
+/// export) trips it. Local probes are sub-millisecond and a
+/// healthy LAN share answers in a few round trips, so this
+/// never bites in normal use. The shared [`crate::paths_same`]
+/// deliberately does NOT gain this timeout: the compile
+/// overwrite guards rely on its unbounded verdict.
 const SCHED_PROBE_BUDGET: StdDuration = StdDuration::from_millis(500);
+
+/// Hard ceiling on one whole probe batch, however steadily the
+/// probes complete: renewing the progress budget per spelling
+/// must not let a very large store on a very slow share block
+/// startup (or a dialog) without bound. Spellings past the
+/// ceiling stay unknown for this batch — conservatively
+/// not-the-same / unverifiable, exactly like a timeout — but
+/// they are NOT entered in the skip registry: nothing proved
+/// them slow, the batch simply ran out of its total allowance.
+const SCHED_PROBE_TOTAL_CAP: StdDuration = StdDuration::from_secs(10);
 
 /// How long a spelling whose probe timed out is skipped
 /// (treated as unknown without probing) before it is tried
@@ -2406,6 +2420,7 @@ fn sched_file_keys(spellings: &[&str]) -> HashMap<String, Option<SchedFileKey>> 
     sched_file_keys_bounded(
         spellings,
         SCHED_PROBE_BUDGET,
+        SCHED_PROBE_TOTAL_CAP,
         &SCHED_PROBE_TIMED_OUT,
         probe_sched_file,
     )
@@ -2417,21 +2432,33 @@ fn sched_file_keys(spellings: &[&str]) -> HashMap<String, Option<SchedFileKey>> 
 ///
 /// Probing runs on ONE worker thread for the whole batch (never
 /// one thread per spelling) and results stream back as they
-/// land: spellings resolved before the budget expires keep
-/// their key, the spelling still in flight at expiry and any
-/// not yet attempted stay unknown. Only the in-flight spelling
-/// is recorded as timed out — the ones behind it were never
-/// probed and must not be poisoned; the next batch probes them
-/// with the dead one skipped. The worker is detached, never
-/// joined: if the filesystem call eventually returns it
-/// observes the cancellation flag (or the closed channel) and
-/// exits, so a hung share parks at most the one thread per
-/// distinct dead spelling per skip-TTL window instead of
-/// hanging startup. A zero budget (or a failed thread spawn)
-/// keys everything unknown without probing.
+/// land. Two deadlines bound the wait: a progress deadline
+/// (`budget` after the last completed probe, renewed by every
+/// completion, so slow-but-healthy spellings ahead in the
+/// batch cannot starve the tail) and a total ceiling
+/// (`total_cap` from the start, so steady progress on a huge
+/// store still cannot block startup without bound).
+///
+/// If the progress deadline expires, the in-flight spelling is
+/// the one inside the stuck filesystem call: it alone is
+/// recorded as timed out (skip registry), and the spellings
+/// behind it — never attempted, must not be poisoned — stay
+/// unknown until the next batch probes them with the dead one
+/// skipped. If only the total ceiling expires, the in-flight
+/// and unattempted spellings stay unknown for this batch but
+/// nothing is recorded: they were not proven slow. Either way,
+/// spellings already resolved keep their key. The worker is
+/// detached, never joined: if the filesystem call eventually
+/// returns it observes the cancellation flag (or the closed
+/// channel) and exits, so a hung share parks at most the one
+/// thread per distinct dead spelling per skip-TTL window
+/// instead of hanging startup. A zero budget or total cap (or
+/// a failed thread spawn) keys everything unknown without
+/// probing.
 fn sched_file_keys_bounded<F>(
     spellings: &[&str],
     budget: StdDuration,
+    total_cap: StdDuration,
     timed_out: &Mutex<Option<HashMap<String, Instant>>>,
     probe: F,
 ) -> HashMap<String, Option<SchedFileKey>>
@@ -2444,7 +2471,7 @@ where
             keys.entry((*spelling).to_string()).or_insert(None);
         }
     }
-    if budget.is_zero() || keys.is_empty() {
+    if budget.is_zero() || total_cap.is_zero() || keys.is_empty() {
         return keys;
     }
     // Distinct spellings worth probing, in first-seen order.
@@ -2492,13 +2519,22 @@ where
     if spawned.is_err() {
         return keys;
     }
-    let deadline = Instant::now() + budget;
+    let started_at = Instant::now();
+    let total_deadline = started_at + total_cap;
+    // Renewed by every completed probe: the batch only gives
+    // up on a spelling when a full budget passes with NO probe
+    // completing, never merely because earlier healthy probes
+    // consumed a shared batch deadline.
+    let mut progress_deadline = started_at + budget;
     let mut in_flight: Option<usize> = None;
     let mut done = 0usize;
-    let mut budget_expired = false;
+    // True only when the PROGRESS deadline expired (a genuinely
+    // stuck in-flight probe), as opposed to the total ceiling.
+    let mut probe_timed_out = false;
     while done < work.len() {
+        let deadline = progress_deadline.min(total_deadline);
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            budget_expired = true;
+            probe_timed_out = progress_deadline <= total_deadline;
             break;
         };
         match rx.recv_timeout(remaining) {
@@ -2507,9 +2543,10 @@ where
                 in_flight = None;
                 done += 1;
                 keys.insert(work[pos].clone(), Some(key));
+                progress_deadline = Instant::now() + budget;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                budget_expired = true;
+                probe_timed_out = progress_deadline <= total_deadline;
                 break;
             }
             // Worker died (a panicking probe): whatever already
@@ -2517,11 +2554,13 @@ where
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    if budget_expired {
-        // Only the spelling actually inside the filesystem call
-        // is known-slow; record just that one. (Also covers the
-        // Started-arrived-just-as-the-budget-ran-out edge, where
-        // no recv ever times out.)
+    if probe_timed_out {
+        // Only the spelling actually inside the stuck filesystem
+        // call is known-slow; record just that one. (Also covers
+        // the Started-arrived-just-as-the-budget-ran-out edge,
+        // where no recv ever times out.) A total-ceiling expiry
+        // records nothing: the in-flight spelling was making
+        // progress within its budget and must not be poisoned.
         if let Some(pos) = in_flight {
             let mut registry = timed_out.lock().unwrap_or_else(|e| e.into_inner());
             registry
@@ -2593,7 +2632,7 @@ fn same_sched_file_with_keys(
 /// unverifiable pair is conservatively NOT the same file (see
 /// [`same_sched_file_with_keys`]). Batch callers (`apply_all`,
 /// `register`, [`colliding_schedule_entry`]) probe the whole
-/// store once under one budget instead of calling this pairwise;
+/// store once in one bounded batch instead of pairwise;
 /// the dialog prefill's per-entry calls share the skip registry,
 /// so a dead spelling costs the budget at most once per TTL
 /// window. Empty spellings never match.
@@ -6995,6 +7034,7 @@ mod tests {
         let keys = sched_file_keys_bounded(
             &spellings,
             StdDuration::from_millis(250),
+            StdDuration::from_secs(5),
             &timed_out,
             move |p| {
                 if p == "slow" {
@@ -7053,6 +7093,7 @@ mod tests {
         let keys = sched_file_keys_bounded(
             &spellings,
             StdDuration::from_secs(5),
+            StdDuration::from_secs(30),
             &timed_out,
             move |p| {
                 probed_in_worker.lock().unwrap().push(p.to_string());
@@ -7075,6 +7116,104 @@ mod tests {
         assert!(keys["fast-b"].is_some());
     }
 
+    /// A large store on a slow-but-healthy share: every probe
+    /// completes well inside the progress budget, but together
+    /// they far exceed one budget. The tail spellings must
+    /// still resolve (each completion renews the budget) instead
+    /// of starving into unknown behind a batch-wide deadline —
+    /// unknown would mean a temporary double entry/registration
+    /// on every startup even though the share answers fine.
+    #[test]
+    fn sched_probe_slow_but_healthy_tail_still_resolves() {
+        let timed_out: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+        let owned: Vec<String> = (0..12).map(|i| format!("slow-{i}")).collect();
+        let spellings: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let keys = sched_file_keys_bounded(
+            &spellings,
+            StdDuration::from_millis(50),
+            StdDuration::from_secs(5),
+            &timed_out,
+            |p| {
+                std::thread::sleep(StdDuration::from_millis(20));
+                SchedFileKey {
+                    is_file: true,
+                    hard: None,
+                    // The tail spelling aliases the head one.
+                    resolved: PathBuf::from(if p == "slow-11" {
+                        "/resolved/slow-0".to_string()
+                    } else {
+                        format!("/resolved/{p}")
+                    }),
+                }
+            },
+        );
+        assert!(
+            keys.values().all(|k| k.is_some()),
+            "every slow-but-healthy spelling resolves: {keys:?}"
+        );
+        assert!(same_sched_file_with_keys(&keys, "slow-0", "slow-11"));
+        assert_eq!(sched_presence(&keys, "slow-11"), Some(true));
+        assert!(
+            timed_out
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|r| r.is_empty()),
+            "healthy probes are never entered in the skip registry"
+        );
+    }
+
+    /// The total ceiling still bounds a batch whose probes keep
+    /// completing: past the ceiling the tail stays unknown
+    /// (conservatively not-the-same / unverifiable) and the
+    /// caller returns near the ceiling rather than waiting out
+    /// the whole store — but nothing is entered in the skip
+    /// registry, because no spelling was proven slow; the
+    /// in-flight one was progressing inside its budget.
+    #[test]
+    fn sched_probe_total_cap_bounds_batch_without_poisoning() {
+        let timed_out: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+        let owned: Vec<String> = (0..10).map(|i| format!("cap-{i}")).collect();
+        let spellings: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let started = Instant::now();
+        let keys = sched_file_keys_bounded(
+            &spellings,
+            StdDuration::from_millis(500),
+            StdDuration::from_millis(120),
+            &timed_out,
+            |p| {
+                std::thread::sleep(StdDuration::from_millis(30));
+                SchedFileKey {
+                    is_file: true,
+                    hard: None,
+                    resolved: PathBuf::from(if p == "cap-9" {
+                        "/resolved/cap-0".to_string()
+                    } else {
+                        format!("/resolved/{p}")
+                    }),
+                }
+            },
+        );
+        assert!(
+            started.elapsed() < StdDuration::from_millis(240),
+            "batch must stop near the total ceiling, not probe \
+             the whole store: {:?}",
+            started.elapsed()
+        );
+        assert!(keys["cap-0"].is_some(), "head spellings resolve");
+        assert_eq!(keys["cap-9"], None, "tail past the ceiling is unknown");
+        assert!(!same_sched_file_with_keys(&keys, "cap-0", "cap-9"));
+        assert_eq!(sched_presence(&keys, "cap-9"), None);
+        assert!(
+            timed_out
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|r| r.is_empty()),
+            "total-ceiling expiry must not poison any spelling"
+        );
+    }
+
     /// An expired skip entry is probed again (the share may be
     /// back), a proven-missing file keys as present-but-not-a-file
     /// (distinct from unknown), identical spellings probe once,
@@ -7093,6 +7232,7 @@ mod tests {
         let keys = sched_file_keys_bounded(
             &spellings,
             StdDuration::from_secs(5),
+            StdDuration::from_secs(30),
             &timed_out,
             move |p| {
                 probed_in_worker.lock().unwrap().push(p.to_string());
@@ -7111,9 +7251,13 @@ mod tests {
         assert_eq!(sched_presence(&keys, "back"), Some(true));
         assert_eq!(sched_presence(&keys, "missing"), Some(false));
 
-        let keys = sched_file_keys_bounded(&spellings, StdDuration::ZERO, &timed_out, |_| {
-            panic!("zero budget must not probe")
-        });
+        let keys = sched_file_keys_bounded(
+            &spellings,
+            StdDuration::ZERO,
+            StdDuration::ZERO,
+            &timed_out,
+            |_| panic!("zero budget must not probe"),
+        );
         assert!(keys.values().all(|k| k.is_none()));
         assert!(!same_sched_file_with_keys(&keys, "back", "missing"));
         assert!(same_sched_file_with_keys(&keys, "back", "back"));
