@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head 008c3f0: engine block 16/0+1 ignored and
+  join_bounded 1/0, app lib+bins 250/0, ui type_ahead 19/0 plus
+  recorder/launcher bins 1/0 and 7/0 under Xvfb `-j1`): Linux
+  block-input thread joins are bounded after a confirmed release
+  (100ms grace, then detach; the spawn-abandon join after a setup
+  timeout is bounded the same way, so a wedged X setup reply can no
+  longer hang `block_input(true)` past its timeout, and no
+  unconfirmed release is reported as success); recorder/launcher
+  type-ahead is pinned by real-component tests to survive the shell
+  publish with no selection echo killing the buffer (the
+  programmatic selection handles have no production caller); and
+  compile-to-EXE now protects the real app binaries when the
+  compiler/GUI runs through a symlink in another folder (both the
+  link folder and the canonical install folder are protected, and
+  runner-template lookup falls back to the canonical folder).
+  Residuals: a compile output created between the overwrite prompt
+  and the atomic rename is replaced without asking (concurrent
+  compiles to one output are last-wins, file always whole), an exe
+  invoked through a hardlink in another folder still cannot reveal
+  its install folder, and real-desktop block/type-ahead/compile
+  behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-19 (targeted tests green on
   the merged head 55d9450: engine playback_hotkeys 5/0, ui lib full
   suite 824/0 under Xvfb with `-j1`; a default-jobs ui build was
   OOM-killed compiling a widget crate, as AGENTS.md warns): the
