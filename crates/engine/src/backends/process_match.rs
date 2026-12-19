@@ -444,6 +444,48 @@ mod tests {
     }
 
     #[test]
+    fn step_limit_pattern_with_zero_candidates_does_not_warn() {
+        // Pinned verdict: a step-limit abort is a property of
+        // (pattern, candidate), not of the pattern alone, so
+        // with zero candidates there is nothing to warn about
+        // — the false branch is the correct answer (no process
+        // could match), exactly as a scan over an empty process
+        // list never evaluates the regex at all. Probing a
+        // synthetic candidate instead would be wrong both
+        // ways: an empty/short probe evaluates these patterns
+        // instantly (no warning), while a long synthetic probe
+        // that does blow the budget would claim "treating as
+        // no match" for a run where every real candidate was
+        // judged correctly — and would still miss patterns
+        // catastrophic only on other alphabets/shapes. The
+        // warning therefore fires only when a real candidate
+        // actually exhausts the budget (pinned above).
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let sink = |key: &str, msg: String| {
+            warnings.borrow_mut().push((key.to_string(), msg));
+        };
+        for pat in [r"^(a+)+\1$", r"(?n)^(a+)+$"] {
+            assert!(!process_name_matches_warned(&[], pat, true, Some(&sink)));
+            assert_eq!(
+                process_name_matches_checked_warned(&[], pat, true, Some(&sink)),
+                Some(false)
+            );
+            // Benign real candidates (including an empty name)
+            // also evaluate without warning: the same pattern
+            // is only catastrophic on a long run of `a`s.
+            for name in ["", "chrome"] {
+                let names = vec![name.to_string()];
+                assert!(!process_name_matches_warned(&names, pat, true, Some(&sink)));
+            }
+        }
+        assert!(
+            warnings.borrow().is_empty(),
+            "warnings: {:?}",
+            warnings.borrow()
+        );
+    }
+
+    #[test]
     fn dotnet_lookaround_and_backref_patterns_evaluate() {
         // DOC-4/AC20: lookahead/backrefs are valid .NET and `fancy-regex`
         // evaluates them now — a non-matching title is false, a matching
