@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head 55d9450: engine playback_hotkeys 5/0, ui lib full
+  suite 824/0 under Xvfb with `-j1`; a default-jobs ui build was
+  OOM-killed compiling a widget crate, as AGENTS.md warns): the
+  pre-existing `playback_hotkeys::nonpositive_vk_leaves_tracking_untouched`
+  failure is closed — zero is the explicit unbind (re-arming drops
+  the live chord, now pinned), and a VK past the byte range is
+  corrupt like a negative one: it no longer drops the tracked
+  abort/pause chord, collides with nothing, and WAIT FOR USER never
+  arms it as a resume/abort chord; a Replace recording adopt now
+  starts a fresh undo history like New/Open, so undo/redo can no
+  longer resurrect the replaced macro next to the new recording
+  (Append/empty adopt selection, anchor and dirty behaviour pinned);
+  and the ui lib suite's 6 pre-existing harness failures are fixed
+  — real-component tests (including three that init the Slint
+  platform indirectly via the panic-report exception dialog) run on
+  one shared UI thread, so the full suite is green instead of
+  passing only test-by-test. Residuals: future component-creating
+  tests must opt into the harness (documented, not enforced), the
+  VM needs libxkbcommon-x11 installed for the ui suite (apt packages
+  are ephemeral across VM restarts), Linux block-release join after
+  a confirmed reply is theoretically unbounded, and real-desktop
+  hotkey/record/dialog behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-19 (targeted tests green on
   the merged head 3af66a5: engine playback_resume 6/0,
   wait_for_cursor_edge 1/0, unmatchable 2/0, ui reveal 8/0 and
   bins 19+32/0 under Xvfb; slice-level cross-checks for
