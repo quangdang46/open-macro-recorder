@@ -100,15 +100,17 @@ fn dotnet_exe() -> String {
 /// console is closed — without it the user's script kept running
 /// as an orphan and the temp project leaked. One slot is enough:
 /// playback runs one `RUN CSHARP` at a time.
-static ACTIVE_CHILD: std::sync::Mutex<Option<(u32, Option<PathBuf>)>> = std::sync::Mutex::new(None);
+static ACTIVE_CHILD: std::sync::Mutex<Option<(u32, Option<PathBuf>, bool)>> =
+    std::sync::Mutex::new(None);
 
-fn register_active_child(pid: u32, temp_dir: Option<PathBuf>) {
-    *ACTIVE_CHILD.lock().unwrap_or_else(|e| e.into_inner()) = Some((pid, temp_dir));
+fn register_active_child(pid: u32, temp_dir: Option<PathBuf>, own_process_group: bool) {
+    *ACTIVE_CHILD.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((pid, temp_dir, own_process_group));
 }
 
 fn clear_active_child(pid: u32) {
     let mut slot = ACTIVE_CHILD.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.as_ref().map(|(p, _)| *p) == Some(pid) {
+    if slot.as_ref().map(|(p, _, _)| *p) == Some(pid) {
         *slot = None;
     }
 }
@@ -122,10 +124,10 @@ pub(crate) fn interrupt_cleanup() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
-    let Some((pid, temp_dir)) = active else {
+    let Some((pid, temp_dir, own_process_group)) = active else {
         return;
     };
-    kill_tree(pid);
+    kill_tree(pid, own_process_group);
     if let Some(dir) = temp_dir {
         // The just-killed child may still hold files open for a
         // moment (Windows DLL locks); retry briefly, then give up —
@@ -167,22 +169,54 @@ fn kill_pid(_pid: u32) {}
 /// direct `dotnet` child orphaned whatever the script itself had
 /// started (`Process.Start`, a shell helper, MSBuild workers): the
 /// macro was told to stop, but the grandchild kept running with no
-/// owner. Descendants are collected BEFORE any kill — killing an
-/// intermediate first reparents its children to init and the ppid
-/// chain that identifies them is lost — then killed deepest-first,
-/// the root last. A descendant that forks in the scan-to-kill window
-/// can still escape; that race is inherent to ppid enumeration
-/// (the alternative, a dedicated process group, would take the
-/// script out of the terminal foreground group and break
-/// `Console.ReadLine` under `--play` with SIGTTIN).
-fn kill_tree(pid: u32) {
+/// owner. Two nets, because each alone has a hole:
+///
+/// - Process group (`own_process_group`, Unix): the child was
+///   spawned as leader of its own group, so `kill(-pid)` reaches
+///   every member — including a grandchild that double-forked and
+///   was reparented to init, whose ppid chain no longer leads back
+///   to `pid` at all (a daemonised helper holding the stdout pipe
+///   or the temp project open survived stop/timeout that way). It
+///   also reaches anything forked in the scan-to-kill window below.
+///   Only a descendant that calls `setsid` itself escapes it.
+/// - ppid enumeration: descendants are collected BEFORE any kill —
+///   killing an intermediate first reparents its children to init
+///   and the ppid chain that identifies them is lost — then killed
+///   deepest-first, the root last. This is the only net on Windows
+///   (where the kill-on-close job is the backstop) and for the
+///   run phase on a terminal: there the script must stay in the
+///   terminal foreground group or `Console.ReadLine` under
+///   `--play` dies with SIGTTIN, so it shares our group and a
+///   group kill would hit the recorder itself. Probe/build have
+///   no stdin and always get their own group; the run phase gets
+///   one whenever stdin is not a terminal (GUI, headless).
+fn kill_tree(pid: u32, own_process_group: bool) {
     let mut descendants = descendant_pids(pid);
+    if own_process_group {
+        kill_process_group(pid);
+    }
     descendants.reverse();
     for descendant in descendants {
         kill_pid(descendant);
     }
     kill_pid(pid);
 }
+
+/// SIGKILL the process group led by `pid`. The `getpgrp` guard is
+/// load-bearing: if `pid` ever numerically equals our own group id
+/// (pid reuse), `kill(-pid)` would kill the recorder's group.
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    // SAFETY: kill(2)/getpgrp on a group we created for our child.
+    unsafe {
+        if pid as libc::pid_t != libc::getpgrp() {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
 
 /// All descendants of `root` (excluding `root` itself), breadth-first
 /// so [`kill_tree`] can reverse it into deepest-first order. Pure
@@ -410,12 +444,29 @@ fn assign_to_kill_on_close_job(_child: &Child) {}
 /// arm the die-with-parent backstop, and register the child (with
 /// its temp dir, when it has one) for interrupt cleanup. The
 /// caller must `clear_active_child` once the child is waited on.
-fn spawn_dotnet(cmd: &mut Command, temp_dir: Option<PathBuf>) -> std::io::Result<Child> {
+///
+/// `own_process_group` puts the child in a fresh process group
+/// (Unix `setpgid` in the child before exec) so [`kill_tree`] can
+/// reach daemonised/reparented grandchildren; see there for when
+/// it must stay off (run phase on a terminal). No-op off Unix,
+/// where the job object / ppid enumeration cover the tree.
+fn spawn_dotnet(
+    cmd: &mut Command,
+    temp_dir: Option<PathBuf>,
+    own_process_group: bool,
+) -> std::io::Result<Child> {
     crate::interrupt::install();
     die_with_parent(cmd);
+    #[cfg(unix)]
+    if own_process_group {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = own_process_group;
     let child = cmd.spawn()?;
     assign_to_kill_on_close_job(&child);
-    register_active_child(child.id(), temp_dir);
+    register_active_child(child.id(), temp_dir, own_process_group);
     Ok(child)
 }
 
@@ -641,6 +692,7 @@ fn wait_child(
     child: &mut Child,
     is_stopped: &dyn Fn() -> bool,
     timeout: Option<Duration>,
+    own_process_group: bool,
 ) -> WaitOutcome {
     let start = Instant::now();
     loop {
@@ -650,13 +702,13 @@ fn wait_child(
             Err(_) => return WaitOutcome::TimedOut,
         }
         if is_stopped() {
-            kill_tree(child.id());
+            kill_tree(child.id(), own_process_group);
             let _ = child.wait();
             return WaitOutcome::Stopped;
         }
         if let Some(t) = timeout {
             if start.elapsed() >= t {
-                kill_tree(child.id());
+                kill_tree(child.id(), own_process_group);
                 let _ = child.wait();
                 return WaitOutcome::TimedOut;
             }
@@ -740,7 +792,7 @@ fn probe_dotnet_list(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut probe_child = match spawn_dotnet(&mut probe, None) {
+    let mut probe_child = match spawn_dotnet(&mut probe, None, true) {
         Ok(child) => child,
         Err(_) => return Err(RunCSharpOutcome::DotnetMissing),
     };
@@ -749,7 +801,7 @@ fn probe_dotnet_list(
         .stdout
         .take()
         .map(|stdout| spawn_capped_drain(stdout, 1024 * 1024));
-    let probe_outcome = wait_child(&mut probe_child, is_stopped, Some(PROBE_TIMEOUT));
+    let probe_outcome = wait_child(&mut probe_child, is_stopped, Some(PROBE_TIMEOUT), true);
     clear_active_child(probe_pid);
     match probe_outcome {
         WaitOutcome::Stopped => Err(RunCSharpOutcome::Stopped),
@@ -974,7 +1026,7 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = match spawn_dotnet(&mut build, Some(dir.clone())) {
+    let mut child = match spawn_dotnet(&mut build, Some(dir.clone()), true) {
         Ok(c) => c,
         Err(_) => return RunCSharpOutcome::DotnetMissing,
     };
@@ -988,7 +1040,7 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
         .stderr
         .take()
         .map(|s| spawn_capped_drain(s, BUILD_OUTPUT_CAP));
-    let build_outcome = wait_child(&mut child, is_stopped, Some(BUILD_TIMEOUT));
+    let build_outcome = wait_child(&mut child, is_stopped, Some(BUILD_TIMEOUT), true);
     clear_active_child(build_pid);
     match build_outcome {
         WaitOutcome::Stopped => return RunCSharpOutcome::Stopped,
@@ -1041,14 +1093,22 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
     // `Console.WriteLine` output is not silently lost in the GUI,
     // which has no console. Stdin stays inherited.
     run.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = match spawn_dotnet(&mut run, Some(dir.clone())) {
+    // Own process group (so stop reaches daemonised grandchildren)
+    // unless stdin is a terminal: then the script must stay in the
+    // foreground group for `Console.ReadLine`, and stop relies on
+    // ppid enumeration alone (see `kill_tree`).
+    let run_own_group = {
+        use std::io::IsTerminal as _;
+        !std::io::stdin().is_terminal()
+    };
+    let mut child = match spawn_dotnet(&mut run, Some(dir.clone()), run_own_group) {
         Ok(c) => c,
         Err(_) => return RunCSharpOutcome::DotnetMissing,
     };
     let run_pid = child.id();
     let stdout_rx = child.stdout.take().map(|s| spawn_tee_drain(s, Tee::Stdout));
     let stderr_rx = child.stderr.take().map(|s| spawn_tee_drain(s, Tee::Stderr));
-    let run_outcome = wait_child(&mut child, is_stopped, None);
+    let run_outcome = wait_child(&mut child, is_stopped, None, run_own_group);
     clear_active_child(run_pid);
     // Bounded like the probe drain: a grandchild holding a pipe
     // open must not wedge playback after the script ended (the
@@ -1353,6 +1413,11 @@ mod tests {
     /// - `stdout-crash`: running a DLL prints to stdout, exits 3.
     /// - `grandchild`: running a DLL backgrounds `sleep 30`, records
     ///   its pid in `$STUB_MARKER`, and waits (stop tree-kill test).
+    /// - `grandchild-daemon` / `build-grandchild-daemon` /
+    ///   `probe-grandchild-daemon`: that phase double-forks a
+    ///   `sleep 30` (pid in `$STUB_MARKER`) so it is reparented to
+    ///   init and the ppid chain is broken, then sleeps in the
+    ///   foreground (stop must kill it via the process group).
     /// - `drain-grandchild` / `drain-grandchild-crash`: running a DLL
     ///   backgrounds `sleep 30` (pid in `$STUB_MARKER`, holding both
     ///   pipes) and exits 0 / 134 at once (post-exit drain tests).
@@ -1404,6 +1469,10 @@ case "$1" in
         sleep 30 &
         echo $! >> "$STUB_MARKER"
         ;;
+      probe-grandchild-daemon)
+        ( sleep 30 & echo $! >> "$STUB_MARKER" )
+        sleep 30
+        ;;
     esac
     case "$STUB_MODE" in
       windowsdesktop)
@@ -1452,6 +1521,10 @@ case "$1" in
         IFS= read -r line || line=""
         echo "build-stdin=$line" >> "$STUB_MARKER.build"
         ;;
+      build-grandchild-daemon)
+        ( sleep 30 & echo $! >> "$STUB_MARKER" )
+        sleep 30
+        ;;
     esac
     mkdir -p "bin/Release/$tfm"
     touch "bin/Release/$tfm/run.dll"
@@ -1463,6 +1536,10 @@ case "$1" in
         sleep 30 &
         echo $! >> "$STUB_MARKER"
         wait
+        ;;
+      grandchild-daemon)
+        ( sleep 30 & echo $! >> "$STUB_MARKER" )
+        sleep 30
         ;;
       drain-grandchild)
         sleep 30 &
@@ -1558,7 +1635,7 @@ esac
             std::fs::write(dir.join("Program.cs"), "x").unwrap();
             let mut child = Command::new("sleep").arg("30").spawn().unwrap();
             let pid = child.id();
-            register_active_child(pid, Some(dir.clone()));
+            register_active_child(pid, Some(dir.clone()), false);
             interrupt_cleanup();
             let status = child.wait().unwrap();
             assert!(!status.success(), "child was not killed: {status}");
@@ -1761,6 +1838,157 @@ esac
                 unsafe { libc::kill(grandchild, libc::SIGKILL) };
             }
             assert!(!alive, "grandchild {grandchild} survived playback stop");
+        }
+
+        /// The grandchild pid recorded first in the marker must be
+        /// dead within a deadline (SIGKILL delivery and init's
+        /// reaping of a reparented grandchild are not instant).
+        /// Kills it before asserting so a failure leaks no orphan.
+        fn assert_recorded_grandchild_dead(stub: &StubDotnet, phase: &str) {
+            let grandchild: i32 = stub
+                .marker_contents()
+                .lines()
+                .next()
+                .and_then(|l| l.trim().parse().ok())
+                .expect("grandchild pid recorded");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut alive = true;
+            while Instant::now() < deadline {
+                // SAFETY: kill(pid, 0) is a pure existence probe.
+                alive = unsafe { libc::kill(grandchild, 0) } == 0;
+                if !alive {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if alive {
+                // SAFETY: pid recorded by our own stub child.
+                unsafe { libc::kill(grandchild, libc::SIGKILL) };
+            }
+            assert!(
+                !alive,
+                "daemonised {phase} grandchild {grandchild} survived playback stop"
+            );
+        }
+
+        #[test]
+        fn stub_dotnet_stop_kills_daemonised_grandchildren() {
+            // A grandchild that double-forks is reparented to init:
+            // the ppid chain back to the `dotnet` child is gone, so
+            // enumeration alone left it running after stop (holding
+            // the stdout pipe / temp project). Probe and build have
+            // no stdin and the run phase here has none either, so
+            // each phase runs in its own process group and stop
+            // group-kills it. One test, three phases, because the
+            // stub env is process-global and serialised anyway.
+            for (mode, phase) in [
+                ("probe-grandchild-daemon", "probe"),
+                ("build-grandchild-daemon", "build"),
+                ("grandchild-daemon", "run"),
+            ] {
+                // Run phase: stdin must not be a terminal or the
+                // script deliberately stays in our foreground group
+                // (Console.ReadLine) and this net is off. Point fd 0
+                // at /dev/null for the whole run, restored on drop;
+                // the stub tests are serialised by ENV_LOCK.
+                struct StdinDevNull {
+                    saved: i32,
+                }
+                impl Drop for StdinDevNull {
+                    fn drop(&mut self) {
+                        if self.saved >= 0 {
+                            // SAFETY: restoring the fd saved in the test.
+                            unsafe {
+                                libc::dup2(self.saved, 0);
+                                libc::close(self.saved);
+                            }
+                        }
+                    }
+                }
+                let _stdin = if phase == "run" {
+                    // SAFETY: dup/open/dup2 on fds owned by the test.
+                    unsafe {
+                        let saved = libc::dup(0);
+                        if saved >= 0 {
+                            let fd = libc::open(
+                                b"/dev/null\0".as_ptr() as *const libc::c_char,
+                                libc::O_RDONLY,
+                            );
+                            assert!(fd >= 0, "open /dev/null failed");
+                            assert_eq!(libc::dup2(fd, 0), 0);
+                            libc::close(fd);
+                        }
+                        Some(StdinDevNull { saved })
+                    }
+                } else {
+                    None
+                };
+                let (stub, out, _elapsed) =
+                    run_csharp_stopping_after(mode, Duration::from_millis(700));
+                assert_eq!(out, RunCSharpOutcome::Stopped, "{phase} phase");
+                assert_recorded_grandchild_dead(&stub, phase);
+            }
+        }
+
+        #[test]
+        fn wait_child_timeout_kills_daemonised_grandchild() {
+            // The timeout arm (probe 30 s / build 5 min in
+            // production — too long to drive through `run_csharp`)
+            // must tree-kill exactly like stop, daemonised
+            // grandchild included.
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = fresh_temp_dir().expect("temp dir");
+            let marker = dir.join("grandchild-pid");
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg("( sleep 30 & echo $! > \"$1\" ); sleep 30")
+                .arg("sh")
+                .arg(&marker)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let mut child = spawn_dotnet(&mut cmd, None, true).expect("spawn sh");
+            let pid = child.id();
+            // Wait until the grandchild exists and is recorded, so
+            // the timeout cannot fire before it forks.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let grandchild: i32 = loop {
+                if let Some(pid) = std::fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                {
+                    break pid;
+                }
+                assert!(Instant::now() < deadline, "grandchild never recorded");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let outcome = wait_child(
+                &mut child,
+                &|| false,
+                Some(Duration::from_millis(300)),
+                true,
+            );
+            clear_active_child(pid);
+            assert!(matches!(outcome, WaitOutcome::TimedOut));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut alive = true;
+            while Instant::now() < deadline {
+                // SAFETY: kill(pid, 0) is a pure existence probe.
+                alive = unsafe { libc::kill(grandchild, 0) } == 0;
+                if !alive {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if alive {
+                // SAFETY: pid recorded by our own stub child.
+                unsafe { libc::kill(grandchild, libc::SIGKILL) };
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                !alive,
+                "daemonised grandchild {grandchild} survived timeout"
+            );
         }
 
         /// Run the stub with stop landing `delay` after start;
