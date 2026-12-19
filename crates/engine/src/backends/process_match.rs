@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 use crate::command::{fold_case_simple, like};
-use crate::dotnet_regex::{compile_user_regex, fancy_is_match, UserRegex};
+use crate::dotnet_regex::{compile_user_regex, fancy_is_match_warned, RegexWarningSink, UserRegex};
 use crate::primitives::{culture_ends_with, utf16_units_prefix_len};
 
 /// `FindProcessByName`'s `ToLower().EndsWith(".exe")` + `Substring` — ONE
@@ -85,12 +85,13 @@ fn log_unsupported_process_pattern(pattern: &str, what: &str) {
     }
 }
 
-/// Where an unevaluatable-pattern warning goes: the stderr log
-/// (headless / edit-dialog Test) or a caller-supplied sink that
-/// queues it for the GUI (playback). The sink receives the
-/// stripped pattern and the unsupported-syntax description; it
-/// owns deduplication, like `queue_backend_warning`.
-type UnsupportedPatternWarning<'a> = Option<&'a dyn Fn(&str, &str)>;
+/// Where a pattern warning goes: the stderr log (headless /
+/// edit-dialog Test) or a caller-supplied sink that queues it for
+/// the GUI (playback), receiving the dedup key and message. The
+/// sink owns deduplication, like `queue_backend_warning`. Covers
+/// both the unevaluatable-pattern warning and the step-limit
+/// abort warning from the backtracking engines.
+type UnsupportedPatternWarning<'a> = RegexWarningSink<'a>;
 
 fn warn_unsupported_process_pattern(
     warn: UnsupportedPatternWarning<'_>,
@@ -98,7 +99,10 @@ fn warn_unsupported_process_pattern(
     what: &str,
 ) {
     match warn {
-        Some(sink) => sink(pattern, what),
+        Some(sink) => sink(
+            &unsupported_process_pattern_key(pattern),
+            unsupported_process_pattern_warning(pattern, what),
+        ),
         None => log_unsupported_process_pattern(pattern, what),
     }
 }
@@ -158,8 +162,10 @@ pub(crate) fn process_name_matches_warned(
         // log line; only patterns invalid in .NET too keep the panic.
         match compile_user_regex(stripped.as_ref(), false) {
             UserRegex::Ready(re) => names.iter().any(|n| re.is_match(n)),
-            UserRegex::Fancy(re) => names.iter().any(|n| fancy_is_match(&re, n)),
-            UserRegex::Balancing(re) => names.iter().any(|n| re.is_match(n)),
+            UserRegex::Fancy(re) => names
+                .iter()
+                .any(|n| fancy_is_match_warned(&re, n, stripped.as_ref(), warn)),
+            UserRegex::Balancing(re) => names.iter().any(|n| re.is_match_warned(n, warn)),
             UserRegex::UnsupportedDotNet(what) => {
                 warn_unsupported_process_pattern(warn, stripped.as_ref(), what);
                 false
@@ -210,8 +216,12 @@ pub(crate) fn process_name_matches_checked_warned(
         // Invalid-in-both patterns stay `None` (the specified ctor throw).
         return match compile_user_regex(stripped.as_ref(), false) {
             UserRegex::Ready(re) => Some(names.iter().any(|n| re.is_match(n))),
-            UserRegex::Fancy(re) => Some(names.iter().any(|n| fancy_is_match(&re, n))),
-            UserRegex::Balancing(re) => Some(names.iter().any(|n| re.is_match(n))),
+            UserRegex::Fancy(re) => Some(
+                names
+                    .iter()
+                    .any(|n| fancy_is_match_warned(&re, n, stripped.as_ref(), warn)),
+            ),
+            UserRegex::Balancing(re) => Some(names.iter().any(|n| re.is_match_warned(n, warn))),
             UserRegex::UnsupportedDotNet(what) => {
                 warn_unsupported_process_pattern(warn, stripped.as_ref(), what);
                 Some(false)
@@ -349,10 +359,8 @@ mod tests {
         // so a pattern literally equal to a process name matches
         // and warns nothing, and a valid pattern never warns.
         let warnings = std::cell::RefCell::new(Vec::new());
-        let sink = |pattern: &str, what: &str| {
-            warnings
-                .borrow_mut()
-                .push((pattern.to_string(), what.to_string()));
+        let sink = |key: &str, msg: String| {
+            warnings.borrow_mut().push((key.to_string(), msg));
         };
         assert!(!process_name_matches_warned(
             &names(),
@@ -368,14 +376,16 @@ mod tests {
         // host queue dedupes by it); branch results are unchanged.
         let seen = warnings.borrow();
         assert_eq!(seen.len(), 2, "warnings: {seen:?}");
-        assert!(seen.iter().all(|(p, _)| p == "(?(a|b)c|d)chrome"));
-        assert!(seen.iter().all(|(_, w)| !w.is_empty()));
+        assert!(seen
+            .iter()
+            .all(|(k, _)| k == "unmatchable-process-regex:(?(a|b)c|d)chrome"));
         // The shared warning names the pattern, not a command, so
         // IF PROCESS EXISTS and WAIT FOR PROCESS dedupe to one
         // GUI warning for the same pattern.
-        let msg = unsupported_process_pattern_warning(&seen[0].0, &seen[0].1);
+        let msg = &seen[0].1;
         assert!(msg.contains("(?(a|b)c|d)chrome"), "{msg}");
         assert!(!msg.contains("IF PROCESS EXISTS"), "{msg}");
+        assert!(seen.iter().all(|(_, m)| m == msg));
         drop(seen);
         warnings.borrow_mut().clear();
         let literal = vec!["(?(a|b)c|d)chrome".to_string()];
@@ -392,6 +402,45 @@ mod tests {
             Some(&sink)
         ));
         assert!(warnings.borrow().is_empty());
+    }
+
+    #[test]
+    fn step_limit_abort_warns_through_sink() {
+        // IF/WAIT FOR PROCESS with a catastrophic pattern: the
+        // backtracking engines give up and report no match. That
+        // used to log to stderr per process name per poll and
+        // never reach the GUI; playback now queues the warn-once
+        // warning through the same sink as the unsupported case,
+        // branch results unchanged.
+        let names = vec![format!("{}b", "a".repeat(24))];
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let sink = |key: &str, msg: String| {
+            warnings.borrow_mut().push((key.to_string(), msg));
+        };
+        let fancy_pat = r"^(a+)+\1$";
+        assert!(!process_name_matches_warned(
+            &names,
+            fancy_pat,
+            true,
+            Some(&sink)
+        ));
+        assert_eq!(
+            process_name_matches_checked_warned(&names, fancy_pat, true, Some(&sink)),
+            Some(false)
+        );
+        let balancing_pat = r"(?n)^(a+)+$";
+        assert!(!process_name_matches_warned(
+            &names,
+            balancing_pat,
+            true,
+            Some(&sink)
+        ));
+        let seen = warnings.borrow();
+        assert_eq!(seen.len(), 3, "warnings: {seen:?}");
+        assert_eq!(seen[0].0, format!("regex-match-aborted:{fancy_pat}"));
+        assert_eq!(seen[0], seen[1], "identical key+message dedupes");
+        assert_eq!(seen[2].0, format!("regex-match-aborted:{balancing_pat}"));
+        assert!(seen.iter().all(|(_, m)| m.contains("treating as no match")));
     }
 
     #[test]

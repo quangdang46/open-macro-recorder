@@ -67,8 +67,12 @@ pub fn set_record_strip_hwnd(hwnd: isize) {
 }
 
 /// Callback context threaded through `EnumDesktopWindows` via LPARAM.
-struct EnumCtx {
+struct EnumCtx<'a> {
     matcher: Option<TitleMatcher>,
+    /// Step-limit warning sink for the matcher (GUI queue on
+    /// playback); the callback evaluates the pattern per titled
+    /// window, so the sink's dedup keeps it to one warning.
+    warn: crate::dotnet_regex::RegexWarningSink<'a>,
     /// Collect mode: every visible non-empty title.
     titles: Vec<String>,
     /// `WinApi._foundHwd` — the LAST matching window wins:
@@ -140,7 +144,7 @@ unsafe fn enum_windows_proc_inner(hwnd: HWND, lparam: LPARAM) -> BOOL {
                 ctx.invalid_regex_hit = true;
                 return BOOL(0);
             }
-            if m.is_match(&title) {
+            if m.is_match_warned(&title, ctx.warn) {
                 // EnumRegexWindowsProc returns true unconditionally and
                 // overwrites _foundHwd on every match — the last match
                 // in EnumDesktopWindows order is the result.
@@ -178,7 +182,7 @@ fn find_window_handle(class: &str, name: Option<&str>) -> HWND {
 /// - `GetDesktopWindowsTitles` THROWS
 ///   `Exception("EnumDesktopWindows failed with code N.")` — the
 ///   titles/`WindowExists` callers go through [`enum_windows_or_panic`].
-fn enum_windows(ctx: &mut EnumCtx) -> Result<(), u32> {
+fn enum_windows(ctx: &mut EnumCtx<'_>) -> Result<(), u32> {
     let ptr = ctx as *mut EnumCtx;
     // SAFETY: ctx outlives the call; the callback only touches it.
     // `hDesktop = 0` (NULL) = the desktop the calling thread is attached
@@ -196,7 +200,7 @@ fn enum_windows(ctx: &mut EnumCtx) -> Result<(), u32> {
 /// returns (the callback already ran) so it reaches the playback
 /// engine's `catch_unwind`, same pattern as the invalid-regex panic in
 /// `find_window_by_title`.
-fn enum_windows_or_panic(ctx: &mut EnumCtx) {
+fn enum_windows_or_panic(ctx: &mut EnumCtx<'_>) {
     if let Err(code) = enum_windows(ctx) {
         panic!("EnumDesktopWindows failed with code {code}.");
     }
@@ -207,6 +211,7 @@ fn enum_windows_or_panic(ctx: &mut EnumCtx) {
 pub fn window_titles() -> Vec<String> {
     let mut ctx = EnumCtx {
         matcher: None,
+        warn: None,
         titles: Vec::new(),
         found: HWND::default(),
         invalid_regex_hit: false,
@@ -287,13 +292,18 @@ pub fn is_foreground_window_special() -> bool {
 /// matches against `GetDesktopWindowsTitles` with `Trim()`-equality +
 /// `Like`, and an invalid regex pattern returns `false` outright instead
 /// of degrading to wildcard matching.
-pub fn window_exists(title: &str, treat_as_regex: bool) -> bool {
+pub fn window_exists(
+    title: &str,
+    treat_as_regex: bool,
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+) -> bool {
     // `WindowExists` calls `GetDesktopWindowsTitles()` FIRST — an
     // enum failure throws before the regex is ever compiled — and only
     // then builds the pattern inside try/catch -> false. Keep that
     // order so an enum failure still panics on an invalid pattern.
     let mut ctx = EnumCtx {
         matcher: None,
+        warn: None,
         titles: Vec::new(),
         found: HWND::default(),
         invalid_regex_hit: false,
@@ -307,15 +317,20 @@ pub fn window_exists(title: &str, treat_as_regex: bool) -> bool {
     } else {
         None
     };
-    ctx.titles
-        .iter()
-        .any(|item| crate::command::window_exists_item_match(item, title, regex.as_ref()))
+    ctx.titles.iter().any(|item| {
+        crate::command::window_exists_item_match_warned(item, title, regex.as_ref(), warn)
+    })
 }
 
 /// `FindWindowByTitle` — `None` when nothing matches.
-pub fn find_window_by_title(title: &str, treat_as_regex: bool) -> Option<HWND> {
+pub fn find_window_by_title(
+    title: &str,
+    treat_as_regex: bool,
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+) -> Option<HWND> {
     let mut ctx = EnumCtx {
         matcher: Some(build_matcher(title, treat_as_regex)),
+        warn,
         titles: Vec::new(),
         found: HWND::default(),
         invalid_regex_hit: false,
@@ -349,8 +364,12 @@ pub fn find_window_by_title(title: &str, treat_as_regex: bool) -> Option<HWND> {
 /// playback silently continuing against a window that never
 /// closed. A not-found title is `None` — a silent no-op on every
 /// backend.
-pub fn close_window_by_title(title: &str, treat_as_regex: bool) -> Option<String> {
-    let hwnd = find_window_by_title(title, treat_as_regex)?;
+pub fn close_window_by_title(
+    title: &str,
+    treat_as_regex: bool,
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+) -> Option<String> {
+    let hwnd = find_window_by_title(title, treat_as_regex, warn)?;
     // SAFETY: posting to a valid top-level window handle.
     match unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) } {
         Ok(()) => None,
@@ -367,8 +386,12 @@ pub fn close_window_by_title(title: &str, treat_as_regex: bool) -> Option<String
 /// foreground window (foreground lock, elevated target), so the
 /// following keystrokes are not silently typed into the wrong
 /// window. A not-found title is `None`, like CLOSE.
-pub fn switch_to_window_by_title(title: &str, treat_as_regex: bool) -> Option<String> {
-    let hwnd = find_window_by_title(title, treat_as_regex)?;
+pub fn switch_to_window_by_title(
+    title: &str,
+    treat_as_regex: bool,
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+) -> Option<String> {
+    let hwnd = find_window_by_title(title, treat_as_regex, warn)?;
     if switch_to_window(hwnd) {
         None
     } else {
@@ -457,13 +480,14 @@ pub fn set_window_rect_by_title(
     treat_as_regex: bool,
     state: i32,
     rect: Option<Rect>,
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
 ) -> Option<String> {
     // Pass 1 (`SetWindowStateWindowByCaption`): a `None` here only skips
     // the `ShowWindow` — C# still falls through to `ResizeWindowByCaption`,
     // whose own `GetHWndByCaption` is pass 2 below (w8-window-ops F1: it
     // runs unconditionally, so a window appearing in the µs-gap between
     // the two enums still gets `SetWindowPos` with no state change).
-    if let Some(hwnd) = find_window_by_title(title, treat_as_regex) {
+    if let Some(hwnd) = find_window_by_title(title, treat_as_regex, warn) {
         // SAFETY: valid window handle.
         unsafe {
             // State codes 2=Maximized / 1=Minimized / else Normal — the
@@ -476,7 +500,7 @@ pub fn set_window_rect_by_title(
     }
     if let Some(r) = rect {
         // Second `EnumDesktopWindows` pass — see the doc comment.
-        let hwnd = find_window_by_title(title, treat_as_regex)?;
+        let hwnd = find_window_by_title(title, treat_as_regex, warn)?;
         // SAFETY: valid window handle.
         if let Err(e) = unsafe {
             SetWindowPos(
@@ -510,7 +534,7 @@ pub fn set_window_rect_by_title(
 /// `GetWndPosition` is `GetWindowRect` as (left, top, right, bottom)
 /// edges. `None` when no window matches or the rect query fails.
 pub fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
-    let hwnd = find_window_by_title(caption, false)?;
+    let hwnd = find_window_by_title(caption, false, None)?;
     // SAFETY: `hwnd` is a live top-level window from EnumDesktopWindows; all
     // three queries are plain Win32 reads.
     unsafe {

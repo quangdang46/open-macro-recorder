@@ -440,6 +440,20 @@ pub trait PlatformHost: Send + Sync {
     fn window_exists(&self, _title: &str, _treat_as_regex: bool) -> bool {
         false
     }
+    /// Playback variant of [`window_exists`](Self::window_exists)
+    /// for IF WINDOW EXISTS / WAIT FOR WINDOW: identical matching,
+    /// but a backtracking pattern that exhausts its step budget
+    /// queues the warn-once GUI warning
+    /// ([`queue_backend_warning`](Self::queue_backend_warning))
+    /// instead of the deduplicated stderr line the edit-dialog
+    /// Test path keeps (a queued dialog would stack on the edit
+    /// dialog there, while stderr is invisible to a GUI playback
+    /// user — and WAIT polls, so per-poll logging would spam).
+    /// The default delegates to the plain variant — headless hosts
+    /// keep the stderr line; GUI backends override.
+    fn window_exists_for_playback(&self, title: &str, treat_as_regex: bool) -> bool {
+        self.window_exists(title, treat_as_regex)
+    }
     fn close_window_by_title(&self, _title: &str, _treat_as_regex: bool) {}
     fn switch_to_window_by_title(&self, _title: &str, _treat_as_regex: bool) {}
     /// `state`: 0 normal, 1 minimized, 2 maximized (specified codes). `rect` is

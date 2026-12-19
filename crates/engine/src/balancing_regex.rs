@@ -249,6 +249,8 @@ fn is_word_char(c: char) -> bool {
 
 /// A compiled balancing-group pattern, ready for `is_match`.
 pub struct BalancingRegex {
+    /// The user's original pattern, for the step-limit warning.
+    pattern: String,
     root: Node,
     /// Named group -> .NET group number (unnamed groups come first).
     named_ids: HashMap<String, usize>,
@@ -294,6 +296,7 @@ impl BalancingRegex {
             }
         }
         Ok(BalancingRegex {
+            pattern: pattern.to_string(),
             root: parser.root,
             named_ids,
             slot_count: slots.len() + 1,
@@ -301,8 +304,15 @@ impl BalancingRegex {
         })
     }
 
-    /// Single-shot unanchored search, like .NET `Regex.IsMatch`.
-    pub fn is_match(&self, text: &str) -> bool {
+    /// Single-shot unanchored search, like .NET `Regex.IsMatch`,
+    /// with the step-limit warning routed to `warn` (GUI queue on
+    /// playback, deduplicated stderr on `None`) — see
+    /// [`crate::dotnet_regex::warn_regex_match_aborted`].
+    pub fn is_match_warned(
+        &self,
+        text: &str,
+        warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    ) -> bool {
         let matcher = Matcher {
             named_ids: &self.named_ids,
             slots: &self.slots,
@@ -317,13 +327,20 @@ impl BalancingRegex {
                 return true;
             }
             if matcher.aborted.get() {
-                crate::err_line!(
-                    "openrecorder: balancing-group regex match aborted (step/depth limit); treating as no match (internal notes AC20)"
+                crate::dotnet_regex::warn_regex_match_aborted(
+                    warn,
+                    &self.pattern,
+                    "step/depth limit",
                 );
                 return false;
             }
         }
         false
+    }
+
+    /// [`Self::is_match_warned`] with the stderr-dedup surface.
+    pub fn is_match(&self, text: &str) -> bool {
+        self.is_match_warned(text, None)
     }
 }
 

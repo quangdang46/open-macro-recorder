@@ -997,19 +997,39 @@ pub fn like(text: &str, pattern: &str) -> bool {
 /// with the `regex` crate only, so a valid lookahead pattern silently
 /// reported "window does not exist" here while the same pattern
 /// matched everywhere else.)
-pub enum WindowExistsRegex {
+pub struct WindowExistsRegex {
+    /// The user's original pattern, for the step-limit warning.
+    pattern: String,
+    kind: WindowExistsRegexKind,
+}
+
+enum WindowExistsRegexKind {
     Ready(regex::Regex),
     Fancy(fancy_regex::Regex),
     Balancing(crate::balancing_regex::BalancingRegex),
 }
 
 impl WindowExistsRegex {
-    pub fn is_match(&self, item: &str) -> bool {
-        match self {
-            WindowExistsRegex::Ready(re) => re.is_match(item),
-            WindowExistsRegex::Fancy(re) => crate::dotnet_regex::fancy_is_match(re, item),
-            WindowExistsRegex::Balancing(re) => re.is_match(item),
+    /// Match one title; a backtracking pattern that exhausts its
+    /// step budget warns once per pattern through `warn` (GUI
+    /// queue on playback, deduplicated stderr on `None`) and
+    /// reports no match.
+    pub fn is_match_warned(
+        &self,
+        item: &str,
+        warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    ) -> bool {
+        match &self.kind {
+            WindowExistsRegexKind::Ready(re) => re.is_match(item),
+            WindowExistsRegexKind::Fancy(re) => {
+                crate::dotnet_regex::fancy_is_match_warned(re, item, &self.pattern, warn)
+            }
+            WindowExistsRegexKind::Balancing(re) => re.is_match_warned(item, warn),
         }
+    }
+
+    pub fn is_match(&self, item: &str) -> bool {
+        self.is_match_warned(item, None)
     }
 }
 
@@ -1018,13 +1038,17 @@ impl WindowExistsRegex {
 /// evaluate — the specified `catch { match = false }`, so callers
 /// report "does not exist" instead of erroring.
 pub fn build_window_exists_regex(pattern: &str) -> Option<WindowExistsRegex> {
-    match crate::dotnet_regex::compile_user_regex(pattern, true) {
-        crate::dotnet_regex::UserRegex::Ready(re) => Some(WindowExistsRegex::Ready(re)),
-        crate::dotnet_regex::UserRegex::Fancy(re) => Some(WindowExistsRegex::Fancy(re)),
-        crate::dotnet_regex::UserRegex::Balancing(re) => Some(WindowExistsRegex::Balancing(re)),
+    let kind = match crate::dotnet_regex::compile_user_regex(pattern, true) {
+        crate::dotnet_regex::UserRegex::Ready(re) => WindowExistsRegexKind::Ready(re),
+        crate::dotnet_regex::UserRegex::Fancy(re) => WindowExistsRegexKind::Fancy(re),
+        crate::dotnet_regex::UserRegex::Balancing(re) => WindowExistsRegexKind::Balancing(re),
         crate::dotnet_regex::UserRegex::UnsupportedDotNet(_)
-        | crate::dotnet_regex::UserRegex::Invalid(_) => None,
-    }
+        | crate::dotnet_regex::UserRegex::Invalid(_) => return None,
+    };
+    Some(WindowExistsRegex {
+        pattern: pattern.to_string(),
+        kind,
+    })
 }
 
 /// One-title predicate of `WinApi.WindowExists` (IF WINDOW EXISTS /
@@ -1038,8 +1062,19 @@ pub fn window_exists_item_match(
     title: &str,
     regex: Option<&WindowExistsRegex>,
 ) -> bool {
+    window_exists_item_match_warned(item, title, regex, None)
+}
+
+/// [`window_exists_item_match`] with the step-limit warning routed
+/// to `warn` (GUI queue on playback).
+pub fn window_exists_item_match_warned(
+    item: &str,
+    title: &str,
+    regex: Option<&WindowExistsRegex>,
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+) -> bool {
     match regex {
-        Some(re) => re.is_match(item),
+        Some(re) => re.is_match_warned(item, warn),
         None => item.trim() == title.trim() || like(item, title),
     }
 }
@@ -1058,6 +1093,18 @@ pub fn window_exists_in_titles<'a>(
     title: &str,
     treat_as_regex: bool,
 ) -> bool {
+    window_exists_in_titles_warned(titles, title, treat_as_regex, None)
+}
+
+/// [`window_exists_in_titles`] with the step-limit warning routed
+/// to `warn` (GUI queue on playback — WAIT FOR WINDOW polls this,
+/// so the warning must dedupe there, not log per poll).
+pub fn window_exists_in_titles_warned<'a>(
+    titles: impl IntoIterator<Item = &'a str>,
+    title: &str,
+    treat_as_regex: bool,
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+) -> bool {
     let regex = if treat_as_regex {
         match build_window_exists_regex(title) {
             Some(re) => Some(re),
@@ -1068,7 +1115,7 @@ pub fn window_exists_in_titles<'a>(
     };
     titles
         .into_iter()
-        .any(|item| window_exists_item_match(item, title, regex.as_ref()))
+        .any(|item| window_exists_item_match_warned(item, title, regex.as_ref(), warn))
 }
 
 /// Whether `pattern` matches a prefix of `text` (pattern fully consumed;
@@ -1821,6 +1868,42 @@ mod tests {
     }
 
     #[test]
+    fn window_exists_step_limit_abort_warns_through_sink() {
+        // IF/WAIT FOR WINDOW with a catastrophic pattern: the
+        // backtracking engines give up per title and report no
+        // match. That used to log to stderr per title per poll
+        // and never reach the GUI; the warned variant queues the
+        // warn-once warning (identical key + message, so the host
+        // gate dedupes across polls), result unchanged.
+        let title = format!("{}b", "a".repeat(24));
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let sink = |key: &str, msg: String| {
+            warnings.borrow_mut().push((key.to_string(), msg));
+        };
+        let fancy_pat = r"^(a+)+\1$";
+        for _ in 0..2 {
+            assert!(!window_exists_in_titles_warned(
+                [title.as_str()],
+                fancy_pat,
+                true,
+                Some(&sink)
+            ));
+        }
+        let balancing_pat = r"(?n)^(a+)+$";
+        assert!(!window_exists_in_titles_warned(
+            [title.as_str()],
+            balancing_pat,
+            true,
+            Some(&sink)
+        ));
+        let seen = warnings.borrow();
+        assert_eq!(seen.len(), 3, "warnings: {seen:?}");
+        assert_eq!(seen[0].0, format!("regex-match-aborted:{fancy_pat}"));
+        assert_eq!(seen[0], seen[1], "identical key+message dedupes");
+        assert_eq!(seen[2].0, format!("regex-match-aborted:{balancing_pat}"));
+    }
+
+    #[test]
     fn integer_and_numeric_match_dotnet_try_parse() {
         // int.TryParse: whitespace/sign OK, no group separators, i32 range.
         assert!(is_integer(" 5 "));
@@ -1952,7 +2035,10 @@ mod tests {
         // ...but the symbol check trims with `String.Trim()` (Unicode),
         // so NBSP padding is fine around a symbol, unlike around digits.
         assert!(parse_numeric("\u{A0}NaN\u{A0}").unwrap().is_nan());
-        assert_eq!(parse_numeric("\u{A0}-Infinity\u{A0}"), Some(f64::NEG_INFINITY));
+        assert_eq!(
+            parse_numeric("\u{A0}-Infinity\u{A0}"),
+            Some(f64::NEG_INFINITY)
+        );
         // `TrailingZeros` compat: NULs after the number are allowed,
         // NULs anywhere else (or followed by more text) are not.
         assert_eq!(parse_numeric("1.5\0\0"), Some(1.5));
