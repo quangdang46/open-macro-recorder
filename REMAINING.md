@@ -7,6 +7,38 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head e03ec9d: engine settings_store 93/0, regex
+  step-limit/unsupported/unmatchable 16/0, app applied_marker 1/0,
+  ui launcher_settings 3/0 under Xvfb `-j1`; slice cross-checks for
+  x86_64-pc-windows-gnu and aarch64-apple-darwin pass): a lossy
+  `launcher_settings.json` (wrong-typed `AutoStart`, unknown keys)
+  is now preserved as `.bak` before the first save like the other
+  stores, and a shadowed duplicate JSON key in any guarded store
+  (settings/license/recent/launcher/scheduler sidecar, including
+  sidecar removal) is detected by a raw token scan with
+  escape-decoded key comparison and preserved byte-for-byte
+  instead of vanishing on save; the CLOSE/SWITCH/MOVE and
+  IF PROCESS EXISTS unsupported-regex residuals were already
+  stale (warn-once GUI per pattern), and the one remaining
+  stderr-repeat path — a regex match aborting at the step limit
+  (catastrophic backtracking) logging per candidate/poll with no
+  GUI warning — now warns once per pattern through the GUI queue
+  across window/process matching on every backend, branch
+  semantics unchanged; and Recent Files canonicalisation is
+  bounded (one worker thread, 500ms total budget, 5-minute
+  skip-registry for the spelling that timed out, lexical-key
+  fallback) so a dead network-share entry cannot hang startup or
+  file-open. Residuals: scheduler startup identity checks
+  (`same_scheduled_file` pairwise canonicalize in `apply_all`,
+  plus schedule-dialog prefill/collision) have the same
+  dead-share hang class and need their own bounded slice with a
+  conservative not-same fallback (the shared `paths_same` must not
+  gain a timeout — compile overwrite guards rely on it); launcher
+  relative-path `is_file()` migration probe is a narrower instance;
+  a live but very slow share can lexical-fallback and temporarily
+  double-slot an alias; real SMB/NFS timeout behaviour and
+  real-desktop warning display remain DOC-20.
+- Three more audit slices merged 2026-12-19 (targeted tests green on
   the merged head 2261c80: engine settings_store+playback_hotkey
   94/0, app compile_expectation 3/0, ui compile_pick/save_pick/
   compile_dialog 5/0 under Xvfb `-j1`; slice cross-checks for
