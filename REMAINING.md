@@ -7,6 +7,35 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head b429b44: engine settings_store+csharp_runner
+  159/0, mcr_parse 44/0; slice cross-checks for
+  x86_64-pc-windows-gnu and aarch64-apple-darwin pass): the shared
+  JSON store writer now checks the on-disk bytes itself before
+  overwriting, so a corrupt, wrong-shape, duplicate-key or (for
+  the canonical settings/recent/license stores) lossy original is
+  preserved to a `.bak` slot or the save is refused with the
+  original intact even when this process never ran the preserve
+  step and the unpreserved registry is empty — another process or
+  a direct writer call can no longer overwrite it when all 16
+  slots are blocked (valid stores and opaque payloads still save
+  as before); RUN CSHARP phase children on Linux are marked
+  PR_SET_CHILD_SUBREAPER, so a grandchild that daemonizes and
+  setsids before the first 50ms sweep is adopted by the phase
+  child instead of init and still dies on stop/timeout/interrupt,
+  without marking the recorder (unrelated children keep their
+  exit status, detached helpers still survive normal completion);
+  and U+FEFF stripping now follows each parse entry point's line
+  definition, so a payload U+FEFF after a lone CR survives
+  verbatim in multiline/single-line parsing instead of being
+  eaten as a line-start BOM (whole-text and file paths unchanged).
+  Residuals: lossy detection for sibling stores whose predicate
+  lives in the caller (launcher) and renamed engine stores still
+  relies on the caller's preserve step, a check-to-rename TOCTOU
+  against another process remains, macOS has no subreaper so its
+  daemonize-before-first-sweep window remains, a Linux grandchild
+  whose phase child also exits before any sweep still escapes,
+  and real Windows/macOS/desktop behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head 449e003: engine settings_store+csharp_runner
   153/0, app scheduler 115/0; slice cross-checks for
   x86_64-pc-windows-gnu and aarch64-apple-darwin pass): a JSON
