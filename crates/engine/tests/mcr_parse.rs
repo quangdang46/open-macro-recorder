@@ -1114,6 +1114,94 @@ fn parser_strips_line_start_boms_in_decoded_text() {
     assert_eq!(one.lock().unwrap().to_line(), "TYPE TEXT : \u{FEFF}hi");
 }
 
+/// The line-start strip must follow each entry point's own line
+/// definition. `parse_multiline` splits on `\n` only, so a U+FEFF
+/// after a lone `\r` is mid-segment payload, not a line start;
+/// the single-command entries take one already-split line, so
+/// only a leading U+FEFF is stripped. Eating those payload
+/// U+FEFFs silently altered `COMMENT`/`TYPE TEXT` text.
+#[test]
+fn bom_strip_follows_each_entry_points_line_definition() {
+    let lines_of = |cmds: &[SharedCommand]| -> Vec<String> {
+        cmds.iter().map(|c| c.lock().unwrap().to_line()).collect()
+    };
+    // Multiline: segment starts (text start / after `\n`) strip,
+    // including repeats; a U+FEFF after a lone `\r` inside a
+    // segment is payload and stays verbatim.
+    let cmds = mcr::parse_multiline(
+        "\u{FEFF}COMMENT : a\r\u{FEFF}b\n\u{FEFF}\u{FEFF}ENDIF\nTYPE TEXT : c\r\u{FEFF}d\n",
+    )
+    .unwrap();
+    assert_eq!(
+        lines_of(&cmds),
+        vec![
+            "COMMENT : a\r\u{FEFF}b",
+            "ENDIF",
+            // `TYPE TEXT` serialization drops the lone `\r` (escape
+            // rule) but must keep the payload U+FEFF after it.
+            "TYPE TEXT : c\u{FEFF}d",
+        ]
+    );
+    // Single-command entries: leading U+FEFFs strip, payload
+    // U+FEFF after an embedded `\r`/`\n` stays verbatim.
+    let one = mcr::parse_command_string_auto("\u{FEFF}\u{FEFF}COMMENT : a\r\u{FEFF}b")
+        .unwrap()
+        .unwrap();
+    assert_eq!(one.lock().unwrap().to_line(), "COMMENT : a\r\u{FEFF}b");
+    let one = mcr::parse_command_string_default("\u{FEFF}TYPE TEXT : a\r\u{FEFF}b")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        one.command.lock().unwrap().to_line(),
+        "TYPE TEXT : a\u{FEFF}b"
+    );
+    let one = mcr::parse_command_string_auto("COMMENT : a\n\u{FEFF}b")
+        .unwrap()
+        .unwrap();
+    assert_eq!(one.lock().unwrap().to_line(), "COMMENT : a\n\u{FEFF}b");
+}
+
+/// Line-start U+FEFF before every construct kind (IF/ELSE/ENDIF
+/// block, `COMMENT`, `LABEL`) is stripped consistently in the
+/// whole-text entries, payload U+FEFF in a label name / comment
+/// is kept, and serialization never adds a U+FEFF of its own:
+/// serialize -> re-parse is stable.
+#[test]
+fn bom_before_if_comment_label_and_serialize_round_trip() {
+    let lines_of = |cmds: &[SharedCommand]| -> Vec<String> {
+        cmds.iter().map(|c| c.lock().unwrap().to_line()).collect()
+    };
+    let src = "\u{FEFF}IF FILE EXISTS : x.txt\n\
+               \u{FEFF}COMMENT : \u{FEFF}hi\n\
+               \u{FEFF}ELSE\n\
+               \u{FEFF}LABEL : \u{FEFF}tag\n\
+               \u{FEFF}ENDIF\n\
+               GOTO : \u{FEFF}tag\n";
+    let expected = vec![
+        "IF FILE EXISTS : x.txt",
+        "COMMENT : \u{FEFF}hi",
+        "ELSE",
+        "LABEL : \u{FEFF}tag",
+        "ENDIF",
+        "GOTO : \u{FEFF}tag",
+    ];
+    let cmds = mcr::parse_commands(src).unwrap();
+    assert_eq!(lines_of(&cmds), expected);
+    assert_eq!(
+        mcr::parse_commands_detailed(src).unwrap().len(),
+        expected.len()
+    );
+    assert_eq!(lines_of(&mcr::parse_commands_lossy(src)), expected);
+    // Serialize: no U+FEFF is added at any line start, payload
+    // U+FEFFs survive, and re-parsing the serialized text is
+    // the identity.
+    let serialized = lines_of(&cmds).join("\n") + "\n";
+    assert!(!serialized.starts_with('\u{FEFF}'));
+    assert!(!serialized.contains("\n\u{FEFF}"));
+    let reparsed = mcr::parse_commands(&serialized).unwrap();
+    assert_eq!(lines_of(&reparsed), expected);
+}
+
 /// `GetCodeByKey`: `IndexOf("KeyCode") > -1` → `int.Parse(Substring(7))`
 /// throws on malformed input — the whole file parse aborts.
 #[test]

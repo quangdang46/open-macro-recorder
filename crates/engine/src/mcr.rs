@@ -491,8 +491,10 @@ pub fn parse_line(
     factories: &[Box<dyn CommandParser>],
 ) -> Result<Vec<ParsedCommand>, ParseError> {
     // Already-decoded text handed straight to the parser gets the
-    // same line-start U+FEFF rescue as the byte-decode path.
-    let line = strip_line_start_boms(line);
+    // same line-start U+FEFF rescue as the byte-decode path. This
+    // is one already-split line, so only a leading U+FEFF is a
+    // line start; one after an embedded `\r`/`\n` is payload.
+    let line = strip_leading_boms(line);
     parse_raw_line(
         &line,
         factories,
@@ -524,8 +526,9 @@ pub fn parse_command_string(
     // Same line-start U+FEFF rescue as the byte-decode path: this
     // text is one already-split line, so a leading U+FEFF can
     // never be payload. (The internal delay-prefix remainder is
-    // NOT a line start and is not stripped.)
-    let text = strip_line_start_boms(text);
+    // NOT a line start and is not stripped, and neither is a
+    // U+FEFF after an embedded `\r`/`\n` inside a payload.)
+    let text = strip_leading_boms(text);
     command_from_string(
         &text,
         factories,
@@ -542,8 +545,8 @@ pub fn parse_command_string(
 pub fn parse_command_string_auto(text: &str) -> Result<Option<SharedCommand>, ParseError> {
     crate::command_parsers::register_all();
     let factories = parsers().lock().unwrap_or_else(|e| e.into_inner());
-    // Line-start U+FEFF strip, as in [`parse_command_string`].
-    let text = strip_line_start_boms(text);
+    // Leading U+FEFF strip, as in [`parse_command_string`].
+    let text = strip_leading_boms(text);
     Ok(command_from_string(
         &text,
         &factories,
@@ -715,11 +718,35 @@ fn decode_stream_reader(bytes: &[u8]) -> String {
 }
 
 /// Strip every U+FEFF at the start of a line (file start, or right
-/// after a `\r`/`\n` terminator). U+FEFF anywhere else — inside a
+/// after a `\r`/`\n` terminator) — the whole-text/file line
+/// definition ([`csharp_lines`]). U+FEFF anywhere else — inside a
 /// `TYPE TEXT`/`COMMENT` payload, after leading spaces, after a
 /// `<int> : ` delay prefix — is kept. Borrows when there is no
 /// U+FEFF at all, so the common parse path allocates nothing.
 fn strip_line_start_boms(text: &str) -> std::borrow::Cow<'_, str> {
+    strip_boms_at_starts(text, &['\r', '\n'])
+}
+
+/// [`strip_line_start_boms`] for the multiline entry points, whose
+/// segments split on `\n` only: a U+FEFF after a lone `\r` is
+/// mid-segment payload (the raw segment keeps its `\r`), not a
+/// segment start, and is kept verbatim.
+fn strip_segment_start_boms(text: &str) -> std::borrow::Cow<'_, str> {
+    strip_boms_at_starts(text, &['\n'])
+}
+
+/// [`strip_line_start_boms`] for the single-line entry points
+/// ([`parse_line`], [`parse_command_string`]): the text is one
+/// already-split line, so only leading U+FEFFs are stripped; one
+/// after an embedded `\r`/`\n` is payload and is kept verbatim.
+fn strip_leading_boms(text: &str) -> std::borrow::Cow<'_, str> {
+    strip_boms_at_starts(text, &[])
+}
+
+/// Strip every run of U+FEFFs at the text start and right after
+/// any of `terminators`. Repeated U+FEFFs all go, matching the
+/// byte-decode path.
+fn strip_boms_at_starts<'a>(text: &'a str, terminators: &[char]) -> std::borrow::Cow<'a, str> {
     if !text.contains('\u{FEFF}') {
         return std::borrow::Cow::Borrowed(text);
     }
@@ -730,7 +757,7 @@ fn strip_line_start_boms(text: &str) -> std::borrow::Cow<'_, str> {
             continue;
         }
         out.push(ch);
-        at_line_start = matches!(ch, '\r' | '\n');
+        at_line_start = terminators.contains(&ch);
     }
     std::borrow::Cow::Owned(out)
 }
@@ -1191,9 +1218,11 @@ fn parse_multiline_capped(
     factories: &[Box<dyn CommandParser>],
     cap: usize,
 ) -> Result<Vec<ParsedCommand>, ParseError> {
-    // Line-start U+FEFF strip, as at every parse entry point;
-    // the raw-segment `\r` behaviour below is unchanged.
-    let text = strip_line_start_boms(text);
+    // Segment-start U+FEFF strip, as at every parse entry point.
+    // Segments split on `\n` only, so a U+FEFF after a lone `\r`
+    // is mid-segment payload and is kept — the raw-segment `\r`
+    // behaviour below is unchanged.
+    let text = strip_segment_start_boms(text);
     let mut out = Vec::new();
     for (i, segment) in text.split('\n').enumerate() {
         // `ReadCommandsFromMultilineString`: `IsNullOrWhiteSpace`
@@ -1729,6 +1758,34 @@ mod tests {
             vec![
                 "fields:TYPE TEXT:TYPE TEXT|\u{FEFF}hi",
                 "fields:DELAY:DELAY|100"
+            ]
+        );
+        // The strip follows each entry's line definition: the
+        // multiline segments split on `\n` only and the
+        // single-line entries take one already-split line, so a
+        // U+FEFF after a lone `\r` there is payload, kept
+        // verbatim — while segment/line starts still strip.
+        let log = new_log();
+        let f = std_factories(&log);
+        let cmds =
+            parse_multiline_with("\u{FEFF}COMMENT : a\r\u{FEFF}b\n\u{FEFF}ENDIF\n", &f).unwrap();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            parse_line("\u{FEFF}COMMENT : a\r\u{FEFF}b", &f)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(parse_command_string("COMMENT : a\n\u{FEFF}b", &f)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            dump(&log),
+            vec![
+                "prefix:COMMENT:a\r\u{FEFF}b",
+                "bare:ENDIF",
+                "prefix:COMMENT:a\r\u{FEFF}b",
+                "prefix:COMMENT:a\n\u{FEFF}b"
             ]
         );
     }
