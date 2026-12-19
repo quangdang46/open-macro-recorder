@@ -348,10 +348,10 @@ pub fn mouse_move_post_warning(posted: bool) -> Option<(&'static str, &'static s
 /// the invalid case: a pattern using syntax no engine here can
 /// evaluate already gets the command layer's warn-once warning, so
 /// warning here too would double-report it. Key and wording match
-/// that command-layer warning so both surfaces dedup and read the
-/// same. Pure so the decision is testable off macOS.
+/// that command-layer warning exactly (pattern only, no command
+/// name) so the same pattern via IF/WAIT/CLOSE/SWITCH/MOVE dedups
+/// to one warning. Pure so the decision is testable off macOS.
 pub fn invalid_window_pattern_warning(
-    command: &str,
     pattern: &str,
     treat_as_regex: bool,
 ) -> Option<(String, String)> {
@@ -360,9 +360,9 @@ pub fn invalid_window_pattern_warning(
     }
     match crate::dotnet_regex::compile_user_regex(pattern, true) {
         crate::dotnet_regex::UserRegex::Invalid(e) => Some((
-            format!("unmatchable-window-regex:{command}:{pattern}"),
+            format!("unmatchable-window-regex:{pattern}"),
             format!(
-                "{command} pattern is not a valid regular expression ({e}); \
+                "Window title pattern {pattern:?} is not a valid regular expression ({e}); \
                  treating as no match"
             ),
         )),
@@ -682,26 +682,28 @@ mod tests {
     }
 
     #[test]
-    fn invalid_window_pattern_warns_per_command_and_pattern() {
-        // Invalid in every engine: warn, keyed like the command
-        // layer's unmatchable-pattern warning.
-        let (key, msg) =
-            invalid_window_pattern_warning("CLOSE WINDOW", "([", true).expect("invalid warns");
-        assert_eq!(key, "unmatchable-window-regex:CLOSE WINDOW:([");
-        assert!(msg.contains("not a valid regular expression"), "{msg}");
+    fn invalid_window_pattern_warns_per_pattern() {
+        // Invalid in every engine: warn, keyed and worded exactly
+        // like the command layer's unmatchable-pattern warning so
+        // CLOSE/SWITCH/MOVE (and IF/WAIT) sharing one pattern dedup
+        // to a single warning in the gate.
+        let (key, msg) = invalid_window_pattern_warning("([", true).expect("invalid warns");
+        assert_eq!(key, "unmatchable-window-regex:([");
+        assert!(
+            msg.starts_with("Window title pattern \"([\" is not a valid"),
+            "{msg}"
+        );
         assert!(msg.contains("treating as no match"), "{msg}");
-        // A different command is a different warning, not suppressed
-        // by the first.
-        let (key2, _) =
-            invalid_window_pattern_warning("MOVE WINDOW", "([", true).expect("invalid warns");
+        // A different pattern is a different warning.
+        let (key2, _) = invalid_window_pattern_warning(")*", true).expect("invalid warns");
         assert_ne!(key, key2);
         // Valid pattern and the non-regex arm stay silent.
+        assert_eq!(invalid_window_pattern_warning("note.*", true), None);
+        assert_eq!(invalid_window_pattern_warning("([", false), None);
+        // Unsupported-syntax patterns stay silent here: the command
+        // layer already warns for those.
         assert_eq!(
-            invalid_window_pattern_warning("CLOSE WINDOW", "note.*", true),
-            None
-        );
-        assert_eq!(
-            invalid_window_pattern_warning("CLOSE WINDOW", "([", false),
+            invalid_window_pattern_warning("(?(a|b)c|d)Notepad", true),
             None
         );
     }

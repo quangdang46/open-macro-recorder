@@ -59,9 +59,13 @@ fn unsupported_pattern_log_owed(pattern: &str) -> bool {
 
 /// Warning text for an unevaluatable process-name pattern, shared
 /// by the stderr log and the GUI queue so both name the same cause.
-pub(crate) fn unsupported_process_pattern_warning(what: &str) -> String {
+/// Names the pattern, never the command: IF PROCESS EXISTS and
+/// WAIT FOR PROCESS share the dedup key, and the gate identity is
+/// key + message, so a command name here would warn twice for one
+/// pattern (and misname the WAIT case).
+pub(crate) fn unsupported_process_pattern_warning(pattern: &str, what: &str) -> String {
     format!(
-        "IF PROCESS EXISTS pattern uses .NET-only regex syntax ({what}); \
+        "Process name pattern {pattern:?} uses .NET-only regex syntax ({what}); \
          treating as no match (internal notes AC20)"
     )
 }
@@ -76,7 +80,7 @@ fn log_unsupported_process_pattern(pattern: &str, what: &str) {
     if unsupported_pattern_log_owed(pattern) {
         crate::err_line!(
             "openrecorder: {}",
-            unsupported_process_pattern_warning(what)
+            unsupported_process_pattern_warning(pattern, what)
         );
     }
 }
@@ -366,6 +370,12 @@ mod tests {
         assert_eq!(seen.len(), 2, "warnings: {seen:?}");
         assert!(seen.iter().all(|(p, _)| p == "(?(a|b)c|d)chrome"));
         assert!(seen.iter().all(|(_, w)| !w.is_empty()));
+        // The shared warning names the pattern, not a command, so
+        // IF PROCESS EXISTS and WAIT FOR PROCESS dedupe to one
+        // GUI warning for the same pattern.
+        let msg = unsupported_process_pattern_warning(&seen[0].0, &seen[0].1);
+        assert!(msg.contains("(?(a|b)c|d)chrome"), "{msg}");
+        assert!(!msg.contains("IF PROCESS EXISTS"), "{msg}");
         drop(seen);
         warnings.borrow_mut().clear();
         let literal = vec!["(?(a|b)c|d)chrome".to_string()];

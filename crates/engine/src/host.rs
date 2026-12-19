@@ -1008,24 +1008,15 @@ mod tests {
         // A subject carried in the key (regex pattern) separates
         // warnings whose messages are identical.
         assert_eq!(
-            gate.claim(
-                "unmatchable-window-regex:IF WINDOW EXISTS:([",
-                "bad pattern"
-            ),
+            gate.claim("unmatchable-window-regex:([", "bad pattern"),
             WarningClaim::Show
         );
         assert_eq!(
-            gate.claim(
-                "unmatchable-window-regex:IF WINDOW EXISTS:([",
-                "bad pattern"
-            ),
+            gate.claim("unmatchable-window-regex:([", "bad pattern"),
             WarningClaim::Duplicate
         );
         assert_eq!(
-            gate.claim(
-                "unmatchable-window-regex:IF WINDOW EXISTS:)*",
-                "bad pattern"
-            ),
+            gate.claim("unmatchable-window-regex:)*", "bad pattern"),
             WarningClaim::Show
         );
     }

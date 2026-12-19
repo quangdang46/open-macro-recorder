@@ -360,10 +360,11 @@ impl MacroCommand for IfClipboardCommand {
 /// before the loop, not per poll.
 ///
 /// Playback callers pass their host: the warning queues for the GUI
-/// (stderr alone is invisible there) deduplicated by a key carrying
-/// the command + pattern, so a command in a loop warns once per
-/// distinct pattern instead of logging on every execution, and a
-/// second bad pattern is not suppressed by the first. Edit-dialog
+/// (stderr alone is invisible there) deduplicated by pattern alone
+/// — key and message alike carry no command name, so the same bad
+/// pattern reaching IF/WAIT/CLOSE/SWITCH/MOVE WINDOW warns once in
+/// total (the gate identity is key + message), while a second bad
+/// pattern is not suppressed by the first. Edit-dialog
 /// Test callers pass `None`: the user is already looking at the
 /// dialog's result, so a queued warning dialog would stack on it —
 /// they get the same once-per-pattern line on stderr instead
@@ -372,9 +373,8 @@ impl MacroCommand for IfClipboardCommand {
 pub(crate) fn warn_unmatchable_window_regex(
     host: Option<&dyn crate::host::PlatformHost>,
     window_name: &str,
-    command: &str,
 ) -> bool {
-    warn_window_regex(host, window_name, command, true)
+    warn_window_regex(host, window_name, true)
 }
 
 /// Playback warning for CLOSE/SWITCH/MOVE WINDOW patterns using
@@ -389,25 +389,27 @@ pub(crate) fn warn_unmatchable_window_regex(
 pub(crate) fn warn_unsupported_window_regex(
     host: &dyn crate::host::PlatformHost,
     window_name: &str,
-    command: &str,
 ) -> bool {
-    warn_window_regex(Some(host), window_name, command, false)
+    warn_window_regex(Some(host), window_name, false)
 }
 
 fn warn_window_regex(
     host: Option<&dyn crate::host::PlatformHost>,
     window_name: &str,
-    command: &str,
     include_invalid: bool,
 ) -> bool {
+    // The message names the pattern, never the command: every
+    // window command sharing this pattern must produce the
+    // identical key + message or the warn-once gate (identity =
+    // key + message) would dialog once per command.
     let msg = if let Some(what) = crate::dotnet_regex::unsupported_dotnet_syntax(window_name) {
         format!(
-            "{command} pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
+            "Window title pattern {window_name:?} uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
         )
     } else if include_invalid {
         match compile_user_regex(window_name, true) {
             UserRegex::Invalid(e) => format!(
-                "{command} pattern is not a valid regular expression ({e}); treating as no match"
+                "Window title pattern {window_name:?} is not a valid regular expression ({e}); treating as no match"
             ),
             _ => return false,
         }
@@ -415,16 +417,15 @@ fn warn_window_regex(
         return false;
     };
     match host {
-        Some(host) => host.queue_backend_warning(
-            &format!("unmatchable-window-regex:{command}:{window_name}"),
-            msg,
-        ),
+        Some(host) => {
+            host.queue_backend_warning(&format!("unmatchable-window-regex:{window_name}"), msg)
+        }
         None => {
             static LOGGED: std::sync::OnceLock<
                 std::sync::Mutex<std::collections::HashSet<String>>,
             > = std::sync::OnceLock::new();
             let logged = LOGGED.get_or_init(|| std::sync::Mutex::new(Default::default()));
-            let key = format!("{command}:{window_name}");
+            let key = window_name.to_string();
             let owed = {
                 let mut logged = logged.lock().unwrap_or_else(|e| e.into_inner());
                 if logged.contains(&key) {
@@ -458,7 +459,7 @@ impl MacroCommand for IfWindowExistsCommand {
         // no-match from every backend; this only adds the warning —
         // the silent `false` stops being silent.
         if self.treat_as_regex {
-            warn_unmatchable_window_regex(Some(ctx.host), &self.window_name, "IF WINDOW EXISTS");
+            warn_unmatchable_window_regex(Some(ctx.host), &self.window_name);
         }
         let ok = ctx
             .host
@@ -543,7 +544,7 @@ impl IfWindowInFocusCommand {
                 UserRegex::Balancing(re) => re.is_match(&title),
                 UserRegex::UnsupportedDotNet(_what) => {
                     // btnTest path: stderr-only, once per pattern.
-                    warn_unmatchable_window_regex(None, &self.window_name, "IF WINDOW IN FOCUS");
+                    warn_unmatchable_window_regex(None, &self.window_name);
                     false
                 }
                 UserRegex::Invalid(_) => false,
@@ -577,7 +578,7 @@ impl IfWindowInFocusCommand {
                 UserRegex::Fancy(re) => Some(fancy_is_match(&re, &title)),
                 UserRegex::Balancing(re) => Some(re.is_match(&title)),
                 UserRegex::UnsupportedDotNet(_what) => {
-                    warn_unmatchable_window_regex(None, &self.window_name, "IF WINDOW IN FOCUS");
+                    warn_unmatchable_window_regex(None, &self.window_name);
                     Some(false)
                 }
                 UserRegex::Invalid(_) => None,
@@ -615,11 +616,7 @@ impl MacroCommand for IfWindowInFocusCommand {
                             // Queue for the GUI, once per pattern —
                             // stderr per execution was invisible in
                             // the GUI and spammed headless loops.
-                            warn_unmatchable_window_regex(
-                                Some(ctx.host),
-                                &self.window_name,
-                                "IF WINDOW IN FOCUS",
-                            );
+                            warn_unmatchable_window_regex(Some(ctx.host), &self.window_name);
                             return Some(skip_to_else_or_endif(ctx));
                         }
                         UserRegex::Invalid(e) => {
@@ -1350,7 +1347,7 @@ impl IfWindowExistsCommand {
         if self.treat_as_regex {
             // btnTest: stderr-only (see the helper) — no warning
             // dialog stacked on the edit dialog.
-            warn_unmatchable_window_regex(None, &self.window_name, "IF WINDOW EXISTS");
+            warn_unmatchable_window_regex(None, &self.window_name);
         }
         host.window_exists(&self.window_name, self.treat_as_regex)
     }
@@ -2408,9 +2405,38 @@ mod tests {
         assert!(
             warnings
                 .iter()
-                .all(|(_, m)| m.contains("IF WINDOW EXISTS pattern is not a valid")),
+                .all(|(_, m)| m.starts_with("Window title pattern \"") && m.contains("is not a valid")),
             "warnings: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn unmatchable_window_regex_warns_once_per_pattern_across_commands() {
+        // The same bad pattern can reach IF/WAIT WINDOW (the
+        // unmatchable helper) and CLOSE/SWITCH/MOVE (the
+        // unsupported-only helper) in one macro. Key and message
+        // carry the pattern only, so the warn-once gate — identity
+        // key + message, mirrored by this MockHost — dialogs once
+        // in total, not once per command. A distinct pattern still
+        // gets its own warning.
+        let host = MockHost::default();
+        let pat = "(?(a|b)c|d)Notepad";
+        assert!(warn_unmatchable_window_regex(Some(&host), pat));
+        assert!(warn_unsupported_window_regex(&host, pat));
+        assert!(warn_unmatchable_window_regex(Some(&host), pat));
+        assert!(warn_unmatchable_window_regex(Some(&host), "(["));
+        assert!(warn_unmatchable_window_regex(Some(&host), "(["));
+        // Valid patterns warn nothing through either helper.
+        assert!(!warn_unmatchable_window_regex(Some(&host), "Note.*"));
+        assert!(!warn_unsupported_window_regex(&host, "Note.*"));
+        // Invalid-in-both stays out of the unsupported helper (the
+        // window ops keep their existing error surface for it).
+        assert!(!warn_unsupported_window_regex(&host, "(["));
+        let warnings = host.backend_warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 2, "warnings: {warnings:?}");
+        assert_eq!(warnings[0].0, format!("unmatchable-window-regex:{pat}"));
+        assert!(warnings[0].1.contains(pat), "{warnings:?}");
+        assert_eq!(warnings[1].0, "unmatchable-window-regex:([");
     }
 
     #[test]

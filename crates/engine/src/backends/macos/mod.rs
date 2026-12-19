@@ -1028,7 +1028,7 @@ impl PlatformHost for MacosHost {
     }
 
     fn close_window_by_title(&self, title: &str, treat_as_regex: bool) {
-        self.warn_invalid_window_pattern("CLOSE WINDOW", title, treat_as_regex);
+        self.warn_invalid_window_pattern(title, treat_as_regex);
         // Port of MacOSBackend.CloseWindow: activate owner, Cmd+W.
         let Some(w) = find_window(title, treat_as_regex) else {
             return;
@@ -1060,7 +1060,7 @@ impl PlatformHost for MacosHost {
     }
 
     fn switch_to_window_by_title(&self, title: &str, treat_as_regex: bool) {
-        self.warn_invalid_window_pattern("SWITCH TO WINDOW", title, treat_as_regex);
+        self.warn_invalid_window_pattern(title, treat_as_regex);
         // Port of MacOSBackend.SwitchToWindow.
         if let Some(w) = find_window(title, treat_as_regex) {
             if !w.owner.is_empty() {
@@ -1097,7 +1097,7 @@ impl PlatformHost for MacosHost {
         state: i32,
         rect: Option<Rect>,
     ) {
-        self.warn_invalid_window_pattern("MOVE WINDOW", title, treat_as_regex);
+        self.warn_invalid_window_pattern(title, treat_as_regex);
         let Some(w) = find_window(title, treat_as_regex) else {
             return;
         };
@@ -1145,7 +1145,7 @@ impl PlatformHost for MacosHost {
         process::process_exists_warned(name, treat_as_regex, &|pattern, what| {
             self.queue_backend_warning(
                 &crate::backends::process_match::unsupported_process_pattern_key(pattern),
-                crate::backends::process_match::unsupported_process_pattern_warning(what),
+                crate::backends::process_match::unsupported_process_pattern_warning(pattern, what),
             );
         })
     }
@@ -1164,7 +1164,7 @@ impl PlatformHost for MacosHost {
         process::process_exists_checked_warned(name, treat_as_regex, &|pattern, what| {
             self.queue_backend_warning(
                 &crate::backends::process_match::unsupported_process_pattern_key(pattern),
-                crate::backends::process_match::unsupported_process_pattern_warning(what),
+                crate::backends::process_match::unsupported_process_pattern_warning(pattern, what),
             );
         })
     }
@@ -1791,12 +1791,10 @@ impl MacosHost {
     /// indistinguishable from "window not open" on this backend.
     /// The unevaluatable-syntax case is already warned by the
     /// command layer and is not repeated here.
-    fn warn_invalid_window_pattern(&self, command: &str, title: &str, treat_as_regex: bool) {
-        if let Some((key, msg)) = crate::backends::macos_pure::invalid_window_pattern_warning(
-            command,
-            title,
-            treat_as_regex,
-        ) {
+    fn warn_invalid_window_pattern(&self, title: &str, treat_as_regex: bool) {
+        if let Some((key, msg)) =
+            crate::backends::macos_pure::invalid_window_pattern_warning(title, treat_as_regex)
+        {
             self.queue_backend_warning(&key, msg);
         }
     }
@@ -2347,11 +2345,12 @@ mod tests {
     }
 
     #[test]
-    fn invalid_window_pattern_queues_warn_once_per_command() {
+    fn invalid_window_pattern_queues_warn_once_per_pattern() {
         // A pattern invalid in every engine matches nothing, so
         // CLOSE/SWITCH/MOVE no-op; that used to be silent here.
-        // Now each command queues one warn-once GUI warning and
-        // repeats of the same command+pattern stay deduplicated.
+        // Now the pattern queues one warn-once GUI warning and
+        // repeats — including via a different command — stay
+        // deduplicated.
         let host = MacosHost::new();
         host.close_window_by_title("([", true);
         host.close_window_by_title("([", true);
@@ -2361,7 +2360,7 @@ mod tests {
         host.close_window_by_title("zzz-no-such-window-.*", true);
         host.close_window_by_title("([", false);
         let warnings = host.take_backend_warnings();
-        assert_eq!(warnings.len(), 3, "warnings: {warnings:?}");
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
         assert!(
             warnings
                 .iter()

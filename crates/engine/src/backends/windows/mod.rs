@@ -648,7 +648,7 @@ impl PlatformHost for WindowsHost {
         process::process_exists_warned(name, treat_as_regex, &|pattern, what| {
             self.queue_backend_warning(
                 &crate::backends::process_match::unsupported_process_pattern_key(pattern),
-                crate::backends::process_match::unsupported_process_pattern_warning(what),
+                crate::backends::process_match::unsupported_process_pattern_warning(pattern, what),
             );
         })
     }
@@ -665,7 +665,7 @@ impl PlatformHost for WindowsHost {
         process::process_exists_checked_warned(name, treat_as_regex, &|pattern, what| {
             self.queue_backend_warning(
                 &crate::backends::process_match::unsupported_process_pattern_key(pattern),
-                crate::backends::process_match::unsupported_process_pattern_warning(what),
+                crate::backends::process_match::unsupported_process_pattern_warning(pattern, what),
             );
         })
     }

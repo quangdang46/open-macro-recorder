@@ -5582,7 +5582,9 @@ impl PlatformHost for LinuxHost {
             Some(&|pattern, what| {
                 self.warn_backend(
                     &crate::backends::process_match::unsupported_process_pattern_key(pattern),
-                    crate::backends::process_match::unsupported_process_pattern_warning(what),
+                    crate::backends::process_match::unsupported_process_pattern_warning(
+                        pattern, what,
+                    ),
                 );
             }),
         )
@@ -5603,7 +5605,9 @@ impl PlatformHost for LinuxHost {
             Some(&|pattern, what| {
                 self.warn_backend(
                     &crate::backends::process_match::unsupported_process_pattern_key(pattern),
-                    crate::backends::process_match::unsupported_process_pattern_warning(what),
+                    crate::backends::process_match::unsupported_process_pattern_warning(
+                        pattern, what,
+                    ),
                 );
             }),
         )
