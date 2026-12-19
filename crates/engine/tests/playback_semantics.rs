@@ -279,6 +279,12 @@ impl PlatformHost for Rig {
     fn is_wait_cursor(&self) -> bool {
         self.wait_cursor.load(Ordering::SeqCst)
     }
+    fn wait_cursor_supported(&self) -> bool {
+        // The rig scripts `is_wait_cursor`, so it must declare the
+        // query supported — otherwise WAIT FOR CURSOR takes the
+        // unsupported-host warn-and-no-op path and never polls.
+        true
+    }
     fn tick_count(&self) -> i64 {
         self.tick.load(Ordering::SeqCst)
     }
