@@ -1176,6 +1176,24 @@ pub struct AppState {
     /// user scrolled away from is left alone. An explicit queued
     /// `EnsureVisible` the same tick still wins.
     pending_removal_positions: Option<Vec<usize>>,
+    /// Row identities in document order before the first
+    /// reorder (move up/down, or undo/redo of a move/drag) since
+    /// the last shell tick, for the tick's reveal: the moved
+    /// rows stay/become the selection at indices that can land
+    /// outside the viewport with no reveal queued (a block moved
+    /// past the viewport edge, rows restored across a long
+    /// macro). The tick resolves the selection/anchor/focus
+    /// against this order to learn where each row sat before
+    /// the reorder and reveals only a row the reorder itself
+    /// hid, so a row the user scrolled away from is left alone.
+    /// Keeping the first snapshot composes rapid repeats between
+    /// ticks exactly (move then undo, undo then redo resolve
+    /// back to where the row started); an explicit queued
+    /// `EnsureVisible` the same tick still wins. Rows are held
+    /// by `Arc`, not `Weak`: a row deleted before the tick must
+    /// not free its address for a different row to reuse and
+    /// inherit its before-index.
+    pending_reorder_origin: Option<Vec<SharedCommand>>,
     /// `_tmpXTimesPlayback` — restores `NumberOfPlaybacks` on finish.
     x_times_restore: Option<i32>,
     /// ListView incremental-search buffer + last keystroke (type-ahead).
@@ -1380,6 +1398,7 @@ impl AppState {
             record_replace_rollback: None,
             pending_ensure_visible: None,
             pending_removal_positions: None,
+            pending_reorder_origin: None,
             x_times_restore: None,
             type_buf: String::new(),
             type_at: std::time::Instant::now() - std::time::Duration::from_secs(60),
@@ -1768,6 +1787,59 @@ impl AppState {
     /// `pending_removal_positions`).
     pub fn take_pending_removal_positions(&mut self) -> Option<Vec<usize>> {
         self.pending_removal_positions.take()
+    }
+
+    /// Record the pre-reorder document order for the shell
+    /// tick's reveal (see `pending_reorder_origin`), unless an
+    /// earlier reorder since the last tick already recorded it
+    /// — composing against that order is what makes a rapid
+    /// move+undo or undo+redo resolve back to the starting row.
+    fn note_reorder_origin(&mut self) {
+        if self.pending_reorder_origin.is_none() {
+            self.pending_reorder_origin = Some(self.collection.commands().to_vec());
+        }
+    }
+
+    /// Take the reorder reveal candidates recorded by the last
+    /// reorder, if any (see `pending_reorder_origin`):
+    /// `(before, after)` index pairs for every selected row
+    /// plus the anchor and focused rows (either can sit outside
+    /// the selection), and the priority row's after-index —
+    /// the anchor, falling back to the focus. When the span is
+    /// taller than the viewport the anchor is the reference the
+    /// reveal keeps in view; after a reorder undo/redo the
+    /// anchor, focus and selection head coincide. Rows inserted
+    /// since the snapshot have no before-index and are not
+    /// candidates; a rebuilt list drops the snapshot (see
+    /// `clear_list_view_state`).
+    pub fn take_pending_reorder_candidates(
+        &mut self,
+    ) -> Option<(Vec<(usize, usize)>, Option<usize>)> {
+        let origin = self.pending_reorder_origin.take()?;
+        let before: std::collections::HashMap<usize, usize> = origin
+            .iter()
+            .enumerate()
+            .map(|(i, row)| (Arc::as_ptr(row) as *const () as usize, i))
+            .collect();
+        let mut candidates: Vec<(usize, usize)> = Vec::new();
+        for after in self
+            .selection
+            .iter()
+            .copied()
+            .chain(self.selection_anchor)
+            .chain(self.current)
+        {
+            if candidates.iter().any(|&(_, seen)| seen == after) {
+                continue;
+            }
+            if let Some(cmd) = self.collection.get(after) {
+                let ptr = Arc::as_ptr(cmd) as *const () as usize;
+                if let Some(&before_idx) = before.get(&ptr) {
+                    candidates.push((before_idx, after));
+                }
+            }
+        }
+        Some((candidates, self.selection_anchor.or(self.current)))
     }
 
     /// Move the focused row from outside the list's own input paths —
@@ -2204,6 +2276,7 @@ impl AppState {
             self.select_restored_rows(&placed);
             return;
         }
+        self.note_reorder_origin();
         // Stored indents travel with their rows, as in drag-drop.
         let moves: Vec<(usize, usize)> = pairs
             .iter()
@@ -2290,9 +2363,17 @@ impl AppState {
                 self.select_restored_rows(&restored);
                 indent_redraw_from(&self.collection, at);
                 // `BulkAddCommands` -> `EnsureVisible(index)` when the
-                // insert point isn't the last row.
-                if at < self.collection.len().saturating_sub(1) {
-                    self.pending_ensure_visible = Some(at);
+                // insert point isn't the last row. Undo is not a
+                // bulk insert, though: the restored rows just
+                // became the selection, so reveal the first one
+                // even at the end of the list — restoring a
+                // deleted last row while scrolled to the top
+                // otherwise selects a row off-screen below.
+                // The head (anchor) of the restored selection:
+                // `restored` is in insert order, which a surplus
+                // block can leave unsorted.
+                if let Some(&head) = restored.iter().min() {
+                    self.pending_ensure_visible = Some(head);
                 }
             }
             // Undo of a replace (paste over a multi-selection):
@@ -2329,8 +2410,12 @@ impl AppState {
                         }
                     }
                     indent_redraw_from(&self.collection, first);
-                    if first < self.collection.len().saturating_sub(1) {
-                        self.pending_ensure_visible = Some(first);
+                    // Reveal the restored selection even when it
+                    // lands on the last row (see undo-of-delete);
+                    // nothing restored leaves the neighbour reveal
+                    // queued above untouched.
+                    if let Some(&head) = restored.iter().min() {
+                        self.pending_ensure_visible = Some(head);
                     }
                 } else if let Some(at) = removed_at {
                     self.select_neighbour_after_removal(at);
@@ -2406,7 +2491,10 @@ impl AppState {
                 self.remap_after_insert(at, n);
                 self.select_restored_rows(&(at..at + n).collect::<Vec<_>>());
                 indent_redraw_from(&self.collection, at);
-                if at < self.collection.len().saturating_sub(1) {
+                // Reveal the re-added selection even at the end
+                // of the list (see undo-of-delete); an empty
+                // re-parse restored nothing to reveal.
+                if n > 0 {
                     self.pending_ensure_visible = Some(at);
                 }
             }
@@ -2445,7 +2533,11 @@ impl AppState {
                     }
                 }
                 indent_redraw_from(&self.collection, at);
-                if at < self.collection.len().saturating_sub(1) {
+                // Reveal the re-inserted selection even at the
+                // end of the list (see undo-of-delete); nothing
+                // re-inserted leaves the neighbour reveal queued
+                // above untouched.
+                if n > 0 {
                     self.pending_ensure_visible = Some(at);
                 }
             }
@@ -2467,9 +2559,10 @@ impl AppState {
     fn clear_list_view_state(&mut self) {
         // The whole list is rebuilt — a live search prefix indexes
         // rows that no longer exist, and recorded removal
-        // positions index the old document.
+        // positions / reorder origin index the old document.
         self.reset_type_ahead();
         self.pending_removal_positions = None;
+        self.pending_reorder_origin = None;
         self.selection.clear();
         self.selection_anchor = None;
         self.current = None;
@@ -3353,6 +3446,13 @@ impl AppState {
             return MenuOutcome::Handled;
         };
         let insert_at = if delta < 0 { last } else { first };
+        // Record the pre-move order for the shell tick's reveal:
+        // a block moved past the viewport edge otherwise leaves
+        // the selection clipped with no reveal queued, and
+        // repeated moves walk it further out of sight. The tick
+        // reveals only a row the move itself hid, so a selection
+        // the user scrolled away from is not yanked back.
+        self.note_reorder_origin();
         // Moved-block identities for the undo entry, captured
         // before the swap (the neighbour is not part of it —
         // re-placing the block alone rebuilds the prior order).
@@ -6432,6 +6532,188 @@ mod tests {
         assert!(state.redo());
         assert_eq!(indents(&state), vec![0, 1, 0, 1, 0]);
         assert_eq!(state.selection(), &[3, 4]);
+    }
+
+    #[test]
+    fn reorder_undo_redo_records_reveal_candidates() {
+        // Undo/redo of a drag re-selects the moved rows at their
+        // restored indices with no reveal queued, so a row
+        // dragged across a long macro jumped back outside the
+        // viewport while Edit/Delete/Play-from-cursor acted on
+        // it invisibly. The pre-reorder order is recorded for
+        // the shell tick, which reveals only a row the reorder
+        // itself hid (judged against the live scroll offset).
+        let mut state = state_with_commands(&[
+            "DELAY : 1",
+            "DELAY : 2",
+            "DELAY : 3",
+            "DELAY : 4",
+            "DELAY : 5",
+            "DELAY : 6",
+            "DELAY : 7",
+            "DELAY : 8",
+            "DELAY : 9",
+            "DELAY : 10",
+        ]);
+        state.set_selection(&[1]);
+        state.reorder_drag(9, true);
+        assert_eq!(state.selection(), &[9]);
+        // The drag itself records nothing — its drop target was
+        // under the mouse.
+        assert_eq!(state.take_pending_reorder_candidates(), None);
+
+        assert!(state.undo());
+        assert_eq!(state.selection(), &[1]);
+        // (before, after): the row sat at 9, the undo put it
+        // back at 1. Consumed once.
+        assert_eq!(
+            state.take_pending_reorder_candidates(),
+            Some((vec![(9, 1)], Some(1)))
+        );
+        assert_eq!(state.take_pending_reorder_candidates(), None);
+
+        assert!(state.redo());
+        assert_eq!(state.selection(), &[9]);
+        assert_eq!(
+            state.take_pending_reorder_candidates(),
+            Some((vec![(1, 9)], Some(9)))
+        );
+
+        // Rapid undo+redo between shell ticks composes against
+        // the order before the first of them: the row ends back
+        // where it started, so the tick reveals nothing instead
+        // of yanking the viewport to the intermediate position.
+        assert!(state.undo());
+        assert!(state.redo());
+        assert_eq!(state.selection(), &[9]);
+        assert_eq!(
+            state.take_pending_reorder_candidates(),
+            Some((vec![(9, 9)], Some(9)))
+        );
+
+        // A rebuilt list (New/open) drops the recorded order —
+        // it indexes the old document.
+        assert!(state.undo());
+        state.new_macro();
+        assert_eq!(state.take_pending_reorder_candidates(), None);
+
+        // Move up/down records the same way, and a move undone
+        // before the tick composes back to the starting row.
+        let mut moved = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        moved.set_selection(&[2]);
+        let _ = moved.move_selected(-1);
+        assert_eq!(moved.selection(), &[1]);
+        assert!(moved.undo());
+        assert_eq!(moved.selection(), &[2]);
+        assert_eq!(
+            moved.take_pending_reorder_candidates(),
+            Some((vec![(2, 2)], Some(2)))
+        );
+    }
+
+    #[test]
+    fn move_selected_records_reveal_candidates() {
+        // Move up/down queued no reveal, so a block moved past
+        // the viewport edge left the selection clipped and
+        // repeated moves walked it further out of sight. The
+        // pre-move order is recorded for the shell tick, which
+        // reveals only a row the move itself hid.
+        let mut state = state_with_commands(&[
+            "DELAY : 1",
+            "DELAY : 2",
+            "DELAY : 3",
+            "DELAY : 4",
+            "DELAY : 5",
+        ]);
+        // Multi-row block, anchor at its bottom end (selected
+        // upwards), focus at its top: candidates cover the
+        // whole selection and the priority row is the anchor.
+        state.set_selection(&[1, 2]);
+        state.selection_anchor = Some(2);
+        state.current = Some(1);
+        let _ = state.move_selected(1);
+        assert_eq!(state.selection(), &[2, 3]);
+        assert_eq!(
+            state.take_pending_reorder_candidates(),
+            Some((vec![(1, 2), (2, 3)], Some(3)))
+        );
+
+        // Anchor outside the selection (the swapped neighbour):
+        // it is a candidate too, and stays the priority row.
+        state.set_selection(&[2]);
+        state.selection_anchor = Some(3);
+        state.current = Some(2);
+        let _ = state.move_selected(1);
+        assert_eq!(state.selection(), &[3]);
+        assert_eq!(
+            state.take_pending_reorder_candidates(),
+            Some((vec![(2, 3), (3, 2)], Some(2)))
+        );
+
+        // Repeated moves before the tick compose against the
+        // order before the first of them.
+        state.set_selection(&[3]);
+        state.selection_anchor = Some(3);
+        state.current = Some(3);
+        let _ = state.move_selected(-1);
+        let _ = state.move_selected(-1);
+        assert_eq!(state.selection(), &[1]);
+        assert_eq!(
+            state.take_pending_reorder_candidates(),
+            Some((vec![(3, 1)], Some(1)))
+        );
+
+        // A clamped move at the list edge and a non-continuous
+        // selection (error, nothing moves) record nothing.
+        state.set_selection(&[0]);
+        let _ = state.move_selected(-1);
+        assert_eq!(state.take_pending_reorder_candidates(), None);
+        state.set_selection(&[0, 2]);
+        let _ = state.move_selected(1);
+        assert_eq!(state.take_pending_reorder_candidates(), None);
+    }
+
+    #[test]
+    fn undo_redo_restore_at_list_end_queues_reveal() {
+        // Restoring/re-adding rows queued `EnsureVisible` only
+        // when the insert point was not the last row (the bulk
+        // insert rule), so undoing the delete of the last row —
+        // or redoing an append — selected a row that could sit
+        // far below the viewport with no reveal.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[2]);
+        state.delete_selected(false);
+        assert_eq!(delay_values(&state), vec![1, 2]);
+        let _ = state.take_ensure_visible();
+        assert!(state.undo());
+        assert_eq!(state.selection(), &[2]);
+        assert_eq!(state.take_ensure_visible(), Some(2));
+
+        // Redo of an append re-adds the row at the end.
+        let mut added = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
+        let _ = added.insert_command("ENDIF");
+        assert_eq!(added.selection(), &[2]);
+        let _ = added.take_ensure_visible();
+        assert!(added.undo());
+        let _ = added.take_ensure_visible();
+        assert!(added.redo());
+        assert_eq!(added.selection(), &[2]);
+        assert_eq!(added.take_ensure_visible(), Some(2));
+
+        // Redo of a paste-replace whose pasted row lands on the
+        // last row.
+        let mut replaced = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        replaced.set_selection(&[1, 2]);
+        replaced.set_clipboard_text("COMMENT : x\n");
+        let _ = replaced.paste();
+        assert_eq!(replaced.selection(), &[1]);
+        let _ = replaced.take_ensure_visible();
+        assert!(replaced.undo());
+        assert_eq!(replaced.selection(), &[1, 2]);
+        let _ = replaced.take_ensure_visible();
+        assert!(replaced.redo());
+        assert_eq!(replaced.selection(), &[1]);
+        assert_eq!(replaced.take_ensure_visible(), Some(1));
     }
 
     #[test]

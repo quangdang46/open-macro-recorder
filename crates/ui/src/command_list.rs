@@ -888,6 +888,103 @@ pub fn removal_reveal_target(
     stranded_clamp_target(row_count, viewport_h, scroll_y)
 }
 
+/// Row a reorder should reveal, or `None` to leave the scroll
+/// position alone. Move up/down queued no reveal, so a block
+/// moved past the viewport edge left the selection clipped
+/// (and repeated moves walked it further out of sight);
+/// undoing a drag (or redoing one) likewise re-selected the
+/// moved rows at their restored indices, so rows dragged
+/// across a long macro jumped back outside the viewport on
+/// Ctrl+Z while Edit/Delete/Play-from-cursor acted on them
+/// invisibly (and symmetrically below it on redo). Reveal
+/// only when the reorder itself hid the row: it actually
+/// moved, was (at least partly) visible before, and is
+/// clipped at either viewport edge after. A row the user had
+/// already scrolled away from stays put — a reorder must not
+/// fight a manual scroll — and a row that stays visible needs
+/// no scroll. `candidates` are `(before, after)` index pairs
+/// for every selected row plus the anchor and focused rows
+/// (the caller resolves them by identity, composing rapid
+/// reorders between shell ticks against the order before the
+/// first of them); `priority` is the anchor's after-index
+/// (falling back to the focus; after a reorder undo/redo the
+/// anchor, focus and selection head coincide). The priority
+/// row wins when the reorder hid it. Failing that, the
+/// topmost row hidden above / bottommost hidden below wins —
+/// minimum scroll then brings the rest of that side back —
+/// but only when revealing it does not scroll a currently
+/// visible priority row out of view: a selection can span
+/// taller than the viewport (or scatter wider, when
+/// non-contiguous), and keeping the anchor visible outranks
+/// showing a stray selected row.
+pub fn reorder_reveal_target(
+    candidates: &[(usize, usize)],
+    priority: Option<usize>,
+    row_count: usize,
+    scroll_y: f32,
+    viewport_h: f32,
+) -> Option<usize> {
+    if row_count == 0 || !(viewport_h > 0.5) {
+        return None;
+    }
+    let top = |row: usize| row as f32 * COMMAND_ROW_H;
+    let visible_at = |row: usize| {
+        top(row) + COMMAND_ROW_H > scroll_y + 0.5 && top(row) < scroll_y + viewport_h - 0.5
+    };
+    let clipped_above = |after: usize| top(after) < scroll_y - 0.5;
+    let clipped_below = |after: usize| top(after) + COMMAND_ROW_H > scroll_y + viewport_h + 0.5;
+    let hid = |&(before, after): &(usize, usize)| {
+        before != after && visible_at(before) && (clipped_above(after) || clipped_below(after))
+    };
+    // The priority row the reorder hid: reveal it outright.
+    if let Some(priority) = priority {
+        if candidates
+            .iter()
+            .any(|&pair| pair.1 == priority && hid(&pair))
+        {
+            return Some(priority);
+        }
+    }
+    // Scroll offset the minimum-scroll reveal of `after` would
+    // land on, mirroring the list's `scroll-request` handler
+    // (top-align a row above, bottom-align a row below, clamped
+    // to the content) — used to keep a visible priority row
+    // visible.
+    let max_scroll = (row_count as f32 * COMMAND_ROW_H - viewport_h).max(0.0);
+    let keeps_priority_visible = |after: usize| {
+        let Some(priority) = priority else {
+            return true;
+        };
+        if !visible_at(priority) {
+            // Priority already off-screen (scrolled away from,
+            // or it did not move): revealing a row the reorder
+            // hid cannot hide it further, and a scrolled-away
+            // anchor must not mask that row. A priority row left
+            // partly clipped at an edge still counts as visible.
+            return true;
+        }
+        let new_scroll = if clipped_above(after) {
+            top(after).min(max_scroll)
+        } else {
+            (top(after) + COMMAND_ROW_H - viewport_h).clamp(0.0, max_scroll)
+        };
+        top(priority) >= new_scroll - 0.5
+            && top(priority) + COMMAND_ROW_H <= new_scroll + viewport_h + 0.5
+    };
+    let hidden = candidates.iter().copied().filter(hid);
+    hidden
+        .clone()
+        .filter(|&(_, after)| clipped_above(after) && keeps_priority_visible(after))
+        .map(|(_, after)| after)
+        .min()
+        .or_else(|| {
+            hidden
+                .filter(|&(_, after)| clipped_below(after) && keeps_priority_visible(after))
+                .map(|(_, after)| after)
+                .max()
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1751,6 +1848,152 @@ mod tests {
         assert!(
             main.contains(concat!("stranded_clamp_", "target(")),
             "shell tick must clamp a viewport stranded past shrunken content"
+        );
+    }
+
+    /// Move up/down and undo/redo of a move/drag leave the
+    /// moved rows selected at indices with no reveal queued, so a row
+    /// dragged across a long macro jumped back outside the
+    /// viewport on Ctrl+Z (or out the other side on redo) while
+    /// Edit/Delete/Play-from-cursor acted on it invisibly. The
+    /// reorder must reveal it (minimum scroll) — but only when
+    /// the reorder itself hid it, never yanking back a row the
+    /// user scrolled away from. Row pitch 17px; the viewport
+    /// below is 170px (10 rows) scrolled to row 5 (85px), so
+    /// rows 5..15 are visible.
+    #[test]
+    fn reorder_reveals_moved_selection() {
+        // Undo of a drag to the bottom: the rows were 12,13
+        // (visible), now 2,3 (above the viewport). The anchor
+        // head wins; top-aligning it brings row 3 back too.
+        assert_eq!(
+            reorder_reveal_target(&[(12, 2), (13, 3)], Some(2), 100, 85.0, 170.0),
+            Some(2)
+        );
+        // Redo of the same drag: was 6,7 (visible), now 20,21
+        // (below). The anchor head wins even though revealing
+        // row 21 would show both — the anchor is the priority
+        // row (and the Edit target after an undo/redo).
+        assert_eq!(
+            reorder_reveal_target(&[(6, 20), (7, 21)], Some(20), 100, 85.0, 170.0),
+            Some(20)
+        );
+        // Move down one at the viewport bottom: row 14 was the
+        // last visible row, now 15 is clipped below.
+        assert_eq!(
+            reorder_reveal_target(&[(14, 15)], Some(15), 100, 85.0, 170.0),
+            Some(15)
+        );
+        // Partly clipped at the top before (scroll 93px), moved
+        // up out of view: reveal.
+        assert_eq!(
+            reorder_reveal_target(&[(5, 4)], Some(4), 100, 93.0, 170.0),
+            Some(4)
+        );
+        // Still visible after the move: no scroll.
+        assert_eq!(
+            reorder_reveal_target(&[(8, 9)], Some(9), 100, 85.0, 170.0),
+            None
+        );
+        // Already scrolled away before the reorder: it moved
+        // further out, but a reorder must not fight the manual
+        // scroll.
+        assert_eq!(
+            reorder_reveal_target(&[(2, 0)], Some(0), 100, 85.0, 170.0),
+            None
+        );
+        assert_eq!(
+            reorder_reveal_target(&[(30, 40)], Some(40), 100, 85.0, 170.0),
+            None
+        );
+        // Did not move (undo of a reorder already undone by
+        // hand selects the rows where they sit): a scrolled-away
+        // selection stays put.
+        assert_eq!(
+            reorder_reveal_target(&[(2, 2)], Some(2), 100, 85.0, 170.0),
+            None
+        );
+        // A scrolled-away anchor must not mask a selected row
+        // the reorder hid above the viewport.
+        assert_eq!(
+            reorder_reveal_target(&[(1, 0), (12, 3)], Some(0), 100, 85.0, 170.0),
+            Some(3)
+        );
+        // Anchor visible, another selected row hidden below but
+        // within a viewport span of it: reveal the stray —
+        // bottom-aligning row 15 keeps anchor row 10 visible.
+        assert_eq!(
+            reorder_reveal_target(&[(10, 10), (12, 15)], Some(10), 100, 85.0, 170.0),
+            Some(15)
+        );
+        // Anchor visible, stray scattered further than a
+        // viewport away: revealing it would scroll the anchor
+        // out, so the anchor stays and the stray remains the
+        // residual. Same above the viewport.
+        assert_eq!(
+            reorder_reveal_target(&[(10, 10), (12, 40)], Some(10), 100, 85.0, 170.0),
+            None
+        );
+        assert_eq!(
+            reorder_reveal_target(&[(10, 10), (12, 0)], Some(10), 100, 85.0, 170.0),
+            None
+        );
+        // Move a multi-row block past either edge: the anchor
+        // stays visible, the clipped far end is revealed
+        // without scrolling the anchor out.
+        assert_eq!(
+            reorder_reveal_target(&[(12, 13), (13, 14), (14, 15)], Some(13), 100, 85.0, 170.0),
+            Some(15)
+        );
+        assert_eq!(
+            reorder_reveal_target(&[(5, 4), (6, 5)], Some(5), 100, 85.0, 170.0),
+            Some(4)
+        );
+        // Anchor itself hidden by the move while the focus end
+        // stays visible (span taller than the viewport): the
+        // anchor wins outright.
+        assert_eq!(
+            reorder_reveal_target(&[(14, 15), (5, 6)], Some(15), 100, 85.0, 170.0),
+            Some(15)
+        );
+        // No priority row: rows hidden above reveal the topmost, rows
+        // hidden below the bottommost (minimum scroll brings
+        // the rest of that side back).
+        assert_eq!(
+            reorder_reveal_target(&[(12, 2), (13, 30)], None, 100, 85.0, 170.0),
+            Some(2)
+        );
+        assert_eq!(
+            reorder_reveal_target(&[(6, 20), (7, 21)], None, 100, 85.0, 170.0),
+            Some(21)
+        );
+        // Nothing recorded / nothing left / unlaid-out viewport:
+        // no reveal.
+        assert_eq!(reorder_reveal_target(&[], None, 100, 85.0, 170.0), None);
+        assert_eq!(
+            reorder_reveal_target(&[(12, 2)], Some(2), 0, 85.0, 170.0),
+            None
+        );
+        assert_eq!(
+            reorder_reveal_target(&[(12, 2)], Some(2), 100, 85.0, 0.0),
+            None
+        );
+        assert_eq!(
+            reorder_reveal_target(&[(12, 2)], Some(2), 100, 85.0, f32::NAN),
+            None
+        );
+
+        // The shell-tick wiring is pinned at source level: it
+        // must consume the recorded reorder candidates (needles
+        // assembled so this test's own source does not count).
+        let main = include_str!("main.rs");
+        assert!(
+            main.contains(concat!("take_pending_reorder_", "candidates()")),
+            "shell tick must consume recorded reorder candidates for the reveal"
+        );
+        assert!(
+            main.contains(concat!("reorder_reveal_", "target(")),
+            "shell tick must reveal a selection a reorder hid outside the viewport"
         );
     }
 }
