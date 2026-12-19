@@ -1249,6 +1249,14 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 let hidden = st.hidden.clone();
                 st.view_order.retain(|i| !hidden.contains(i));
                 st.refresh_rows(&win);
+                // Selection/anchor survive the sort (entry ids), but
+                // their rows move — reveal the focused/selected row
+                // instead of leaving it outside the viewport, where
+                // Edit/Delete/Play/Space would act on it invisibly.
+                // Minimum scroll: no movement when it stays visible.
+                if let Some(id) = sort_reveal_target(&st.view_order, &st.selection, st.anchor) {
+                    scroll_to_row_id(&win, &st.view_order, id);
+                }
             });
         });
     }
@@ -2335,6 +2343,25 @@ fn scroll_to_row_id(window: &LauncherWindow, view_order: &[usize], id: usize) {
     }
 }
 
+/// Row id a re-sort should reveal: the anchor (focused item) when it
+/// still has a row, else the first selected row in VIEW order, else
+/// `None` (nothing selected — keep the viewport where the user left
+/// it). Selection/anchor are entry ids, so they survive the sort,
+/// but their view positions move: without a reveal the selected row
+/// can land outside the viewport and Edit/Delete/Play/Space then act
+/// on a row the user cannot see. The reveal is minimum-scroll
+/// (`scroll_to_row_id`), so a selection that stays visible does not
+/// move the viewport at all.
+fn sort_reveal_target(
+    view_order: &[usize],
+    selection: &BTreeSet<usize>,
+    anchor: Option<usize>,
+) -> Option<usize> {
+    anchor
+        .filter(|&a| view_order.contains(&a))
+        .or_else(|| view_order.iter().copied().find(|id| selection.contains(id)))
+}
+
 /// OS file drop onto the launcher: add an entry (no hotkey yet, like
 /// `btnNew_Click`'s blank entry with the path filled in) for every
 /// dropped `.mcr` that is not already listed; everything not added is
@@ -3228,7 +3255,8 @@ mod tests {
     use super::{
         apply_delete_remap, click_selection, focus_changed, focus_changed_anchor,
         marquee_selection, marquee_started, minimize_to_tray_action,
-        recover_edit_dialog_open_failure, row_entry, should_exit_after_save, sorted_row_order,
+        recover_edit_dialog_open_failure, row_entry, should_exit_after_save, sort_reveal_target,
+        sorted_row_order,
         type_ahead_active, type_ahead_extend, type_ahead_target, type_ahead_texts,
         view_position_of, with_exit_prompt_latched, HotkeyEntry, LauncherRuntime, LauncherState,
         MinimizeToTrayAction,
@@ -4201,6 +4229,53 @@ mod tests {
         assert!(
             src.matches(call).count() >= 3,
             "file drop and New-hotkey OK must both reveal the added row"
+        );
+    }
+
+    /// A re-sort moves the selected row's view position while the
+    /// viewport stays put, so the sort handler must reveal the
+    /// focused/selected row (minimum scroll) — otherwise
+    /// Edit/Delete/Play/Space act on an invisible selection. The
+    /// target choice is exercised directly; the window-bound call
+    /// site is pinned at source level.
+    #[test]
+    fn sort_reveals_selection() {
+        // Sorted view with a ghost row: ids are entry/ghost ids,
+        // positions are view rows.
+        let view = [2, GHOST_ROW_ID_BASE, 0, 1, 3];
+        // Anchor (focused item) wins, even when not selected
+        // (Ctrl+click deselect / right-click focus).
+        assert_eq!(
+            sort_reveal_target(&view, &BTreeSet::from([0, 3]), Some(1)),
+            Some(1)
+        );
+        assert_eq!(
+            sort_reveal_target(&view, &BTreeSet::new(), Some(GHOST_ROW_ID_BASE)),
+            Some(GHOST_ROW_ID_BASE)
+        );
+        // No anchor: first selected in VIEW order (2 at row 0),
+        // not the smallest entry id (0).
+        assert_eq!(
+            sort_reveal_target(&view, &BTreeSet::from([0, 2]), None),
+            Some(2)
+        );
+        // Stale anchor (hidden orphan / deleted id) falls back to
+        // the selection instead of revealing nothing.
+        assert_eq!(
+            sort_reveal_target(&view, &BTreeSet::from([3]), Some(9)),
+            Some(3)
+        );
+        // Nothing selected or focused: keep the viewport as-is.
+        assert_eq!(sort_reveal_target(&view, &BTreeSet::new(), None), None);
+        assert_eq!(sort_reveal_target(&[], &BTreeSet::from([0]), Some(0)), None);
+
+        // Needle assembled so this test's own source does not
+        // count as a call site: definition + sort handler.
+        let src = include_str!("openrecorder-launcher.rs");
+        let call = concat!("sort_reveal", "_target(");
+        assert!(
+            src.matches(call).count() >= 2,
+            "sort handler must reveal the focused/selected row"
         );
     }
 }
