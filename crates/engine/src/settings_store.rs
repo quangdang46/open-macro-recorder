@@ -60,6 +60,13 @@ const APP_DIR_NAME: &str = "OpenMacroRecorder";
 const SETTINGS_FILE: &str = "settings.json";
 const RECENT_FILE: &str = "recent.json";
 const LICENSE_FILE: &str = "license.json";
+/// The ui launcher-settings store's canonical name. The store
+/// itself lives in the ui crate, but its name and lossy
+/// predicate live here so the shared writer can judge the file
+/// on disk itself (see `known_store_document_is_lossy`) instead
+/// of relying on the caller's preserve step having run in this
+/// process.
+pub const LAUNCHER_SETTINGS_FILE: &str = "launcher_settings.json";
 
 /// Specified recent-files cap (`RecentFile1..5`).
 pub const MAX_RECENT_FILES: usize = 5;
@@ -1686,6 +1693,25 @@ fn recent_document_is_lossy(text: &str) -> bool {
     clean_recent_files(entries.clone()) != entries
 }
 
+/// Whether a STRICT-parsed launcher-settings document would
+/// lose content on save: the ui save writes only `AutoStart`,
+/// so a wrong-typed `AutoStart` (dropped to the `false` default
+/// by the lenient load — including a numeric `0`/`1` spelling)
+/// or any foreign/future key would be destroyed silently. A
+/// non-object document is [`preserve_corrupt_store`]'s case,
+/// and a shadowed duplicate key is caught there too. `pub` so
+/// the ui caller's preserve step and this module's writer share
+/// the one predicate: the writer applying it itself is what
+/// covers a direct write (or another process) that never ran
+/// the caller's preserve step.
+pub fn launcher_settings_document_is_lossy(text: &str) -> bool {
+    let Ok(serde_json::Value::Object(raw)) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    raw.iter()
+        .any(|(key, value)| key != "AutoStart" || !value.is_boolean())
+}
+
 /// Coerce the unambiguous numeric spellings a hand editor or sync
 /// tool can emit for a known field, so they load as the value they
 /// denote instead of failing the probe below and falling back to
@@ -3042,24 +3068,47 @@ fn payload_store_shape(json: &str) -> Option<StoreShape> {
     }
 }
 
-/// Whether the valid-shaped document `text` is lossy for one of
-/// the stores THIS module owns, identified by its canonical
-/// file name (the addressed path first, then the resolved
-/// target — a `settings.json` symlink to a dotfiles target is
-/// still the settings store). The lossy predicates live here,
-/// beside the loads they mirror, so the name is a safe identity.
-/// Sibling stores whose lossy predicate lives with their caller
-/// (the launcher stores) are deliberately not guessed at from
-/// content: a document that is lossy for one store (a foreign
-/// key in `license.json`) is preserved verbatim by another's
-/// merge, and misjudging it would refuse healthy saves whenever
-/// the backup slots happen to be blocked. Those stores keep
+/// Whether the valid-shaped document `text` is lossy for a
+/// store whose lossy predicate lives in this module,
+/// identified by its canonical file name (the addressed path
+/// first, then the resolved target — a `settings.json` symlink
+/// to a dotfiles target is still the settings store). That
+/// covers this module's own stores plus the ui
+/// launcher-settings store, whose predicate moved here
+/// ([`launcher_settings_document_is_lossy`]) precisely so a
+/// direct write that never ran the ui caller's preserve step
+/// is judged the same as the canonical engine stores.
+/// Sibling stores whose lossy predicate still lives with
+/// their caller (the launcher hotkey store, the scheduler
+/// store) are deliberately not guessed at from content: a
+/// document that is lossy for one store (a foreign key in
+/// `license.json`) is preserved verbatim by another's merge,
+/// and misjudging it would refuse healthy saves whenever the
+/// backup slots happen to be blocked. Those stores keep
 /// relying on their caller's preserve step (recorded for
 /// [`refuse_unpreserved_overwrite`] when it fails); their
 /// corrupt, wrong-shaped and duplicate-key originals are still
 /// caught by [`preserve_existing_store_before_overwrite`]
 /// itself, which needs no store identity.
-fn known_store_document_is_lossy(path: &Path, effective: &Path, text: &str) -> bool {
+///
+/// A renamed store (a custom `save_*_to` path written
+/// directly, a hard-link alias, a generic symlink target)
+/// defeats the name, so when no canonical name matches, the
+/// PAYLOAD being written may still identify the save — but
+/// only where its signature belongs to exactly one store
+/// among this writer's callers: the exact `{AutoStart: bool}`
+/// document the launcher-settings save writes, the exact
+/// `{Email, Code}` document the license save writes, and a
+/// settings document carrying several known settings keys
+/// (the real save writes the whole merged document; no other
+/// caller's payload carries even one settings key). Anything
+/// ambiguous is not guessed: an array-of-strings payload is
+/// as much the scheduler's probe-rotation sidecar as the
+/// recent list, so a renamed recent store keeps relying on
+/// [`save_recent_files_to`]'s preserve step, and a generic or
+/// opaque payload implies no store at all (see
+/// [`payload_store_shape`]).
+fn known_store_document_is_lossy(path: &Path, effective: &Path, payload: &str, text: &str) -> bool {
     for candidate in [path, effective] {
         let Some(name) = candidate.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -3076,8 +3125,52 @@ fn known_store_document_is_lossy(path: &Path, effective: &Path, text: &str) -> b
         if name.eq_ignore_ascii_case(LICENSE_FILE) {
             return license_document_is_lossy(text);
         }
+        if name.eq_ignore_ascii_case(LAUNCHER_SETTINGS_FILE) {
+            return launcher_settings_document_is_lossy(text);
+        }
     }
-    false
+    payload_signature_document_is_lossy(payload, text)
+}
+
+/// The renamed-store half of [`known_store_document_is_lossy`]:
+/// judge `text` by the one store whose save produces exactly
+/// this payload signature. `false` for every other payload —
+/// in particular arrays (recent vs probe-rotation ambiguity)
+/// and generic objects.
+fn payload_signature_document_is_lossy(payload: &str, text: &str) -> bool {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(payload)
+    else {
+        return false;
+    };
+    if map.len() == 1 && map.get("AutoStart").is_some_and(|v| v.is_boolean()) {
+        return launcher_settings_document_is_lossy(text);
+    }
+    if map.len() == 2
+        && map.get("Email").is_some_and(|v| v.is_string())
+        && map.get("Code").is_some_and(|v| v.is_string())
+    {
+        return license_document_is_lossy(text);
+    }
+    // A settings save writes the whole merged document (every
+    // known key, foreign keys preserved), so several known
+    // keys in one payload is a signature no other caller
+    // produces; a partial one- or two-key object stays
+    // unguessed. The known-key set is the serialized default
+    // document plus the window-geometry keys it omits while
+    // unset.
+    static KNOWN_SETTINGS_KEYS: std::sync::OnceLock<std::collections::HashSet<String>> =
+        std::sync::OnceLock::new();
+    let known = KNOWN_SETTINGS_KEYS.get_or_init(|| {
+        let mut keys: std::collections::HashSet<String> =
+            settings_to_json_map(&Settings::default())
+                .map(|doc| doc.keys().cloned().collect())
+                .unwrap_or_default();
+        for key in ["WindowTop", "WindowLeft", "WindowWidth", "WindowHeight"] {
+            keys.insert(key.to_string());
+        }
+        keys
+    });
+    map.keys().filter(|key| known.contains(*key)).count() >= 4 && settings_document_is_lossy(text)
 }
 
 /// The writer's own preserve check, run on the bytes actually
@@ -3091,8 +3184,10 @@ fn known_store_document_is_lossy(path: &Path, effective: &Path, text: &str) -> b
 /// payload implies a store shape (see [`payload_store_shape`])
 /// and the existing file is readable, judge it exactly as the
 /// preserve step would — corrupt or wrong-shaped, lossy for a
-/// store this module owns, or carrying a shadowed duplicate
-/// key — and `.bak`-preserve it under the same slot discipline,
+/// store whose predicate lives here (by canonical name, or by
+/// an unambiguous payload signature when renamed), or
+/// carrying a shadowed duplicate key — and `.bak`-preserve it
+/// under the same slot discipline,
 /// refusing with the standard slot-naming error when no slot
 /// can take the copy. A valid store needs no preserve and saves
 /// even with every slot blocked; an identical backup already in
@@ -3126,7 +3221,7 @@ fn preserve_existing_store_before_overwrite(
     );
     let reason = if !loadable {
         "is corrupt and could not be loaded"
-    } else if known_store_document_is_lossy(path, effective, &text) {
+    } else if known_store_document_is_lossy(path, effective, json, &text) {
         "contains entries that could not be loaded"
     } else if store_text_has_duplicate_keys(&text) {
         "contains duplicate keys that could not all be loaded"
@@ -9807,6 +9902,164 @@ mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(fs::read_to_string(&target).unwrap(), "{\"a\":1}");
+    }
+
+    /// The launcher-settings store is a sibling store whose
+    /// lossy predicate used to live only with its ui caller: a
+    /// direct writer call (or another process) that never ran
+    /// the caller's preserve step overwrote a wrong-typed
+    /// `AutoStart` / unknown-key original with no backup, even
+    /// with every slot blocked. The writer must judge
+    /// `launcher_settings.json` itself, like the canonical
+    /// engine stores: refuse with the original intact while no
+    /// slot can take it, preserve the exact bytes once one
+    /// frees, and let a valid document save with slots blocked.
+    #[test]
+    fn direct_write_refuses_lossy_launcher_settings_when_slots_blocked() {
+        for (tag, original) in [
+            (
+                "xproc-lossy-launcher-settings-type",
+                br#"{"AutoStart":"yes-please"}"#.as_slice(),
+            ),
+            (
+                "xproc-lossy-launcher-settings-unknown",
+                br#"{"AutoStart":true,"FutureKey":1}"#.as_slice(),
+            ),
+            (
+                "xproc-lossy-launcher-settings-numeric",
+                br#"{"AutoStart":1}"#.as_slice(),
+            ),
+        ] {
+            let dir = temp_file(tag).parent().unwrap().to_path_buf();
+            let path = dir.join("launcher_settings.json");
+            fs::write(&path, original).unwrap();
+            block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+            let err = write_json_atomic(&path, "{\"AutoStart\":true}").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{tag}");
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                original,
+                "{tag}: original destroyed"
+            );
+            // A freed slot takes the exact original bytes, then
+            // the write proceeds.
+            fs::remove_dir(bak_candidate(&path, 0)).unwrap();
+            write_json_atomic(&path, "{\"AutoStart\":true}").unwrap();
+            assert_eq!(
+                fs::read(bak_candidate(&path, 0)).unwrap(),
+                original,
+                "{tag}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), "{\"AutoStart\":true}");
+        }
+
+        // Valid launcher settings need no preserve: they save
+        // even with every slot blocked, as do an empty object
+        // (load defaults) and a case-variant canonical name's
+        // valid document.
+        for (tag, name, original) in [
+            (
+                "xproc-valid-launcher-settings",
+                "launcher_settings.json",
+                "{\"AutoStart\":true}",
+            ),
+            (
+                "xproc-empty-launcher-settings",
+                "launcher_settings.json",
+                "{}",
+            ),
+        ] {
+            let dir = temp_file(tag).parent().unwrap().to_path_buf();
+            let path = dir.join(name);
+            fs::write(&path, original).unwrap();
+            block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+            write_json_atomic(&path, "{\"AutoStart\":false}").unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "{\"AutoStart\":false}");
+        }
+    }
+
+    /// A renamed store (custom path, hard-link alias, generic
+    /// symlink target) defeats filename identity, so the writer
+    /// also recognises a save by its payload signature when
+    /// that signature belongs to exactly one store: the exact
+    /// `{AutoStart: bool}` / `{Email, Code}` documents those
+    /// saves write, and a settings document carrying several
+    /// known settings keys. A lossy original under such a
+    /// payload is preserved-or-refused like the canonical
+    /// name. Ambiguous payloads are deliberately NOT guessed:
+    /// an opaque token/size implies no store at all, an
+    /// array-of-strings is as much a scheduler probe-rotation
+    /// sidecar as a recent list, and a generic object is not
+    /// any store's save — all three keep replacing their
+    /// predecessor with slots blocked (no false-positive
+    /// refusal), which pins the boundary of the inference.
+    #[test]
+    fn direct_write_renamed_store_payload_signature_preserved_or_refused() {
+        for (tag, original, payload) in [
+            (
+                "xproc-renamed-launcher-settings",
+                br#"{"AutoStart":"yes-please","FutureKey":1}"#.as_slice(),
+                "{\"AutoStart\":true}",
+            ),
+            (
+                "xproc-renamed-license",
+                br#"{"Email":123,"Code":"XYZ","FutureKey":true}"#.as_slice(),
+                "{\"Email\":\"a@b.c\",\"Code\":\"XYZ\"}",
+            ),
+            (
+                "xproc-renamed-settings",
+                br#"{"PlaybackSpeed":"9","NumberOfPlaybacks":7}"#.as_slice(),
+                "{\"PlaybackSpeed\":9,\"NumberOfPlaybacks\":7,\
+                 \"PauseOnMouse\":false,\"HidePlayWnd\":false}",
+            ),
+        ] {
+            // `data.json`: no canonical name anywhere.
+            let path = temp_file(tag);
+            fs::write(&path, original).unwrap();
+            block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+            let err = write_json_atomic(&path, payload).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{tag}");
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                original,
+                "{tag}: original destroyed"
+            );
+            fs::remove_dir(bak_candidate(&path, 0)).unwrap();
+            write_json_atomic(&path, payload).unwrap();
+            assert_eq!(
+                fs::read(bak_candidate(&path, 0)).unwrap(),
+                original,
+                "{tag}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), payload, "{tag}");
+        }
+
+        // No false positives: opaque, ambiguous-array and
+        // generic-object payloads save with every slot blocked
+        // even over a lossy-looking predecessor.
+        let dir = temp_file("xproc-opaque-over-lossy")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let path = dir.join("launcher_settings.json");
+        fs::write(&path, "{\"AutoStart\":\"yes-please\"}").unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+        write_json_atomic(&path, "new-token").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new-token");
+        write_json_atomic(&path, "800,600").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "800,600");
+
+        let path = temp_file("xproc-ambiguous-array");
+        fs::write(&path, "[\"/a.mcr\",123,\"/a.mcr\"]").unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+        write_json_atomic(&path, "[\"/a.mcr\"]").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[\"/a.mcr\"]");
+
+        let path = temp_file("xproc-generic-object");
+        fs::write(&path, "{\"AutoStart\":\"yes-please\",\"FutureKey\":1}").unwrap();
+        block_bak_slots(&path, 0..MAX_BAK_SLOTS);
+        write_json_atomic(&path, "{\"a\":1}").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":1}");
     }
 
     /// Direct `write_json_atomic` (no preserve step first) also
