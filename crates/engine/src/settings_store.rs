@@ -2991,6 +2991,11 @@ fn sync_parent_dir(path: &Path) {
 /// - a hard-linked file (unix `nlink > 1`) is written in place so the
 ///   other links keep seeing the same content, accepting the
 ///   truncate risk only where rename would break link semantics;
+///   an other-owned file (unix owner != euid) likewise, so saving
+///   into a shared directory never silently replaces another
+///   user's file with one we own (or succeeds where the file was
+///   not writable by us at all) — the in-place open errors
+///   `PermissionDenied` instead;
 /// - when the tmp sibling cannot be created for lack of directory
 ///   permission (read-only directory) but the existing file itself
 ///   is writable, the write falls back in place — the original
@@ -3067,8 +3072,8 @@ fn same_existing_file(a: &Path, b: &Path) -> bool {
 /// permissions/xattrs (like overwriting through a truncating
 /// writer); a fresh destination gets the source's permissions,
 /// matching `fs::copy`. Symlinked destinations are followed,
-/// read-only destinations error, and the hard-link / read-only-
-/// directory cases fall back in place exactly like
+/// read-only destinations error, and the hard-link / other-owned /
+/// read-only-directory cases fall back in place exactly like
 /// [`write_file_atomic`]'s in-place fallback (space-preflighted,
 /// growth-first overwrite with snapshot rollback on failure,
 /// destination permissions kept — not `fs::copy`, which
@@ -3251,7 +3256,20 @@ fn write_file_atomic_core(
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if md.nlink() > 1 {
+            // Hard-linked, or owned by another user: the rename
+            // would swap the inode — the other link keeps serving
+            // the old content, and an other-owned file in a
+            // writable directory (the shared-folder case) is
+            // silently replaced by one WE own, locking its owner
+            // out of writing it; when it was not writable by us at
+            // all the save even succeeds where a truncating writer
+            // would have raised PermissionDenied (the chown
+            // carry-over cannot restore another user's ownership
+            // unprivileged). Write in place instead, preserving
+            // inode/owner/attributes exactly; a destination we
+            // cannot write then errors from the in-place open.
+            // SAFETY: geteuid has no preconditions.
+            if md.nlink() > 1 || md.uid() != unsafe { libc::geteuid() } {
                 if stopped() {
                     return Err(abort_err());
                 }
@@ -6862,9 +6880,21 @@ mod tests {
                 "empty xattr lost across .mcr save"
             );
             use std::os::unix::fs::PermissionsExt;
+            // When the setup chown landed, the file is other-owned
+            // and the save goes in place (never replace another
+            // user's inode): owner/xattrs/ACL above are preserved
+            // by construction, but the kernel clears setgid on the
+            // in-place write — exactly what a truncating writer
+            // would do to the same file. Unchowned, the rename
+            // path must restore the exact pre-save mode.
+            let expected_mode = if chowned {
+                pre_save_mode & !0o2000
+            } else {
+                pre_save_mode
+            };
             assert_eq!(
                 fs::metadata(&mcr).unwrap().permissions().mode() & 0o7777,
-                pre_save_mode,
+                expected_mode,
                 "setgid/mode lost across .mcr save"
             );
         }
@@ -8057,5 +8087,98 @@ mod tests {
         let err = write_json_atomic(&fifo, "{}").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+    }
+
+    /// The non-regular refusal must also hold through a symlink (the
+    /// save picker can hand back a link whose target is a FIFO or a
+    /// device) and for a directory destination: resolving the link
+    /// must not turn the refusal into a rename over the node, and
+    /// the link itself stays a link.
+    #[cfg(unix)]
+    #[test]
+    fn atomic_writers_refuse_symlink_to_non_regular_and_directory() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        let dir = temp_file("atomic-symlink-non-regular")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let fifo = dir.join("pipe.mcr");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+        let fifo_link = dir.join("link-to-pipe.mcr");
+        std::os::unix::fs::symlink(&fifo, &fifo_link).unwrap();
+        let err = write_file_atomic(&fifo_link, b"clobber").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(fs::symlink_metadata(&fifo_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+
+        let device_link = dir.join("link-to-device.mcr");
+        std::os::unix::fs::symlink("/dev/null", &device_link).unwrap();
+        let err = write_file_atomic(&device_link, b"clobber").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(fs::symlink_metadata(&device_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let err = write_file_atomic(&dir, b"clobber").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(dir.is_dir());
+    }
+
+    /// A macro owned by another user in a directory we can write
+    /// (the shared-folder case): the tmp+rename replace would
+    /// silently swap in a file WE own — the other user loses write
+    /// access to their own macro, and when the file was not
+    /// writable by us at all the save succeeds where a plain
+    /// truncating writer would have raised PermissionDenied. Like
+    /// the hard-link case the write must go in place, preserving
+    /// inode and owner; a not-writable destination then errors
+    /// from the in-place open instead of being clobbered.
+    /// Setup needs privilege to chown away (and the assertion is
+    /// the inode, which only the in-place path preserves), so
+    /// unprivileged runs skip like the xattr/owner test above.
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_other_owned_writes_in_place() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let dir = temp_file("atomic-other-owned")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let shared = dir.join("shared.mcr");
+        fs::write(&shared, "old").unwrap();
+        let c_path = std::ffi::CString::new(shared.as_os_str().as_bytes()).unwrap();
+        if unsafe { libc::chown(c_path.as_ptr(), 1000, 1000) } != 0 {
+            return;
+        }
+        let ino_before = fs::metadata(&shared).unwrap().ino();
+        write_file_atomic(&shared, b"new").unwrap();
+        let md = fs::metadata(&shared).unwrap();
+        assert_eq!(fs::read_to_string(&shared).unwrap(), "new");
+        assert_eq!(md.ino(), ino_before, "other-owned file was replaced");
+        assert_eq!((md.uid(), md.gid()), (1000, 1000), "owner lost on save");
+
+        // Same through a symlink: the resolved target is written
+        // in place and the link stays a link.
+        let target = dir.join("target.mcr");
+        fs::write(&target, "old").unwrap();
+        let c_target = std::ffi::CString::new(target.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::chown(c_target.as_ptr(), 1000, 1000) }, 0);
+        let link = dir.join("link.mcr");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let ino_before = fs::metadata(&target).unwrap().ino();
+        write_file_atomic(&link, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert_eq!(fs::metadata(&target).unwrap().ino(), ino_before);
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 }
