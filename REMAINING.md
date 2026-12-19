@@ -7,6 +7,38 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head ed08820: engine settings_store+csharp_runner
+  165/0, app scheduler 117/0, ui schedule_/launcher 112/0 under
+  Xvfb `-j1`; slice cross-checks for x86_64-pc-windows-gnu and
+  aarch64-apple-darwin pass): the shared JSON store writer now
+  judges `launcher.json` and the scheduler store (`scheduled.json`)
+  itself, not just via their callers' preserve step — the launcher
+  lossy predicate moved into the engine (ui caller shares it), a
+  new scheduler lossy predicate covers non-object elements, unknown
+  keys and unparseable Frequency/File/Time/numeric fields, and
+  renamed stores are recognised by unambiguous payload signatures
+  (exact launcher shape; scheduler entries with File+Frequency and
+  at least four known keys) without refusing opaque payloads or an
+  ambiguous empty array, so a direct writer call or another process
+  preserves or refuses instead of overwriting when every `.bak`
+  slot is blocked; RUN CSHARP on Linux now runs each phase under a
+  supervisor process that holds the subreaper role past phase exit,
+  so a daemon that setsids, orphans and loses its phase child
+  inside one sweep interval is adopted by the supervisor and still
+  dies on a pending stop/timeout, while a genuine normal completion
+  releases detached helpers to survive and a phase with no adopted
+  children exits immediately mirroring its status (socketpair or
+  old-kernel failure degrades to the previous polling behaviour);
+  and the dead pairwise schedule-prefill helper in dialogs_misc
+  (plus two other proven-dead schedule items) is removed, with the
+  production batch-lookup-to-dialog-spec path pinned by a new test.
+  Residuals: a renamed recent store and the probe-rotation sidecar
+  remain ambiguous array-of-strings payloads judged only by their
+  callers, an externally killed supervisor or a SIGKILLed recorder
+  still lets adopted setsid grandchildren escape, macOS has no
+  subreaper so its daemonise-and-orphan sweep window remains, and
+  real Windows/macOS/desktop behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head af8cc8c: engine settings_store 113/0 +
   csharp_runner 50/0, app scheduler 117/0, ui launcher_settings
   3/0 + existing_schedule_spec 3/0 under Xvfb `-j1`; slice
