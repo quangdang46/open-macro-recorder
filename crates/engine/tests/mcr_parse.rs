@@ -604,10 +604,12 @@ fn decode_csharp_bytes_bom_variants() {
 fn decode_csharp_bytes_invalid_utf8_is_cp1252() {
     let out = mcr::decode_csharp_bytes(&[b'D', b'E', 0xE9, b'L']);
     assert_eq!(out, "DE\u{e9}L");
-    // Odd-length UTF-16 tail gets one replacement char.
+    // Odd-length UTF-16 tail: the lone byte is dropped, not
+    // decoded as a replacement char (see
+    // `truncated_utf16_tail_drops_lone_byte`).
     let mut odd = vec![0xFF, 0xFE];
     odd.extend_from_slice(&[0x41, 0x00, 0x42]);
-    assert_eq!(mcr::decode_csharp_bytes(&odd), "A\u{FFFD}");
+    assert_eq!(mcr::decode_csharp_bytes(&odd), "A");
 }
 
 /// Encoding-audit regressions: an ANSI/Windows-1252-saved macro keeps
@@ -810,8 +812,7 @@ fn utf16_32_no_bom_cjk_payload_rescued_structurally() {
 /// Repeated leading BOMs (editor prepending its BOM to a file that
 /// already had one): keeping the extra U+FEFF silently dropped the
 /// first command — and shifted a `LABEL` payload so its `GOTO` no
-/// longer matched. All leading BOMs are stripped in every encoding;
-/// a mid-file U+FEFF is left alone.
+/// longer matched. All leading BOMs are stripped in every encoding.
 #[test]
 fn repeated_leading_boms_are_stripped() {
     // UTF-8 double/triple BOM.
@@ -835,11 +836,117 @@ fn repeated_leading_boms_are_stripped() {
     let mut le32 = vec![0xFF, 0xFE, 0x00, 0x00, 0xFF, 0xFE, 0x00, 0x00];
     le32.extend(src.chars().flat_map(|c| (c as u32).to_le_bytes()));
     assert_eq!(mcr::decode_csharp_bytes(&le32), src);
-    // Mid-file U+FEFF stays (pinned fixture behaviour).
-    assert_eq!(
-        mcr::decode_csharp_bytes("DELAY : 5\n\u{FEFF}DELAY : 6\n".as_bytes()),
-        "DELAY : 5\n\u{FEFF}DELAY : 6\n"
+}
+
+/// A U+FEFF at the start of a mid-file line (concatenated files, an
+/// editor inserting its BOM) used to silently drop that line's
+/// command — or shift a `LABEL` payload so its `GOTO` no longer
+/// matched. Line-start U+FEFFs are stripped at decode; a U+FEFF
+/// inside a line is payload and is kept verbatim.
+#[test]
+fn mid_file_line_start_boms_are_stripped_payload_kept() {
+    // LF, CRLF and lone-CR terminators, repeated BOMs, bare
+    // keyword and delay-prefix lines.
+    for src in [
+        "DELAY : 5\n\u{FEFF}DELAY : 6\n",
+        "DELAY : 5\r\n\u{FEFF}DELAY : 6\r\n",
+        "DELAY : 5\r\u{FEFF}DELAY : 6\r",
+        "DELAY : 5\n\u{FEFF}\u{FEFF}DELAY : 6\n",
+    ] {
+        let text = mcr::decode_csharp_bytes(src.as_bytes());
+        assert!(!text.contains('\u{FEFF}'), "{src:?} -> {text:?}");
+        let cmds = mcr::parse_commands(&text).unwrap();
+        let lines: Vec<String> = cmds.iter().map(|c| c.lock().unwrap().to_line()).collect();
+        assert_eq!(lines, vec!["DELAY : 5", "DELAY : 6"], "{src:?}");
+    }
+    let text = mcr::decode_csharp_bytes(
+        "GOTO : x\n\u{FEFF}LABEL : x\n\u{FEFF}ENDIF\n\u{FEFF}100 : DELAY : 6\n".as_bytes(),
     );
+    let cmds = mcr::parse_commands(&text).unwrap();
+    let lines: Vec<String> = cmds.iter().map(|c| c.lock().unwrap().to_line()).collect();
+    assert_eq!(
+        lines,
+        vec!["GOTO : x", "LABEL : x", "ENDIF", "DELAY : 100", "DELAY : 6"]
+    );
+    // Payload U+FEFF (not at line start) is kept verbatim.
+    let src = "TYPE TEXT : \u{FEFF}hi\nCOMMENT : a\u{FEFF}b\n";
+    let text = mcr::decode_csharp_bytes(src.as_bytes());
+    assert_eq!(text, src);
+    let cmds = mcr::parse_commands(&text).unwrap();
+    let lines: Vec<String> = cmds.iter().map(|c| c.lock().unwrap().to_line()).collect();
+    assert_eq!(
+        lines,
+        vec!["TYPE TEXT : \u{FEFF}hi", "COMMENT : a\u{FEFF}b"]
+    );
+    // Only the exact line-start position is stripped: a U+FEFF
+    // after leading spaces stays, and that line remains unknown.
+    let text = mcr::decode_csharp_bytes("DELAY : 5\n \u{FEFF}DELAY : 6\n".as_bytes());
+    assert_eq!(text, "DELAY : 5\n \u{FEFF}DELAY : 6\n");
+    assert_eq!(mcr::parse_commands(&text).unwrap().len(), 1);
+}
+
+/// A truncated UTF-16 tail (one lone trailing byte) in a no-BOM
+/// file used to reject the sniff entirely, so the whole macro
+/// opened EMPTY; with a BOM the byte became U+FFFD glued to the
+/// last line, aborting the load when that line ended in a numeric
+/// field. The lone byte is now dropped and the sniff judges the
+/// even prefix, so every complete command survives.
+#[test]
+fn truncated_utf16_tail_drops_lone_byte() {
+    let src = "DELAY : 5\r\nDELAY : 6";
+    for little_endian in [true, false] {
+        let mut bytes: Vec<u8> = src
+            .encode_utf16()
+            .flat_map(|u| {
+                if little_endian {
+                    u.to_le_bytes()
+                } else {
+                    u.to_be_bytes()
+                }
+            })
+            .collect();
+        bytes.push(0x0D); // first byte of a truncated final unit
+        let text = mcr::decode_csharp_bytes(&bytes);
+        assert_eq!(text, src, "little_endian={little_endian}");
+        let cmds = mcr::parse_commands(&text).unwrap();
+        let lines: Vec<String> = cmds.iter().map(|c| c.lock().unwrap().to_line()).collect();
+        assert_eq!(lines, vec!["DELAY : 5", "DELAY : 6"]);
+    }
+    // Odd tail after a final CRLF, and the CJK-heavy structural
+    // rescue path, both with no BOM.
+    for src in [
+        "DELAY : 5\r\nMouse : 1 : 2 : Click\r\n",
+        "TYPE TEXT : \u{4e2d}\u{6587}\u{4e2d}\u{6587}\u{4e2d}\u{6587}\r\nDELAY : 5",
+    ] {
+        let mut bytes: Vec<u8> = src.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        bytes.push(0x00);
+        assert_eq!(mcr::decode_csharp_bytes(&bytes), src, "{src:?}");
+    }
+    // With a BOM the lone byte is dropped too (no U+FFFD breaking
+    // the numeric field).
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend(src.encode_utf16().flat_map(|u| u.to_le_bytes()));
+    bytes.push(0x0D);
+    assert_eq!(mcr::decode_csharp_bytes(&bytes), src);
+    // Even-length truncation stays lossy by necessity: a lone
+    // surrogate tail decodes to U+FFFD on its own unknown line
+    // (complete commands before it survive), and a command cut
+    // mid-line still aborts the strict parse rather than being
+    // invented.
+    let mut bytes: Vec<u8> = "DELAY : 5\r\n"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    bytes.extend_from_slice(&[0x3D, 0xD8]); // lone high surrogate
+    let text = mcr::decode_csharp_bytes(&bytes);
+    assert_eq!(text, "DELAY : 5\r\n\u{FFFD}");
+    assert_eq!(mcr::parse_commands(&text).unwrap().len(), 1);
+    let cut: Vec<u8> = "DELAY : 5\r\nDELAY :"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let text = mcr::decode_csharp_bytes(&cut);
+    assert!(mcr::parse_commands(&text).is_err());
 }
 
 /// `GetCodeByKey`: `IndexOf("KeyCode") > -1` → `int.Parse(Substring(7))`

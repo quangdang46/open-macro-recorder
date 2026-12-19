@@ -570,8 +570,19 @@ pub fn parse_command_string_auto(text: &str) -> Result<Option<SharedCommand>, Pa
 /// * Repeated leading BOMs (an editor prepending its BOM to a file
 ///   that already had one) are all stripped — keeping the extra
 ///   U+FEFF would silently drop the first command (or shift a
-///   `LABEL` payload) and a later Save would bake that loss in. A
-///   U+FEFF later in the file is left alone.
+///   `LABEL` payload) and a later Save would bake that loss in.
+///   The same applies to a U+FEFF at the start of any later line
+///   (concatenated files, an editor inserting its BOM mid-file):
+///   line-start U+FEFFs are stripped, while a U+FEFF inside a line
+///   (e.g. in a `TYPE TEXT` payload) is left alone — the format is
+///   line-based, so a line-start U+FEFF can never be payload.
+/// * A truncated UTF-16 tail (one lone trailing byte) is dropped
+///   instead of decoded as U+FFFD: the byte carries no complete
+///   character, and a U+FFFD glued to the last line would corrupt
+///   it (a numeric field then aborts the whole load) or bake into
+///   a text payload on Save. The no-BOM sniff likewise judges the
+///   even prefix, so an odd-length no-BOM UTF-16 file still
+///   rescues instead of opening EMPTY.
 /// * A byte that is not valid UTF-8 (a macro hand-edited and saved as
 ///   Windows-1252/ANSI, e.g. `é` = `0xE9` in `TYPE TEXT`) decodes as
 ///   Windows-1252 instead of U+FFFD. Valid UTF-8 spans are kept verbatim,
@@ -680,16 +691,34 @@ fn decode_stream_reader(bytes: &[u8]) -> String {
     } else {
         decode_utf8_legacy(bytes)
     };
-    // Repeated leading BOMs: each branch above strips at most one, so
-    // a double-BOM file still starts with U+FEFF, which makes the
-    // first line unknown (silently dropped, then baked in by Save)
-    // or shifts a `LABEL`/`COMMENT` payload. A macro line can never
-    // legitimately start with U+FEFF, so strip them all. Mid-file
-    // U+FEFF is untouched.
-    match text.strip_prefix('\u{FEFF}') {
-        Some(rest) => rest.trim_start_matches('\u{FEFF}').to_string(),
-        None => text,
+    // Repeated/line-start BOMs: each branch above strips at most
+    // one leading BOM, so a double-BOM file still starts with
+    // U+FEFF, and a concatenated file can carry one at the start
+    // of a later line. Either makes that line unknown (silently
+    // dropped, then baked in by Save) or shifts a
+    // `LABEL`/`COMMENT` payload. A macro line can never
+    // legitimately start with U+FEFF, so strip them all at line
+    // starts only; U+FEFF inside a line is payload and untouched.
+    strip_line_start_boms(text)
+}
+
+/// Strip every U+FEFF at the start of a line (file start, or right
+/// after a `\r`/`\n` terminator). U+FEFF anywhere else — inside a
+/// `TYPE TEXT`/`COMMENT` payload, after leading spaces — is kept.
+fn strip_line_start_boms(text: String) -> String {
+    if !text.contains('\u{FEFF}') {
+        return text;
     }
+    let mut out = String::with_capacity(text.len());
+    let mut at_line_start = true;
+    for ch in text.chars() {
+        if at_line_start && ch == '\u{FEFF}' {
+            continue;
+        }
+        out.push(ch);
+        at_line_start = matches!(ch, '\r' | '\n');
+    }
+    out
 }
 
 /// UTF-8 decode where each byte that cannot start/continue a valid
@@ -807,15 +836,19 @@ fn sniff_utf32_no_bom(bytes: &[u8]) -> Option<bool> {
 
 /// Sniff UTF-16 without a BOM from the NUL pattern of its byte pairs:
 /// macro keywords/punctuation are ASCII/Latin-1, so in LE text the high
-/// byte of most pairs is `0x00` (BE: the low byte). Requires an even
-/// length, no U+0000 unit, at least 3/4 of pairs matching one direction
+/// byte of most pairs is `0x00` (BE: the low byte). Requires no
+/// U+0000 unit, at least 3/4 of pairs matching one direction
 /// (the rest may be e.g. Vietnamese units above U+00FF, whose bytes are
 /// both non-zero), a first char a macro could start with, and either a
 /// line break or all-printable text. A UTF-8 file would need 3/4 of its
 /// byte pairs to end in NUL to false-positive — such a file parses to
 /// ~nothing as UTF-8 anyway. Returns `Some(little_endian)`.
 fn sniff_utf16_no_bom(bytes: &[u8]) -> Option<bool> {
-    if bytes.len() < 8 || bytes.len() % 2 == 1 {
+    // A truncated final unit (odd trailing byte) must not reject
+    // the whole file — sniff the even prefix; `decode_utf16`
+    // drops the lone byte.
+    let bytes = &bytes[..bytes.len() & !1];
+    if bytes.len() < 8 {
         return None;
     }
     let pairs = bytes.len() / 2;
@@ -938,9 +971,10 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
     for ch in char::decode_utf16(units) {
         out.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
     }
-    if bytes.len() % 2 == 1 {
-        out.push(char::REPLACEMENT_CHARACTER);
-    }
+    // A lone trailing byte is a truncated final unit: it carries
+    // no complete character, so drop it rather than appending
+    // U+FFFD, which would corrupt the last line (a numeric field
+    // then aborts the whole load) or bake into a text payload.
     out
 }
 

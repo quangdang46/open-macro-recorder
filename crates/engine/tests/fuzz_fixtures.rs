@@ -383,10 +383,12 @@ fn fuzz73_multiline_crlf_file_and_multiline_diverge() {
 // ---------------------------------------------------------------------------
 
 /// Decode-level pins for every `74-fuzz-encoding-boms*` file. VERIFY:
-/// `decode_stream_reader`'s UTF-32-first sniff order, lone-surrogate and
-/// odd-tail U+FFFD production, and mid-file U+FEFF handling are compared
-/// against `File.OpenText`/`StreamReader` semantics — the U+FFFD counts
+/// `decode_stream_reader`'s UTF-32-first sniff order and
+/// lone-surrogate U+FFFD production are compared against
+/// `File.OpenText`/`StreamReader` semantics — the U+FFFD counts
 /// below are the PORT's actual output, not reference-confirmed.
+/// Mid-file line-start U+FEFF stripping and odd-tail byte dropping
+/// are deliberate data-loss rescues diverging from `StreamReader`.
 #[test]
 fn fuzz74_encoding_boms_decode_matrix() {
     // (name, expected decoded text, expected U+FFFD count, expected commands)
@@ -431,20 +433,21 @@ fn fuzz74_encoding_boms_decode_matrix() {
             2,
             &["MOUSE"],
         ),
-        // Mid-file UTF-8 BOM stays in the text (StreamReader only strips
-        // a leading BOM) -> the second DELAY line starts with U+FEFF and
-        // is unknown. VERIFY: .NET may treat U+FEFF as ignorable.
+        // Mid-file UTF-8 BOM at a line start is stripped at decode
+        // (data-loss rescue, like repeated leading BOMs) -> both
+        // DELAY lines parse instead of the second being unknown.
         (
             "74-fuzz-encoding-boms-ufeff-mid.mcr",
-            "DELAY : 5\n\u{FEFF}DELAY : 6\n",
+            "DELAY : 5\nDELAY : 6\n",
             0,
-            &["DELAY"],
+            &["DELAY", "DELAY"],
         ),
-        // Odd UTF-16 tail byte -> one trailing U+FFFD on its own line.
+        // Odd UTF-16 tail byte is dropped (truncated final unit),
+        // not decoded as a trailing U+FFFD.
         (
             "74-fuzz-encoding-boms-utf16-odd-tail.mcr",
-            "DELAY : 5\r\nMouse : 1 : 2 : Click\r\n\u{FFFD}",
-            1,
+            "DELAY : 5\r\nMouse : 1 : 2 : Click\r\n",
+            0,
             &["DELAY", "MOUSE"],
         ),
     ];
