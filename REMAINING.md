@@ -7,6 +7,32 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head 92346e4: engine csharp_runner+settings_store
+  133/0, app scheduler 110/0; slice cross-checks for
+  x86_64-pc-windows-gnu and aarch64-apple-darwin pass): RUN CSHARP
+  stop/timeout now group-kills daemonised grandchildren — probe/
+  build always spawn in their own process group and run does too
+  unless stdin is a terminal (SIGTTIN), closing the double-fork/
+  reparent escape from ppid enumeration (a grandchild that setsids
+  itself still escapes, and a SIGKILLed recorder cannot group-kill
+  on Linux); other-owned JSON stores (settings/license/recent and
+  every caller of the shared store writer, incl. a single-link
+  other-owned `.bak`) are written in place preserving inode/owner/
+  mode instead of rename-replaced at 0600, own files keep the
+  atomic 0600 rename and mode-tighten, unwritable other-owned
+  stores now error; and the probe-rotation sidecar load streams
+  through a bounded collector (8192 entries / 4 MiB retained)
+  instead of materializing the whole capped-16 MiB document,
+  with over-cap elements still fully validated so malformed-tail
+  and salvage semantics are unchanged. Residuals:
+  preserve-aside of an unreadable/over-cap other-owned store still
+  renames it aside, symlink/hardlink other-owned `.bak` still
+  rename-replaces (planted-symlink priority), in-place store
+  writes keep the crash torn-write window, the sidecar text is
+  still read as one capped 16 MiB block and its salvage fallback
+  materializes within the 4 MiB salvage bound, and real
+  Windows/macOS/desktop behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head 4b8bcef: app scheduler 108/0, engine
   csharp_runner+settings_store 130/0): the probe-rotation sidecar
   load is bounded (8192 entries / 4 MiB spelling bytes retained,
