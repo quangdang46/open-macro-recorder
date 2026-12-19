@@ -493,6 +493,10 @@ impl HotkeyManager {
         mods: HotkeyModifiers,
         callback: Box<dyn FnMut() + Send>,
     ) -> bool {
+        // Stray stored modifier bits arm identically to the
+        // canonical chord on every backend; bookkeeping must
+        // use that form or duplicates slip past the check.
+        let mods = mods.canonical();
         if !self.ensure_thread() {
             return false;
         }
@@ -611,6 +615,7 @@ impl HotkeyManager {
     }
 
     pub fn unregister(&self, vk: i32, mods: HotkeyModifiers) {
+        let mods = mods.canonical();
         // `thread_id == 0` means no pump ever ran: nothing to clean.
         let tid = self.thread_id.load(Ordering::Acquire);
         if tid == 0 {

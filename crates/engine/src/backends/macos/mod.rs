@@ -560,6 +560,10 @@ impl PlatformHost for MacosHost {
         mods: HotkeyModifiers,
         on_press: Box<dyn FnMut() + Send>,
     ) -> bool {
+        // Stray stored modifier bits arm identically to the
+        // canonical chord on every backend; bookkeeping must
+        // use that form or duplicates slip past the check.
+        let mods = mods.canonical();
         // Hold `hotkey_tap_init` across the WHOLE check+ensure+push —
         // `TryRegister` holds `_lock` for the same span, and it is
         // what makes the "hotkeys non-empty => live tap" invariant
@@ -603,6 +607,7 @@ impl PlatformHost for MacosHost {
     /// `MacHotkeyManager.Unregister` — remove every entry with this
     /// `(vk, mods)`; the tap stays alive while other hotkeys remain.
     fn unregister_hotkey(&self, vk: i32, mods: HotkeyModifiers) {
+        let mods = mods.canonical();
         self.hotkeys
             .lock()
             .unwrap_or_else(|e| e.into_inner())
