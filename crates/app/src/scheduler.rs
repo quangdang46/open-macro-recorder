@@ -117,9 +117,13 @@
 //!   unschedule UI exists in the specified behaviour — [`ScheduledMacros::remove`]
 //!   ports the specified `Remove` for completeness.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{
     offset::LocalResult, DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone,
@@ -599,7 +603,16 @@ impl ScheduledMacros {
     /// Returns the apply outcome and whether
     /// the store save landed ([`RegisterOutcome`]).
     pub fn register(&mut self, entry: &ScheduledMacro, env: &SchedulerEnv) -> RegisterOutcome {
-        let outcome = self.apply(entry, env);
+        // ONE bounded identity/presence probe for the new entry plus
+        // every stored spelling (see [`sched_file_keys`]): a stored
+        // entry on a dead network share must not hang the dialog OK
+        // inside a pairwise canonicalise, and the new file's
+        // presence check shares the same budget instead of probing
+        // again in `apply`.
+        let mut spellings: Vec<&str> = self.all.iter().map(|e| e.file.as_str()).collect();
+        spellings.push(entry.file.as_str());
+        let keys = sched_file_keys(&spellings);
+        let outcome = self.apply_with_presence(entry, env, sched_presence(&keys, &entry.file));
         // `btnOK_Click` -> `Apply(m)` THROWS on a plist write failure,
         // so the upsert+`Save` below never runs and the entry is NOT
         // persisted. `SkippedMissingFile` is not an exception — the
@@ -629,7 +642,7 @@ impl ScheduledMacros {
         let new_task_name = task_name(entry);
         let replaces = |e: &ScheduledMacro| {
             task_names_same_slot(&task_name(e), &new_task_name)
-                || same_scheduled_file(&e.file, &entry.file)
+                || same_sched_file_with_keys(&keys, &e.file, &entry.file)
         };
         let displaced: Vec<ScheduledMacro> = self
             .all
@@ -826,6 +839,20 @@ impl ScheduledMacros {
     /// boundary is more than the run window in the past — without
     /// running the macro — and logs that it did so.
     pub fn apply_all(&self, env: &SchedulerEnv) {
+        // ONE bounded probe batch for every stored spelling, shared
+        // by the dedup, presence and superseded checks below: the
+        // pairwise `same_scheduled_file` this replaces canonicalised
+        // both sides of every pair synchronously at startup, so one
+        // entry on a dead network share hung the launch (and a
+        // healthy store paid O(n^2) canonicalisations). Unknown
+        // (timed-out/skipped) spellings are conservatively NOT the
+        // same file as anything else and of unknown presence: both
+        // entries then apply/keep their registrations — a possible
+        // temporary double registration until a later startup can
+        // probe the share again — rather than merging two distinct
+        // entries or deleting another entry's registration.
+        let spellings: Vec<&str> = self.all.iter().map(|e| e.file.as_str()).collect();
+        let keys = sched_file_keys(&spellings);
         for (i, m) in self.all.iter().enumerate() {
             // Duplicate entries already on disk (hand-edited store,
             // one predating the task-name upsert key, or the same
@@ -839,7 +866,7 @@ impl ScheduledMacros {
             // until then.
             if self.all[i + 1..].iter().any(|later| {
                 task_names_same_slot(&task_name(later), &task_name(m))
-                    || same_scheduled_file(&later.file, &m.file)
+                    || same_sched_file_with_keys(&keys, &later.file, &m.file)
             }) {
                 continue;
             }
@@ -858,7 +885,9 @@ impl ScheduledMacros {
                 // all on Windows/Linux. The registration itself is
                 // left untouched (the file may be on a drive that
                 // is only temporarily absent); just say so.
-                if let Some(warning) = self.apply_all_gate_skip_warning(m, env) {
+                if let Some(warning) =
+                    self.apply_all_gate_skip_warning(m, env, sched_presence(&keys, &m.file))
+                {
                     openrecorder_engine::err_line!("{warning}");
                 }
                 continue;
@@ -869,8 +898,17 @@ impl ScheduledMacros {
             // Never discard the outcome: a failed heal is the
             // difference between "schedule works" and "macro
             // silently never runs" (see `apply_all_outcome_warning`).
-            let outcome = self.apply(m, env);
-            if let Some(warning) = Self::apply_all_outcome_warning(m, &outcome) {
+            let presence = sched_presence(&keys, &m.file);
+            let outcome = self.apply_with_presence(m, env, presence);
+            // Unknown presence already logged its own distinct
+            // line in `apply_with_presence`; the generic
+            // "macro file not found" warning would be a guess.
+            let warning = if presence.is_none() && outcome == ApplyOutcome::SkippedMissingFile {
+                None
+            } else {
+                Self::apply_all_outcome_warning(m, &outcome)
+            };
+            if let Some(warning) = warning {
                 openrecorder_engine::err_line!("{warning}");
             }
         }
@@ -898,7 +936,9 @@ impl ScheduledMacros {
         // one's.
         for (i, m) in self.all.iter().enumerate() {
             let later = &self.all[i + 1..];
-            if !later.iter().any(|e| same_scheduled_file(&e.file, &m.file))
+            if !later
+                .iter()
+                .any(|e| same_sched_file_with_keys(&keys, &e.file, &m.file))
                 || later
                     .iter()
                     .any(|e| task_names_same_slot(&task_name(e), &task_name(m)))
@@ -927,8 +967,14 @@ impl ScheduledMacros {
         &self,
         m: &ScheduledMacro,
         env: &SchedulerEnv,
+        presence: Option<bool>,
     ) -> Option<String> {
-        if Path::new(&m.file).is_file() || !self.os_registration_recorded(m, env) {
+        // Only a PROVEN-missing file warns: `presence` is `None`
+        // when the bounded probe could not verify the spelling
+        // (dead share / budget spent), and claiming "not found"
+        // then would be a guess. The registration is left
+        // untouched either way.
+        if presence != Some(false) || !self.os_registration_recorded(m, env) {
             return None;
         }
         Self::apply_all_outcome_warning(m, &ApplyOutcome::SkippedMissingFile)
@@ -1142,11 +1188,41 @@ impl ScheduledMacros {
 
     /// `Apply(m)`: skip missing files, then dispatch per-OS.
     pub fn apply(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> ApplyOutcome {
+        let keys = sched_file_keys(&[m.file.as_str()]);
+        self.apply_with_presence(m, env, sched_presence(&keys, &m.file))
+    }
+
+    /// [`apply`](Self::apply) with the macro file's presence
+    /// already probed by the caller's bounded batch: `Some(true)`
+    /// present, `Some(false)` proven missing (or not a regular
+    /// file), `None` unverifiable within the probe budget (dead
+    /// network share, skip window, budget spent on earlier
+    /// spellings). Unverifiable is treated like missing — no new
+    /// registration is written and any existing one is left
+    /// untouched, so the schedule heals on a later startup once
+    /// the share answers — but logged distinctly, since the file
+    /// may well exist.
+    fn apply_with_presence(
+        &self,
+        m: &ScheduledMacro,
+        env: &SchedulerEnv,
+        presence: Option<bool>,
+    ) -> ApplyOutcome {
         // `File.Exists` early-return — inherited from the reference implementation
         // (`ScheduledMacros.Apply`); false for directories, unlike
         // `Path::exists`.
-        if !Path::new(&m.file).is_file() {
-            return ApplyOutcome::SkippedMissingFile;
+        match presence {
+            Some(true) => {}
+            Some(false) => return ApplyOutcome::SkippedMissingFile,
+            None => {
+                openrecorder_engine::err_line!(
+                    "openrecorder: could not verify scheduled macro {} within the \
+                     probe budget (unresponsive filesystem?); leaving any existing \
+                     scheduled task unchanged",
+                    m.file
+                );
+                return ApplyOutcome::SkippedMissingFile;
+            }
         }
         let (hh, mm) = parse_time(&m.time);
         // ONE effective OneTime boundary computation, shared by the
@@ -2248,21 +2324,288 @@ fn task_names_same_slot_fold(a: &str, b: &str, fold_case: bool) -> bool {
     a == b || (fold_case && a.to_lowercase() == b.to_lowercase())
 }
 
+/// Identity/presence key for one scheduled-macro spelling,
+/// resolved by a single bounded filesystem probe
+/// ([`sched_file_keys`]): whether it is a regular file right now,
+/// its hard-link identity where the platform exposes one, and
+/// its symlink-resolved normalized path (deepest existing
+/// ancestor canonicalised, so a deleted file still keys by its
+/// normalized spelling and a symlinked directory cannot hide an
+/// alias). Two spellings are the same scheduled file when their
+/// hard identities match or their resolved paths are equal under
+/// the platform's case rules — the same verdict the pairwise
+/// [`crate::paths_same`] gave, computed per spelling so a whole
+/// store can be keyed once under one budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SchedFileKey {
+    is_file: bool,
+    hard: Option<(u64, u64)>,
+    resolved: PathBuf,
+}
+
+/// The synchronous probe itself. Every call in here —
+/// `is_file`, metadata, canonicalise — can block for the
+/// filesystem's own timeout on a dead network share, so this
+/// must only ever run on the bounded worker thread in
+/// [`sched_file_keys_bounded`], never on a startup/dialog path.
+fn probe_sched_file(spelling: &str) -> SchedFileKey {
+    let path = Path::new(spelling);
+    SchedFileKey {
+        is_file: path.is_file(),
+        hard: crate::file_hard_identity(path),
+        resolved: crate::normalized_symlink_aware(path),
+    }
+}
+
+/// Total time one scheduler identity/presence batch (startup
+/// `apply_all`, dialog prefill/collision, `register`) may spend
+/// probing stored spellings before the rest are treated as
+/// unknown. Local probes are sub-millisecond and a healthy LAN
+/// share answers in a few round trips, so this never bites in
+/// normal use; it exists for the stored entry whose network
+/// share is dead, where a synchronous canonicalise on the
+/// startup path blocks for the filesystem's own timeout — tens
+/// of seconds on SMB, potentially unbounded on a hard-mounted
+/// NFS export. The shared [`crate::paths_same`] deliberately
+/// does NOT gain this timeout: the compile overwrite guards
+/// rely on its unbounded verdict.
+const SCHED_PROBE_BUDGET: StdDuration = StdDuration::from_millis(500);
+
+/// How long a spelling whose probe timed out is skipped
+/// (treated as unknown without probing) before it is tried
+/// again. Without this, every dialog open / startup would pay
+/// the full budget again while the dead entry sits in the
+/// store, and each attempt would leave another worker thread
+/// parked inside the filesystem call. With it, at most one
+/// parked worker per distinct dead spelling per TTL window; if
+/// the share comes back, identity/presence checks resume on
+/// their own.
+const SCHED_PROBE_SKIP_TTL: StdDuration = StdDuration::from_secs(300);
+
+/// Spellings whose probe timed out, mapped to when they may be
+/// probed again. Process-wide: startup, dialog and register
+/// batches share it.
+static SCHED_PROBE_TIMED_OUT: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+
+enum SchedProbeMsg {
+    Started(usize),
+    Done(usize, SchedFileKey),
+}
+
+/// Bounded identity/presence keys for `spellings`: each distinct
+/// non-empty spelling maps to its [`SchedFileKey`], or to `None`
+/// when it could not be verified within the budget (timed out,
+/// still in its skip window, behind a stuck spelling, or the
+/// worker could not spawn). `None` is UNKNOWN, never a guess:
+/// identity checks treat it as not-the-same-file and presence
+/// checks as unverifiable, so a dead share can at worst leave
+/// two entries/registrations in place temporarily — it can
+/// never merge two distinct entries or delete another entry's
+/// registration.
+fn sched_file_keys(spellings: &[&str]) -> HashMap<String, Option<SchedFileKey>> {
+    sched_file_keys_bounded(
+        spellings,
+        SCHED_PROBE_BUDGET,
+        &SCHED_PROBE_TIMED_OUT,
+        probe_sched_file,
+    )
+}
+
+/// [`sched_file_keys`] with the probe and the timed-out registry
+/// injected, so the slow-filesystem behaviour is testable
+/// without a real dead share.
+///
+/// Probing runs on ONE worker thread for the whole batch (never
+/// one thread per spelling) and results stream back as they
+/// land: spellings resolved before the budget expires keep
+/// their key, the spelling still in flight at expiry and any
+/// not yet attempted stay unknown. Only the in-flight spelling
+/// is recorded as timed out — the ones behind it were never
+/// probed and must not be poisoned; the next batch probes them
+/// with the dead one skipped. The worker is detached, never
+/// joined: if the filesystem call eventually returns it
+/// observes the cancellation flag (or the closed channel) and
+/// exits, so a hung share parks at most the one thread per
+/// distinct dead spelling per skip-TTL window instead of
+/// hanging startup. A zero budget (or a failed thread spawn)
+/// keys everything unknown without probing.
+fn sched_file_keys_bounded<F>(
+    spellings: &[&str],
+    budget: StdDuration,
+    timed_out: &Mutex<Option<HashMap<String, Instant>>>,
+    probe: F,
+) -> HashMap<String, Option<SchedFileKey>>
+where
+    F: Fn(&str) -> SchedFileKey + Send + 'static,
+{
+    let mut keys: HashMap<String, Option<SchedFileKey>> = HashMap::new();
+    for spelling in spellings {
+        if !spelling.is_empty() {
+            keys.entry((*spelling).to_string()).or_insert(None);
+        }
+    }
+    if budget.is_zero() || keys.is_empty() {
+        return keys;
+    }
+    // Distinct spellings worth probing, in first-seen order.
+    // Spellings still inside their skip window stay unknown.
+    let now = Instant::now();
+    let mut work: Vec<String> = Vec::new();
+    {
+        let mut registry = timed_out.lock().unwrap_or_else(|e| e.into_inner());
+        let registry = registry.get_or_insert_with(HashMap::new);
+        registry.retain(|_, retry_at| *retry_at > now);
+        for spelling in spellings {
+            if spelling.is_empty()
+                || registry.contains_key(*spelling)
+                || work.iter().any(|w| w == spelling)
+            {
+                continue;
+            }
+            work.push((*spelling).to_string());
+        }
+    }
+    if work.is_empty() {
+        return keys;
+    }
+    let work = Arc::new(work);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<SchedProbeMsg>();
+    let worker_work = Arc::clone(&work);
+    let worker_cancelled = Arc::clone(&cancelled);
+    let spawned = std::thread::Builder::new()
+        .name("scheduler-probe".to_string())
+        .spawn(move || {
+            for (pos, spelling) in worker_work.iter().enumerate() {
+                if worker_cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+                if tx.send(SchedProbeMsg::Started(pos)).is_err() {
+                    break;
+                }
+                let key = probe(spelling);
+                if tx.send(SchedProbeMsg::Done(pos, key)).is_err() {
+                    break;
+                }
+            }
+        });
+    if spawned.is_err() {
+        return keys;
+    }
+    let deadline = Instant::now() + budget;
+    let mut in_flight: Option<usize> = None;
+    let mut done = 0usize;
+    let mut budget_expired = false;
+    while done < work.len() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            budget_expired = true;
+            break;
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(SchedProbeMsg::Started(pos)) => in_flight = Some(pos),
+            Ok(SchedProbeMsg::Done(pos, key)) => {
+                in_flight = None;
+                done += 1;
+                keys.insert(work[pos].clone(), Some(key));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                budget_expired = true;
+                break;
+            }
+            // Worker died (a panicking probe): whatever already
+            // landed stands, the rest stays unknown.
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if budget_expired {
+        // Only the spelling actually inside the filesystem call
+        // is known-slow; record just that one. (Also covers the
+        // Started-arrived-just-as-the-budget-ran-out edge, where
+        // no recv ever times out.)
+        if let Some(pos) = in_flight {
+            let mut registry = timed_out.lock().unwrap_or_else(|e| e.into_inner());
+            registry
+                .get_or_insert_with(HashMap::new)
+                .insert(work[pos].clone(), Instant::now() + SCHED_PROBE_SKIP_TTL);
+        }
+    }
+    cancelled.store(true, Ordering::Relaxed);
+    keys
+}
+
+/// Presence of `spelling` from a probed batch: `Some(true)`
+/// regular file, `Some(false)` proven missing/not-a-file,
+/// `None` unknown (unverifiable within the budget, or never
+/// probed). Callers must not collapse `None` into either
+/// verdict where the distinction is user-visible.
+fn sched_presence(keys: &HashMap<String, Option<SchedFileKey>>, spelling: &str) -> Option<bool> {
+    keys.get(spelling)
+        .and_then(|key| key.as_ref().map(|k| k.is_file))
+}
+
+/// Whether two spellings name the same scheduled file, given a
+/// probed batch. An identical non-empty spelling is the same
+/// file by construction and needs no probe (so an exact-match
+/// prefill still hits while its share is dead). Any other pair
+/// needs BOTH keys: hard-link identity, or equal resolved
+/// paths under the platform's case rules. An unknown key on
+/// either side is conservatively NOT the same file — never a
+/// lexical guess, which could merge two distinct entries (a
+/// `..` detour across a symlink does not collapse lexically)
+/// or delete another entry's registration. The cost of a
+/// timeout is a possible temporary double entry/registration
+/// for one file, healed by the next batch that can probe the
+/// share. Empty spellings never match (an empty path normalizes
+/// to the cwd, which is not a macro file).
+fn same_sched_file_with_keys(
+    keys: &HashMap<String, Option<SchedFileKey>>,
+    a: &str,
+    b: &str,
+) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    match (keys.get(a), keys.get(b)) {
+        (Some(Some(x)), Some(Some(y))) => {
+            (x.hard.is_some() && x.hard == y.hard) || crate::paths_eq(&x.resolved, &y.resolved)
+        }
+        _ => false,
+    }
+}
+
 /// Whether two stored/opened spellings name the same macro file:
-/// exact match, or [`crate::paths_same`] identity — symlink,
-/// hard-link, `./`/`../` detour, relative-vs-absolute and (where
-/// the filesystem folds case) case-variant spellings of one file
+/// exact match, or bounded-probe identity — symlink, hard-link,
+/// `./`/`../` detour, relative-vs-absolute and (where the
+/// filesystem folds case) case-variant spellings of one file
 /// all match, while a deleted file falls back to normalized
 /// spelling comparison instead of failing. Every schedule-identity
 /// comparison — dialog prefill, collision confirm, store upsert,
-/// `apply_all` superseded check — goes through here so they cannot
-/// disagree: an exact-string compare let a differently-spelled
-/// symlink open the dialog on fresh defaults and register a second
-/// OS task that ran the same macro twice. Empty spellings never
-/// match (an empty path normalizes to the cwd, which is not a
-/// macro file).
+/// `apply_all` superseded check — goes through this identity so
+/// they cannot disagree: an exact-string compare let a
+/// differently-spelled symlink open the dialog on fresh defaults
+/// and register a second OS task that ran the same macro twice.
+///
+/// The probe is bounded ([`sched_file_keys`]): a spelling on a
+/// dead network share cannot hang the caller, and an
+/// unverifiable pair is conservatively NOT the same file (see
+/// [`same_sched_file_with_keys`]). Batch callers (`apply_all`,
+/// `register`, [`colliding_schedule_entry`]) probe the whole
+/// store once under one budget instead of calling this pairwise;
+/// the dialog prefill's per-entry calls share the skip registry,
+/// so a dead spelling costs the budget at most once per TTL
+/// window. Empty spellings never match.
 pub fn same_scheduled_file(a: &str, b: &str) -> bool {
-    !a.is_empty() && !b.is_empty() && (a == b || crate::paths_same(Path::new(a), Path::new(b)))
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let keys = sched_file_keys(&[a, b]);
+    same_sched_file_with_keys(&keys, a, b)
 }
 
 /// The stored entry that registering `macro_file_path` would silently
@@ -2282,6 +2625,11 @@ pub fn same_scheduled_file(a: &str, b: &str) -> bool {
 /// defaults. With duplicate entries (hand-edited store)
 /// the last one is the effective registration, so it is the one
 /// returned.
+///
+/// Identity is probed as ONE bounded batch over the entries plus
+/// the candidate: an unverifiable entry is conservatively not
+/// the same file, so a same-slot entry still surfaces for the
+/// confirm instead of being silently overwritten on a guess.
 pub fn colliding_schedule_entry<'a>(
     entries: &'a [ScheduledMacro],
     macro_file_path: &str,
@@ -2291,8 +2639,12 @@ pub fn colliding_schedule_entry<'a>(
         ..ScheduledMacro::default()
     };
     let name = task_name(&probe);
+    let mut spellings: Vec<&str> = entries.iter().map(|e| e.file.as_str()).collect();
+    spellings.push(macro_file_path);
+    let keys = sched_file_keys(&spellings);
     entries.iter().rev().find(|e| {
-        !same_scheduled_file(&e.file, macro_file_path) && task_names_same_slot(&task_name(e), &name)
+        !same_sched_file_with_keys(&keys, &e.file, macro_file_path)
+            && task_names_same_slot(&task_name(e), &name)
     })
 }
 
@@ -5213,13 +5565,15 @@ mod tests {
         let m = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
         assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
         assert!(
-            store.apply_all_gate_skip_warning(&m, &env).is_none(),
+            store
+                .apply_all_gate_skip_warning(&m, &env, Some(true))
+                .is_none(),
             "file present: quiet"
         );
 
         fs::remove_file(&mcr).unwrap();
         let warning = store
-            .apply_all_gate_skip_warning(&m, &env)
+            .apply_all_gate_skip_warning(&m, &env, Some(false))
             .expect("missing file with a recorded registration warns");
         assert!(warning.contains("macro file not found"), "{warning}");
         // The startup path itself neither re-registers nor removes
@@ -5232,7 +5586,12 @@ mod tests {
 
         // Never registered: nothing fires at the dead path, quiet.
         let unregistered = ScheduledMacros::at_path(dir.join("other.json"));
-        assert!(unregistered.apply_all_gate_skip_warning(&m, &env).is_none());
+        assert!(unregistered
+            .apply_all_gate_skip_warning(&m, &env, Some(false))
+            .is_none());
+        // Unverifiable presence (dead share / probe budget) is
+        // not a proven-missing file: no "not found" guess.
+        assert!(store.apply_all_gate_skip_warning(&m, &env, None).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6563,6 +6922,12 @@ mod tests {
         let alias = alias.to_string_lossy().into_owned();
 
         assert!(same_scheduled_file(&real, &alias), "symlink spelling");
+        let hard = dir.join("hard.mcr");
+        fs::hard_link(dir.join("real.mcr"), &hard).unwrap();
+        assert!(
+            same_scheduled_file(&real, &hard.to_string_lossy()),
+            "hard-link spelling"
+        );
         assert!(same_scheduled_file(
             &real,
             &dir.join(".").join("real.mcr").to_string_lossy()
@@ -6604,6 +6969,282 @@ mod tests {
         assert!(
             colliding_schedule_entry(&entries, &alias).is_none(),
             "different basename never collides"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A stored spelling on a dead network share: probing it
+    /// blocks for the filesystem's own timeout, and the identity
+    /// checks run synchronously at startup / dialog open. The
+    /// batch must give up at the budget, keep keys already
+    /// resolved, leave the stuck spelling (and the unattempted
+    /// ones behind it) UNKNOWN — conservatively not-the-same
+    /// file and of unknown presence, never a lexical guess that
+    /// could merge distinct entries — and remember ONLY the
+    /// stuck spelling so the next batch neither pays the budget
+    /// again nor parks another worker in the dead filesystem.
+    /// The stuck probe is channel-blocked, not slept, so the
+    /// test is deterministic and releases the worker at the end.
+    #[test]
+    fn sched_probe_timeout_is_unknown_not_same_and_is_remembered() {
+        let timed_out: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+        let spellings = ["fast-a", "alias-a", "slow", "fast-b", "slow"];
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let started = Instant::now();
+        let keys = sched_file_keys_bounded(
+            &spellings,
+            StdDuration::from_millis(250),
+            &timed_out,
+            move |p| {
+                if p == "slow" {
+                    // Park until the test releases us (sender
+                    // dropped): the dead-share stand-in.
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+                SchedFileKey {
+                    is_file: true,
+                    hard: None,
+                    resolved: PathBuf::from(if p == "alias-a" {
+                        "/resolved/fast-a".to_string()
+                    } else {
+                        format!("/resolved/{p}")
+                    }),
+                }
+            },
+        );
+        assert!(
+            started.elapsed() < StdDuration::from_millis(1500),
+            "batch must not wait out the stuck probe: {:?}",
+            started.elapsed()
+        );
+        assert!(keys["fast-a"].is_some());
+        assert!(keys["alias-a"].is_some());
+        assert_eq!(keys["slow"], None, "stuck spelling is unknown");
+        // Behind the stuck spelling: never attempted, unknown for
+        // now — but not poisoned in the registry.
+        assert_eq!(keys["fast-b"], None);
+        // Resolved alias identity still matches; unknown never
+        // merges with anything but its exact spelling, and its
+        // presence is unverifiable rather than missing.
+        assert!(same_sched_file_with_keys(&keys, "fast-a", "alias-a"));
+        assert!(!same_sched_file_with_keys(&keys, "fast-a", "slow"));
+        assert!(!same_sched_file_with_keys(&keys, "slow", "fast-b"));
+        assert!(same_sched_file_with_keys(&keys, "slow", "slow"));
+        assert_eq!(sched_presence(&keys, "fast-a"), Some(true));
+        assert_eq!(sched_presence(&keys, "slow"), None);
+        {
+            let registry = timed_out.lock().unwrap();
+            let registry = registry.as_ref().unwrap();
+            assert!(registry.contains_key("slow"));
+            assert!(!registry.contains_key("fast-b"));
+            assert!(!registry.contains_key("fast-a"));
+        }
+        // Release the parked worker; it observes cancellation /
+        // the closed channel and exits instead of lingering.
+        drop(release_tx);
+
+        // Next batch: the stuck spelling is skipped without
+        // probing (the probe must not even be called for it),
+        // duplicates probe once, and the previously unattempted
+        // spelling now resolves.
+        let probed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let probed_in_worker = Arc::clone(&probed);
+        let keys = sched_file_keys_bounded(
+            &spellings,
+            StdDuration::from_secs(5),
+            &timed_out,
+            move |p| {
+                probed_in_worker.lock().unwrap().push(p.to_string());
+                SchedFileKey {
+                    is_file: true,
+                    hard: None,
+                    resolved: PathBuf::from(format!("/resolved/{p}")),
+                }
+            },
+        );
+        assert_eq!(
+            *probed.lock().unwrap(),
+            [
+                "fast-a".to_string(),
+                "alias-a".to_string(),
+                "fast-b".to_string()
+            ]
+        );
+        assert_eq!(keys["slow"], None);
+        assert!(keys["fast-b"].is_some());
+    }
+
+    /// An expired skip entry is probed again (the share may be
+    /// back), a proven-missing file keys as present-but-not-a-file
+    /// (distinct from unknown), identical spellings probe once,
+    /// empty spellings are never keyed, and a zero budget probes
+    /// nothing at all.
+    #[test]
+    fn sched_probe_skip_expires_and_zero_budget_never_probes() {
+        let timed_out: Mutex<Option<HashMap<String, Instant>>> =
+            Mutex::new(Some(HashMap::from([(
+                "back".to_string(),
+                Instant::now() - StdDuration::from_secs(1),
+            )])));
+        let spellings = ["back", "missing", "missing", ""];
+        let probed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let probed_in_worker = Arc::clone(&probed);
+        let keys = sched_file_keys_bounded(
+            &spellings,
+            StdDuration::from_secs(5),
+            &timed_out,
+            move |p| {
+                probed_in_worker.lock().unwrap().push(p.to_string());
+                SchedFileKey {
+                    is_file: p == "back",
+                    hard: None,
+                    resolved: PathBuf::from(format!("/resolved/{p}")),
+                }
+            },
+        );
+        assert_eq!(
+            *probed.lock().unwrap(),
+            ["back".to_string(), "missing".to_string()]
+        );
+        assert_eq!(keys.len(), 2, "empty spelling is never keyed");
+        assert_eq!(sched_presence(&keys, "back"), Some(true));
+        assert_eq!(sched_presence(&keys, "missing"), Some(false));
+
+        let keys = sched_file_keys_bounded(&spellings, StdDuration::ZERO, &timed_out, |_| {
+            panic!("zero budget must not probe")
+        });
+        assert!(keys.values().all(|k| k.is_none()));
+        assert!(!same_sched_file_with_keys(&keys, "back", "missing"));
+        assert!(same_sched_file_with_keys(&keys, "back", "back"));
+        assert!(!same_sched_file_with_keys(&keys, "", ""));
+    }
+
+    /// Hard-link identity matches across different resolved
+    /// paths; different identities at different paths do not;
+    /// an unknown side never matches a different spelling.
+    #[test]
+    fn same_sched_file_with_keys_hard_identity_and_unknown() {
+        let key = |hard: Option<(u64, u64)>, resolved: &str| {
+            Some(SchedFileKey {
+                is_file: true,
+                hard,
+                resolved: PathBuf::from(resolved),
+            })
+        };
+        let keys: HashMap<String, Option<SchedFileKey>> = HashMap::from([
+            ("a".to_string(), key(Some((7, 42)), "/x/a.mcr")),
+            ("link".to_string(), key(Some((7, 42)), "/y/link.mcr")),
+            ("other".to_string(), key(Some((7, 43)), "/x/other.mcr")),
+            ("dead".to_string(), None),
+        ]);
+        assert!(same_sched_file_with_keys(&keys, "a", "link"));
+        assert!(!same_sched_file_with_keys(&keys, "a", "other"));
+        assert!(!same_sched_file_with_keys(&keys, "a", "dead"));
+        assert!(!same_sched_file_with_keys(&keys, "dead", "other"));
+        assert_eq!(sched_presence(&keys, "dead"), None);
+        assert_eq!(sched_presence(&keys, "unprobed"), None);
+    }
+
+    /// End to end with a spelling inside its skip window (the
+    /// state a dead-share timeout leaves behind): the alias is
+    /// conservatively NOT the same file, so the collision
+    /// confirm still fires for a same-basename entry, `register`
+    /// keeps both entries instead of merging/displacing, `apply`
+    /// writes no registration for the unverifiable file, and
+    /// `apply_all` never removes the "superseded" registration
+    /// on a guess. The possible temporary double entry is the
+    /// accepted cost; merging or deleting on a guess is not.
+    #[cfg(unix)]
+    #[test]
+    fn unverifiable_spelling_never_merges_or_removes() {
+        let dir = tmpdir("sched_unknown");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+        let real = dir.join("a").join("x.mcr");
+        fs::write(&real, "DELAY : 1\n").unwrap();
+        // Same-basename symlink (collision shape) and a
+        // differently-named symlink (register/superseded shape),
+        // both really the same file as `real`.
+        let same_base_alias = dir.join("b").join("x.mcr");
+        std::os::unix::fs::symlink(&real, &same_base_alias).unwrap();
+        let alias = dir.join("alias.mcr");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let real_s = real.to_string_lossy().into_owned();
+        let same_base_s = same_base_alias.to_string_lossy().into_owned();
+        let alias_s = alias.to_string_lossy().into_owned();
+
+        // Seed both alias spellings as recently timed out; the
+        // guard removes them even if an assertion fails, so no
+        // other test inherits the skip.
+        struct SeedGuard(Vec<String>);
+        impl Drop for SeedGuard {
+            fn drop(&mut self) {
+                let mut registry = SCHED_PROBE_TIMED_OUT
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(registry) = registry.as_mut() {
+                    for spelling in &self.0 {
+                        registry.remove(spelling);
+                    }
+                }
+            }
+        }
+        let _seed = SeedGuard(vec![same_base_s.clone(), alias_s.clone()]);
+        {
+            let mut registry = SCHED_PROBE_TIMED_OUT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let registry = registry.get_or_insert_with(HashMap::new);
+            for spelling in [&same_base_s, &alias_s] {
+                registry.insert(
+                    spelling.clone(),
+                    Instant::now() + StdDuration::from_secs(60),
+                );
+            }
+        }
+
+        // Collision: unknown identity + same slot => warn, where
+        // a probed alias would silently edit its own entry.
+        let entries = vec![file_entry(&real_s, Frequency::Daily)];
+        assert_eq!(
+            colliding_schedule_entry(&entries, &same_base_s)
+                .unwrap()
+                .file,
+            real_s
+        );
+        assert!(!same_scheduled_file(&real_s, &alias_s));
+        assert!(same_scheduled_file(&alias_s, &alias_s), "exact spelling");
+
+        // Register: presence unverifiable => no OS registration
+        // written; identity unknown => the stored entry is kept
+        // alongside instead of replaced/displaced.
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(file_entry(&real_s, Frequency::Daily));
+        let env = test_env(Rec::default(), dir.join("LaunchAgents"));
+        let outcome = store.register(&file_entry(&alias_s, Frequency::Weekly), &env);
+        assert_eq!(outcome.apply, ApplyOutcome::SkippedMissingFile);
+        assert_eq!(outcome.save_error, None);
+        assert_eq!(store.all.len(), 2, "no merge on a guess: {:?}", store.all);
+
+        // apply_all: the unverifiable earlier entry must not be
+        // treated as superseded by the later same-file entry —
+        // its registration is never removed on a guess.
+        let mut store2 = ScheduledMacros::at_path(dir.join("scheduled2.json"));
+        let alias_entry = file_entry(&alias_s, Frequency::Daily);
+        store2.all.push(alias_entry.clone());
+        store2.all.push(file_entry(&real_s, Frequency::Weekly));
+        let rec = Rec::default();
+        let env2 = test_env(rec.clone(), dir.join("LaunchAgents2"));
+        store2.apply_all(&env2);
+        #[cfg(target_os = "linux")]
+        assert!(
+            !rec.calls()
+                .iter()
+                .any(|(_, args)| *args == cron_remove_script(&alias_entry)),
+            "superseded removal must not fire on unknown identity: {:?}",
+            rec.calls()
         );
         let _ = fs::remove_dir_all(&dir);
     }

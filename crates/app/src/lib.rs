@@ -2196,7 +2196,7 @@ fn windows_link_count(path: &Path) -> Option<u32> {
 /// PathBuf equality with the platform's filesystem case rules: exact
 /// on case-sensitive filesystems, case-folded on Windows (see
 /// [`paths_same`]).
-fn paths_eq(x: &Path, y: &Path) -> bool {
+pub(crate) fn paths_eq(x: &Path, y: &Path) -> bool {
     if x == y {
         return true;
     }
@@ -2214,7 +2214,7 @@ fn paths_eq(x: &Path, y: &Path) -> bool {
 /// Like [`normalized_absolute`] but resolves symlinks in the deepest
 /// existing ancestor: `linkdir/x` where `linkdir` is a symlink compares
 /// equal to the real directory's `x`.
-fn normalized_symlink_aware(path: &Path) -> std::path::PathBuf {
+pub(crate) fn normalized_symlink_aware(path: &Path) -> std::path::PathBuf {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     // Walk up to the deepest ancestor that exists and canonicalize it.
     let mut ancestor = abs.as_path();
@@ -2241,6 +2241,45 @@ fn normalized_symlink_aware(path: &Path) -> std::path::PathBuf {
         base.push(comp);
     }
     normalized_absolute(&base)
+}
+
+/// Hard-link identity of ONE path — (device, inode) on unix,
+/// (volume serial, file index) on Windows — for the scheduler's
+/// bounded identity probe, which keys each spelling once instead
+/// of comparing pairs. `None` when identity cannot be read
+/// (missing file, no permission, filesystem without file indices,
+/// other platforms); callers then fall back to the resolved-path
+/// comparison, exactly like [`paths_same`].
+///
+/// This is NOT a replacement for [`paths_same`] in the compile
+/// overwrite guards: those keep the unbounded pairwise check
+/// (on Windows holding both handles open at once, so a freed file
+/// index cannot be reused between the two queries). Sequential
+/// per-spelling probes cannot hold that guarantee — a file deleted
+/// and recreated between two probes in one batch could in
+/// principle reuse the identity — which is acceptable for
+/// schedule-entry identity (worst case two entries for one file
+/// are merged) and not for an overwrite guard.
+pub(crate) fn file_hard_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let md = std::fs::metadata(path).ok()?;
+        Some((md.dev(), md.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let (_handle, info) = windows_open_identity(path)?;
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        // Zero index: no usable identity on this filesystem (FAT);
+        // matching on it would merge every file on the volume.
+        (index != 0).then_some((u64::from(info.dwVolumeSerialNumber), index))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// Guard for CLI use: reject obviously wrong invocations early.
