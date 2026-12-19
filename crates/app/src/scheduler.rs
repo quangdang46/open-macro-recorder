@@ -2602,221 +2602,6 @@ impl ProbeRotationCollector {
     }
 }
 
-/// A value walked only to validate it, retaining nothing:
-/// nested containers, and every element past the retention
-/// caps. Deliberately not `serde::de::IgnoredAny`: that
-/// walks with the parser's iterative ignore path, which
-/// accepts nesting past the recursion limit, non-finite
-/// numbers (`1e999`) and lone-surrogate escapes that the
-/// old materializing parse rejected — a malformed tail
-/// would silently start accepting a head the old load
-/// salvaged or refused. Going through `deserialize_any`
-/// keeps validation identical to the materialized parse
-/// (grammar, escapes and surrogate pairing, finite numbers,
-/// recursion limit, string object keys) while still
-/// allocating nothing per entry: strings arrive borrowed
-/// unless escaped, and an escaped one is decoded into the
-/// parser's reused scratch and dropped. Duplicate keys in
-/// a nested object are irrelevant because the element is
-/// dropped either way.
-struct ProbeRotationIgnored;
-
-impl<'de> serde::de::DeserializeSeed<'de> for ProbeRotationIgnored {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct Visitor;
-
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = ();
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an ignored probe-rotation entry")
-            }
-
-            fn visit_str<E>(self, _: &str) -> Result<(), E> {
-                Ok(())
-            }
-
-            fn visit_bool<E>(self, _: bool) -> Result<(), E> {
-                Ok(())
-            }
-
-            fn visit_i64<E>(self, _: i64) -> Result<(), E> {
-                Ok(())
-            }
-
-            fn visit_u64<E>(self, _: u64) -> Result<(), E> {
-                Ok(())
-            }
-
-            fn visit_f64<E>(self, _: f64) -> Result<(), E> {
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<(), E> {
-                Ok(())
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                while seq.next_element_seed(ProbeRotationIgnored)?.is_some() {}
-                Ok(())
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
-                while map
-                    .next_entry_seed(ProbeRotationIgnored, ProbeRotationIgnored)?
-                    .is_some()
-                {}
-                Ok(())
-            }
-        }
-
-        deserializer.deserialize_any(Visitor)
-    }
-}
-
-/// One array element, deserialized into the collector. String
-/// elements arrive borrowed when they carry no escapes, so a
-/// skipped spelling (duplicate, empty, over budget) costs no
-/// allocation at all; an escaped spelling is decoded by the
-/// parser into one transient string and dropped if skipped.
-/// Every other element shape is consumed and dropped
-/// per-entry, so one hand-mangled element cannot take the
-/// whole list down. Nested containers are walked with
-/// [`ProbeRotationIgnored`], so they validate exactly as
-/// they did under the materializing parse but retain and
-/// allocate nothing per entry.
-struct ProbeRotationElement<'a>(&'a mut ProbeRotationCollector);
-
-impl<'de> serde::de::DeserializeSeed<'de> for ProbeRotationElement<'_> {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct Visitor<'a>(&'a mut ProbeRotationCollector);
-
-        impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
-            type Value = ();
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a probe-rotation entry")
-            }
-
-            fn visit_str<E>(self, spelling: &str) -> Result<(), E> {
-                self.0.offer_str(spelling);
-                Ok(())
-            }
-
-            fn visit_string<E>(self, spelling: String) -> Result<(), E> {
-                self.0.offer_string(spelling);
-                Ok(())
-            }
-
-            fn visit_bool<E>(self, _: bool) -> Result<(), E> {
-                Ok(())
-            }
-
-            fn visit_i64<E>(self, _: i64) -> Result<(), E> {
-                Ok(())
-            }
-
-            fn visit_u64<E>(self, _: u64) -> Result<(), E> {
-                Ok(())
-            }
-
-            fn visit_f64<E>(self, _: f64) -> Result<(), E> {
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<(), E> {
-                Ok(())
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                while seq.next_element_seed(ProbeRotationIgnored)?.is_some() {}
-                Ok(())
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
-                while map
-                    .next_entry_seed(ProbeRotationIgnored, ProbeRotationIgnored)?
-                    .is_some()
-                {}
-                Ok(())
-            }
-        }
-
-        deserializer.deserialize_any(Visitor(self.0))
-    }
-}
-
-/// The whole sidecar array, streamed into the bounded
-/// collector. Once retention is full the remaining elements
-/// are still walked with [`ProbeRotationIgnored`] — the tail must
-/// validate exactly as it did when the whole document was
-/// materialized first, or a malformed tail would silently
-/// start accepting a head the old load rejected/salvaged —
-/// but no tail spelling is allocated or retained.
-struct ProbeRotationArray;
-
-impl<'de> serde::de::DeserializeSeed<'de> for ProbeRotationArray {
-    type Value = Vec<String>;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Vec<String>, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct Visitor;
-
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = Vec<String>;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a probe-rotation array")
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<Vec<String>, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                let mut collector = ProbeRotationCollector::default();
-                loop {
-                    let present = if collector.full() {
-                        seq.next_element_seed(ProbeRotationIgnored)?.is_some()
-                    } else {
-                        seq.next_element_seed(ProbeRotationElement(&mut collector))?
-                            .is_some()
-                    };
-                    if !present {
-                        break;
-                    }
-                }
-                Ok(collector.rotation)
-            }
-        }
-
-        deserializer.deserialize_any(Visitor)
-    }
-}
-
 /// Salvage bound mirrored from the engine store parser
 /// (`parse_store_value` refuses to repair text larger than
 /// this, keeping the whole-document fallback). The streaming
@@ -2827,14 +2612,625 @@ impl<'de> serde::de::DeserializeSeed<'de> for ProbeRotationArray {
 /// sync with the engine bound.
 const PROBE_ROTATION_SALVAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
+/// File-size cap mirrored from the engine store read: a
+/// sidecar larger than this loads as empty instead of being
+/// read. Keep in sync with the engine bound.
+const PROBE_ROTATION_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Chunk size for every stage of the streaming load (raw
+/// file reads, decoding, parsing). Peak memory tracks the
+/// retained head plus a few of these buffers, never the
+/// planted file size.
+const PROBE_ROTATION_CHUNK_BYTES: usize = 8192;
+
+/// Deepest container nesting the strict parse accepts,
+/// matching the JSON parser the materializing load used
+/// (its recursion limit rejects the 128th nested container).
+const PROBE_ROTATION_MAX_DEPTH: usize = 127;
+
+/// A source of decoded sidecar text, produced chunk by
+/// chunk. `decoded_total` counts every byte produced so
+/// far (including bytes still sitting in the parser's
+/// buffer), which is how the load decides — after draining
+/// to EOF — whether the document fits the salvage bound
+/// without ever holding it.
+trait ProbeRotationSource {
+    /// Fill `out` with the next decoded bytes; `Ok(0)` is
+    /// EOF. `Err(())` is an I/O error or the file-size cap:
+    /// either way the load is empty, exactly as a failed
+    /// whole-file read was.
+    fn fill(&mut self, out: &mut [u8]) -> Result<usize, ()>;
+    fn decoded_total(&self) -> u64;
+}
+
+/// In-memory source for the text entry point and for tests
+/// that drive the parser across tiny chunk boundaries.
+#[cfg(test)]
+struct ProbeRotationSliceSource<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    chunk: usize,
+    produced: u64,
+}
+
+#[cfg(test)]
+impl ProbeRotationSource for ProbeRotationSliceSource<'_> {
+    fn fill(&mut self, out: &mut [u8]) -> Result<usize, ()> {
+        let n = self.chunk.min(out.len()).min(self.bytes.len() - self.pos);
+        out[..n].copy_from_slice(&self.bytes[self.pos..self.pos + n]);
+        self.pos += n;
+        self.produced += n as u64;
+        Ok(n)
+    }
+
+    fn decoded_total(&self) -> u64 {
+        self.produced
+    }
+}
+
+/// Why a strict parse stopped: the document is malformed
+/// (the salvage fallback may still repair it) or the
+/// source failed (the load is empty, no salvage — a failed
+/// whole-file read never salvaged either).
+enum ProbeRotationFlow {
+    Malformed,
+    Source,
+}
+
+type ProbeRotationResult<T> = Result<T, ProbeRotationFlow>;
+
+/// Streaming strict-JSON parser for the sidecar array.
+/// Deliberately not `serde_json::from_reader`: that parser
+/// materializes every string it walks, so one planted
+/// multi-MB spelling (retained or not) would be allocated
+/// whole — peak memory would still track the file. Here a
+/// string is only buffered while it can still fit the
+/// retention byte budget, and everything else is validated
+/// byte by byte and dropped.
+///
+/// Validation matches the materializing parse it replaces
+/// exactly, because a malformed tail must salvage or
+/// refuse exactly as before, never silently accept a head:
+/// grammar, string escapes and surrogate pairing, control
+/// characters, string object keys, the container recursion
+/// limit, and number range — including the reference
+/// parser's approximate float-range check (a truncated
+/// `u64` significand scaled by a power of ten), so a
+/// borderline exponent accepts or refuses identically.
+/// Duplicate keys in a nested object are irrelevant because
+/// the element is dropped either way.
+struct ProbeRotationParser<S> {
+    source: S,
+    buf: [u8; PROBE_ROTATION_CHUNK_BYTES],
+    pos: usize,
+    len: usize,
+    eof: bool,
+    pow10_cache: Option<(i32, f64)>,
+}
+
+impl<S: ProbeRotationSource> ProbeRotationParser<S> {
+    fn new(source: S) -> Self {
+        Self {
+            source,
+            buf: [0; PROBE_ROTATION_CHUNK_BYTES],
+            pos: 0,
+            len: 0,
+            eof: false,
+            pow10_cache: None,
+        }
+    }
+
+    /// Make at least `n` bytes available (fewer at EOF) and
+    /// return how many are.
+    fn ensure(&mut self, n: usize) -> ProbeRotationResult<usize> {
+        while self.len - self.pos < n && !self.eof {
+            if self.pos > 0 {
+                self.buf.copy_within(self.pos..self.len, 0);
+                self.len -= self.pos;
+                self.pos = 0;
+            }
+            match self.source.fill(&mut self.buf[self.len..]) {
+                Ok(0) => self.eof = true,
+                Ok(read) => self.len += read,
+                Err(()) => return Err(ProbeRotationFlow::Source),
+            }
+        }
+        Ok(self.len - self.pos)
+    }
+
+    fn peek(&mut self) -> ProbeRotationResult<Option<u8>> {
+        Ok(if self.ensure(1)? > 0 {
+            Some(self.buf[self.pos])
+        } else {
+            None
+        })
+    }
+
+    fn peek_at(&mut self, offset: usize) -> ProbeRotationResult<Option<u8>> {
+        Ok(if self.ensure(offset + 1)? > offset {
+            Some(self.buf[self.pos + offset])
+        } else {
+            None
+        })
+    }
+
+    fn next(&mut self) -> ProbeRotationResult<Option<u8>> {
+        let byte = self.peek()?;
+        if byte.is_some() {
+            self.pos += 1;
+        }
+        Ok(byte)
+    }
+
+    fn skip_ws(&mut self) -> ProbeRotationResult<Option<u8>> {
+        loop {
+            match self.peek()? {
+                Some(b' ' | b'\t' | b'\n' | b'\r') => self.pos += 1,
+                other => return Ok(other),
+            }
+        }
+    }
+
+    /// Consume the rest of the document counting decoded
+    /// bytes, without retaining any of it. `Ok(Some(total))`
+    /// at EOF, `Ok(None)` once the total exceeds `limit`
+    /// (the outcome is already decided then, so the rest
+    /// need not be read), `Err(())` on a source failure.
+    fn drain_total(&mut self, limit: u64) -> Result<Option<u64>, ()> {
+        self.pos = self.len;
+        loop {
+            if self.source.decoded_total() > limit {
+                return Ok(None);
+            }
+            if self.eof {
+                return Ok(Some(self.source.decoded_total()));
+            }
+            match self.source.fill(&mut self.buf) {
+                Ok(0) => self.eof = true,
+                Ok(_) => {}
+                Err(()) => return Err(()),
+            }
+        }
+    }
+
+    fn expect_ident(&mut self, rest: &[u8]) -> ProbeRotationResult<()> {
+        for &expected in rest {
+            if self.next()? != Some(expected) {
+                return Err(ProbeRotationFlow::Malformed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse one string (the opening quote is next),
+    /// validating escapes and surrogate pairing. When
+    /// `store` is given, the decoded bytes are buffered
+    /// only while they fit `cap`; past that the buffer is
+    /// dropped and validation continues unbuffered, so a
+    /// giant spelling costs no allocation. Returns whether
+    /// the complete decoded string is in the buffer.
+    fn parse_string(&mut self, store: Option<(&mut Vec<u8>, usize)>) -> ProbeRotationResult<bool> {
+        let (mut buffer, cap) = match store {
+            Some((buffer, cap)) => {
+                buffer.clear();
+                (Some(buffer), cap)
+            }
+            None => (None, 0),
+        };
+        let mut storing = buffer.is_some();
+        let push = |buffer: &mut Option<&mut Vec<u8>>, bytes: &[u8], storing: &mut bool| {
+            if *storing {
+                if let Some(buffer) = buffer.as_deref_mut() {
+                    if buffer.len() + bytes.len() <= cap {
+                        if buffer.len() + bytes.len() > buffer.capacity() {
+                            // Grow in large steps toward the
+                            // cap: byte-at-a-time doubling
+                            // would copy a multi-MB spelling
+                            // several times over.
+                            let target = cap.min(((buffer.len() + bytes.len()) * 4).max(64 * 1024));
+                            buffer.reserve_exact(target - buffer.len());
+                        }
+                        buffer.extend_from_slice(bytes);
+                    } else {
+                        buffer.clear();
+                        *storing = false;
+                    }
+                }
+            }
+        };
+        if self.next()? != Some(b'"') {
+            return Err(ProbeRotationFlow::Malformed);
+        }
+        loop {
+            match self.next()? {
+                None => return Err(ProbeRotationFlow::Malformed),
+                Some(b'"') => return Ok(storing),
+                Some(b'\\') => {
+                    let escaped = match self.next()? {
+                        Some(b'"') => '"',
+                        Some(b'\\') => '\\',
+                        Some(b'/') => '/',
+                        Some(b'b') => '\u{0008}',
+                        Some(b'f') => '\u{000c}',
+                        Some(b'n') => '\n',
+                        Some(b'r') => '\r',
+                        Some(b't') => '\t',
+                        Some(b'u') => self.parse_unicode_escape()?,
+                        _ => return Err(ProbeRotationFlow::Malformed),
+                    };
+                    let mut encoded = [0u8; 4];
+                    push(
+                        &mut buffer,
+                        escaped.encode_utf8(&mut encoded).as_bytes(),
+                        &mut storing,
+                    );
+                }
+                Some(0x00..=0x1f) => return Err(ProbeRotationFlow::Malformed),
+                Some(byte) => push(&mut buffer, &[byte], &mut storing),
+            }
+        }
+    }
+
+    fn parse_hex4(&mut self) -> ProbeRotationResult<u16> {
+        let mut unit = 0u16;
+        for _ in 0..4 {
+            let digit = match self.next()? {
+                Some(byte @ b'0'..=b'9') => byte - b'0',
+                Some(byte @ b'a'..=b'f') => byte - b'a' + 10,
+                Some(byte @ b'A'..=b'F') => byte - b'A' + 10,
+                _ => return Err(ProbeRotationFlow::Malformed),
+            };
+            unit = unit * 16 + digit as u16;
+        }
+        Ok(unit)
+    }
+
+    /// One `\uXXXX` escape (the `\u` is consumed), with
+    /// surrogate pairing exactly as the reference parser:
+    /// a lone half of either kind is malformed.
+    fn parse_unicode_escape(&mut self) -> ProbeRotationResult<char> {
+        let unit = self.parse_hex4()?;
+        if (0xd800..0xdc00).contains(&unit) {
+            if self.next()? != Some(b'\\') || self.next()? != Some(b'u') {
+                return Err(ProbeRotationFlow::Malformed);
+            }
+            let low = self.parse_hex4()?;
+            if !(0xdc00..0xe000).contains(&low) {
+                return Err(ProbeRotationFlow::Malformed);
+            }
+            let code = 0x10000 + ((unit as u32 - 0xd800) << 10) + (low as u32 - 0xdc00);
+            char::from_u32(code).ok_or(ProbeRotationFlow::Malformed)
+        } else if (0xdc00..0xe000).contains(&unit) {
+            Err(ProbeRotationFlow::Malformed)
+        } else {
+            char::from_u32(unit as u32).ok_or(ProbeRotationFlow::Malformed)
+        }
+    }
+
+    /// The reference parser's float-range acceptance: a
+    /// zero significand accepts any exponent, a negative
+    /// exponent only shrinks toward zero, and a positive
+    /// one rejects once the scaled value overflows `f64`
+    /// (or the exponent alone exceeds the power table).
+    fn number_in_range(&mut self, significand: u64, exponent: i64) -> bool {
+        if significand == 0 || exponent < 0 {
+            return true;
+        }
+        if exponent > 308 {
+            return false;
+        }
+        let exponent = exponent as i32;
+        let pow10 = match self.pow10_cache {
+            Some((cached, value)) if cached == exponent => value,
+            _ => {
+                // The correctly rounded power of ten, as in
+                // the reference parser's table; computed via
+                // the literal parser rather than `powi`,
+                // whose repeated squaring can differ by an
+                // ulp and flip a borderline overflow.
+                let value: f64 = format!("1e{exponent}").parse().unwrap_or(f64::INFINITY);
+                self.pow10_cache = Some((exponent, value));
+                value
+            }
+        };
+        (significand as f64 * pow10).is_finite()
+    }
+
+    fn parse_exponent(&mut self, significand: u64, starting_exp: i64) -> ProbeRotationResult<()> {
+        // The 'e'/'E' is next.
+        self.pos += 1;
+        let positive_exp = match self.peek()? {
+            Some(b'+') => {
+                self.pos += 1;
+                true
+            }
+            Some(b'-') => {
+                self.pos += 1;
+                false
+            }
+            _ => true,
+        };
+        let mut exp: i64 = match self.next()? {
+            Some(byte @ b'0'..=b'9') => (byte - b'0') as i64,
+            _ => return Err(ProbeRotationFlow::Malformed),
+        };
+        while let Some(byte @ b'0'..=b'9') = self.peek()? {
+            self.pos += 1;
+            exp = exp * 10 + (byte - b'0') as i64;
+            if exp > i32::MAX as i64 {
+                // Exponent overflow: only a zero significand
+                // or a negative exponent survives (as zero).
+                if significand != 0 && positive_exp {
+                    return Err(ProbeRotationFlow::Malformed);
+                }
+                while matches!(self.peek()?, Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+                return Ok(());
+            }
+        }
+        let final_exp = if positive_exp {
+            starting_exp.saturating_add(exp)
+        } else {
+            starting_exp.saturating_sub(exp)
+        }
+        .clamp(i32::MIN as i64, i32::MAX as i64);
+        if self.number_in_range(significand, final_exp) {
+            Ok(())
+        } else {
+            Err(ProbeRotationFlow::Malformed)
+        }
+    }
+
+    fn parse_decimal(
+        &mut self,
+        mut significand: u64,
+        exponent_before: i64,
+    ) -> ProbeRotationResult<()> {
+        // The '.' is next.
+        self.pos += 1;
+        let mut exponent_after: i64 = 0;
+        while let Some(byte @ b'0'..=b'9') = self.peek()? {
+            let digit = (byte - b'0') as u64;
+            if significand
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(digit))
+                .is_none()
+            {
+                // Further fraction digits are ignored by the
+                // reference parser once the significand is
+                // full; only the exponent still matters.
+                while matches!(self.peek()?, Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+                let exponent = exponent_before + exponent_after;
+                return match self.peek()? {
+                    Some(b'e' | b'E') => self.parse_exponent(significand, exponent),
+                    _ if self.number_in_range(significand, exponent) => Ok(()),
+                    _ => Err(ProbeRotationFlow::Malformed),
+                };
+            }
+            self.pos += 1;
+            significand = significand * 10 + digit;
+            exponent_after -= 1;
+        }
+        if exponent_after == 0 {
+            return Err(ProbeRotationFlow::Malformed);
+        }
+        let exponent = exponent_before + exponent_after;
+        match self.peek()? {
+            Some(b'e' | b'E') => self.parse_exponent(significand, exponent),
+            _ if self.number_in_range(significand, exponent) => Ok(()),
+            _ => Err(ProbeRotationFlow::Malformed),
+        }
+    }
+
+    fn parse_long_integer(&mut self, significand: u64) -> ProbeRotationResult<()> {
+        // Integer digits past a full u64 significand only
+        // raise the exponent.
+        let mut exponent: i64 = 0;
+        loop {
+            match self.peek()? {
+                Some(b'0'..=b'9') => {
+                    self.pos += 1;
+                    exponent += 1;
+                }
+                Some(b'.') => return self.parse_decimal(significand, exponent),
+                Some(b'e' | b'E') => return self.parse_exponent(significand, exponent),
+                _ if self.number_in_range(significand, exponent) => return Ok(()),
+                _ => return Err(ProbeRotationFlow::Malformed),
+            }
+        }
+    }
+
+    /// One number token (a leading '-' is already consumed;
+    /// the first digit is next), validated with the
+    /// reference parser's grammar and range rules.
+    fn parse_number(&mut self) -> ProbeRotationResult<()> {
+        let significand = match self.next()? {
+            Some(b'0') => {
+                if matches!(self.peek()?, Some(b'0'..=b'9')) {
+                    return Err(ProbeRotationFlow::Malformed);
+                }
+                0
+            }
+            Some(byte @ b'1'..=b'9') => {
+                let mut significand = (byte - b'0') as u64;
+                loop {
+                    match self.peek()? {
+                        Some(digit_byte @ b'0'..=b'9') => {
+                            let digit = (digit_byte - b'0') as u64;
+                            if significand
+                                .checked_mul(10)
+                                .and_then(|v| v.checked_add(digit))
+                                .is_none()
+                            {
+                                return self.parse_long_integer(significand);
+                            }
+                            self.pos += 1;
+                            significand = significand * 10 + digit;
+                        }
+                        _ => break,
+                    }
+                }
+                significand
+            }
+            _ => return Err(ProbeRotationFlow::Malformed),
+        };
+        match self.peek()? {
+            Some(b'.') => self.parse_decimal(significand, 0),
+            Some(b'e' | b'E') => self.parse_exponent(significand, 0),
+            _ => Ok(()),
+        }
+    }
+
+    /// One value walked only to validate it, retaining
+    /// nothing: nested containers and every element past
+    /// the retention caps. `depth` is the container depth
+    /// of the enclosing array/object.
+    fn parse_ignored_value(&mut self, depth: usize) -> ProbeRotationResult<()> {
+        match self.skip_ws()? {
+            Some(b'"') => {
+                self.parse_string(None)?;
+                Ok(())
+            }
+            Some(b'[') => self.parse_ignored_array(depth + 1),
+            Some(b'{') => self.parse_ignored_object(depth + 1),
+            Some(b't') => {
+                self.pos += 1;
+                self.expect_ident(b"rue")
+            }
+            Some(b'f') => {
+                self.pos += 1;
+                self.expect_ident(b"alse")
+            }
+            Some(b'n') => {
+                self.pos += 1;
+                self.expect_ident(b"ull")
+            }
+            Some(b'-') => {
+                self.pos += 1;
+                self.parse_number()
+            }
+            Some(b'0'..=b'9') => self.parse_number(),
+            _ => Err(ProbeRotationFlow::Malformed),
+        }
+    }
+
+    fn parse_ignored_array(&mut self, depth: usize) -> ProbeRotationResult<()> {
+        if depth > PROBE_ROTATION_MAX_DEPTH {
+            return Err(ProbeRotationFlow::Malformed);
+        }
+        self.pos += 1; // '['
+        if self.skip_ws()? == Some(b']') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            self.parse_ignored_value(depth)?;
+            match self.skip_ws()? {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => return Err(ProbeRotationFlow::Malformed),
+            }
+        }
+    }
+
+    fn parse_ignored_object(&mut self, depth: usize) -> ProbeRotationResult<()> {
+        if depth > PROBE_ROTATION_MAX_DEPTH {
+            return Err(ProbeRotationFlow::Malformed);
+        }
+        self.pos += 1; // '{'
+        if self.skip_ws()? == Some(b'}') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            if self.skip_ws()? != Some(b'"') {
+                return Err(ProbeRotationFlow::Malformed);
+            }
+            self.parse_string(None)?;
+            if self.skip_ws()? != Some(b':') {
+                return Err(ProbeRotationFlow::Malformed);
+            }
+            self.pos += 1;
+            self.parse_ignored_value(depth)?;
+            match self.skip_ws()? {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => return Err(ProbeRotationFlow::Malformed),
+            }
+        }
+    }
+
+    /// The whole sidecar array (the '[' is next), streamed
+    /// into the bounded collector. Once retention is full
+    /// the remaining elements are still validated — the
+    /// tail must validate exactly as it did when the whole
+    /// document was materialized first, or a malformed tail
+    /// would silently start accepting a head the old load
+    /// rejected/salvaged — but no tail spelling is buffered
+    /// or retained.
+    fn parse_top_array(&mut self) -> ProbeRotationResult<Vec<String>> {
+        self.pos += 1; // '['
+        let mut collector = ProbeRotationCollector::default();
+        let mut buffer: Vec<u8> = Vec::new();
+        if self.skip_ws()? == Some(b']') {
+            self.pos += 1;
+            return Ok(collector.rotation);
+        }
+        loop {
+            if !collector.full() && self.skip_ws()? == Some(b'"') {
+                let cap = MAX_PROBE_ROTATION_BYTES - collector.bytes;
+                if self.parse_string(Some((&mut buffer, cap)))? {
+                    // The decoded stream is valid UTF-8 by
+                    // construction (see the decoder).
+                    if let Ok(spelling) = std::str::from_utf8(&buffer) {
+                        collector.offer_str(spelling);
+                    }
+                }
+            } else {
+                self.parse_ignored_value(1)?;
+            }
+            match self.skip_ws()? {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(collector.rotation);
+                }
+                _ => return Err(ProbeRotationFlow::Malformed),
+            }
+        }
+    }
+}
+
 /// The pre-streaming load, kept only for text the strict
 /// streaming parse cannot accept but the store salvage can
 /// still repair (comments, a BOM, stray leading punctuation,
 /// missing commas, a torn tail, damaged tokens): at most
 /// [`PROBE_ROTATION_SALVAGE_MAX_BYTES`] of text, because the
-/// salvage itself refuses anything larger. Retention goes
-/// through the same collector, so the retained head is
-/// identical to the streaming path's.
+/// salvage itself refuses anything larger. This is the one
+/// stage that still materializes its input — the engine
+/// repair API takes a whole `&str` and returns a whole
+/// value, and its member-drop truncation can retract output
+/// back to the start of the current member, so a chunked
+/// reimplementation would buffer a whole member (up to the
+/// same bound) in the worst case while risking divergence
+/// from the repair every other store uses. It stays
+/// explicitly bounded instead: the streaming stages first
+/// prove the decoded document fits the bound by counting
+/// chunks, and only then is the text collected (a second
+/// pass over the file), so a bloated malformed sidecar is
+/// never materialized just to discover the repair would
+/// have refused it. Retention goes through the same
+/// collector, so the retained head is identical to the
+/// streaming path's.
 fn salvage_probe_rotation_text(text: &str) -> Vec<String> {
     if text.len() > PROBE_ROTATION_SALVAGE_MAX_BYTES {
         return Vec::new();
@@ -2855,15 +3251,17 @@ fn salvage_probe_rotation_text(text: &str) -> Vec<String> {
     collector.rotation
 }
 
-/// Parse one sidecar document without materializing it: a
-/// strict array streams into the bounded collector (the
-/// guarded store read already caps the text itself), and
-/// only a strict failure within the salvage bound falls back
-/// to the repairing parse. The outcome matches the old
+/// Parse one sidecar document from a chunked source without
+/// materializing it: a strict array streams into the
+/// bounded collector, and only a strict failure within the
+/// salvage bound falls back to the repairing parse (via
+/// `salvage`, invoked at most once and only after the
+/// decoded length is proven to fit the bound by draining
+/// the source chunk by chunk). The outcome matches the old
 /// materialize-then-retain load in every case:
 ///
 /// - valid array: the retained head, tail validated but not
-///   allocated;
+///   buffered;
 /// - complete array plus trailing garbage/a spliced second
 ///   document: salvage keeps the first document, which is
 ///   exactly the streamed head — unless the text exceeds the
@@ -2878,59 +3276,931 @@ fn salvage_probe_rotation_text(text: &str) -> Vec<String> {
 ///   repairing parse; any other leading token (object,
 ///   string, number, literal, garbage word) can only ever
 ///   produce a non-array or nothing, so it is empty without
-///   materializing a document that would be dropped whole.
-fn parse_probe_rotation_text(text: &str) -> Vec<String> {
-    let bytes = text.as_bytes();
-    let Some(first) = bytes
-        .iter()
-        .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-    else {
-        return Vec::new();
+///   reading the rest — a source failure there would load
+///   empty either way.
+fn parse_probe_rotation_stream<S: ProbeRotationSource>(
+    source: S,
+    salvage: impl FnOnce() -> Vec<String>,
+) -> Vec<String> {
+    let mut parser = ProbeRotationParser::new(source);
+    let first = match parser.skip_ws() {
+        Ok(first) => first,
+        Err(_) => return Vec::new(),
     };
-    match bytes[first] {
-        b'[' => {
-            let mut deserializer = serde_json::Deserializer::from_str(text);
-            match serde::de::DeserializeSeed::deserialize(ProbeRotationArray, &mut deserializer) {
-                Ok(rotation) => {
-                    if deserializer.end().is_ok() || text.len() <= PROBE_ROTATION_SALVAGE_MAX_BYTES
-                    {
+    // Drain counting decoded bytes; salvage/keep only when
+    // the whole document fits the salvage bound.
+    let within_salvage_bound = |parser: &mut ProbeRotationParser<S>| {
+        matches!(
+            parser.drain_total(PROBE_ROTATION_SALVAGE_MAX_BYTES as u64),
+            Ok(Some(_))
+        )
+    };
+    match first {
+        Some(b'[') => match parser.parse_top_array() {
+            Ok(rotation) => match parser.skip_ws() {
+                Ok(None) => rotation,
+                Ok(Some(_)) => {
+                    if within_salvage_bound(&mut parser) {
                         rotation
                     } else {
                         Vec::new()
                     }
                 }
-                Err(_) => salvage_probe_rotation_text(text),
+                Err(_) => Vec::new(),
+            },
+            Err(ProbeRotationFlow::Malformed) => {
+                if within_salvage_bound(&mut parser) {
+                    salvage()
+                } else {
+                    Vec::new()
+                }
+            }
+            Err(ProbeRotationFlow::Source) => Vec::new(),
+        },
+        Some(b'/' | b',' | b']' | b'}' | b':') => {
+            if within_salvage_bound(&mut parser) {
+                salvage()
+            } else {
+                Vec::new()
             }
         }
-        b'/' | b',' | b']' | b'}' | b':' => salvage_probe_rotation_text(text),
-        0xef if bytes[first..].starts_with(&[0xef, 0xbb, 0xbf]) => {
-            salvage_probe_rotation_text(text)
+        Some(0xef)
+            if parser.peek_at(1).ok().flatten() == Some(0xbb)
+                && parser.peek_at(2).ok().flatten() == Some(0xbf) =>
+        {
+            if within_salvage_bound(&mut parser) {
+                salvage()
+            } else {
+                Vec::new()
+            }
         }
         _ => Vec::new(),
+    }
+}
+
+/// Parse one already-decoded sidecar document. The file
+/// load streams from disk instead; this entry point keeps
+/// the same semantics for text already in hand (tests pin
+/// the streaming stages against it).
+#[cfg(test)]
+fn parse_probe_rotation_text(text: &str) -> Vec<String> {
+    parse_probe_rotation_stream(
+        ProbeRotationSliceSource {
+            bytes: text.as_bytes(),
+            pos: 0,
+            chunk: PROBE_ROTATION_CHUNK_BYTES,
+            produced: 0,
+        },
+        || salvage_probe_rotation_text(text),
+    )
+}
+
+/// How the sidecar bytes decode, mirroring the engine store
+/// read: a BOM picks UTF-16/32 or UTF-8, a BOM-less
+/// UTF-16/32 is sniffed from its NUL pattern, and anything
+/// else is UTF-8 with each invalid byte read as
+/// Windows-1252. Decoded text additionally has U+FEFF
+/// stripped at line starts, as the store read does.
+#[derive(Clone, Copy)]
+enum ProbeRotationEncoding {
+    Legacy,
+    Utf16 { little_endian: bool },
+    Utf32 { little_endian: bool },
+}
+
+/// Windows-1252 byte -> char (WHATWG table; the five
+/// undefined slots map to their C1 controls so no byte is
+/// silently dropped). Mirrors the engine decoder.
+fn probe_rotation_cp1252_char(b: u8) -> char {
+    match b {
+        0x80 => '\u{20ac}',
+        0x82 => '\u{201a}',
+        0x83 => '\u{0192}',
+        0x84 => '\u{201e}',
+        0x85 => '\u{2026}',
+        0x86 => '\u{2020}',
+        0x87 => '\u{2021}',
+        0x88 => '\u{02c6}',
+        0x89 => '\u{2030}',
+        0x8a => '\u{0160}',
+        0x8c => '\u{0152}',
+        0x8e => '\u{017d}',
+        0x91 => '\u{2018}',
+        0x92 => '\u{2019}',
+        0x93 => '\u{201c}',
+        0x94 => '\u{201d}',
+        0x95 => '\u{2022}',
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        0x98 => '\u{02dc}',
+        0x99 => '\u{2122}',
+        0x9a => '\u{0161}',
+        0x9c => '\u{0153}',
+        0x9e => '\u{017e}',
+        0x9f => '\u{0178}',
+        _ => b as char,
+    }
+}
+
+/// Chunked file source: reads the sidecar in
+/// [`PROBE_ROTATION_CHUNK_BYTES`] raw chunks, decodes
+/// incrementally (multi-byte sequences, surrogate pairs and
+/// escapes may straddle chunk boundaries — the parser only
+/// ever sees the decoded byte stream), and enforces the
+/// file-size cap on the bytes actually read, so a file that
+/// grows past the cap after the metadata check still loads
+/// empty. The output buffer is bounded by one raw chunk's
+/// worst-case expansion (a legacy byte becomes at most a
+/// three-byte char).
+struct ProbeRotationFileSource {
+    file: fs::File,
+    encoding: ProbeRotationEncoding,
+    raw_total: u64,
+    out: Vec<u8>,
+    out_pos: usize,
+    decoded_total: u64,
+    raw_eof: bool,
+    flushed: bool,
+    at_line_start: bool,
+    // Legacy UTF-8: bytes of an incomplete sequence.
+    legacy_pending: [u8; 4],
+    legacy_len: usize,
+    legacy_expected: usize,
+    // UTF-16: a split unit byte and a pending high surrogate.
+    utf16_pending_byte: Option<u8>,
+    utf16_high: Option<u16>,
+    // UTF-32: bytes of an incomplete unit.
+    utf32_pending: [u8; 4],
+    utf32_len: usize,
+}
+
+impl ProbeRotationFileSource {
+    fn new(file: fs::File, encoding: ProbeRotationEncoding, raw_total: u64) -> Self {
+        Self {
+            file,
+            encoding,
+            raw_total,
+            out: Vec::new(),
+            out_pos: 0,
+            decoded_total: 0,
+            raw_eof: false,
+            flushed: false,
+            at_line_start: true,
+            legacy_pending: [0; 4],
+            legacy_len: 0,
+            legacy_expected: 0,
+            utf16_pending_byte: None,
+            utf16_high: None,
+            utf32_pending: [0; 4],
+            utf32_len: 0,
+        }
+    }
+
+    fn emit(&mut self, ch: char) {
+        if self.at_line_start && ch == '\u{feff}' {
+            return;
+        }
+        let mut encoded = [0u8; 4];
+        let bytes = ch.encode_utf8(&mut encoded).as_bytes();
+        self.out.extend_from_slice(bytes);
+        self.decoded_total += bytes.len() as u64;
+        self.at_line_start = matches!(ch, '\r' | '\n');
+    }
+
+    fn feed_legacy(&mut self, byte: u8) {
+        if self.legacy_len == 0 {
+            match byte {
+                0x00..=0x7f => self.emit(byte as char),
+                0xc2..=0xdf => self.start_legacy(byte, 2),
+                0xe0..=0xef => self.start_legacy(byte, 3),
+                0xf0..=0xf4 => self.start_legacy(byte, 4),
+                _ => self.emit(probe_rotation_cp1252_char(byte)),
+            }
+            return;
+        }
+        // Continuation ranges that reject overlong forms,
+        // surrogates and values past U+10FFFF, matching the
+        // whole-text UTF-8 validation.
+        let valid = if self.legacy_len == 1 {
+            match self.legacy_pending[0] {
+                0xe0 => (0xa0..=0xbf).contains(&byte),
+                0xed => (0x80..=0x9f).contains(&byte),
+                0xf0 => (0x90..=0xbf).contains(&byte),
+                0xf4 => (0x80..=0x8f).contains(&byte),
+                _ => (0x80..=0xbf).contains(&byte),
+            }
+        } else {
+            (0x80..=0xbf).contains(&byte)
+        };
+        if valid {
+            self.legacy_pending[self.legacy_len] = byte;
+            self.legacy_len += 1;
+            if self.legacy_len == self.legacy_expected {
+                let pending = self.legacy_pending;
+                let len = self.legacy_len;
+                self.legacy_len = 0;
+                if let Ok(text) = std::str::from_utf8(&pending[..len]) {
+                    if let Some(ch) = text.chars().next() {
+                        self.emit(ch);
+                    }
+                }
+            }
+        } else {
+            // Resync one byte at a time: the sequence's first
+            // byte reads as Windows-1252 and the rest are
+            // re-examined as fresh starts, exactly as the
+            // whole-text legacy decode does.
+            let pending = self.legacy_pending;
+            let len = self.legacy_len;
+            self.legacy_len = 0;
+            self.emit(probe_rotation_cp1252_char(pending[0]));
+            for &rest in &pending[1..len] {
+                self.feed_legacy(rest);
+            }
+            self.feed_legacy(byte);
+        }
+    }
+
+    fn start_legacy(&mut self, byte: u8, expected: usize) {
+        self.legacy_pending[0] = byte;
+        self.legacy_len = 1;
+        self.legacy_expected = expected;
+    }
+
+    fn feed_utf16_unit(&mut self, unit: u16) {
+        if (0xd800..0xdc00).contains(&unit) {
+            if self.utf16_high.replace(unit).is_some() {
+                self.emit(char::REPLACEMENT_CHARACTER);
+            }
+        } else if (0xdc00..0xe000).contains(&unit) {
+            match self.utf16_high.take() {
+                Some(high) => {
+                    let code = 0x10000 + ((high as u32 - 0xd800) << 10) + (unit as u32 - 0xdc00);
+                    self.emit(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+                }
+                None => self.emit(char::REPLACEMENT_CHARACTER),
+            }
+        } else {
+            if self.utf16_high.take().is_some() {
+                self.emit(char::REPLACEMENT_CHARACTER);
+            }
+            self.emit(char::from_u32(unit as u32).unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+    }
+
+    fn feed(&mut self, byte: u8) {
+        match self.encoding {
+            ProbeRotationEncoding::Legacy => self.feed_legacy(byte),
+            ProbeRotationEncoding::Utf16 { little_endian } => {
+                match self.utf16_pending_byte.take() {
+                    None => self.utf16_pending_byte = Some(byte),
+                    Some(first) => {
+                        let unit = if little_endian {
+                            u16::from_le_bytes([first, byte])
+                        } else {
+                            u16::from_be_bytes([first, byte])
+                        };
+                        self.feed_utf16_unit(unit);
+                    }
+                }
+            }
+            ProbeRotationEncoding::Utf32 { little_endian } => {
+                self.utf32_pending[self.utf32_len] = byte;
+                self.utf32_len += 1;
+                if self.utf32_len == 4 {
+                    let pending = self.utf32_pending;
+                    self.utf32_len = 0;
+                    let value = if little_endian {
+                        u32::from_le_bytes(pending)
+                    } else {
+                        u32::from_be_bytes(pending)
+                    };
+                    self.emit(char::from_u32(value).unwrap_or(char::REPLACEMENT_CHARACTER));
+                }
+            }
+        }
+    }
+
+    /// EOF: a truncated legacy sequence reads byte by byte
+    /// as Windows-1252 and a lone UTF-16 high surrogate as
+    /// U+FFFD, while a truncated UTF-16/32 unit (a partial
+    /// final unit) is dropped — all as the whole-text
+    /// decoder does.
+    fn flush(&mut self) {
+        match self.encoding {
+            ProbeRotationEncoding::Legacy => {
+                let pending = self.legacy_pending;
+                let len = self.legacy_len;
+                self.legacy_len = 0;
+                for &byte in &pending[..len] {
+                    self.emit(probe_rotation_cp1252_char(byte));
+                }
+            }
+            ProbeRotationEncoding::Utf16 { .. } => {
+                if self.utf16_high.take().is_some() {
+                    self.emit(char::REPLACEMENT_CHARACTER);
+                }
+            }
+            ProbeRotationEncoding::Utf32 { .. } => {}
+        }
+    }
+}
+
+impl ProbeRotationSource for ProbeRotationFileSource {
+    fn fill(&mut self, out: &mut [u8]) -> Result<usize, ()> {
+        use std::io::Read as _;
+        loop {
+            if self.out_pos < self.out.len() {
+                let n = (self.out.len() - self.out_pos).min(out.len());
+                out[..n].copy_from_slice(&self.out[self.out_pos..self.out_pos + n]);
+                self.out_pos += n;
+                return Ok(n);
+            }
+            if self.flushed {
+                return Ok(0);
+            }
+            self.out.clear();
+            self.out_pos = 0;
+            if self.raw_eof {
+                self.flush();
+                self.flushed = true;
+                continue;
+            }
+            let mut chunk = [0u8; PROBE_ROTATION_CHUNK_BYTES];
+            match self.file.read(&mut chunk) {
+                Ok(0) => self.raw_eof = true,
+                Ok(read) => {
+                    self.raw_total += read as u64;
+                    if self.raw_total > PROBE_ROTATION_MAX_FILE_BYTES {
+                        return Err(());
+                    }
+                    for &byte in &chunk[..read] {
+                        self.feed(byte);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return Err(()),
+            }
+        }
+    }
+
+    fn decoded_total(&self) -> u64 {
+        self.decoded_total
+    }
+}
+
+/// Open the sidecar with the store read's guards: a
+/// non-regular node (FIFO, device, directory — including
+/// through a symlink) or an over-cap file fails fast
+/// instead of blocking or streaming into startup. A missing
+/// path falls through to the open so its error stays the OS
+/// "not found" (and loads empty either way).
+fn open_probe_rotation_sidecar(path: &Path) -> Option<fs::File> {
+    if let Ok(md) = fs::metadata(path) {
+        if !md.is_file() || md.len() > PROBE_ROTATION_MAX_FILE_BYTES {
+            return None;
+        }
+    }
+    let file = fs::File::open(path).ok()?;
+    if let Ok(md) = file.metadata() {
+        if !md.is_file() || md.len() > PROBE_ROTATION_MAX_FILE_BYTES {
+            return None;
+        }
+    }
+    Some(file)
+}
+
+/// NUL-pattern counts for one candidate unit size during
+/// the BOM-less UTF-16/32 sniff.
+#[derive(Default)]
+struct ProbeRotationSniffCounts {
+    units: u64,
+    little_endian: u64,
+    big_endian: u64,
+    nul: u64,
+    pending: [u8; 4],
+    pending_len: usize,
+}
+
+impl ProbeRotationSniffCounts {
+    fn feed(&mut self, byte: u8, unit: usize) {
+        self.pending[self.pending_len] = byte;
+        self.pending_len += 1;
+        if self.pending_len < unit {
+            return;
+        }
+        self.pending_len = 0;
+        self.units += 1;
+        let bytes = &self.pending[..unit];
+        if bytes.iter().all(|&b| b == 0) {
+            self.nul += 1;
+        } else if bytes[0] != 0 && bytes[1..].iter().all(|&b| b == 0) {
+            self.little_endian += 1;
+        } else if bytes[unit - 1] != 0 && bytes[..unit - 1].iter().all(|&b| b == 0) {
+            self.big_endian += 1;
+        }
+    }
+}
+
+/// Feed the decoded chars of one sniff candidate (whole
+/// units only; a truncated final unit is dropped) to `f`,
+/// reading the file in chunks. `Err(())` on an I/O failure
+/// or a file that shrank under the sniff.
+fn probe_rotation_candidate_chars(
+    file: &mut fs::File,
+    unit: usize,
+    little_endian: bool,
+    truncated_len: u64,
+    f: &mut dyn FnMut(char),
+) -> Result<(), ()> {
+    use std::io::{Read as _, Seek as _};
+    file.seek(io::SeekFrom::Start(0)).map_err(|_| ())?;
+    let mut remaining = truncated_len;
+    let mut pending = [0u8; 4];
+    let mut pending_len = 0usize;
+    let mut high: Option<u16> = None;
+    let mut chunk = [0u8; PROBE_ROTATION_CHUNK_BYTES];
+    while remaining > 0 {
+        let want = (chunk.len() as u64).min(remaining) as usize;
+        let read = match file.read(&mut chunk[..want]) {
+            Ok(0) => return Err(()),
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(()),
+        };
+        remaining -= read as u64;
+        for &byte in &chunk[..read] {
+            pending[pending_len] = byte;
+            pending_len += 1;
+            if pending_len < unit {
+                continue;
+            }
+            pending_len = 0;
+            if unit == 2 {
+                let value = if little_endian {
+                    u16::from_le_bytes([pending[0], pending[1]])
+                } else {
+                    u16::from_be_bytes([pending[0], pending[1]])
+                };
+                if (0xd800..0xdc00).contains(&value) {
+                    if high.replace(value).is_some() {
+                        f(char::REPLACEMENT_CHARACTER);
+                    }
+                } else if (0xdc00..0xe000).contains(&value) {
+                    match high.take() {
+                        Some(high) => {
+                            let code =
+                                0x10000 + ((high as u32 - 0xd800) << 10) + (value as u32 - 0xdc00);
+                            f(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+                        }
+                        None => f(char::REPLACEMENT_CHARACTER),
+                    }
+                } else {
+                    if high.take().is_some() {
+                        f(char::REPLACEMENT_CHARACTER);
+                    }
+                    f(char::from_u32(value as u32).unwrap_or(char::REPLACEMENT_CHARACTER));
+                }
+            } else {
+                let value = if little_endian {
+                    u32::from_le_bytes(pending)
+                } else {
+                    u32::from_be_bytes(pending)
+                };
+                f(char::from_u32(value).unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
+        }
+    }
+    if high.is_some() {
+        f(char::REPLACEMENT_CHARACTER);
+    }
+    Ok(())
+}
+
+/// Streaming equivalent of the engine decoder's structural
+/// rescue check for BOM-less UTF-16/32 whose payload is
+/// mostly above U+00FF: no NUL/replacement/control chars,
+/// and the first non-blank line is a keyword line (a
+/// keyword, optionally followed by ` : ` and a payload).
+/// Only the verdict is kept — the line itself is reduced to
+/// counters and flags as chars stream past, however long
+/// it is.
+#[derive(Default)]
+struct ProbeRotationMacroText {
+    bad: bool,
+    has_break: bool,
+    /// Verdict for the first non-blank line once it ends:
+    /// `Some(true/false)` for a `keyword : payload` line,
+    /// or the bare-keyword shape in `bare`.
+    split_keyword_ok: Option<bool>,
+    bare_keyword_ok: Option<bool>,
+    // Current line, trimmed-stream state.
+    seen_non_ws: bool,
+    committed_len: usize,
+    committed_all_alpha_space: bool,
+    committed_keyword_all_ok: bool,
+    committed_keyword_any_alnum: bool,
+    last_committed: Option<char>,
+    snapshot_before_last: (usize, bool, bool),
+    /// A ` :` whose trailing space has not been confirmed
+    /// internal to the trimmed line yet, with the keyword
+    /// snapshot from before the pattern's space.
+    pending_split: Option<(usize, bool, bool)>,
+    split: Option<(usize, bool, bool)>,
+    // Whitespace run not yet known to be internal.
+    pending_ws_count: usize,
+    pending_ws_all_space: bool,
+    pending_ws_first_non_space: Option<usize>,
+    pending_ws_last: Option<char>,
+}
+
+impl ProbeRotationMacroText {
+    fn new() -> Self {
+        Self {
+            committed_all_alpha_space: true,
+            committed_keyword_all_ok: true,
+            pending_ws_all_space: true,
+            ..Default::default()
+        }
+    }
+
+    fn commit_char(&mut self, ch: char) {
+        // A pending ` :` completes only if this char is the
+        // pattern's trailing space; any other char means the
+        // first ` : ` lies further on.
+        if let Some(snapshot) = self.pending_split.take() {
+            if ch == ' ' && self.split.is_none() {
+                self.split = Some(snapshot);
+            }
+        }
+        if ch == ':' && self.last_committed == Some(' ') && self.split.is_none() {
+            self.pending_split = Some(self.snapshot_before_last);
+        }
+        self.snapshot_before_last = (
+            self.committed_len,
+            self.committed_keyword_all_ok,
+            self.committed_keyword_any_alnum,
+        );
+        self.committed_len += 1;
+        self.committed_all_alpha_space &= ch.is_ascii_alphabetic() || ch == ' ';
+        self.committed_keyword_all_ok &= ch.is_ascii_alphanumeric() || ch == ' ';
+        self.committed_keyword_any_alnum |= ch.is_ascii_alphanumeric();
+        self.last_committed = Some(ch);
+    }
+
+    fn commit_pending_ws(&mut self) {
+        if self.pending_ws_count == 0 {
+            return;
+        }
+        // The first pending whitespace char decides a
+        // pending split (it is internal now that a non-ws
+        // char follows).
+        if let Some(snapshot) = self.pending_split.take() {
+            if self.pending_ws_first_non_space != Some(0) && self.split.is_none() {
+                self.split = Some(snapshot);
+            }
+        }
+        // Snapshot from before the run's last char, for a
+        // ` :` pattern starting at that char.
+        let before_last_all_ok = self.committed_keyword_all_ok
+            && self
+                .pending_ws_first_non_space
+                .is_none_or(|index| index >= self.pending_ws_count - 1);
+        self.snapshot_before_last = (
+            self.committed_len + self.pending_ws_count - 1,
+            before_last_all_ok,
+            self.committed_keyword_any_alnum,
+        );
+        self.committed_len += self.pending_ws_count;
+        self.committed_all_alpha_space &= self.pending_ws_all_space;
+        self.committed_keyword_all_ok &= self.pending_ws_all_space;
+        self.last_committed = self.pending_ws_last;
+        self.pending_ws_count = 0;
+        self.pending_ws_all_space = true;
+        self.pending_ws_first_non_space = None;
+        self.pending_ws_last = None;
+    }
+
+    fn end_line(&mut self) {
+        if self.seen_non_ws && self.split_keyword_ok.is_none() && self.bare_keyword_ok.is_none() {
+            match self.split {
+                Some((len, all_ok, any_alnum)) => {
+                    self.split_keyword_ok = Some(len > 0 && all_ok && any_alnum);
+                }
+                None => {
+                    self.bare_keyword_ok = Some(self.committed_all_alpha_space);
+                }
+            }
+        }
+        self.seen_non_ws = false;
+        self.committed_len = 0;
+        self.committed_all_alpha_space = true;
+        self.committed_keyword_all_ok = true;
+        self.committed_keyword_any_alnum = false;
+        self.last_committed = None;
+        self.snapshot_before_last = (0, true, false);
+        self.pending_split = None;
+        self.split = None;
+        self.pending_ws_count = 0;
+        self.pending_ws_all_space = true;
+        self.pending_ws_first_non_space = None;
+        self.pending_ws_last = None;
+    }
+
+    fn feed(&mut self, ch: char) {
+        if ch == '\0'
+            || ch == char::REPLACEMENT_CHARACTER
+            || (ch.is_control() && !matches!(ch, '\t' | '\r' | '\n'))
+        {
+            self.bad = true;
+        }
+        if matches!(ch, '\r' | '\n') {
+            self.has_break = true;
+            self.end_line();
+        } else if ch.is_whitespace() {
+            if self.seen_non_ws {
+                if ch != ' ' && self.pending_ws_first_non_space.is_none() {
+                    self.pending_ws_first_non_space = Some(self.pending_ws_count);
+                }
+                self.pending_ws_count += 1;
+                self.pending_ws_all_space &= ch == ' ';
+                self.pending_ws_last = Some(ch);
+            }
+        } else {
+            self.seen_non_ws = true;
+            self.commit_pending_ws();
+            self.commit_char(ch);
+        }
+    }
+
+    fn finish(mut self) -> bool {
+        self.end_line();
+        if self.bad {
+            return false;
+        }
+        match (self.split_keyword_ok, self.bare_keyword_ok) {
+            (Some(ok), _) => ok,
+            (None, Some(ok)) => ok && self.has_break,
+            (None, None) => false,
+        }
+    }
+}
+
+/// What the BOM-less sniff decided.
+enum ProbeRotationSniff {
+    Legacy,
+    Encoding(ProbeRotationEncoding),
+    /// The structural rescue matched: the decoded text is a
+    /// keyword-led document whose first non-whitespace byte
+    /// is alphanumeric, so the sidecar dispatch loads empty
+    /// without decoding it.
+    Empty,
+}
+
+/// One sniff candidate (UTF-32 first, then UTF-16, as the
+/// engine decoder tries them): `Ok(Some(..))` when this
+/// candidate decides the outcome, `Ok(None)` to fall
+/// through to the next candidate / legacy decoding.
+fn probe_rotation_sniff_candidate(
+    file: &mut fs::File,
+    unit: usize,
+    counts: &ProbeRotationSniffCounts,
+    total: u64,
+    first: &[u8; 4],
+) -> Result<Option<ProbeRotationSniff>, ()> {
+    let truncated = total & !(unit as u64 - 1);
+    if truncated < (unit * 4) as u64 || counts.nul > 0 {
+        return Ok(None);
+    }
+    let ratio_endian = if counts.little_endian * 4 >= counts.units * 3
+        && counts.little_endian > counts.big_endian * 4
+    {
+        Some(true)
+    } else if counts.big_endian * 4 >= counts.units * 3
+        && counts.big_endian > counts.little_endian * 4
+    {
+        Some(false)
+    } else {
+        None
+    };
+    let encoding = |little_endian| {
+        if unit == 2 {
+            ProbeRotationEncoding::Utf16 { little_endian }
+        } else {
+            ProbeRotationEncoding::Utf32 { little_endian }
+        }
+    };
+    if let Some(little_endian) = ratio_endian {
+        let mut first_char: Option<char> = None;
+        let mut has_break = false;
+        let mut all_printable = true;
+        probe_rotation_candidate_chars(file, unit, little_endian, truncated, &mut |ch| {
+            if first_char.is_none() {
+                first_char = Some(ch);
+            }
+            has_break |= matches!(ch, '\r' | '\n');
+            all_printable &= !ch.is_control() || matches!(ch, '\t' | '\r' | '\n');
+        })?;
+        let Some(first) = first_char else {
+            return Ok(None);
+        };
+        if !(first.is_ascii_alphanumeric() || matches!(first, ' ' | '\t' | '\r' | '\n')) {
+            return Ok(None);
+        }
+        return Ok(if has_break || all_printable {
+            Some(ProbeRotationSniff::Encoding(encoding(little_endian)))
+        } else {
+            None
+        });
+    }
+    // Structural rescue: the first unit must be a character
+    // a keyword line can start with, and the decoded text
+    // must look like one. Only the matching endianness can
+    // produce the ASCII keyword, so trying little then big
+    // is unambiguous.
+    for little_endian in [true, false] {
+        let head = &first[..unit];
+        let value = head.iter().enumerate().fold(0u32, |acc, (i, &b)| {
+            let shift = if little_endian {
+                i * 8
+            } else {
+                (unit - 1 - i) * 8
+            };
+            acc | (b as u32) << shift
+        });
+        if !matches!(
+            value,
+            0x09 | 0x0a | 0x0d | 0x20 | 0x30..=0x39 | 0x41..=0x5a | 0x61..=0x7a
+        ) {
+            continue;
+        }
+        let mut text = ProbeRotationMacroText::new();
+        probe_rotation_candidate_chars(file, unit, little_endian, truncated, &mut |ch| {
+            text.feed(ch);
+        })?;
+        if text.finish() {
+            return Ok(Some(ProbeRotationSniff::Empty));
+        }
+    }
+    Ok(None)
+}
+
+/// Decide how a BOM-less sidecar decodes, scanning the raw
+/// file in chunks (counts first, then at most a few
+/// candidate predicate passes). The scan also enforces the
+/// file-size cap and surfaces I/O failures, so a file that
+/// grows past the cap after the metadata check loads empty
+/// here rather than in the parse.
+fn sniff_probe_rotation_encoding(file: &mut fs::File) -> Result<ProbeRotationSniff, ()> {
+    use std::io::{Read as _, Seek as _};
+    file.seek(io::SeekFrom::Start(0)).map_err(|_| ())?;
+    let mut counts32 = ProbeRotationSniffCounts::default();
+    let mut counts16 = ProbeRotationSniffCounts::default();
+    let mut first = [0u8; 4];
+    let mut total: u64 = 0;
+    let mut chunk = [0u8; PROBE_ROTATION_CHUNK_BYTES];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if total < 4 {
+                    let take = (4 - total as usize).min(read);
+                    first[total as usize..total as usize + take].copy_from_slice(&chunk[..take]);
+                }
+                total += read as u64;
+                if total > PROBE_ROTATION_MAX_FILE_BYTES {
+                    return Err(());
+                }
+                for &byte in &chunk[..read] {
+                    counts32.feed(byte, 4);
+                    counts16.feed(byte, 2);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(()),
+        }
+    }
+    if let Some(decided) = probe_rotation_sniff_candidate(file, 4, &counts32, total, &first)? {
+        return Ok(decided);
+    }
+    if let Some(decided) = probe_rotation_sniff_candidate(file, 2, &counts16, total, &first)? {
+        return Ok(decided);
+    }
+    Ok(ProbeRotationSniff::Legacy)
+}
+
+/// Open the sidecar as a decoded chunk source, or `None`
+/// when it loads empty without parsing (missing,
+/// non-regular, over-cap, unreadable, or a structural-sniff
+/// document that cannot be an array).
+fn open_probe_rotation_source(path: &Path) -> Option<ProbeRotationFileSource> {
+    use std::io::{Read as _, Seek as _};
+    let mut file = open_probe_rotation_sidecar(path)?;
+    let mut prefix = [0u8; 4];
+    let mut prefix_len = 0usize;
+    while prefix_len < prefix.len() {
+        match file.read(&mut prefix[prefix_len..]) {
+            Ok(0) => break,
+            Ok(read) => prefix_len += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    let prefix = &prefix[..prefix_len];
+    let (encoding, skip) = if prefix.starts_with(&[0xff, 0xfe, 0x00, 0x00]) {
+        (
+            ProbeRotationEncoding::Utf32 {
+                little_endian: true,
+            },
+            4,
+        )
+    } else if prefix.starts_with(&[0x00, 0x00, 0xfe, 0xff]) {
+        (
+            ProbeRotationEncoding::Utf32 {
+                little_endian: false,
+            },
+            4,
+        )
+    } else if prefix.starts_with(&[0xff, 0xfe]) {
+        (
+            ProbeRotationEncoding::Utf16 {
+                little_endian: true,
+            },
+            2,
+        )
+    } else if prefix.starts_with(&[0xfe, 0xff]) {
+        (
+            ProbeRotationEncoding::Utf16 {
+                little_endian: false,
+            },
+            2,
+        )
+    } else if prefix.starts_with(&[0xef, 0xbb, 0xbf]) {
+        (ProbeRotationEncoding::Legacy, 3)
+    } else {
+        match sniff_probe_rotation_encoding(&mut file) {
+            Ok(ProbeRotationSniff::Legacy) => (ProbeRotationEncoding::Legacy, 0),
+            Ok(ProbeRotationSniff::Encoding(encoding)) => (encoding, 0),
+            Ok(ProbeRotationSniff::Empty) | Err(()) => return None,
+        }
+    };
+    file.seek(io::SeekFrom::Start(skip)).ok()?;
+    Some(ProbeRotationFileSource::new(file, encoding, skip))
+}
+
+/// Second pass for the salvage fallback: collect the
+/// decoded text, but only up to the salvage bound the
+/// streaming pass already proved the document fits. A file
+/// that changed under the load and no longer fits (or
+/// cannot be re-read) salvages nothing.
+fn salvage_probe_rotation_file(path: &Path) -> Vec<String> {
+    let Some(mut source) = open_probe_rotation_source(path) else {
+        return Vec::new();
+    };
+    let mut text: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; PROBE_ROTATION_CHUNK_BYTES];
+    loop {
+        match source.fill(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if text.len() + read > PROBE_ROTATION_SALVAGE_MAX_BYTES {
+                    return Vec::new();
+                }
+                text.extend_from_slice(&chunk[..read]);
+            }
+            Err(()) => return Vec::new(),
+        }
+    }
+    match String::from_utf8(text) {
+        Ok(text) => salvage_probe_rotation_text(&text),
+        Err(_) => Vec::new(),
     }
 }
 
 /// Deferred spellings persisted by the last store-backed batch;
 /// missing/corrupt/non-array sidecar -> empty (the batch then
 /// probes in store order, exactly as before rotation existed).
-/// The guarded store read fails fast on a non-regular node
+/// The guarded open fails fast on a non-regular node
 /// (FIFO/device/directory, including through a symlink) and
-/// caps the file size, so a planted or sync-mangled sidecar
-/// cannot block or stream into startup. Non-string, duplicate
-/// and empty entries are dropped per-entry, so one
-/// hand-mangled element cannot take the whole list down, and
-/// retention is bounded (see [`MAX_PROBE_ROTATION_ENTRIES`]):
-/// an over-budget spelling is skipped, not fatal to the rest.
-/// The parse itself is bounded too (see
-/// [`parse_probe_rotation_text`]): a bloated sidecar no
-/// longer materializes every spelling before the retention
-/// caps apply, so startup cost tracks the retained head plus
-/// a validation scan of the tail, not the planted size.
+/// the streaming read caps the file size, so a planted or
+/// sync-mangled sidecar cannot block or stream into startup.
+/// Non-string, duplicate and empty entries are dropped
+/// per-entry, so one hand-mangled element cannot take the
+/// whole list down, and retention is bounded (see
+/// [`MAX_PROBE_ROTATION_ENTRIES`]): an over-budget spelling
+/// is skipped, not fatal to the rest. The read and parse are
+/// chunked end to end (see [`parse_probe_rotation_stream`]):
+/// a bloated sidecar is never held whole — peak memory
+/// tracks the retained head plus chunk buffers, however
+/// large the planted file (up to the cap) — and only a
+/// malformed document already proven to fit the salvage
+/// bound is collected for the repairing parse.
 fn load_probe_rotation(store_path: &Path) -> Vec<String> {
-    match eng::read_store_text(&probe_rotation_path(store_path)) {
-        Ok(text) => parse_probe_rotation_text(&text),
-        Err(_) => Vec::new(),
-    }
+    let path = probe_rotation_path(store_path);
+    let Some(source) = open_probe_rotation_source(&path) else {
+        return Vec::new();
+    };
+    parse_probe_rotation_stream(source, || salvage_probe_rotation_file(&path))
 }
 
 /// Allocation counter for the streaming-load regression test:
@@ -2946,19 +4216,53 @@ mod probe_rotation_alloc_count {
 
     thread_local! {
         static COUNT: Cell<Option<usize>> = const { Cell::new(None) };
+        static BYTES: Cell<Option<usize>> = const { Cell::new(None) };
+        static LIVE: Cell<Option<usize>> = const { Cell::new(None) };
+        static PEAK: Cell<Option<usize>> = const { Cell::new(None) };
     }
 
     /// Fast path so unarmed allocations (every other test)
     /// pay one relaxed atomic load, not a TLS access.
     static ARMED: AtomicBool = AtomicBool::new(false);
 
-    fn count() {
+    fn count(size: usize) {
         if !ARMED.load(Ordering::Relaxed) {
             return;
         }
         let _ = COUNT.try_with(|c| {
             if let Some(n) = c.get() {
                 c.set(Some(n + 1));
+            }
+        });
+        let _ = BYTES.try_with(|c| {
+            if let Some(n) = c.get() {
+                c.set(Some(n + size));
+            }
+        });
+        grow(size);
+    }
+
+    fn grow(size: usize) {
+        let _ = LIVE.try_with(|c| {
+            if let Some(n) = c.get() {
+                let live = n + size;
+                c.set(Some(live));
+                let _ = PEAK.try_with(|p| {
+                    if let Some(peak) = p.get() {
+                        p.set(Some(peak.max(live)));
+                    }
+                });
+            }
+        });
+    }
+
+    fn shrink(size: usize) {
+        if !ARMED.load(Ordering::Relaxed) {
+            return;
+        }
+        let _ = LIVE.try_with(|c| {
+            if let Some(n) = c.get() {
+                c.set(Some(n.saturating_sub(size)));
             }
         });
     }
@@ -2970,33 +4274,50 @@ mod probe_rotation_alloc_count {
     // cannot allocate or panic (`try_with` + `Cell`).
     unsafe impl GlobalAlloc for CountingAllocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            count();
+            count(layout.size());
             unsafe { System.alloc(layout) }
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            shrink(layout.size());
             unsafe { System.dealloc(ptr, layout) }
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            count();
+            shrink(layout.size());
+            count(new_size);
             unsafe { System.realloc(ptr, layout, new_size) }
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            count();
+            count(layout.size());
             unsafe { System.alloc_zeroed(layout) }
         }
     }
 
     pub fn start() {
         COUNT.with(|c| c.set(Some(0)));
+        BYTES.with(|c| c.set(Some(0)));
+        LIVE.with(|c| c.set(Some(0)));
+        PEAK.with(|c| c.set(Some(0)));
         ARMED.store(true, Ordering::Relaxed);
     }
 
-    pub fn take() -> usize {
+    /// `(allocations, allocated bytes, peak live bytes)`
+    /// since [`start`]. Bytes sum every allocation's size
+    /// (a realloc counts its new size), so a load that
+    /// materializes the whole document shows up however few
+    /// allocations it makes; peak live bytes is the heap
+    /// high-water mark of the measured stretch (frees of
+    /// allocations made before it can only lower the live
+    /// count, never raise the peak).
+    pub fn take() -> (usize, usize, usize) {
         ARMED.store(false, Ordering::Relaxed);
-        COUNT.with(|c| c.take().unwrap_or(0))
+        (
+            COUNT.with(|c| c.take().unwrap_or(0)),
+            BYTES.with(|c| c.take().unwrap_or(0)),
+            PEAK.with(|c| c.take().unwrap_or(0)),
+        )
     }
 }
 
@@ -8386,7 +9707,7 @@ mod tests {
 
         super::probe_rotation_alloc_count::start();
         let loaded = parse_probe_rotation_text(&text);
-        let allocations = super::probe_rotation_alloc_count::take();
+        let (allocations, _, _) = super::probe_rotation_alloc_count::take();
 
         assert_eq!(loaded.len(), 8192);
         assert_eq!(loaded.first().map(String::as_str), Some("spelling-0"));
@@ -8396,6 +9717,259 @@ mod tests {
             "parse allocated {allocations} times for 50k entries; \
              the tail must validate without materializing"
         );
+    }
+
+    /// The chunked parser must accept and refuse exactly
+    /// what the materializing parse did, however the bytes
+    /// straddle chunk boundaries: multi-byte UTF-8, escapes
+    /// and surrogate pairs split at every offset, nested
+    /// containers, duplicate keys, the recursion limit and
+    /// borderline number ranges. The oracle is the old
+    /// outcome rebuilt from a whole-document parse plus the
+    /// salvage fallback.
+    #[test]
+    fn sched_probe_rotation_chunked_parse_matches_materialized() {
+        let _guard = heavy_probe_rotation_test_guard();
+        let oracle = |text: &str| -> Vec<String> {
+            match serde_json::from_str::<serde_json::Value>(text) {
+                Ok(serde_json::Value::Array(entries)) => {
+                    let mut collector = ProbeRotationCollector::default();
+                    for entry in entries {
+                        if collector.full() {
+                            break;
+                        }
+                        if let serde_json::Value::String(spelling) = entry {
+                            collector.offer_string(spelling);
+                        }
+                    }
+                    collector.rotation
+                }
+                _ => salvage_probe_rotation_text(text),
+            }
+        };
+        let deep_ok = format!("[\"a\", {}1{}, \"b\"]", "[".repeat(126), "]".repeat(126));
+        let deep_over = format!("[\"a\", {}1{}, \"b\"]", "[".repeat(127), "]".repeat(127));
+        let cases: Vec<String> = [
+            r#"["é", "😀", "aé😀b"]"#,
+            r#"["\u00e9", "\ud83d\ude00", "a\"b\\c\/d", "e\bf\ng\rh\ti"]"#,
+            r#"["a", {"k": 1, "k": 2}, [true, false, null], "b"]"#,
+            r#"["a", {1: 2}, "b"]"#,
+            r#"["a", "\ud800", "b"]"#,
+            r#"["a", "\udc00", "b"]"#,
+            r#"["a", "\ud800\ud800", "b"]"#,
+            r#"["a", "\x", "b"]"#,
+            "[\"a\", \"b\x01c\"]",
+            r#"["a", 0, -0, 1e308, 1.7e308, 0e999, 0.0e-999, 1e-999, "b"]"#,
+            r#"["a", 1e309, "b"]"#,
+            r#"["a", 2e308, "b"]"#,
+            r#"["a", 1.7976931348623157e308, "b"]"#,
+            r#"["a", 17976931348623157e292, "b"]"#,
+            r#"["a", 123456789012345678901234567890, "b"]"#,
+            r#"["a", 999999999999999999999999999999999999999999, "b"]"#,
+            r#"["a", 1e999999999999999999999, "b"]"#,
+            r#"["a", 0e999999999999999999999, "b"]"#,
+            r#"["a", 1e-999999999999999999999, "b"]"#,
+            r#"["a", 01, "b"]"#,
+            r#"["a", 1., "b"]"#,
+            r#"["a", .5, "b"]"#,
+            r#"["a", +1, "b"]"#,
+            r#"["a", 1e, "b"]"#,
+            r#"["a", - 1, "b"]"#,
+            r#"["a", tru, "b"]"#,
+            r#"["a", truex, "b"]"#,
+            r#"["a", "b",]"#,
+            r#"["a" "b"]"#,
+            r#"["a",, "b"]"#,
+            r#"[["a"], {"x": [1, {"y": "z"}]}, "b"]"#,
+            &deep_ok,
+            &deep_over,
+        ]
+        .iter()
+        .map(|case| case.to_string())
+        .collect();
+        for text in &cases {
+            let expected = oracle(text);
+            for chunk in [1usize, 2, 3, 5, 7, 64] {
+                let loaded = parse_probe_rotation_stream(
+                    ProbeRotationSliceSource {
+                        bytes: text.as_bytes(),
+                        pos: 0,
+                        chunk,
+                        produced: 0,
+                    },
+                    || salvage_probe_rotation_text(text),
+                );
+                assert_eq!(loaded, expected, "chunk {chunk} for {text:?}");
+            }
+        }
+    }
+
+    /// The file load streams end to end: a large valid
+    /// sidecar retains only the bounded head, a malformed
+    /// tail far past many chunks still refuses/salvages by
+    /// the salvage bound, scattered damage within the bound
+    /// salvages the intact spellings, and allocated bytes
+    /// track the retained head plus chunk buffers — not the
+    /// planted file size (the old load held the raw bytes
+    /// and the decoded text, two whole copies).
+    #[test]
+    fn sched_probe_rotation_file_load_streams_without_materializing() {
+        let _guard = heavy_probe_rotation_test_guard();
+        let dir = tmpdir("rotation_stream");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("scheduled.json");
+        let sidecar = probe_rotation_path(&store_path);
+
+        // Large valid file: 100k entries plus one giant
+        // over-budget spelling, ~13 MiB on disk.
+        let mut text = String::with_capacity(13 * 1024 * 1024);
+        text.push_str("[\"");
+        text.push_str(&"x".repeat(11 * 1024 * 1024));
+        text.push('"');
+        for i in 0..100_000 {
+            use std::fmt::Write as _;
+            let _ = write!(text, ",\"spelling-{i}\"");
+        }
+        text.push(']');
+        assert!(text.len() > 12 * 1024 * 1024);
+        fs::write(&sidecar, &text).unwrap();
+        drop(text);
+
+        super::probe_rotation_alloc_count::start();
+        let loaded = load_probe_rotation(&store_path);
+        let (allocations, allocated_bytes, peak_live) = super::probe_rotation_alloc_count::take();
+        assert_eq!(loaded.len(), 8192);
+        assert_eq!(loaded.first().map(String::as_str), Some("spelling-0"));
+        assert_eq!(loaded.last().map(String::as_str), Some("spelling-8191"));
+        // Peak live heap: the retained head plus its dedup
+        // set, one spelling buffer capped by the retention
+        // byte budget (the giant spelling fills it before
+        // being skipped), and chunk buffers. The old load
+        // held the raw bytes and decoded text of the whole
+        // >12 MiB file at once — over 24 MiB live.
+        eprintln!(
+            "probe-rotation streaming load: peak_live={peak_live} \
+             allocated={allocated_bytes} allocations={allocations}"
+        );
+        assert!(
+            peak_live < 6 * 1024 * 1024,
+            "load peaked at {peak_live} live bytes ({allocated_bytes} allocated \
+             in {allocations} allocations) for a >12 MiB sidecar; \
+             peak must track the retained head, not the file"
+        );
+
+        // Malformed tail after many chunks, beyond the
+        // salvage bound: the head must not be accepted.
+        let mut text = String::from("[\"head\"");
+        for i in 0..400_000 {
+            use std::fmt::Write as _;
+            let _ = write!(text, ",\"spelling-{i}\"");
+        }
+        text.push_str(",@@@]");
+        assert!(text.len() > PROBE_ROTATION_SALVAGE_MAX_BYTES);
+        fs::write(&sidecar, &text).unwrap();
+        drop(text);
+        assert!(load_probe_rotation(&store_path).is_empty());
+
+        // Scattered damage within the salvage bound: intact
+        // spellings survive, damaged tokens drop per-entry,
+        // however many chunks the salvage scan crosses.
+        let mut text = String::from("[");
+        let mut expected: Vec<String> = Vec::new();
+        for i in 0..20_000 {
+            if i > 0 {
+                text.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(text, "\"keep-{i}\",@@@,\"also-{i}\"");
+            if expected.len() < 8192 {
+                expected.push(format!("keep-{i}"));
+            }
+            if expected.len() < 8192 {
+                expected.push(format!("also-{i}"));
+            }
+        }
+        text.push(']');
+        assert!(text.len() < PROBE_ROTATION_SALVAGE_MAX_BYTES);
+        fs::write(&sidecar, &text).unwrap();
+        drop(text);
+        assert_eq!(load_probe_rotation(&store_path), expected);
+
+        // Over the file cap: loads empty even though the
+        // prefix is a valid array head.
+        let file = fs::File::create(&sidecar).unwrap();
+        file.set_len(PROBE_ROTATION_MAX_FILE_BYTES + 1).unwrap();
+        drop(file);
+        assert!(load_probe_rotation(&store_path).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Encodings decode exactly as the engine store read
+    /// decoded them — BOM UTF-16/32, BOM-less UTF-16 from
+    /// its NUL pattern, legacy Windows-1252 bytes, repeated
+    /// BOMs — now incrementally across chunk boundaries.
+    /// The oracle is the engine decoder plus the text parse.
+    #[test]
+    fn sched_probe_rotation_file_load_decodes_like_store_read() {
+        let _guard = heavy_probe_rotation_test_guard();
+        let dir = tmpdir("rotation_encoding");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("scheduled.json");
+        let sidecar = probe_rotation_path(&store_path);
+
+        let json = "[\"caf\u{e9}\", \"\u{1f600}\", \"plain\"]";
+        let mut utf16le_bom = vec![0xff, 0xfe];
+        utf16le_bom.extend(json.encode_utf16().flat_map(u16::to_le_bytes));
+        let mut utf16be_bom = vec![0xfe, 0xff];
+        utf16be_bom.extend(json.encode_utf16().flat_map(u16::to_be_bytes));
+        let mut utf32le_bom = vec![0xff, 0xfe, 0x00, 0x00];
+        utf32le_bom.extend(json.chars().flat_map(|c| (c as u32).to_le_bytes()));
+        let mut utf32be_bom = vec![0x00, 0x00, 0xfe, 0xff];
+        utf32be_bom.extend(json.chars().flat_map(|c| (c as u32).to_be_bytes()));
+        // BOM-less UTF-16LE: leading spaces so the sniff's
+        // first-char check passes, then the array.
+        let spaced = format!("  {json}");
+        let utf16le_no_bom: Vec<u8> = spaced.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let utf32le_no_bom: Vec<u8> = spaced
+            .chars()
+            .flat_map(|c| (c as u32).to_le_bytes())
+            .collect();
+        // Legacy byte 0xe9 inside a string, a double UTF-8
+        // BOM, and a BOM after spaces (salvage dispatch).
+        let legacy = b"[\"caf\xe9\", \"plain\"]".to_vec();
+        let mut double_bom = vec![0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf];
+        double_bom.extend_from_slice(json.as_bytes());
+        let mut spaced_bom = b"  ".to_vec();
+        spaced_bom.extend_from_slice(&[0xef, 0xbb, 0xbf]);
+        spaced_bom.extend_from_slice(json.as_bytes());
+        // A keyword-led BOM-less UTF-16 document (structural
+        // sniff): not an array, loads empty.
+        let keyword: Vec<u8> = "LABEL : start\n[\"a\"]\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+
+        for (name, bytes) in [
+            ("utf16le_bom", utf16le_bom),
+            ("utf16be_bom", utf16be_bom),
+            ("utf32le_bom", utf32le_bom),
+            ("utf32be_bom", utf32be_bom),
+            ("utf16le_no_bom", utf16le_no_bom),
+            ("utf32le_no_bom", utf32le_no_bom),
+            ("legacy", legacy),
+            ("double_bom", double_bom),
+            ("spaced_bom", spaced_bom),
+            ("keyword", keyword),
+        ] {
+            fs::write(&sidecar, &bytes).unwrap();
+            let expected = parse_probe_rotation_text(&eng::mcr::decode_csharp_bytes(&bytes));
+            assert_eq!(load_probe_rotation(&store_path), expected, "{name}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// An expired skip entry is probed again (the share may be
@@ -8734,7 +10308,11 @@ mod tests {
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
-            assert_eq!(store.all.len(), 2, "Linux X.mcr/x.mcr are distinct schedules");
+            assert_eq!(
+                store.all.len(),
+                2,
+                "Linux X.mcr/x.mcr are distinct schedules"
+            );
         }
 
         // Marker keys: recording under one spelling replaces /
@@ -9305,7 +10883,14 @@ mod tests {
         let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         // Failing/garbage entries FIRST: none may stop the rest.
         store.all = vec![
-            huge, bad_clock, zero, past.clone(), missing, dup_stale, dup_fresh, valid,
+            huge,
+            bad_clock,
+            zero,
+            past.clone(),
+            missing,
+            dup_stale,
+            dup_fresh,
+            valid,
         ];
         store.apply_all(&env);
 
