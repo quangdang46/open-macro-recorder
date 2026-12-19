@@ -244,6 +244,13 @@ pub struct LinuxHost {
     /// `block_input(false)` is then a no-op success, like the
     /// unconditional `BlockInput(false)` at finish/pause/stop).
     block: Mutex<Option<BlockClient>>,
+    /// A `block_input(true)` has succeeded since the last failed
+    /// one. A failure after a success (the pause/resume re-grab,
+    /// or a later run) is a fresh degradation the user must hear
+    /// about even when playback's generic block-input-unavailable
+    /// warning was already claimed by an earlier failed run —
+    /// see `note_block_input_failure`.
+    block_succeeded_since_failure: AtomicBool,
     /// Lazily-established portal RemoteDesktop session for
     /// Wayland-native injection, cached like `enigo` (outer `None` =
     /// not tried / dropped after a revoke, `Some(None)` = tried and
@@ -409,6 +416,7 @@ impl LinuxHost {
             wheel_residual: Mutex::new((0, 0)),
             hotkeys: Mutex::new(None),
             block: Mutex::new(None),
+            block_succeeded_since_failure: AtomicBool::new(false),
             portal: Mutex::new(None),
             portal_hotkeys: Mutex::new(None),
             portal_capture: Mutex::new(None),
@@ -492,6 +500,67 @@ impl LinuxHost {
                     crate::err_line!("openrecorder: warning: {summary}");
                     self.push_backend_warning(summary.to_string());
                 }
+            }
+        }
+    }
+
+    /// A `block_input(true)` just failed. When blocking has
+    /// never succeeded (or has not succeeded since the last
+    /// failure) this stays silent: playback queues the generic
+    /// `block-input-unavailable` GUI warning for the refusal.
+    /// But a failure after a success — pause released the grabs
+    /// and the resume re-grab was refused, say because another
+    /// client grabbed a device during the pause — used to be
+    /// GUI-silent whenever an earlier failed run had already
+    /// claimed that generic warning for the host's lifetime, so
+    /// the user kept believing input was blocked. Claim the
+    /// generic identity here: if it is still unclaimed, queue
+    /// it ourselves (playback's identical queue right after is
+    /// then the duplicate, so exactly one dialog shows); if it
+    /// was already shown, queue the re-block warning under its
+    /// own key instead. Either way stderr keeps a line for
+    /// headless runs, and clearing the success flag bounds this
+    /// to one warning per success-to-failure transition.
+    fn note_block_input_failure(&self) {
+        if !self
+            .block_succeeded_since_failure
+            .swap(false, Ordering::SeqCst)
+        {
+            return;
+        }
+        // Must match playback's generic warning verbatim: the
+        // host gate dedupes by key+message, which is what makes
+        // the two queues collapse into one dialog.
+        const GENERIC: &str = "Block keyboard/mouse input during playback is unavailable \
+             on this host — physical input will not be blocked while \
+             the macro plays";
+        match self.claim_warning("block-input-unavailable", GENERIC) {
+            WarningClaim::Show => {
+                crate::err_line!("openrecorder: warning: {GENERIC}");
+                self.push_backend_warning(GENERIC.to_string());
+            }
+            WarningClaim::Duplicate => {
+                self.warn_backend(
+                    "block-input-reblock-failed",
+                    "Linux block_input could not re-block physical input \
+                     after blocking had succeeded earlier — physical input \
+                     is no longer blocked while the macro plays"
+                        .to_string(),
+                );
+            }
+            WarningClaim::Capped { summary } => {
+                crate::err_line!("openrecorder: warning: {GENERIC}");
+                if let Some(summary) = summary {
+                    crate::err_line!("openrecorder: warning: {summary}");
+                    self.push_backend_warning(summary.to_string());
+                }
+                self.warn_backend(
+                    "block-input-reblock-failed",
+                    "Linux block_input could not re-block physical input \
+                     after blocking had succeeded earlier — physical input \
+                     is no longer blocked while the macro plays"
+                        .to_string(),
+                );
             }
         }
     }
@@ -4419,7 +4488,9 @@ const BLOCK_INPUT_GRAB_LOST_WARNING: &str = "openrecorder: warning: Linux block_
 /// the GUI via the pending stash — the grab thread has no host,
 /// and playback otherwise continues believing input is blocked.
 /// The initial failures stay stderr here: playback already queues
-/// the generic block-input-unavailable GUI warning for them.
+/// the generic block-input-unavailable GUI warning for them, and
+/// `note_block_input_failure` covers the re-grab-after-success
+/// case where that generic warning was already spent.
 fn warn_block_once(kind: &str, msg: &str) {
     static WARNED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
     warn_block_once_into(&WARNED, &PENDING_BACKEND_WARNINGS, kind, msg);
@@ -4441,7 +4512,10 @@ fn warn_block_once_into(
         .insert(format!("{kind}\0{msg}"));
     if claimed {
         crate::err_line!("{msg}");
-        if matches!(kind, "block-input-regrab" | "block-input-grab-lost") {
+        if matches!(
+            kind,
+            "block-input-regrab" | "block-input-hotplug-watch" | "block-input-grab-lost"
+        ) {
             stash_pending_into(pending, kind, msg);
         }
     }
@@ -4742,7 +4816,7 @@ fn block_loop(
         }
         if !hotplug_watched {
             warn_block_once(
-                "block-input-regrab",
+                "block-input-hotplug-watch",
                 "openrecorder: warning: Linux block_input could not watch \
                  for newly attached X11 input devices — a device plugged \
                  in during playback stays unblocked",
@@ -5310,6 +5384,8 @@ impl PlatformHost for LinuxHost {
         if block {
             let alive = slot.as_ref().is_some_and(|c| c.is_alive());
             if block_true_action(slot.is_some(), alive) == BlockTrueAction::AlreadyBlocked {
+                self.block_succeeded_since_failure
+                    .store(true, Ordering::SeqCst);
                 return true;
             }
             // A dead client's thread already exited, so dropping
@@ -5318,9 +5394,22 @@ impl PlatformHost for LinuxHost {
             match BlockClient::spawn() {
                 Some(client) => {
                     *slot = Some(client);
+                    self.block_succeeded_since_failure
+                        .store(true, Ordering::SeqCst);
                     true
                 }
-                None => false,
+                None => {
+                    // Covers every spawn failure arm (no DISPLAY,
+                    // connect/XInput2 failure, initial grab
+                    // refused, setup timeout): the initial-grab
+                    // specifics stay stderr-only in
+                    // `warn_block_once`, so this is what makes a
+                    // pause/resume re-grab failure reach the GUI
+                    // when the generic warning was already spent.
+                    drop(slot);
+                    self.note_block_input_failure();
+                    false
+                }
             }
         } else {
             match slot.as_mut() {
@@ -6156,6 +6245,121 @@ mod tests {
         assert_eq!(pending[0].0, "block-input-regrab");
         assert!(pending[0].1.contains("newly attached"), "{pending:?}");
         assert!(!pending[0].1.starts_with("openrecorder:"), "{pending:?}");
+    }
+
+    #[test]
+    fn block_reblock_failure_warns_even_after_generic_was_spent() {
+        // Pause/resume re-grab: an earlier failed run already
+        // claimed playback's generic block-input-unavailable
+        // warning, a later run blocked fine, then the resume
+        // re-grab failed. That used to be GUI-silent (generic
+        // deduplicated for the host's lifetime, initial-grab
+        // specifics stderr-only) while the user believed input
+        // was blocked.
+        let host = LinuxHost::new();
+        // Never succeeded: silent here, playback's generic
+        // warning is the one that shows.
+        host.note_block_input_failure();
+        assert!(drain_warnings(&host).is_empty());
+        host.warn_backend(
+            "block-input-unavailable",
+            "Block keyboard/mouse input during playback is unavailable \
+             on this host — physical input will not be blocked while \
+             the macro plays"
+                .to_string(),
+        );
+        assert_eq!(drain_warnings(&host).len(), 1);
+        // Success, then a failed re-grab: the re-block warning
+        // queues under its own key.
+        host.block_succeeded_since_failure
+            .store(true, Ordering::SeqCst);
+        host.note_block_input_failure();
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("could not re-block"), "{warnings:?}");
+        // No success since that failure: repeated failures stay
+        // silent instead of dialoguing per resume attempt.
+        host.note_block_input_failure();
+        assert!(drain_warnings(&host).is_empty());
+        // Another success-to-failure transition is still bounded
+        // by the warn-once gate for the re-block kind.
+        host.block_succeeded_since_failure
+            .store(true, Ordering::SeqCst);
+        host.note_block_input_failure();
+        assert!(drain_warnings(&host).is_empty());
+    }
+
+    #[test]
+    fn block_reblock_failure_first_time_collapses_with_generic() {
+        // First failure ever is the resume re-grab (start blocked
+        // fine): queueing the generic here and playback queueing
+        // the identical generic right after must show exactly
+        // one dialog, not two for the same refusal.
+        let host = LinuxHost::new();
+        host.block_succeeded_since_failure
+            .store(true, Ordering::SeqCst);
+        host.note_block_input_failure();
+        host.queue_backend_warning(
+            "block-input-unavailable",
+            "Block keyboard/mouse input during playback is unavailable \
+             on this host — physical input will not be blocked while \
+             the macro plays"
+                .to_string(),
+        );
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("unavailable"), "{warnings:?}");
+    }
+
+    #[test]
+    fn block_hotplug_watch_failure_has_own_pending_key() {
+        // The hotplug-watch failure is a different cause from a
+        // refused re-grab, so it stashes under its own key and
+        // neither swallows the other.
+        let warned: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+        let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        assert!(warn_block_once_into(
+            &warned,
+            &pending,
+            "block-input-hotplug-watch",
+            "openrecorder: warning: Linux block_input could not watch \
+             for newly attached X11 input devices",
+        ));
+        assert!(warn_block_once_into(
+            &warned,
+            &pending,
+            "block-input-regrab",
+            BLOCK_INPUT_REGRAB_WARNING,
+        ));
+        let pending = pending.lock().unwrap();
+        assert_eq!(pending.len(), 2, "pending: {pending:?}");
+        assert_eq!(pending[0].0, "block-input-hotplug-watch");
+        assert_eq!(pending[1].0, "block-input-regrab");
+    }
+
+    #[test]
+    fn session_diagnostic_and_portal_warning_do_not_swallow_each_other() {
+        // The session diagnostic (stashed at host creation,
+        // before the GUI queue drains) and a later portal
+        // degradation are distinct warnings: both must reach
+        // the GUI exactly once, neither deduping the other.
+        let once = std::sync::Once::new();
+        let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let host = LinuxHost::new_with_session(LinuxSession::WaylandNative, &once, &pending);
+        let stashed = std::mem::take(&mut *pending.lock().unwrap());
+        host.queue_pending_backend_warnings(stashed);
+        host.warn_backend(
+            "portal-injection",
+            "Wayland portal input injection unavailable (denied)".to_string(),
+        );
+        let warnings: Vec<_> = host
+            .take_backend_warnings()
+            .into_iter()
+            .filter(|w| {
+                w.contains("native Wayland session") || w.contains("portal input injection")
+            })
+            .collect();
+        assert_eq!(warnings.len(), 2, "warnings: {warnings:?}");
     }
 
     #[test]
