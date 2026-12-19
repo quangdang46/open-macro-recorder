@@ -2788,6 +2788,18 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         Some(_) => {}
                     }
                 }
+                // Reorder reveal: move up/down and undo/redo of
+                // a move/drag leave the moved rows selected at
+                // indices that can land outside the viewport
+                // with no reveal queued. The recorded pre-reorder
+                // order lets the tick reveal only a row the
+                // reorder itself hid, judged against the live
+                // scroll offset so a row the user scrolled away
+                // from is left alone. Consumed every tick so it
+                // never goes stale against a later document; the
+                // explicit `EnsureVisible` forwarding below still
+                // wins.
+                let reorder_candidates = state.borrow_mut().take_pending_reorder_candidates();
                 // Removal reveal + stranded clamp: a removal-only
                 // undo/redo shifts a surviving selection up under
                 // a fixed scroll offset and can slide it above
@@ -2807,29 +2819,59 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // go stale against a later document; the explicit
                 // `EnsureVisible` forwarding below still wins.
                 let removal_positions = state.borrow_mut().take_pending_removal_positions();
-                if list_visible && !scroll_reveal_queued {
+                if list_visible {
                     let st = state.borrow();
                     let viewport_h = win.get_command_list_viewport_h();
                     let scroll_y = win.get_command_list_scroll_y();
-                    let target = removal_positions
-                        .as_deref()
-                        .and_then(|removed| {
-                            ui::command_list::removal_reveal_target(
-                                st.selection(),
-                                st.current_index(),
-                                removed,
+                    // A reorder recorded since the last tick
+                    // judges the final selection against the
+                    // pre-reorder order, so it wins over a
+                    // removal recorded in the same window (whose
+                    // positions index an intermediate document
+                    // the reorder then rearranged). Either wins
+                    // over a resize reveal queued above: the
+                    // reorder/removal is the user's latest action,
+                    // and consuming the recorded positions while
+                    // suppressing their reveal would lose it. The
+                    // stranded clamp alone does not override a
+                    // resize reveal — scrolling to the resize row
+                    // un-strands the viewport too, and the clamp
+                    // is recomputed next tick if still needed.
+                    let clamp = ui::command_list::stranded_clamp_target(
+                        st.collection().len(),
+                        viewport_h,
+                        scroll_y,
+                    );
+                    let target = reorder_candidates
+                        .as_ref()
+                        .and_then(|(candidates, priority)| {
+                            ui::command_list::reorder_reveal_target(
+                                candidates,
+                                *priority,
                                 st.collection().len(),
                                 scroll_y,
                                 viewport_h,
                             )
                         })
                         .or_else(|| {
-                            ui::command_list::stranded_clamp_target(
-                                st.collection().len(),
-                                viewport_h,
-                                scroll_y,
-                            )
-                        });
+                            removal_positions
+                                .as_deref()
+                                .and_then(|removed| {
+                                    ui::command_list::removal_reveal_target(
+                                        st.selection(),
+                                        st.current_index(),
+                                        removed,
+                                        st.collection().len(),
+                                        scroll_y,
+                                        viewport_h,
+                                    )
+                                })
+                                // `removal_reveal_target` falls back
+                                // to the stranded clamp; that alone
+                                // must not override a resize reveal.
+                                .filter(|&idx| !(scroll_reveal_queued && Some(idx) == clamp))
+                        })
+                        .or_else(|| if scroll_reveal_queued { None } else { clamp });
                     if let Some(idx) = target {
                         win.set_command_scroll_request(idx as i32);
                     }
