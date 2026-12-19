@@ -39,7 +39,6 @@
 //! mirroring the specified synchronous `Main` invocation on the
 //! playback thread.
 
-use std::fs::File;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -561,21 +560,46 @@ fn parse_compile_errors(build_output: &str) -> Vec<String> {
     errors
 }
 
-/// Read the build log for [`parse_compile_errors`]. Lossy, not
-/// `read_to_string`: a localised SDK or a temp path in a legacy
-/// Windows code page can put non-UTF-8 bytes in the log, and one
-/// such byte must not discard every diagnostic (the user would
-/// get a bare "build failed" instead of the `Line N` errors).
-/// Bounded, too: a spewing build must not be read whole into
-/// memory just to report its first errors.
-fn read_build_output(path: &std::path::Path) -> String {
-    use std::io::Read;
-    const CAP: u64 = 4 * 1024 * 1024;
-    let mut buf = Vec::new();
-    if let Ok(file) = File::open(path) {
-        let _ = file.take(CAP).read_to_end(&mut buf);
-    }
-    String::from_utf8_lossy(&buf).into_owned()
+/// Decode captured build output for [`parse_compile_errors`].
+/// Lossy: a localised SDK or a temp path in a legacy Windows code
+/// page can put non-UTF-8 bytes in the output, and one such byte
+/// must not discard every diagnostic (the user would get a bare
+/// "build failed" instead of the `Line N` errors).
+fn lossy_build_output(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Drain a piped child stream on a thread, keeping only the first
+/// `cap` bytes and discarding the excess so the child never blocks
+/// on a full pipe. The kept head arrives on the returned channel
+/// at pipe EOF. Used for the probe lists and the build output —
+/// both are only ever read for their first diagnostics, so a
+/// spewing child must not grow memory (or, as the build output
+/// once did via an uncapped log file, the temp filesystem)
+/// without bound.
+fn spawn_capped_drain<R: std::io::Read + Send + 'static>(
+    mut reader: R,
+    cap: usize,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if buf.len() < cap {
+                        let keep = (cap - buf.len()).min(n);
+                        buf.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+            }
+        }
+        let _ = tx.send(buf);
+    });
+    rx
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -709,33 +733,22 @@ fn probe_dotnet_list(
     is_stopped: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, RunCSharpOutcome> {
     let mut probe = dotnet_base(arg);
-    probe.stdout(Stdio::piped()).stderr(Stdio::null());
+    // No stdin: only the run phase needs the terminal
+    // (`Console.ReadLine`); a wrapper/broken SDK reading stdin
+    // here would eat keystrokes meant for the user or the script.
+    probe
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     let mut probe_child = match spawn_dotnet(&mut probe, None) {
         Ok(child) => child,
         Err(_) => return Err(RunCSharpOutcome::DotnetMissing),
     };
     let probe_pid = probe_child.id();
-    let (probe_tx, probe_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    if let Some(mut stdout) = probe_child.stdout.take() {
-        std::thread::spawn(move || {
-            use std::io::Read;
-            const CAP: usize = 1024 * 1024;
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 8192];
-            loop {
-                match stdout.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if buf.len() < CAP {
-                            let keep = (CAP - buf.len()).min(n);
-                            buf.extend_from_slice(&chunk[..keep]);
-                        }
-                    }
-                }
-            }
-            let _ = probe_tx.send(buf);
-        });
-    }
+    let probe_rx = probe_child
+        .stdout
+        .take()
+        .map(|stdout| spawn_capped_drain(stdout, 1024 * 1024));
     let probe_outcome = wait_child(&mut probe_child, is_stopped, Some(PROBE_TIMEOUT));
     clear_active_child(probe_pid);
     match probe_outcome {
@@ -750,12 +763,13 @@ fn probe_dotnet_list(
         // kill on stop/timeout already covers the other arms), and
         // the bound polls stop so pressing stop during the drain
         // abandons it promptly instead of waiting it out.
-        WaitOutcome::Finished(_) => match recv_drain(&probe_rx, Duration::from_secs(2), is_stopped)
-        {
-            Some(out) => Ok(out),
-            None if is_stopped() => Err(RunCSharpOutcome::Stopped),
-            None => Ok(Vec::new()),
-        },
+        WaitOutcome::Finished(_) => {
+            match probe_rx.and_then(|rx| recv_drain(&rx, Duration::from_secs(2), is_stopped)) {
+                Some(out) => Ok(out),
+                None if is_stopped() => Err(RunCSharpOutcome::Stopped),
+                None => Ok(Vec::new()),
+            }
+        }
     }
 }
 
@@ -932,23 +946,12 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
         return RunCSharpOutcome::Error(format!("RUN CSHARP: could not write project: {e}"));
     }
 
-    // 3. Build, capturing diagnostics to a file (not a pipe — a chatty
-    // build must not deadlock on a full pipe buffer while we poll).
-    let log_path = dir.join("build.log");
-    let log_file = match File::create(&log_path) {
-        Ok(f) => f,
-        Err(e) => {
-            return RunCSharpOutcome::Error(format!("RUN CSHARP: could not create build log: {e}"))
-        }
-    };
-    let log_out = match log_file.try_clone() {
-        Ok(f) => f,
-        Err(e) => {
-            return RunCSharpOutcome::Error(format!(
-                "RUN CSHARP: could not duplicate build log handle: {e}"
-            ))
-        }
-    };
+    // 3. Build, capturing diagnostics through capped pipe drains
+    // (drained concurrently, so a chatty build cannot deadlock on
+    // a full pipe buffer while we poll; capped, so a spewing
+    // build cannot fill the temp filesystem the way the previous
+    // uncapped log file let it — only the first diagnostics are
+    // ever read back).
     let mut build = dotnet_base("build");
     // No build servers: MSBuild node-reuse workers and the shared
     // compiler server are daemons that outlive `dotnet build` by
@@ -966,13 +969,25 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
             "-p:UseSharedCompilation=false",
         ])
         .current_dir(&dir)
-        .stdout(Stdio::from(log_out))
-        .stderr(Stdio::from(log_file));
+        // No stdin, like the probe: only the run phase needs the
+        // terminal.
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = match spawn_dotnet(&mut build, Some(dir.clone())) {
         Ok(c) => c,
         Err(_) => return RunCSharpOutcome::DotnetMissing,
     };
     let build_pid = child.id();
+    const BUILD_OUTPUT_CAP: usize = 4 * 1024 * 1024;
+    let build_stdout_rx = child
+        .stdout
+        .take()
+        .map(|s| spawn_capped_drain(s, BUILD_OUTPUT_CAP));
+    let build_stderr_rx = child
+        .stderr
+        .take()
+        .map(|s| spawn_capped_drain(s, BUILD_OUTPUT_CAP));
     let build_outcome = wait_child(&mut child, is_stopped, Some(BUILD_TIMEOUT));
     clear_active_child(build_pid);
     match build_outcome {
@@ -983,7 +998,18 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
             )
         }
         WaitOutcome::Finished(status) if !status.success() => {
-            let output = read_build_output(&log_path);
+            // Bounded, stop-polling drains like the other phases:
+            // a grandchild holding a build pipe must not wedge
+            // playback after the build itself has failed.
+            let mut captured = Vec::new();
+            for rx in [build_stdout_rx, build_stderr_rx] {
+                match rx.and_then(|rx| recv_drain(&rx, Duration::from_secs(2), is_stopped)) {
+                    Some(bytes) => captured.extend_from_slice(&bytes),
+                    None if is_stopped() => return RunCSharpOutcome::Stopped,
+                    None => {}
+                }
+            }
+            let output = lossy_build_output(&captured);
             let mut errors = parse_compile_errors(&output);
             if errors.is_empty() {
                 errors.push(format!(
@@ -1283,18 +1309,10 @@ mod tests {
     }
 
     #[test]
-    fn read_build_output_survives_non_utf8_bytes() {
-        // One legacy-code-page byte in the log (localised SDK, temp
-        // path) must not discard the diagnostics around it.
-        let dir = fresh_temp_dir().expect("temp dir");
-        let log = dir.join("build.log");
-        std::fs::write(
-            &log,
-            b"Program.cs(3,5): error CS1002: ; expected \xff\xfe\n",
-        )
-        .unwrap();
-        let output = read_build_output(&log);
-        let _ = std::fs::remove_dir_all(&dir);
+    fn lossy_build_output_survives_non_utf8_bytes() {
+        // One legacy-code-page byte in the output (localised SDK,
+        // temp path) must not discard the diagnostics around it.
+        let output = lossy_build_output(b"Program.cs(3,5): error CS1002: ; expected \xff\xfe\n");
         assert_eq!(parse_compile_errors(&output).len(), 1);
         assert!(parse_compile_errors(&output)[0].starts_with("Line 3:"));
     }
@@ -1347,6 +1365,12 @@ mod tests {
     /// - `sdk-older-than-runtime`: runtime 9.0 but only SDK 8.0 —
     ///   building `net9.0` fails NETSDK1045 like a real SDK.
     /// - `no-sdk`: runtime 8.0, no SDK installed at all.
+    /// - `build-spew`: build prints one diagnostic, spews 16 MiB,
+    ///   records the size of any `build.log` in its cwd in
+    ///   `$STUB_MARKER.build`, exits 1.
+    /// - `stdin-check`: probe, build and run each try to read one
+    ///   stdin line and record what they got.
+    /// - `signal`: running a DLL kills itself with SIGTERM.
     /// Build invocations are recorded in `$STUB_MARKER.build`.
     #[cfg(unix)]
     mod stub_tests {
@@ -1365,6 +1389,12 @@ case "$1" in
     esac
     ;;
   --list-runtimes)
+    case "$STUB_MODE" in
+      stdin-check)
+        IFS= read -r line || line=""
+        echo "probe-stdin=$line" >> "$STUB_MARKER"
+        ;;
+    esac
     case "$STUB_MODE" in
       probe-sleep)
         sleep 8
@@ -1410,6 +1440,18 @@ case "$1" in
             ;;
         esac
         ;;
+      build-spew)
+        echo "Program.cs(3,5): error CS1002: ; expected [$PWD/run.csproj]" >&2
+        head -c 16777216 /dev/zero | tr '\0' 'x'
+        echo
+        size=$(wc -c < build.log 2>/dev/null || echo 0)
+        echo "buildlog=$size" >> "$STUB_MARKER.build"
+        exit 1
+        ;;
+      stdin-check)
+        IFS= read -r line || line=""
+        echo "build-stdin=$line" >> "$STUB_MARKER.build"
+        ;;
     esac
     mkdir -p "bin/Release/$tfm"
     touch "bin/Release/$tfm/run.dll"
@@ -1451,6 +1493,11 @@ case "$1" in
         echo "printed before crash"
         exit 3
         ;;
+      stdin-check)
+        IFS= read -r line || line=""
+        echo "run-stdin=$line" >> "$STUB_MARKER"
+        ;;
+      signal) kill -TERM $$ ;;
     esac
     echo "ran $1 rollforward=${DOTNET_ROLL_FORWARD:-}" >> "$STUB_MARKER"
     ;;
@@ -1906,6 +1953,109 @@ esac
                 build.contains("MSBUILDDISABLENODEREUSE=1"),
                 "MSBuild node reuse not disabled: {build}"
             );
+        }
+
+        #[test]
+        fn stub_dotnet_build_spew_is_capped_not_written_to_temp_dir() {
+            // Build output used to land in an uncapped `build.log`
+            // file in the temp project: a spewing build (broken
+            // SDK, chatty source generator) could fill the temp
+            // filesystem for the whole 5-minute build bound, even
+            // though only the first diagnostics are ever read back.
+            // The output must be drained with a cap instead, and
+            // the diagnostic must still be reported.
+            let stub = StubDotnet::new("build-spew");
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            assert_eq!(
+                out,
+                RunCSharpOutcome::CompileError("Line 3: ; expected".to_string())
+            );
+            let build = stub.build_contents();
+            let size: u64 = build
+                .lines()
+                .find_map(|l| l.strip_prefix("buildlog="))
+                .map(|s| s.trim().parse().unwrap_or(u64::MAX))
+                .expect("build log size recorded");
+            assert!(
+                size < 1024 * 1024,
+                "spewing build wrote {size} bytes into the temp dir: {build}"
+            );
+        }
+
+        #[test]
+        fn stub_dotnet_probe_and_build_do_not_consume_stdin() {
+            // Only the run phase needs the terminal stdin
+            // (`Console.ReadLine`). The probe and build children
+            // inherited it too, so a wrapper/broken SDK that reads
+            // stdin ate keystrokes meant for the user (or the
+            // script) before the script even started.
+            let stub = StubDotnet::new("stdin-check");
+            // Point fd 0 at a pipe full of identical lines for the
+            // duration (restored on drop); identical lines keep
+            // the run-phase assertion true even if a parallel
+            // test's child happens to share the fd.
+            struct StdinPipe {
+                saved: i32,
+                read_end: i32,
+                write_end: i32,
+            }
+            impl Drop for StdinPipe {
+                fn drop(&mut self) {
+                    // SAFETY: restoring the fd saved in the test.
+                    unsafe {
+                        libc::dup2(self.saved, 0);
+                        libc::close(self.saved);
+                        libc::close(self.read_end);
+                        libc::close(self.write_end);
+                    }
+                }
+            }
+            let mut fds = [0i32; 2];
+            // SAFETY: pipe/dup/dup2/write on fds owned by the test.
+            let _stdin = unsafe {
+                assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+                let lines = "secret\n".repeat(100);
+                assert_eq!(
+                    libc::write(fds[1], lines.as_ptr() as *const _, lines.len()),
+                    lines.len() as isize
+                );
+                let saved = libc::dup(0);
+                assert!(saved >= 0);
+                assert_eq!(libc::dup2(fds[0], 0), 0);
+                StdinPipe {
+                    saved,
+                    read_end: fds[0],
+                    write_end: fds[1],
+                }
+            };
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            assert_eq!(out, RunCSharpOutcome::Executed);
+            let marker = stub.marker_contents();
+            let build = stub.build_contents();
+            assert!(
+                marker.contains("probe-stdin=\n"),
+                "probe consumed stdin: {marker}"
+            );
+            assert!(
+                build.contains("build-stdin=\n"),
+                "build consumed stdin: {build}"
+            );
+            assert!(
+                marker.contains("run-stdin=secret"),
+                "run phase lost inherited stdin: {marker}"
+            );
+        }
+
+        #[test]
+        fn stub_dotnet_signal_exit_maps_to_minus_one() {
+            // A script killed by a signal has no exit code; the
+            // outcome reports -1 rather than a fabricated code.
+            let _stub = StubDotnet::new("signal");
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            match out {
+                RunCSharpOutcome::NonZeroExit(code, _) => assert_eq!(code, -1),
+                other => panic!("expected NonZeroExit(-1, ..), got {other:?}"),
+            }
         }
 
         #[test]
