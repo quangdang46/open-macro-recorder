@@ -683,10 +683,8 @@ fn legacy_encodings_rescue_text_and_commands() {
     assert_eq!(mcr::decode_csharp_bytes(&bytes), "ENDIF");
 
     // UTF-8 with a NUL inside a text field is not UTF-16.
-    let cmds = mcr::parse_commands(&mcr::decode_csharp_bytes(
-        b"TYPE TEXT : a\0b\nDELAY : 1\n",
-    ))
-    .unwrap();
+    let cmds =
+        mcr::parse_commands(&mcr::decode_csharp_bytes(b"TYPE TEXT : a\0b\nDELAY : 1\n")).unwrap();
     assert_eq!(names(&cmds), vec!["TYPE TEXT", "DELAY"]);
 }
 
@@ -947,6 +945,173 @@ fn truncated_utf16_tail_drops_lone_byte() {
         .collect();
     let text = mcr::decode_csharp_bytes(&cut);
     assert!(mcr::parse_commands(&text).is_err());
+}
+
+/// UTF-32 analogue of the truncated UTF-16 tail: a 1-3 byte
+/// partial final unit in a no-BOM file used to reject the sniff
+/// entirely (the macro opened EMPTY), and with a BOM the partial
+/// unit became U+FFFD glued to the last line. The partial unit is
+/// now dropped and the sniff judges the whole-unit prefix, so
+/// every complete command survives in both endiannesses.
+#[test]
+fn truncated_utf32_tail_drops_partial_unit() {
+    let src = "DELAY : 5\r\nDELAY : 6";
+    let encode = |text: &str, little_endian: bool| -> Vec<u8> {
+        text.chars()
+            .flat_map(|c| {
+                if little_endian {
+                    (c as u32).to_le_bytes()
+                } else {
+                    (c as u32).to_be_bytes()
+                }
+            })
+            .collect()
+    };
+    for little_endian in [true, false] {
+        for tail in 1..=3usize {
+            // No BOM: sniff must judge the whole-unit prefix.
+            let mut bytes = encode(src, little_endian);
+            bytes.extend_from_slice(&[0x0D, 0x00, 0x00][..tail]);
+            let text = mcr::decode_csharp_bytes(&bytes);
+            assert_eq!(text, src, "le={little_endian} tail={tail}");
+            let cmds = mcr::parse_commands(&text).unwrap();
+            let lines: Vec<String> = cmds.iter().map(|c| c.lock().unwrap().to_line()).collect();
+            assert_eq!(lines, vec!["DELAY : 5", "DELAY : 6"]);
+            // With a BOM: no U+FFFD breaking the numeric field.
+            let mut bytes = if little_endian {
+                vec![0xFF, 0xFE, 0x00, 0x00]
+            } else {
+                vec![0x00, 0x00, 0xFE, 0xFF]
+            };
+            bytes.extend(encode(src, little_endian));
+            bytes.extend_from_slice(&[0x0D, 0x00, 0x00][..tail]);
+            assert_eq!(
+                mcr::decode_csharp_bytes(&bytes),
+                src,
+                "bom le={little_endian}"
+            );
+        }
+    }
+    // Partial tail after a final CRLF, the CJK-heavy structural
+    // rescue path, and a bare-keyword file near the sniff minimum,
+    // all with no BOM.
+    for src in [
+        "DELAY : 5\r\nMouse : 1 : 2 : Click\r\n",
+        "TYPE TEXT : \u{4e2d}\u{6587}\u{4e2d}\u{6587}\u{4e2d}\u{6587}\r\nDELAY : 5",
+        "ENDIF",
+    ] {
+        for tail in 1..=3usize {
+            let mut bytes = encode(src, true);
+            bytes.extend_from_slice(&[0x00, 0x00, 0x00][..tail]);
+            assert_eq!(mcr::decode_csharp_bytes(&bytes), src, "{src:?} tail={tail}");
+        }
+    }
+    // Plain UTF-8 whose length is not a multiple of four, and
+    // binary quads plus a tail, are not mis-sniffed as UTF-32.
+    assert_eq!(
+        mcr::decode_csharp_bytes(b"LABEL : x\r\nY"),
+        "LABEL : x\r\nY"
+    );
+    let binary = [0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09];
+    assert!(!mcr::decode_csharp_bytes(&binary).contains("LABEL"));
+    // A complete but invalid unit (surrogate, above U+10FFFF)
+    // stays lossy like a lone UTF-16 surrogate: U+FFFD on its own
+    // unknown line, complete commands before it survive. A
+    // command cut mid-line still aborts the strict parse.
+    for bad in [0xD800u32, 0x0011_0000] {
+        let mut bytes = encode("DELAY : 5\r\n", true);
+        bytes.extend(bad.to_le_bytes());
+        let text = mcr::decode_csharp_bytes(&bytes);
+        assert_eq!(text, "DELAY : 5\r\n\u{FFFD}", "bad={bad:#x}");
+        assert_eq!(mcr::parse_commands(&text).unwrap().len(), 1);
+    }
+    let cut = encode("DELAY : 5\r\nDELAY :", true);
+    assert!(mcr::parse_commands(&mcr::decode_csharp_bytes(&cut)).is_err());
+}
+
+/// A truncated UTF-8 sequence at EOF is NOT dropped: each byte is
+/// indistinguishable from a Windows-1252 legacy byte (a complete
+/// legacy payload ending in e.g. `caf\xC3` = `cafÃ`), so the
+/// legacy decode keeps it verbatim rather than eating payload.
+/// Pinned so the UTF-16/32 tail rescue is not over-generalised.
+#[test]
+fn truncated_utf8_tail_stays_cp1252() {
+    assert_eq!(
+        mcr::decode_csharp_bytes(b"TYPE TEXT : caf\xc3"),
+        "TYPE TEXT : caf\u{c3}"
+    );
+    assert_eq!(
+        mcr::decode_csharp_bytes(b"TYPE TEXT : a\xe2\x82"),
+        "TYPE TEXT : a\u{e2}\u{201a}"
+    );
+    // A partial UTF-8 BOM is likewise just legacy bytes.
+    assert_eq!(
+        mcr::decode_csharp_bytes(b"\xef\xbbDELAY : 5\n"),
+        "\u{ef}\u{bb}DELAY : 5\n"
+    );
+}
+
+/// Already-decoded text handed straight to a parser (clipboard,
+/// import, concatenated files) used to keep a mid-file line-start
+/// U+FEFF — only the byte-decode path stripped it — silently
+/// dropping that line's command or shifting a `LABEL` payload.
+/// Every public parse entry now strips line-start U+FEFFs;
+/// payload U+FEFF inside a line is kept verbatim.
+#[test]
+fn parser_strips_line_start_boms_in_decoded_text() {
+    let lines_of = |cmds: &[SharedCommand]| -> Vec<String> {
+        cmds.iter().map(|c| c.lock().unwrap().to_line()).collect()
+    };
+    for src in [
+        "\u{FEFF}DELAY : 5\n\u{FEFF}DELAY : 6\n",
+        "DELAY : 5\r\n\u{FEFF}\u{FEFF}DELAY : 6\r\n",
+        "DELAY : 5\r\u{FEFF}DELAY : 6\r",
+        "GOTO : x\n\u{FEFF}LABEL : x\n\u{FEFF}ENDIF\n\u{FEFF}100 : DELAY : 6\n",
+    ] {
+        let cmds = mcr::parse_commands(src).unwrap();
+        assert!(
+            lines_of(&cmds).iter().all(|l| !l.contains('\u{FEFF}')),
+            "{src:?}"
+        );
+        assert_eq!(mcr::parse_commands_detailed(src).unwrap().len(), cmds.len());
+        assert_eq!(mcr::parse_commands_lossy(src).len(), cmds.len());
+    }
+    assert_eq!(
+        lines_of(&mcr::parse_commands("GOTO : x\n\u{FEFF}LABEL : x\n").unwrap()),
+        vec!["GOTO : x", "LABEL : x"]
+    );
+    // Multiline entry: segment-start U+FEFF stripped, raw-`\r`
+    // behaviour unchanged (a bare keyword before `\r` still misses).
+    assert_eq!(
+        lines_of(&mcr::parse_multiline("\u{FEFF}DELAY : 5\n\u{FEFF}ENDIF\n").unwrap()),
+        vec!["DELAY : 5", "ENDIF"]
+    );
+    assert_eq!(
+        mcr::parse_multiline("\u{FEFF}ENDIF\r\nENDIF\n")
+            .unwrap()
+            .len(),
+        1
+    );
+    // Single-command entries.
+    let one = mcr::parse_command_string_auto("\u{FEFF}DELAY : 6")
+        .unwrap()
+        .unwrap();
+    assert_eq!(one.lock().unwrap().to_line(), "DELAY : 6");
+    let one = mcr::parse_command_string_default("\u{FEFF}\u{FEFF}ENDIF")
+        .unwrap()
+        .unwrap();
+    assert_eq!(one.command.lock().unwrap().to_line(), "ENDIF");
+    // Payload U+FEFF kept; after leading spaces it is not at a
+    // line start and that line remains unknown.
+    let src = "TYPE TEXT : \u{FEFF}hi\nCOMMENT : a\u{FEFF}b\n \u{FEFF}DELAY : 6\n";
+    assert_eq!(
+        lines_of(&mcr::parse_commands(src).unwrap()),
+        vec!["TYPE TEXT : \u{FEFF}hi", "COMMENT : a\u{FEFF}b"]
+    );
+    let one = mcr::parse_command_string_auto("\u{FEFF}TYPE TEXT : \u{FEFF}hi")
+        .unwrap()
+        .unwrap();
+    assert_eq!(one.lock().unwrap().to_line(), "TYPE TEXT : \u{FEFF}hi");
 }
 
 /// `GetCodeByKey`: `IndexOf("KeyCode") > -1` → `int.Parse(Substring(7))`
