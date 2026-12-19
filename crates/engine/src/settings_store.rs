@@ -46,7 +46,8 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -3763,16 +3764,32 @@ fn clean_recent_files(mut files: Vec<String>) -> Vec<String> {
     // `MAX_RECENT_FILES` unique entries, and deduping a huge
     // hand-edited/sync-duplicated list first was quadratic (5k
     // unique entries took ~14s of startup, 50k minutes).
+    //
+    // Identity keys are resolved a cap-sized batch at a time under
+    // ONE shared canonicalisation budget (see
+    // [`recent_path_keys_bounded`]): a stored entry on a dead
+    // network share must not hang startup inside `canonicalize`,
+    // and entries past a full cap are never probed at all. When
+    // the budget runs out mid-list (pathological duplicate-heavy
+    // store, or a share that ate it), the remaining entries key
+    // lexically instead of probing the filesystem further.
+    let deadline = Instant::now() + RECENT_CANONICALIZE_BUDGET;
     let mut deduped: Vec<String> = Vec::with_capacity(MAX_RECENT_FILES);
     let mut deduped_keys: Vec<RecentPathKey> = Vec::with_capacity(MAX_RECENT_FILES);
-    for f in files {
+    for chunk in files.chunks(MAX_RECENT_FILES) {
         if deduped.len() >= MAX_RECENT_FILES {
             break;
         }
-        let key = recent_path_key(&f);
-        if !deduped_keys.contains(&key) {
-            deduped.push(f);
-            deduped_keys.push(key);
+        let budget = deadline.saturating_duration_since(Instant::now());
+        let keys = recent_path_keys_within(chunk, budget);
+        for (f, key) in chunk.iter().zip(keys) {
+            if deduped.len() >= MAX_RECENT_FILES {
+                break;
+            }
+            if !deduped_keys.contains(&key) {
+                deduped.push(f.clone());
+                deduped_keys.push(key);
+            }
         }
     }
     deduped
@@ -3814,16 +3831,13 @@ pub fn save_recent_files_to(path: &Path, files: &[String]) -> io::Result<()> {
 /// wrong across symlinks) and case stays significant, so two missing
 /// `A.mcr`/`a.mcr` spellings remain distinct entries like the
 /// specified string comparison.
-#[derive(PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum RecentPathKey {
     Canonical(PathBuf),
     Lexical(Vec<std::ffi::OsString>),
 }
 
-fn recent_path_key(p: &str) -> RecentPathKey {
-    if let Ok(canonical) = fs::canonicalize(p) {
-        return RecentPathKey::Canonical(canonical);
-    }
+fn lexical_recent_key(p: &str) -> RecentPathKey {
     RecentPathKey::Lexical(
         Path::new(p)
             .components()
@@ -3831,6 +3845,171 @@ fn recent_path_key(p: &str) -> RecentPathKey {
             .map(|c| c.as_os_str().to_os_string())
             .collect(),
     )
+}
+
+/// Total time one Recent load / record may spend canonicalising
+/// stored spellings before falling back to lexical keys. Local
+/// canonicalisation is sub-millisecond and a healthy LAN share
+/// answers in a few round trips, so this never bites in normal
+/// use; it exists for the stored entry whose network share is
+/// dead, where a synchronous `canonicalize` on the startup path
+/// blocks for the filesystem's own timeout — tens of seconds on
+/// SMB, potentially unbounded on a hard-mounted NFS export.
+const RECENT_CANONICALIZE_BUDGET: Duration = Duration::from_millis(500);
+
+/// How long a spelling whose canonicalisation timed out is skipped
+/// (keyed lexically without probing) before it is tried again.
+/// Without this, every file open would pay the full budget again
+/// while the dead entry sits in the list, and each attempt would
+/// leave another worker thread parked inside the filesystem call.
+/// With it, at most one parked worker per distinct dead spelling
+/// per TTL window; if the share comes back, alias dedupe resumes
+/// on its own (the entry itself opens from the menu either way —
+/// only alias-spelling dedupe is degraded while skipped).
+const RECENT_CANONICALIZE_SKIP_TTL: Duration = Duration::from_secs(300);
+
+/// Spellings whose canonicalisation timed out, mapped to when they
+/// may be probed again. Process-wide: the load at startup and the
+/// record on each file open share it.
+static RECENT_CANONICALIZE_TIMED_OUT: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+
+enum RecentCanonicalizeMsg {
+    Started(usize),
+    Done(usize, Option<PathBuf>),
+}
+
+/// Identity keys for `spellings`, canonicalising within `budget`.
+fn recent_path_keys_within(spellings: &[String], budget: Duration) -> Vec<RecentPathKey> {
+    recent_path_keys_bounded(spellings, budget, &RECENT_CANONICALIZE_TIMED_OUT, |p| {
+        fs::canonicalize(p).ok()
+    })
+}
+
+/// [`recent_path_keys_within`] with the canonicaliser and the
+/// timed-out registry injected, so the slow-filesystem behaviour
+/// is testable without a real dead share.
+///
+/// Canonicalisation runs on ONE worker thread for the whole batch
+/// (never one thread per spelling) and results stream back as
+/// they land: spellings resolved before the budget expires keep
+/// their canonical key, the spelling still in flight at expiry
+/// and any not yet attempted fall back to their lexical key. Only
+/// the in-flight spelling is recorded as timed out — the ones
+/// behind it were never probed and must not be poisoned; the next
+/// load/record probes them with the dead one skipped. The worker
+/// is detached, never joined: if the filesystem call eventually
+/// returns it observes the cancellation flag (or the closed
+/// channel) and exits, so a hung share parks at most the one
+/// thread per distinct dead spelling per skip-TTL window instead
+/// of hanging startup. A zero budget (or a failed thread spawn)
+/// keys everything lexically without probing.
+fn recent_path_keys_bounded<F>(
+    spellings: &[String],
+    budget: Duration,
+    timed_out: &Mutex<Option<HashMap<String, Instant>>>,
+    canonicalize: F,
+) -> Vec<RecentPathKey>
+where
+    F: Fn(&str) -> Option<PathBuf> + Send + 'static,
+{
+    let mut keys: Vec<RecentPathKey> = spellings.iter().map(|p| lexical_recent_key(p)).collect();
+    if budget.is_zero() {
+        return keys;
+    }
+    // Distinct spellings worth probing, each with every index it
+    // keys (identical spellings canonicalise once). Spellings
+    // still inside their skip window are left lexical.
+    let now = Instant::now();
+    let mut work: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut work_pos: HashMap<&str, usize> = HashMap::new();
+    {
+        let mut registry = timed_out.lock().unwrap_or_else(|e| e.into_inner());
+        let registry = registry.get_or_insert_with(HashMap::new);
+        registry.retain(|_, retry_at| *retry_at > now);
+        for (idx, spelling) in spellings.iter().enumerate() {
+            if registry.contains_key(spelling.as_str()) {
+                continue;
+            }
+            match work_pos.get(spelling.as_str()) {
+                Some(&pos) => work[pos].1.push(idx),
+                None => {
+                    work_pos.insert(spelling.as_str(), work.len());
+                    work.push((spelling.clone(), vec![idx]));
+                }
+            }
+        }
+    }
+    if work.is_empty() {
+        return keys;
+    }
+    let work = Arc::new(work);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<RecentCanonicalizeMsg>();
+    let worker_work = Arc::clone(&work);
+    let worker_cancelled = Arc::clone(&cancelled);
+    let spawned = std::thread::Builder::new()
+        .name("recent-canonicalize".to_string())
+        .spawn(move || {
+            for (pos, (spelling, _)) in worker_work.iter().enumerate() {
+                if worker_cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+                if tx.send(RecentCanonicalizeMsg::Started(pos)).is_err() {
+                    break;
+                }
+                let resolved = canonicalize(spelling);
+                if tx.send(RecentCanonicalizeMsg::Done(pos, resolved)).is_err() {
+                    break;
+                }
+            }
+        });
+    if spawned.is_err() {
+        return keys;
+    }
+    let deadline = Instant::now() + budget;
+    let mut in_flight: Option<usize> = None;
+    let mut done = 0usize;
+    let mut budget_expired = false;
+    while done < work.len() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            budget_expired = true;
+            break;
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(RecentCanonicalizeMsg::Started(pos)) => in_flight = Some(pos),
+            Ok(RecentCanonicalizeMsg::Done(pos, resolved)) => {
+                in_flight = None;
+                done += 1;
+                if let Some(canonical) = resolved {
+                    for &idx in &work[pos].1 {
+                        keys[idx] = RecentPathKey::Canonical(canonical.clone());
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                budget_expired = true;
+                break;
+            }
+            // Worker died (a panicking canonicaliser): whatever
+            // already landed stands, the rest stays lexical.
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if budget_expired {
+        // Only the spelling actually inside the filesystem call
+        // is known-slow; record just that one. (Also covers the
+        // Started-arrived-just-as-the-budget-ran-out edge, where
+        // no recv ever times out.)
+        if let Some(pos) = in_flight {
+            let mut registry = timed_out.lock().unwrap_or_else(|e| e.into_inner());
+            registry.get_or_insert_with(HashMap::new).insert(
+                work[pos].0.clone(),
+                Instant::now() + RECENT_CANONICALIZE_SKIP_TTL,
+            );
+        }
+    }
+    cancelled.store(true, Ordering::Relaxed);
+    keys
 }
 
 /// Port of `MainForm.AddRecent`'s `MoveToTop` quirk — NOT a true MRU:
@@ -3844,8 +4023,17 @@ pub fn add_recent_file(files: &mut Vec<String>, path: &str) {
     if path.trim().is_empty() {
         return;
     }
-    let key = recent_path_key(path);
-    match files.iter().position(|f| recent_path_key(f) == key) {
+    // One bounded batch for the new spelling plus every stored
+    // one: a dead-share entry already in the list must not hang
+    // recording the file the user just opened (the per-entry
+    // synchronous canonicalise this replaces did exactly that,
+    // once per stored spelling, on every open).
+    let mut spellings: Vec<String> = Vec::with_capacity(files.len() + 1);
+    spellings.push(path.to_string());
+    spellings.extend(files.iter().cloned());
+    let keys = recent_path_keys_within(&spellings, RECENT_CANONICALIZE_BUDGET);
+    let (key, existing_keys) = keys.split_first().expect("new spelling keyed first");
+    match existing_keys.iter().position(|k| k == key) {
         Some(0) => {}
         Some(idx) => files.swap(0, idx),
         None => {
@@ -5112,6 +5300,115 @@ mod tests {
         add_recent_file(&mut files, "/new.mcr");
         assert_eq!(files.len(), MAX_RECENT_FILES);
         assert_eq!(files[0], "/new.mcr");
+    }
+
+    #[test]
+    fn recent_canonicalize_timeout_falls_back_lexically_and_is_remembered() {
+        // A stored entry on a dead network share: canonicalising it
+        // blocks for the filesystem's own timeout (unbounded on a
+        // hard mount), and the load/record paths run synchronously
+        // at startup / on file open. The batch must give up at the
+        // budget, keep canonical keys already resolved, key the
+        // stuck spelling (and the unattempted ones behind it)
+        // lexically, and remember ONLY the stuck spelling so the
+        // next call neither pays the budget again nor parks
+        // another worker thread in the dead filesystem.
+        let timed_out: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+        let spellings: Vec<String> = ["fast-a", "slow", "fast-b"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let started = Instant::now();
+        let keys =
+            recent_path_keys_bounded(&spellings, Duration::from_millis(250), &timed_out, |p| {
+                if p == "slow" {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                Some(PathBuf::from(format!("/canonical/{p}")))
+            });
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "batch must not wait out the stuck canonicalise: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            keys[0],
+            RecentPathKey::Canonical(PathBuf::from("/canonical/fast-a"))
+        );
+        assert_eq!(keys[1], lexical_recent_key("slow"));
+        // Behind the stuck spelling: never attempted, lexical for
+        // now — but not poisoned in the registry.
+        assert_eq!(keys[2], lexical_recent_key("fast-b"));
+        {
+            let registry = timed_out.lock().unwrap();
+            let registry = registry.as_ref().unwrap();
+            assert!(registry.contains_key("slow"));
+            assert!(!registry.contains_key("fast-b"));
+            assert!(!registry.contains_key("fast-a"));
+        }
+
+        // Next call: the stuck spelling is skipped without probing
+        // (the canonicaliser must not even be called for it), and
+        // the previously unattempted spelling now resolves.
+        let probed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let probed_in_worker = Arc::clone(&probed);
+        let keys =
+            recent_path_keys_bounded(&spellings, Duration::from_secs(5), &timed_out, move |p| {
+                probed_in_worker.lock().unwrap().push(p.to_string());
+                Some(PathBuf::from(format!("/canonical/{p}")))
+            });
+        assert_eq!(
+            *probed.lock().unwrap(),
+            ["fast-a".to_string(), "fast-b".to_string()]
+        );
+        assert_eq!(keys[1], lexical_recent_key("slow"));
+        assert_eq!(
+            keys[2],
+            RecentPathKey::Canonical(PathBuf::from("/canonical/fast-b"))
+        );
+    }
+
+    #[test]
+    fn recent_canonicalize_skip_expires_and_zero_budget_never_probes() {
+        // An expired skip entry is probed again (the share may be
+        // back), a missing file (canonicalise fails) keys lexically
+        // exactly as before, identical spellings probe once, and a
+        // zero budget probes nothing at all.
+        let timed_out: Mutex<Option<HashMap<String, Instant>>> =
+            Mutex::new(Some(HashMap::from([(
+                "back".to_string(),
+                Instant::now() - Duration::from_secs(1),
+            )])));
+        let spellings: Vec<String> = ["back", "missing", "missing", "/macros/./missing"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let probed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let probed_in_worker = Arc::clone(&probed);
+        let keys =
+            recent_path_keys_bounded(&spellings, Duration::from_secs(5), &timed_out, move |p| {
+                probed_in_worker.lock().unwrap().push(p.to_string());
+                (p == "back").then(|| PathBuf::from("/canonical/back"))
+            });
+        assert_eq!(
+            *probed.lock().unwrap(),
+            [
+                "back".to_string(),
+                "missing".to_string(),
+                "/macros/./missing".to_string()
+            ]
+        );
+        assert_eq!(
+            keys[0],
+            RecentPathKey::Canonical(PathBuf::from("/canonical/back"))
+        );
+        assert_eq!(keys[1], lexical_recent_key("missing"));
+        assert_eq!(keys[1], keys[2]);
+
+        let keys = recent_path_keys_bounded(&spellings, Duration::ZERO, &timed_out, |_| {
+            panic!("zero budget must not probe")
+        });
+        assert!(keys.iter().all(|k| matches!(k, RecentPathKey::Lexical(_))));
     }
 
     #[test]
