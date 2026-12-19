@@ -2303,7 +2303,7 @@ fn raise_session_diagnostic(
 /// must not log again.
 static PENDING_BACKEND_WARNINGS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
-fn stash_pending_into(slot: &Mutex<Vec<(String, String)>>, key: &str, msg: &str) {
+fn stash_pending_into(slot: &Mutex<Vec<(String, String)>>, key: &str, msg: &str) -> bool {
     // Queued dialogs carry the bare message; the raise-time
     // stderr line keeps its prefix.
     let msg = msg
@@ -2313,8 +2313,34 @@ fn stash_pending_into(slot: &Mutex<Vec<(String, String)>>, key: &str, msg: &str)
     let mut pending = slot.lock().unwrap_or_else(|e| e.into_inner());
     // Dedup by kind+subject like the host gate: the same kind
     // naming a different subject is a different warning.
-    if !pending.iter().any(|(k, m)| k == key && m == &msg) {
-        pending.push((key.to_string(), msg));
+    if pending.iter().any(|(k, m)| k == key && m == &msg) {
+        return false;
+    }
+    pending.push((key.to_string(), msg));
+    true
+}
+
+/// Warn about a degradation raised where no `LinuxHost` is
+/// reachable (portal manager/grab threads): stderr line plus a
+/// pending stash the next `take_backend_warnings` drain folds
+/// into the warn-once GUI queue, once per kind+subject while
+/// pending — the host gate keeps the GUI dialog warn-once after
+/// the drain, and headless runs keep the stderr line only. Each
+/// kind gets its own key so one failure cannot swallow another
+/// for the whole process.
+pub(super) fn warn_pending_once(key: &str, msg: &str) {
+    warn_pending_once_into(&PENDING_BACKEND_WARNINGS, key, msg);
+}
+
+/// [`warn_pending_once`] over an explicit slot, for tests.
+/// Returns whether this call claimed the kind+subject (and so
+/// logged); a repeat while still pending stays silent.
+fn warn_pending_once_into(slot: &Mutex<Vec<(String, String)>>, key: &str, msg: &str) -> bool {
+    if stash_pending_into(slot, key, msg) {
+        crate::err_line!("{msg}");
+        true
+    } else {
+        false
     }
 }
 
@@ -3727,11 +3753,14 @@ impl LinuxInputRecorder {
                     true
                 }
                 Err(e) => {
-                    crate::err_line!(
-                        "openrecorder: warning: Wayland input recording unavailable \
-                         ({e}) — enable XWayland or use an X11 session, or check \
-                         that the desktop provides the InputCapture portal and \
-                         grant its consent dialog"
+                    warn_pending_once(
+                        "portal-input-capture-start",
+                        &format!(
+                            "openrecorder: warning: Wayland input recording unavailable \
+                             ({e}) — enable XWayland or use an X11 session, or check \
+                             that the desktop provides the InputCapture portal and \
+                             grant its consent dialog"
+                        ),
                     );
                     false
                 }
@@ -6094,6 +6123,39 @@ mod tests {
         assert_eq!(pending[0].0, "block-input-regrab");
         assert!(pending[0].1.contains("newly attached"), "{pending:?}");
         assert!(!pending[0].1.starts_with("openrecorder:"), "{pending:?}");
+    }
+
+    #[test]
+    fn pending_warning_warns_once_per_kind_and_subject() {
+        // Portal hotkey/input-capture failures are raised on
+        // manager threads with no host reachable, like the
+        // session diagnostic: each kind+subject logs and stashes
+        // for the GUI exactly once while pending, and one kind
+        // (or subject) must not swallow another.
+        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        assert!(warn_pending_once_into(
+            &slot,
+            "portal-hotkeys-session-closed",
+            "openrecorder: warning: the desktop closed the global-shortcut session",
+        ));
+        assert!(!warn_pending_once_into(
+            &slot,
+            "portal-hotkeys-session-closed",
+            "openrecorder: warning: the desktop closed the global-shortcut session",
+        ));
+        assert!(warn_pending_once_into(
+            &slot,
+            "portal-hotkey-not-bound",
+            "openrecorder: warning: the desktop did not bind global hotkey Record",
+        ));
+        assert!(warn_pending_once_into(
+            &slot,
+            "portal-hotkey-not-bound",
+            "openrecorder: warning: the desktop did not bind global hotkey Play",
+        ));
+        let pending = slot.lock().unwrap();
+        assert_eq!(pending.len(), 3, "pending: {pending:?}");
+        assert!(pending.iter().all(|(_, m)| !m.starts_with("openrecorder:")));
     }
 
     #[test]

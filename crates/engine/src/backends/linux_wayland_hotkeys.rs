@@ -407,10 +407,11 @@ impl Manager {
                     self.bound = None;
                     self.attempted = None;
                     self.set_status(Vec::new(), None);
-                    crate::err_line!(
+                    super::linux::warn_pending_once(
+                        "portal-hotkeys-session-closed",
                         "openrecorder: warning: the desktop closed the global-shortcut \
                          session — hotkeys are inactive until the next hotkey change; \
-                         check the desktop's shortcut settings if this was not intended"
+                         check the desktop's shortcut settings if this was not intended",
                     );
                 }
                 false
@@ -595,11 +596,14 @@ impl Manager {
                     entry.description
                 );
             } else {
-                crate::err_line!(
-                    "openrecorder: warning: the desktop did not bind global hotkey {} \
-                     (preferred trigger {}) — it will not fire; assign it in the \
-                     desktop's shortcut settings or choose a different chord",
-                    entry.description, entry.trigger
+                super::linux::warn_pending_once(
+                    "portal-hotkey-not-bound",
+                    &format!(
+                        "openrecorder: warning: the desktop did not bind global hotkey {} \
+                         (preferred trigger {}) — it will not fire; assign it in the \
+                         desktop's shortcut settings or choose a different chord",
+                        entry.description, entry.trigger
+                    ),
                 );
             }
         }
@@ -717,14 +721,16 @@ fn spawn_signal_listeners(conn: &Connection, tx: mpsc::Sender<Msg>, generation: 
 }
 
 fn warn_unrepresentable_once(vk: i32, mods: HotkeyModifiers) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        crate::err_line!(
+    // Per chord, not one shared Once: the first unrepresentable
+    // chord used to swallow every other one for the process.
+    super::linux::warn_pending_once(
+        "portal-hotkey-unrepresentable",
+        &format!(
             "openrecorder: warning: hotkey vk={vk} mods={} has no xkb keysym name and \
              cannot be bound through the GlobalShortcuts portal",
             mods.0
-        );
-    });
+        ),
+    );
 }
 
 /// Windows VK -> xkb keysym name, aligned with the X11 backend's
