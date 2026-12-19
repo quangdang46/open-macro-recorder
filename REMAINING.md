@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head 8328933: engine playback+clipboard 116/0, app
+  scheduler 99/0, ui reveal 3/0 under Xvfb): fixed-modifier cleanup
+  and the paste-chord guard drop now release through checked host
+  variants, so a failed/panicking release retains a registry entry
+  retried in the same cleanup and at finish/restart/interrupt/drop
+  instead of leaving a modifier (incl. macOS Cmd) stuck down; the
+  recorder list now considers every selected/focused row on window
+  shrink (a visible head no longer masks a clipped selection),
+  removal-only undo/redo reveals a surviving selection the removal
+  shifted above the viewport, and a stranded viewport is clamped
+  when the list shrinks (load/New/delete-all); and scheduler
+  removal only drops the entry/marker once the OS backend confirms
+  the task is gone, otherwise the entry is kept for retry (remove
+  returns Err, displaced entries retry via the superseded sweep).
+  Residuals: block_input(false) cleanup still ignores its result,
+  reorder undo/redo does not queue a reveal, schtasks /delete
+  cannot distinguish already-deleted from refused without a real
+  Windows machine, and real-desktop key/list/scheduler behaviour
+  remains DOC-20.
+- Three more audit slices merged 2026-12-19 (targeted tests green on
   the merged head 2aa482a: engine checked-release/drop 4/0, ui
   find_ 14/0, launcher bin 31/0): held-input release now goes
   through checked host variants, so a backend release that reports
