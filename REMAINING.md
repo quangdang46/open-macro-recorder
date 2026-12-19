@@ -7,6 +7,34 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head 857100c: engine block 19/0+1 ignored, engine
+  playback 75/0, launcher bin 32/0, ui undo/redo/move/reorder 55/0
+  under Xvfb; macOS/Windows cross-checks pass): input-block release
+  is now checked end to end — `block_input(false)` reports
+  confirmed-unblocked (hosts that never blocked included), a
+  failed/panicking release warns once and is retained for retry at
+  finish/repeated stop/next start/interrupt/drop, pause-release
+  failure warns and resume re-blocks, and the Linux backend keeps
+  its grab client until ungrab is confirmed instead of reporting a
+  false success on retry; launcher delete/shrink reveal now bounds
+  scrolling by a still-visible anchor, so an anchor/selection span
+  wider than the viewport keeps the anchor on screen (sub-row
+  viewports and stranded viewports included) instead of
+  bottom-aligning the lowest candidate; and the recorder now
+  reveals a selection a direct move or reorder undo/redo hid
+  outside the viewport (anchor-first when the span exceeds the
+  viewport, restored insert/delete heads revealed, no fighting a
+  manual scroll). Residuals: Linux block-release join after a
+  confirmed reply is theoretically unbounded (the thread returns
+  right after sending), reveal candidates are consumed each tick
+  even if the window is minimized inside the tick window, a
+  selection scattered wider than the viewport can only show the
+  anchor side, and real-desktop grab/list behaviour remains
+  DOC-20. Pre-existing failures proven on the base head, not from
+  these slices: `playback_resume` 2/5 (worker does not exit within
+  8s after pause) and `playback_fixtures::wait_for_cursor_edge`
+  1 fail — both fail identically on d0e6d63 and still need a fix.
+- Three more audit slices merged 2026-12-19 (targeted tests green on
   the merged head 8328933: engine playback+clipboard 116/0, app
   scheduler 99/0, ui reveal 3/0 under Xvfb): fixed-modifier cleanup
   and the paste-chord guard drop now release through checked host
