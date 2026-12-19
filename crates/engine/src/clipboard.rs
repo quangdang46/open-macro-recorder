@@ -217,8 +217,16 @@ impl PasteChordGuard<'_> {
         // The down flag clears only after the KeyUp lands: if the
         // injection itself panics, the drop path retries the release
         // once (contained there) and the registry entry stays until
-        // a release succeeds.
-        self.host.send_keybd_event(vk, KeyboardEventType::KeyUp);
+        // a release succeeds. A checked failure is the same state
+        // without the panic: keep flag and entry so the drop path
+        // (or the stop cleanup) retries instead of believing the
+        // chord key was let go.
+        if !self
+            .host
+            .send_keybd_event_checked(vk, KeyboardEventType::KeyUp)
+        {
+            return;
+        }
         self.playback
             .note_injected_key(vk, KeyboardEventType::KeyUp);
         if vk == 0x56 {
@@ -237,10 +245,16 @@ impl PasteChordGuard<'_> {
     /// macro's chord state survives the paste.
     fn suspend(&mut self, keys: &[i32]) {
         for &vk in keys.iter().rev() {
-            self.host.send_key(vk, KeyboardEventType::KeyUp);
-            self.playback
-                .note_injected_key(vk, KeyboardEventType::KeyUp);
-            self.suspended.insert(0, vk);
+            // A checked failure leaves the key physically held:
+            // keep its registry entry and do not mark it
+            // suspended (there is nothing to re-press — it never
+            // went up), so the macro's chord state and the stop
+            // cleanup still see it held.
+            if self.host.send_key_checked(vk, KeyboardEventType::KeyUp) {
+                self.playback
+                    .note_injected_key(vk, KeyboardEventType::KeyUp);
+                self.suspended.insert(0, vk);
+            }
         }
     }
     /// Re-press the suspended keys in press order. A panic leaves

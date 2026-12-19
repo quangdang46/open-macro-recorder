@@ -111,11 +111,16 @@ pub fn set_cursor_pos(x: i32, y: i32) {
 
 /// `Host.SendMouseButton` — `mouse_event` flags equivalent via `SendInput`.
 /// `delta` is already in WHEEL_DELTA (120) units (engine multiplies).
-pub fn send_mouse_button(code: MouseEventCodes, delta: i32) {
+/// Checked variant: `false` when `SendInput` inserted nothing
+/// (e.g. blocked by UIPI against an elevated foreground window),
+/// so the held-input cleanup keeps the entry and retries. A code
+/// with no button flags injects nothing by design — vacuous
+/// success, its press could not have landed either.
+pub fn send_mouse_button_checked(code: MouseEventCodes, delta: i32) -> bool {
     let Some(flags) = pure::mouse_button_dword_flags(code) else {
-        return;
+        return true;
     };
-    send_inputs(&[mouse_input(0, 0, delta as u32, flags)]);
+    send_inputs(&[mouse_input(0, 0, delta as u32, flags)]) == 1
 }
 
 /// `Host.SendKey` — VK quirk + MapVirtualKey scan code + extended-key flag,
@@ -128,7 +133,11 @@ pub fn send_mouse_button(code: MouseEventCodes, delta: i32) {
 /// would leave the key stuck down (w2-backend-semantics 1.2 / bead
 /// `open-recorder-rs-qa3`). No inter-event delay: the command layer owns
 /// the specified `PauseExecution(100)` gap.
-pub fn send_key(vk: i32, event: KeyboardEventType) {
+/// Checked variant: `false` when `SendInput` inserted fewer
+/// events than submitted (e.g. blocked by UIPI against an
+/// elevated foreground window), so the held-input cleanup keeps
+/// the entry and retries instead of believing the key was let go.
+pub fn send_key_checked(vk: i32, event: KeyboardEventType) -> bool {
     let num = pure::keyboard_send_vk(vk);
     // SAFETY: MapVirtualKeyW is a pure lookup; MAPVK_VK_TO_VSC = 0.
     let scan = unsafe { MapVirtualKeyW((num & 0xFF) as u32, MAP_VIRTUAL_KEY_TYPE(0)) } as u16;
@@ -137,11 +146,11 @@ pub fn send_key(vk: i32, event: KeyboardEventType) {
             send_inputs(&[
                 keyboard_input(num as u16, scan, pure::keyboard_event_flags(num, false)),
                 keyboard_input(num as u16, scan, pure::keyboard_event_flags(num, true)),
-            ]);
+            ]) == 2
         }
         _ => {
             let flags = pure::keyboard_event_flags(num, event == KeyboardEventType::KeyUp);
-            send_inputs(&[keyboard_input(num as u16, scan, flags)]);
+            send_inputs(&[keyboard_input(num as u16, scan, flags)]) == 1
         }
     }
 }
@@ -153,7 +162,9 @@ pub fn send_key(vk: i32, event: KeyboardEventType) {
 /// passed through verbatim — `keybd_event` applies no SendKey quirk and
 /// no `MapVirtualKey` (unlike [`send_key`]); with no
 /// `KEYEVENTF_SCANCODE` the system derives the scan itself.
-pub fn send_keybd_event(vk: i32, event: KeyboardEventType) {
+/// Checked variant of [`send_keybd_event`]: `false` when
+/// `SendInput` inserted fewer events than submitted.
+pub fn send_keybd_event_checked(vk: i32, event: KeyboardEventType) -> bool {
     // Same KeyPress hazard as `send_key` — expand to down+up rather than
     // leave the key held (unreachable via SendControlV, which only ever
     // passes KeyDown/KeyUp).
@@ -162,11 +173,11 @@ pub fn send_keybd_event(vk: i32, event: KeyboardEventType) {
             send_inputs(&[
                 keyboard_input(vk as u16, 0, pure::keybd_event_flags(false)),
                 keyboard_input(vk as u16, 0, pure::keybd_event_flags(true)),
-            ]);
+            ]) == 2
         }
         _ => {
             let flags = pure::keybd_event_flags(event == KeyboardEventType::KeyUp);
-            send_inputs(&[keyboard_input(vk as u16, 0, flags)]);
+            send_inputs(&[keyboard_input(vk as u16, 0, flags)]) == 1
         }
     }
 }

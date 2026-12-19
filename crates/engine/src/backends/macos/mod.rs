@@ -454,6 +454,9 @@ impl PlatformHost for MacosHost {
     }
 
     fn send_mouse_button(&self, code: MouseEventCodes, delta: i32) {
+        let _ = self.send_mouse_button_checked(code, delta);
+    }
+    fn send_mouse_button_checked(&self, code: MouseEventCodes, delta: i32) -> bool {
         self.stamp_injected();
         // A CGEvent mouse event must carry a point, and there is
         // no "at the current cursor" form to post without one.
@@ -476,7 +479,10 @@ impl PlatformHost for MacosHost {
                  to post at"
                     .to_string(),
             );
-            return;
+            // Nothing landed: the held-input cleanup keeps the
+            // entry and retries instead of believing the button
+            // was released.
+            return false;
         };
         // Track the transition before posting so the event carries
         // its click state (double/triple-click chaining) and later
@@ -506,7 +512,9 @@ impl PlatformHost for MacosHost {
                  creation failed); the click was skipped"
                     .to_string(),
             );
+            return false;
         }
+        true
     }
 
     /// `MouseButtonsSwapped = false` on macOS.
@@ -517,6 +525,14 @@ impl PlatformHost for MacosHost {
     // ---- keyboard ----
 
     fn send_key(&self, vk: i32, event: KeyboardEventType) {
+        let _ = self.send_key_checked(vk, event);
+    }
+    // No distinct keybd path here: it routes through `send_key`,
+    // so the checked variant routes through `send_key_checked`.
+    fn send_keybd_event_checked(&self, vk: i32, event: KeyboardEventType) -> bool {
+        self.send_key_checked(vk, event)
+    }
+    fn send_key_checked(&self, vk: i32, event: KeyboardEventType) -> bool {
         self.stamp_injected();
         if !input::post_key(vk, event) {
             // Unmapped VK or event-creation failure: the key never
@@ -532,7 +548,13 @@ impl PlatformHost for MacosHost {
                      was skipped"
                 ),
             );
+            // An unmapped VK could never have landed its press
+            // either — vacuous success, nothing to retry. A
+            // mapped key whose event could not be created is a
+            // real failure the held-input cleanup must retry.
+            return input::vk_to_nx_keytype(vk).is_none() && input::vk_to_mac_keycode(vk).is_none();
         }
+        true
     }
 
     /// macOS paste chord is Cmd+V, not Ctrl+V: VK_LWIN maps to

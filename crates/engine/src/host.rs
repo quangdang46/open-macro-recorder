@@ -78,6 +78,25 @@ pub trait PlatformHost: Send + Sync {
     /// Inject a mouse button/wheel event at the current cursor position.
     /// `delta` is the wheel delta in WHEEL_DELTA (120) units already applied.
     fn send_mouse_button(&self, _code: MouseEventCodes, _delta: i32) {}
+    /// ONE mouse-button injection attempt, the checked counterpart
+    /// of [`send_mouse_button`](Self::send_mouse_button) for the
+    /// held-input cleanup: returns `false` ONLY when the backend
+    /// knows the event did not land (the injection call itself
+    /// failed) so the caller keeps the button in its held registry
+    /// and a later cleanup pass retries the release instead of
+    /// believing a still-held button was let go. Codes that inject
+    /// nothing on this backend (move/other, a device the session
+    /// never granted) report `true`: the matching press could not
+    /// have landed through this route either, so there is nothing
+    /// to retry. The default delegates to `send_mouse_button` and
+    /// reports success — headless, mock and other fire-and-forget
+    /// hosts keep their no-op semantics. Real backends override to
+    /// surface the injection failure (their plain path keeps its
+    /// existing warnings).
+    fn send_mouse_button_checked(&self, code: MouseEventCodes, delta: i32) -> bool {
+        self.send_mouse_button(code, delta);
+        true
+    }
     fn mouse_buttons_swapped(&self) -> bool {
         false
     }
@@ -85,6 +104,23 @@ pub trait PlatformHost: Send + Sync {
     // ---- keyboard ----
     /// Inject a key event; `vk` is a Windows virtual-key code.
     fn send_key(&self, _vk: i32, _event: KeyboardEventType) {}
+    /// ONE key injection attempt, the checked counterpart of
+    /// [`send_key`](Self::send_key) for the held-input cleanup:
+    /// returns `false` ONLY when the backend knows the event did
+    /// not land (the injection call itself failed) so the caller
+    /// keeps the key in its held registry and a later cleanup pass
+    /// retries the release instead of believing a still-held key
+    /// was let go. A VK with no mapping on this backend reports
+    /// `true`: its press could not have landed either, so there is
+    /// nothing to retry. The default delegates to `send_key` and
+    /// reports success — headless, mock and other fire-and-forget
+    /// hosts keep their no-op semantics. Real backends override to
+    /// surface the injection failure (their plain path keeps its
+    /// existing warnings).
+    fn send_key_checked(&self, vk: i32, event: KeyboardEventType) -> bool {
+        self.send_key(vk, event);
+        true
+    }
     /// Port of the Win32 `keybd_event` calls in `MacroCommand.SendControlV`
     /// (`WinApi.keybd_event(vk, 0, flags, 0)`): `KEYEVENTF_EXTENDEDKEY`
     /// (flags bit 0) is forced on EVERY event — including 'V' (0x56),
@@ -102,6 +138,16 @@ pub trait PlatformHost: Send + Sync {
     /// forced-extended/zero-scan `KEYBDINPUT`s faithfully.
     fn send_keybd_event(&self, vk: i32, event: KeyboardEventType) {
         self.send_key(vk, event);
+    }
+    /// Checked counterpart of [`send_keybd_event`](Self::send_keybd_event),
+    /// same contract as [`send_key_checked`](Self::send_key_checked).
+    /// The default delegates to `send_keybd_event` and reports
+    /// success, like the other checked variants; backends whose
+    /// keybd path can fail (or that route it through a checked
+    /// `send_key`) override to surface the failure.
+    fn send_keybd_event_checked(&self, vk: i32, event: KeyboardEventType) -> bool {
+        self.send_keybd_event(vk, event);
+        true
     }
     /// VK code of the "primary" shortcut modifier used by the clipboard
     /// chords (`SendControlV`: the specified specified hardcodes VK_LCONTROL).

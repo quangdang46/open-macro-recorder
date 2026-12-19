@@ -4879,6 +4879,9 @@ impl PlatformHost for LinuxHost {
         self.with_enigo(|e| e.location().ok()).flatten()
     }
     fn send_mouse_button(&self, code: MouseEventCodes, delta: i32) {
+        let _ = self.send_mouse_button_checked(code, delta);
+    }
+    fn send_mouse_button_checked(&self, code: MouseEventCodes, delta: i32) -> bool {
         self.stamp_injected();
         match code {
             MouseEventCodes::Wheel | MouseEventCodes::HorizontalWheel => {
@@ -4894,7 +4897,7 @@ impl PlatformHost for LinuxHost {
                     clicks
                 };
                 if clicks == 0 {
-                    return;
+                    return true;
                 }
                 // Windows: positive vertical delta = wheel up/away;
                 // enigo: positive = scroll down. Horizontal agrees
@@ -4905,25 +4908,28 @@ impl PlatformHost for LinuxHost {
                     // positive = right.
                     let steps = if vertical { -clicks } else { clicks };
                     let axis = if vertical { 0 } else { 1 };
-                    self.with_portal(|p| {
-                        if p.has_pointer() {
-                            p.pointer_axis_discrete(axis, steps)
-                        } else {
-                            Ok(())
-                        }
-                    });
-                    return;
+                    // No pointer granted: the press could not
+                    // have landed either — vacuous success. A
+                    // lost/unavailable session is a real failure
+                    // the held-input cleanup must retry.
+                    return self
+                        .with_portal(|p| {
+                            if p.has_pointer() {
+                                p.pointer_axis_discrete(axis, steps)
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .is_some();
                 }
                 let (length, axis) = if vertical {
                     (-clicks, Axis::Vertical)
                 } else {
                     (clicks, Axis::Horizontal)
                 };
-                self.with_enigo(|e| {
-                    let _ = e.scroll(length, axis);
-                });
+                self.with_enigo(|e| e.scroll(length, axis).is_ok()) == Some(true)
             }
-            MouseEventCodes::Move | MouseEventCodes::Other(_) => {}
+            MouseEventCodes::Move | MouseEventCodes::Other(_) => true,
             _ => {
                 let (button, direction) = match code {
                     MouseEventCodes::LeftButtonDown => (Button::Left, Direction::Press),
@@ -4941,54 +4947,66 @@ impl PlatformHost for LinuxHost {
                         Button::Left => BTN_LEFT,
                         Button::Right => BTN_RIGHT,
                         Button::Middle => BTN_MIDDLE,
-                        _ => return,
+                        _ => return true,
                     };
-                    self.with_portal(|p| {
-                        if !p.has_pointer() {
-                            return Ok(());
-                        }
-                        match direction {
-                            Direction::Press => p.pointer_button(btn, true),
-                            Direction::Release => p.pointer_button(btn, false),
-                            Direction::Click => {
-                                p.pointer_button(btn, true)?;
-                                p.pointer_button(btn, false)
+                    return self
+                        .with_portal(|p| {
+                            if !p.has_pointer() {
+                                return Ok(());
                             }
-                        }
-                    });
-                    return;
+                            match direction {
+                                Direction::Press => p.pointer_button(btn, true),
+                                Direction::Release => p.pointer_button(btn, false),
+                                Direction::Click => {
+                                    p.pointer_button(btn, true)?;
+                                    p.pointer_button(btn, false)
+                                }
+                            }
+                        })
+                        .is_some();
                 }
-                self.with_enigo(|e| {
-                    let _ = e.button(button, direction);
-                });
+                self.with_enigo(|e| e.button(button, direction).is_ok()) == Some(true)
             }
         }
     }
 
     // ---- keyboard ----
     fn send_key(&self, vk: i32, event: KeyboardEventType) {
+        let _ = self.send_key_checked(vk, event);
+    }
+    // No distinct keybd path here: it routes through `send_key`,
+    // so the checked variant routes through `send_key_checked`.
+    fn send_keybd_event_checked(&self, vk: i32, event: KeyboardEventType) -> bool {
+        self.send_key_checked(vk, event)
+    }
+    fn send_key_checked(&self, vk: i32, event: KeyboardEventType) -> bool {
         if portal_enabled() {
+            // Unmapped VK: its press could not have landed either
+            // — vacuous success, nothing for cleanup to retry.
             let Some(keysym) = vk_to_keysym(vk) else {
-                return;
+                return true;
             };
             self.stamp_injected();
-            self.with_portal(|p| {
-                if !p.has_keyboard() {
-                    return Ok(());
-                }
-                match event {
-                    KeyboardEventType::KeyDown => p.key_keysym(keysym, true),
-                    KeyboardEventType::KeyUp => p.key_keysym(keysym, false),
-                    KeyboardEventType::KeyPress => {
-                        p.key_keysym(keysym, true)?;
-                        p.key_keysym(keysym, false)
+            // No keyboard granted is likewise vacuous; a
+            // lost/unavailable session is a real failure.
+            return self
+                .with_portal(|p| {
+                    if !p.has_keyboard() {
+                        return Ok(());
                     }
-                }
-            });
-            return;
+                    match event {
+                        KeyboardEventType::KeyDown => p.key_keysym(keysym, true),
+                        KeyboardEventType::KeyUp => p.key_keysym(keysym, false),
+                        KeyboardEventType::KeyPress => {
+                            p.key_keysym(keysym, true)?;
+                            p.key_keysym(keysym, false)
+                        }
+                    }
+                })
+                .is_some();
         }
         let Some(key) = vk_to_key(vk) else {
-            return;
+            return true;
         };
         // VK_RMENU must go out as the keysym this layout's right-Alt
         // key actually carries (AltGr vs Alt_R — see `rmenu_keysym`),
@@ -5018,9 +5036,7 @@ impl PlatformHost for LinuxHost {
             KeyboardEventType::KeyUp => Direction::Release,
             KeyboardEventType::KeyPress => Direction::Click,
         };
-        self.with_enigo(|e| {
-            let _ = e.key(key, direction);
-        });
+        self.with_enigo(|e| e.key(key, direction).is_ok()) == Some(true)
     }
 
     fn try_register_hotkey(
