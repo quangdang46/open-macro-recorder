@@ -1120,17 +1120,6 @@ impl ScheduleSpec {
             },
         }
     }
-
-    /// `TaskName()` — `Path.GetFileName(MacroFilePath) + " - Macro"`.
-    /// Delegates to [`openrecorder_app::scheduler::platform_file_name`]
-    /// so the platform-separator rules stay in one place (the dialog
-    /// side previously duplicated the logic — w9-low-triage F14).
-    pub fn task_name(macro_file_path: &str) -> String {
-        format!(
-            "{} - Macro",
-            openrecorder_app::scheduler::platform_file_name(macro_file_path)
-        )
-    }
 }
 
 impl Default for ScheduleSpec {
@@ -1159,75 +1148,6 @@ fn parse_first_run_date(text: &str) -> Option<(i32, u32, u32)> {
     };
     dt.is_valid().then_some((year, month, day))
 }
-
-/// The stored schedule for this macro file, as dialog state —
-/// `None` when the file has no schedule yet (the dialog then opens
-/// on fresh defaults). Matching is by file identity
-/// ([`openrecorder_app::scheduler::same_scheduled_file`]), not task
-/// name and not exact spelling: a same-basename macro in another
-/// folder is a different file, and prefilling from its entry would
-/// show (and on OK, overwrite with) someone else's schedule, while
-/// a symlink/`./`/case-variant spelling of this file IS this file
-/// and must prefill — opening on fresh defaults let an unchanged
-/// OK replace its schedule, or register a second task under the
-/// symlink's basename. With duplicate entries for the file
-/// (hand-edited store) the last one wins, matching `apply_all`.
-pub fn existing_schedule_spec(
-    entries: &[openrecorder_app::scheduler::ScheduledMacro],
-    macro_file_path: &str,
-) -> Option<ScheduleSpec> {
-    existing_schedule_spec_with(entries, macro_file_path, |a, b| {
-        openrecorder_app::scheduler::same_scheduled_file(a, b)
-    })
-}
-
-/// [`existing_schedule_spec`] with the identity probe injected, so
-/// the probe count is testable without a slow filesystem.
-///
-/// Each distinct stored spelling is probed at most once per call
-/// (one dialog open): duplicate entries for one spelling — a
-/// hand-edited or repeatedly re-registered store — reuse the first
-/// verdict instead of re-probing a healthy share per entry. The
-/// cache lives only for this call, so a spelling whose identity
-/// changes between opens is re-probed next time. An unverifiable
-/// spelling stays not-the-same for the whole open (the probe's
-/// conservative unknown verdict is cached like any other), never
-/// merging entries on a guess. Exact-spelling and empty-spelling
-/// entries need no probe at all, matching the probe's own rules.
-fn existing_schedule_spec_with<F>(
-    entries: &[openrecorder_app::scheduler::ScheduledMacro],
-    macro_file_path: &str,
-    mut probe: F,
-) -> Option<ScheduleSpec>
-where
-    F: FnMut(&str, &str) -> bool,
-{
-    let mut verdicts: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
-    entries
-        .iter()
-        .rev()
-        .find(|e| {
-            if e.file.is_empty() || macro_file_path.is_empty() {
-                return false;
-            }
-            if e.file == macro_file_path {
-                return true;
-            }
-            match verdicts.get(e.file.as_str()) {
-                Some(&verdict) => verdict,
-                None => {
-                    let verdict = probe(&e.file, macro_file_path);
-                    verdicts.insert(e.file.as_str(), verdict);
-                    verdict
-                }
-            }
-        })
-        .map(ScheduleSpec::from_entry)
-}
-
-/// `linkLabel1_LinkClicked` — `Process.Start("control.exe", "schedtasks")`.
-pub const OPEN_TASK_SCHEDULER_EXE: &str = "control.exe";
-pub const OPEN_TASK_SCHEDULER_ARGS: &str = "schedtasks";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScheduleError {
@@ -2680,41 +2600,34 @@ mod tests {
     }
 
     #[test]
-    fn existing_schedule_spec_matches_exact_path_last_wins() {
-        use openrecorder_app::scheduler::{Frequency as F, ScheduledMacro};
+    fn schedule_prefill_batch_lookup_maps_to_dialog_spec() {
+        use openrecorder_app::scheduler::{
+            matching_scheduled_entry, Frequency as F, ScheduledMacro,
+        };
+        // The dialog-open prefill path: one batch identity lookup
+        // in the app scheduler, mapped to dialog state. (Probe
+        // batching, unknown = not-the-same and no verdict caching
+        // across opens are pinned by the app scheduler tests.)
+        let prefill = |entries: &[ScheduledMacro], path: &str| {
+            matching_scheduled_entry(entries, path).map(ScheduleSpec::from_entry)
+        };
         let other_dir =
             ScheduledMacro::at_first_run("/other/x.mcr", F::Daily, 2026, 3, 15, 9, 5, 0, 1);
         let mine = ScheduledMacro::at_first_run("/tmp/x.mcr", F::Weekly, 2026, 3, 18, 22, 30, 0, 1);
         let entries = vec![other_dir, mine];
         // Same basename in another folder must not prefill.
-        assert!(existing_schedule_spec(&entries[..1], "/tmp/x.mcr").is_none());
-        let spec = existing_schedule_spec(&entries, "/tmp/x.mcr").unwrap();
+        assert!(prefill(&entries[..1], "/tmp/x.mcr").is_none());
+        let spec = prefill(&entries, "/tmp/x.mcr").unwrap();
         assert_eq!(spec.frequency, ScheduleFrequency::Weekly);
         assert_eq!((spec.first_run.hour, spec.first_run.minute), (22, 30));
-        assert!(existing_schedule_spec(&entries, "/tmp/never.mcr").is_none());
-        assert!(existing_schedule_spec(&[], "/tmp/x.mcr").is_none());
-    }
-
-    #[test]
-    fn existing_schedule_spec_matches_alternate_spelling() {
-        use openrecorder_app::scheduler::{Frequency as F, ScheduledMacro};
+        assert!(prefill(&entries, "/tmp/never.mcr").is_none());
+        assert!(prefill(&[], "/tmp/x.mcr").is_none());
         // `./` and `sub/../` spellings of the stored file prefill
         // its schedule instead of opening on fresh defaults (the
         // file need not exist: normalized-spelling fallback).
-        let entries = vec![ScheduledMacro::at_first_run(
-            "/tmp/x.mcr",
-            F::Weekly,
-            2026,
-            3,
-            18,
-            22,
-            30,
-            0,
-            1,
-        )];
         for spelling in ["/tmp/./x.mcr", "/tmp/sub/../x.mcr"] {
-            let spec = existing_schedule_spec(&entries, spelling)
-                .unwrap_or_else(|| panic!("{spelling} must prefill"));
+            let spec =
+                prefill(&entries, spelling).unwrap_or_else(|| panic!("{spelling} must prefill"));
             assert_eq!(spec.frequency, ScheduleFrequency::Weekly);
             assert_eq!((spec.first_run.hour, spec.first_run.minute), (22, 30));
         }
@@ -2740,87 +2653,11 @@ mod tests {
                 0,
                 1,
             )];
-            let spec = existing_schedule_spec(&entries, &alias.to_string_lossy())
-                .expect("symlink spelling must prefill");
+            let spec =
+                prefill(&entries, &alias.to_string_lossy()).expect("symlink spelling must prefill");
             assert_eq!(spec.frequency, ScheduleFrequency::Daily);
             let _ = std::fs::remove_dir_all(&dir);
         }
-    }
-
-    #[test]
-    fn existing_schedule_spec_probes_each_spelling_once_per_open() {
-        use openrecorder_app::scheduler::{Frequency as F, ScheduledMacro};
-        let entry = |file: &str, hour: u32, minute: u32| {
-            ScheduledMacro::at_first_run(file, F::Daily, 2026, 3, 15, hour, minute, 0, 1)
-        };
-
-        // Fifty duplicate non-matching entries after the exact one:
-        // one probe for the distinct spelling, none for the exact
-        // spelling, and the exact entry still wins.
-        let mut entries = vec![entry("/tmp/x.mcr", 9, 5)];
-        entries.extend((0..50).map(|_| entry("/other/x.mcr", 22, 30)));
-        let mut calls = 0;
-        let spec = existing_schedule_spec_with(&entries, "/tmp/x.mcr", |a, _| {
-            calls += 1;
-            a == "/alias/x.mcr"
-        })
-        .expect("exact entry prefills");
-        assert_eq!((spec.first_run.hour, spec.first_run.minute), (9, 5));
-        assert_eq!(calls, 1, "duplicate spellings must not re-probe");
-
-        // Duplicate matching alias entries: probed once, last wins.
-        let entries = vec![entry("/alias/x.mcr", 9, 5), entry("/alias/x.mcr", 22, 30)];
-        let mut calls = 0;
-        let spec = existing_schedule_spec_with(&entries, "/tmp/x.mcr", |a, _| {
-            calls += 1;
-            a == "/alias/x.mcr"
-        })
-        .expect("alias entry prefills");
-        assert_eq!((spec.first_run.hour, spec.first_run.minute), (22, 30));
-        assert_eq!(calls, 1);
-
-        // Distinct spellings are each probed exactly once.
-        let entries = vec![
-            entry("/a/x.mcr", 9, 5),
-            entry("/b/x.mcr", 9, 5),
-            entry("/a/x.mcr", 9, 5),
-            entry("/c/x.mcr", 9, 5),
-        ];
-        let mut probed: Vec<String> = Vec::new();
-        assert!(existing_schedule_spec_with(&entries, "/tmp/x.mcr", |a, _| {
-            probed.push(a.to_string());
-            false
-        })
-        .is_none());
-        probed.sort();
-        assert_eq!(probed, ["/a/x.mcr", "/b/x.mcr", "/c/x.mcr"]);
-
-        // An unverifiable (unknown = not-the-same) verdict is cached
-        // for the whole open: a probe that would answer differently
-        // on a second ask is never re-asked for that spelling.
-        let entries = vec![entry("/slow/x.mcr", 9, 5), entry("/slow/x.mcr", 22, 30)];
-        let mut calls = 0;
-        assert!(existing_schedule_spec_with(&entries, "/tmp/x.mcr", |_, _| {
-            calls += 1;
-            calls > 1
-        })
-        .is_none());
-        assert_eq!(calls, 1);
-
-        // Empty spellings never match and never probe.
-        let entries = vec![entry("", 9, 5), entry("", 22, 30)];
-        let mut calls = 0;
-        assert!(existing_schedule_spec_with(&entries, "", |_, _| {
-            calls += 1;
-            true
-        })
-        .is_none());
-        assert!(existing_schedule_spec_with(&entries, "/tmp/x.mcr", |_, _| {
-            calls += 1;
-            true
-        })
-        .is_none());
-        assert_eq!(calls, 0);
     }
 
     #[test]
