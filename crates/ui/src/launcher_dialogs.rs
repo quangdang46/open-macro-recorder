@@ -1596,7 +1596,11 @@ pub fn heal_stale_auto_start_registration() {
 
 // ---------------- launcher-only settings store -------------------------------
 
-const LAUNCHER_SETTINGS_FILE: &str = "launcher_settings.json";
+// The canonical store name (`settings_store::LAUNCHER_SETTINGS_FILE`)
+// is owned by the engine's settings store so its shared writer
+// recognises the file (and applies the shared lossy predicate)
+// even on a direct write that never ran this module's preserve
+// step.
 
 /// Launcher-only persisted settings — currently just `AutoStart`. Kept
 /// out of [`LauncherStore`] (owned by `launcher.rs`, shared with the
@@ -1614,7 +1618,7 @@ pub struct LauncherSettingsStore {
 
 /// `<config>/OpenMacroRecorder/launcher_settings.json`.
 pub fn launcher_settings_path() -> Option<PathBuf> {
-    config_dir().map(|d| d.join(LAUNCHER_SETTINGS_FILE))
+    config_dir().map(|d| d.join(settings_store::LAUNCHER_SETTINGS_FILE))
 }
 
 /// Load from the platform path; missing/unreadable/corrupt -> default
@@ -1648,29 +1652,20 @@ pub fn save_launcher_settings(store: &LauncherSettingsStore) -> io::Result<()> {
     }
 }
 
-/// Whether a STRICT-parsed launcher-settings document would lose
-/// content on save: [`save_launcher_settings_to`] writes only
-/// `AutoStart`, so a wrong-typed `AutoStart` (dropped to the
-/// `false` default by the lenient load — including a numeric
-/// `0`/`1` spelling) or any foreign/future key would be destroyed
-/// silently. A non-object document is the corrupt guard's case,
-/// and a shadowed duplicate key is caught there too.
-fn launcher_settings_document_is_lossy(text: &str) -> bool {
-    let Ok(serde_json::Value::Object(raw)) = serde_json::from_str::<serde_json::Value>(text) else {
-        return false;
-    };
-    raw.iter()
-        .any(|(key, value)| key != "AutoStart" || !value.is_boolean())
-}
-
 pub fn save_launcher_settings_to(path: &Path, store: &LauncherSettingsStore) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
+    // The lossy predicate lives in the engine settings store,
+    // shared with the writer's own on-disk check: this preserve
+    // step and a direct writer call now judge the file by the
+    // same rule, so skipping this step (another process, a
+    // direct call) no longer loses a wrong-typed `AutoStart`
+    // or an unknown key when every backup slot is blocked.
     settings_store::preserve_store_before_save(
         path,
         settings_store::StoreShape::Object,
-        launcher_settings_document_is_lossy,
+        settings_store::launcher_settings_document_is_lossy,
     );
     let json = serde_json::to_string_pretty(store)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
