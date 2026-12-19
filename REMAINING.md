@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head 3dd9806: engine clipboard 60/0+1 ignored, ui
+  edit_cancel/cancel_after_failed/insert_ok_after_failed 5/0 +
+  launcher bin 27/0 under Xvfb): a failed SET CLIPBOARD write now
+  warns once instead of silently leaving the old content for the
+  next paste, TYPE TEXT/DATE/ENVIRONMENT no longer fire Ctrl+V
+  when the clipboard write never landed (snapshot restored,
+  warning queued), and CLEAR CLIPBOARD plus the SET prompt mode
+  honour stop instead of destroying the user's clipboard or
+  popping a prompt after stop; cancelling an edit dialog after a
+  Test button already committed the change to the live command now
+  recomputes dirty from the saved snapshot, so closing no longer
+  loses the tested change without a prompt (insert/edit Cancel
+  after a failed validation still prompts — deliberate, now pinned
+  for both flows); and re-sorting the launcher reveals the
+  anchor/selection with minimum scroll instead of leaving
+  Edit/Delete/Play acting on an off-screen row. Residuals:
+  prompt text with a newline still cannot round-trip in .mcr
+  (format limit), a failed CLEAR on Windows/macOS stays silent
+  (no error channel in the trait), Test-committed content stays
+  after Cancel with redo untouched (deliberate), shrinking the
+  launcher window can still hide the anchor until nav/type-ahead,
+  and real-desktop clipboard/dialog/launcher behaviour remains
+  DOC-20.
+- Three more audit slices merged 2026-12-19 (targeted tests green on
   the merged head 33c4383: app scheduler 97/0, ui dirty/bulk lib
   18/0 + launcher added_rows 1/0 under Xvfb): every recorder content
   mutator now recomputes dirty from the saved snapshot — bulk
