@@ -1847,6 +1847,17 @@ fn copy_in_place_with_cap_stoppable(
             rollback_in_place(&mut file, backup.as_mut(), old_len);
             return Err(e);
         }
+        // Final-phase stop (see the known-length branch below).
+        if let Some((is_stopped, aborted)) = stop {
+            if is_stopped() && (backup.is_some() || old_len == 0) {
+                aborted.store(true, Ordering::SeqCst);
+                rollback_in_place(&mut file, backup.as_mut(), old_len);
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "copy aborted: playback stopped",
+                ));
+            }
+        }
         return Ok(());
     };
     let prefix_len = old_len.min(source_len);
@@ -1892,6 +1903,26 @@ fn copy_in_place_with_cap_stoppable(
     if let Err(e) = written {
         rollback_in_place(&mut file, backup.as_mut(), old_len);
         return Err(e);
+    }
+    // Final-phase stop: the stream polls end at EOF, so a stop
+    // landing during the final set_len/sync_all above used to
+    // count as a completed copy. The in-place path has no rename
+    // commit point, so check once more before reporting success
+    // and roll back through the snapshot. Without a snapshot (and
+    // a non-empty old file) there is nothing faithful to roll
+    // back TO — the new content has fully landed, so that case
+    // is already past its commit point and stays a completion,
+    // exactly like a stop landing after the rename on the
+    // tmp+rename path.
+    if let Some((is_stopped, aborted)) = stop {
+        if is_stopped() && (backup.is_some() || old_len == 0) {
+            aborted.store(true, Ordering::SeqCst);
+            rollback_in_place(&mut file, backup.as_mut(), old_len);
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "copy aborted: playback stopped",
+            ));
+        }
     }
     Ok(())
 }
@@ -2613,8 +2644,15 @@ pub fn copy_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
 /// old bytes (tmp removed, or the in-place snapshot rolled back)
 /// and no partial copy is left where a later command could mistake
 /// it for the finished file. A stop already set at entry copies
-/// nothing. Real IO failures stay `Err` even when they race a stop
-/// that our own chunk check did not raise.
+/// nothing, and a stop landing in the final phase (the closing
+/// `sync_all`, permission restore, or just before the rename /
+/// in-place fallback commits) still aborts; only a stop landing
+/// after the rename itself — the commit point — counts as a
+/// completed copy. The closing sync/rename syscalls themselves
+/// cannot be interrupted on a hung mount; the checks bound the
+/// damage to waiting for that one call, never to committing after
+/// it. Real IO failures stay `Err` even when they race a stop
+/// that our own check did not raise.
 pub fn copy_file_atomic_stoppable(
     from: &Path,
     to: &Path,
@@ -2661,6 +2699,7 @@ pub fn copy_file_atomic_stoppable(
         },
         &mut |effective| copy_in_place_stoppable(from, effective, new_len, is_stopped, &aborted),
         &mut |tmp, effective| fs::rename(tmp, effective),
+        Some((is_stopped, &aborted)),
     );
     match result {
         Ok(()) => Ok(true),
@@ -2707,6 +2746,7 @@ fn write_file_atomic_with_rename(
         &mut |file| file.write_all(bytes),
         &mut |effective| write_bytes_in_place(effective, bytes),
         rename_tmp,
+        None,
     )
 }
 
@@ -2718,7 +2758,14 @@ fn write_file_atomic_with_rename(
 /// and read-only-directory cases. `new_file_mode` /
 /// `fresh_permissions` apply only when no file exists yet at the
 /// destination (a first save gets `0666 & umask`; a fresh copy
-/// gets the source's permissions).
+/// gets the source's permissions). `stop` (COPY FILE during
+/// playback) is re-checked at every commit point — before the
+/// in-place fallback touches the destination and before the
+/// rename lands the tmp — so a stop landing after the content
+/// stream finished but before either commit still aborts with
+/// the old destination intact instead of counting as copied;
+/// the rename itself is the point of no return.
+#[allow(clippy::too_many_arguments)]
 fn write_file_atomic_core(
     path: &Path,
     new_file_mode: u32,
@@ -2728,7 +2775,19 @@ fn write_file_atomic_core(
     write_content: &mut dyn FnMut(&mut fs::File) -> io::Result<()>,
     write_in_place: &mut dyn FnMut(&Path) -> io::Result<()>,
     rename_tmp: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+    stop: Option<(&dyn Fn() -> bool, &AtomicBool)>,
 ) -> io::Result<()> {
+    // True (with `aborted` raised) when playback stopped before
+    // the next commit point.
+    let stopped = || match stop {
+        Some((is_stopped, aborted)) if is_stopped() => {
+            aborted.store(true, Ordering::SeqCst);
+            true
+        }
+        _ => false,
+    };
+    let abort_err =
+        || io::Error::new(io::ErrorKind::Interrupted, "copy aborted: playback stopped");
     let effective = resolve_symlink_target(path)?;
     // Clean up a previous crash's orphan tmp for THIS destination
     // in the user's directory (the config-dir startup sweep never
@@ -2752,6 +2811,9 @@ fn write_file_atomic_core(
         {
             use std::os::unix::fs::MetadataExt;
             if md.nlink() > 1 {
+                if stopped() {
+                    return Err(abort_err());
+                }
                 return write_in_place(&effective);
             }
         }
@@ -2795,6 +2857,9 @@ fn write_file_atomic_core(
             // Read-only directory, writable existing file (the
             // read-only-file case returned above): write in place.
             // Permissions/inode/xattrs are preserved by construction.
+            if stopped() {
+                return Err(abort_err());
+            }
             return write_in_place(&effective);
         }
         Err(e) => return Err(e),
@@ -2833,6 +2898,14 @@ fn write_file_atomic_core(
     } else if let Some(permissions) = fresh_permissions {
         let _ = fs::set_permissions(&tmp, permissions.clone());
     }
+    // Final-phase stop: the content is durable in the tmp, but
+    // the rename has not committed it yet — a stop landing during
+    // the closing sync_all/permission restore still aborts with
+    // the old destination intact and no tmp litter.
+    if stopped() {
+        let _ = fs::remove_file(&tmp);
+        return Err(abort_err());
+    }
     match rename_tmp(&tmp, &effective) {
         Ok(()) => {
             // Same rename-durability guarantee as the JSON stores:
@@ -2856,6 +2929,12 @@ fn write_file_atomic_core(
             // Space preflight while the synced tmp still exists: if
             // the growth cannot fit, fail with the old file intact
             // instead of tearing it on ENOSPC mid-overwrite.
+            // A stop that landed during the failed rename attempt
+            // aborts here instead of starting the in-place rewrite.
+            if stopped() {
+                let _ = fs::remove_file(&tmp);
+                return Err(abort_err());
+            }
             let old_len = existing.as_ref().map(|md| md.len()).unwrap_or(0);
             if let Err(e) = ensure_space_for_in_place(&effective, old_len, new_len) {
                 let _ = fs::remove_file(&tmp);
@@ -6686,6 +6765,7 @@ mod tests {
             },
             &mut |_| panic!("in-place fallback must not run on a write failure"),
             &mut |tmp, effective| fs::rename(tmp, effective),
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);
@@ -6856,6 +6936,149 @@ mod tests {
             assert_eq!(fs::read(&linked).unwrap(), b"linked old content");
             assert_eq!(fs::read(&alias).unwrap(), b"linked old content");
         }
+    }
+
+    /// A stop landing in the FINAL phase — after the stream has
+    /// fully landed in the tmp sibling (or in place) but before
+    /// the rename commits it — must still roll back: the old
+    /// destination stays intact, no tmp litter remains, and the
+    /// copy is not reported as completed. The stream polls used
+    /// to be the last checks, so a stop pressed during the final
+    /// `sync_all`/permissions/rename window committed the new
+    /// content anyway. The counting predicate places the stop
+    /// deterministically in that window: for a one-chunk source
+    /// the entry check and the two stream polls (before the chunk
+    /// read, before the EOF read) pass, and only a final-phase
+    /// check can observe the stop.
+    #[test]
+    fn copy_file_atomic_stoppable_aborts_in_final_phase() {
+        use std::sync::atomic::AtomicUsize;
+        let dir = temp_file("copy-atomic-stop-final")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let src = dir.join("src.bin");
+        fs::write(&src, b"new").unwrap();
+        let dst = dir.join("dst.bin");
+        fs::write(&dst, b"old destination").unwrap();
+
+        let checks = AtomicUsize::new(0);
+        let completed =
+            copy_file_atomic_stoppable(&src, &dst, &|| checks.fetch_add(1, Ordering::SeqCst) >= 3)
+                .unwrap();
+        assert!(
+            !completed,
+            "stop before the rename must not report completion"
+        );
+        assert_eq!(fs::read(&dst).unwrap(), b"old destination");
+        let litter: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp.") || name.contains(".snap."))
+            .collect();
+        assert!(litter.is_empty(), "tmp litter after abort: {litter:?}");
+
+        // Hard-linked destination: the in-place fallback has no
+        // rename, so its commit point is the return itself — a
+        // stop landing after the last stream poll (entry, prefix
+        // chunk, prefix EOF, grown-source probe) but before the
+        // final length/sync settles must roll back through the
+        // snapshot instead of counting as copied.
+        #[cfg(unix)]
+        {
+            let linked = dir.join("linked.bin");
+            let alias = dir.join("alias.bin");
+            fs::write(&linked, b"linked old content").unwrap();
+            fs::hard_link(&linked, &alias).unwrap();
+            let checks = AtomicUsize::new(0);
+            let completed = copy_file_atomic_stoppable(&src, &linked, &|| {
+                checks.fetch_add(1, Ordering::SeqCst) >= 4
+            })
+            .unwrap();
+            assert!(
+                !completed,
+                "stop in the in-place final phase must not report completion"
+            );
+            assert_eq!(fs::read(&linked).unwrap(), b"linked old content");
+            assert_eq!(fs::read(&alias).unwrap(), b"linked old content");
+        }
+    }
+
+    /// The rename is COPY FILE's commit point. A stop landing
+    /// while a rename attempt fails (permission denied) must
+    /// abort before the in-place fallback rewrites the
+    /// destination; a stop landing only once the rename has
+    /// succeeded is a completed copy and is never rolled back.
+    #[test]
+    fn copy_final_phase_rename_is_the_commit_point() {
+        let dir = temp_file("copy-atomic-rename-commit")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let dst = dir.join("dst.bin");
+        fs::write(&dst, b"old destination").unwrap();
+
+        // Rename denied with the stop already landed: no in-place
+        // rewrite, old destination intact, no tmp litter.
+        let stop_flag = AtomicBool::new(false);
+        let aborted = AtomicBool::new(false);
+        let mut in_place_ran = false;
+        let err = write_file_atomic_core(
+            &dst,
+            0o666,
+            None,
+            Some(3),
+            &mut create_tmp_exclusive,
+            &mut |file| file.write_all(b"new"),
+            &mut |_| {
+                in_place_ran = true;
+                Ok(())
+            },
+            &mut |_, _| {
+                stop_flag.store(true, Ordering::SeqCst);
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "rename denied",
+                ))
+            },
+            Some((&|| stop_flag.load(Ordering::SeqCst), &aborted)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(aborted.load(Ordering::SeqCst));
+        assert!(!in_place_ran, "stopped copy must not fall back in place");
+        assert_eq!(fs::read(&dst).unwrap(), b"old destination");
+
+        // Stop lands only as the rename commits: completed copy.
+        let stop_flag = AtomicBool::new(false);
+        let aborted = AtomicBool::new(false);
+        write_file_atomic_core(
+            &dst,
+            0o666,
+            None,
+            Some(3),
+            &mut create_tmp_exclusive,
+            &mut |file| file.write_all(b"new"),
+            &mut |_| panic!("in-place fallback must not run"),
+            &mut |tmp, effective| {
+                let result = fs::rename(tmp, effective);
+                stop_flag.store(true, Ordering::SeqCst);
+                result
+            },
+            Some((&|| stop_flag.load(Ordering::SeqCst), &aborted)),
+        )
+        .unwrap();
+        assert!(!aborted.load(Ordering::SeqCst));
+        assert_eq!(fs::read(&dst).unwrap(), b"new");
+
+        let litter: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(litter.is_empty(), "tmp litter: {litter:?}");
     }
 
     /// An existing FIFO at the destination must be refused, not

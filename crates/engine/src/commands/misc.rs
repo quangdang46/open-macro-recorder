@@ -217,7 +217,14 @@ pub struct DeleteFileCommand {
 }
 
 impl MacroCommand for DeleteFileCommand {
-    fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // A stop landing just before DELETE FILE must not delete
+        // after the abort (same boundary gate as COPY FILE and
+        // SHUTDOWN); the unlink below is re-checked as the commit
+        // point, and a stop after it is simply a completed delete.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         let mut resolved = crate::macro_path::resolve_existing(&self.filename);
         // A dangling symlink `exists()` in neither spelling, so the
         // Windows-separator translation above cannot pick the real
@@ -247,6 +254,11 @@ impl MacroCommand for DeleteFileCommand {
         // command had succeeded.
         match std::fs::symlink_metadata(path) {
             Ok(md) => {
+                // Stop landed during the stat: no delete, and no
+                // read-only error for a delete that never ran.
+                if ctx.playback.is_stopped() {
+                    return None;
+                }
                 // A read-only regular file must error, not vanish:
                 // `File.Delete` throws on one (see the struct doc),
                 // and COPY FILE's writer likewise refuses a read-only
@@ -259,7 +271,7 @@ impl MacroCommand for DeleteFileCommand {
                 if md.is_file() && md.permissions().readonly() {
                     panic!("{} is read-only", path.display());
                 }
-                if !md.is_dir() {
+                if !md.is_dir() && !ctx.playback.is_stopped() {
                     if let Err(e) = std::fs::remove_file(path) {
                         // A directory symlink on Windows needs the
                         // directory removal call; Unix unlinks it above.
@@ -1889,6 +1901,31 @@ mod tests {
         };
         run(&mut cp, &host, &mut pb);
         assert_eq!(std::fs::read(&dst).unwrap(), b"old content");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_file_does_not_delete_after_stop() {
+        // Same boundary race as COPY FILE/SHUTDOWN: a stop landing
+        // just before DELETE FILE must leave the file in place
+        // instead of deleting it after the abort — and must not
+        // surface the read-only error for a delete that never ran.
+        let dir = std::env::temp_dir().join(format!("misc-delete-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"keep me").unwrap();
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        pb.stopped.store(true, Ordering::SeqCst);
+        run(
+            &mut DeleteFileCommand {
+                filename: victim.to_string_lossy().into_owned(),
+            },
+            &host,
+            &mut pb,
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
