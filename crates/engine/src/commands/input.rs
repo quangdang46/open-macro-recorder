@@ -1486,7 +1486,18 @@ impl MacroCommand for ClearClipboardCommand {
         if ctx.playback.is_stopped() {
             return None;
         }
-        empty_clipboard(ctx.host);
+        if !empty_clipboard(ctx.host) && !ctx.playback.is_stopped() {
+            // The clear never landed: the clipboard keeps its old
+            // contents. Silent, the next PASTE pastes stale text
+            // with no clue why — surface it once, like SET
+            // CLIPBOARD does.
+            ctx.host.queue_backend_warning(
+                "clear-clipboard-write-failed",
+                "CLEAR CLIPBOARD could not clear the clipboard, so its \
+                 previous contents are still in place"
+                    .to_string(),
+            );
+        }
         None
     }
 
@@ -1504,7 +1515,7 @@ impl MacroCommand for ClearClipboardCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{PlatformHost, PlaybackHost};
+    use crate::host::{PlatformHost, PlaybackHost, WarningClaim, WarningGate};
     use crate::primitives::{vk_by_key_name, Rect};
     use crate::settings::Settings;
     use std::collections::HashMap;
@@ -1527,8 +1538,13 @@ mod tests {
         /// already physically down / the release unconfirmed.
         panic_on_mouse_down: AtomicBool,
         panic_on_mouse_up: AtomicBool,
-        /// `(key, message)` pairs from `queue_backend_warning`.
+        /// `(key, message)` pairs from `queue_backend_warning`,
+        /// after the same dedup gate the real backends apply.
         warnings: Mutex<Vec<(String, String)>>,
+        warning_gate: Mutex<WarningGate>,
+        /// When set, `clipboard_try_clear` fails and leaves the
+        /// clipboard contents in place.
+        clipboard_clear_fails: AtomicBool,
         /// `clipboard_wait_for_free` result — `false` models a
         /// clipboard that stays contended past the gate, so the
         /// SET CLIPBOARD write is never issued.
@@ -1599,6 +1615,14 @@ mod tests {
             self.events.lock().unwrap().push("clip:clear".to_string());
             *self.clipboard.lock().unwrap() = None;
         }
+        fn clipboard_try_clear(&self) -> bool {
+            self.events.lock().unwrap().push("clip:clear".to_string());
+            if self.clipboard_clear_fails.load(Ordering::Relaxed) {
+                return false;
+            }
+            *self.clipboard.lock().unwrap() = None;
+            true
+        }
         fn clipboard_wait_for_free(&self) -> bool {
             self.clipboard_gate_free.load(Ordering::Relaxed)
         }
@@ -1606,7 +1630,16 @@ mod tests {
             self.fg_rect
         }
         fn queue_backend_warning(&self, key: &str, msg: String) {
-            self.warnings.lock().unwrap().push((key.to_string(), msg));
+            // Mirror the real backends: dedup by kind+subject, so
+            // a repeated failure warns once.
+            let claim = self
+                .warning_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .claim(key, &msg);
+            if claim == WarningClaim::Show {
+                self.warnings.lock().unwrap().push((key.to_string(), msg));
+            }
         }
     }
 
@@ -1676,6 +1709,8 @@ mod tests {
             panic_on_mouse_down: AtomicBool::new(false),
             panic_on_mouse_up: AtomicBool::new(false),
             warnings: Mutex::new(Vec::new()),
+            warning_gate: Mutex::new(WarningGate::default()),
+            clipboard_clear_fails: AtomicBool::new(false),
             clipboard_gate_free: AtomicBool::new(true),
         }
     }
@@ -2914,6 +2949,29 @@ mod tests {
         run(&mut c, 0, &commands, &host, &mut playback, &settings);
         assert_eq!(*host.clipboard.lock().unwrap(), None);
         assert_eq!(*host.events.lock().unwrap(), vec!["clip:clear"]);
+        // Success queues no warning.
+        assert!(host.warnings.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn clear_clipboard_failure_warns_once_and_keeps_contents() {
+        let commands = Vec::new();
+        let settings = Settings::default();
+        let host = mock_host();
+        *host.clipboard.lock().unwrap() = Some("keep".to_string());
+        host.clipboard_clear_fails.store(true, Ordering::Relaxed);
+        let mut playback = mock_playback();
+        // Twice: the failure surfaces once, not per command, and
+        // the old contents stay (the next PASTE would paste them).
+        for _ in 0..2 {
+            let mut c = ClearClipboardCommand;
+            run(&mut c, 0, &commands, &host, &mut playback, &settings);
+        }
+        assert_eq!(host.clipboard.lock().unwrap().as_deref(), Some("keep"));
+        let warnings = host.warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "clear-clipboard-write-failed");
+        assert!(!warnings[0].1.contains("keep"));
     }
 
     // ---------- date formatting ----------

@@ -524,6 +524,11 @@ impl PlatformHost for WindowsHost {
     fn clipboard_clear(&self) {
         clipboard::clipboard_clear();
     }
+    /// `false` when the clipboard would not open or the empty
+    /// failed — CLEAR CLIPBOARD warns instead of failing silently.
+    fn clipboard_try_clear(&self) -> bool {
+        clipboard::clipboard_try_clear()
+    }
     fn clipboard_snapshot_formats(&self) -> Option<Box<dyn std::any::Any + Send>> {
         Some(Box::new(clipboard::clipboard_snapshot_formats()))
     }

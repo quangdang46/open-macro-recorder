@@ -186,6 +186,23 @@ pub trait PlatformHost: Send + Sync {
         self.clipboard_set_text(text);
         true
     }
+    /// ONE clear attempt, the [`clipboard_try_set_text`](Self::clipboard_try_set_text)
+    /// counterpart for CLEAR CLIPBOARD. Returns `false` ONLY when the
+    /// backend knows the clear could not be issued (the clipboard would
+    /// not open, the empty/write call failed) so the previous contents
+    /// are still in place; the command caller then queues a one-time
+    /// warning instead of leaving the failure silent.
+    ///
+    /// The default delegates to [`clipboard_clear`](Self::clipboard_clear)
+    /// and reports success — backends without a fallible clear, test
+    /// doubles, and the headless host (whose clear is an intentional
+    /// no-op: there is no clipboard to clear) keep fire-and-forget
+    /// behavior and never warn. Real backends override to surface the
+    /// open/write failure.
+    fn clipboard_try_clear(&self) -> bool {
+        self.clipboard_clear();
+        true
+    }
     /// Snapshot/restore of ALL clipboard formats (opaque payload). `None`
     /// means unsupported; ClipboardHelper falls back to text-only.
     fn clipboard_snapshot_formats(&self) -> Option<Box<dyn Any + Send>> {
