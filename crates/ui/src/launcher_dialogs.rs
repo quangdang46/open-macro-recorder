@@ -59,7 +59,7 @@ use openrecorder_engine::settings::Settings;
 use openrecorder_engine::settings_store::{self, config_dir};
 
 use crate::dialogs_edit1::path_field_text;
-use crate::launcher::{sanitize_hotkey_vk, HotkeyEntry, LauncherStore};
+use crate::launcher::{probe_paths_bounded, sanitize_hotkey_vk, HotkeyEntry, LauncherStore};
 use crate::launcher_runtime::LauncherRuntime;
 use crate::{LauncherEditHotkeyForm, LauncherSettingsForm};
 
@@ -199,6 +199,12 @@ pub fn macro_path_valid(path: &str) -> bool {
 /// blank (empty or whitespace-only spelling) or not an existing
 /// file. The whitespace check goes through the lossy spelling —
 /// a name made only of non-UTF-8 bytes is not blank.
+///
+/// Deliberately NOT bounded like the startup probes: this runs
+/// once per explicit OK click on the single path the user just
+/// typed/picked, and its whole job is the existence answer — a
+/// timeout-as-invalid verdict would reject a macro on a merely
+/// slow share with the "valid path" message.
 fn macro_path_valid_path(path: &Path) -> bool {
     !path.to_string_lossy().trim().is_empty() && path.is_file()
 }
@@ -1367,6 +1373,38 @@ fn autostart_heal_needed(
         })
 }
 
+/// [`autostart_heal_needed`] with the existence answer coming from
+/// a bounded probe (`None` = unknown: the registered target sits
+/// on a share too slow to answer within the startup budget).
+/// Unknown must never heal — treating a timed-out probe as
+/// "missing" would repoint a live-but-slow registration at this
+/// exe, the exact steal the narrow heal exists to avoid; the next
+/// launch retries. The probe is not even called when the pure
+/// decision cannot heal regardless of existence (disabled, no /
+/// relative target, or the target IS the running exe — probing
+/// that last one synchronously could hang startup on the very
+/// share this process was launched from).
+fn autostart_heal_needed_probed(
+    enabled: bool,
+    registered_target: Option<&Path>,
+    current_exe: &Path,
+    probe_exists: impl FnOnce(&Path) -> Option<bool>,
+) -> bool {
+    let Some(target) = registered_target else {
+        return false;
+    };
+    if !enabled || !target.is_absolute() || target == current_exe {
+        return false;
+    }
+    // Only a definite "gone" heals; unknown counts as exists.
+    autostart_heal_needed(
+        enabled,
+        Some(target),
+        current_exe,
+        probe_exists(target) != Some(false),
+    )
+}
+
 /// Executable a Windows Run value launches: the quoted path (args
 /// after the closing quote are not part of it), or for a legacy
 /// unquoted value everything up to and including `.exe` when args
@@ -1540,8 +1578,14 @@ pub fn heal_stale_auto_start_registration() {
         return;
     };
     let target = registered_autostart_target(&current_exe);
-    let target_exists = target.as_deref().is_some_and(|t| t.exists());
-    if autostart_heal_needed(true, target.as_deref(), &current_exe, target_exists) {
+    // The registered target is store-controlled text and this runs
+    // synchronously at startup, before the window: probe it
+    // bounded, so a target on a dead share cannot hang the launch
+    // (and an unknown answer leaves the entry untouched).
+    let heal = autostart_heal_needed_probed(true, target.as_deref(), &current_exe, |t| {
+        probe_paths_bounded(&[t.to_path_buf()], |p| p.exists())[0]
+    });
+    if heal {
         if let Err(e) = apply_auto_start_platform(true) {
             openrecorder_engine::err_line!(
                 "openrecorder-launcher: cannot heal stale autostart entry: {e}"
@@ -2726,6 +2770,50 @@ mod tests {
             current,
             false
         ));
+    }
+
+    /// The startup existence probe is bounded: an unknown answer
+    /// (target on a share too slow to answer) must never heal —
+    /// timeout is not "missing", or a live-but-slow registration
+    /// would be stolen. Only a definite `Some(false)` heals, and
+    /// the probe is not called at all when the decision cannot
+    /// heal regardless (disabled, no/relative target, or the
+    /// target is the running exe itself).
+    #[test]
+    fn autostart_heal_unknown_probe_never_heals_and_skips_pointless_probes() {
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        let stale = Path::new("/opt/old/openrecorder-launcher");
+        assert!(autostart_heal_needed_probed(
+            true,
+            Some(stale),
+            current,
+            |_| Some(false)
+        ));
+        assert!(!autostart_heal_needed_probed(
+            true,
+            Some(stale),
+            current,
+            |_| Some(true)
+        ));
+        assert!(!autostart_heal_needed_probed(
+            true,
+            Some(stale),
+            current,
+            |_| None
+        ));
+        for (enabled, target) in [
+            (false, Some(stale)),
+            (true, None),
+            (true, Some(current)),
+            (true, Some(Path::new("openrecorder-launcher"))),
+        ] {
+            assert!(!autostart_heal_needed_probed(
+                enabled,
+                target,
+                current,
+                |_| panic!("probe must not run when heal is impossible")
+            ));
+        }
     }
 
     /// Stale-entry self-heal: only an enabled entry whose absolute
