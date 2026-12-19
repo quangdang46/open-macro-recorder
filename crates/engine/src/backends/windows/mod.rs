@@ -611,13 +611,31 @@ impl PlatformHost for WindowsHost {
         window::foreground_window_title()
     }
     fn window_exists(&self, title: &str, treat_as_regex: bool) -> bool {
-        window::window_exists(title, treat_as_regex)
+        // Edit-dialog Test surface: step-limit abort keeps the
+        // deduplicated stderr line, no dialog stacked on the
+        // edit dialog.
+        window::window_exists(title, treat_as_regex, None)
+    }
+    fn window_exists_for_playback(&self, title: &str, treat_as_regex: bool) -> bool {
+        window::window_exists(
+            title,
+            treat_as_regex,
+            Some(&|key, msg| self.queue_backend_warning(key, msg)),
+        )
     }
     fn close_window_by_title(&self, title: &str, treat_as_regex: bool) {
-        self.warn_window_op_failure(window::close_window_by_title(title, treat_as_regex));
+        self.warn_window_op_failure(window::close_window_by_title(
+            title,
+            treat_as_regex,
+            Some(&|key, msg| self.queue_backend_warning(key, msg)),
+        ));
     }
     fn switch_to_window_by_title(&self, title: &str, treat_as_regex: bool) {
-        self.warn_window_op_failure(window::switch_to_window_by_title(title, treat_as_regex));
+        self.warn_window_op_failure(window::switch_to_window_by_title(
+            title,
+            treat_as_regex,
+            Some(&|key, msg| self.queue_backend_warning(key, msg)),
+        ));
     }
     fn set_window_rect_by_title(
         &self,
@@ -631,6 +649,7 @@ impl PlatformHost for WindowsHost {
             treat_as_regex,
             state,
             rect,
+            Some(&|key, msg| self.queue_backend_warning(key, msg)),
         ));
     }
     /// `WinApi.GetHWndByCaption` + `GetWindowState` + `GetWndPosition`.
@@ -645,11 +664,8 @@ impl PlatformHost for WindowsHost {
         // Playback (WAIT FOR PROCESS polls this): queue the
         // warn-once GUI warning for an unevaluatable pattern
         // instead of the stderr-only log.
-        process::process_exists_warned(name, treat_as_regex, &|pattern, what| {
-            self.queue_backend_warning(
-                &crate::backends::process_match::unsupported_process_pattern_key(pattern),
-                crate::backends::process_match::unsupported_process_pattern_warning(pattern, what),
-            );
+        process::process_exists_warned(name, treat_as_regex, &|key, msg| {
+            self.queue_backend_warning(key, msg)
         })
     }
     /// `btnTest_Click` variant — `None` on the specified throw paths.
@@ -662,11 +678,8 @@ impl PlatformHost for WindowsHost {
         name: &str,
         treat_as_regex: bool,
     ) -> Option<bool> {
-        process::process_exists_checked_warned(name, treat_as_regex, &|pattern, what| {
-            self.queue_backend_warning(
-                &crate::backends::process_match::unsupported_process_pattern_key(pattern),
-                crate::backends::process_match::unsupported_process_pattern_warning(pattern, what),
-            );
+        process::process_exists_checked_warned(name, treat_as_regex, &|key, msg| {
+            self.queue_backend_warning(key, msg)
         })
     }
     /// `Process.GetProcesses().Select(p => p.ProcessName)` — EditWaitProcessForm.

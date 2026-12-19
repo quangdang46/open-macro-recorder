@@ -1482,20 +1482,87 @@ fn scan_class_for_subtraction(chars: &[char], open: usize) -> ClassScan {
     ClassScan::End(chars.len())
 }
 
+/// Where a regex-evaluation warning goes: a caller-supplied sink
+/// that queues it for the GUI (playback — `queue_backend_warning`
+/// on the host), receiving the dedup key and message. `None` keeps
+/// the headless / edit-dialog-Test surface: one deduplicated
+/// stderr line per pattern. The sink owns deduplication, like
+/// `queue_backend_warning`.
+pub type RegexWarningSink<'a> = Option<&'a dyn Fn(&str, String)>;
+
+/// Warn that a pattern could not be evaluated within the match
+/// step budget and was treated as no match. Both backtracking
+/// engines (fancy-regex, the balancing evaluator) give up this
+/// way on catastrophic patterns — .NET has no budget, so this is
+/// a bounded divergence, but it must not be silent: the pattern
+/// looks exactly like "window/process not there" forever, and
+/// the old per-call stderr line repeated for every candidate
+/// title/name and every WAIT poll while never reaching the GUI.
+/// Key and message name the pattern only, never the command, so
+/// the same pattern via IF/WAIT/CLOSE/SWITCH/MOVE WINDOW or
+/// IF/WAIT FOR PROCESS warns once in total (the gate identity is
+/// key + message; routing is per-pattern, so `detail` is stable
+/// for a given pattern).
+pub fn warn_regex_match_aborted(warn: RegexWarningSink<'_>, pattern: &str, detail: &str) {
+    let key = format!("regex-match-aborted:{pattern}");
+    let msg = format!(
+        "Regex pattern {pattern:?} could not be evaluated within the match \
+         step limit ({detail}); treating as no match (internal notes AC20)"
+    );
+    match warn {
+        Some(sink) => sink(&key, msg),
+        None => {
+            // Headless / dialog-Test: stderr once per pattern,
+            // capped like the other pattern logs so endless
+            // distinct patterns cannot grow the set without bound
+            // (past the cap, log every time as before).
+            static LOGGED: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashSet<String>>,
+            > = std::sync::OnceLock::new();
+            let logged = LOGGED.get_or_init(|| std::sync::Mutex::new(Default::default()));
+            let owed = {
+                let mut logged = logged.lock().unwrap_or_else(|e| e.into_inner());
+                if logged.contains(&key) {
+                    false
+                } else {
+                    if logged.len() < 128 {
+                        logged.insert(key);
+                    }
+                    true
+                }
+            };
+            if owed {
+                crate::err_line!("openrecorder: {msg}");
+            }
+        }
+    }
+}
+
 /// Evaluate a `fancy-regex` pattern: `Ok` is the real .NET answer. `Err`
 /// is the backtracking engine giving up (default 1,000,000-step limit —
-/// .NET has none, so this is a bounded divergence): log it and report
-/// no-match rather than hang or panic.
-pub fn fancy_is_match(re: &fancy_regex::Regex, text: &str) -> bool {
+/// .NET has none, so this is a bounded divergence): warn once per
+/// pattern (GUI queue on playback, deduplicated stderr otherwise)
+/// and report no-match rather than hang or panic. `pattern` is the
+/// user's original spelling, for the warning.
+pub fn fancy_is_match_warned(
+    re: &fancy_regex::Regex,
+    text: &str,
+    pattern: &str,
+    warn: RegexWarningSink<'_>,
+) -> bool {
     match re.is_match(text) {
         Ok(matched) => matched,
-        Err(e) => {
-            crate::err_line!(
-                "openrecorder: fancy-regex match failed ({e}); treating as no match (internal notes AC20)"
-            );
+        Err(_e) => {
+            warn_regex_match_aborted(warn, pattern, "backtracking step limit");
             false
         }
     }
+}
+
+/// [`fancy_is_match_warned`] with the stderr-dedup surface; the
+/// warning names the translated pattern the engine holds.
+pub fn fancy_is_match(re: &fancy_regex::Regex, text: &str) -> bool {
+    fancy_is_match_warned(re, text, re.as_str(), None)
 }
 
 /// Compile a user-supplied .NET pattern the way the IF commands do:
@@ -2534,6 +2601,46 @@ mod tests {
         assert!(!fancy_matches(r"^(a+)+\1$", &text));
         // The same shape on a matching text still matches.
         assert!(balancing_matches(r"(?n)^(a+)+$", &"a".repeat(24)));
+    }
+
+    #[test]
+    fn step_limit_abort_warns_once_per_pattern_through_sink() {
+        // A catastrophic pattern treated as no-match used to log
+        // to stderr on EVERY evaluation — per candidate title /
+        // process name and per WAIT poll — and never reach the
+        // GUI. Playback now routes it through the warning sink
+        // with a per-pattern key and a command-free message, so
+        // the host gate (identity = key + message) dialogs once
+        // however often it recurs; a matching evaluation warns
+        // nothing.
+        let text = format!("{}b", "a".repeat(24));
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let sink = |key: &str, msg: String| {
+            warnings.borrow_mut().push((key.to_string(), msg));
+        };
+        let fancy_pat = r"^(a+)+\1$";
+        let UserRegex::Fancy(re) = compile_user_regex(fancy_pat, true) else {
+            panic!("{fancy_pat:?} unexpectedly not fancy");
+        };
+        for _ in 0..2 {
+            assert!(!fancy_is_match_warned(&re, &text, fancy_pat, Some(&sink)));
+        }
+        let balancing_pat = r"(?n)^(a+)+$";
+        let UserRegex::Balancing(re) = compile_user_regex(balancing_pat, true) else {
+            panic!("{balancing_pat:?} unexpectedly not balancing");
+        };
+        for _ in 0..2 {
+            assert!(!re.is_match_warned(&text, Some(&sink)));
+        }
+        // Matching text: real answer, no warning.
+        assert!(re.is_match_warned(&"a".repeat(24), Some(&sink)));
+        let seen = warnings.borrow();
+        assert_eq!(seen.len(), 4, "warnings: {seen:?}");
+        assert_eq!(seen[0].0, format!("regex-match-aborted:{fancy_pat}"));
+        assert_eq!(seen[0], seen[1], "identical key+message dedupes");
+        assert_eq!(seen[2].0, format!("regex-match-aborted:{balancing_pat}"));
+        assert_eq!(seen[2], seen[3], "identical key+message dedupes");
+        assert!(seen.iter().all(|(_, m)| m.contains("treating as no match")));
     }
 
     #[test]

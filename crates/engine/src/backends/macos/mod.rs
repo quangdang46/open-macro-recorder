@@ -49,7 +49,7 @@ use core_graphics::window::{
 use xcap::Monitor;
 
 use crate::backends::pixel_rgb_from_located_capture;
-use crate::command::{fold_case_simple, like, window_exists_in_titles};
+use crate::command::{fold_case_simple, like, window_exists_in_titles_warned};
 use crate::host::{
     InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24, WarningClaim,
     WarningGate,
@@ -1075,13 +1075,35 @@ impl PlatformHost for MacosHost {
         // matched here while matching on Windows/Linux, and
         // non-layer-0 windows (palettes, menus) counted as existing.
         let titles = window_list::window_titles();
-        window_exists_in_titles(titles.iter().map(String::as_str), title, treat_as_regex)
+        // Edit-dialog Test surface: step-limit abort keeps the
+        // deduplicated stderr line, no dialog stacked on the
+        // edit dialog.
+        window_exists_in_titles_warned(
+            titles.iter().map(String::as_str),
+            title,
+            treat_as_regex,
+            None,
+        )
+    }
+
+    fn window_exists_for_playback(&self, title: &str, treat_as_regex: bool) -> bool {
+        let titles = window_list::window_titles();
+        window_exists_in_titles_warned(
+            titles.iter().map(String::as_str),
+            title,
+            treat_as_regex,
+            Some(&|key, msg| self.queue_backend_warning(key, msg)),
+        )
     }
 
     fn close_window_by_title(&self, title: &str, treat_as_regex: bool) {
         self.warn_invalid_window_pattern(title, treat_as_regex);
         // Port of MacOSBackend.CloseWindow: activate owner, Cmd+W.
-        let Some(w) = find_window(title, treat_as_regex) else {
+        let Some(w) = find_window(
+            title,
+            treat_as_regex,
+            Some(&|key, msg| self.queue_backend_warning(key, msg)),
+        ) else {
             return;
         };
         if w.owner.is_empty() {
@@ -1113,7 +1135,11 @@ impl PlatformHost for MacosHost {
     fn switch_to_window_by_title(&self, title: &str, treat_as_regex: bool) {
         self.warn_invalid_window_pattern(title, treat_as_regex);
         // Port of MacOSBackend.SwitchToWindow.
-        if let Some(w) = find_window(title, treat_as_regex) {
+        if let Some(w) = find_window(
+            title,
+            treat_as_regex,
+            Some(&|key, msg| self.queue_backend_warning(key, msg)),
+        ) {
             if !w.owner.is_empty() {
                 // Win32 `SwitchToWindow` runs `SW_RESTORE` when the
                 // target `IsIconic` — a Dock-minimized window must be
@@ -1149,7 +1175,11 @@ impl PlatformHost for MacosHost {
         rect: Option<Rect>,
     ) {
         self.warn_invalid_window_pattern(title, treat_as_regex);
-        let Some(w) = find_window(title, treat_as_regex) else {
+        let Some(w) = find_window(
+            title,
+            treat_as_regex,
+            Some(&|key, msg| self.queue_backend_warning(key, msg)),
+        ) else {
             return;
         };
         if w.owner.is_empty() || w.name.is_empty() {
@@ -1193,11 +1223,8 @@ impl PlatformHost for MacosHost {
         // Playback (WAIT FOR PROCESS polls this): queue the
         // warn-once GUI warning for an unevaluatable pattern
         // instead of the stderr-only log.
-        process::process_exists_warned(name, treat_as_regex, &|pattern, what| {
-            self.queue_backend_warning(
-                &crate::backends::process_match::unsupported_process_pattern_key(pattern),
-                crate::backends::process_match::unsupported_process_pattern_warning(pattern, what),
-            );
+        process::process_exists_warned(name, treat_as_regex, &|key, msg| {
+            self.queue_backend_warning(key, msg)
         })
     }
 
@@ -1212,11 +1239,8 @@ impl PlatformHost for MacosHost {
         name: &str,
         treat_as_regex: bool,
     ) -> Option<bool> {
-        process::process_exists_checked_warned(name, treat_as_regex, &|pattern, what| {
-            self.queue_backend_warning(
-                &crate::backends::process_match::unsupported_process_pattern_key(pattern),
-                crate::backends::process_match::unsupported_process_pattern_warning(pattern, what),
-            );
+        process::process_exists_checked_warned(name, treat_as_regex, &|key, msg| {
+            self.queue_backend_warning(key, msg)
         })
     }
 
@@ -1676,6 +1700,19 @@ impl PlatformHost for MacosHost {
 /// `catch {}`), otherwise `Equals(OrdinalIgnoreCase) || Like` — no
 /// `Trim()` on either side (unlike the Windows `WindowExists` path).
 fn window_title_matches(title: &str, candidate: &str, treat_as_regex: bool) -> bool {
+    window_title_matches_warned(title, candidate, treat_as_regex, None)
+}
+
+/// [`window_title_matches`] with the step-limit warning routed to
+/// `warn` (GUI queue on playback — the scan recompiles and
+/// re-evaluates per window, so a catastrophic pattern used to log
+/// per window per execution).
+fn window_title_matches_warned(
+    title: &str,
+    candidate: &str,
+    treat_as_regex: bool,
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+) -> bool {
     if treat_as_regex {
         // .NET-only syntax (AC20) is valid C# but unevaluatable here:
         // no match (the specified `catch {}` equivalent), never a panic. Named
@@ -1684,9 +1721,9 @@ fn window_title_matches(title: &str, candidate: &str, treat_as_regex: bool) -> b
         return match crate::dotnet_regex::compile_user_regex(title, true) {
             crate::dotnet_regex::UserRegex::Ready(re) => re.is_match(candidate),
             crate::dotnet_regex::UserRegex::Fancy(re) => {
-                crate::dotnet_regex::fancy_is_match(&re, candidate)
+                crate::dotnet_regex::fancy_is_match_warned(&re, candidate, title, warn)
             }
-            crate::dotnet_regex::UserRegex::Balancing(re) => re.is_match(candidate),
+            crate::dotnet_regex::UserRegex::Balancing(re) => re.is_match_warned(candidate, warn),
             _ => false,
         };
     }
@@ -1699,10 +1736,14 @@ fn window_title_matches(title: &str, candidate: &str, treat_as_regex: bool) -> b
 /// Uses [`window_list::all_windows`] so minimized (Dock-icon) windows
 /// match too — the Windows `EnumDesktopWindows` + `IsWindowVisible`
 /// enumeration sees iconic windows (W4-M3).
-fn find_window(title: &str, treat_as_regex: bool) -> Option<window_list::WindowEntry> {
-    window_list::all_windows()
-        .into_iter()
-        .find(|w| !w.name.is_empty() && window_title_matches(title, &w.name, treat_as_regex))
+fn find_window(
+    title: &str,
+    treat_as_regex: bool,
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+) -> Option<window_list::WindowEntry> {
+    window_list::all_windows().into_iter().find(|w| {
+        !w.name.is_empty() && window_title_matches_warned(title, &w.name, treat_as_regex, warn)
+    })
 }
 
 /// `WinApi.GetHWndByCaption` (the button's hardcoded non-regex arm:

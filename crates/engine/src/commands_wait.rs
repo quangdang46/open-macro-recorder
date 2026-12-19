@@ -720,7 +720,7 @@ impl MacroCommand for WaitForWindowCommand {
             &*ctx.playback,
             self.pause_in_milliseconds,
             self.exists,
-            move |h| h.window_exists(&caption, regex),
+            move |h| h.window_exists_for_playback(&caption, regex),
         );
         None
     }

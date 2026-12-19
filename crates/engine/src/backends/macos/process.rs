@@ -236,7 +236,7 @@ pub fn process_exists(process_name: &str, treat_as_regex: bool) -> bool {
 pub fn process_exists_warned(
     process_name: &str,
     treat_as_regex: bool,
-    warn: &dyn Fn(&str, &str),
+    warn: &dyn Fn(&str, String),
 ) -> bool {
     process_name_matches_warned(&process_names(), process_name, treat_as_regex, Some(warn))
 }
@@ -260,7 +260,7 @@ pub fn process_exists_checked(process_name: &str, treat_as_regex: bool) -> Optio
 pub fn process_exists_checked_warned(
     process_name: &str,
     treat_as_regex: bool,
-    warn: &dyn Fn(&str, &str),
+    warn: &dyn Fn(&str, String),
 ) -> Option<bool> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         process_name_matches_checked_warned(

@@ -1533,7 +1533,12 @@ impl X11Capture {
 
     /// `GetHWndByCaption` analogue: last match in enumeration
     /// order wins (topmost here — see the module note above).
-    fn find_window(&self, title: &str, treat_as_regex: bool) -> Option<u32> {
+    fn find_window(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    ) -> Option<u32> {
         let matcher = super::windows_pure::build_matcher(title, treat_as_regex);
         let windows = self.list_windows();
         if matcher.invalid_regex && !windows.is_empty() {
@@ -1551,7 +1556,7 @@ impl X11Capture {
         windows
             .into_iter()
             .rev()
-            .find(|(_, t)| matcher.is_match(t))
+            .find(|(_, t)| matcher.is_match_warned(t, warn))
             .map(|(w, _)| w)
     }
 
@@ -4869,6 +4874,48 @@ impl Drop for LinuxInputWatch {
     }
 }
 
+impl LinuxHost {
+    fn window_exists_warned(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    ) -> bool {
+        // Windows `WindowExists` semantics exactly: match against
+        // the titles list, invalid regex = false (never a panic
+        // on this path, unlike close/switch/move).
+        let Some(titles) = self.with_x11(|x| {
+            x.list_windows()
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect::<Vec<_>>()
+        }) else {
+            // No X11 enumeration at all (Wayland-native/headless):
+            // distinguish from "no windows open" — IF WINDOW EXISTS
+            // is always false here and WAIT FOR WINDOW (appear) with
+            // timeout 0 hangs until stop while the strip just says
+            // "Playing...". Queue a GUI warning once per kind; the
+            // wait polls this every 500 ms, dedup keeps it to one.
+            self.warn_backend(
+                "window-lookup-unavailable",
+                "window title lookup is unavailable in this session \
+                 (Wayland-native/headless) — IF WINDOW EXISTS always \
+                 reports false and WAIT FOR WINDOW (appear) can only \
+                 end via its timeout or playback stop; enable \
+                 XWayland or use an X11 session"
+                    .to_string(),
+            );
+            return false;
+        };
+        crate::command::window_exists_in_titles_warned(
+            titles.iter().map(String::as_str),
+            title,
+            treat_as_regex,
+            warn,
+        )
+    }
+}
+
 impl PlatformHost for LinuxHost {
     fn queue_backend_warning(&self, key: &str, msg: String) {
         self.warn_backend(key, msg);
@@ -5554,42 +5601,26 @@ impl PlatformHost for LinuxHost {
         .flatten()
     }
     fn window_exists(&self, title: &str, treat_as_regex: bool) -> bool {
-        // Windows `WindowExists` semantics exactly: match against
-        // the titles list, invalid regex = false (never a panic
-        // on this path, unlike close/switch/move).
-        let Some(titles) = self.with_x11(|x| {
-            x.list_windows()
-                .into_iter()
-                .map(|(_, t)| t)
-                .collect::<Vec<_>>()
-        }) else {
-            // No X11 enumeration at all (Wayland-native/headless):
-            // distinguish from "no windows open" — IF WINDOW EXISTS
-            // is always false here and WAIT FOR WINDOW (appear) with
-            // timeout 0 hangs until stop while the strip just says
-            // "Playing...". Queue a GUI warning once per kind; the
-            // wait polls this every 500 ms, dedup keeps it to one.
-            self.warn_backend(
-                "window-lookup-unavailable",
-                "window title lookup is unavailable in this session \
-                 (Wayland-native/headless) — IF WINDOW EXISTS always \
-                 reports false and WAIT FOR WINDOW (appear) can only \
-                 end via its timeout or playback stop; enable \
-                 XWayland or use an X11 session"
-                    .to_string(),
-            );
-            return false;
-        };
-        crate::command::window_exists_in_titles(
-            titles.iter().map(String::as_str),
+        // Edit-dialog Test surface: step-limit abort keeps the
+        // deduplicated stderr line, no dialog stacked on the
+        // edit dialog.
+        self.window_exists_warned(title, treat_as_regex, None)
+    }
+    fn window_exists_for_playback(&self, title: &str, treat_as_regex: bool) -> bool {
+        self.window_exists_warned(
             title,
             treat_as_regex,
+            Some(&|key, msg| self.warn_backend(key, msg)),
         )
     }
     fn close_window_by_title(&self, title: &str, treat_as_regex: bool) {
         if self
             .with_x11(|x| {
-                if let Some(w) = x.find_window(title, treat_as_regex) {
+                if let Some(w) = x.find_window(
+                    title,
+                    treat_as_regex,
+                    Some(&|key, msg| self.warn_backend(key, msg)),
+                ) {
                     x.close_window(w);
                 }
             })
@@ -5601,7 +5632,11 @@ impl PlatformHost for LinuxHost {
     fn switch_to_window_by_title(&self, title: &str, treat_as_regex: bool) {
         if self
             .with_x11(|x| {
-                if let Some(w) = x.find_window(title, treat_as_regex) {
+                if let Some(w) = x.find_window(
+                    title,
+                    treat_as_regex,
+                    Some(&|key, msg| self.warn_backend(key, msg)),
+                ) {
                     x.switch_to_window(w);
                 }
             })
@@ -5623,11 +5658,19 @@ impl PlatformHost for LinuxHost {
         // stacking, so the rect leg re-finds its window.
         if self
             .with_x11(|x| {
-                if let Some(w) = x.find_window(title, treat_as_regex) {
+                if let Some(w) = x.find_window(
+                    title,
+                    treat_as_regex,
+                    Some(&|key, msg| self.warn_backend(key, msg)),
+                ) {
                     x.set_window_state(w, state);
                 }
                 if let Some(r) = rect {
-                    if let Some(w) = x.find_window(title, treat_as_regex) {
+                    if let Some(w) = x.find_window(
+                        title,
+                        treat_as_regex,
+                        Some(&|key, msg| self.warn_backend(key, msg)),
+                    ) {
                         x.move_resize(w, r);
                     }
                 }
@@ -5639,7 +5682,7 @@ impl PlatformHost for LinuxHost {
     }
     fn window_info_by_title(&self, caption: &str) -> Option<(i32, Rect)> {
         self.with_x11(|x| {
-            let w = x.find_window(caption, false)?;
+            let w = x.find_window(caption, false, None)?;
             Some((x.state_of(w), x.rect_of(w).unwrap_or(Rect::EMPTY)))
         })
         .flatten()
@@ -5654,14 +5697,7 @@ impl PlatformHost for LinuxHost {
             &self.inner.process_names(),
             name,
             treat_as_regex,
-            Some(&|pattern, what| {
-                self.warn_backend(
-                    &crate::backends::process_match::unsupported_process_pattern_key(pattern),
-                    crate::backends::process_match::unsupported_process_pattern_warning(
-                        pattern, what,
-                    ),
-                );
-            }),
+            Some(&|key, msg| self.warn_backend(key, msg)),
         )
     }
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
@@ -5677,14 +5713,7 @@ impl PlatformHost for LinuxHost {
             &self.inner.process_names(),
             name,
             treat_as_regex,
-            Some(&|pattern, what| {
-                self.warn_backend(
-                    &crate::backends::process_match::unsupported_process_pattern_key(pattern),
-                    crate::backends::process_match::unsupported_process_pattern_warning(
-                        pattern, what,
-                    ),
-                );
-            }),
+            Some(&|key, msg| self.warn_backend(key, msg)),
         )
     }
     fn process_names(&self) -> Vec<String> {

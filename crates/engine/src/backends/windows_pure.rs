@@ -525,6 +525,18 @@ impl TitleMatcher {
     /// equivalent (w9-low-triage text-commands F4: comment-only fix;
     /// earlier "OrdinalIgnoreCase" wording misdescribed the specified leg).
     pub fn is_match(&self, title: &str) -> bool {
+        self.is_match_warned(title, None)
+    }
+
+    /// [`Self::is_match`] with the step-limit warning routed to
+    /// `warn` (GUI queue on playback — CLOSE/SWITCH/MOVE enumerate
+    /// every titled window, so a catastrophic pattern used to log
+    /// per window per execution).
+    pub fn is_match_warned(
+        &self,
+        title: &str,
+        warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    ) -> bool {
         if self.unsupported_dotnet {
             return false;
         }
@@ -532,10 +544,10 @@ impl TitleMatcher {
             return re.is_match(title);
         }
         if let Some(re) = &self.fancy {
-            return crate::dotnet_regex::fancy_is_match(re, title);
+            return crate::dotnet_regex::fancy_is_match_warned(re, title, &self.pattern, warn);
         }
         if let Some(re) = &self.balancing {
-            return re.is_match(title);
+            return re.is_match_warned(title, warn);
         }
         // Case-insensitive full-match, then Ext.Like wildcard.
         fold_case_simple(title) == fold_case_simple(&self.pattern) || like(title, &self.pattern)
@@ -975,6 +987,34 @@ mod tests {
         assert!(m.is_match("(notes)"));
         assert!(!m.is_match("(notes"));
         assert!(!m.is_match("notes)"));
+    }
+
+    #[test]
+    fn title_matcher_step_limit_abort_warns_through_sink() {
+        // CLOSE/SWITCH/MOVE WINDOW enumerate every titled window
+        // through this matcher: a catastrophic pattern used to log
+        // to stderr per window per execution (twice for MOVE) and
+        // never reach the GUI. The warned variant queues the
+        // warn-once warning with a per-pattern key and identical
+        // message, so the host gate dedupes; no-match unchanged.
+        let title = format!("{}b", "a".repeat(24));
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let sink = |key: &str, msg: String| {
+            warnings.borrow_mut().push((key.to_string(), msg));
+        };
+        let fancy_pat = r"^(a+)+\1$";
+        let m = build_matcher(fancy_pat, true);
+        for _ in 0..2 {
+            assert!(!m.is_match_warned(&title, Some(&sink)));
+        }
+        let balancing_pat = r"(?n)^(a+)+$";
+        let m = build_matcher(balancing_pat, true);
+        assert!(!m.is_match_warned(&title, Some(&sink)));
+        let seen = warnings.borrow();
+        assert_eq!(seen.len(), 3, "warnings: {seen:?}");
+        assert_eq!(seen[0].0, format!("regex-match-aborted:{fancy_pat}"));
+        assert_eq!(seen[0], seen[1], "identical key+message dedupes");
+        assert_eq!(seen[2].0, format!("regex-match-aborted:{balancing_pat}"));
     }
 
     #[test]

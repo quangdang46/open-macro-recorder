@@ -13,7 +13,7 @@ use std::path::Path;
 
 use crate::command::{escape_text, like, CommandContext, CommandKind, MacroCommand};
 use crate::commands::flow::skip_to_else_or_endif;
-use crate::dotnet_regex::{compile_user_regex, fancy_is_match, UserRegex};
+use crate::dotnet_regex::{compile_user_regex, fancy_is_match_warned, UserRegex};
 use crate::primitives::{ClipboardCompareType, Rect};
 use crate::screen_match::{
     capture_with_cursor_park_located, capture_with_cursor_park_located_stoppable,
@@ -463,7 +463,7 @@ impl MacroCommand for IfWindowExistsCommand {
         }
         let ok = ctx
             .host
-            .window_exists(&self.window_name, self.treat_as_regex);
+            .window_exists_for_playback(&self.window_name, self.treat_as_regex);
         if_process(ok, ctx)
     }
     fn command_name(&self) -> &'static str {
@@ -540,7 +540,7 @@ impl IfWindowInFocusCommand {
             // panic for patterns invalid in .NET too.
             return match compile_user_regex(&self.window_name, true) {
                 UserRegex::Ready(re) => re.is_match(&title),
-                UserRegex::Fancy(re) => fancy_is_match(&re, &title),
+                UserRegex::Fancy(re) => fancy_is_match_warned(&re, &title, &self.window_name, None),
                 UserRegex::Balancing(re) => re.is_match(&title),
                 UserRegex::UnsupportedDotNet(_what) => {
                     // btnTest path: stderr-only, once per pattern.
@@ -575,7 +575,9 @@ impl IfWindowInFocusCommand {
         if self.treat_as_regex {
             return match compile_user_regex(&self.window_name, true) {
                 UserRegex::Ready(re) => Some(re.is_match(&title)),
-                UserRegex::Fancy(re) => Some(fancy_is_match(&re, &title)),
+                UserRegex::Fancy(re) => {
+                    Some(fancy_is_match_warned(&re, &title, &self.window_name, None))
+                }
                 UserRegex::Balancing(re) => Some(re.is_match(&title)),
                 UserRegex::UnsupportedDotNet(_what) => {
                     warn_unmatchable_window_regex(None, &self.window_name);
@@ -609,9 +611,21 @@ impl MacroCommand for IfWindowInFocusCommand {
                     match compile_user_regex(&self.window_name, true) {
                         UserRegex::Ready(re) => return if_process(re.is_match(&title), ctx),
                         UserRegex::Fancy(re) => {
-                            return if_process(fancy_is_match(&re, &title), ctx)
+                            // Step-limit abort warns once per
+                            // pattern through the GUI queue, like
+                            // the unsupported case below.
+                            let warn =
+                                |key: &str, msg: String| ctx.host.queue_backend_warning(key, msg);
+                            return if_process(
+                                fancy_is_match_warned(&re, &title, &self.window_name, Some(&warn)),
+                                ctx,
+                            );
                         }
-                        UserRegex::Balancing(re) => return if_process(re.is_match(&title), ctx),
+                        UserRegex::Balancing(re) => {
+                            let warn =
+                                |key: &str, msg: String| ctx.host.queue_backend_warning(key, msg);
+                            return if_process(re.is_match_warned(&title, Some(&warn)), ctx);
+                        }
                         UserRegex::UnsupportedDotNet(_what) => {
                             // Queue for the GUI, once per pattern —
                             // stderr per execution was invisible in
@@ -2405,7 +2419,8 @@ mod tests {
         assert!(
             warnings
                 .iter()
-                .all(|(_, m)| m.starts_with("Window title pattern \"") && m.contains("is not a valid")),
+                .all(|(_, m)| m.starts_with("Window title pattern \"")
+                    && m.contains("is not a valid")),
             "warnings: {warnings:?}"
         );
     }
@@ -2437,6 +2452,51 @@ mod tests {
         assert_eq!(warnings[0].0, format!("unmatchable-window-regex:{pat}"));
         assert!(warnings[0].1.contains(pat), "{warnings:?}");
         assert_eq!(warnings[1].0, "unmatchable-window-regex:([");
+    }
+
+    #[test]
+    fn if_window_in_focus_step_limit_abort_warns_once_via_gui_queue() {
+        // A catastrophic pattern exhausts the backtracking step
+        // budget and takes the FALSE branch. That used to log to
+        // stderr on every execution and never reach the GUI;
+        // playback now queues the warn-once warning (this
+        // MockHost dedupes by key + message like the real gate),
+        // while the edit-dialog Test path keeps stderr and queues
+        // nothing.
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let host = MockHost {
+            fg_title: Some(format!("{}b", "a".repeat(24))),
+            ..Default::default()
+        };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            confirm: false,
+        };
+        let settings = Settings::default();
+        let pat = r"^(a+)+\1$";
+        let mut c = IfWindowInFocusCommand {
+            window_name: pat.into(),
+            treat_as_regex: true,
+        };
+        assert_eq!(c.eval_condition_checked(&host), Some(false));
+        assert!(host.backend_warnings.lock().unwrap().is_empty());
+        for _ in 0..2 {
+            let parts = base_parts(
+                &commands,
+                &labels,
+                &mut repeaters,
+                &host,
+                &mut playback,
+                &settings,
+            );
+            assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+        }
+        let warnings = host.backend_warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert_eq!(warnings[0].0, format!("regex-match-aborted:{pat}"));
+        assert!(warnings[0].1.contains("treating as no match"));
     }
 
     #[test]
