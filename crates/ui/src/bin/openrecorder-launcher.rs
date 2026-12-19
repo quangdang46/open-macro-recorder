@@ -5354,4 +5354,102 @@ mod tests {
             "drop must reveal the first added row"
         );
     }
+
+    /// Same echo audit as the recorder list: `type_ahead` moves the
+    /// selection through the internal `selection_changed`, which
+    /// republishes the rows (`refresh_rows`) after `set_scroll_request`.
+    /// None of that publish may echo back through the window's
+    /// `selection-changed` / `focus-changed` callbacks — the shell
+    /// wrappers reset the type-ahead buffer there, so an echo would
+    /// kill the prefix and the second char would restart the search.
+    /// Pins the one-way publish: typing "f1" keeps narrowing onto
+    /// the F10/F11 rows instead of restarting at "1" (which matches
+    /// nothing and would leave the buffer at "1").
+    #[test]
+    fn type_ahead_survives_publish_without_selection_echo() {
+        openrecorder_ui::ui_test_harness::run_on_ui_thread(
+            type_ahead_survives_publish_without_selection_echo_body,
+        );
+    }
+
+    fn type_ahead_survives_publish_without_selection_echo_body() {
+        use openrecorder_engine::backends::MockHost;
+        use openrecorder_engine::settings::Settings;
+        use openrecorder_ui::launcher::LauncherStore;
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        // Hotkey column texts: "A", "F10", "F11".
+        let runtime = LauncherRuntime::with_hosts(
+            LauncherStore {
+                entries: vec![
+                    entry(0x41, "a.mcr"),
+                    entry(121, "f10.mcr"),
+                    entry(122, "f11.mcr"),
+                ],
+                start_minimized: true,
+            },
+            Arc::new(MockHost::new()),
+            Box::new(MockHost::new()),
+            Settings::default(),
+        );
+        let state = Rc::new(RefCell::new(LauncherState::new(runtime)));
+        let window = super::LauncherWindow::new().unwrap();
+        // Callbacks wired exactly as the shell wires them, plus a
+        // counter: any publish echo lands here and resets the buffer.
+        let echoes = Rc::new(std::cell::Cell::new(0));
+        {
+            let state = Rc::clone(&state);
+            let echoes = Rc::clone(&echoes);
+            let weak = window.as_weak();
+            window.on_selection_changed(move |row, ctrl, shift| {
+                echoes.set(echoes.get() + 1);
+                state.borrow_mut().reset_type_ahead();
+                if let Some(win) = weak.upgrade() {
+                    super::selection_changed(&state, &win, row, ctrl, shift);
+                }
+            });
+        }
+        {
+            let state = Rc::clone(&state);
+            let echoes = Rc::clone(&echoes);
+            window.on_focus_changed(move |row| {
+                echoes.set(echoes.get() + 1);
+                focus_changed(&state, row);
+            });
+        }
+        {
+            let state = Rc::clone(&state);
+            let weak = window.as_weak();
+            window.on_type_ahead(move |text| match weak.upgrade() {
+                Some(win) => super::type_ahead(&state, &win, &text),
+                None => false,
+            });
+        }
+        state.borrow_mut().refresh_rows(&window);
+        window.show().unwrap();
+        pump();
+        assert!(window.invoke_type_ahead("f".into()));
+        pump();
+        assert_eq!(echoes.get(), 0, "publish must not echo to callbacks");
+        assert_eq!(state.borrow().type_buf, "f");
+        let landed = state.borrow().anchor;
+        assert!(landed == Some(1) || landed == Some(2), "{landed:?}");
+        assert!(window.invoke_type_ahead("1".into()));
+        pump();
+        assert_eq!(echoes.get(), 0, "publish must not echo to callbacks");
+        assert_eq!(
+            state.borrow().type_buf,
+            "f1",
+            "second char must extend the prefix, not restart it"
+        );
+        assert_eq!(state.borrow().anchor, landed);
+        assert_eq!(state.borrow().selection.len(), 1);
+        window.hide().unwrap();
+    }
 }

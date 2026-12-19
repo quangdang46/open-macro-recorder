@@ -49,8 +49,13 @@ pub(crate) mod record_tap;
 pub mod strips;
 pub mod tray;
 pub mod ui_scale;
-#[cfg(test)]
-pub(crate) mod ui_test_harness;
+/// Shared UI-thread harness for component tests. `cfg(test)` covers
+/// the lib's own tests; the bin tests reach it through the
+/// `ui-test-harness` feature, enabled only by the self
+/// dev-dependency, so production builds never include it.
+#[cfg(any(test, feature = "ui-test-harness"))]
+#[doc(hidden)]
+pub mod ui_test_harness;
 
 #[cfg(test)]
 mod stdio_panic_guard {
