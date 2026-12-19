@@ -2413,6 +2413,26 @@ fn sort_reveal_target(
         .or_else(|| view_order.iter().copied().find(|id| selection.contains(id)))
 }
 
+/// Every focused/selected row as `(view row, id)`, in view order.
+/// The delete/shrink reveals examine ALL of these, not just
+/// [`sort_reveal_target`]'s single pick: an anchor the user had
+/// scrolled away from (or one still visible) must not mask a
+/// selected survivor the operation itself just hid. Each
+/// candidate still has to pass that operation's
+/// hid-it-itself guard, so a row already scrolled away from is
+/// never yanked back.
+fn reveal_candidates<'a>(
+    view_order: &'a [usize],
+    selection: &'a BTreeSet<usize>,
+    anchor: Option<usize>,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    view_order
+        .iter()
+        .enumerate()
+        .filter(move |(_, id)| Some(**id) == anchor || selection.contains(id))
+        .map(|(row, &id)| (row, id))
+}
+
 /// Row pitch of the launcher list (mirrors `row-h` in
 /// launcher_window.slint; also the PageUp/PageDown step basis).
 const LAUNCHER_ROW_H: f32 = 17.0;
@@ -2427,9 +2447,14 @@ const LAUNCHER_ROW_H: f32 = 17.0;
 /// visible at `new_h`, given the current `scroll_y`. A row the
 /// user had already scrolled away from stays put — resizing must
 /// not fight a manual scroll — and a row that stays fully visible
-/// needs no scroll at all. The reveal itself is minimum-scroll
-/// (`scroll_to_row_id`), pinning the row to the viewport bottom
-/// for the rest of a drag-shrink.
+/// needs no scroll at all. Every focused/selected row is a
+/// candidate ([`reveal_candidates`]): an anchor still visible, or
+/// scrolled away from, must not mask a selected row the shrink
+/// clipped. When several candidates were clipped, the bottommost
+/// is revealed — its bottom-align keeps the ones above it visible
+/// too (when they fit the shrunken viewport). The reveal itself
+/// is minimum-scroll (`scroll_to_row_id`), pinning the row to the
+/// viewport bottom for the rest of a drag-shrink.
 fn resize_reveal_target(
     view_order: &[usize],
     selection: &BTreeSet<usize>,
@@ -2443,13 +2468,16 @@ fn resize_reveal_target(
     if !(new_h < old_h - 0.5) {
         return None;
     }
-    let id = sort_reveal_target(view_order, selection, anchor)?;
-    let row = view_position_of(view_order, id)? as f32;
-    let row_top = row * LAUNCHER_ROW_H;
-    let row_bottom = row_top + LAUNCHER_ROW_H;
-    let was_visible = row_bottom > scroll_y + 0.5 && row_top < scroll_y + old_h - 0.5;
-    let now_clipped = row_bottom > scroll_y + new_h + 0.5;
-    (was_visible && now_clipped).then_some(id)
+    reveal_candidates(view_order, selection, anchor)
+        .filter(|&(row, _)| {
+            let row_top = row as f32 * LAUNCHER_ROW_H;
+            let row_bottom = row_top + LAUNCHER_ROW_H;
+            let was_visible = row_bottom > scroll_y + 0.5 && row_top < scroll_y + old_h - 0.5;
+            let now_clipped = row_bottom > scroll_y + new_h + 0.5;
+            was_visible && now_clipped
+        })
+        .last()
+        .map(|(_, id)| id)
 }
 
 /// Row id a DELETE should reveal, or `None` to leave the scroll
@@ -2465,6 +2493,13 @@ fn resize_reveal_target(
 /// user had already scrolled away from — or had left partly
 /// clipped at the top, with the delete only removing rows below
 /// it — stays put: deleting must not fight a manual scroll.
+/// Every focused/selected row is a candidate
+/// ([`reveal_candidates`]): an anchor scrolled away from, or
+/// still visible after shifting, must not mask a selected
+/// survivor (ghost-converted or not) the delete hid. When
+/// several candidates were hidden, the topmost is revealed — its
+/// top-align brings the ones below it back into view too (they
+/// were all visible before, so they fit the same viewport).
 /// `deleted_positions` are the view positions actually removed,
 /// descending (the delete loop's order; a partial delete passes
 /// only the processed prefix, an aborted one none at all).
@@ -2492,8 +2527,9 @@ fn delete_reveal_target(
     if view_order.is_empty() || deleted_positions.is_empty() || !(viewport_h > 0.5) {
         return None;
     }
-    if let Some(id) = sort_reveal_target(view_order, selection, anchor) {
-        let row = view_position_of(view_order, id)? as usize;
+    // Topmost candidate the delete itself hid (candidates are in
+    // view order, so the first match is the topmost).
+    let hidden = reveal_candidates(view_order, selection, anchor).find(|&(row, _)| {
         // The survivor's pre-delete view position: each removed row
         // at/above it pushed it one row up. Deleted positions are
         // descending, so walk them ascending; a removed row below
@@ -2511,9 +2547,10 @@ fn delete_reveal_target(
         // `before > row`: the delete actually shifted this row up.
         // Without it, a row already partly clipped at the top would
         // be revealed by a delete that only removed rows below it.
-        if before > row && was_visible && now_clipped_top {
-            return Some(id);
-        }
+        before > row && was_visible && now_clipped_top
+    });
+    if let Some((_, id)) = hidden {
+        return Some(id);
     }
     let content_h = view_order.len() as f32 * LAUNCHER_ROW_H;
     let max_scroll = (content_h - viewport_h).max(0.0);
@@ -4731,6 +4768,138 @@ mod tests {
         assert!(
             delete_fn.contains(concat!("get_list_scroll", "_y()")),
             "delete must read the scroll offset so a manually scrolled-away row is left alone"
+        );
+    }
+
+    /// The anchor must not mask a selection reveal: delete/resize
+    /// used to examine only the anchor (when it had a row) and
+    /// stop, so an anchor the user had scrolled away from — or
+    /// one still visible — hid the fact that the operation itself
+    /// had just hidden a selected (possibly ghost-converted)
+    /// survivor. Every focused/selected row is a candidate, but
+    /// the manual-scroll guard still applies per row: only a row
+    /// the operation itself hid is revealed. (Sort keeps its
+    /// anchor-first choice — it has no scroll guard and reveals
+    /// the focused row by design; add/drop set anchor = the new
+    /// selection, so no mask is possible there.)
+    #[test]
+    fn anchor_does_not_mask_selection_reveal() {
+        // Delete, ghost survivor: ghost at view row 20, anchor id
+        // 150 at row 50, far below the viewport (scroll 374, 10
+        // rows). Two rows above the ghost deleted: it was row 22,
+        // exactly at the viewport top, now row 20 is above it.
+        let mut ghost_view: Vec<usize> = (100..160).collect();
+        ghost_view[20] = GHOST_ROW_ID_BASE;
+        assert_eq!(
+            delete_reveal_target(
+                &ghost_view,
+                &BTreeSet::from([GHOST_ROW_ID_BASE]),
+                Some(150),
+                &[19, 18],
+                374.0,
+                170.0
+            ),
+            Some(GHOST_ROW_ID_BASE)
+        );
+        // Delete, anchor scrolled away above the viewport:
+        // selection id 120 at row 20 was row 25 (viewport top at
+        // scroll 425) before five deletions above it.
+        let view: Vec<usize> = (100..160).collect();
+        assert_eq!(
+            delete_reveal_target(
+                &view,
+                &BTreeSet::from([120]),
+                Some(100),
+                &[19, 18, 17, 16, 15],
+                425.0,
+                170.0
+            ),
+            Some(120)
+        );
+        // Delete, anchor still visible after shifting up (row 27,
+        // was 32, viewport 425..595): it must not mask the
+        // selected row the same delete hid above the viewport.
+        assert_eq!(
+            delete_reveal_target(
+                &view,
+                &BTreeSet::from([120]),
+                Some(127),
+                &[19, 18, 17, 16, 15],
+                425.0,
+                170.0
+            ),
+            Some(120)
+        );
+        // Delete, anchor AND selection both hidden by the delete
+        // (rows 21/20, were 26/25 at scroll 425): reveal the
+        // topmost, whose top-align brings the anchor right below
+        // it back into view too.
+        assert_eq!(
+            delete_reveal_target(
+                &view,
+                &BTreeSet::from([120]),
+                Some(121),
+                &[19, 18, 17, 16, 15],
+                425.0,
+                170.0
+            ),
+            Some(120)
+        );
+        // Manual-scroll guard, per candidate: a selection already
+        // scrolled away before the delete (row 20, was 25,
+        // viewport at scroll 680), or already partly clipped with
+        // only rows below it removed, stays put even with the
+        // anchor far away.
+        assert_eq!(
+            delete_reveal_target(
+                &view,
+                &BTreeSet::from([120]),
+                Some(150),
+                &[19, 18, 17, 16, 15],
+                680.0,
+                170.0
+            ),
+            None
+        );
+        assert_eq!(
+            delete_reveal_target(
+                &view,
+                &BTreeSet::from([120]),
+                Some(150),
+                &[25, 24],
+                348.0,
+                170.0
+            ),
+            None
+        );
+
+        // Resize, anchor still visible at the top (row 0) while
+        // the shrink clips the selected row 9 (153..170) at
+        // 136px: reveal the selection.
+        let small: Vec<usize> = (0..20).collect();
+        assert_eq!(
+            resize_reveal_target(&small, &BTreeSet::from([9]), Some(0), 170.0, 136.0, 0.0),
+            Some(9)
+        );
+        // Resize, anchor scrolled away above (row 0, scroll 85)
+        // while the shrink clips selected row 14 (238..255,
+        // viewport 85..255 -> 85..221): reveal the selection.
+        assert_eq!(
+            resize_reveal_target(&small, &BTreeSet::from([14]), Some(0), 170.0, 136.0, 85.0),
+            Some(14)
+        );
+        // Resize, anchor (row 8) and selection (row 9) both
+        // clipped by the shrink: reveal the bottommost, whose
+        // bottom-align keeps the anchor visible above it.
+        assert_eq!(
+            resize_reveal_target(&small, &BTreeSet::from([9]), Some(8), 170.0, 136.0, 0.0),
+            Some(9)
+        );
+        // Manual-scroll guard: selection already below the
+        // viewport before the shrink stays put.
+        assert_eq!(
+            resize_reveal_target(&small, &BTreeSet::from([9]), Some(0), 85.0, 68.0, 0.0),
+            None
         );
     }
 
