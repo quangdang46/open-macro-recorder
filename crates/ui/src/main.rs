@@ -1907,6 +1907,12 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // with window height, so rebuild the hidden-entry model + popup size
         // whenever it changes (VerticalStackWithOverflow compatibility).
         let mut last_overflow_cutoff: Option<i32> = None;
+        // Last command-list rows-viewport height seen while
+        // presented — the baseline a shrink is measured against
+        // (see the tick's resize reveal below). `None` until the
+        // first presented tick, and reset while hidden/minimised
+        // so a restore is never mistaken for a shrink.
+        let mut last_list_viewport_h: Option<f32> = None;
         // `Screen.PrimaryScreen.Bounds` — primary display only;
         // `screen_width` is the all-monitor union edge (engine clamps).
         let last_caption_theme = std::cell::Cell::new(ui::strips::chrome_theme());
@@ -2730,6 +2736,55 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
 
                 if refresh.replace(false) {
                     refresh_window(&win, &state.borrow(), &rows_sync, &rows_stale);
+                }
+                // Viewport shrink reveal: shrinking the window
+                // keeps the scroll offset, so a selected/focused
+                // row near the bottom is cut off and
+                // Edit/Delete/Play-from-cursor would act on it
+                // invisibly. There is no resize callback, so poll
+                // the viewport height here and reveal with
+                // minimum scroll — but only a row the shrink
+                // itself hid (`resize_reveal_target`): a row the
+                // user scrolled away from is left alone. Runs
+                // even while a dialog is modal (the owner can
+                // still be resized by the window manager on some
+                // platforms; scrolling behind the dialog is
+                // harmless), but not while hidden for
+                // recording/playback or minimised, where the
+                // height is stale. Before the `EnsureVisible`
+                // forwarding below, so an explicit queued reveal
+                // (nav / Find / playback) wins the same tick.
+                if !recorder.main_window_visible()
+                    || !win.window().is_visible()
+                    || win.window().is_minimized()
+                    || ui::strips::native_window_minimized(win.window())
+                {
+                    last_list_viewport_h = None;
+                } else {
+                    let viewport_h = win.get_command_list_viewport_h();
+                    match last_list_viewport_h {
+                        None => last_list_viewport_h = Some(viewport_h),
+                        Some(old_h) if viewport_h >= old_h => {
+                            last_list_viewport_h = Some(viewport_h)
+                        }
+                        Some(old_h) if old_h - viewport_h > 0.5 => {
+                            let st = state.borrow();
+                            if let Some(idx) = ui::command_list::resize_reveal_target(
+                                st.selection(),
+                                st.current_index(),
+                                old_h,
+                                viewport_h,
+                                win.get_command_list_scroll_y(),
+                            ) {
+                                win.set_command_scroll_request(idx as i32);
+                            }
+                            last_list_viewport_h = Some(viewport_h);
+                        }
+                        // Sub-pixel shrink: keep the baseline so a
+                        // slow drag accumulates past the threshold
+                        // instead of resetting it every tick.
+                        Some(_) => {}
+                    }
                 }
                 // the desktop UI `EnsureVisible`: navigation / Find / post-playback /
                 // bulk-insert queue a row index on the state; scroll it into
