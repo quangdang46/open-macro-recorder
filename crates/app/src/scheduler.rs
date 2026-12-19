@@ -611,7 +611,7 @@ impl ScheduledMacros {
         // again in `apply`.
         let mut spellings: Vec<&str> = self.all.iter().map(|e| e.file.as_str()).collect();
         spellings.push(entry.file.as_str());
-        let keys = sched_file_keys(&spellings);
+        let keys = sched_file_keys_for_store(&spellings, &self.store_path);
         let outcome = self.apply_with_presence(entry, env, sched_presence(&keys, &entry.file));
         // `btnOK_Click` -> `Apply(m)` THROWS on a plist write failure,
         // so the upsert+`Save` below never runs and the entry is NOT
@@ -849,10 +849,14 @@ impl ScheduledMacros {
         // same file as anything else and of unknown presence: both
         // entries then apply/keep their registrations — a possible
         // temporary double registration until a later startup can
-        // probe the share again — rather than merging two distinct
-        // entries or deleting another entry's registration.
+        // probe the share again (the persisted probe rotation
+        // puts this startup's starved spellings first at the
+        // next one, so a store too large/slow for one batch
+        // still heals instead of starving the same tail) —
+        // rather than merging two distinct entries or deleting
+        // another entry's registration.
         let spellings: Vec<&str> = self.all.iter().map(|e| e.file.as_str()).collect();
-        let keys = sched_file_keys(&spellings);
+        let keys = sched_file_keys_for_store(&spellings, &self.store_path);
         for (i, m) in self.all.iter().enumerate() {
             // Duplicate entries already on disk (hand-edited store,
             // one predating the task-name upsert key, or the same
@@ -2383,6 +2387,12 @@ const SCHED_PROBE_BUDGET: StdDuration = StdDuration::from_millis(500);
 /// not-the-same / unverifiable, exactly like a timeout — but
 /// they are NOT entered in the skip registry: nothing proved
 /// them slow, the batch simply ran out of its total allowance.
+/// Instead they are deferred to the FRONT of the next batch
+/// (the probe rotation, [`SCHED_PROBE_ROTATION`]): probing in
+/// store order every time would starve the same tail on every
+/// startup of a store whose total probe time exceeds the
+/// ceiling, leaving its double entry/registration unhealed
+/// forever even though every individual probe is healthy.
 const SCHED_PROBE_TOTAL_CAP: StdDuration = StdDuration::from_secs(10);
 
 /// How long a spelling whose probe timed out is skipped
@@ -2401,6 +2411,23 @@ const SCHED_PROBE_SKIP_TTL: StdDuration = StdDuration::from_secs(300);
 /// batches share it.
 static SCHED_PROBE_TIMED_OUT: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
 
+/// Probe rotation: spellings a truncated batch never resolved
+/// (past the total ceiling, or queued behind a stuck spelling),
+/// in the order they were starved. The next batch probes them
+/// FIRST, ahead of store order, so starvation rotates instead
+/// of always landing on the same tail: each truncated batch
+/// resolves a prefix of the deferred queue and re-defers the
+/// unresolved suffix ahead of everything that did resolve, so
+/// every spelling reaches the front within a bounded number
+/// of batches as long as its own probe completes inside the
+/// progress budget. Process-wide like the skip registry, and
+/// additionally persisted next to the store by the store-backed
+/// batches ([`sched_file_keys_for_store`]) so the rotation
+/// survives restarts — startup `apply_all` is typically the
+/// only batch per process, so in-process state alone would
+/// re-starve the same tail on every launch.
+static SCHED_PROBE_ROTATION: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 enum SchedProbeMsg {
     Started(usize),
     Done(usize, SchedFileKey),
@@ -2417,18 +2444,150 @@ enum SchedProbeMsg {
 /// never merge two distinct entries or delete another entry's
 /// registration.
 fn sched_file_keys(spellings: &[&str]) -> HashMap<String, Option<SchedFileKey>> {
-    sched_file_keys_bounded(
+    // Take the rotation out instead of holding its lock across
+    // the batch (which can run to the total ceiling): a
+    // concurrent batch then starts from whatever rotation is
+    // current rather than queueing behind this one, and the
+    // merge-back below unions both batches' deferred spellings.
+    let mut rotation = take_probe_rotation();
+    let keys = sched_file_keys_bounded(
         spellings,
         SCHED_PROBE_BUDGET,
         SCHED_PROBE_TOTAL_CAP,
         &SCHED_PROBE_TIMED_OUT,
+        &mut rotation,
         probe_sched_file,
-    )
+    );
+    put_back_probe_rotation(rotation);
+    keys
 }
 
-/// [`sched_file_keys`] with the probe and the timed-out registry
-/// injected, so the slow-filesystem behaviour is testable
-/// without a real dead share.
+/// [`sched_file_keys`] for a batch covering a whole store
+/// (`apply_all`, `register`): the rotation is additionally
+/// loaded from — and saved back to — a sidecar next to
+/// `store_path` (`scheduled.json` ->
+/// `scheduled.probe-rotation.json`, a JSON array of the
+/// deferred spellings), so a tail starved past the total
+/// ceiling at one startup is probed first at the NEXT startup
+/// instead of starving in store order forever. Only spellings
+/// in this batch are persisted: the batch covers the whole
+/// store, so a deferred spelling absent from it was removed
+/// from the store and must not linger in the sidecar. Saving
+/// is best-effort like the applied-spec markers: an unwritable
+/// config dir degrades to the in-process rotation, never to a
+/// failed startup.
+fn sched_file_keys_for_store(
+    spellings: &[&str],
+    store_path: &Path,
+) -> HashMap<String, Option<SchedFileKey>> {
+    let persisted = load_probe_rotation(store_path);
+    let mut rotation = merge_probe_rotation(take_probe_rotation(), &persisted);
+    let keys = sched_file_keys_bounded(
+        spellings,
+        SCHED_PROBE_BUDGET,
+        SCHED_PROBE_TOTAL_CAP,
+        &SCHED_PROBE_TIMED_OUT,
+        &mut rotation,
+        probe_sched_file,
+    );
+    let in_batch: std::collections::HashSet<&str> = spellings.iter().copied().collect();
+    let persisted: Vec<String> = rotation
+        .iter()
+        .filter(|s| in_batch.contains(s.as_str()))
+        .cloned()
+        .collect();
+    save_probe_rotation(store_path, &persisted);
+    put_back_probe_rotation(rotation);
+    keys
+}
+
+fn take_probe_rotation() -> Vec<String> {
+    let mut guard = SCHED_PROBE_ROTATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *guard)
+}
+
+fn put_back_probe_rotation(rotation: Vec<String>) {
+    let mut guard = SCHED_PROBE_ROTATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // This batch's deferred spellings keep their order ahead of
+    // any a concurrent batch deferred meanwhile.
+    *guard = merge_probe_rotation(rotation, &guard);
+}
+
+/// `primary` in order, then any `extra` spellings not already
+/// present, also in order. Duplicates and empties never enter.
+fn merge_probe_rotation(primary: Vec<String>, extra: &[String]) -> Vec<String> {
+    let mut merged: Vec<String> = Vec::with_capacity(primary.len() + extra.len());
+    for spelling in primary.into_iter().chain(extra.iter().cloned()) {
+        if !spelling.is_empty() && !merged.contains(&spelling) {
+            merged.push(spelling);
+        }
+    }
+    merged
+}
+
+/// Rotation sidecar path: `scheduled.json` ->
+/// `scheduled.probe-rotation.json`, next to the store like the
+/// applied-spec sidecar so it never pollutes the store schema.
+fn probe_rotation_path(store_path: &Path) -> PathBuf {
+    store_path.with_extension("probe-rotation.json")
+}
+
+/// Deferred spellings persisted by the last store-backed batch;
+/// missing/corrupt/non-array sidecar -> empty (the batch then
+/// probes in store order, exactly as before rotation existed).
+/// Non-string and duplicate entries are dropped per-entry, so
+/// one hand-mangled element cannot take the whole list down.
+fn load_probe_rotation(store_path: &Path) -> Vec<String> {
+    let entries = match eng::read_store_text(&probe_rotation_path(store_path))
+        .ok()
+        .and_then(|t| eng::parse_store_value(&t))
+    {
+        Some(serde_json::Value::Array(entries)) => entries,
+        _ => return Vec::new(),
+    };
+    let mut rotation: Vec<String> = Vec::new();
+    for entry in entries {
+        if let serde_json::Value::String(spelling) = entry {
+            if !spelling.is_empty() && !rotation.contains(&spelling) {
+                rotation.push(spelling);
+            }
+        }
+    }
+    rotation
+}
+
+/// Persist the deferred spellings for the next startup;
+/// an empty rotation removes the sidecar so no stale file
+/// lingers once every spelling resolves inside one batch.
+/// Best-effort (see [`sched_file_keys_for_store`]).
+fn save_probe_rotation(store_path: &Path, rotation: &[String]) {
+    let path = probe_rotation_path(store_path);
+    if rotation.is_empty() {
+        // Only remove a sidecar that still parses as an array:
+        // a corrupt file's bytes are preserved as `.bak` first,
+        // like the applied-spec sidecar's empty-map delete.
+        if path.exists() {
+            eng::preserve_corrupt_store(&path, eng::StoreShape::Array);
+            let _ = fs::remove_file(&path);
+        }
+        return;
+    }
+    if let Ok(json) = serde_json::to_string(rotation) {
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        eng::preserve_corrupt_store(&path, eng::StoreShape::Array);
+        let _ = eng::write_json_atomic(&path, &json);
+    }
+}
+
+/// [`sched_file_keys`] with the probe, the timed-out registry
+/// and the probe rotation injected, so the slow-filesystem
+/// behaviour is testable without a real dead share.
 ///
 /// Probing runs on ONE worker thread for the whole batch (never
 /// one thread per spelling) and results stream back as they
@@ -2439,27 +2598,44 @@ fn sched_file_keys(spellings: &[&str]) -> HashMap<String, Option<SchedFileKey>> 
 /// (`total_cap` from the start, so steady progress on a huge
 /// store still cannot block startup without bound).
 ///
+/// Work order is rotation-first: spellings in `rotation`
+/// (starved by an earlier truncated batch) probe ahead of
+/// first-seen/store order, so a store whose total probe time
+/// exceeds the ceiling rotates which spellings stay unknown
+/// instead of starving the same tail every batch. On return
+/// `rotation` holds, in order: the spellings this batch left
+/// unresolved through truncation (past the ceiling, or queued
+/// behind a stuck/panicking probe — but never the stuck
+/// spelling itself, which the skip registry owns), then any
+/// previously deferred spelling still in its skip window, then
+/// deferred spellings absent from this batch (a subset batch
+/// must not drop another caller's deferred queue). Resolved
+/// spellings leave the rotation.
+///
 /// If the progress deadline expires, the in-flight spelling is
 /// the one inside the stuck filesystem call: it alone is
 /// recorded as timed out (skip registry), and the spellings
 /// behind it — never attempted, must not be poisoned — stay
-/// unknown until the next batch probes them with the dead one
-/// skipped. If only the total ceiling expires, the in-flight
-/// and unattempted spellings stay unknown for this batch but
-/// nothing is recorded: they were not proven slow. Either way,
-/// spellings already resolved keep their key. The worker is
-/// detached, never joined: if the filesystem call eventually
-/// returns it observes the cancellation flag (or the closed
-/// channel) and exits, so a hung share parks at most the one
-/// thread per distinct dead spelling per skip-TTL window
-/// instead of hanging startup. A zero budget or total cap (or
-/// a failed thread spawn) keys everything unknown without
-/// probing.
+/// unknown for this batch and head the rotation, so the next
+/// batch probes them before the dead one is retried. If only
+/// the total ceiling expires, the in-flight and unattempted
+/// spellings likewise stay unknown and head the rotation, but
+/// nothing enters the skip registry: they were not proven
+/// slow. Either way, spellings already resolved keep their
+/// key. The worker is detached, never joined: if the
+/// filesystem call eventually returns it observes the
+/// cancellation flag (or the closed channel) and exits, so a
+/// hung share parks at most the one thread per distinct dead
+/// spelling per skip-TTL window instead of hanging startup.
+/// A zero budget or total cap (or a failed thread spawn) keys
+/// everything unknown without probing and leaves `rotation`
+/// untouched: nothing was proven about any spelling.
 fn sched_file_keys_bounded<F>(
     spellings: &[&str],
     budget: StdDuration,
     total_cap: StdDuration,
     timed_out: &Mutex<Option<HashMap<String, Instant>>>,
+    rotation: &mut Vec<String>,
     probe: F,
 ) -> HashMap<String, Option<SchedFileKey>>
 where
@@ -2474,25 +2650,40 @@ where
     if budget.is_zero() || total_cap.is_zero() || keys.is_empty() {
         return keys;
     }
-    // Distinct spellings worth probing, in first-seen order.
-    // Spellings still inside their skip window stay unknown.
+    // Distinct spellings in this batch, first-seen order, and
+    // the subset still inside their skip window (unknown
+    // without probing).
+    let mut batch: Vec<String> = Vec::new();
+    for spelling in spellings {
+        if !spelling.is_empty() && !batch.iter().any(|b| b == spelling) {
+            batch.push((*spelling).to_string());
+        }
+    }
     let now = Instant::now();
-    let mut work: Vec<String> = Vec::new();
-    {
+    let skipped: std::collections::HashSet<String> = {
         let mut registry = timed_out.lock().unwrap_or_else(|e| e.into_inner());
         let registry = registry.get_or_insert_with(HashMap::new);
         registry.retain(|_, retry_at| *retry_at > now);
-        for spelling in spellings {
-            if spelling.is_empty()
-                || registry.contains_key(*spelling)
-                || work.iter().any(|w| w == spelling)
-            {
-                continue;
-            }
-            work.push((*spelling).to_string());
+        batch
+            .iter()
+            .filter(|s| registry.contains_key(s.as_str()))
+            .cloned()
+            .collect()
+    };
+    // Work order: previously starved spellings first (rotation
+    // order), then the rest in first-seen order. Skip-window
+    // spellings never enter the work list.
+    let mut work: Vec<String> = Vec::new();
+    for spelling in rotation.iter().chain(batch.iter()) {
+        if batch.contains(spelling) && !skipped.contains(spelling) && !work.contains(spelling) {
+            work.push(spelling.clone());
         }
     }
     if work.is_empty() {
+        // Nothing probed (every spelling skipped): deferred
+        // spellings keep their place for when their skip window
+        // expires, and absent ones are not this batch's to drop.
+        *rotation = next_probe_rotation(rotation, &batch, &skipped, Vec::new());
         return keys;
     }
     let work = Arc::new(work);
@@ -2527,14 +2718,22 @@ where
     // consumed a shared batch deadline.
     let mut progress_deadline = started_at + budget;
     let mut in_flight: Option<usize> = None;
+    let mut resolved = vec![false; work.len()];
     let mut done = 0usize;
     // True only when the PROGRESS deadline expired (a genuinely
     // stuck in-flight probe), as opposed to the total ceiling.
     let mut probe_timed_out = false;
+    // True when the in-flight spelling must NOT head the
+    // rotation: it is the stuck one (skip registry owns it) or
+    // the one whose probe panicked. A ceiling expiry leaves
+    // this false — the in-flight spelling was progressing
+    // inside its budget and is first in line next batch.
+    let mut in_flight_excluded = false;
     while done < work.len() {
         let deadline = progress_deadline.min(total_deadline);
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             probe_timed_out = progress_deadline <= total_deadline;
+            in_flight_excluded = probe_timed_out;
             break;
         };
         match rx.recv_timeout(remaining) {
@@ -2542,16 +2741,23 @@ where
             Ok(SchedProbeMsg::Done(pos, key)) => {
                 in_flight = None;
                 done += 1;
+                resolved[pos] = true;
                 keys.insert(work[pos].clone(), Some(key));
                 progress_deadline = Instant::now() + budget;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 probe_timed_out = progress_deadline <= total_deadline;
+                in_flight_excluded = probe_timed_out;
                 break;
             }
             // Worker died (a panicking probe): whatever already
-            // landed stands, the rest stays unknown.
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            // landed stands, the rest stays unknown and rotates
+            // to the front — except the panicking spelling
+            // itself, which must not block the queue head.
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                in_flight_excluded = true;
+                break;
+            }
         }
     }
     if probe_timed_out {
@@ -2569,7 +2775,42 @@ where
         }
     }
     cancelled.store(true, Ordering::Relaxed);
+    // Defer everything truncation left unresolved to the front
+    // of the next batch, in the order it was starved. Resolved
+    // spellings drop out; the stuck/panicking in-flight
+    // spelling is excluded (see `in_flight_excluded`).
+    let starved: Vec<String> = work
+        .iter()
+        .enumerate()
+        .filter(|(pos, _)| !resolved[*pos] && !(in_flight_excluded && in_flight == Some(*pos)))
+        .map(|(_, spelling)| spelling.clone())
+        .collect();
+    *rotation = next_probe_rotation(rotation, &batch, &skipped, starved);
     keys
+}
+
+/// The rotation after a batch: this batch's `starved` spellings
+/// first (starvation order), then previously deferred spellings
+/// that are still in their skip window (they keep their place
+/// for when the window expires), then deferred spellings
+/// absent from this batch (a subset batch must not drop
+/// another caller's queue). Previously deferred spellings
+/// that resolved — or were proven stuck and handed to the
+/// skip registry — drop out.
+fn next_probe_rotation(
+    previous: &[String],
+    batch: &[String],
+    skipped: &std::collections::HashSet<String>,
+    starved: Vec<String>,
+) -> Vec<String> {
+    let mut next = starved;
+    for spelling in previous {
+        let retain = !batch.contains(spelling) || skipped.contains(spelling);
+        if retain && !next.contains(spelling) {
+            next.push(spelling.clone());
+        }
+    }
+    next
 }
 
 /// Presence of `spelling` from a probed batch: `Some(true)`
@@ -7026,6 +7267,7 @@ mod tests {
     /// test is deterministic and releases the worker at the end.
     #[test]
     fn sched_probe_timeout_is_unknown_not_same_and_is_remembered() {
+        let mut rotation: Vec<String> = Vec::new();
         let timed_out: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
         let spellings = ["fast-a", "alias-a", "slow", "fast-b", "slow"];
         let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -7036,6 +7278,7 @@ mod tests {
             StdDuration::from_millis(250),
             StdDuration::from_secs(5),
             &timed_out,
+            &mut rotation,
             move |p| {
                 if p == "slow" {
                     // Park until the test releases us (sender
@@ -7080,6 +7323,10 @@ mod tests {
             assert!(!registry.contains_key("fast-b"));
             assert!(!registry.contains_key("fast-a"));
         }
+        // The unattempted spelling behind the stuck one heads
+        // the rotation; the stuck spelling itself does not (the
+        // skip registry owns it).
+        assert_eq!(rotation, ["fast-b".to_string()]);
         // Release the parked worker; it observes cancellation /
         // the closed channel and exits instead of lingering.
         drop(release_tx);
@@ -7087,7 +7334,7 @@ mod tests {
         // Next batch: the stuck spelling is skipped without
         // probing (the probe must not even be called for it),
         // duplicates probe once, and the previously unattempted
-        // spelling now resolves.
+        // spelling probes FIRST (rotation) and now resolves.
         let probed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let probed_in_worker = Arc::clone(&probed);
         let keys = sched_file_keys_bounded(
@@ -7095,6 +7342,7 @@ mod tests {
             StdDuration::from_secs(5),
             StdDuration::from_secs(30),
             &timed_out,
+            &mut rotation,
             move |p| {
                 probed_in_worker.lock().unwrap().push(p.to_string());
                 SchedFileKey {
@@ -7107,13 +7355,14 @@ mod tests {
         assert_eq!(
             *probed.lock().unwrap(),
             [
+                "fast-b".to_string(),
                 "fast-a".to_string(),
-                "alias-a".to_string(),
-                "fast-b".to_string()
+                "alias-a".to_string()
             ]
         );
         assert_eq!(keys["slow"], None);
         assert!(keys["fast-b"].is_some());
+        assert!(rotation.is_empty(), "resolved spellings leave the rotation");
     }
 
     /// A large store on a slow-but-healthy share: every probe
@@ -7125,6 +7374,7 @@ mod tests {
     /// on every startup even though the share answers fine.
     #[test]
     fn sched_probe_slow_but_healthy_tail_still_resolves() {
+        let mut rotation: Vec<String> = Vec::new();
         let timed_out: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
         let owned: Vec<String> = (0..12).map(|i| format!("slow-{i}")).collect();
         let spellings: Vec<&str> = owned.iter().map(String::as_str).collect();
@@ -7133,6 +7383,7 @@ mod tests {
             StdDuration::from_millis(50),
             StdDuration::from_secs(5),
             &timed_out,
+            &mut rotation,
             |p| {
                 std::thread::sleep(StdDuration::from_millis(20));
                 SchedFileKey {
@@ -7161,6 +7412,7 @@ mod tests {
                 .is_none_or(|r| r.is_empty()),
             "healthy probes are never entered in the skip registry"
         );
+        assert!(rotation.is_empty(), "nothing starved, nothing deferred");
     }
 
     /// The total ceiling still bounds a batch whose probes keep
@@ -7172,6 +7424,7 @@ mod tests {
     /// in-flight one was progressing inside its budget.
     #[test]
     fn sched_probe_total_cap_bounds_batch_without_poisoning() {
+        let mut rotation: Vec<String> = Vec::new();
         let timed_out: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
         let owned: Vec<String> = (0..10).map(|i| format!("cap-{i}")).collect();
         let spellings: Vec<&str> = owned.iter().map(String::as_str).collect();
@@ -7181,6 +7434,7 @@ mod tests {
             StdDuration::from_millis(500),
             StdDuration::from_millis(120),
             &timed_out,
+            &mut rotation,
             |p| {
                 std::thread::sleep(StdDuration::from_millis(30));
                 SchedFileKey {
@@ -7212,6 +7466,126 @@ mod tests {
                 .is_none_or(|r| r.is_empty()),
             "total-ceiling expiry must not poison any spelling"
         );
+        // Instead the starved tail is deferred to the front of
+        // the next batch; resolved head spellings are not.
+        assert!(rotation.contains(&"cap-9".to_string()));
+        assert!(!rotation.contains(&"cap-0".to_string()));
+    }
+
+    /// A store whose total probe time exceeds the ceiling:
+    /// batch 1 (one startup) resolves the head and leaves the
+    /// tail unknown past the ceiling. The starved spellings
+    /// must be deferred — persisted in the rotation sidecar —
+    /// so batch 2 (the next startup: fresh rotation loaded
+    /// from the sidecar, fresh skip registry) probes them
+    /// FIRST and the tail resolves, instead of store order
+    /// starving the same tail on every launch and leaving its
+    /// double entry/registration unhealed forever. Unknown in
+    /// batch 1 stays conservative (not-the-same, presence
+    /// unverifiable) and nothing enters the skip registry.
+    #[test]
+    fn sched_probe_rotation_heals_ceiling_starved_tail_next_batch() {
+        let dir = tmpdir("rotation");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("scheduled.json");
+        let owned: Vec<String> = (0..6).map(|i| format!("rot-{i}")).collect();
+        let spellings: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let probe = |p: &str| {
+            std::thread::sleep(StdDuration::from_millis(20));
+            SchedFileKey {
+                is_file: true,
+                hard: None,
+                // The tail spelling aliases its neighbour, so
+                // identity heals only once both resolve.
+                resolved: PathBuf::from(if p == "rot-5" {
+                    "/resolved/rot-4".to_string()
+                } else {
+                    format!("/resolved/{p}")
+                }),
+            }
+        };
+
+        // Batch 1: ~4 of 6 probes fit the 90ms ceiling.
+        let timed_out: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+        let mut rotation: Vec<String> = Vec::new();
+        let keys = sched_file_keys_bounded(
+            &spellings,
+            StdDuration::from_millis(500),
+            StdDuration::from_millis(90),
+            &timed_out,
+            &mut rotation,
+            probe,
+        );
+        assert!(keys["rot-0"].is_some(), "head resolves in batch 1");
+        assert_eq!(keys["rot-5"], None, "tail starved past the ceiling");
+        assert!(!same_sched_file_with_keys(&keys, "rot-4", "rot-5"));
+        assert_eq!(sched_presence(&keys, "rot-5"), None);
+        assert!(
+            rotation.contains(&"rot-5".to_string()),
+            "starved tail is deferred, not dropped: {rotation:?}"
+        );
+        assert!(
+            timed_out
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|r| r.is_empty()),
+            "ceiling starvation never poisons the skip registry"
+        );
+
+        // Persist like the store-backed batch does, then
+        // simulate a restart: only the sidecar carries over.
+        save_probe_rotation(&store_path, &rotation);
+        assert!(probe_rotation_path(&store_path).exists());
+        let mut rotation = load_probe_rotation(&store_path);
+        assert!(rotation.contains(&"rot-5".to_string()));
+        let starved_head = rotation[0].clone();
+
+        // Batch 2: the deferred spellings probe first, so the
+        // tail resolves well inside the same ceiling.
+        let timed_out: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+        let probed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let probed_in_worker = Arc::clone(&probed);
+        let keys = sched_file_keys_bounded(
+            &spellings,
+            StdDuration::from_millis(500),
+            StdDuration::from_millis(90),
+            &timed_out,
+            &mut rotation,
+            move |p| {
+                probed_in_worker.lock().unwrap().push(p.to_string());
+                probe(p)
+            },
+        );
+        assert_eq!(
+            probed.lock().unwrap().first(),
+            Some(&starved_head),
+            "batch 2 starts with the spellings batch 1 starved"
+        );
+        assert!(keys["rot-5"].is_some(), "tail resolves in batch 2");
+        assert_eq!(sched_presence(&keys, "rot-5"), Some(true));
+        assert!(
+            same_sched_file_with_keys(&keys, "rot-4", "rot-5"),
+            "alias identity heals once the tail probes first"
+        );
+        assert!(
+            !rotation.contains(&"rot-5".to_string()),
+            "resolved tail leaves the rotation: {rotation:?}"
+        );
+
+        // An empty rotation removes the sidecar; a corrupt
+        // sidecar loads as empty and is preserved as `.bak`
+        // when the next save replaces it.
+        save_probe_rotation(&store_path, &[]);
+        assert!(!probe_rotation_path(&store_path).exists());
+        assert!(load_probe_rotation(&store_path).is_empty());
+        fs::write(probe_rotation_path(&store_path), "not json").unwrap();
+        assert!(load_probe_rotation(&store_path).is_empty());
+        save_probe_rotation(&store_path, &["rot-5".to_string()]);
+        assert_eq!(load_probe_rotation(&store_path), ["rot-5".to_string()]);
+        assert!(dir.join("scheduled.probe-rotation.json.bak").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// An expired skip entry is probed again (the share may be
@@ -7221,6 +7595,7 @@ mod tests {
     /// nothing at all.
     #[test]
     fn sched_probe_skip_expires_and_zero_budget_never_probes() {
+        let mut rotation: Vec<String> = Vec::new();
         let timed_out: Mutex<Option<HashMap<String, Instant>>> =
             Mutex::new(Some(HashMap::from([(
                 "back".to_string(),
@@ -7234,6 +7609,7 @@ mod tests {
             StdDuration::from_secs(5),
             StdDuration::from_secs(30),
             &timed_out,
+            &mut rotation,
             move |p| {
                 probed_in_worker.lock().unwrap().push(p.to_string());
                 SchedFileKey {
@@ -7251,14 +7627,21 @@ mod tests {
         assert_eq!(sched_presence(&keys, "back"), Some(true));
         assert_eq!(sched_presence(&keys, "missing"), Some(false));
 
+        rotation = vec!["back".to_string()];
         let keys = sched_file_keys_bounded(
             &spellings,
             StdDuration::ZERO,
             StdDuration::ZERO,
             &timed_out,
+            &mut rotation,
             |_| panic!("zero budget must not probe"),
         );
         assert!(keys.values().all(|k| k.is_none()));
+        assert_eq!(
+            rotation,
+            ["back".to_string()],
+            "a batch that probes nothing leaves the rotation untouched"
+        );
         assert!(!same_sched_file_with_keys(&keys, "back", "missing"));
         assert!(same_sched_file_with_keys(&keys, "back", "back"));
         assert!(!same_sched_file_with_keys(&keys, "", ""));
