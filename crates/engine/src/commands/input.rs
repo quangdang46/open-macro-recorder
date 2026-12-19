@@ -1346,10 +1346,28 @@ impl SetClipboardCommand {
 
 impl MacroCommand for SetClipboardCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // A stop that landed before this command was dispatched
+        // must not still pop the prompt dialog.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         if self.prompt_for_value {
             self.text = ctx.playback.prompt_string(&self.prompt_text, true);
         }
-        set_clipboard_value_stoppable(&self.text, ctx.host, Some(&*ctx.playback));
+        let written = set_clipboard_value_stoppable(&self.text, ctx.host, Some(&*ctx.playback));
+        if !written && !ctx.playback.is_stopped() {
+            // Contention gate gave up or every write retry failed:
+            // the clipboard keeps its old contents. Silent, the
+            // next PASTE pastes stale text with no clue why —
+            // surface it once (without the text), like INCREMENT
+            // CLIPBOARD does.
+            ctx.host.queue_backend_warning(
+                "set-clipboard-write-failed",
+                "SET CLIPBOARD could not update the clipboard, so its \
+                 previous contents are still in place"
+                    .to_string(),
+            );
+        }
         None
     }
 
@@ -1462,6 +1480,12 @@ pub struct ClearClipboardCommand;
 
 impl MacroCommand for ClearClipboardCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Like the sibling clipboard commands (SET/INCREMENT/
+        // PASTE/TYPE TEXT all check), a stop that landed before
+        // dispatch must not still destroy the user's clipboard.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         empty_clipboard(ctx.host);
         None
     }
@@ -1505,6 +1529,10 @@ mod tests {
         panic_on_mouse_up: AtomicBool,
         /// `(key, message)` pairs from `queue_backend_warning`.
         warnings: Mutex<Vec<(String, String)>>,
+        /// `clipboard_wait_for_free` result — `false` models a
+        /// clipboard that stays contended past the gate, so the
+        /// SET CLIPBOARD write is never issued.
+        clipboard_gate_free: AtomicBool,
     }
 
     impl PlatformHost for MockHost {
@@ -1570,6 +1598,9 @@ mod tests {
         fn clipboard_clear(&self) {
             self.events.lock().unwrap().push("clip:clear".to_string());
             *self.clipboard.lock().unwrap() = None;
+        }
+        fn clipboard_wait_for_free(&self) -> bool {
+            self.clipboard_gate_free.load(Ordering::Relaxed)
         }
         fn get_foreground_window_rect(&self) -> Option<Rect> {
             self.fg_rect
@@ -1645,6 +1676,7 @@ mod tests {
             panic_on_mouse_down: AtomicBool::new(false),
             panic_on_mouse_up: AtomicBool::new(false),
             warnings: Mutex::new(Vec::new()),
+            clipboard_gate_free: AtomicBool::new(true),
         }
     }
 
@@ -2807,6 +2839,43 @@ mod tests {
         let mut s2 = SetClipboardCommand::new("plain");
         run(&mut s2, 0, &commands, &host2, &mut playback, &settings);
         assert_eq!(host2.clipboard.lock().unwrap().as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn set_clipboard_write_failure_warns_and_clear_respects_stop() {
+        let commands = Vec::new();
+        let settings = Settings::default();
+
+        // Contended clipboard: the write is never issued, the old
+        // contents stay, and the failure is surfaced once instead
+        // of the next PASTE silently pasting stale text.
+        let host = mock_host();
+        *host.clipboard.lock().unwrap() = Some("old".to_string());
+        host.clipboard_gate_free.store(false, Ordering::Relaxed);
+        let mut playback = mock_playback();
+        let mut s = SetClipboardCommand::new("new");
+        run(&mut s, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(host.clipboard.lock().unwrap().as_deref(), Some("old"));
+        let warnings = host.warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "set-clipboard-write-failed");
+        assert!(!warnings[0].1.contains("new"));
+
+        // Already stopped: no prompt, no write, no warning — and
+        // CLEAR CLIPBOARD must not destroy the clipboard either.
+        let host2 = mock_host();
+        *host2.clipboard.lock().unwrap() = Some("keep".to_string());
+        let mut playback2 = mock_playback();
+        playback2.stopped.store(true, Ordering::Relaxed);
+        let mut s2 = SetClipboardCommand::new("ignored");
+        s2.set_prompt_for_value(true);
+        run(&mut s2, 0, &commands, &host2, &mut playback2, &settings);
+        assert_eq!(s2.text(), "");
+        let mut clear = ClearClipboardCommand;
+        run(&mut clear, 0, &commands, &host2, &mut playback2, &settings);
+        assert_eq!(host2.clipboard.lock().unwrap().as_deref(), Some("keep"));
+        assert!(host2.events.lock().unwrap().is_empty());
+        assert!(host2.warnings.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -407,8 +407,25 @@ pub fn type_text_via_clipboard(
         restore(snapshot, host);
         return;
     }
-    set_clipboard_value_stoppable(&text, host, Some(&*playback));
+    let written = set_clipboard_value_stoppable(&text, host, Some(&*playback));
     if playback.is_stopped() {
+        restore(snapshot, host);
+        return;
+    }
+    if !written {
+        // The write never landed (contention gate gave up, or
+        // every retry failed), so the clipboard holds the cleared
+        // state — or, when the clear itself failed on the backend,
+        // whatever was there before. Firing the paste chord now
+        // would paste nothing or the wrong text, silently. Skip
+        // the chord, restore the snapshot, and surface it once
+        // (without the text), like INCREMENT CLIPBOARD does.
+        host.queue_backend_warning(
+            "type-text-clipboard-write-failed",
+            "TYPE TEXT could not put the text on the clipboard, so \
+             nothing was pasted"
+                .to_string(),
+        );
         restore(snapshot, host);
         return;
     }
@@ -883,6 +900,29 @@ mod tests {
         );
         assert_eq!(host.text.lock().unwrap().clone(), "keep");
         assert!(playback.noted_keys.is_empty());
+    }
+
+    #[test]
+    fn type_text_write_never_lands_skips_paste_restores_and_warns() {
+        // Contention gate gives up: the typed text never reaches
+        // the clipboard, so firing Ctrl+V would paste the cleared
+        // state (or stale content when the clear also failed).
+        // The chord must not fire, the snapshot goes back, and the
+        // skip is surfaced once instead of reading as typed text
+        // that silently never appeared.
+        let host = MockHost::new(false).with_text("keep").contended();
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        assert_eq!(
+            host.entries(),
+            vec!["clear".to_string(), "set_text(keep)".to_string()]
+        );
+        assert_eq!(host.text.lock().unwrap().clone(), "keep");
+        assert!(playback.noted_keys.is_empty());
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "type-text-clipboard-write-failed");
+        assert!(!warnings[0].1.contains("typed"));
     }
 
     #[test]
