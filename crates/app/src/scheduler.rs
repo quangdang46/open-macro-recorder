@@ -848,7 +848,7 @@ impl ScheduledMacros {
     /// therefore removes the OS registration once its effective
     /// boundary is more than the run window in the past — without
     /// running the macro — and logs that it did so.
-    pub fn apply_all(&self, env: &SchedulerEnv) {
+    pub fn apply_all(&mut self, env: &SchedulerEnv) {
         // ONE bounded probe batch for every stored spelling, shared
         // by the dedup, presence and superseded checks below: the
         // pairwise `same_scheduled_file` this replaces canonicalised
@@ -876,8 +876,7 @@ impl ScheduledMacros {
             // stale earlier entry ends up winning over a fresh
             // re-registration. `register` drops duplicates outright
             // (and removes a displaced entry's OS registration);
-            // this keeps a not-yet-re-registered store consistent
-            // until then.
+            // the sweep after this loop does the same here.
             if self.all[i + 1..].iter().any(|later| {
                 task_names_same_slot(&task_name(later), &task_name(m))
                     || same_sched_file_with_keys(&keys, &later.file, &m.file)
@@ -934,39 +933,70 @@ impl ScheduledMacros {
         // stale schedule alongside the winner's, forever.
         // `register` already removes such a displaced entry's
         // registration for exactly this reason; do the same here,
-        // after the winners have applied. A legacy registration
-        // recorded no applied-spec marker, so "no marker" cannot
-        // distinguish "never removed" from "already removed":
-        // removal therefore leaves a superseded tombstone in the
-        // marker ([`SUPERSEDED_REMOVED_SUFFIX`]) instead of just
-        // clearing it, and only a tombstoned entry is skipped.
-        // The delete itself only ever targets this app's own
-        // registration for the stored entry — the marker-delimited
-        // crontab block, the `<basename> - Macro` task, or the
-        // launchd plist — the same targets `register`/`remove`
-        // delete unconditionally for a displaced entry. Never
-        // remove when a later entry shares this entry's task slot
-        // — that task is the later entry's registration, not this
-        // one's.
+        // after the winners have applied. The delete itself only
+        // ever targets this app's own registration for the stored
+        // entry — the marker-delimited crontab block, the
+        // `<basename> - Macro` task, or the launchd plist — the
+        // same targets `register`/`remove` delete unconditionally
+        // for a displaced entry. Never remove when a later entry
+        // shares this entry's task slot — that task is the later
+        // entry's registration, not this one's.
+        //
+        // Once a displaced entry's registration is confirmed gone
+        // (or owned by a later same-slot entry), the entry itself
+        // is pruned from the store and the store saved: leaving it
+        // behind made the duplicate permanent bookkeeping — it
+        // resurrected at its stale schedule if the winner ever
+        // left the store, and every later heal depended on the
+        // applied-spec tombstone surviving. An entry whose
+        // removal cannot be confirmed is kept (and logged) so the
+        // next startup retries, exactly like `register`'s
+        // unremoved displaced entries. Identity-unknown pairs are
+        // never displaced (see `same_sched_file_with_keys`), so
+        // nothing is removed or pruned on a guess.
+        let mut prune = vec![false; self.all.len()];
         for (i, m) in self.all.iter().enumerate() {
             let later = &self.all[i + 1..];
-            if !later
+            let slot_taken = later
                 .iter()
-                .any(|e| same_sched_file_with_keys(&keys, &e.file, &m.file))
-                || later
-                    .iter()
-                    .any(|e| task_names_same_slot(&task_name(e), &task_name(m)))
-                || !self.superseded_removal_pending(m, env)
-            {
-                continue;
+                .any(|e| task_names_same_slot(&task_name(e), &task_name(m)));
+            let same_file = later
+                .iter()
+                .any(|e| same_sched_file_with_keys(&keys, &e.file, &m.file));
+            if slot_taken {
+                // The later entry owns the OS slot; this entry has
+                // no registration of its own to remove.
+                openrecorder_engine::err_line!(
+                    "openrecorder: scheduled macro {} is superseded by a later \
+                     entry for the same scheduled task; removing the duplicate \
+                     entry so only the later schedule remains",
+                    m.file
+                );
+                prune[i] = true;
+            } else if same_file {
+                openrecorder_engine::err_line!(
+                    "openrecorder: scheduled macro {} is superseded by a later \
+                     entry for the same file; removing its scheduled task so \
+                     the macro does not run at both schedules",
+                    m.file
+                );
+                prune[i] = self.remove_superseded_registration(m, env);
             }
-            openrecorder_engine::err_line!(
-                "openrecorder: scheduled macro {} is superseded by a later \
-                 entry for the same file; removing its scheduled task so \
-                 the macro does not run at both schedules",
-                m.file
-            );
-            self.remove_superseded_registration(m, env);
+        }
+        if prune.iter().any(|&p| p) {
+            let mut idx = 0;
+            self.all.retain(|_| {
+                let keep = !prune[idx];
+                idx += 1;
+                keep
+            });
+            if let Err(e) = self.save() {
+                openrecorder_engine::err_line!(
+                    "openrecorder: removed duplicate scheduled entries but \
+                     could not save scheduled macros: {e}; the duplicates \
+                     will be cleaned up again at the next startup"
+                );
+            }
         }
     }
 
@@ -994,87 +1024,77 @@ impl ScheduledMacros {
         Self::apply_all_outcome_warning(m, &ApplyOutcome::SkippedMissingFile)
     }
 
-    /// Whether a superseded entry's OS registration still needs
-    /// its one startup removal. On macOS the plist is the record:
-    /// present means remove, absent means nothing is installed.
-    /// On Windows/Linux the applied-spec marker cannot prove a
-    /// legacy registration absent, so removal is pending until
-    /// the superseded tombstone for the entry's current spec is
-    /// recorded; editing the entry (or moving the exe) changes
-    /// the spec and re-opens the removal once, like the OneTime
-    /// expiry tombstone. No backend, nothing pending.
-    fn superseded_removal_pending(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
-        if cfg!(target_os = "macos") {
-            Self::plist_path(m, &env.launchd_dir).exists()
-        } else if let Some(spec) = self.platform_spec_key(m, env) {
-            self.applied_marker(&task_name(m)).as_deref()
-                != Some(&format!("{spec}{SUPERSEDED_REMOVED_SUFFIX}"))
-        } else {
-            false
-        }
-    }
-
-    /// Remove a superseded entry's OS registration once, leaving
-    /// the tombstone [`superseded_removal_pending`] checks for.
+    /// Remove a superseded entry's OS registration, returning
+    /// whether it is confirmed gone (so the caller may prune the
+    /// store entry). A confirmed removal leaves the superseded
+    /// tombstone in the marker ([`SUPERSEDED_REMOVED_SUFFIX`])
+    /// instead of clearing it, so an identical entry re-added
+    /// later does not look already applied while its registration
+    /// is gone.
     ///
-    /// Linux confirms the removal through the crontab script's
-    /// exit status (removing an absent block still succeeds), so
-    /// a failed removal — no `crontab` binary, say — records no
-    /// tombstone and is retried at the next startup instead of
-    /// leaving the stale block firing forever. Windows cannot
-    /// distinguish "task already gone" from a refused delete, so
-    /// it tombstones either way and logs the unconfirmed case
-    /// once, mirroring the OneTime expiry heal; re-scheduling the
-    /// file removes a refused task through `register`. On macOS
-    /// the plist's absence is itself the record, so a failed
-    /// plist removal is naturally retried while it exists.
-    fn remove_superseded_registration(&self, m: &ScheduledMacro, env: &SchedulerEnv) {
-        if cfg!(target_os = "macos") {
-            self.remove_os_registration(m, env);
+    /// Linux confirms through the crontab script's exit status
+    /// (removing an absent block still succeeds), so a failed
+    /// removal — no `crontab` binary, say — records no tombstone
+    /// and is retried at the next startup. Windows probes task
+    /// existence by exit code (`schtasks /query /tn <name>`):
+    /// absent is confirmed gone with no delete at all, present
+    /// is deleted, and a refused/unknown delete records no
+    /// tombstone and retries next startup — tombstoning an
+    /// unconfirmed delete (the previous behaviour) left a
+    /// refused task firing alongside the winner forever, only
+    /// cleanable by re-registering. On macOS the plist's absence
+    /// is itself the record, so a failed plist removal is
+    /// naturally retried while it exists. No backend confirms
+    /// nothing, so the entry is kept.
+    fn remove_superseded_registration(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
+        let confirmed = if cfg!(target_os = "macos") {
+            self.remove_os_registration(m, env)
         } else if cfg!(windows) {
-            let removed = env.runner.try_run_argv(
+            let name = task_name(m);
+            match env.runner.try_run_argv(
                 "schtasks",
-                &[
-                    "/delete".to_string(),
-                    "/tn".to_string(),
-                    task_name(m),
-                    "/f".to_string(),
-                ],
-            ) == Some(true);
-            if let Some(spec) = self.platform_spec_key(m, env) {
-                self.record_applied_marker(
-                    &task_name(m),
-                    &format!("{spec}{SUPERSEDED_REMOVED_SUFFIX}"),
-                );
-            }
-            if !removed {
-                openrecorder_engine::err_line!(
-                    "openrecorder: could not confirm removal of the superseded \
-                     scheduled task for {} (it may already be gone); \
-                     re-schedule the macro if it still runs at the old schedule",
-                    m.file
-                );
+                &["/query".to_string(), "/tn".to_string(), name.clone()],
+            ) {
+                // Task not found: already gone, nothing to delete.
+                Some(false) => true,
+                Some(true) => {
+                    env.runner.try_run_argv(
+                        "schtasks",
+                        &[
+                            "/delete".to_string(),
+                            "/tn".to_string(),
+                            name,
+                            "/f".to_string(),
+                        ],
+                    ) == Some(true)
+                }
+                None => false,
             }
         } else if cfg!(target_os = "linux") {
-            let removed = env
-                .runner
+            env.runner
                 .try_run_argv("sh", &["-c".to_string(), cron_remove_script(m)])
-                == Some(true);
-            if removed {
+                == Some(true)
+        } else {
+            false
+        };
+        if confirmed {
+            if cfg!(any(windows, target_os = "linux")) {
                 if let Some(spec) = self.platform_spec_key(m, env) {
                     self.record_applied_marker(
                         &task_name(m),
                         &format!("{spec}{SUPERSEDED_REMOVED_SUFFIX}"),
                     );
                 }
-            } else {
-                openrecorder_engine::err_line!(
-                    "openrecorder: could not remove the superseded scheduled \
-                     task for {}; will retry at the next startup",
-                    m.file
-                );
             }
+        } else {
+            openrecorder_engine::err_line!(
+                "openrecorder: could not remove the superseded scheduled \
+                 task for {}; keeping the duplicate entry and will retry \
+                 at the next startup",
+                m.file
+            );
         }
+        confirmed
     }
 
     /// Whether an OS registration for `m` is on record: the plist
@@ -1819,13 +1839,12 @@ const ONETIME_BOUNDARY_SEP: &str = "|onetime-boundary:";
 const ONETIME_EXPIRED_SEP: &str = "|onetime-expired:";
 
 /// Marker suffix: `|superseded-removed` — tombstone left after
-/// `apply_all` removes a superseded same-file entry's OS
-/// registration, so a legacy registration that recorded no marker
-/// is still removed exactly once. Deliberately NOT stripped by
-/// [`marker_spec_part`]: if the entry later becomes the winner
-/// again (the superseding entry leaves the store), its spec must
-/// not look already applied — the registration is gone, so the
-/// gate has to re-register it.
+/// `apply_all` confirms a superseded same-file entry's OS
+/// registration is gone and prunes the entry from the store.
+/// Deliberately NOT stripped by [`marker_spec_part`]: if an
+/// identical entry is later re-added, its spec must not look
+/// already applied — the registration is gone, so the gate has
+/// to re-register it.
 const SUPERSEDED_REMOVED_SUFFIX: &str = "|superseded-removed";
 
 /// How long after its effective boundary a OneTime registration may
@@ -8328,8 +8347,19 @@ mod tests {
         store.apply_all(&env);
         assert_eq!(rec.calls().len(), 1, "only the last duplicate applies");
         assert!(rec.calls()[0].1.contains("30 9 * * *"), "{:?}", rec.calls());
-        // Second startup: marker already covers the winner and the
-        // superseded entry stays skipped — no flip-flop re-installs.
+        // The displaced duplicate is pruned from the store (and
+        // the saved file), not just skipped: leaving it behind
+        // resurrected its stale schedule if the winner ever left
+        // the store.
+        assert_eq!(store.all.len(), 1, "duplicate pruned: {:?}", store.all);
+        assert_eq!(store.all[0].file, fb.to_string_lossy());
+        let disk = fs::read_to_string(dir.join("scheduled.json")).unwrap();
+        assert!(
+            disk.contains("09:30") && !disk.contains("08:00"),
+            "saved store keeps only the winner: {disk}"
+        );
+        // Second startup: marker already covers the winner and no
+        // duplicate remains — no flip-flop re-installs.
         store.apply_all(&env);
         assert_eq!(rec.calls().len(), 1, "no flip-flop on later startups");
         let _ = fs::remove_dir_all(&dir);
@@ -8357,8 +8387,8 @@ mod tests {
         stale.time = "08:00".into();
         let mut fresh = file_entry(&alias.to_string_lossy(), Frequency::Daily);
         fresh.time = "09:30".into();
-        store.all.push(stale);
-        store.all.push(fresh);
+        store.all.push(stale.clone());
+        store.all.push(fresh.clone());
 
         store.apply_all(&env);
         // Only the last spelling applies; the superseded spelling
@@ -8366,7 +8396,9 @@ mod tests {
         // registration with no marker — see the removal tests).
         assert_eq!(rec.calls().len(), 2, "{:?}", rec.calls());
         assert!(rec.calls()[0].1.contains("30 9 * * *"), "{:?}", rec.calls());
-        assert_eq!(rec.calls()[1].1, cron_remove_script(&store.all[0]));
+        assert_eq!(rec.calls()[1].1, cron_remove_script(&stale));
+        assert_eq!(store.all.len(), 1, "superseded spelling pruned");
+        assert_eq!(store.all[0].file, alias.to_string_lossy());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -8413,7 +8445,9 @@ mod tests {
             &calls[before..]
         );
         assert_eq!(calls[before].1, cron_remove_script(&stale));
-        // Second startup: stale tombstone recorded and the winner's
+        assert_eq!(store.all.len(), 1, "superseded entry pruned");
+        assert_eq!(store.all[0].file, fresh.file);
+        // Second startup: no duplicate remains and the winner's
         // spec is current — no repeat delete, no re-install.
         store.apply_all(&env);
         assert_eq!(rec.calls().len(), before + 1, "{:?}", rec.calls());
@@ -8423,9 +8457,9 @@ mod tests {
     /// Legacy variant of the removal above: the superseded
     /// spelling's registration predates the applied-spec marker,
     /// so no marker exists for it. Startup must still remove it
-    /// (once — the tombstone left behind keeps later startups
-    /// quiet), and the tombstone must not make the entry look
-    /// already applied if it later becomes the winner again.
+    /// (once — the entry is pruned from the store), and the
+    /// tombstone left behind must not make an identical entry
+    /// re-added later look already applied.
     #[cfg(target_os = "linux")]
     #[test]
     fn apply_all_removes_legacy_superseded_registration_without_marker_once() {
@@ -8463,20 +8497,28 @@ mod tests {
             &calls[before..]
         );
         assert_eq!(calls[before].1, cron_remove_script(&stale));
-        // Second startup: tombstone recorded, winner current —
+        // The superseded entry is pruned from the store and the
+        // saved file, so it cannot resurrect at its stale
+        // schedule if the winner later leaves the store; the
+        // tombstone marker remains so an identical entry re-added
+        // by hand is not dedup-skipped behind it.
+        assert_eq!(store.all.len(), 1, "superseded entry pruned");
+        assert_eq!(store.all[0].file, fresh.file);
+        let disk = fs::read_to_string(dir.join("scheduled.json")).unwrap();
+        assert!(
+            disk.contains("alias.mcr") && !disk.contains("real.mcr"),
+            "saved store keeps only the winner: {disk}"
+        );
+        assert!(
+            store
+                .applied_marker(&task_name(&stale))
+                .is_some_and(|m| m.ends_with(SUPERSEDED_REMOVED_SUFFIX)),
+            "tombstone recorded"
+        );
+        // Second startup: no duplicate remains, winner current —
         // no repeat delete, no re-install.
         store.apply_all(&env);
         assert_eq!(rec.calls().len(), before + 1, "{:?}", rec.calls());
-
-        // The superseding entry leaves the store: the formerly
-        // superseded entry is the winner again and its (removed)
-        // registration must be re-installed, not dedup-skipped
-        // behind the tombstone.
-        store.all = vec![stale.clone()];
-        store.apply_all(&env);
-        let calls = rec.calls();
-        assert_eq!(calls.len(), before + 2, "{:?}", &calls[before..]);
-        assert!(calls[before + 1].1.contains("0 8 * * *"), "{:?}", calls);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -8520,6 +8562,16 @@ mod tests {
             store.applied_marker(&task_name(&stale)).is_none(),
             "no tombstone for an unconfirmed removal"
         );
+        assert_eq!(
+            store.all.len(),
+            2,
+            "unconfirmed removal keeps the duplicate entry for retry"
+        );
+        // A later startup with a working backend completes the
+        // removal and prunes the duplicate.
+        store.apply_all(&env);
+        assert_eq!(store.all.len(), 1, "duplicate pruned after retry");
+        assert_eq!(store.all[0].file, fresh.file);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -8601,6 +8653,7 @@ mod tests {
         for e in [&stale, &fresh, &other] {
             assert_eq!(store.apply(e, &env), ApplyOutcome::Applied);
         }
+        let (fresh_file, other_file) = (fresh.file.clone(), other.file.clone());
         store.all = vec![stale, fresh, other];
         let before = rec.calls().len();
 
@@ -8610,6 +8663,145 @@ mod tests {
             before,
             "no removal or re-install: {:?}",
             &rec.calls()[before..]
+        );
+        // The stale entry is still pruned from the store: the
+        // later same-slot entry owns that registration, and the
+        // even later same-file entry owns the macro's schedule.
+        assert_eq!(store.all.len(), 2, "stale entry pruned: {:?}", store.all);
+        assert_eq!(store.all[0].file, fresh_file);
+        assert_eq!(store.all[1].file, other_file);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Slot chain: two spellings of one file share a task slot
+    /// and a third spelling (different slot) wins by identity.
+    /// The shared-slot task belongs to neither winner, so the
+    /// sweep must remove it exactly once (through the later
+    /// slot-sharer) and prune both displaced entries.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_prunes_same_slot_same_file_chain() {
+        let dir = tmpdir("apply_all_same_file_chain");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("other")).unwrap();
+        let real = dir.join("real.mcr");
+        fs::write(&real, "DELAY : 1\n").unwrap();
+        let alias = dir.join("alias.mcr");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let other_alias = dir.join("other").join("alias.mcr");
+        std::os::unix::fs::symlink(&real, &other_alias).unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let stale = file_entry(&alias.to_string_lossy(), Frequency::Daily);
+        let middle = file_entry(&other_alias.to_string_lossy(), Frequency::Weekly);
+        let fresh = file_entry(&real.to_string_lossy(), Frequency::Monthly);
+        for e in [&stale, &middle, &fresh] {
+            assert_eq!(store.apply(e, &env), ApplyOutcome::Applied);
+        }
+        store.all = vec![stale, middle.clone(), fresh.clone()];
+        let before = rec.calls().len();
+
+        store.apply_all(&env);
+        let calls = rec.calls();
+        assert_eq!(
+            calls.len(),
+            before + 1,
+            "exactly the shared-slot removal runs: {:?}",
+            &calls[before..]
+        );
+        assert_eq!(calls[before].1, cron_remove_script(&middle));
+        assert_eq!(store.all.len(), 1, "both displaced entries pruned");
+        assert_eq!(store.all[0].file, fresh.file);
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), before + 1, "quiet afterwards");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Windows: a superseded task that still exists but whose
+    /// delete is refused must not be tombstoned/pruned — the
+    /// entry stays so the next startup retries, instead of the
+    /// task firing alongside the winner forever. A task already
+    /// gone is confirmed by the existence probe with no delete.
+    #[cfg(windows)]
+    #[test]
+    fn apply_all_windows_superseded_delete_refused_retries() {
+        #[derive(Clone)]
+        struct QueryRec {
+            rec: Rec,
+            exists: bool,
+            delete_ok: bool,
+        }
+        impl CommandRunner for QueryRec {
+            fn run(&self, program: &str, args: &str) {
+                self.rec.run(program, args);
+            }
+            fn run_argv(&self, program: &str, args: &[String]) {
+                self.rec.run_argv(program, args);
+            }
+            fn try_run_argv(&self, program: &str, args: &[String]) -> Option<bool> {
+                self.run_argv(program, args);
+                match args.first().map(String::as_str) {
+                    Some("/query") => Some(self.exists),
+                    Some("/delete") => Some(self.delete_ok),
+                    _ => Some(true),
+                }
+            }
+        }
+
+        let dir = tmpdir("apply_all_win_superseded");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.mcr");
+        fs::write(&real, "DELAY : 1\n").unwrap();
+        let alias = dir.join("alias.mcr");
+        fs::hard_link(&real, &alias).unwrap();
+        let stale = file_entry(&real.to_string_lossy(), Frequency::Daily);
+        let fresh = file_entry(&alias.to_string_lossy(), Frequency::Weekly);
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        assert_eq!(store.apply(&fresh, &env), ApplyOutcome::Applied);
+        store.all = vec![stale.clone(), fresh.clone()];
+
+        // Task exists, delete refused: entry kept, no tombstone.
+        let refused = QueryRec {
+            rec: Rec::default(),
+            exists: true,
+            delete_ok: false,
+        };
+        let refused_env = test_env(refused.clone(), dir.join("LaunchAgents"));
+        store.apply_all(&refused_env);
+        assert_eq!(store.all.len(), 2, "refused delete keeps the entry");
+        assert!(
+            store.applied_marker(&task_name(&stale)).is_none(),
+            "no tombstone for a refused delete"
+        );
+        assert!(
+            refused
+                .rec
+                .calls()
+                .iter()
+                .any(|(_, a)| a.contains("/delete")),
+            "delete attempted: {:?}",
+            refused.rec.calls()
+        );
+
+        // Task already gone: probe confirms, no delete, pruned.
+        let gone = QueryRec {
+            rec: Rec::default(),
+            exists: false,
+            delete_ok: false,
+        };
+        let gone_env = test_env(gone.clone(), dir.join("LaunchAgents"));
+        store.apply_all(&gone_env);
+        assert_eq!(store.all.len(), 1, "gone task prunes the duplicate");
+        assert!(
+            !gone.rec.calls().iter().any(|(_, a)| a.contains("/delete")),
+            "no delete for an absent task: {:?}",
+            gone.rec.calls()
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -9174,6 +9366,8 @@ mod tests {
             marker.ends_with(SUPERSEDED_REMOVED_SUFFIX),
             "removal tombstoned: {marker}"
         );
+        assert_eq!(store.all.len(), 1, "displaced entry pruned at startup");
+        assert_eq!(store.all[0].file, fresh.file);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -11513,6 +11707,12 @@ mod tests {
                 .any(|(_, args)| *args == cron_remove_script(&alias_entry)),
             "superseded removal must not fire on unknown identity: {:?}",
             rec.calls()
+        );
+        assert_eq!(
+            store2.all.len(),
+            2,
+            "unknown identity prunes nothing: {:?}",
+            store2.all
         );
         let _ = fs::remove_dir_all(&dir);
     }
