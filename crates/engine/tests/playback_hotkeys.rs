@@ -8,7 +8,9 @@
 //! re-arm path (`rearm_playback_chord`) therefore:
 //!   * skips a chord still tracked as armed and identical to the desired one,
 //!   * unregisters a STALE tracked chord before registering the new one,
-//!   * leaves tracking untouched when the settings vk is `<= 0`.
+//!   * drops the live chord on an explicit unbind (`vk == 0`),
+//!   * leaves tracking untouched on a corrupt vk (negative or past
+//!     the byte range).
 //!
 //! Losing track of a live registration orphans it: the guarded unregister
 //! (WAIT FOR USER's `PlaybackForm.PausePlayWaitForUser` `.Registered`-flag
@@ -404,11 +406,16 @@ GOTO : x
     ));
 }
 
-/// `vk <= 0` leaves tracking untouched: a settings edit that blanks a hotkey
-/// mid-playback must not drop the still-armed chord (the specified behaviour only ever
-/// registers non-empty hotkeys; a live registration outlives the edit).
+/// `vk == 0` is an explicit unbind (the capture control's
+/// Backspace/Delete clear): re-arming drops the live chord instead
+/// of leaving the old, now-undocumented chord armed while the UI
+/// shows "None". A corrupt vk (negative, or past the byte range)
+/// is foreign data, not an unbind: it leaves tracking untouched —
+/// attempting it would drop the live chord and then fail (or plant
+/// a dead entry on a backend that accepts any VK). Neither state
+/// wedges the slot: a later valid edit re-arms normally.
 #[test]
-fn nonpositive_vk_leaves_tracking_untouched() {
+fn zero_vk_unbinds_and_corrupt_vk_leaves_tracking_untouched() {
     let rig = Rig::new();
     let engine = PlaybackEngine::new(
         Box::new(rig.clone()),
@@ -418,13 +425,52 @@ fn nonpositive_vk_leaves_tracking_untouched() {
     engine.register_playback_hotkeys();
     rig.clear_log();
 
+    // Abort unbound (0), pause corrupt (-1).
     let mut settings = Settings::default();
     settings.abort_play_key = 0;
     settings.pause_play_key = -1;
     engine.set_settings(settings);
     engine.register_playback_hotkeys();
 
-    // No host traffic at all — neither unregister nor register.
+    // Only the unbind reaches the host: abort released once,
+    // nothing registered, pause chord untouched and still armed.
+    assert_eq!(rig.count_calls("unregister_hotkey", "vk=81"), 1);
+    assert_eq!(rig.count_calls("unregister_hotkey", "vk=80"), 0);
+    assert_eq!(rig.count_calls("try_register_hotkey", ""), 0);
+    assert!(!rig.hotkey_armed(ABORT_VK, HotkeyModifiers::CONTROL));
+    assert!(rig.hotkey_armed(PAUSE_VK, HotkeyModifiers::CONTROL));
+
+    // Swap the roles, with an out-of-byte-range corrupt value:
+    // abort corrupt (999), pause unbound (0). The corrupt abort
+    // must not resurrect or register anything; pause drops.
+    rig.clear_log();
+    let mut settings = Settings::default();
+    settings.abort_play_key = 999;
+    settings.pause_play_key = 0;
+    engine.set_settings(settings);
+    engine.register_playback_hotkeys();
+    assert_eq!(rig.count_calls("unregister_hotkey", "vk=80"), 1);
+    assert_eq!(rig.count_calls("try_register_hotkey", ""), 0);
+    assert!(!rig.hotkey_armed(PAUSE_VK, HotkeyModifiers::CONTROL));
+
+    // Recovery: valid chords re-arm after unbind/corrupt edits —
+    // the slots are not wedged and valid keys are not swallowed.
+    rig.clear_log();
+    engine.set_settings(Settings::default());
+    engine.register_playback_hotkeys();
+    assert_eq!(rig.count_calls("try_register_hotkey", "vk=81"), 1);
+    assert_eq!(rig.count_calls("try_register_hotkey", "vk=80"), 1);
+    assert!(rig.hotkey_armed(ABORT_VK, HotkeyModifiers::CONTROL));
+    assert!(rig.hotkey_armed(PAUSE_VK, HotkeyModifiers::CONTROL));
+
+    // A corrupt edit on top of live chords leaves both armed and
+    // tracked: the guarded unregister still releases them.
+    rig.clear_log();
+    let mut settings = Settings::default();
+    settings.abort_play_key = -5;
+    settings.pause_play_key = 256;
+    engine.set_settings(settings);
+    engine.register_playback_hotkeys();
     assert_eq!(
         rig.calls().len(),
         0,
@@ -434,8 +480,6 @@ fn nonpositive_vk_leaves_tracking_untouched() {
     assert!(rig.hotkey_armed(ABORT_VK, HotkeyModifiers::CONTROL));
     assert!(rig.hotkey_armed(PAUSE_VK, HotkeyModifiers::CONTROL));
 
-    // The stale-but-armed chords are still tracked: the guarded unregister
-    // releases them normally.
     engine.unregister_playback_hotkeys();
     assert_eq!(rig.count_calls("unregister_hotkey", "vk=81"), 1);
     assert_eq!(rig.count_calls("unregister_hotkey", "vk=80"), 1);

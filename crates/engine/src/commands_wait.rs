@@ -14,7 +14,7 @@ use crate::command::{
 };
 use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::keys_representation;
-use crate::primitives::{canonical_hotkey_vk, HotkeyModifiers};
+use crate::primitives::{canonical_hotkey_vk, is_armable_hotkey_vk, HotkeyModifiers};
 
 /// Port of `RepeatCommand`. Runtime loop state lives in `RepeatState` on
 /// `CommandContext::repeaters` (the specified keeps it on the command object).
@@ -402,11 +402,12 @@ impl MacroCommand for WaitForUserCommand {
                 );
             }
         } else {
-            // Specified skips the wait entirely when the hotkey can't register.
-            // `key <= 0` can never register (`Hotkey.Empty`/`Register`
-            // throws → `GetCanRegister` false; Windows `RegisterHotKey`
-            // fails) — macOS `try_register_hotkey` would otherwise accept
-            // the dead chord and wait forever.
+            // The wait is skipped entirely when the hotkey can't
+            // register. An unarmable `key` (unbound, negative, or
+            // past the byte range — a hand-edited macro file can
+            // carry any int) can never register on some backends,
+            // and a backend that accepts any VK would otherwise
+            // arm the dead chord and wait forever.
             // A stored resume chord identical to the abort chord
             // (alias spellings of one physical key and stray
             // modifier bits outside Alt|Control|Shift|Win — which
@@ -419,14 +420,14 @@ impl MacroCommand for WaitForUserCommand {
             // wait. Give the abort chord the single registration
             // slot and warn once; the wait then ends via that chord
             // (as a stop), its timeout, or playback stop.
-            let abort_chord_conflict = self.key > 0
-                && ctx.settings.abort_play_key > 0
+            let abort_chord_conflict = is_armable_hotkey_vk(self.key)
+                && is_armable_hotkey_vk(ctx.settings.abort_play_key)
                 && canonical_hotkey_vk(self.key)
                     == canonical_hotkey_vk(ctx.settings.abort_play_key)
                 && self.modifiers.canonical() == ctx.settings.abort_play_key_mod.canonical();
             let flag = return_flow.clone();
             let ok = !abort_chord_conflict
-                && self.key > 0
+                && is_armable_hotkey_vk(self.key)
                 && ctx.host.try_register_hotkey(
                     self.key,
                     self.modifiers,
@@ -440,16 +441,15 @@ impl MacroCommand for WaitForUserCommand {
                 // tail — it does not return early.
                 return_flow.store(true, Ordering::SeqCst);
             }
-            // C# registers the abort hotkey unconditionally in the
-            // non-WaitForAnything branch — even when the resume chord
-            // failed to register. But `GetCanRegister` returns false for
-            // an empty chord (`Hotkey.Empty` -> `Register` throws
-            // NotSupportedException), so `AbortPlayKey == 0` never
-            // registers — same guard as the resume chord above
-            // (`> 0`, not `!= 0`: macOS accepts any vk including 0).
+            // The abort hotkey registers unconditionally in the
+            // non-WaitForAnything branch — even when the resume
+            // chord failed to register — except an unarmable abort
+            // VK (unbound or corrupt) never registers: same guard
+            // as the resume chord above, since a backend that
+            // accepts any VK would plant a dead abort entry.
             let abort_flag = abort_macro.clone();
             let resume_flag = return_flow.clone();
-            let abort_registered = ctx.settings.abort_play_key > 0
+            let abort_registered = is_armable_hotkey_vk(ctx.settings.abort_play_key)
                 && ctx.host.try_register_hotkey(
                     ctx.settings.abort_play_key,
                     ctx.settings.abort_play_key_mod,
@@ -468,7 +468,7 @@ impl MacroCommand for WaitForUserCommand {
                         .to_string(),
                 );
             }
-            if ctx.settings.abort_play_key > 0 && !abort_registered {
+            if is_armable_hotkey_vk(ctx.settings.abort_play_key) && !abort_registered {
                 // The playback abort/pause chords are unarmed for
                 // the whole wait, so a failed registration here
                 // leaves no abort hotkey at all until the wait
@@ -2195,12 +2195,14 @@ mod tests {
     // ---- WAIT/DELAY boundary audit pins (2026-12-16) ----
 
     #[test]
-    fn wait_for_user_nonpositive_key_never_registers_resume_chord() {
-        // `key <= 0` can never register (`Hotkey.Empty` throws in
-        // `GetCanRegister`), so the wait is skipped entirely — but the
-        // abort chord is still registered (and deferred-unregistered)
-        // exactly like the resume-register-failure path.
-        for key in [0, -5] {
+    fn wait_for_user_unarmable_key_never_registers_resume_chord() {
+        // An unarmable key (unbound, negative, or past the byte
+        // range from a hand-edited file) can never register, so
+        // the wait is skipped entirely instead of arming a dead
+        // chord and waiting forever — but the abort chord is
+        // still registered (and deferred-unregistered) exactly
+        // like the resume-register-failure path.
+        for key in [0, -5, 999] {
             let mut f = Fixture::new();
             let mut cmd = WaitForUserCommand::new();
             cmd.wait_for_anything = false;

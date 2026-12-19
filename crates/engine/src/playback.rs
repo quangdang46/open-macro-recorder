@@ -75,8 +75,8 @@ use crate::command::{
 use crate::commands::flow::{skip_to_else_or_endif, skip_to_endif};
 use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::{
-    effective_hotkey_chord, hotkey_chords_collide, HotkeyModifiers, KeyboardEventType,
-    MouseEventCodes,
+    effective_hotkey_chord, hotkey_chords_collide, is_armable_hotkey_vk, HotkeyModifiers,
+    KeyboardEventType, MouseEventCodes,
 };
 use crate::settings::Settings;
 
@@ -1610,21 +1610,23 @@ impl Shared {
     /// chord phase 2 must register (`None` = nothing to register).
     ///
     /// `vk == 0` is an explicit unbind (the capture control's
-    /// Backspace/Delete clear, `Hotkey.Empty`): the live registration
-    /// is dropped like any other settings edit this re-arm applies
-    /// live, instead of leaving the old chord armed while the UI
-    /// shows "None". A NEGATIVE vk is corrupt/foreign data, not an
-    /// unbind: it leaves tracking untouched, since attempting it
-    /// would unregister the tracked chord and then fail
-    /// `try_register_hotkey`, leaving nothing armed (and registering
-    /// it would plant a dead entry on backends that accept any VK).
+    /// Backspace/Delete clear): the live registration is dropped
+    /// like any other settings edit this re-arm applies live,
+    /// instead of leaving the old chord armed while the UI shows
+    /// "None". A corrupt vk (negative, or past the byte range —
+    /// see `is_armable_hotkey_vk`) is foreign data, not an unbind:
+    /// it leaves tracking untouched, since attempting it would
+    /// unregister the tracked chord and then fail
+    /// `try_register_hotkey`, leaving nothing armed (and on
+    /// backends that accept any VK it would plant a dead tracked
+    /// entry that swallows the slot until the next valid edit).
     fn prepare_playback_chord(
         &self,
         slot: &Mutex<Option<(i32, HotkeyModifiers)>>,
         vk: i32,
         mods: HotkeyModifiers,
     ) -> Option<(i32, HotkeyModifiers)> {
-        if vk < 0 {
+        if vk != 0 && !is_armable_hotkey_vk(vk) {
             return None;
         }
         let current = *self.playback_lock_chord(slot);

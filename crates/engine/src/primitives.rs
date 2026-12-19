@@ -387,17 +387,30 @@ pub const fn effective_hotkey_chord(vk: i32, mods: HotkeyModifiers) -> (i32, Hot
     (canonical_hotkey_vk(vk), mods.canonical())
 }
 
+/// Whether a stored VK can arm as a hotkey at all. VKs are byte
+/// codes: `0` is the explicit unbind, and anything outside
+/// `1..=255` (negative, or a hand-edited value like 999) is corrupt
+/// data — the settings/trailer loaders already drop it to unbound,
+/// but a value reaching registration directly must never be handed
+/// to a backend: some reject it (leaving the caller believing a
+/// chord was attempted) and some accept any VK, planting a dead
+/// entry that can never fire.
+pub const fn is_armable_hotkey_vk(vk: i32) -> bool {
+    vk >= 1 && vk <= 255
+}
+
 /// Whether two stored chords arm as the same physical chord (see
-/// [`effective_hotkey_chord`]). An unbound or corrupt VK (`<= 0`)
-/// arms nothing, so it collides with nothing.
+/// [`effective_hotkey_chord`]). An unbound or corrupt VK (see
+/// [`is_armable_hotkey_vk`]) arms nothing, so it collides with
+/// nothing.
 pub const fn hotkey_chords_collide(
     a_vk: i32,
     a_mods: HotkeyModifiers,
     b_vk: i32,
     b_mods: HotkeyModifiers,
 ) -> bool {
-    a_vk > 0
-        && b_vk > 0
+    is_armable_hotkey_vk(a_vk)
+        && is_armable_hotkey_vk(b_vk)
         && canonical_hotkey_vk(a_vk) == canonical_hotkey_vk(b_vk)
         && a_mods.canonical().0 == b_mods.canonical().0
 }
@@ -1428,6 +1441,14 @@ mod tests {
         // Unbound/corrupt VKs arm nothing and collide with nothing.
         assert!(!hotkey_chords_collide(0, M::CONTROL, 0, M::CONTROL));
         assert!(!hotkey_chords_collide(-1, M::CONTROL, -1, M::CONTROL));
+        assert!(!hotkey_chords_collide(999, M::CONTROL, 999, M::CONTROL));
+        assert!(!hotkey_chords_collide(256, M::CONTROL, 0x51, M::CONTROL));
+        // Byte-range edges stay armable.
+        assert!(is_armable_hotkey_vk(1));
+        assert!(is_armable_hotkey_vk(255));
+        assert!(!is_armable_hotkey_vk(0));
+        assert!(!is_armable_hotkey_vk(-1));
+        assert!(!is_armable_hotkey_vk(256));
         assert_eq!(
             effective_hotkey_chord(0x11, M(0x4000 | 2)),
             (0xA2, M::CONTROL)
