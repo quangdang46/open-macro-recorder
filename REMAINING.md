@@ -7,6 +7,40 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head 8963415: engine block_/warning_gate/
+  step_limit/recent 42/0+1 ignored, app scheduler 118/0, `-j1`;
+  slice cross-checks for x86_64-pc-windows-gnu and
+  aarch64-apple-darwin pass): on Linux every block-input
+  success-to-failure transition now warns again — a success
+  re-arms the re-block warning identity without refunding the
+  per-kind/total dialog caps, so a flapping grab still stops at
+  5 dialogs plus a summary and then logs only, while the generic
+  unavailable warning is not re-armed and repeated failures with
+  no success between stay silent; step-limit regexes with zero
+  candidates were audited and deliberately not probed (the limit
+  is a property of pattern × candidate, the empty-candidate
+  branch is correct, and a synthetic probe would both miss real
+  shapes and false-warn on correct runs), with the zero-candidate
+  behaviour now pinned for IF/WAIT PROCESS and IF/WAIT WINDOW;
+  Recent canonicalisation was audited already bounded (one shared
+  500ms budget per load, detached worker, 5-minute skip registry),
+  and the skip now also outlives its TTL while the abandoned
+  worker is still parked in the filesystem call, so a hard-mounted
+  dead share parks at most one worker per distinct spelling
+  instead of one per TTL expiry; and scheduler startup heal now
+  prunes a displaced duplicate entry from the store once its OS
+  registration is confirmed gone (same-slot duplicates prune
+  without a delete, unconfirmed deletes keep the entry and retry
+  next startup, unknown identity is never displaced, and Windows
+  probes `schtasks /query` so a refused delete is no longer
+  tombstoned into running beside the winner forever). Residuals:
+  a pattern catastrophic only on a future candidate warns when
+  that candidate appears (by design), one Recent record can still
+  spend up to ~1s across add+save while dead entries first enter
+  the skip registry, Windows `heal_expired_onetime` still
+  tombstones an unconfirmed delete, and real Windows/macOS/
+  desktop behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head ef57e3e: engine warn/process_match/block_/
   macos_pure/session filters 103/0+2 ignored `-j1`; engine
   `--lib --tests` cross-check for aarch64-apple-darwin pass):
