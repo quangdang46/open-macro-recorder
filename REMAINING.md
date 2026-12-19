@@ -7,6 +7,40 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head ceb4845: engine settings_store+csharp_runner
+  159/0, app scheduler 113/0; slice cross-checks for
+  x86_64-pc-windows-gnu and aarch64-apple-darwin pass): another
+  user's JSON store or backup is never moved or replaced —
+  preserve-aside leaves an other-owned unreadable/over-cap store
+  (incl. via symlink/hardlink) in place and the save is refused
+  with the bytes intact, an other-owned or non-regular `.bak`
+  slot (regular/symlink/hardlink) is bypassed for the first own
+  slot (`.bak`…`.bak.15`, reused across preserves, never written
+  through a symlink), and own-file atomic 0600 backup behaviour
+  is unchanged; RUN CSHARP on Linux tracks descendants
+  (pid+starttime, 50ms `/proc` sweeps while a phase runs) so
+  stop/timeout/interrupt also kill grandchildren that setsid
+  and orphan themselves, in probe/build/run including the
+  terminal-stdin run, without killing pid-reused or unrelated
+  processes and without killing anything on normal completion;
+  and the probe-rotation sidecar load now streams end to end in
+  8 KiB chunks (encoding sniff, incremental decode, strict JSON
+  validation that buffers a string only while it fits the
+  retention budget), so peak memory no longer scales with the
+  16 MiB file cap (measured ~4.96 MiB live for a >12 MiB file,
+  pinned <6 MiB) with retention/dedup/malformed-tail/salvage
+  semantics unchanged. Residuals: a readable-corrupt store whose
+  16 backup slots are all blocked still saves best-effort, a
+  small owner-check-to-rename TOCTOU remains on preserve-aside,
+  Windows ACL ownership is not visible at this layer, `.bak.N`
+  litter is not auto-cleaned, a grandchild that daemonizes and
+  loses its parent chain entirely between 50ms sweeps (or before
+  the first) still escapes polling, a SIGKILLed recorder cannot
+  clean up setsid grandchildren, macOS setsid+orphan
+  grandchildren still escape, sidecar salvage still materializes
+  within its proven 4 MiB bound, and real Windows/macOS/desktop
+  behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head 92346e4: engine csharp_runner+settings_store
   133/0, app scheduler 110/0; slice cross-checks for
   x86_64-pc-windows-gnu and aarch64-apple-darwin pass): RUN CSHARP
