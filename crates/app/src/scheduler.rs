@@ -2519,15 +2519,35 @@ fn put_back_probe_rotation(rotation: Vec<String>) {
 
 /// `primary` in order, then any `extra` spellings not already
 /// present, also in order. Duplicates and empties never enter.
+/// Hash-set dedup: the persisted rotation is user-touchable
+/// input, and a linear `contains` scan per spelling made a
+/// bloated sidecar quadratic at startup.
 fn merge_probe_rotation(primary: Vec<String>, extra: &[String]) -> Vec<String> {
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(primary.len() + extra.len());
     let mut merged: Vec<String> = Vec::with_capacity(primary.len() + extra.len());
     for spelling in primary.into_iter().chain(extra.iter().cloned()) {
-        if !spelling.is_empty() && !merged.contains(&spelling) {
+        if !spelling.is_empty() && seen.insert(spelling.clone()) {
             merged.push(spelling);
         }
     }
     merged
 }
+
+/// Bounds on the persisted rotation. The sidecar is a
+/// regenerable cache, not user data: retaining more than this
+/// only bloats every later batch (the loaded list is merged
+/// into the process-wide rotation and re-scanned per batch),
+/// while dropping the tail is self-healing — the head (most
+/// starved) resolves first, and whatever starves next is
+/// re-derived and re-persisted by that batch. The entry cap
+/// is far above any plausible schedule count; the byte cap
+/// additionally stops one giant hand-mangled spelling (the
+/// store read itself already caps the file, but a single
+/// multi-MB string fits under that) from being retained and
+/// re-serialized forever.
+const MAX_PROBE_ROTATION_ENTRIES: usize = 8192;
+const MAX_PROBE_ROTATION_BYTES: usize = 4 * 1024 * 1024;
 
 /// Rotation sidecar path: `scheduled.json` ->
 /// `scheduled.probe-rotation.json`, next to the store like the
@@ -2539,8 +2559,14 @@ fn probe_rotation_path(store_path: &Path) -> PathBuf {
 /// Deferred spellings persisted by the last store-backed batch;
 /// missing/corrupt/non-array sidecar -> empty (the batch then
 /// probes in store order, exactly as before rotation existed).
-/// Non-string and duplicate entries are dropped per-entry, so
-/// one hand-mangled element cannot take the whole list down.
+/// The guarded store read fails fast on a non-regular node
+/// (FIFO/device/directory, including through a symlink) and
+/// caps the file size, so a planted or sync-mangled sidecar
+/// cannot block or stream into startup. Non-string, duplicate
+/// and empty entries are dropped per-entry, so one
+/// hand-mangled element cannot take the whole list down, and
+/// retention is bounded (see [`MAX_PROBE_ROTATION_ENTRIES`]):
+/// an over-budget spelling is skipped, not fatal to the rest.
 fn load_probe_rotation(store_path: &Path) -> Vec<String> {
     let entries = match eng::read_store_text(&probe_rotation_path(store_path))
         .ok()
@@ -2549,12 +2575,22 @@ fn load_probe_rotation(store_path: &Path) -> Vec<String> {
         Some(serde_json::Value::Array(entries)) => entries,
         _ => return Vec::new(),
     };
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut rotation: Vec<String> = Vec::new();
+    let mut bytes = 0usize;
     for entry in entries {
+        if rotation.len() >= MAX_PROBE_ROTATION_ENTRIES {
+            break;
+        }
         if let serde_json::Value::String(spelling) = entry {
-            if !spelling.is_empty() && !rotation.contains(&spelling) {
-                rotation.push(spelling);
+            if spelling.is_empty()
+                || bytes + spelling.len() > MAX_PROBE_ROTATION_BYTES
+                || !seen.insert(spelling.clone())
+            {
+                continue;
             }
+            bytes += spelling.len();
+            rotation.push(spelling);
         }
     }
     rotation
@@ -2563,25 +2599,73 @@ fn load_probe_rotation(store_path: &Path) -> Vec<String> {
 /// Persist the deferred spellings for the next startup;
 /// an empty rotation removes the sidecar so no stale file
 /// lingers once every spelling resolves inside one batch.
-/// Best-effort (see [`sched_file_keys_for_store`]).
+/// Best-effort (see [`sched_file_keys_for_store`]) — but not
+/// silent: a persistently failing save (unwritable config
+/// dir, a directory/FIFO squatting on the sidecar path) would
+/// otherwise re-starve the same tail on every launch with no
+/// diagnostic anywhere, so failures warn once per batch.
+/// Only the bounded head is written (see
+/// [`MAX_PROBE_ROTATION_ENTRIES`]), matching what the next
+/// load would retain anyway. The write itself is the shared
+/// atomic store writer: tmp+rename (a concurrent instance's
+/// save is last-writer-wins, never torn; the loser re-derives
+/// its starved tail next batch), owner-only on unix, refusing
+/// a non-regular destination instead of blocking on it, and
+/// following a symlinked sidecar to its target like every
+/// other store (a corrupt/wrong-shaped target is `.bak`-
+/// preserved first by [`eng::preserve_corrupt_store`]).
 fn save_probe_rotation(store_path: &Path, rotation: &[String]) {
     let path = probe_rotation_path(store_path);
-    if rotation.is_empty() {
-        // Only remove a sidecar that still parses as an array:
-        // a corrupt file's bytes are preserved as `.bak` first,
-        // like the applied-spec sidecar's empty-map delete.
-        if path.exists() {
-            eng::preserve_corrupt_store(&path, eng::StoreShape::Array);
-            let _ = fs::remove_file(&path);
+    let mut bytes = 0usize;
+    let bounded: Vec<&String> = rotation
+        .iter()
+        .filter(|spelling| {
+            if bytes + spelling.len() > MAX_PROBE_ROTATION_BYTES {
+                return false;
+            }
+            bytes += spelling.len();
+            true
+        })
+        .take(MAX_PROBE_ROTATION_ENTRIES)
+        .collect();
+    if bounded.is_empty() {
+        // Remove only a regular file or a symlink (the link
+        // itself; its target is untouched): a FIFO/device/
+        // directory squatting on the path is not ours to
+        // delete, and `exists()` would also miss a dangling
+        // symlink. A corrupt regular file's bytes are
+        // preserved as `.bak` first, like the applied-spec
+        // sidecar's empty-map delete.
+        match fs::symlink_metadata(&path) {
+            Ok(md) if md.file_type().is_file() || md.file_type().is_symlink() => {
+                eng::preserve_corrupt_store(&path, eng::StoreShape::Array);
+                if let Err(e) = fs::remove_file(&path) {
+                    openrecorder_engine::err_line!(
+                        "openrecorder: could not remove stale probe-rotation sidecar {}: {e}",
+                        path.display()
+                    );
+                }
+            }
+            Ok(_) => openrecorder_engine::err_line!(
+                "openrecorder: probe-rotation sidecar {} is not a regular file; leaving it in place",
+                path.display()
+            ),
+            Err(_) => {}
         }
         return;
     }
-    if let Ok(json) = serde_json::to_string(rotation) {
+    if let Ok(json) = serde_json::to_string(&bounded) {
         if let Some(dir) = path.parent() {
             let _ = fs::create_dir_all(dir);
         }
         eng::preserve_corrupt_store(&path, eng::StoreShape::Array);
-        let _ = eng::write_json_atomic(&path, &json);
+        if let Err(e) = eng::write_json_atomic(&path, &json) {
+            openrecorder_engine::err_line!(
+                "openrecorder: could not persist probe rotation to {}: {e}; \
+                 starved spellings may probe last again next launch",
+                path.display()
+            );
+        }
     }
 }
 
@@ -2654,8 +2738,9 @@ where
     // the subset still inside their skip window (unknown
     // without probing).
     let mut batch: Vec<String> = Vec::new();
+    let mut batch_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for spelling in spellings {
-        if !spelling.is_empty() && !batch.iter().any(|b| b == spelling) {
+        if !spelling.is_empty() && batch_seen.insert(spelling) {
             batch.push((*spelling).to_string());
         }
     }
@@ -2673,9 +2758,14 @@ where
     // Work order: previously starved spellings first (rotation
     // order), then the rest in first-seen order. Skip-window
     // spellings never enter the work list.
+    let batch_set: std::collections::HashSet<&str> = batch.iter().map(String::as_str).collect();
     let mut work: Vec<String> = Vec::new();
+    let mut work_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for spelling in rotation.iter().chain(batch.iter()) {
-        if batch.contains(spelling) && !skipped.contains(spelling) && !work.contains(spelling) {
+        if batch_set.contains(spelling.as_str())
+            && !skipped.contains(spelling)
+            && work_seen.insert(spelling.as_str())
+        {
             work.push(spelling.clone());
         }
     }
@@ -2803,10 +2893,12 @@ fn next_probe_rotation(
     skipped: &std::collections::HashSet<String>,
     starved: Vec<String>,
 ) -> Vec<String> {
+    let batch_set: std::collections::HashSet<&str> = batch.iter().map(String::as_str).collect();
+    let mut seen: std::collections::HashSet<String> = starved.iter().cloned().collect();
     let mut next = starved;
     for spelling in previous {
-        let retain = !batch.contains(spelling) || skipped.contains(spelling);
-        if retain && !next.contains(spelling) {
+        let retain = !batch_set.contains(spelling.as_str()) || skipped.contains(spelling);
+        if retain && seen.insert(spelling.clone()) {
             next.push(spelling.clone());
         }
     }
@@ -7585,6 +7677,113 @@ mod tests {
         save_probe_rotation(&store_path, &["rot-5".to_string()]);
         assert_eq!(load_probe_rotation(&store_path), ["rot-5".to_string()]);
         assert!(dir.join("scheduled.probe-rotation.json.bak").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The rotation sidecar is a regenerable cache in a
+    /// user-touchable config dir, so a hand-mangled or
+    /// sync-duplicated one must not hang or bloat startup: the
+    /// load is entry/byte bounded (head kept — it is the most
+    /// starved), wrong-typed/duplicate/empty entries drop
+    /// per-entry, and a non-regular node at the sidecar path
+    /// (FIFO, directory, symlink to one) neither blocks the
+    /// load/save nor gets deleted by an empty save. A normal
+    /// save lands owner-only.
+    #[test]
+    fn sched_probe_rotation_sidecar_load_is_bounded_and_nonregular_safe() {
+        let dir = tmpdir("rotation_bounds");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("scheduled.json");
+        let sidecar = probe_rotation_path(&store_path);
+
+        // Wrong types, duplicates and empties drop per-entry.
+        fs::write(&sidecar, r#"["a", 1, null, "a", "", {"x":1}, "b"]"#).unwrap();
+        assert_eq!(load_probe_rotation(&store_path), ["a", "b"]);
+
+        // An oversized list is truncated to the head, not
+        // retained (and deduped) whole.
+        let many: Vec<String> = (0..20_000).map(|i| format!("spelling-{i}")).collect();
+        fs::write(&sidecar, serde_json::to_string(&many).unwrap()).unwrap();
+        let loaded = load_probe_rotation(&store_path);
+        assert_eq!(loaded.len(), 8192, "load must cap retained entries");
+        assert_eq!(loaded.first().map(String::as_str), Some("spelling-0"));
+        assert_eq!(loaded.last().map(String::as_str), Some("spelling-8191"));
+
+        // One giant spelling must not crowd out the rest or be
+        // retained: it alone exceeds the byte budget.
+        let giant = "x".repeat(5 * 1024 * 1024);
+        fs::write(
+            &sidecar,
+            serde_json::to_string(&[giant.as_str(), "after"]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(load_probe_rotation(&store_path), ["after"]);
+
+        // Saving an oversized rotation writes only the bounded
+        // head, owner-only on unix.
+        save_probe_rotation(&store_path, &many);
+        assert_eq!(load_probe_rotation(&store_path).len(), 8192);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "sidecar save must be owner-only");
+        }
+
+        // A directory at the sidecar path: load is empty, saves
+        // neither hang nor remove/replace the directory.
+        fs::remove_file(&sidecar).unwrap();
+        fs::create_dir(&sidecar).unwrap();
+        assert!(load_probe_rotation(&store_path).is_empty());
+        save_probe_rotation(&store_path, &["a".to_string()]);
+        assert!(
+            sidecar.is_dir(),
+            "non-empty save must not clobber a directory"
+        );
+        save_probe_rotation(&store_path, &[]);
+        assert!(sidecar.is_dir(), "empty save must not remove a directory");
+        fs::remove_dir(&sidecar).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            // FIFO at the path, and a symlink to a FIFO: no
+            // blocking open on load or save, and an empty save
+            // removes only the symlink, never the FIFO node.
+            let fifo = dir.join("fifo");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            std::os::unix::fs::symlink(&fifo, &sidecar).unwrap();
+            assert!(load_probe_rotation(&store_path).is_empty());
+            save_probe_rotation(&store_path, &[]);
+            assert!(
+                fs::symlink_metadata(&sidecar).is_err(),
+                "empty save removes the symlink itself"
+            );
+            assert!(fifo.exists(), "the FIFO target must survive");
+            fs::rename(&fifo, &sidecar).unwrap();
+            assert!(load_probe_rotation(&store_path).is_empty());
+            save_probe_rotation(&store_path, &["a".to_string()]);
+            assert!(
+                fs::symlink_metadata(&sidecar)
+                    .unwrap()
+                    .file_type()
+                    .is_fifo(),
+                "non-empty save must not clobber a FIFO"
+            );
+            save_probe_rotation(&store_path, &[]);
+            assert!(
+                fs::symlink_metadata(&sidecar)
+                    .unwrap()
+                    .file_type()
+                    .is_fifo(),
+                "empty save must not remove a FIFO"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
