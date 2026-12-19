@@ -796,8 +796,9 @@ pub fn compile_commands(
     // No caller-side overwrite decision: snapshot now, so a file
     // that appears or changes during the template read / tmp
     // write is not clobbered by the final rename. Callers that
-    // asked the user earlier (the CLI prompt) pass their own
-    // earlier snapshot via [`compile_commands_with_expectation`].
+    // asked the user earlier (the CLI prompt, the GUI save
+    // dialog's overwrite confirm) pass their own earlier
+    // snapshot via [`compile_commands_with_expectation`].
     let expectation = CompileOutputExpectation::capture(output);
     compile_commands_with_expectation(
         commands,

@@ -60,7 +60,9 @@
 //!   than claiming the build is current, and the automatic check
 //!   resolves `Silent` via the licensing stub.
 //! - `file.compile-exe` compiles the live collection via
-//!   [`app::compile_commands`] (trial cap + reminder/build dialogs).
+//!   [`app::compile_commands_with_expectation`], snapshotting the
+//!   output at the save dialog's overwrite confirm (trial cap +
+//!   reminder/build dialogs).
 //! - `tools.restart-admin` / `tools.bind-hotkeys` hand off to a
 //!   helper process and exit only on its success verdict — an auth
 //!   cancel or instantly-dying launcher leaves the recorder open.
@@ -3471,6 +3473,55 @@ fn compile_output_rejection(output: &Path, source: Option<&Path>) -> Option<Stri
         .map(|e| format!("{e:#}"))
 }
 
+/// Pick the compile output together with the overwrite snapshot
+/// the compile must honour. The snapshot is captured inside the
+/// pick loop, immediately before the overwrite confirm runs on
+/// the final (DefaultExt-appended, validated) path — the same
+/// point the compile CLI captures before its prompt — and is
+/// threaded through everything after the pick (the trial-cap
+/// reminder dialog included) to
+/// [`app::compile_commands_with_expectation`]. Capturing only at
+/// compile entry, as plain [`app::compile_commands`] does, let a
+/// file that appeared after a no-existing-output pick, or was
+/// swapped in for the file the user confirmed replacing, while
+/// the confirm/reminder dialogs were open be snapshotted as the
+/// confirmed file and clobbered unasked; now either divergence
+/// refuses the compile with the current file untouched, and the
+/// user re-runs to confirm the file that is actually there.
+///
+/// Where the save picker confirms natively (macOS/Linux), the
+/// final path is only known once the picker returns, so the
+/// capture runs immediately on that return, before any further
+/// dialog; the residual window is the native confirm-to-return
+/// gap itself, which no caller-side snapshot can precede. A
+/// "No" re-pick discards the earlier snapshot: the returned
+/// expectation always describes the returned path.
+fn pick_compile_output_path(
+    mut pick: impl FnMut() -> Option<PathBuf>,
+    mut validate: impl FnMut(&Path) -> OverwriteAnswer,
+    mut confirm: impl FnMut(&Path) -> OverwriteAnswer,
+) -> Option<(PathBuf, app::CompileOutputExpectation)> {
+    let mut expectation = None;
+    let output = pick_save_path(
+        || pick(),
+        Some("exe"),
+        |path| validate(path),
+        |path| {
+            let captured = app::CompileOutputExpectation::capture(path);
+            let answer = confirm(path);
+            expectation = match answer {
+                OverwriteAnswer::Proceed => Some(captured),
+                OverwriteAnswer::Repick | OverwriteAnswer::Abort => None,
+            };
+            answer
+        },
+    )?;
+    // `pick_save_path` only returns a path after `confirm`
+    // answered Proceed for it, which stores that path's snapshot.
+    let expectation = expectation.expect("confirmed compile pick carries its snapshot");
+    Some((output, expectation))
+}
+
 /// `file.compile-exe` — `CompileToEXE`:
 /// SaveFileDialog (DefaultExt `exe`, filter `"EXE files|*.exe"`),
 /// trial-cap reminder when unlicensed (>30 commands), then
@@ -3485,9 +3536,12 @@ fn compile_to_exe(ctx: &ShellCtx) {
     // failed build, nothing written yet — without first asking the
     // user to confirm replacing the source file.
     let source = ctx.state.borrow().file_path().map(Path::to_path_buf);
-    let Some(output) = pick_save_path(
+    // The overwrite snapshot is taken at the confirm (see
+    // `pick_compile_output_path`), not at compile entry, so the
+    // trial reminder below cannot widen the window in which an
+    // appeared/swapped output would be clobbered unasked.
+    let Some((output, expectation)) = pick_compile_output_path(
         || save_file_dialog(&[("EXE files", &["exe"])], None, None, "Save As"),
-        Some("exe"),
         |path| match compile_output_rejection(path, source.as_deref()) {
             Some(msg) => {
                 message_dialog()
@@ -3536,7 +3590,14 @@ fn compile_to_exe(ctx: &ShellCtx) {
             .show();
         return;
     };
-    match app::compile_commands(&commands, &output, &runner, &compile_settings, licensed) {
+    match app::compile_commands_with_expectation(
+        &commands,
+        &output,
+        &runner,
+        &compile_settings,
+        licensed,
+        &expectation,
+    ) {
         Ok(_) => {
             message_dialog()
                 .set_title("Build complete")
@@ -7398,6 +7459,169 @@ mod tests {
         );
         assert!(compile_output_rejection(Path::new("/tmp/macros/foo.exe"), source).is_none());
         assert!(compile_output_rejection(Path::new("/tmp/macros/foo.mcr"), None).is_none());
+    }
+
+    fn compile_pick_test_runner(dir: &Path) -> PathBuf {
+        let runner = dir.join("runner-fake");
+        let mut template = b"\x7fELF\x02\x01\x01\x00FAKE-ELF".to_vec();
+        template.extend_from_slice(app::RUNNER_TEMPLATE_MARKER);
+        std::fs::write(&runner, &template).unwrap();
+        runner
+    }
+
+    /// Compile-dialog snapshot audit: the GUI path used to snapshot
+    /// the output only at compile entry — after the save dialog's
+    /// overwrite confirm and after the trial-cap reminder — so a
+    /// file appearing after a no-existing-output pick, or swapped
+    /// in for the confirmed file, while those dialogs were open
+    /// was snapshotted as the confirmed file and clobbered
+    /// unasked. The snapshot must be taken at the confirm (before
+    /// the prompt, like the compile CLI) and threaded to the
+    /// compile: either divergence refuses with the current file
+    /// untouched, while the unchanged confirmed file and a still
+    /// absent output compile as before.
+    #[test]
+    fn compile_pick_snapshots_at_overwrite_confirm() {
+        let tmp = std::env::temp_dir().join(format!(
+            "or_compile_pick_snapshot_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = compile_pick_test_runner(&tmp);
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let settings = eng::CompiledExeSettings::default();
+        let compile = |output: &Path, expectation: &app::CompileOutputExpectation| {
+            app::compile_commands_with_expectation(
+                &commands, output, &runner, &settings, true, expectation,
+            )
+        };
+
+        // Absent at the pick, created while the confirm dialog is
+        // open: the confirm-time snapshot is "missing", so the
+        // compile refuses instead of clobbering the new file.
+        let appeared = tmp.join("appeared.exe");
+        let (output, expectation) = pick_compile_output_path(
+            || Some(appeared.clone()),
+            |_| OverwriteAnswer::Proceed,
+            |path| {
+                std::fs::write(path, b"CREATED-DURING-CONFIRM").unwrap();
+                OverwriteAnswer::Proceed
+            },
+        )
+        .unwrap();
+        assert_eq!(output, appeared);
+        let err = compile(&output, &expectation).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("already exists"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read(&appeared).unwrap(),
+            b"CREATED-DURING-CONFIRM"
+        );
+
+        // Confirmed existing file swapped after the pick returns
+        // (the trial-reminder window): refuse, swapped file kept.
+        let swapped = tmp.join("swapped.exe");
+        std::fs::write(&swapped, b"CONFIRMED").unwrap();
+        let (output, expectation) = pick_compile_output_path(
+            || Some(swapped.clone()),
+            |_| OverwriteAnswer::Proceed,
+            |_| OverwriteAnswer::Proceed,
+        )
+        .unwrap();
+        std::fs::remove_file(&swapped).unwrap();
+        std::fs::write(&swapped, b"SWAPPED-AFTER-CONFIRM").unwrap();
+        let err = compile(&output, &expectation).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(std::fs::read(&swapped).unwrap(), b"SWAPPED-AFTER-CONFIRM");
+
+        // Unchanged confirmed file: overwrite proceeds.
+        let (output, expectation) = pick_compile_output_path(
+            || Some(swapped.clone()),
+            |_| OverwriteAnswer::Proceed,
+            |_| OverwriteAnswer::Proceed,
+        )
+        .unwrap();
+        compile(&output, &expectation).unwrap();
+        assert_ne!(std::fs::read(&swapped).unwrap(), b"SWAPPED-AFTER-CONFIRM");
+
+        // Still-absent output: created as before.
+        let fresh = tmp.join("fresh.exe");
+        let (output, expectation) = pick_compile_output_path(
+            || Some(fresh.clone()),
+            |_| OverwriteAnswer::Proceed,
+            |_| OverwriteAnswer::Proceed,
+        )
+        .unwrap();
+        compile(&output, &expectation).unwrap();
+        assert!(fresh.exists());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// The snapshot follows the final pick: a "No" at the
+    /// overwrite confirm discards the first path's snapshot, so
+    /// compiling the re-picked output is judged against the
+    /// re-picked path's confirm-time state, not the rejected one.
+    /// Cancel/abort yield no pick at all.
+    #[test]
+    fn compile_pick_snapshot_follows_repick() {
+        let tmp = std::env::temp_dir().join(format!(
+            "or_compile_pick_repick_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = compile_pick_test_runner(&tmp);
+        let rejected = tmp.join("rejected.exe");
+        std::fs::write(&rejected, b"REJECTED").unwrap();
+        let accepted = tmp.join("accepted.exe");
+        let mut picks = vec![Some(rejected.clone()), Some(accepted.clone())].into_iter();
+        let confirms = Cell::new(0);
+        let (output, expectation) = pick_compile_output_path(
+            || picks.next().flatten(),
+            |_| OverwriteAnswer::Proceed,
+            |_| {
+                confirms.set(confirms.get() + 1);
+                if confirms.get() == 1 {
+                    OverwriteAnswer::Repick
+                } else {
+                    OverwriteAnswer::Proceed
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(output, accepted);
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        app::compile_commands_with_expectation(
+            &commands,
+            &output,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+            &expectation,
+        )
+        .unwrap();
+        assert!(accepted.exists());
+        assert_eq!(std::fs::read(&rejected).unwrap(), b"REJECTED");
+
+        // Cancelled picker and aborted confirm: no pick, and the
+        // confirm never runs for a cancel.
+        assert!(pick_compile_output_path(
+            || None,
+            |_| OverwriteAnswer::Proceed,
+            |_| panic!("confirm must not run for a cancelled pick"),
+        )
+        .is_none());
+        assert!(pick_compile_output_path(
+            || Some(tmp.join("aborted.exe")),
+            |_| OverwriteAnswer::Proceed,
+            |_| OverwriteAnswer::Abort,
+        )
+        .is_none());
+        std::fs::remove_dir_all(&tmp).ok();
     }
 
     /// DOC-10 / internal notes W9 residual: a real window position of
