@@ -832,6 +832,16 @@ impl ScheduledMacros {
                 continue;
             }
             if !self.apply_all_gate(m, env) {
+                // The gate skips an unchanged spec before `apply`
+                // can report a missing macro file, so a renamed /
+                // deleted file left its recorded registration
+                // firing at a dead path with no startup warning at
+                // all on Windows/Linux. The registration itself is
+                // left untouched (the file may be on a drive that
+                // is only temporarily absent); just say so.
+                if let Some(warning) = self.apply_all_gate_skip_warning(m, env) {
+                    openrecorder_engine::err_line!("{warning}");
+                }
                 continue;
             }
             if m.frequency == Frequency::OneTime && onetime_pick_passed(m) {
@@ -853,21 +863,27 @@ impl ScheduledMacros {
         // stale schedule alongside the winner's, forever.
         // `register` already removes such a displaced entry's
         // registration for exactly this reason; do the same here,
-        // after the winners have applied. Only when a registration
-        // is actually recorded (applied-spec marker, or the plist
-        // on macOS): removal clears that record, so later startups
-        // do not re-issue the delete (a legacy registration with no
-        // marker is left alone rather than spawning a delete on
-        // every launch). Never remove when a later entry shares
-        // this entry's task slot — that task is the later entry's
-        // registration, not this one's.
+        // after the winners have applied. A legacy registration
+        // recorded no applied-spec marker, so "no marker" cannot
+        // distinguish "never removed" from "already removed":
+        // removal therefore leaves a superseded tombstone in the
+        // marker ([`SUPERSEDED_REMOVED_SUFFIX`]) instead of just
+        // clearing it, and only a tombstoned entry is skipped.
+        // The delete itself only ever targets this app's own
+        // registration for the stored entry — the marker-delimited
+        // crontab block, the `<basename> - Macro` task, or the
+        // launchd plist — the same targets `register`/`remove`
+        // delete unconditionally for a displaced entry. Never
+        // remove when a later entry shares this entry's task slot
+        // — that task is the later entry's registration, not this
+        // one's.
         for (i, m) in self.all.iter().enumerate() {
             let later = &self.all[i + 1..];
             if !later.iter().any(|e| same_scheduled_file(&e.file, &m.file))
                 || later
                     .iter()
                     .any(|e| task_names_same_slot(&task_name(e), &task_name(m)))
-                || !self.os_registration_recorded(m, env)
+                || !self.superseded_removal_pending(m, env)
             {
                 continue;
             }
@@ -877,15 +893,114 @@ impl ScheduledMacros {
                  the macro does not run at both schedules",
                 m.file
             );
+            self.remove_superseded_registration(m, env);
+        }
+    }
+
+    /// Startup warning for an entry the apply_all gate skipped, or
+    /// `None` when there is nothing to report: the macro file is
+    /// gone but a registration for it is on record, so the OS task
+    /// will fire at a path that does not exist. Without this the
+    /// dedup gate hid the missing file entirely on Windows/Linux
+    /// (the entry spec is unchanged by a rename, so `apply` — and
+    /// its `SkippedMissingFile` warning — never ran).
+    fn apply_all_gate_skip_warning(
+        &self,
+        m: &ScheduledMacro,
+        env: &SchedulerEnv,
+    ) -> Option<String> {
+        if Path::new(&m.file).is_file() || !self.os_registration_recorded(m, env) {
+            return None;
+        }
+        Self::apply_all_outcome_warning(m, &ApplyOutcome::SkippedMissingFile)
+    }
+
+    /// Whether a superseded entry's OS registration still needs
+    /// its one startup removal. On macOS the plist is the record:
+    /// present means remove, absent means nothing is installed.
+    /// On Windows/Linux the applied-spec marker cannot prove a
+    /// legacy registration absent, so removal is pending until
+    /// the superseded tombstone for the entry's current spec is
+    /// recorded; editing the entry (or moving the exe) changes
+    /// the spec and re-opens the removal once, like the OneTime
+    /// expiry tombstone. No backend, nothing pending.
+    fn superseded_removal_pending(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
+        if cfg!(target_os = "macos") {
+            Self::plist_path(m, &env.launchd_dir).exists()
+        } else if let Some(spec) = self.platform_spec_key(m, env) {
+            self.applied_marker(&task_name(m)).as_deref()
+                != Some(&format!("{spec}{SUPERSEDED_REMOVED_SUFFIX}"))
+        } else {
+            false
+        }
+    }
+
+    /// Remove a superseded entry's OS registration once, leaving
+    /// the tombstone [`superseded_removal_pending`] checks for.
+    ///
+    /// Linux confirms the removal through the crontab script's
+    /// exit status (removing an absent block still succeeds), so
+    /// a failed removal — no `crontab` binary, say — records no
+    /// tombstone and is retried at the next startup instead of
+    /// leaving the stale block firing forever. Windows cannot
+    /// distinguish "task already gone" from a refused delete, so
+    /// it tombstones either way and logs the unconfirmed case
+    /// once, mirroring the OneTime expiry heal; re-scheduling the
+    /// file removes a refused task through `register`. On macOS
+    /// the plist's absence is itself the record, so a failed
+    /// plist removal is naturally retried while it exists.
+    fn remove_superseded_registration(&self, m: &ScheduledMacro, env: &SchedulerEnv) {
+        if cfg!(target_os = "macos") {
             self.remove_os_registration(m, env);
+        } else if cfg!(windows) {
+            let removed = env.runner.try_run_argv(
+                "schtasks",
+                &[
+                    "/delete".to_string(),
+                    "/tn".to_string(),
+                    task_name(m),
+                    "/f".to_string(),
+                ],
+            ) == Some(true);
+            if let Some(spec) = self.platform_spec_key(m, env) {
+                self.record_applied_marker(
+                    &task_name(m),
+                    &format!("{spec}{SUPERSEDED_REMOVED_SUFFIX}"),
+                );
+            }
+            if !removed {
+                openrecorder_engine::err_line!(
+                    "openrecorder: could not confirm removal of the superseded \
+                     scheduled task for {} (it may already be gone); \
+                     re-schedule the macro if it still runs at the old schedule",
+                    m.file
+                );
+            }
+        } else if cfg!(target_os = "linux") {
+            let removed = env
+                .runner
+                .try_run_argv("sh", &["-c".to_string(), cron_remove_script(m)])
+                == Some(true);
+            if removed {
+                if let Some(spec) = self.platform_spec_key(m, env) {
+                    self.record_applied_marker(
+                        &task_name(m),
+                        &format!("{spec}{SUPERSEDED_REMOVED_SUFFIX}"),
+                    );
+                }
+            } else {
+                openrecorder_engine::err_line!(
+                    "openrecorder: could not remove the superseded scheduled \
+                     task for {}; will retry at the next startup",
+                    m.file
+                );
+            }
         }
     }
 
     /// Whether an OS registration for `m` is on record: the plist
     /// itself on macOS (the launchd gate's probe), the applied-spec
-    /// marker on Windows/Linux. Used to remove a superseded
-    /// entry's registration exactly once — removal clears the
-    /// record, so the next startup sees nothing to do.
+    /// marker on Windows/Linux.
     fn os_registration_recorded(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
         if cfg!(target_os = "macos") {
             Self::plist_path(m, &env.launchd_dir).exists()
@@ -1563,6 +1678,16 @@ const ONETIME_BOUNDARY_SEP: &str = "|onetime-boundary:";
 /// Marker suffix: `|onetime-expired:YYYYMMDDHHMM` — tombstone left
 /// by the expiry heal; the stamp is the boundary that expired.
 const ONETIME_EXPIRED_SEP: &str = "|onetime-expired:";
+
+/// Marker suffix: `|superseded-removed` — tombstone left after
+/// `apply_all` removes a superseded same-file entry's OS
+/// registration, so a legacy registration that recorded no marker
+/// is still removed exactly once. Deliberately NOT stripped by
+/// [`marker_spec_part`]: if the entry later becomes the winner
+/// again (the superseding entry leaves the store), its spec must
+/// not look already applied — the registration is gone, so the
+/// gate has to re-register it.
+const SUPERSEDED_REMOVED_SUFFIX: &str = "|superseded-removed";
 
 /// How long after its effective boundary a OneTime registration may
 /// still legitimately fire late (cron/launchd invoking a job skipped
@@ -4831,8 +4956,12 @@ mod tests {
         store.all.push(fresh);
 
         store.apply_all(&env);
-        assert_eq!(rec.calls().len(), 1, "only the last spelling applies");
+        // Only the last spelling applies; the superseded spelling
+        // is never installed, only removed (it may carry a legacy
+        // registration with no marker — see the removal tests).
+        assert_eq!(rec.calls().len(), 2, "{:?}", rec.calls());
         assert!(rec.calls()[0].1.contains("30 9 * * *"), "{:?}", rec.calls());
+        assert_eq!(rec.calls()[1].1, cron_remove_script(&store.all[0]));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4841,7 +4970,8 @@ mod tests {
     /// identity): skipping it in `apply_all` left that task firing
     /// at the stale schedule alongside the winner's. Startup must
     /// remove the stale registration — exactly once (removal
-    /// clears its marker, so later startups stay quiet) — while
+    /// leaves a tombstone marker, so later startups stay quiet)
+    /// — while
     /// leaving the winner's registration untouched.
     #[cfg(target_os = "linux")]
     #[test]
@@ -4878,10 +5008,156 @@ mod tests {
             &calls[before..]
         );
         assert_eq!(calls[before].1, cron_remove_script(&stale));
-        // Second startup: stale marker is gone and the winner's
+        // Second startup: stale tombstone recorded and the winner's
         // spec is current — no repeat delete, no re-install.
         store.apply_all(&env);
         assert_eq!(rec.calls().len(), before + 1, "{:?}", rec.calls());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Legacy variant of the removal above: the superseded
+    /// spelling's registration predates the applied-spec marker,
+    /// so no marker exists for it. Startup must still remove it
+    /// (once — the tombstone left behind keeps later startups
+    /// quiet), and the tombstone must not make the entry look
+    /// already applied if it later becomes the winner again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_removes_legacy_superseded_registration_without_marker_once() {
+        let dir = tmpdir("apply_all_same_file_legacy");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.mcr");
+        fs::write(&real, "DELAY : 1\n").unwrap();
+        let alias = dir.join("alias.mcr");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let mut stale = file_entry(&real.to_string_lossy(), Frequency::Daily);
+        stale.time = "08:00".into();
+        let mut fresh = file_entry(&alias.to_string_lossy(), Frequency::Daily);
+        fresh.time = "09:30".into();
+        // Only the winner was ever applied by a marker-recording
+        // build; the stale registration is legacy (block installed,
+        // no marker). The stub runner cannot show the block, so
+        // the removal call itself is the observable.
+        assert_eq!(store.apply(&fresh, &env), ApplyOutcome::Applied);
+        assert!(store.applied_marker(&task_name(&stale)).is_none());
+        store.all.push(stale.clone());
+        store.all.push(fresh.clone());
+        let before = rec.calls().len();
+
+        store.apply_all(&env);
+        let calls = rec.calls();
+        assert_eq!(
+            calls.len(),
+            before + 1,
+            "exactly the legacy removal runs: {:?}",
+            &calls[before..]
+        );
+        assert_eq!(calls[before].1, cron_remove_script(&stale));
+        // Second startup: tombstone recorded, winner current —
+        // no repeat delete, no re-install.
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), before + 1, "{:?}", rec.calls());
+
+        // The superseding entry leaves the store: the formerly
+        // superseded entry is the winner again and its (removed)
+        // registration must be re-installed, not dedup-skipped
+        // behind the tombstone.
+        store.all = vec![stale.clone()];
+        store.apply_all(&env);
+        let calls = rec.calls();
+        assert_eq!(calls.len(), before + 2, "{:?}", &calls[before..]);
+        assert!(calls[before + 1].1.contains("0 8 * * *"), "{:?}", calls);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A superseded removal the backend cannot confirm (no
+    /// `crontab` binary) must not tombstone: the stale block may
+    /// still be installed, so the next startup retries instead
+    /// of leaving it firing alongside the winner forever.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_retries_failed_superseded_removal() {
+        let dir = tmpdir("apply_all_same_file_retry");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.mcr");
+        fs::write(&real, "DELAY : 1\n").unwrap();
+        let alias = dir.join("alias.mcr");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let stale = file_entry(&real.to_string_lossy(), Frequency::Daily);
+        let fresh = file_entry(&alias.to_string_lossy(), Frequency::Daily);
+        // Winner current, so the failing runner below only ever
+        // sees the superseded removal.
+        assert_eq!(store.apply(&fresh, &env), ApplyOutcome::Applied);
+        store.all.push(stale.clone());
+        store.all.push(fresh.clone());
+
+        let failing = StatusRec {
+            rec: Rec::default(),
+            status: Some(false),
+        };
+        let failing_env = test_env(failing.clone(), dir.join("LaunchAgents"));
+        store.apply_all(&failing_env);
+        store.apply_all(&failing_env);
+        let calls = failing.calls();
+        assert_eq!(calls.len(), 2, "removal retried each startup: {calls:?}");
+        assert!(calls.iter().all(|c| c.1 == cron_remove_script(&stale)));
+        assert!(
+            store.applied_marker(&task_name(&stale)).is_none(),
+            "no tombstone for an unconfirmed removal"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A recorded registration whose macro file was renamed /
+    /// deleted: the dedup gate skips the unchanged entry before
+    /// `apply` can warn, so the gate-skip warning is the only
+    /// startup signal that the OS task now fires at a dead path.
+    /// No registration on record, or the file present, stays quiet.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_gate_skip_warns_for_missing_file_with_registration() {
+        let dir = tmpdir("apply_all_missing_file");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let m = file_entry(&mcr.to_string_lossy(), Frequency::Daily);
+        assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
+        assert!(
+            store.apply_all_gate_skip_warning(&m, &env).is_none(),
+            "file present: quiet"
+        );
+
+        fs::remove_file(&mcr).unwrap();
+        let warning = store
+            .apply_all_gate_skip_warning(&m, &env)
+            .expect("missing file with a recorded registration warns");
+        assert!(warning.contains("macro file not found"), "{warning}");
+        // The startup path itself neither re-registers nor removes
+        // the registration — the file may only be temporarily gone.
+        let mut loaded = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        loaded.all.push(m.clone());
+        let before = rec.calls().len();
+        loaded.apply_all(&env);
+        assert_eq!(rec.calls().len(), before, "{:?}", rec.calls());
+
+        // Never registered: nothing fires at the dead path, quiet.
+        let unregistered = ScheduledMacros::at_path(dir.join("other.json"));
+        assert!(unregistered.apply_all_gate_skip_warning(&m, &env).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
