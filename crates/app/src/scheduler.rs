@@ -333,7 +333,7 @@ pub enum ApplyOutcome {
 /// (the old `eprintln!`-only path) orphaned the task silently, so the
 /// save error is part of the outcome and the caller must surface it.
 /// The OS task is deliberately NOT rolled back on save failure:
-/// `remove` is fire-and-forget/unverified, and when re-registering it
+/// a rollback delete can itself fail unconfirmed, and when re-registering it
 /// would also delete the previously working schedule under the same
 /// task name; a transient store error (full disk, permissions) is
 /// healed by fixing the store and scheduling again, which overwrites
@@ -661,8 +661,27 @@ impl ScheduledMacros {
             }
             None => self.all.push(entry.clone()),
         }
-        for old in &displaced {
-            self.remove_os_registration(old, env);
+        // A displaced entry whose OS removal could not be confirmed
+        // is kept in the store, ahead of the winner: dropping it
+        // (and its marker) here orphaned the old task firing at the
+        // stale schedule alongside the new one, with nothing left
+        // that lists or retries it. Kept as a superseded entry,
+        // the next `apply_all` retries the removal through the
+        // superseded sweep (and tombstones it once done).
+        let mut unremoved: Vec<ScheduledMacro> = Vec::new();
+        for old in displaced {
+            if !self.remove_os_registration(&old, env) {
+                openrecorder_engine::err_line!(
+                    "openrecorder: could not remove the previous scheduled \
+                     task for {}; the macro may run at both schedules until \
+                     the removal succeeds at a later startup",
+                    old.file
+                );
+                unremoved.push(old);
+            }
+        }
+        for (i, old) in unremoved.into_iter().enumerate() {
+            self.all.insert(i, old);
         }
         // A save failure here must NOT collapse into plain success:
         // for `Applied` the OS task already exists and will fire, but
@@ -1201,12 +1220,31 @@ impl ScheduledMacros {
     /// Also drops the entry from the store and saves: leaving it in
     /// `scheduled.json` while deleting the OS task + applied-spec
     /// marker made the next `apply_all` resurrect the schedule the
-    /// user just removed (Windows/Linux gate is the marker). The OS
-    /// removal itself stays fire-and-forget like the reference; a
-    /// store-save failure is returned so the caller knows the entry
-    /// may reappear (retrying `remove` is idempotent).
+    /// user just removed (Windows/Linux gate is the marker).
+    ///
+    /// When the OS removal cannot be confirmed (backend failure or
+    /// unknown status — the mirror of the apply-side unknown-status
+    /// rule), the entry and its marker are KEPT and an error is
+    /// returned: dropping them orphaned a still-installed task
+    /// firing forever, with nothing left that lists it or could
+    /// retry the delete. Keeping the marker also keeps the
+    /// `apply_all` gate closed, so the kept entry is not
+    /// re-registered meanwhile. On Windows `schtasks /delete` also
+    /// fails for a task that is already gone, which cannot be
+    /// distinguished from a refused delete; re-scheduling the macro
+    /// (recreating the task) and removing again, or deleting the
+    /// task in Task Scheduler and re-scheduling, clears that state.
+    /// A store-save failure is likewise returned so the caller
+    /// knows the entry may reappear (retrying `remove` is
+    /// idempotent: removing an absent cron block still succeeds).
     pub fn remove(&mut self, m: &ScheduledMacro, env: &SchedulerEnv) -> io::Result<()> {
-        self.remove_os_registration(m, env);
+        if !self.remove_os_registration(m, env) {
+            return Err(io::Error::other(format!(
+                "could not confirm removal of the scheduled task for {}; \
+                 entry kept so removal can be retried",
+                m.file
+            )));
+        }
         let name = task_name(m);
         self.all
             .retain(|e| !task_names_same_slot(&task_name(e), &name));
@@ -1217,15 +1255,21 @@ impl ScheduledMacros {
     /// its applied-spec marker), leaving the store untouched —
     /// `register` uses this for a displaced same-file entry whose
     /// task name differs from the new registration's.
-    fn remove_os_registration(&self, m: &ScheduledMacro, env: &SchedulerEnv) {
-        if cfg!(target_os = "macos") {
+    ///
+    /// Returns whether the registration is confirmed gone. The
+    /// applied-spec marker is dropped only then: clearing it after
+    /// an unconfirmed delete (missing `crontab`, refused
+    /// `schtasks /delete`, unremovable plist) destroyed the only
+    /// record that the task may still be installed, so no later
+    /// path could retry the removal. A platform with no backend
+    /// confirms nothing — a marker recorded by another OS sharing
+    /// the home directory must not be dropped here.
+    fn remove_os_registration(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
+        let removed = if cfg!(target_os = "macos") {
             self.remove_launchd(m, env);
-            // Drop the boundary marker too, like the other backends:
-            // a re-added identical entry must not inherit a stale
-            // boundary/tombstone from the removed registration.
-            self.remove_applied_marker(&task_name(m));
+            !Self::plist_path(m, &env.launchd_dir).exists()
         } else if cfg!(windows) {
-            env.runner.run_argv(
+            env.runner.try_run_argv(
                 "schtasks",
                 &[
                     "/delete".to_string(),
@@ -1233,17 +1277,22 @@ impl ScheduledMacros {
                     task_name(m),
                     "/f".to_string(),
                 ],
-            );
-            self.remove_schtasks_marker(m);
+            ) == Some(true)
         } else if cfg!(target_os = "linux") {
-            // Fire-and-forget like the other backends: a missing
-            // `crontab` binary or an already-absent block is not an
-            // error worth surfacing (there is no unschedule UI).
-            let _ = env
-                .runner
-                .try_run_argv("sh", &["-c".to_string(), cron_remove_script(m)]);
-            self.remove_cron_marker(m);
+            env.runner
+                .try_run_argv("sh", &["-c".to_string(), cron_remove_script(m)])
+                == Some(true)
+        } else {
+            false
+        };
+        if removed {
+            // Drop the marker too (boundary/tombstone included): a
+            // re-added identical entry must not inherit stale
+            // bookkeeping from the removed registration, nor look
+            // "already applied" to the next `apply_all`.
+            self.remove_applied_marker(&task_name(m));
         }
+        removed
     }
 
     // ---------------- macOS: launchd ----------------
@@ -1568,11 +1617,6 @@ impl ScheduledMacros {
             &task_name(m),
             &marker_with_onetime_boundary(&cron_spec_key(m, &env.exe), onetime),
         );
-    }
-
-    /// Linux analogue of [`remove_schtasks_marker`].
-    fn remove_cron_marker(&self, m: &ScheduledMacro) {
-        self.remove_applied_marker(&task_name(m));
     }
 
     /// Linux analogue of [`schtasks_spec_is_current`].
@@ -3195,6 +3239,32 @@ mod tests {
             // Record the call exactly like `Rec`, then report the status.
             self.run_argv(program, args);
             self.status
+        }
+    }
+
+    /// Runner that succeeds except for one exact `sh -c` script,
+    /// which reports failure — a backend that installs the new
+    /// registration but refuses the displaced entry's removal.
+    #[cfg(target_os = "linux")]
+    #[derive(Clone)]
+    struct FailScriptRec {
+        rec: Rec,
+        fail_script: String,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl CommandRunner for FailScriptRec {
+        fn run(&self, program: &str, args: &str) {
+            self.rec.run(program, args);
+        }
+
+        fn run_argv(&self, program: &str, args: &[String]) {
+            self.rec.run_argv(program, args);
+        }
+
+        fn try_run_argv(&self, program: &str, args: &[String]) -> Option<bool> {
+            self.run_argv(program, args);
+            Some(!(args.len() == 2 && args[1] == self.fail_script))
         }
     }
 
@@ -5639,6 +5709,128 @@ mod tests {
         assert!(
             !dir.join("scheduled.applied.json").exists(),
             "marker must be dropped"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Remove-side mirror of the apply unknown-status rule: when
+    /// the crontab delete fails (or its status is unknown), the
+    /// entry and its applied-spec marker must survive and the
+    /// failure must surface — dropping them orphaned a
+    /// still-installed block firing forever, with nothing left
+    /// that lists it or could retry the delete. A later remove
+    /// with a working backend completes normally.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remove_linux_failed_backend_keeps_entry_and_marker_for_retry() {
+        let dir = tmpdir("remove_linux_fail");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let mut m = entry(Frequency::Daily);
+        m.file = mcr.to_string_lossy().into_owned();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        assert_eq!(store.register(&m, &env).apply, ApplyOutcome::Applied);
+        assert!(store.applied_marker(&task_name(&m)).is_some());
+
+        for status in [Some(false), None] {
+            let failing = StatusRec {
+                rec: Rec::default(),
+                status,
+            };
+            let failing_env = test_env(failing, dir.join("LaunchAgents"));
+            assert!(
+                store.remove(&m, &failing_env).is_err(),
+                "unconfirmed removal ({status:?}) must surface"
+            );
+            assert_eq!(store.all.len(), 1, "entry kept for retry");
+            assert!(
+                store.applied_marker(&task_name(&m)).is_some(),
+                "marker kept: it is the record the task may still exist"
+            );
+            assert!(
+                fs::read_to_string(dir.join("scheduled.json"))
+                    .unwrap()
+                    .contains("test.mcr"),
+                "store on disk still lists the entry"
+            );
+        }
+
+        // Retry with a working backend removes entry + marker.
+        store.remove(&m, &env).unwrap();
+        assert!(store.all.is_empty());
+        assert!(store.applied_marker(&task_name(&m)).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Same rule on the `register` displaced path: scheduling the
+    /// same file under a symlink basename whose old block cannot
+    /// be removed must keep the displaced entry (ahead of the
+    /// winner) so the next `apply_all` superseded sweep retries
+    /// the removal, instead of orphaning the old block firing
+    /// alongside the new schedule.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn register_displaced_removal_failure_keeps_superseded_entry() {
+        let dir = tmpdir("reg_displaced_fail");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.mcr");
+        fs::write(&real, "DELAY : 1\n").unwrap();
+        let alias = dir.join("alias.mcr");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let old = file_entry(&real.to_string_lossy(), Frequency::Daily);
+        let fresh = file_entry(&alias.to_string_lossy(), Frequency::Weekly);
+
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        assert_eq!(store.register(&old, &env).apply, ApplyOutcome::Applied);
+
+        let failing = FailScriptRec {
+            rec: Rec::default(),
+            fail_script: cron_remove_script(&old),
+        };
+        let failing_env = test_env(failing, dir.join("LaunchAgents"));
+        let outcome = store.register(&fresh, &failing_env);
+        assert_eq!(outcome.apply, ApplyOutcome::Applied);
+        assert_eq!(outcome.save_error, None);
+        assert_eq!(
+            store.all.len(),
+            2,
+            "displaced entry kept for retry: {:?}",
+            store.all
+        );
+        assert_eq!(store.all[0].file, old.file, "superseded entry first");
+        assert_eq!(store.all[1].file, fresh.file, "winner last");
+        assert!(
+            store.applied_marker(&task_name(&old)).is_some(),
+            "old marker kept while its block may still be installed"
+        );
+        let disk = fs::read_to_string(dir.join("scheduled.json")).unwrap();
+        assert!(
+            disk.contains("real.mcr") && disk.contains("alias.mcr"),
+            "both entries persisted: {disk}"
+        );
+
+        // Next startup with a working backend: the superseded
+        // sweep removes the old block and tombstones it.
+        store.apply_all(&env);
+        assert!(
+            rec.calls()
+                .iter()
+                .any(|(_, args)| *args == cron_remove_script(&old)),
+            "superseded removal retried at startup: {:?}",
+            rec.calls()
+        );
+        let marker = store.applied_marker(&task_name(&old)).unwrap();
+        assert!(
+            marker.ends_with(SUPERSEDED_REMOVED_SUFFIX),
+            "removal tombstoned: {marker}"
         );
         let _ = fs::remove_dir_all(&dir);
     }
