@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::backends::windows_pure as pure;
 use crate::host::InputWatch;
-use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes};
+use crate::primitives::{canonical_hotkey_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes};
 
 // ---------------------------------------------------------------------------
 // SendInput helpers
@@ -291,6 +291,16 @@ fn register_into_table(
     mods: HotkeyModifiers,
     callback: Box<dyn FnMut() + Send>,
 ) -> bool {
+    // Alias VK spellings (generic vs left-hand modifiers, Print vs
+    // Snapshot) are one physical chord: refuse the second spelling
+    // here instead of letting the OS decide whether both arm.
+    if table
+        .entries
+        .values()
+        .any(|e| canonical_hotkey_vk(e.vk) == canonical_hotkey_vk(vk) && e.mods == mods)
+    {
+        return false;
+    }
     // SAFETY: hwnd NULL = global hotkey; mods is already the MOD_*
     // bit pattern (HotkeyModifiers bits == MOD_ALT/CONTROL/SHIFT/WIN).
     let ok = unsafe {

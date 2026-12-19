@@ -66,7 +66,9 @@ use crate::host::{
     monotonic_tick_ms, InputWatch, PlatformHost, ScreenCapture, ScreenCaptureRgb24, WarningClaim,
     WarningGate,
 };
-use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
+use crate::primitives::{
+    canonical_hotkey_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect,
+};
 
 /// Env flag that turns a fresh copy of one of our own binaries into
 /// the clipboard-serve helper (see [`register_clipboard_helper`]).
@@ -4185,7 +4187,13 @@ fn register_hotkey(
     // The X11 mask drops stray stored bits, so the duplicate
     // check and the stored entry use the canonical chord.
     let mods = mods.canonical();
-    if entries.iter().any(|e| e.vk == vk && e.mods == mods) {
+    // Alias VK spellings resolve to the same keycode/grab, so the
+    // duplicate check compares the effective chord instead of
+    // relying on the second grab failing at the X server.
+    if entries
+        .iter()
+        .any(|e| canonical_hotkey_vk(e.vk) == canonical_hotkey_vk(vk) && e.mods == mods)
+    {
         return false; // already ours — RegisterHotKey fails the same way
     }
     let Some(keycode) = keymap.keycode_for_vk(vk) else {

@@ -12,7 +12,9 @@ use crate::host::{
     InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24, WarningClaim,
     WarningGate,
 };
-use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
+use crate::primitives::{
+    canonical_hotkey_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect,
+};
 
 /// One recorded host call, in call order.
 #[derive(Debug, Clone)]
@@ -436,10 +438,21 @@ impl PlatformHost for MockHost {
             // including a chord whose press callback is still running
             // (`hotkeys_in_flight`: the table entry is out for dispatch but
             // the OS registration is still held).
+            // Alias VK spellings arm the same physical key, so the
+            // duplicate check compares the effective chord — a
+            // second spelling must fail here, not double-arm and
+            // dispatch unpredictably.
             let held = {
                 let hotkeys = self.hotkeys.lock().unwrap();
-                hotkeys.iter().any(|(k, m, _)| *k == vk && *m == mods)
-            } || self.hotkeys_in_flight.lock().unwrap().contains(&(vk, mods));
+                hotkeys.iter().any(|(k, m, _)| {
+                    canonical_hotkey_vk(*k) == canonical_hotkey_vk(vk) && *m == mods
+                })
+            } || self
+                .hotkeys_in_flight
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(k, m)| canonical_hotkey_vk(*k) == canonical_hotkey_vk(vk) && *m == mods);
             if held {
                 return false;
             }
@@ -460,10 +473,14 @@ impl PlatformHost for MockHost {
             self.hotkeys_cancelled.lock().unwrap().insert(chord);
             return;
         }
+        // Stored entries carry canonical mods; compare against the
+        // canonical form so unregistering via the stray-bits
+        // spelling that registered the chord removes it, like the
+        // real backends.
         self.hotkeys
             .lock()
             .unwrap()
-            .retain(|(k, m, _)| !(*k == vk && *m == mods));
+            .retain(|(k, m, _)| !(*k == vk && *m == chord.1));
     }
 
     fn unregister_hotkeys(&self) {
@@ -1042,6 +1059,14 @@ mod tests {
         ));
         assert!(!host.try_register_hotkey(0x51, HotkeyModifiers::CONTROL, Box::new(|| {}),));
         host.unregister_hotkey(0x51, HotkeyModifiers::CONTROL);
+        // Alias VK spellings are one effective chord too: the
+        // second spelling fails instead of double-arming.
+        assert!(host.try_register_hotkey(0x10, HotkeyModifiers::CONTROL, Box::new(|| {}),));
+        assert!(!host.try_register_hotkey(0xA0, HotkeyModifiers::CONTROL, Box::new(|| {}),));
+        // Unregistering via a stray-bits spelling removes the chord
+        // it registered (promote-duplicate relies on this).
+        host.unregister_hotkey(0x10, HotkeyModifiers(0x4000 | 2));
+        assert!(host.try_register_hotkey(0xA0, HotkeyModifiers::CONTROL, Box::new(|| {}),));
         assert!(host.try_register_hotkey(0x51, HotkeyModifiers::CONTROL, Box::new(|| {}),));
     }
 

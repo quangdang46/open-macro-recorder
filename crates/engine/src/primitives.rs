@@ -376,6 +376,32 @@ pub const fn canonical_hotkey_vk(vk: i32) -> i32 {
     }
 }
 
+/// The chord a backend actually arms for a stored `(vk, mods)`:
+/// canonical VK spelling plus canonical modifier mask. Two stored
+/// chords with the same effective form are ONE physical chord —
+/// registration is first-wins and the loser never fires, however
+/// differently the stored values are spelled. Comparison and
+/// diagnostic identity only: stored/displayed values are never
+/// rewritten, so settings and macro files round-trip unchanged.
+pub const fn effective_hotkey_chord(vk: i32, mods: HotkeyModifiers) -> (i32, HotkeyModifiers) {
+    (canonical_hotkey_vk(vk), mods.canonical())
+}
+
+/// Whether two stored chords arm as the same physical chord (see
+/// [`effective_hotkey_chord`]). An unbound or corrupt VK (`<= 0`)
+/// arms nothing, so it collides with nothing.
+pub const fn hotkey_chords_collide(
+    a_vk: i32,
+    a_mods: HotkeyModifiers,
+    b_vk: i32,
+    b_mods: HotkeyModifiers,
+) -> bool {
+    a_vk > 0
+        && b_vk > 0
+        && canonical_hotkey_vk(a_vk) == canonical_hotkey_vk(b_vk)
+        && a_mods.canonical().0 == b_mods.canonical().0
+}
+
 impl std::ops::BitOr for HotkeyModifiers {
     type Output = Self;
     fn bitor(self, rhs: Self) -> Self {
@@ -1388,6 +1414,24 @@ mod tests {
         for vk in [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x2C, 0x51, 0] {
             assert_eq!(canonical_hotkey_vk(vk), vk);
         }
+    }
+
+    #[test]
+    fn hotkey_chords_collide_on_effective_chord_only() {
+        use HotkeyModifiers as M;
+        // Alias VK spelling + stray modifier bits: one chord.
+        assert!(hotkey_chords_collide(0x10, M(0x4000 | 2), 0xA0, M::CONTROL));
+        assert!(hotkey_chords_collide(0x2A, M::NONE, 0x2C, M(-16)));
+        // Right-hand variant and a different mask stay distinct.
+        assert!(!hotkey_chords_collide(0x10, M::CONTROL, 0xA1, M::CONTROL));
+        assert!(!hotkey_chords_collide(0x51, M::CONTROL, 0x51, M::ALT));
+        // Unbound/corrupt VKs arm nothing and collide with nothing.
+        assert!(!hotkey_chords_collide(0, M::CONTROL, 0, M::CONTROL));
+        assert!(!hotkey_chords_collide(-1, M::CONTROL, -1, M::CONTROL));
+        assert_eq!(
+            effective_hotkey_chord(0x11, M(0x4000 | 2)),
+            (0xA2, M::CONTROL)
+        );
     }
 
     #[test]

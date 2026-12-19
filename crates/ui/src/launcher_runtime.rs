@@ -51,7 +51,9 @@ use openrecorder_engine::collection::{FileMacroParser, MacroCommandsCollection};
 use openrecorder_engine::host::{PlatformHost, PlaybackHost};
 use openrecorder_engine::mcr;
 use openrecorder_engine::playback::{PlaybackEngine, PlaybackEvent};
-use openrecorder_engine::primitives::{canonical_hotkey_vk, HotkeyModifiers};
+use openrecorder_engine::primitives::{
+    canonical_hotkey_vk, hotkey_chords_collide, HotkeyModifiers,
+};
 use openrecorder_engine::settings::Settings;
 use openrecorder_engine::settings_store;
 use openrecorder_engine::single_instance::{
@@ -786,8 +788,12 @@ impl LauncherRuntime {
                     && store.entries.iter().enumerate().any(|(i, other)| {
                         i != index
                             && other.enabled
-                            && canonical_hotkey_vk(other.vk) == canonical_hotkey_vk(e.vk)
-                            && other.modifier == e.modifier
+                            && hotkey_chords_collide(
+                                other.vk,
+                                HotkeyModifiers(other.modifier),
+                                e.vk,
+                                HotkeyModifiers(e.modifier),
+                            )
                     });
                 Some((e.vk, e.modifier, duplicate))
             }
@@ -1316,10 +1322,11 @@ impl Inner {
     /// keep their OS registration in C#). `Hotkey.Register` fails with
     /// ERROR_HOTKEY_ALREADY_REGISTERED (1409) in that case.
     ///
-    /// VKs compare through `canonical_hotkey_vk`: alias spellings
-    /// of one physical key (generic vs left-hand modifiers, Print
-    /// vs Snapshot) are one OS grab on the Linux/macOS backends, so
-    /// a holder under either spelling holds the chord.
+    /// Chords compare by effective form (`hotkey_chords_collide`):
+    /// alias VK spellings of one physical key (generic vs left-hand
+    /// modifiers, Print vs Snapshot) and stray modifier bits arm
+    /// the same grab, so a holder under either spelling holds the
+    /// chord — decided here, not by the OS grab failing.
     ///
     /// Ghosts count only while `enabled` and armed: C#'s
     /// `MacroHotkey.IsEnabled = false` unregisters the orphan's hotkey,
@@ -1330,8 +1337,12 @@ impl Inner {
             let store = self.store_lock();
             store.entries.iter().any(|e| {
                 e.registered
-                    && canonical_hotkey_vk(e.vk) == canonical_hotkey_vk(vk)
-                    && e.modifier == mods
+                    && hotkey_chords_collide(
+                        e.vk,
+                        HotkeyModifiers(e.modifier),
+                        vk,
+                        HotkeyModifiers(mods),
+                    )
             })
         };
         live || self
@@ -1345,15 +1356,21 @@ impl Inner {
             .any(|g| {
                 g.entry.enabled
                     && g.armed.is_some_and(|(avk, amods)| {
-                        canonical_hotkey_vk(avk) == canonical_hotkey_vk(vk) && amods == mods
+                        hotkey_chords_collide(
+                            avk,
+                            HotkeyModifiers(amods),
+                            vk,
+                            HotkeyModifiers(mods),
+                        )
                     })
             })
     }
 
     /// Whether `vk`/`mods` is the engine's current abort or pause
-    /// chord. VKs compare through `canonical_hotkey_vk` — an alias
-    /// spelling of the abort/pause key grabs the same physical key
-    /// and shadows it just like the exact chord. A subset/superset
+    /// chord. Chords compare by effective form — an alias spelling
+    /// of the abort/pause key, or stray modifier bits on either
+    /// side, grabs the same physical chord and shadows it just
+    /// like the exact spelling. A subset/superset
     /// chord needs no suspend: the macOS tap's subset matching
     /// picks the most specific match, so abort/pause stay reachable
     /// by their exact modifiers in either registration order, and
@@ -1364,10 +1381,17 @@ impl Inner {
             return false;
         }
         let s = self.engine.settings();
-        (canonical_hotkey_vk(vk) == canonical_hotkey_vk(s.abort_play_key)
-            && mods == s.abort_play_key_mod.0)
-            || (canonical_hotkey_vk(vk) == canonical_hotkey_vk(s.pause_play_key)
-                && mods == s.pause_play_key_mod.0)
+        hotkey_chords_collide(
+            vk,
+            HotkeyModifiers(mods),
+            s.abort_play_key,
+            s.abort_play_key_mod,
+        ) || hotkey_chords_collide(
+            vk,
+            HotkeyModifiers(mods),
+            s.pause_play_key,
+            s.pause_play_key_mod,
+        )
     }
 
     /// Yield every armed ghost chord that collides with the
@@ -1482,17 +1506,12 @@ impl Inner {
         if entry.is_empty() || !entry.enabled || entry.registered {
             return;
         }
-        // `Hotkey.Register` passes `Modifiers` VERBATIM as
-        // `RegisterHotKey`'s fsModifiers — no masking. A stored value
-        // outside the Alt/Control/Shift/Win bits (e.g. the HKCU
-        // `Hotkey{n}modifier` import default of -1, which casts to
-        // fsModifiers=0xFFFFFFFF) makes RegisterHotKey fail, so
-        // `GetCanRegister` returns false and the entry never registers.
-        // Masking `& 0x0F` here would turn -1 into 15 and arm an
-        // Alt+Ctrl+Shift+Win chord the specified behaviour refuses (audit F-04 /
-        // W2-L7). The backend forwards the raw bits (`mods.0 as u32`),
-        // reproducing the OS-level failure on Windows; off-Windows a
-        // garbage modifier simply never matches a real chord.
+        // Stored modifiers pass through verbatim (round-trip), but
+        // every backend arms only the canonical Alt/Control/Shift/
+        // Win bits — stray bits in a hand-edited value are dropped
+        // at grab time. Collision checks above therefore compare
+        // the effective chord, so an entry differing only by stray
+        // bits is a duplicate here, not a second grab.
         let (vk, mods) = (entry.vk, entry.modifier);
         if self.chord_held(vk, mods) {
             return;
@@ -1600,8 +1619,12 @@ impl Inner {
             store.entries.iter().position(|e| {
                 e.enabled
                     && !e.registered
-                    && canonical_hotkey_vk(e.vk) == canonical_hotkey_vk(vk)
-                    && e.modifier == mods
+                    && hotkey_chords_collide(
+                        e.vk,
+                        HotkeyModifiers(e.modifier),
+                        vk,
+                        HotkeyModifiers(mods),
+                    )
             })
         };
         if let Some(index) = live {
@@ -1619,8 +1642,12 @@ impl Inner {
                     g.entry.enabled
                         && g.armed.is_none()
                         && !g.suspended
-                        && canonical_hotkey_vk(g.entry.vk) == canonical_hotkey_vk(vk)
-                        && g.entry.modifier == mods
+                        && hotkey_chords_collide(
+                            g.entry.vk,
+                            HotkeyModifiers(g.entry.modifier),
+                            vk,
+                            HotkeyModifiers(mods),
+                        )
                 })
                 // Register the ghost's own VK spelling, not the
                 // freed owner's alias of it.
@@ -1701,9 +1728,14 @@ impl Inner {
                 } else {
                     e.path_display()
                 };
-                // Group by canonical VK: alias spellings of one
-                // key are one effective chord (see `chord_held`).
-                let key = (canonical_hotkey_vk(e.vk), e.modifier);
+                // Group by effective chord: alias VK spellings and
+                // stray modifier bits are one chord (see
+                // `chord_held`), so shadowed entries warn instead
+                // of splitting into apparently-distinct groups.
+                let key = (
+                    canonical_hotkey_vk(e.vk),
+                    HotkeyModifiers(e.modifier).canonical().0,
+                );
                 match groups.iter_mut().find(|(chord, _, _)| *chord == key) {
                     Some((_, _, paths)) => paths.push(path),
                     None => groups.push((key, e.hotkey_display(), vec![path])),
@@ -1824,8 +1856,12 @@ impl Inner {
                 let live_duplicate = vk != 0
                     && self.store_lock().entries.iter().any(|other| {
                         other.enabled
-                            && canonical_hotkey_vk(other.vk) == canonical_hotkey_vk(vk)
-                            && other.modifier == mods
+                            && hotkey_chords_collide(
+                                other.vk,
+                                HotkeyModifiers(other.modifier),
+                                vk,
+                                HotkeyModifiers(mods),
+                            )
                     });
                 if live_duplicate || (vk != 0 && self.chord_held(vk, mods)) {
                     return false;
@@ -2142,8 +2178,12 @@ impl Inner {
             let store = self.store_lock();
             store.entries.iter().any(|e| {
                 e.registered
-                    && canonical_hotkey_vk(e.vk) == canonical_hotkey_vk(avk)
-                    && e.modifier == amods
+                    && hotkey_chords_collide(
+                        e.vk,
+                        HotkeyModifiers(e.modifier),
+                        avk,
+                        HotkeyModifiers(amods),
+                    )
             })
         } || self
             .ghosts
@@ -2152,7 +2192,7 @@ impl Inner {
             .iter()
             .any(|g| {
                 g.armed.is_some_and(|(gvk, gmods)| {
-                    canonical_hotkey_vk(gvk) == canonical_hotkey_vk(avk) && gmods == amods
+                    hotkey_chords_collide(gvk, HotkeyModifiers(gmods), avk, HotkeyModifiers(amods))
                 })
             });
         if held_by_other {
@@ -3048,6 +3088,35 @@ mod tests {
         assert!(rt.set_enabled(1, false));
         assert_eq!(host.calls_named("try_register_hotkey").len(), 3);
         assert!(rt.entries()[2].registered, "c must take over the chord");
+    }
+
+    #[test]
+    fn effective_duplicate_alias_and_stray_bits_warns_and_promotes() {
+        // Alias VK spelling + stray modifier bits are one effective
+        // chord: the second stored entry is shadowed (first wins),
+        // the stored-duplicate warning names it, and disabling the
+        // owner promotes it — none of this may depend on the OS
+        // grab rejecting the second spelling.
+        let (rt, host) = runtime_with(vec![
+            entry(0x10, 0x4000 | 2, "a.mcr", true), // generic Shift
+            entry(0xA0, 2, "b.mcr", true),          // left Shift
+        ]);
+        rt.register_all();
+        assert_eq!(host.calls_named("try_register_hotkey").len(), 1);
+        assert!(rt.entries()[0].registered);
+        assert!(!rt.entries()[1].registered);
+        let warnings: Vec<String> = rt
+            .drain_ui_requests()
+            .into_iter()
+            .filter_map(|req| match req {
+                UiRequest::ShowMessageTitled { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("b.mcr"), "{}", warnings[0]);
+        assert!(rt.set_enabled(0, false));
+        assert!(rt.entries()[1].registered, "b must take over the chord");
     }
 
     #[test]

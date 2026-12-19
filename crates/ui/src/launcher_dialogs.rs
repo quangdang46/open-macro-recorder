@@ -253,11 +253,11 @@ pub const DUPLICATE_CHORD_MESSAGE: &str =
 /// unbound draft chord never conflicts. Chords compare as
 /// registration sees them: the draft's sanitized VK and
 /// Alt/Ctrl/Shift-masked modifiers against each other entry's
-/// stored VK/modifiers verbatim, so a Win-bit or garbage-modifier
-/// holder is a different (or never-registering) chord — except VKs
-/// compare through `canonical_hotkey_vk`, because alias spellings
-/// of one physical key (generic vs left-hand modifiers, Print vs
-/// Snapshot) grab the same key on the Linux/macOS backends.
+/// stored VK/modifiers by effective chord: a Win-bit holder is a
+/// different chord, stray modifier bits arm identically and so
+/// collide, and VKs compare through `canonical_hotkey_vk`, because
+/// alias spellings of one physical key (generic vs left-hand
+/// modifiers, Print vs Snapshot) grab the same key.
 pub fn validate_no_duplicate_chord<'a>(
     current: &HotkeyEntry,
     draft: &HotkeyDraft,
@@ -270,14 +270,14 @@ pub fn validate_no_duplicate_chord<'a>(
     let modifier = draft.modifier & LAUNCHER_MOD_MASK;
     if vk == 0
         || (canonical_hotkey_vk(sanitize_hotkey_vk(current.vk)) == canonical_hotkey_vk(vk)
-            && current.modifier == modifier)
+            && HotkeyModifiers(current.modifier).canonical().0 == modifier)
     {
         return Ok(());
     }
     if others.into_iter().any(|other| {
         other.enabled
             && canonical_hotkey_vk(sanitize_hotkey_vk(other.vk)) == canonical_hotkey_vk(vk)
-            && other.modifier == modifier
+            && HotkeyModifiers(other.modifier).canonical().0 == modifier
     }) {
         return Err(DUPLICATE_CHORD_MESSAGE);
     }
