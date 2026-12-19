@@ -108,9 +108,14 @@ pub fn abs_coord_65535(pos: i32, origin: i32, extent: i32) -> u32 {
 }
 
 /// `RegisterHotKey` fsModifiers: HotkeyModifiers bits already equal the
-/// MOD_ALT/MOD_CONTROL/MOD_SHIFT/MOD_WIN values (1/2/4/8); pass through.
+/// MOD_ALT/MOD_CONTROL/MOD_SHIFT/MOD_WIN values (1/2/4/8). Mask to
+/// those four: stray stored bits (hand-edited macro/settings values,
+/// negatives) are not valid fsModifiers and would make registration
+/// fail outright, and a stored MOD_NOREPEAT bit (0x4000) must not
+/// silently change the chord's repeat behaviour or make it a
+/// different chord from the same flags without it.
 pub fn hotkey_fs_modifiers(mods: HotkeyModifiers) -> u32 {
-    mods.0 as u32
+    mods.canonical().0 as u32
 }
 
 /// RegisterHotKey id wrap-around for the hotkey pump's shared counter:
@@ -456,7 +461,7 @@ pub fn pending_unregister_matches(
 ) -> bool {
     match op {
         HotkeyUnregister::All => true,
-        HotkeyUnregister::Chord(v, m) => v == target_vk && m == target_mods,
+        HotkeyUnregister::Chord(v, m) => v == target_vk && m.canonical() == target_mods.canonical(),
         HotkeyUnregister::NotUnregister => false,
     }
 }
@@ -774,6 +779,18 @@ mod tests {
         assert_eq!(abs_coord_65535(-5000, 0, 100), 0);
         assert_eq!(abs_coord_65535(99999, 0, 100), 65535);
         assert_eq!(abs_coord_65535(10, 0, 1), 0);
+    }
+
+    #[test]
+    fn hotkey_fs_modifiers_masks_stray_bits() {
+        use HotkeyModifiers as M;
+        assert_eq!(hotkey_fs_modifiers(M::NONE), 0);
+        assert_eq!(hotkey_fs_modifiers(M(15)), 15);
+        // Stray bits / MOD_NOREPEAT / negatives never reach
+        // RegisterHotKey: the chord arms as its defined flags.
+        assert_eq!(hotkey_fs_modifiers(M(271)), 15);
+        assert_eq!(hotkey_fs_modifiers(M(0x4000 | 2)), 2);
+        assert_eq!(hotkey_fs_modifiers(M(-14)), 2);
     }
 
     #[test]
@@ -1393,6 +1410,13 @@ mod tests {
             HotkeyUnregister::Chord(vk, mods),
             vk,
             HotkeyModifiers(mods.0 | 4) // extra Shift bit -> different chord
+        ));
+        // Stray stored bits arm as the canonical chord, so an
+        // unregister carrying them still matches the registration.
+        assert!(pending_unregister_matches(
+            HotkeyUnregister::Chord(vk, HotkeyModifiers(mods.0 | 0x4000)),
+            vk,
+            mods
         ));
         // Register/CancelRegister/Shutdown stay queued.
         assert!(!pending_unregister_matches(

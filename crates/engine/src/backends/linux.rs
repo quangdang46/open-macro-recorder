@@ -4135,7 +4135,10 @@ fn hotkey_loop(rx: std::sync::mpsc::Receiver<HotkeyOp>, ready_tx: std::sync::mps
                     }
                 }
                 Ok(HotkeyOp::Unregister { vk, mods }) => {
-                    if let Some(pos) = entries.iter().position(|e| e.vk == vk && e.mods == mods) {
+                    if let Some(pos) = entries
+                        .iter()
+                        .position(|e| e.vk == vk && e.mods == mods.canonical())
+                    {
                         let e = entries.remove(pos);
                         ungrab_hotkey(&conn, root, &e);
                     }
@@ -4179,6 +4182,9 @@ fn register_hotkey(
     callback: Box<dyn FnMut() + Send>,
 ) -> bool {
     use x11rb::protocol::xproto::{GrabMode, ModMask};
+    // The X11 mask drops stray stored bits, so the duplicate
+    // check and the stored entry use the canonical chord.
+    let mods = mods.canonical();
     if entries.iter().any(|e| e.vk == vk && e.mods == mods) {
         return false; // already ours — RegisterHotKey fails the same way
     }

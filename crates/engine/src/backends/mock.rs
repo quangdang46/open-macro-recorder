@@ -313,7 +313,7 @@ impl MockHost {
     /// most specific match winning, so this helper's exact match is
     /// the stricter of the two).
     pub fn press_registered_hotkey_chord(&self, vk: i32, mods: HotkeyModifiers) -> bool {
-        self.press_hotkey_inner(vk, Some(mods))
+        self.press_hotkey_inner(vk, Some(mods.canonical()))
     }
 
     fn press_hotkey_inner(&self, vk: i32, mods: Option<HotkeyModifiers>) -> bool {
@@ -426,6 +426,10 @@ impl PlatformHost for MockHost {
         on_press: Box<dyn FnMut() + Send>,
     ) -> bool {
         self.record("try_register_hotkey", format!("(vk={vk}, mods={mods:?})"));
+        // Mirror the real backends: stray modifier bits are
+        // dropped when arming, so duplicate/unregister matching
+        // is on the canonical chord.
+        let mods = mods.canonical();
         if self.hotkey_registration_ok {
             // Win32 `RegisterHotKey` fails with ERROR_HOTKEY_ALREADY_REGISTERED
             // when the chord is already held — including by ourselves, and
@@ -448,7 +452,7 @@ impl PlatformHost for MockHost {
 
     fn unregister_hotkey(&self, vk: i32, mods: HotkeyModifiers) {
         self.record("unregister_hotkey", format!("(vk={vk}, mods={mods:?})"));
-        let chord = (vk, mods);
+        let chord = (vk, mods.canonical());
         // A chord mid-dispatch has no table entry; flag it so
         // `press_hotkey_inner` does not re-arm it afterwards — Win32
         // `UnregisterHotKey` succeeds and the hotkey stays gone.
@@ -1022,6 +1026,23 @@ mod tests {
         // the key (legacy behaviour for callers without a chord).
         assert!(host.press_registered_hotkey(0x70));
         assert!(plain.load(Ordering::SeqCst) || ctrl.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stray_modifier_bits_collide_with_canonical_chord() {
+        // Like the real backends, stray stored bits are dropped
+        // when arming: re-registering the same effective chord
+        // fails, and unregistering via either spelling removes it.
+        let mut host = MockHost::new();
+        host.hotkey_registration_ok = true;
+        assert!(host.try_register_hotkey(
+            0x51,
+            HotkeyModifiers(0x100 | HotkeyModifiers::CONTROL.0),
+            Box::new(|| {}),
+        ));
+        assert!(!host.try_register_hotkey(0x51, HotkeyModifiers::CONTROL, Box::new(|| {}),));
+        host.unregister_hotkey(0x51, HotkeyModifiers::CONTROL);
+        assert!(host.try_register_hotkey(0x51, HotkeyModifiers::CONTROL, Box::new(|| {}),));
     }
 
     #[test]

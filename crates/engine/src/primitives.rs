@@ -334,6 +334,25 @@ impl HotkeyModifiers {
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
+
+    /// The four defined flags only — the form every backend
+    /// actually arms. Stored values keep the raw int (the .mcr
+    /// parser and hand-edited settings can carry stray bits,
+    /// including negative values and the Win32 `MOD_NOREPEAT`
+    /// bit 0x4000), but no platform can register those bits:
+    /// Win32 `RegisterHotKey` knows only MOD_ALT/CONTROL/SHIFT/
+    /// WIN (plus NOREPEAT, which is not a distinct chord), the
+    /// X11/Wayland mask mappings drop unknown bits, and the
+    /// macOS subset match can never see them held. Chord
+    /// collision checks and registration bookkeeping must
+    /// therefore compare/register this canonical form, or two
+    /// chords that arm identically slip past duplicate checks
+    /// and one silently never fires. Comparison/registration
+    /// only: stored/displayed values are never rewritten, so
+    /// .mcr/settings round-trips keep the raw int.
+    pub const fn canonical(self) -> Self {
+        Self(self.0 & 0xF)
+    }
 }
 
 /// Canonical spelling of a hotkey VK for chord-collision
@@ -1369,5 +1388,20 @@ mod tests {
         for vk in [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x2C, 0x51, 0] {
             assert_eq!(canonical_hotkey_vk(vk), vk);
         }
+    }
+
+    #[test]
+    fn hotkey_modifiers_canonical_masks_stray_bits_only() {
+        use HotkeyModifiers as M;
+        for v in 0..=15 {
+            assert_eq!(M(v).canonical(), M(v));
+        }
+        // Stray high bits, the Win32 MOD_NOREPEAT bit, and
+        // negative hand-edited values collapse to the defined
+        // flags they carry.
+        assert_eq!(M(271).canonical(), M(15));
+        assert_eq!(M(0x4000 | 2).canonical(), M::CONTROL);
+        assert_eq!(M(-14).canonical(), M::CONTROL);
+        assert_eq!(M(-16).canonical(), M::NONE);
     }
 }

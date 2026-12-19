@@ -185,6 +185,10 @@ impl PortalHotkeyClient {
         mods: HotkeyModifiers,
         callback: Box<dyn FnMut() + Send>,
     ) -> bool {
+        // Stray stored modifier bits arm identically to the
+        // canonical chord on every backend; bookkeeping must
+        // use that form or duplicates slip past the check.
+        let mods = mods.canonical();
         if chord_trigger(vk, mods).is_none() {
             warn_unrepresentable_once(vk, mods);
             return false;
@@ -206,6 +210,7 @@ impl PortalHotkeyClient {
     }
 
     pub fn unregister(&self, vk: i32, mods: HotkeyModifiers) {
+        let mods = mods.canonical();
         let removed = self
             .desired
             .lock()

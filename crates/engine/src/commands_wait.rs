@@ -408,7 +408,9 @@ impl MacroCommand for WaitForUserCommand {
             // fails) — macOS `try_register_hotkey` would otherwise accept
             // the dead chord and wait forever.
             // A stored resume chord identical to the abort chord
-            // (alias spellings of one physical key included) can
+            // (alias spellings of one physical key and stray
+            // modifier bits outside Alt|Control|Shift|Win — which
+            // every backend drops when arming — included) can
             // still arrive from a hand-edited or older macro file:
             // the edit dialog only rejects creating the conflict.
             // Arming resume first made the abort registration fail
@@ -421,7 +423,7 @@ impl MacroCommand for WaitForUserCommand {
                 && ctx.settings.abort_play_key > 0
                 && canonical_hotkey_vk(self.key)
                     == canonical_hotkey_vk(ctx.settings.abort_play_key)
-                && self.modifiers == ctx.settings.abort_play_key_mod;
+                && self.modifiers.canonical() == ctx.settings.abort_play_key_mod.canonical();
             let flag = return_flow.clone();
             let ok = !abort_chord_conflict
                 && self.key > 0
@@ -1602,28 +1604,62 @@ mod tests {
         // abort registration failed as a duplicate and pressing
         // the chord resumed playback instead of stopping it. The
         // abort chord must get the single registration slot.
-        for (resume_vk, abort_vk) in [(0x51, 0x51), (0x11, 0xA2)] {
-            // Second pair: generic vs left-hand Control spellings
-            // of one physical key grab the same chord.
+        // Modifier bits outside Alt|Control|Shift|Win can ride in
+        // from a hand-edited macro/settings value (the parser keeps
+        // the raw int); every backend drops them when arming, so
+        // chords differing only by such bits are the SAME chord and
+        // must conflict exactly like the identical spelling.
+        for (resume_vk, abort_vk, resume_mods, abort_mods) in [
+            (
+                0x51,
+                0x51,
+                HotkeyModifiers::CONTROL,
+                HotkeyModifiers::CONTROL,
+            ),
+            // Generic vs left-hand Control spellings of one physical
+            // key grab the same chord.
+            (
+                0x11,
+                0xA2,
+                HotkeyModifiers::CONTROL,
+                HotkeyModifiers::CONTROL,
+            ),
+            (
+                0x51,
+                0x51,
+                HotkeyModifiers(0x100 | HotkeyModifiers::CONTROL.0),
+                HotkeyModifiers::CONTROL,
+            ),
+            (
+                0x51,
+                0x51,
+                HotkeyModifiers::CONTROL,
+                // 0x4000 is MOD_NOREPEAT at the Win32 layer, not a
+                // distinct chord.
+                HotkeyModifiers(0x4000 | HotkeyModifiers::CONTROL.0),
+            ),
+            (0x51, 0x51, HotkeyModifiers(-14), HotkeyModifiers::CONTROL),
+        ] {
             let mut f = Fixture::new();
             f.settings.abort_play_key = abort_vk;
-            f.settings.abort_play_key_mod = HotkeyModifiers::CONTROL;
+            f.settings.abort_play_key_mod = abort_mods;
             f.host.fire_on_register = vec![abort_vk];
             let mut cmd = WaitForUserCommand::new();
             cmd.wait_for_anything = false;
             cmd.key = resume_vk;
-            cmd.modifiers = HotkeyModifiers::CONTROL;
+            cmd.modifiers = resume_mods;
             cmd.process(&mut f.ctx());
             assert_eq!(
                 f.host.registered.lock().unwrap().clone(),
-                vec![(abort_vk, HotkeyModifiers::CONTROL)],
-                "resume {resume_vk:#x} vs abort {abort_vk:#x}: abort only"
+                vec![(abort_vk, abort_mods)],
+                "resume {resume_vk:#x}/{resume_mods:?} vs abort \
+                 {abort_vk:#x}/{abort_mods:?}: abort only"
             );
             assert_eq!(f.playback.stop_calls.get(), 1, "chord must stop");
             assert_eq!(f.playback.resume_wait_calls.get(), 1);
             assert_eq!(
                 crate::command::take_wait_user_pending_unregisters(),
-                vec![(abort_vk, HotkeyModifiers::CONTROL)]
+                vec![(abort_vk, abort_mods)]
             );
             let warnings = f.host.backend_warnings.lock().unwrap();
             assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");

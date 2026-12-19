@@ -171,6 +171,11 @@ pub fn pick_hotkey_match(
 ) -> Option<usize> {
     let mut best: Option<(usize, u32)> = None;
     for (idx, (hvk, mods)) in chords.into_iter().enumerate() {
+        // Stray stored bits can never be "held" (`current` only
+        // carries the four defined flags), so an unmasked chord
+        // would never fire; compare the canonical form every
+        // other backend arms.
+        let mods = mods.canonical();
         if hvk != vk || (current & mods) != mods {
             continue;
         }
@@ -488,6 +493,13 @@ mod tests {
         assert_eq!(pick_hotkey_match(chords, 0x52, M::CONTROL), None);
         assert_eq!(pick_hotkey_match(chords, Q, M::ALT), None);
         assert_eq!(pick_hotkey_match([], Q, M::CONTROL), None);
+        // Stray stored modifier bits do not make the chord
+        // unreachable or inflate its specificity: Ctrl+Q with a
+        // stray bit still fires on Ctrl+Q and does not shadow
+        // the fuller Ctrl+Shift+Q.
+        let chords = [(Q, M(0x100 | M::CONTROL.0)), (Q, M::CONTROL | M::SHIFT)];
+        assert_eq!(pick_hotkey_match(chords, Q, M::CONTROL), Some(0));
+        assert_eq!(pick_hotkey_match(chords, Q, M::CONTROL | M::SHIFT), Some(1));
     }
 
     #[test]
