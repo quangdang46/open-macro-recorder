@@ -486,6 +486,207 @@ pub fn parse_commands_tolerant(text: &str) -> TolerantParseOutcome {
     }
 }
 
+/// Snapshot of the compile output taken when the overwrite
+/// decision was made (the CLI prompt, a save dialog's confirm, or
+/// the start of [`compile_commands`] when the caller made no
+/// earlier decision).
+///
+/// The compile write is tmp+rename and the tmp write can take a
+/// while (the runner template is large), so without a snapshot
+/// the rename silently clobbered whatever occupied the output
+/// path by then: a file created after a "no existing output"
+/// check (a concurrent compile to the same `-o` was the common
+/// case — last writer won with no prompt), or a different file
+/// swapped in after the user confirmed overwriting the old one.
+/// [`compile_commands_with_expectation`] re-verifies the snapshot
+/// before writing and again immediately before the rename, and
+/// fails instead of clobbering when the output appeared, was
+/// replaced, or changed in place since the snapshot. The
+/// application-binary and hard-link guards run regardless.
+///
+/// [`CompileOutputExpectation::any`] is the `--force` form: the
+/// caller pre-authorized replacing whatever is there, so no
+/// identity check applies (the application-binary / hard-link
+/// guards still do).
+///
+/// Residual race, stated plainly: when the snapshot found no
+/// file, the final rename is a no-replace rename
+/// (`renameat2(RENAME_NOREPLACE)` on Linux, `renamex_np`
+/// `RENAME_EXCL` on macOS, `MoveFileExW` without
+/// `REPLACE_EXISTING` on Windows), so a file appearing at any
+/// point up to the rename itself fails the compile instead of
+/// being clobbered; on a platform/filesystem without that
+/// primitive the code falls back to re-check + rename and a
+/// narrow window remains. When the snapshot found a file, no
+/// portable compare-and-replace exists, so a swap landing
+/// between the final verification and the rename (a window of
+/// a few syscalls, after the whole tmp write) can still be
+/// clobbered — the application-binary and hard-link re-checks
+/// in that same window still apply.
+#[derive(Debug, Clone)]
+pub struct CompileOutputExpectation {
+    state: CompileOutputState,
+}
+
+#[derive(Debug, Clone)]
+enum CompileOutputState {
+    /// `--force`: replace whatever occupies the output.
+    Any,
+    /// The output could not be resolved or stat'ed at capture
+    /// time (symlink loop, permission error): no identity check
+    /// is possible, and the compile's own guards / rename surface
+    /// the real error.
+    Unknown,
+    /// No file at the (symlink-resolved) output when captured.
+    Missing { effective: std::path::PathBuf },
+    /// A file existed when captured; only that exact file —
+    /// same identity, length and modification time — may be
+    /// replaced.
+    Existing {
+        effective: std::path::PathBuf,
+        identity: Option<(u64, u64)>,
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+    },
+}
+
+impl CompileOutputExpectation {
+    /// Snapshot `output` as it is right now. Call this when the
+    /// overwrite decision is made — before showing the prompt, so
+    /// a swap while the user reads it is also caught — and pass
+    /// the snapshot to [`compile_commands_with_expectation`].
+    pub fn capture(output: &Path) -> Self {
+        let state = match eng::resolve_symlink_target(output) {
+            Ok(effective) => match std::fs::metadata(&effective) {
+                Ok(md) => CompileOutputState::Existing {
+                    identity: file_identity(&effective, &md),
+                    len: md.len(),
+                    modified: md.modified().ok(),
+                    effective,
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    CompileOutputState::Missing { effective }
+                }
+                Err(_) => CompileOutputState::Unknown,
+            },
+            Err(_) => CompileOutputState::Unknown,
+        };
+        Self { state }
+    }
+
+    /// No identity check: replace whatever occupies the output
+    /// (the CLI `--force` form).
+    pub fn any() -> Self {
+        Self {
+            state: CompileOutputState::Any,
+        }
+    }
+
+    /// Re-check the snapshot against the output as it is now.
+    /// Returns the symlink-resolved path the rename must land on
+    /// and whether that rename must be no-replace (the snapshot
+    /// was checked and no file is there now, so a file appearing
+    /// before the rename must fail it, not be clobbered).
+    ///
+    /// A symlinked output stays a symlink: the exe lands on the
+    /// resolved target (a dangling link creates it), like the
+    /// specified `asm.Write` truncating through the link.
+    /// Renaming over the link path would silently replace it
+    /// with a regular file and leave the target stale. Errors
+    /// name the user-facing output path.
+    fn verify(&self, output: &Path) -> Result<(std::path::PathBuf, bool)> {
+        let effective = eng::resolve_symlink_target(output)
+            .with_context(|| format!("cannot write {}", output.display()))?;
+        let (captured_effective, captured) = match &self.state {
+            CompileOutputState::Any | CompileOutputState::Unknown => {
+                return Ok((effective, false));
+            }
+            CompileOutputState::Missing { effective } => (effective, None),
+            CompileOutputState::Existing {
+                effective,
+                identity,
+                len,
+                modified,
+            } => (effective, Some((*identity, *len, *modified))),
+        };
+        // The link (or a parent link) was retargeted since the
+        // snapshot: the rename would land on a path the overwrite
+        // decision never covered.
+        if !paths_eq(
+            &normalized_absolute(&effective),
+            &normalized_absolute(captured_effective),
+        ) {
+            bail!(
+                "output changed since the overwrite check: {} — \
+                 re-run to confirm overwriting the current file",
+                output.display()
+            );
+        }
+        match std::fs::metadata(&effective) {
+            Ok(md) => match captured {
+                None => bail!(
+                    "output already exists: {} — it appeared after \
+                     the overwrite check; re-run to confirm \
+                     overwriting it",
+                    output.display()
+                ),
+                Some((identity, len, modified)) => {
+                    let identity_changed = matches!(
+                        (identity, file_identity(&effective, &md)),
+                        (Some(a), Some(b)) if a != b
+                    );
+                    let modified_changed = matches!(
+                        (modified, md.modified().ok()),
+                        (Some(a), Some(b)) if a != b
+                    );
+                    if identity_changed || modified_changed || md.len() != len {
+                        bail!(
+                            "output changed since the overwrite \
+                             check: {} — re-run to confirm \
+                             overwriting the current file",
+                            output.display()
+                        );
+                    }
+                    Ok((effective, false))
+                }
+            },
+            // Still absent (or deleted since confirmation — nothing
+            // left to protect): the rename creates it, and must be
+            // no-replace so a file appearing in the remaining
+            // window fails instead of being clobbered. Other stat
+            // errors fall through to the rename, which surfaces
+            // the real error.
+            Err(_) => Ok((effective, true)),
+        }
+    }
+}
+
+/// Stable file identity for the expectation snapshot: (device,
+/// inode) on unix, (volume serial, file index) on Windows.
+/// `None` when the platform/filesystem cannot report one (a
+/// zero Windows file index, an unreadable file) — the snapshot
+/// then falls back to length + modification time.
+fn file_identity(path: &Path, md: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        Some((md.dev(), md.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = md;
+        let (_handle, info) = windows_open_identity(path)?;
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        (index != 0).then_some((u64::from(info.dwVolumeSerialNumber), index))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, md);
+        None
+    }
+}
+
 /// Compile `input.mcr` into a standalone exe: parse the commands, serialize
 /// them with the settings trailer ([`eng::serialize_with_trailer`] — the
 /// the specification resource layout), and append the payload to the
@@ -501,6 +702,11 @@ pub fn compile_macro(
     settings: &eng::CompiledExeSettings,
     licensed: bool,
 ) -> Result<CompileReport> {
+    // Snapshot before reading the input: the overwrite decision
+    // for this call is "whatever is there now", and a file that
+    // appears or changes while the input is read must not be
+    // clobbered by the rename at the end.
+    let expectation = CompileOutputExpectation::capture(output);
     // `File.OpenText` semantics: BOM sniff (UTF-32/16/8) + lossy UTF-8 —
     // `read_to_string` would reject UTF-16 .mcr files outright. Read the
     // BYTES and decode via `decode_csharp_bytes` (the same
@@ -524,7 +730,14 @@ pub fn compile_macro(
     // bytes — the CLI applies this guard too, but this file API is
     // reachable without it.
     ensure_output_differs(input, output)?;
-    compile_commands(&commands, output, runner_template, settings, licensed)
+    compile_commands_with_expectation(
+        &commands,
+        output,
+        runner_template,
+        settings,
+        licensed,
+        &expectation,
+    )
 }
 
 /// Reject a compiled-exe settings pair whose abort and pause
@@ -580,6 +793,53 @@ pub fn compile_commands(
     settings: &eng::CompiledExeSettings,
     licensed: bool,
 ) -> Result<CompileReport> {
+    // No caller-side overwrite decision: snapshot now, so a file
+    // that appears or changes during the template read / tmp
+    // write is not clobbered by the final rename. Callers that
+    // asked the user earlier (the CLI prompt) pass their own
+    // earlier snapshot via [`compile_commands_with_expectation`].
+    let expectation = CompileOutputExpectation::capture(output);
+    compile_commands_with_expectation(
+        commands,
+        output,
+        runner_template,
+        settings,
+        licensed,
+        &expectation,
+    )
+}
+
+/// [`compile_commands`] with a caller-taken
+/// [`CompileOutputExpectation`]: the output must still be exactly
+/// what it was when the snapshot was taken (absent, or the same
+/// file unchanged) when the compiled exe is renamed onto it, or
+/// the compile fails and the current file is left untouched.
+pub fn compile_commands_with_expectation(
+    commands: &[eng::SharedCommand],
+    output: &Path,
+    runner_template: &Path,
+    settings: &eng::CompiledExeSettings,
+    licensed: bool,
+    expectation: &CompileOutputExpectation,
+) -> Result<CompileReport> {
+    compile_commands_inner(
+        commands,
+        output,
+        runner_template,
+        settings,
+        licensed,
+        expectation,
+    )
+}
+
+fn compile_commands_inner(
+    commands: &[eng::SharedCommand],
+    output: &Path,
+    runner_template: &Path,
+    settings: &eng::CompiledExeSettings,
+    licensed: bool,
+    expectation: &CompileOutputExpectation,
+) -> Result<CompileReport> {
     let total_commands = commands.len();
     let truncated = !licensed && total_commands > TRIAL_COMMAND_LIMIT;
     let compiled = if truncated {
@@ -618,6 +878,13 @@ pub fn compile_commands(
     // "yes" overrides it.
     ensure_compile_output_not_app_binary(output)?;
     ensure_compile_hotkeys_distinct(settings)?;
+    // Fail fast when the output already diverged from the
+    // overwrite snapshot (appeared / swapped / changed since the
+    // prompt or the start of this call) instead of writing the
+    // whole tmp exe first; verified again immediately before
+    // the rename below. Also resolves the symlink target the
+    // rename lands on.
+    let (effective_output, _) = expectation.verify(output)?;
 
     let payload = eng::serialize_with_trailer(compiled, settings);
     let template = read_bytes_capped(
@@ -673,14 +940,6 @@ pub fn compile_commands(
     }
 
     let exe = append_payload(&template, payload.as_bytes());
-    // A symlinked `-o` stays a symlink: the exe lands on the
-    // resolved target (a dangling link creates it), like the
-    // specified `asm.Write` truncating through the link. Renaming
-    // over the link path would silently replace it with a regular
-    // file and leave the target stale. Errors still name the
-    // user-facing output path below.
-    let effective_output = eng::resolve_symlink_target(output)
-        .with_context(|| format!("cannot write {}", output.display()))?;
     ensure_compile_output_replaceable(output, &effective_output)?;
     // Write-then-rename so a crash mid-write can't leave a truncated
     // exe that fails payload extraction (settings_store precedent).
@@ -771,27 +1030,51 @@ pub fn compile_commands(
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("cannot write {}", output.display()));
     }
-    // Re-check replaceability immediately before the rename: the
-    // guard above ran before the (potentially large) tmp write, so
-    // a hard link created — or a non-regular node swapped in —
-    // during the write would otherwise be silently broken /
-    // destroyed by the rename below. The application-binary guard
-    // re-runs for the same reason (output swapped for a symlink
-    // onto the running executable during the write). This narrows
-    // the race to the rename itself; on rejection the tmp is
-    // removed and both names keep the old inode.
-    if let Err(e) = ensure_compile_output_replaceable(output, &effective_output)
+    // Re-check immediately before the rename: the guards above
+    // ran before the (potentially large) tmp write, so a hard
+    // link created — or a non-regular node swapped in — during
+    // the write would otherwise be silently broken / destroyed
+    // by the rename below. The application-binary guard re-runs
+    // for the same reason (output swapped for a symlink onto
+    // the running executable during the write), and the
+    // overwrite snapshot is re-verified so a file that appeared,
+    // was swapped, or changed during the write is not clobbered
+    // on the strength of the earlier check. On rejection the
+    // tmp is removed and the current output is untouched.
+    let no_replace = match ensure_compile_output_replaceable(output, &effective_output)
         .and_then(|()| ensure_compile_output_not_app_binary(output))
+        .and_then(|()| expectation.verify(output))
     {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+        Ok((_, no_replace)) => no_replace,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
     // `std::fs::rename` maps to MoveFileExW(REPLACE_EXISTING|COPY_ALLOWED|
     // WRITE_THROUGH) on Windows — it DOES replace an existing file
     // atomically on the same volume, so no remove-first fallback (which
     // would leave a data-loss window if the second rename failed).
-    if let Err(e) = std::fs::rename(&tmp, &effective_output) {
+    // When the snapshot found no file, the rename is no-replace
+    // instead: a file that appeared after the verification above
+    // fails the rename rather than being clobbered (see
+    // `rename_no_replace` for the platform primitives and the
+    // fallback where none exists).
+    let rename_result = if no_replace {
+        rename_no_replace(&tmp, &effective_output)
+    } else {
+        std::fs::rename(&tmp, &effective_output)
+    };
+    if let Err(e) = rename_result {
         let _ = std::fs::remove_file(&tmp);
+        if no_replace && e.kind() == std::io::ErrorKind::AlreadyExists {
+            bail!(
+                "output already exists: {} — it appeared after \
+                 the overwrite check; re-run to confirm \
+                 overwriting it",
+                output.display()
+            );
+        }
         return Err(e).with_context(|| format!("cannot write {}", output.display()));
     }
     sync_parent_dir(&effective_output);
@@ -873,6 +1156,153 @@ fn ensure_compile_output_replaceable(output: &Path, effective_output: &Path) -> 
         }
     }
     Ok(())
+}
+
+/// Rename `tmp` onto `dest` only if `dest` still does not
+/// exist, failing with `AlreadyExists` when it does. Used when
+/// the overwrite snapshot found no output file, so a file
+/// created after the last verification (a concurrent compile
+/// to the same output) is reported instead of clobbered.
+///
+/// Primitives: Linux `renameat2(RENAME_NOREPLACE)`, macOS
+/// `renamex_np(RENAME_EXCL)`, Windows `MoveFileExW` without
+/// `REPLACE_EXISTING` (the tmp is a sibling of `dest`, so no
+/// cross-volume copy is ever needed). Where the primitive is
+/// unavailable (old kernel, a filesystem that rejects the flag,
+/// another unix), this falls back to an existence re-check +
+/// plain rename — a narrow race window remains there, stated
+/// in [`CompileOutputExpectation`]'s docs rather than hidden.
+fn rename_no_replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // `renameat2` syscall numbers per architecture; other
+        // architectures take the fallback below.
+        #[cfg(target_arch = "x86_64")]
+        const SYS_RENAMEAT2: std::os::raw::c_long = 316;
+        #[cfg(target_arch = "x86")]
+        const SYS_RENAMEAT2: std::os::raw::c_long = 353;
+        #[cfg(target_arch = "arm")]
+        const SYS_RENAMEAT2: std::os::raw::c_long = 382;
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        ))]
+        const SYS_RENAMEAT2: std::os::raw::c_long = 276;
+        #[cfg(any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        ))]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            extern "C" {
+                fn syscall(num: std::os::raw::c_long, ...) -> std::os::raw::c_long;
+            }
+            let c_tmp = std::ffi::CString::new(tmp.as_os_str().as_bytes())
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+            let c_dest = std::ffi::CString::new(dest.as_os_str().as_bytes())
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+            const AT_FDCWD: std::os::raw::c_int = -100;
+            const RENAME_NOREPLACE: std::os::raw::c_uint = 1;
+            // SAFETY: both C strings outlive the call; the
+            // remaining arguments are the documented
+            // renameat2 values.
+            let rc = unsafe {
+                syscall(
+                    SYS_RENAMEAT2,
+                    AT_FDCWD,
+                    c_tmp.as_ptr(),
+                    AT_FDCWD,
+                    c_dest.as_ptr(),
+                    RENAME_NOREPLACE,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            // ENOSYS / EINVAL / EPERM / EOPNOTSUPP: kernel,
+            // seccomp policy or filesystem without the flag —
+            // fall back below. Anything else (EEXIST included)
+            // is the real result.
+            if !matches!(err.raw_os_error(), Some(38 | 22 | 1 | 95)) {
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn renamex_np(
+                from: *const std::os::raw::c_char,
+                to: *const std::os::raw::c_char,
+                flags: std::os::raw::c_uint,
+            ) -> std::os::raw::c_int;
+        }
+        let c_tmp = std::ffi::CString::new(tmp.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let c_dest = std::ffi::CString::new(dest.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        const RENAME_EXCL: std::os::raw::c_uint = 0x0000_0004;
+        // SAFETY: both C strings outlive the call.
+        if unsafe { renamex_np(c_tmp.as_ptr(), c_dest.as_ptr(), RENAME_EXCL) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        // ENOTSUP / EINVAL / EPERM (filesystem without the flag):
+        // fall back below; EEXIST and the rest are real.
+        if !matches!(err.raw_os_error(), Some(45 | 22 | 1)) {
+            return Err(err);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+        let wide_tmp: Vec<u16> = tmp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let wide_dest: Vec<u16> = dest
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // Without MOVEFILE_REPLACE_EXISTING the move fails when
+        // the destination exists — the no-replace semantics the
+        // snapshot needs. WRITE_THROUGH matches the durability
+        // `std::fs::rename` asks for on Windows.
+        // SAFETY: both wide strings are NUL-terminated and
+        // outlive the call.
+        if unsafe {
+            MoveFileExW(
+                wide_tmp.as_ptr(),
+                wide_dest.as_ptr(),
+                MOVEFILE_WRITE_THROUGH,
+            )
+        } != 0
+        {
+            return Ok(());
+        }
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(not(windows))]
+    {
+        // Fallback (other unix, or the primitives above were
+        // unavailable): re-check existence, then plain rename.
+        // A file appearing between the two is still clobbered —
+        // the documented residual for such platforms.
+        if dest.symlink_metadata().is_ok() {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+        }
+        std::fs::rename(tmp, dest)
+    }
 }
 
 /// True when the existing compile output has another hard link:
@@ -3806,6 +4236,215 @@ mod tests {
         );
         assert_eq!(std::fs::read(&out).unwrap(), b"stale");
         assert_eq!(std::fs::read(&other).unwrap(), b"stale");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// TOCTOU: the output did not exist when the overwrite
+    /// decision was made, then a file appeared (a concurrent
+    /// compile to the same `-o` was the common case) before the
+    /// rename. The rename must not silently clobber a file the
+    /// user was never asked about.
+    #[test]
+    fn compile_expectation_rejects_output_that_appeared() {
+        let tmp = std::env::temp_dir().join(format!(
+            "or_compile_expect_appeared_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = fake_runner_template(&tmp);
+        let out = tmp.join("out.exe");
+        let expectation = CompileOutputExpectation::capture(&out);
+        // Another process creates the output after the check.
+        std::fs::write(&out, b"CONCURRENT-COMPILE").unwrap();
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let err = compile_commands_with_expectation(
+            &commands,
+            &out,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+            &expectation,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("already exists"), "unexpected error: {msg}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"CONCURRENT-COMPILE");
+        let litter: Vec<_> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(litter.is_empty(), "tmp litter: {litter:?}");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// TOCTOU: the user confirmed overwriting one file, then a
+    /// different file was swapped in (or the same file changed
+    /// in place) before the rename. Neither may be clobbered on
+    /// the strength of the earlier confirmation; the unchanged
+    /// confirmed file, a since-deleted output, and the `--force`
+    /// (`any`) form still compile.
+    #[test]
+    fn compile_expectation_rejects_swapped_or_changed_output() {
+        let tmp = std::env::temp_dir().join(format!(
+            "or_compile_expect_swapped_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = fake_runner_template(&tmp);
+        let out = tmp.join("out.exe");
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let settings = eng::CompiledExeSettings::default();
+
+        // Swapped for a different file after confirmation
+        // (different length, so the check holds even if the
+        // filesystem reuses the inode).
+        std::fs::write(&out, b"CONFIRMED").unwrap();
+        let expectation = CompileOutputExpectation::capture(&out);
+        std::fs::remove_file(&out).unwrap();
+        std::fs::write(&out, b"SWAPPED-IN-FILE").unwrap();
+        let err = compile_commands_with_expectation(
+            &commands,
+            &out,
+            &runner,
+            &settings,
+            true,
+            &expectation,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b"SWAPPED-IN-FILE");
+
+        // Changed in place after confirmation.
+        let expectation = CompileOutputExpectation::capture(&out);
+        std::fs::write(&out, b"SWAPPED-IN-FILE-EDITED").unwrap();
+        let err = compile_commands_with_expectation(
+            &commands,
+            &out,
+            &runner,
+            &settings,
+            true,
+            &expectation,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b"SWAPPED-IN-FILE-EDITED");
+
+        // Unchanged confirmed file: overwrite proceeds.
+        let expectation = CompileOutputExpectation::capture(&out);
+        compile_commands_with_expectation(
+            &commands,
+            &out,
+            &runner,
+            &settings,
+            true,
+            &expectation,
+        )
+        .unwrap();
+        assert_ne!(std::fs::read(&out).unwrap(), b"SWAPPED-IN-FILE-EDITED");
+
+        // Deleted after confirmation: nothing left to protect,
+        // the compile recreates it.
+        std::fs::write(&out, b"CONFIRMED-AGAIN").unwrap();
+        let expectation = CompileOutputExpectation::capture(&out);
+        std::fs::remove_file(&out).unwrap();
+        compile_commands_with_expectation(
+            &commands,
+            &out,
+            &runner,
+            &settings,
+            true,
+            &expectation,
+        )
+        .unwrap();
+        assert!(out.exists());
+
+        // `--force` form: a file appearing after the decision is
+        // replaced without asking, as pre-authorized.
+        std::fs::remove_file(&out).unwrap();
+        std::fs::write(&out, b"APPEARED-UNDER-FORCE").unwrap();
+        compile_commands_with_expectation(
+            &commands,
+            &out,
+            &runner,
+            &settings,
+            true,
+            &CompileOutputExpectation::any(),
+        )
+        .unwrap();
+        assert_ne!(std::fs::read(&out).unwrap(), b"APPEARED-UNDER-FORCE");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// TOCTOU via symlink: the output link pointed at one target
+    /// when captured and was retargeted at another existing file
+    /// before the rename — the new target must not be clobbered.
+    /// Same for a plain output replaced by a hard link to another
+    /// file after confirmation.
+    #[cfg(unix)]
+    #[test]
+    fn compile_expectation_rejects_retargeted_link_and_hardlink_swap() {
+        let tmp = std::env::temp_dir().join(format!(
+            "or_compile_expect_link_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = fake_runner_template(&tmp);
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let settings = eng::CompiledExeSettings::default();
+
+        let target_a = tmp.join("a.exe");
+        let target_b = tmp.join("b.exe");
+        std::fs::write(&target_a, b"TARGET-A").unwrap();
+        std::fs::write(&target_b, b"TARGET-B-UNTOUCHED").unwrap();
+        let out = tmp.join("out.exe");
+        std::os::unix::fs::symlink(&target_a, &out).unwrap();
+        let expectation = CompileOutputExpectation::capture(&out);
+        std::fs::remove_file(&out).unwrap();
+        std::os::unix::fs::symlink(&target_b, &out).unwrap();
+        let err = compile_commands_with_expectation(
+            &commands,
+            &out,
+            &runner,
+            &settings,
+            true,
+            &expectation,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(std::fs::read(&target_b).unwrap(), b"TARGET-B-UNTOUCHED");
+        assert_eq!(std::fs::read(&target_a).unwrap(), b"TARGET-A");
+
+        // Plain output swapped for a hard link to another file.
+        std::fs::remove_file(&out).unwrap();
+        std::fs::write(&out, b"CONFIRMED").unwrap();
+        let expectation = CompileOutputExpectation::capture(&out);
+        std::fs::remove_file(&out).unwrap();
+        std::fs::hard_link(&target_b, &out).unwrap();
+        let err = compile_commands_with_expectation(
+            &commands,
+            &out,
+            &runner,
+            &settings,
+            true,
+            &expectation,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("changed") || msg.contains("hard-linked"),
+            "unexpected error: {msg}"
+        );
+        assert_eq!(std::fs::read(&target_b).unwrap(), b"TARGET-B-UNTOUCHED");
         std::fs::remove_dir_all(&tmp).ok();
     }
 
