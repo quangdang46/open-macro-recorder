@@ -471,7 +471,11 @@ fn preserve_store_backup_bytes(path: &Path, bytes: &[u8], reason: &str) {
     // creation mode only applies to a fresh file). The fresh tmp is
     // owner-only from creation, so the replacement always is too.
     // No attribute preservation: an ACL/xattr on a previous `.bak`
-    // must not re-loosen the owner-only replacement.
+    // must not re-loosen the owner-only replacement. The one
+    // exception is a single-link `.bak` owned by another user,
+    // which `atomic_replace` rewrites in place: replacing it would
+    // lock its owner out of their own backup, and its mode is the
+    // owner's to set.
     let written = atomic_replace(&bak, bytes, 0o600, false);
     match written {
         Ok(()) => crate::err_line!(
@@ -2368,6 +2372,22 @@ fn copy_in_place_with_cap_stoppable(
     Ok(())
 }
 
+/// Whether an existing file is owned by a user other than this
+/// process's effective uid (unix). Such a file must never be
+/// rename-replaced from a writable directory: the replacement
+/// would be ours (at the JSON stores' owner-only mode, locking the
+/// owner out of their own file entirely), and the save would even
+/// succeed where the file was not writable by us at all. The
+/// writers below rewrite it in place instead, preserving inode,
+/// owner, mode and attributes; a file we cannot write then errors
+/// from the in-place open, like a truncating writer.
+#[cfg(unix)]
+fn is_other_owned(md: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions.
+    md.uid() != unsafe { libc::geteuid() }
+}
+
 /// Replace `path` itself (never following a symlink AT `path`) with
 /// `bytes` via a UNIQUE sibling tmp file + rename — a crash
 /// mid-write leaves the previous file intact instead of a torn one.
@@ -2376,6 +2396,17 @@ fn copy_in_place_with_cap_stoppable(
 /// interleave tmp content. `create_new` so a (theoretical) tmp-name
 /// collision errors rather than silently truncating another
 /// writer's tmp file; `mode` (unix) applies at that creation.
+///
+/// A single-link regular file owned by another user (unix) is the
+/// exception: it is rewritten in place (see [`is_other_owned`]),
+/// keeping its owner's mode rather than the replacement `mode` —
+/// tightening another user's file to owner-only is not ours to do,
+/// and would cut off the sharing its mode grants. Symlinks and
+/// hard links keep the rename: following a planted `.bak` symlink
+/// in place would clobber its target, and rewriting a hard-linked
+/// `.bak` in place would rewrite the other link. There is no
+/// rename fallback when the in-place write fails — falling back
+/// would be exactly the silent replacement this avoids.
 fn atomic_replace(path: &Path, bytes: &[u8], mode: u32, preserve_attrs: bool) -> io::Result<()> {
     atomic_replace_with_rename(path, bytes, mode, preserve_attrs, &mut |tmp, path| {
         fs::rename(tmp, path)
@@ -2390,6 +2421,19 @@ fn atomic_replace_with_rename(
     preserve_attrs: bool,
     rename_tmp: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
+    // Other-owned single-link regular file: in place, never
+    // rename-replaced (see `atomic_replace`). `symlink_metadata`
+    // so a symlink at `path` still takes the rename that replaces
+    // the link itself.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(md) = fs::symlink_metadata(path) {
+            if md.file_type().is_file() && md.nlink() == 1 && is_other_owned(&md) {
+                return write_bytes_in_place(path, bytes);
+            }
+        }
+    }
     sweep_orphan_tmp_for_once(path);
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_os_string();
@@ -2491,7 +2535,22 @@ fn atomic_replace_with_rename(
 /// truncating so credential bytes never land in a loose store; if
 /// the in-place write cannot proceed (mode cannot be tightened, the
 /// file is not writable by us) it falls back to the atomic replace,
-/// which at least lands the correct content owner-only. An existing
+/// which at least lands the correct content owner-only.
+///
+/// An other-owned store (unix owner != euid, a shared config
+/// directory) is likewise written in place, hard-linked or not —
+/// but WITHOUT tightening and WITHOUT the rename fallback: the
+/// rename would swap in a file we own at 0600, locking the owner
+/// out of their own store (and succeeding where the store was not
+/// writable by us at all), and the mode is the owner's to set, so
+/// credential bytes land under exactly the sharing the owner
+/// granted. A store we cannot write errors from the in-place open
+/// instead of being clobbered. Own stores keep the owner-only
+/// rename above. The in-place write is the same snapshot-rollback,
+/// growth-first, synced overwrite as the hard-link case (see
+/// [`write_bytes_in_place`] for the residual crash window the
+/// rename path does not have); callers' `.bak` preservation of a
+/// corrupt/lossy store before the save is unaffected. An existing
 /// non-regular file (FIFO/device/directory at the store path) is
 /// refused rather than renamed over — the rename would silently
 /// destroy the node.
@@ -2507,6 +2566,13 @@ pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if is_other_owned(&md) {
+                // In place, no mode tighten, no rename fallback
+                // (see the doc comment). Checked before the
+                // hard-link branch so an other-owned hard-linked
+                // store is not tightened either.
+                return write_bytes_in_place(&effective, json.as_bytes());
+            }
             if md.nlink() > 1
                 && fs::set_permissions(&effective, fs::Permissions::from_mode(0o600)).is_ok()
             {
@@ -8180,5 +8246,104 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    /// A JSON store owned by another user in a directory we can
+    /// write (a shared config directory): the tmp+rename replace
+    /// would swap in a file WE own at mode 0600, locking the owner
+    /// out of their own store entirely, and would succeed even
+    /// where the store was not writable by us. Like the macro
+    /// writer the save must go in place, preserving inode, owner
+    /// and the owner's chosen mode (tightening to 0600 is not ours
+    /// to do on another user's file — it would cut off the very
+    /// sharing the mode grants); a not-writable store then errors
+    /// from the in-place open. Own stores keep the owner-only
+    /// rename (pinned by `json_stores_are_owner_only_on_unix` and
+    /// the hard-link test above). The `.bak` copy of a corrupt
+    /// store gets the same treatment when the existing `.bak` is
+    /// other-owned. Setup needs privilege to chown away, so
+    /// unprivileged runs skip like the macro test above.
+    #[cfg(unix)]
+    #[test]
+    fn write_json_atomic_other_owned_writes_in_place() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = temp_file("atomic-json-other-owned")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let chown_away = |path: &Path| {
+            let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            unsafe { libc::chown(c_path.as_ptr(), 1000, 1000) }
+        };
+
+        let shared = dir.join("settings.json");
+        fs::write(&shared, "{\"a\":1}").unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o664)).unwrap();
+        if chown_away(&shared) != 0 {
+            return;
+        }
+        let ino_before = fs::metadata(&shared).unwrap().ino();
+        write_json_atomic(&shared, "{\"a\":2}").unwrap();
+        let md = fs::metadata(&shared).unwrap();
+        assert_eq!(fs::read_to_string(&shared).unwrap(), "{\"a\":2}");
+        assert_eq!(md.ino(), ino_before, "other-owned store was replaced");
+        assert_eq!((md.uid(), md.gid()), (1000, 1000), "owner lost on save");
+        assert_eq!(
+            md.permissions().mode() & 0o7777,
+            0o664,
+            "owner's mode must not be tightened on their file"
+        );
+
+        // Same through a symlink: the resolved target is written
+        // in place and the link stays a link.
+        let target = dir.join("real-license.json");
+        fs::write(&target, "{\"a\":1}").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o660)).unwrap();
+        assert_eq!(chown_away(&target), 0);
+        let link = dir.join("license.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let ino_before = fs::metadata(&target).unwrap().ino();
+        write_json_atomic(&link, "{\"a\":2}").unwrap();
+        let md = fs::metadata(&target).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"a\":2}");
+        assert_eq!(md.ino(), ino_before);
+        assert_eq!(md.permissions().mode() & 0o7777, 0o660);
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // Other-owned AND hard-linked: in place (both links see
+        // the new store), still without tightening the mode.
+        let a = dir.join("recent.json");
+        let b = dir.join("recent-link.json");
+        fs::write(&a, "[1]").unwrap();
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o664)).unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        assert_eq!(chown_away(&a), 0);
+        let ino_before = fs::metadata(&a).unwrap().ino();
+        write_json_atomic(&a, "[2]").unwrap();
+        assert_eq!(fs::read_to_string(&b).unwrap(), "[2]");
+        let md = fs::metadata(&b).unwrap();
+        assert_eq!(md.ino(), ino_before);
+        assert_eq!(md.permissions().mode() & 0o7777, 0o664);
+
+        // An other-owned `.bak` is likewise rewritten in place
+        // when a corrupt store is preserved, not replaced by an
+        // owner-only file of ours.
+        let store = dir.join("launcher.json");
+        fs::write(&store, "{corrupt").unwrap();
+        let bak = dir.join("launcher.json.bak");
+        fs::write(&bak, "stale backup").unwrap();
+        fs::set_permissions(&bak, fs::Permissions::from_mode(0o664)).unwrap();
+        assert_eq!(chown_away(&bak), 0);
+        let ino_before = fs::metadata(&bak).unwrap().ino();
+        preserve_corrupt_store(&store, StoreShape::Object);
+        let md = fs::metadata(&bak).unwrap();
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "{corrupt");
+        assert_eq!(md.ino(), ino_before, "other-owned .bak was replaced");
+        assert_eq!((md.uid(), md.gid()), (1000, 1000));
+        assert_eq!(md.permissions().mode() & 0o7777, 0o664);
     }
 }
