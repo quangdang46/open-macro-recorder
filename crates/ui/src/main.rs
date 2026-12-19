@@ -2754,11 +2754,12 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // height is stale. Before the `EnsureVisible`
                 // forwarding below, so an explicit queued reveal
                 // (nav / Find / playback) wins the same tick.
-                if !recorder.main_window_visible()
-                    || !win.window().is_visible()
-                    || win.window().is_minimized()
-                    || ui::strips::native_window_minimized(win.window())
-                {
+                let list_visible = recorder.main_window_visible()
+                    && win.window().is_visible()
+                    && !win.window().is_minimized()
+                    && !ui::strips::native_window_minimized(win.window());
+                let mut scroll_reveal_queued = false;
+                if !list_visible {
                     last_list_viewport_h = None;
                 } else {
                     let viewport_h = win.get_command_list_viewport_h();
@@ -2777,6 +2778,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                                 win.get_command_list_scroll_y(),
                             ) {
                                 win.set_command_scroll_request(idx as i32);
+                                scroll_reveal_queued = true;
                             }
                             last_list_viewport_h = Some(viewport_h);
                         }
@@ -2784,6 +2786,52 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         // slow drag accumulates past the threshold
                         // instead of resetting it every tick.
                         Some(_) => {}
+                    }
+                }
+                // Removal reveal + stranded clamp: a removal-only
+                // undo/redo shifts a surviving selection up under
+                // a fixed scroll offset and can slide it above
+                // the viewport with no reveal queued (direct
+                // delete/cut queue the neighbour's); reveal it
+                // only when the removal itself hid it, judged
+                // against the live scroll offset so a row the
+                // user scrolled away from is left alone. Failing
+                // that, clamp a viewport stranded past shrunken
+                // content (shorter macro loaded, New, delete
+                // through the end) back to the content bottom —
+                // manual scrolling cannot pass that maximum, so
+                // the clamp never fights the user, and running it
+                // every visible tick also catches a load that
+                // landed while the window was hidden. Recorded
+                // positions are consumed every tick so they never
+                // go stale against a later document; the explicit
+                // `EnsureVisible` forwarding below still wins.
+                let removal_positions = state.borrow_mut().take_pending_removal_positions();
+                if list_visible && !scroll_reveal_queued {
+                    let st = state.borrow();
+                    let viewport_h = win.get_command_list_viewport_h();
+                    let scroll_y = win.get_command_list_scroll_y();
+                    let target = removal_positions
+                        .as_deref()
+                        .and_then(|removed| {
+                            ui::command_list::removal_reveal_target(
+                                st.selection(),
+                                st.current_index(),
+                                removed,
+                                st.collection().len(),
+                                scroll_y,
+                                viewport_h,
+                            )
+                        })
+                        .or_else(|| {
+                            ui::command_list::stranded_clamp_target(
+                                st.collection().len(),
+                                viewport_h,
+                                scroll_y,
+                            )
+                        });
+                    if let Some(idx) = target {
+                        win.set_command_scroll_request(idx as i32);
                     }
                 }
                 // the desktop UI `EnsureVisible`: navigation / Find / post-playback /

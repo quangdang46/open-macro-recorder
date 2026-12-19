@@ -1166,6 +1166,16 @@ pub struct AppState {
     /// type-ahead / Find / playback) share the same slot. The shell
     /// tick forwards it to the list's `scroll-request`.
     pending_ensure_visible: Option<usize>,
+    /// Pre-removal indices a removal-only undo/redo just took
+    /// out, for the shell tick's reveal: surviving rows below
+    /// them shifted up under a fixed scroll offset and a
+    /// surviving selection near the viewport top can slide
+    /// above it. The tick judges that against the live scroll
+    /// offset/viewport (which this state does not track) and
+    /// reveals only a row the removal itself hid, so a row the
+    /// user scrolled away from is left alone. An explicit queued
+    /// `EnsureVisible` the same tick still wins.
+    pending_removal_positions: Option<Vec<usize>>,
     /// `_tmpXTimesPlayback` — restores `NumberOfPlaybacks` on finish.
     x_times_restore: Option<i32>,
     /// ListView incremental-search buffer + last keystroke (type-ahead).
@@ -1369,6 +1379,7 @@ impl AppState {
             pending_record_at: None,
             record_replace_rollback: None,
             pending_ensure_visible: None,
+            pending_removal_positions: None,
             x_times_restore: None,
             type_buf: String::new(),
             type_at: std::time::Instant::now() - std::time::Duration::from_secs(60),
@@ -1752,6 +1763,13 @@ impl AppState {
         self.pending_ensure_visible.take()
     }
 
+    /// Take the pre-removal indices recorded by the last
+    /// removal-only undo/redo, if any (see
+    /// `pending_removal_positions`).
+    pub fn take_pending_removal_positions(&mut self) -> Option<Vec<usize>> {
+        self.pending_removal_positions.take()
+    }
+
     /// Move the focused row from outside the list's own input paths —
     /// ends any live type-ahead search, like [`AppState::set_selection`].
     pub fn set_current_index(&mut self, index: Option<usize>) {
@@ -1892,6 +1910,32 @@ impl AppState {
     /// no-op like the shrunk-list case, never a wrong-row delete.
     /// Returns the first removed index (for neighbour selection
     /// after a removal-only undo/redo), `None` when nothing left.
+    /// Record pre-removal indices for the shell tick's reveal,
+    /// composing with any not yet consumed (rapid repeated
+    /// undo/redo between ticks): the new positions index the
+    /// document after the earlier removal, so map them back to
+    /// the original indices before unioning.
+    fn note_removal_positions(&mut self, positions: &[usize]) {
+        match &mut self.pending_removal_positions {
+            None => self.pending_removal_positions = Some(positions.to_vec()),
+            Some(existing) => {
+                let mut merged = existing.clone();
+                for &pos in positions {
+                    let mut orig = pos;
+                    for &earlier in existing.iter() {
+                        if earlier <= orig {
+                            orig += 1;
+                        }
+                    }
+                    merged.push(orig);
+                }
+                merged.sort_unstable();
+                merged.dedup();
+                *existing = merged;
+            }
+        }
+    }
+
     fn remove_payload_rows(&mut self, action: &UndoAction) -> Option<usize> {
         self.remove_logged_rows(&action.rows, &action.commands_str, action.index)
     }
@@ -1941,6 +1985,7 @@ impl AppState {
             indent_note_remove_indices(&self.collection, &indices, &removed);
             self.collection.remove_indices(&indices);
             self.remap_after_remove_indices(&indices);
+            self.note_removal_positions(&indices);
             indent_redraw_from(&self.collection, indices[0]);
             return Some(indices[0]);
         }
@@ -1973,6 +2018,7 @@ impl AppState {
         indent_note_remove_range(&self.collection, at, &removed);
         self.collection.remove_range(at, at + count);
         self.remap_after_remove(at, count);
+        self.note_removal_positions(&(at..at + count).collect::<Vec<_>>());
         indent_redraw_from(&self.collection, at);
         Some(at)
     }
@@ -2074,7 +2120,10 @@ impl AppState {
     /// (clamped to the new last row), anchor/focus on it; an
     /// emptied list keeps no selection. A surviving selection is
     /// left exactly as remapped — only a lost anchor/focus is
-    /// re-pointed at its first row so they stay consistent.
+    /// re-pointed at its first row so they stay consistent. Its
+    /// reveal is not queued here: the recorded removal positions
+    /// (`pending_removal_positions`) let the shell tick reveal it
+    /// only if the removal itself slid it above the viewport.
     fn select_neighbour_after_removal(&mut self, first_removed: usize) {
         if self.selection.is_empty() {
             let len = self.collection.len();
@@ -2417,8 +2466,10 @@ impl AppState {
     /// which preserve `ListViewItem` selection and focus.
     fn clear_list_view_state(&mut self) {
         // The whole list is rebuilt — a live search prefix indexes
-        // rows that no longer exist.
+        // rows that no longer exist, and recorded removal
+        // positions index the old document.
         self.reset_type_ahead();
+        self.pending_removal_positions = None;
         self.selection.clear();
         self.selection_anchor = None;
         self.current = None;
@@ -6516,6 +6567,19 @@ mod tests {
         assert_eq!(delay_values(&state), vec![1, 2, 3]);
         assert_eq!(state.selection(), &[0]);
         assert_eq!(state.current_index(), Some(0));
+        // The removed index is recorded for the shell tick's
+        // reveal: a surviving selection shifted up by the
+        // removal can slide above the viewport, and only the
+        // tick knows the live scroll offset to judge whether
+        // the removal itself hid it. Consumed once.
+        assert_eq!(state.take_pending_removal_positions(), Some(vec![3]));
+        assert_eq!(state.take_pending_removal_positions(), None);
+        // A rebuilt list (New/open) drops recorded positions —
+        // they index the old document.
+        assert!(state.redo());
+        assert!(state.undo());
+        state.new_macro();
+        assert_eq!(state.take_pending_removal_positions(), None);
     }
 
     #[test]
