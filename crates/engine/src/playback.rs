@@ -558,6 +558,16 @@ struct Shared {
 
     is_stopped: AtomicBool,
     is_paused: AtomicBool,
+    /// The `PlaybackEngine` handle was dropped. A paused/stopped/
+    /// finished run is cleaned up by the drop itself (held input
+    /// released); a running worker keeps going and its finish
+    /// cleanup releases as usual. Either way a later `pause()`
+    /// (a hotkey callback holding only `Weak<Shared>`) must not
+    /// park the abandoned run with input still held and nobody
+    /// left to resume or stop it — `pause` drops the request
+    /// while this is set. Cleared by the next `start`/`resume`
+    /// that actually begins a run.
+    abandoned: AtomicBool,
     /// `true` while a WAIT FOR USER command holds the playback thread —
     /// the engine-side shadow of `tbtnPlayPause.Enabled = false`
     ///. Pause
@@ -773,29 +783,29 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take_all();
-        // A release injection that faults (host panic) must not
-        // lose the entry: the input may still be physically held,
-        // and draining it here would leave nothing for the next
-        // cleanup pass (finish tail, restart, interrupt) to retry
-        // — the same reason a panicking macro KeyUp stays
-        // registered. Failed entries go back into the registry;
-        // the rest still release.
+        // A release injection that faults (host panic) or reports
+        // failure through the checked variant (the backend knows
+        // the event never landed) must not lose the entry: the
+        // input may still be physically held, and draining it here
+        // would leave nothing for the next cleanup pass (finish
+        // tail, restart, interrupt, engine drop) to retry — the
+        // same reason a panicking macro KeyUp stays registered.
+        // Failed entries go back into the registry; the rest still
+        // release.
         let mut failed: Vec<Held> = Vec::new();
         for item in held {
             let released = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match item {
-                Held::Key(vk) => {
-                    self.host.send_key(vk, KeyboardEventType::KeyUp);
-                }
+                Held::Key(vk) => self.host.send_key_checked(vk, KeyboardEventType::KeyUp),
                 Held::Button(down) => {
                     let up = match down {
                         MouseEventCodes::LeftButtonDown => MouseEventCodes::LeftButtonUp,
                         MouseEventCodes::RightButtonDown => MouseEventCodes::RightButtonUp,
                         _ => MouseEventCodes::MiddleButtonUp,
                     };
-                    self.host.send_mouse_button(up, 0);
+                    self.host.send_mouse_button_checked(up, 0)
                 }
             }));
-            if released.is_err() {
+            if !matches!(released, Ok(true)) {
                 failed.push(item);
             }
         }
@@ -1054,6 +1064,7 @@ impl Shared {
             this.first_screen_pause_done
                 .store(false, Ordering::SeqCst);
             this.input_cleanup_done.store(false, Ordering::SeqCst);
+            this.abandoned.store(false, Ordering::SeqCst);
             this.is_paused.store(false, Ordering::SeqCst);
             this.is_stopped.store(false, Ordering::SeqCst);
             this.finished.store(false, Ordering::SeqCst);
@@ -1202,6 +1213,12 @@ impl Shared {
             if self.waiting_for_user.load(Ordering::SeqCst) {
                 return;
             }
+            // The engine handle was dropped (see `abandoned`):
+            // parking this run would hold its input with nobody
+            // left to resume or stop it.
+            if self.abandoned.load(Ordering::SeqCst) {
+                return;
+            }
             // A stale pause landing after stop/finish (a queued
             // PauseOnMouse event racing the run's end, a late strip/host
             // callback) must not resurrect the run as "Paused.": the
@@ -1284,6 +1301,13 @@ impl Shared {
             }
             return;
         }
+        // The run is live again — a drop that raced this resume
+        // (it saw `starting` claimed and left cleanup to us) must
+        // not leave `abandoned` set to veto later pauses. Cleared
+        // only after winning the paused swap: a drop landing after
+        // this point sees a running, unpaused engine and its own
+        // `abandoned` store is the one that sticks.
+        this.abandoned.store(false, Ordering::SeqCst);
         // We won the claim, but `stop()` may have completed between the
         // flag checks and the swap — same undo needed before bailing.
         if this.is_stopped.load(Ordering::SeqCst) {
@@ -2252,8 +2276,7 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
                     // pause itself gives the screen longer to settle,
                     // and `first_screen_pause_done` keeps resume from
                     // re-paying it.
-                    let deadline =
-                        std::time::Instant::now() + Duration::from_millis(300);
+                    let deadline = std::time::Instant::now() + Duration::from_millis(300);
                     while !this.is_stopped.load(Ordering::SeqCst)
                         && !this.is_paused.load(Ordering::SeqCst)
                     {
@@ -2510,6 +2533,62 @@ pub struct PlaybackEngine {
     shared: Arc<Shared>,
 }
 
+impl Drop for PlaybackEngine {
+    /// Dropping the handle abandons the run. A paused run keeps
+    /// held input for a resume that can now never come, and a
+    /// stopped/finished run may still hold entries whose cleanup
+    /// release failed — run the stop cleanup (held-input release
+    /// included) instead of leaving keys/buttons physically down.
+    /// No `Finished` is emitted: handlers must not re-enter (and
+    /// possibly restart) during teardown; the worker, if one is
+    /// still finishing a command, observes `is_stopped` at its
+    /// next boundary and its finish drain releases anything it
+    /// injected after this pass, exactly like `stop()`.
+    ///
+    /// A run still playing normally is left alone — the worker
+    /// owns cleanup at finish, and releasing its held input here
+    /// would yank a chord/drag out from under the macro. A
+    /// `start`/`resume` in flight on another thread likewise owns
+    /// the state (it releases leftovers / continues the chord).
+    /// `abandoned` is set either way so a later hotkey `pause()`
+    /// cannot park the ownerless run with input held.
+    fn drop(&mut self) {
+        let shared = &self.shared;
+        if !shared.has_started.load(Ordering::SeqCst) {
+            return;
+        }
+        // Snapshot under `pause_gate`: `pause()` checks
+        // `abandoned` and sets `is_paused` under the same gate, so
+        // a pause racing this drop either lands first (seen here
+        // as paused, cleaned up) or sees `abandoned` and drops
+        // its request.
+        let cleanup = {
+            let _gate = shared.pause_gate.lock().unwrap_or_else(|e| e.into_inner());
+            shared.abandoned.store(true, Ordering::SeqCst);
+            !shared.starting.load(Ordering::SeqCst)
+                && (shared.is_paused.load(Ordering::SeqCst)
+                    || shared.is_stopped.load(Ordering::SeqCst)
+                    || shared.finished.load(Ordering::SeqCst))
+                && !shared
+                    .held_input
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty()
+        };
+        if !cleanup {
+            return;
+        }
+        shared.pending_restart.store(false, Ordering::SeqCst);
+        shared.is_stopped.store(true, Ordering::SeqCst);
+        shared.is_paused.store(false, Ordering::SeqCst);
+        // Host calls inside are panic-contained per call
+        // (`quiet`/`release_held_input`), so this cannot unwind
+        // out of drop; the held-input lock is never held across
+        // them, so no deadlock against the worker noting input.
+        shared.cleanup_input_and_cursor();
+    }
+}
+
 impl PlaybackEngine {
     pub fn new(
         host: Box<dyn PlatformHost>,
@@ -2546,6 +2625,7 @@ impl PlaybackEngine {
             loaded: Mutex::new(None),
             is_stopped: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
             waiting_for_user: AtomicBool::new(false),
             pause_gate: Mutex::new(()),
             finished: AtomicBool::new(false),
@@ -2874,6 +2954,13 @@ mod tests {
         /// VK whose next KeyUp injection panics (one-shot) — a
         /// backend fault during the stop/finish release.
         fail_next_key_up: Arc<Mutex<Option<i32>>>,
+        /// VK whose next checked KeyUp reports failure without
+        /// landing (one-shot) — a backend release error that does
+        /// not panic.
+        fail_next_key_up_checked: Arc<Mutex<Option<i32>>>,
+        /// Next checked button-up reports failure without landing
+        /// (one-shot).
+        fail_next_button_up_checked: Arc<AtomicBool>,
         backend_warnings: Arc<Mutex<Vec<String>>>,
         warning_gate: Arc<Mutex<crate::host::WarningGate>>,
     }
@@ -2903,6 +2990,8 @@ mod tests {
                 inject_hook: Arc::new(Mutex::new(None)),
                 block_input_ok: Arc::new(AtomicBool::new(true)),
                 fail_next_key_up: Arc::new(Mutex::new(None)),
+                fail_next_key_up_checked: Arc::new(Mutex::new(None)),
+                fail_next_button_up_checked: Arc::new(AtomicBool::new(false)),
                 backend_warnings: Arc::new(Mutex::new(Vec::new())),
                 warning_gate: Arc::new(Mutex::new(crate::host::WarningGate::default())),
             }
@@ -3024,6 +3113,37 @@ mod tests {
                 }
             }
             self.rec(format!("send_mouse_button:{code:?}:{delta}"));
+        }
+        fn send_key_checked(&self, vk: i32, event: KeyboardEventType) -> bool {
+            if event == KeyboardEventType::KeyUp {
+                let mut slot = self.fail_next_key_up_checked.lock().unwrap();
+                if *slot == Some(vk) {
+                    slot.take();
+                    return false;
+                }
+            }
+            self.send_key(vk, event);
+            true
+        }
+        fn send_mouse_button_checked(
+            &self,
+            code: crate::primitives::MouseEventCodes,
+            delta: i32,
+        ) -> bool {
+            use crate::primitives::MouseEventCodes;
+            if matches!(
+                code,
+                MouseEventCodes::LeftButtonUp
+                    | MouseEventCodes::RightButtonUp
+                    | MouseEventCodes::MiddleButtonUp
+            ) && self
+                .fail_next_button_up_checked
+                .swap(false, Ordering::SeqCst)
+            {
+                return false;
+            }
+            self.send_mouse_button(code, delta);
+            true
         }
         fn try_register_hotkey(
             &self,
@@ -4266,6 +4386,142 @@ mod tests {
                 "send_key:164:KeyUp",
                 "send_key:65:KeyUp",
             ]
+        );
+    }
+
+    #[test]
+    fn held_release_checked_failure_is_retained_and_retried_on_restart() {
+        // A backend release that fails WITHOUT panicking (the
+        // checked injection reports the event never landed) must
+        // keep the registry entry, exactly like a faulting one:
+        // otherwise the key/button stays physically held while
+        // every later cleanup pass believes it was released.
+        use crate::primitives::MouseEventCodes;
+        let f = fixture(
+            settings(),
+            vec![kb(65), mouse(MouseEventCodes::LeftButtonDown)],
+        );
+        *f.host.fail_next_key_up_checked.lock().unwrap() = Some(65);
+        f.host
+            .fail_next_button_up_checked
+            .store(true, Ordering::SeqCst);
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        // Neither failed release landed.
+        assert!(!f.host.has_call("send_key:65:KeyUp"));
+        assert!(!f.host.has_call("send_mouse_button:LeftButtonUp:0"));
+        // Restart retries the leftovers before the new run injects.
+        f.engine.start();
+        assert!(wait_for(
+            || finished_events(&f.events).len() == 2 && !f.engine.worker_alive(),
+            3000
+        ));
+        let log = f.host.calls("");
+        let retry_key = log
+            .iter()
+            .position(|e| e == "send_key:65:KeyUp")
+            .expect("retained key release retried");
+        let retry_button = log
+            .iter()
+            .position(|e| e == "send_mouse_button:LeftButtonUp:0")
+            .expect("retained button release retried");
+        let second_down = log
+            .iter()
+            .rposition(|e| e == "send_key:65:KeyDown")
+            .expect("second run pressed the key");
+        assert!(
+            retry_key < second_down && retry_button < second_down,
+            "leftovers not released before the restart injected: {log:?}"
+        );
+        // The second run's own held input released at its finish:
+        // exactly two landed releases of each.
+        assert_eq!(log.iter().filter(|e| *e == "send_key:65:KeyUp").count(), 2);
+        assert_eq!(
+            log.iter()
+                .filter(|e| *e == "send_mouse_button:LeftButtonUp:0")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn macro_key_up_checked_failure_keeps_entry_for_finish_cleanup() {
+        // The macro's own KeyUp failing without panicking must not
+        // clear the registry: the key is still physically down and
+        // the finish cleanup is the retry.
+        let up = sc(KeyboardCommand {
+            key_code: 65,
+            key_event_type: KeyboardEventType::KeyUp,
+        });
+        let f = fixture(settings(), vec![kb(65), up]);
+        *f.host.fail_next_key_up_checked.lock().unwrap() = Some(65);
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(
+            send_keys(&f.host),
+            vec![
+                "send_key:65:KeyDown",
+                // The authored KeyUp failed checked and landed
+                // nothing; the finish cleanup retries it after the
+                // fixed modifiers.
+                "send_key:162:KeyUp",
+                "send_key:161:KeyUp",
+                "send_key:164:KeyUp",
+                "send_key:65:KeyUp",
+            ]
+        );
+    }
+
+    #[test]
+    fn dropping_paused_engine_releases_held_key() {
+        // A paused run keeps held input for resume, but dropping
+        // the engine abandons the run: nothing will ever resume or
+        // stop it, so the drop itself must let the key go.
+        let f = fixture(settings(), vec![kb(65), delay(300), kb(66)]);
+        f.engine.start();
+        assert!(wait_for(|| f.host.has_call("send_key:65:KeyDown"), 3000));
+        f.engine.pause();
+        assert!(wait_for(|| f.engine.is_paused(), 3000));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!f.host.has_call("send_key:65:KeyUp"));
+        let Fixture { engine, host, .. } = f;
+        drop(engine);
+        assert!(
+            host.has_call("send_key:65:KeyUp"),
+            "dropping a paused engine left the key held: {:?}",
+            send_keys(&host)
+        );
+        // The abandoned run must not continue into the next command.
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!host.has_call("send_key:66:KeyDown"));
+    }
+
+    #[test]
+    fn dropping_running_engine_does_not_release_held_key_early() {
+        // Dropping the handle mid-run must not yank held input out
+        // from under the worker: the run continues and its finish
+        // cleanup releases as usual.
+        let f = fixture(settings(), vec![kb(65), delay(1500)]);
+        f.engine.start();
+        assert!(wait_for(|| f.host.has_call("send_key:65:KeyDown"), 3000));
+        let Fixture { engine, host, .. } = f;
+        drop(engine);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !host.has_call("send_key:65:KeyUp"),
+            "drop released a running macro's held key: {:?}",
+            send_keys(&host)
+        );
+        assert!(
+            wait_for(|| host.has_call("send_key:65:KeyUp"), 3000),
+            "finish after drop never released the held key: {:?}",
+            send_keys(&host)
         );
     }
 

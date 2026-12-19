@@ -780,10 +780,14 @@ impl MacroCommand for MouseCommand {
             | MouseEventCodes::MiddleButtonUp => {
                 // Opposite order for a release, so a panicking
                 // button-up stays registered and the stop cleanup
-                // retries it.
-                ctx.host.send_mouse_button(self.mouse_event_code, 0);
-                ctx.playback
-                    .note_injected_mouse_button(self.mouse_event_code);
+                // retries it. A checked failure (the backend
+                // knows the event never landed) keeps the entry
+                // the same way — noting the up would drop it
+                // while the button is still physically held.
+                if ctx.host.send_mouse_button_checked(self.mouse_event_code, 0) {
+                    ctx.playback
+                        .note_injected_mouse_button(self.mouse_event_code);
+                }
             }
             MouseEventCodes::Wheel | MouseEventCodes::HorizontalWheel => {
                 // `wheelDelta * 120` is unchecked — wrap like it does
@@ -832,17 +836,20 @@ impl MacroCommand for MouseCommand {
                         // `PauseExecution(80)` — form-less overload, no
                         // stop check.
                         pause_execution(80, 0, None);
-                        host.send_mouse_button(up, 0);
+                        host.send_mouse_button_checked(up, 0)
                     }))
                 });
                 match result {
-                    Ok(()) => ctx.playback.note_injected_mouse_button(up),
+                    // A checked failure keeps the down registered
+                    // for the stop cleanup, like a faulting up.
+                    Ok(true) => ctx.playback.note_injected_mouse_button(up),
+                    Ok(false) => {}
                     Err(payload) => {
                         let released =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                host.send_mouse_button(up, 0);
+                                host.send_mouse_button_checked(up, 0)
                             }));
-                        if released.is_ok() {
+                        if matches!(released, Ok(true)) {
                             ctx.playback.note_injected_mouse_button(up);
                         }
                         std::panic::resume_unwind(payload);
@@ -1013,8 +1020,12 @@ impl MacroCommand for KeyboardCommand {
                     .note_injected_key(vk, KeyboardEventType::KeyDown);
             }
             KeyboardEventType::KeyUp => {
-                ctx.host.send_key(vk, KeyboardEventType::KeyUp);
-                ctx.playback.note_injected_key(vk, KeyboardEventType::KeyUp);
+                // Note only a release that landed: a checked
+                // failure keeps the registry entry so the stop
+                // cleanup retries it, like a panicking KeyUp.
+                if ctx.host.send_key_checked(vk, KeyboardEventType::KeyUp) {
+                    ctx.playback.note_injected_key(vk, KeyboardEventType::KeyUp);
+                }
             }
             KeyboardEventType::KeyPress => {
                 ctx.playback
@@ -1038,17 +1049,20 @@ impl MacroCommand for KeyboardCommand {
                 let result = result.and_then(|()| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         pause_execution(100, 0, None);
-                        host.send_key(vk, KeyboardEventType::KeyUp);
+                        host.send_key_checked(vk, KeyboardEventType::KeyUp)
                     }))
                 });
                 match result {
-                    Ok(()) => ctx.playback.note_injected_key(vk, KeyboardEventType::KeyUp),
+                    // A checked failure keeps the down registered
+                    // for the stop cleanup, like a faulting up.
+                    Ok(true) => ctx.playback.note_injected_key(vk, KeyboardEventType::KeyUp),
+                    Ok(false) => {}
                     Err(payload) => {
                         let released =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                host.send_key(vk, KeyboardEventType::KeyUp);
+                                host.send_key_checked(vk, KeyboardEventType::KeyUp)
                             }));
-                        if released.is_ok() {
+                        if matches!(released, Ok(true)) {
                             ctx.playback.note_injected_key(vk, KeyboardEventType::KeyUp);
                         }
                         std::panic::resume_unwind(payload);

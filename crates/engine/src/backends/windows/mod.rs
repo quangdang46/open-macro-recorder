@@ -453,9 +453,12 @@ impl PlatformHost for WindowsHost {
         input::cursor_pos()
     }
     fn send_mouse_button(&self, code: MouseEventCodes, delta: i32) {
+        let _ = self.send_mouse_button_checked(code, delta);
+    }
+    fn send_mouse_button_checked(&self, code: MouseEventCodes, delta: i32) -> bool {
         // Stamp before SendInput — see `send_text`.
         self.touch_injected();
-        input::send_mouse_button(code, delta);
+        input::send_mouse_button_checked(code, delta)
     }
     /// `GetSystemMetrics(SM_SWAPBUTTON) != 0`.
     fn mouse_buttons_swapped(&self) -> bool {
@@ -466,15 +469,21 @@ impl PlatformHost for WindowsHost {
     // ---- keyboard ----
 
     fn send_key(&self, vk: i32, event: KeyboardEventType) {
+        let _ = self.send_key_checked(vk, event);
+    }
+    fn send_key_checked(&self, vk: i32, event: KeyboardEventType) -> bool {
         // Stamp before SendInput — see `send_text`.
         self.touch_injected();
-        input::send_key(vk, event);
+        input::send_key_checked(vk, event)
     }
     /// `keybd_event` semantics for `MacroCommand.SendControlV`: forced
     /// EXTENDEDKEY on both Ctrl and 'V', `wScan = 0`.
     fn send_keybd_event(&self, vk: i32, event: KeyboardEventType) {
+        let _ = self.send_keybd_event_checked(vk, event);
+    }
+    fn send_keybd_event_checked(&self, vk: i32, event: KeyboardEventType) -> bool {
         self.touch_injected();
-        input::send_keybd_event(vk, event);
+        input::send_keybd_event_checked(vk, event)
     }
     fn try_register_hotkey(
         &self,
