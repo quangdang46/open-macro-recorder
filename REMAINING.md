@@ -6,6 +6,35 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head 6335d2e: app scheduler 106/0, engine
+  mcr_parse 39/0 + fuzz_fixtures 21/0 + corpus_roundtrip 7/0, ui
+  existing_schedule_spec 3/0 under Xvfb `-j1`): scheduler identity
+  probes no longer starve tail spellings on a large slow-but-healthy
+  store — the 500ms budget is now a progress deadline renewed by
+  each completed probe, with a 10s total batch cap; a real hang
+  still goes unknown + skip-registry, and hitting the total cap
+  leaves the tail unknown for that batch without poisoning it;
+  schedule-dialog prefill caches the identity verdict per distinct
+  stored spelling for one dialog open (collision was already a
+  single batch), so duplicate entries no longer re-probe a healthy
+  share per entry, unknown stays NOT-SAME and nothing is cached
+  across opens; and macro loading strips U+FEFF at line starts
+  anywhere in the file (payload U+FEFF inside a line kept verbatim,
+  so a concatenated/editor-inserted BOM no longer drops that line's
+  command or shifts a LABEL), while a truncated no-BOM UTF-16 file
+  with a lone tail byte now rescues every complete command instead
+  of opening empty (the lone byte is dropped, BOM'd files too;
+  even-length truncation and lone surrogates stay lossy, pinned).
+  Residuals: a store whose total probe time exceeds the 10s cap
+  still leaves its tail unknown that batch with no rotation to heal
+  gradually, prefill still probes pairwise per distinct spelling
+  (a shared app-level batch-identity API would close it), the
+  UTF-32 analogue (no-BOM tail of 1-3 bytes still rejected, lone
+  tail still U+FFFD) and already-decoded text fed straight to the
+  parser with a line-start U+FEFF are untouched, and real SMB/NFS
+  plus real-desktop schedule behaviour remains DOC-20.
+
 - Three more audit slices merged 2026-12-19/20 (targeted tests green
   on the merged head d0f6709: app scheduler 104/0, ui file_watch
   29/0, ui launcher lib 101/0 and launcher bin 33/0 under Xvfb

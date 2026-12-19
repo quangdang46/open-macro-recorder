@@ -350,9 +350,9 @@ tests pin the PORT's actual behaviour, not reference-confirmed outcomes.
 | `74-fuzz-encoding-boms` | UTF-8 BOM + `DELAY`/`Mouse` -> 2 commands via `read_text_csharp`. | VALID (2 cmds) |
 | `74-fuzz-encoding-boms-invalid-utf8.bin` | Invalid UTF-8 battery (overlong, surrogate-in-UTF-8, truncated, 5-byte, `F8`, `FF`, >U+10FFFF) -> 15 U+FFFD; aborts line 3 (`DELAY : 7<FFFD>`). `.bin` — not scanned by corpus sweeps; dedicated test only. | ABORT (VERIFY) |
 | `74-fuzz-encoding-boms-lone-surrogate` | UTF-16LE BOM with lone surrogates -> U+FFFD at both ends; only `Mouse` survives -> 1 command. | VALID (1 cmd) |
-| `74-fuzz-encoding-boms-ufeff-mid` | Mid-file UTF-8 BOM stays in text -> second `DELAY` line starts with U+FEFF -> unknown -> 1 command. | VALID (1 cmd) |
+| `74-fuzz-encoding-boms-ufeff-mid` | Mid-file UTF-8 BOM at a line start is stripped at decode (data-loss rescue) -> both `DELAY` lines parse -> 2 commands. | VALID (2 cmds) |
 | `74-fuzz-encoding-boms-utf16-nul-first` | `FF FE 00 00` UTF-32LE-misdetected trap -> CJK garbage -> 0 commands. | EMPTY_OK |
-| `74-fuzz-encoding-boms-utf16-odd-tail` | UTF-16LE BOM + odd trailing byte -> 1 trailing U+FFFD -> 2 commands. | VALID (2 cmds) |
+| `74-fuzz-encoding-boms-utf16-odd-tail` | UTF-16LE BOM + odd trailing byte -> lone tail byte dropped at decode -> 2 commands. | VALID (2 cmds) |
 | `74-fuzz-encoding-boms-utf16be-nobom` / `-utf16le-nobom` / `-utf32le-nobom` | UTF-16/32 bytes WITHOUT BOM -> `File.OpenText` does not sniff -> NUL-riddled UTF-8 -> every line unknown -> 0 commands. | EMPTY_OK x3 |
 | `74-fuzz-encoding-boms-utf16be` / `-utf16le` / `-utf32be` / `-utf32le` | BOM'd UTF-16BE/LE + UTF-32BE/LE -> decode to `DELAY : 5`/`Mouse` -> 2 commands each. | VALID (2 cmds x4) |
 | `75-fuzz-int-forms` | `int.Parse`/`uint.Parse`/`int.TryParse` forms: signs, whitespace, i32/u32 boundaries, double signs, fullwidth `５`/Arabic-Indic `٥` digits (VERIFY — .NET accepts native digits), embedded VT/FF, delay-prefix TryParse edges, `Math.Abs(int.MinValue)` split (swallowed in WAIT FOR/WTP, fatal in WAIT FOR USER). Aborts line 9 (`++5`). | ABORT (VERIFY) |
