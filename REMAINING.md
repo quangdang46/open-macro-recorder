@@ -7,6 +7,38 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head 6db0d1c: engine commands_wait 44/0, app scheduler
+  94/0, ui launcher type_ahead/space_extends 5/0 under Xvfb):
+  launcher type-ahead now keeps every typed character (IME/dead-key
+  multi-char commits were truncated to the first char), keeps the
+  full lowercase expansion (İ no longer matches plain I rows), and
+  a leading Space no longer starts a live search buffer that eats
+  the next Space instead of toggling the checkbox (the no-anchor
+  row-0 skip itself was already fixed); WAIT FOR USER in hotkey
+  mode no longer arms a stored resume chord identical to the abort
+  chord (incl. alias VKs) — the abort chord takes the single
+  registration slot and a warn-once GUI warning explains, and an
+  abort chord that fails to register for another reason now warns
+  once instead of leaving the wait silently without an abort
+  hotkey; and scheduler startup heal now removes the OS
+  registration of a superseded same-file entry under a different
+  task name instead of leaving it running the macro on its old
+  schedule in parallel with the winner forever. Residuals:
+  type-ahead buffer is not reset by click/arrow/sort, WAIT FOR
+  USER modifier bits outside the standard mask still compare
+  exact, a legacy schedule registration without an applied marker
+  is only cleaned up on re-register, and real-desktop
+  launcher/wait/scheduler behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-19 (targeted tests green on
+  the merged head be1e2ba: app app_binary 2/0 + compile_run output
+  2/0, ui settings_validation/settings_commit 6/0 under Xvfb):
+  compile-to-EXE refuses output over the running compiler or a
+  sibling app binary even with --force; launcher Settings rolls
+  back earlier stores when a later commit step fails instead of
+  partially committing; and a Settings validation error reveals
+  the tab holding the bad field and focuses it. Residuals:
+  real-desktop compile/settings behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-19 (targeted tests green on
   the merged head bb01a0f: engine collection 31/0, playback_semantics
   play_macro/pause 6/0, app compile_ 20/0 + compile_run e2e 2/0, ui
   settings_playbacks_negative 1/0 under Xvfb): compile-to-EXE now
