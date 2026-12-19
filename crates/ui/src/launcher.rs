@@ -33,9 +33,13 @@
 //!   `launcher_dialogs.rs` (Windows Run key, macOS LaunchAgents plist,
 //!   Linux no-op).
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -151,6 +155,12 @@ impl HotkeyEntry {
     }
 
     /// `MacroHotkey.Replay`'s `File.Exists(Macropath)` gate.
+    /// Deliberately NOT bounded like the startup probes: this runs
+    /// once per explicit Play/hotkey press on the very file the
+    /// user asked to run, and the `.mcr` read follows immediately
+    /// — a timeout-as-missing answer would silently refuse a
+    /// macro on a merely slow share without making the read any
+    /// safer.
     pub fn macro_file_exists(&self) -> bool {
         !self.path.as_os_str().is_empty() && self.path.is_file()
     }
@@ -340,14 +350,14 @@ impl LauncherStore {
                                 rows.len()
                             );
                         }
-                        let store = LauncherStore {
+                        let mut store = LauncherStore {
                             entries: rows
                                 .into_iter()
                                 .take(MAX_LAUNCHER_ENTRIES)
                                 .map(|(vk, modifier, path, enabled)| HotkeyEntry {
                                     vk: sanitize_hotkey_vk(vk),
                                     modifier: modifier & 0xF,
-                                    path: migrated_entry_path(path),
+                                    path,
                                     enabled,
                                     ..HotkeyEntry::default()
                                 })
@@ -355,6 +365,7 @@ impl LauncherStore {
                             start_minimized: minimized.unwrap_or_else(default_start_minimized),
                             ..LauncherStore::default()
                         };
+                        migrate_entry_paths(&mut store.entries);
                         let _ = store.save_to(&path);
                         return store;
                     }
@@ -474,8 +485,182 @@ impl LauncherStore {
     }
 }
 
-/// Pin a pre-existing relative entry path to the cwd that can
-/// resolve it right now. Entries persisted before commit-time
+/// Total time one launcher startup batch may spend probing stored
+/// paths (relative-path migration, autostart-target existence)
+/// before treating the rest as unknown. Local probes are
+/// sub-millisecond and a healthy LAN share answers in a few round
+/// trips, so this never bites in normal use; it exists for the
+/// stored spelling that resolves through a dead network share (a
+/// symlinked folder onto a hard-mounted export, a stale UNC
+/// target), where a synchronous `is_file`/`exists` on the startup
+/// path blocks for the filesystem's own timeout — tens of seconds
+/// on SMB, potentially unbounded on NFS. Same budget as the
+/// engine's Recent canonicalisation bound.
+const LAUNCHER_PATH_PROBE_BUDGET: Duration = Duration::from_millis(500);
+
+/// How long a spelling whose probe timed out is skipped (reported
+/// unknown without probing) before it is tried again. Without
+/// this, every load would pay the full budget again while the dead
+/// entry sits in the store, and each attempt would leave another
+/// worker thread parked inside the filesystem call.
+const LAUNCHER_PATH_PROBE_SKIP_TTL: Duration = Duration::from_secs(300);
+
+/// Spellings whose probe timed out, mapped to when they may be
+/// probed again. Process-wide, so the migration batch and the
+/// autostart heal share it.
+static LAUNCHER_PATH_PROBE_TIMED_OUT: Mutex<Option<HashMap<PathBuf, Instant>>> = Mutex::new(None);
+
+enum PathProbeMsg {
+    Started(usize),
+    Done(usize, bool),
+}
+
+/// Probe `paths` with `probe` within the startup budget: `Some`
+/// is the probe's answer, `None` means unknown (timed out, still
+/// in its skip window, queued behind a timed-out probe, or the
+/// worker could not spawn). Unknown is NEVER a synonym for
+/// missing — callers must keep the entry / registration exactly
+/// as stored and let a later launch retry.
+pub(crate) fn probe_paths_bounded<F>(paths: &[PathBuf], probe: F) -> Vec<Option<bool>>
+where
+    F: Fn(&Path) -> bool + Send + 'static,
+{
+    probe_paths_bounded_with(
+        paths,
+        LAUNCHER_PATH_PROBE_BUDGET,
+        &LAUNCHER_PATH_PROBE_TIMED_OUT,
+        probe,
+    )
+}
+
+/// [`probe_paths_bounded`] with the budget, timed-out registry and
+/// probe injected, so the slow-filesystem behaviour is testable
+/// without a real dead share.
+///
+/// Probing runs on ONE worker thread for the whole batch (never
+/// one thread per path — a pathological store holds up to
+/// [`MAX_LAUNCHER_ENTRIES`] relative spellings) and answers stream
+/// back as they land: paths answered before the budget expires
+/// keep their answer, the path still in flight at expiry and any
+/// not yet attempted report unknown. Only the in-flight spelling
+/// is recorded as timed out — the ones behind it were never
+/// probed and must not be poisoned; the next batch probes them
+/// with the dead one skipped. Identical spellings probe once.
+/// The worker is detached, never joined: if the filesystem call
+/// eventually returns it observes the cancellation flag (or the
+/// closed channel) and exits, so a hung share parks at most one
+/// thread per distinct dead spelling per skip-TTL window instead
+/// of hanging startup. A zero budget (or a failed thread spawn)
+/// reports everything unknown without probing.
+fn probe_paths_bounded_with<F>(
+    paths: &[PathBuf],
+    budget: Duration,
+    timed_out: &Mutex<Option<HashMap<PathBuf, Instant>>>,
+    probe: F,
+) -> Vec<Option<bool>>
+where
+    F: Fn(&Path) -> bool + Send + 'static,
+{
+    let mut answers: Vec<Option<bool>> = vec![None; paths.len()];
+    if budget.is_zero() || paths.is_empty() {
+        return answers;
+    }
+    // Distinct spellings worth probing, each with every index it
+    // answers. Spellings still inside their skip window stay
+    // unknown.
+    let now = Instant::now();
+    let mut work: Vec<(PathBuf, Vec<usize>)> = Vec::new();
+    let mut work_pos: HashMap<&Path, usize> = HashMap::new();
+    {
+        let mut registry = timed_out.lock().unwrap_or_else(|e| e.into_inner());
+        let registry = registry.get_or_insert_with(HashMap::new);
+        registry.retain(|_, retry_at| *retry_at > now);
+        for (idx, path) in paths.iter().enumerate() {
+            if registry.contains_key(path.as_path()) {
+                continue;
+            }
+            match work_pos.get(path.as_path()) {
+                Some(&pos) => work[pos].1.push(idx),
+                None => {
+                    work_pos.insert(path.as_path(), work.len());
+                    work.push((path.clone(), vec![idx]));
+                }
+            }
+        }
+    }
+    if work.is_empty() {
+        return answers;
+    }
+    let work = Arc::new(work);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<PathProbeMsg>();
+    let worker_work = Arc::clone(&work);
+    let worker_cancelled = Arc::clone(&cancelled);
+    let spawned = std::thread::Builder::new()
+        .name("launcher-path-probe".to_string())
+        .spawn(move || {
+            for (pos, (path, _)) in worker_work.iter().enumerate() {
+                if worker_cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+                if tx.send(PathProbeMsg::Started(pos)).is_err() {
+                    break;
+                }
+                let answer = probe(path);
+                if tx.send(PathProbeMsg::Done(pos, answer)).is_err() {
+                    break;
+                }
+            }
+        });
+    if spawned.is_err() {
+        return answers;
+    }
+    let deadline = Instant::now() + budget;
+    let mut in_flight: Option<usize> = None;
+    let mut done = 0usize;
+    let mut budget_expired = false;
+    while done < work.len() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            budget_expired = true;
+            break;
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(PathProbeMsg::Started(pos)) => in_flight = Some(pos),
+            Ok(PathProbeMsg::Done(pos, answer)) => {
+                in_flight = None;
+                done += 1;
+                for &idx in &work[pos].1 {
+                    answers[idx] = Some(answer);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                budget_expired = true;
+                break;
+            }
+            // Worker died (a panicking probe): whatever already
+            // landed stands, the rest stays unknown.
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if budget_expired {
+        // Only the spelling actually inside the filesystem call
+        // is known-slow; record just that one. (Also covers the
+        // Started-arrived-just-as-the-budget-ran-out edge, where
+        // no recv ever times out.)
+        if let Some(pos) = in_flight {
+            let mut registry = timed_out.lock().unwrap_or_else(|e| e.into_inner());
+            registry.get_or_insert_with(HashMap::new).insert(
+                work[pos].0.clone(),
+                Instant::now() + LAUNCHER_PATH_PROBE_SKIP_TTL,
+            );
+        }
+    }
+    cancelled.store(true, Ordering::Relaxed);
+    answers
+}
+
+/// Pin pre-existing relative entry paths to the cwd that can
+/// resolve them right now. Entries persisted before commit-time
 /// absolutizing (or hand-edited / imported) replay against whatever
 /// cwd the next launcher process starts in, so a relative spelling
 /// silently fails the replay file-exists gate — or resolves to a
@@ -485,13 +670,61 @@ impl LauncherStore {
 /// their exact form — no guessing, no deletion. Load does not
 /// rewrite the store; the pinned spelling persists through the
 /// existing save-on-close.
-fn migrated_entry_path(path: PathBuf) -> PathBuf {
-    if path.as_os_str().is_empty() || path.is_absolute() || !path.is_file() {
-        return path;
+///
+/// The `is_file` probes run as ONE bounded batch
+/// ([`probe_paths_bounded`]): this is the startup path, the store
+/// may hold thousands of relative spellings, and one resolving
+/// through a dead share must not hang the launch — nor be treated
+/// as missing. A timed-out / unattempted spelling keeps its exact
+/// relative form (the entry, its selection and ghost semantics
+/// untouched) and is retried on a later load once its skip window
+/// passes; entries answered before the budget expires still pin.
+fn migrate_entry_paths(entries: &mut [HotkeyEntry]) {
+    migrate_entry_paths_with(
+        entries,
+        LAUNCHER_PATH_PROBE_BUDGET,
+        &LAUNCHER_PATH_PROBE_TIMED_OUT,
+        |path| path.is_file(),
+    );
+}
+
+/// [`migrate_entry_paths`] with the budget, registry and probe
+/// injected for tests.
+fn migrate_entry_paths_with<F>(
+    entries: &mut [HotkeyEntry],
+    budget: Duration,
+    timed_out: &Mutex<Option<HashMap<PathBuf, Instant>>>,
+    is_file: F,
+) where
+    F: Fn(&Path) -> bool + Send + 'static,
+{
+    let candidates: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !e.path.as_os_str().is_empty() && !e.path.is_absolute())
+        .map(|(idx, _)| idx)
+        .collect();
+    if candidates.is_empty() {
+        return;
     }
-    // Verbatim even when the cwd (or the name itself) is non-UTF-8:
-    // the pinned spelling must name the same file.
-    std::path::absolute(&path).unwrap_or(path)
+    let paths: Vec<PathBuf> = candidates
+        .iter()
+        .map(|&idx| entries[idx].path.clone())
+        .collect();
+    let answers = probe_paths_bounded_with(&paths, budget, timed_out, is_file);
+    for (&idx, answer) in candidates.iter().zip(answers) {
+        if answer == Some(true) {
+            // Verbatim even when the cwd (or the name itself) is
+            // non-UTF-8: the pinned spelling must name the same
+            // file.
+            if let Ok(absolute) = std::path::absolute(&entries[idx].path) {
+                entries[idx].path = absolute;
+            }
+        }
+        // Some(false) (genuinely not a file here) and None
+        // (unknown — slow share, skipped, unattempted) both keep
+        // the exact stored spelling.
+    }
 }
 
 /// Per-element tolerant `launcher.json` parse (open-recorder-rs-53i).
@@ -535,7 +768,6 @@ fn parse_store_lenient(text: &str) -> LauncherStore {
                         .map(|mut e| {
                             e.vk = sanitize_hotkey_vk(e.vk);
                             e.modifier &= 0xF;
-                            e.path = migrated_entry_path(e.path);
                             e
                         })
                         .take(MAX_LAUNCHER_ENTRIES + 1)
@@ -547,6 +779,11 @@ fn parse_store_lenient(text: &str) -> LauncherStore {
                              {MAX_LAUNCHER_ENTRIES} entries"
                         );
                     }
+                    // One bounded batch for every retained relative
+                    // spelling (never the truncated overflow): a
+                    // dead-share entry cannot hang startup, and an
+                    // unknown answer keeps the spelling verbatim.
+                    migrate_entry_paths(&mut entries);
                     store.entries = entries;
                 }
                 // Non-array `Hotkeys` -> field default (empty list),
@@ -1630,6 +1867,133 @@ mod tests {
             original
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_probe_timeout_keeps_spelling_and_is_remembered() {
+        // A stored relative spelling resolving through a dead
+        // share: probing it blocks for the filesystem's own
+        // timeout, and load runs synchronously at startup. The
+        // batch must give up at the budget, pin the entries
+        // already answered, keep the stuck spelling (and the
+        // unattempted one behind it) verbatim — never deleted,
+        // never treated as missing — and remember ONLY the stuck
+        // spelling so the next load neither pays the budget again
+        // nor parks another worker in the dead filesystem. The
+        // stuck probe blocks on a channel the test releases, so
+        // nothing sleeps.
+        fn rel_entry(path: &str) -> HotkeyEntry {
+            HotkeyEntry {
+                vk: 88,
+                modifier: 0,
+                path: PathBuf::from(path),
+                enabled: true,
+                registered: false,
+            }
+        }
+        let timed_out: Mutex<Option<HashMap<PathBuf, Instant>>> = Mutex::new(None);
+        let mut entries = vec![
+            rel_entry("fast-a.mcr"),
+            rel_entry("slow.mcr"),
+            rel_entry("fast-b.mcr"),
+            rel_entry("missing.mcr"),
+        ];
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let started = Instant::now();
+        migrate_entry_paths_with(
+            &mut entries,
+            Duration::from_millis(250),
+            &timed_out,
+            move |path| {
+                if path == Path::new("slow.mcr") {
+                    // Park until the test releases us (bounded, so
+                    // a failed assertion cannot wedge the suite).
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10));
+                    return true;
+                }
+                path != Path::new("missing.mcr")
+            },
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "batch must not wait out the stuck probe: {:?}",
+            started.elapsed()
+        );
+        // Answered before the budget: pinned absolute. Stuck and
+        // behind-it: exact stored spelling, entry intact.
+        assert_eq!(entries[0].path, std::path::absolute("fast-a.mcr").unwrap());
+        assert_eq!(entries[1].path, Path::new("slow.mcr"));
+        assert_eq!(entries[2].path, Path::new("fast-b.mcr"));
+        assert_eq!(entries.len(), 4);
+        {
+            let registry = timed_out.lock().unwrap();
+            let registry = registry.as_ref().unwrap();
+            assert!(registry.contains_key(Path::new("slow.mcr")));
+            assert!(!registry.contains_key(Path::new("fast-b.mcr")));
+            assert!(!registry.contains_key(Path::new("fast-a.mcr")));
+        }
+        let _ = release_tx.send(());
+
+        // Next load: the stuck spelling is skipped without probing
+        // (unknown, not missing — still verbatim), and the
+        // previously unattempted spelling now pins. `missing.mcr`
+        // was never reached either; it answers false and stays.
+        let probed: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let probed_in_worker = Arc::clone(&probed);
+        migrate_entry_paths_with(
+            &mut entries,
+            Duration::from_secs(5),
+            &timed_out,
+            move |path| {
+                probed_in_worker.lock().unwrap().push(path.to_path_buf());
+                path != Path::new("missing.mcr")
+            },
+        );
+        assert_eq!(
+            *probed.lock().unwrap(),
+            [PathBuf::from("fast-b.mcr"), PathBuf::from("missing.mcr")]
+        );
+        assert_eq!(entries[1].path, Path::new("slow.mcr"));
+        assert_eq!(entries[2].path, std::path::absolute("fast-b.mcr").unwrap());
+        assert_eq!(entries[3].path, Path::new("missing.mcr"));
+    }
+
+    #[test]
+    fn path_probe_skip_expires_dedupes_and_zero_budget_never_probes() {
+        // An expired skip entry is probed again (the share may be
+        // back — a timeout is not a permanent missing verdict),
+        // identical spellings probe once, and a zero budget probes
+        // nothing at all.
+        let timed_out: Mutex<Option<HashMap<PathBuf, Instant>>> =
+            Mutex::new(Some(HashMap::from([(
+                PathBuf::from("back.mcr"),
+                Instant::now() - Duration::from_secs(1),
+            )])));
+        let paths: Vec<PathBuf> = ["back.mcr", "gone.mcr", "gone.mcr"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let probed: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let probed_in_worker = Arc::clone(&probed);
+        let answers =
+            probe_paths_bounded_with(&paths, Duration::from_secs(5), &timed_out, move |path| {
+                probed_in_worker.lock().unwrap().push(path.to_path_buf());
+                path == Path::new("back.mcr")
+            });
+        assert_eq!(
+            *probed.lock().unwrap(),
+            [PathBuf::from("back.mcr"), PathBuf::from("gone.mcr")]
+        );
+        assert_eq!(answers, [Some(true), Some(false), Some(false)]);
+
+        let answers = probe_paths_bounded_with(&paths, Duration::ZERO, &timed_out, |_| {
+            panic!("zero budget must not probe")
+        });
+        assert_eq!(answers, [None, None, None]);
     }
 
     #[test]
