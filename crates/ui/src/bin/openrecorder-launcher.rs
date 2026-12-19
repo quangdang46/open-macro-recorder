@@ -1356,8 +1356,11 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         // Last rows-viewport height seen while presented — the
         // baseline a shrink is measured against (see the tick's
         // resize reveal below). `None` until the first presented
-        // tick, and reset while hidden/minimised so a restore is
-        // never mistaken for a shrink.
+        // tick. Kept (not reset) while tray-hidden/minimised,
+        // and only compared on a presented tick, so a restore
+        // at a smaller size still reveals a row the shrink
+        // clipped instead of the baseline being consumed by
+        // the hidden ticks.
         let mut last_list_viewport_h: Option<f32> = None;
         let last_caption_theme = std::cell::Cell::new(strips::chrome_theme());
         let tick = slint::Timer::default();
@@ -1542,9 +1545,17 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 // resized by the window manager on some platforms;
                 // scrolling behind the dialog is harmless), but not
                 // while hidden/minimised, where the height is stale.
-                if win.get_hidden() || !win.window().is_visible() || win.window().is_minimized() {
-                    last_list_viewport_h = None;
-                } else {
+                // The native-minimised check matters where Slint's
+                // own flag lags the window manager (the recorder
+                // tick checks both): without it a minimised tick
+                // could consume the baseline against stale height.
+                // The baseline is kept across hidden/minimised
+                // ticks and only compared once presented again.
+                let list_presented = !win.get_hidden()
+                    && win.window().is_visible()
+                    && !win.window().is_minimized()
+                    && !strips::native_window_minimized(win.window());
+                if list_presented {
                     let viewport_h = win.get_list_viewport_h();
                     match last_list_viewport_h {
                         None => last_list_viewport_h = Some(viewport_h),
@@ -4689,6 +4700,20 @@ mod tests {
         assert!(
             src.contains(concat!("get_list_scroll", "_y()")),
             "tick must read the scroll offset so a manually scrolled-away row is left alone"
+        );
+        // Hidden/minimised ticks must not consume the baseline:
+        // resetting it there meant a restore at a smaller size
+        // (display change while tray-hidden) never measured the
+        // shrink and left the selection clipped with no reveal.
+        // The presented gate must also include the native
+        // minimised check, not only Slint's flag.
+        assert!(
+            !src.contains(concat!("last_list_viewport_h = ", "None;")),
+            "hidden ticks must not consume the resize baseline"
+        );
+        assert!(
+            src.contains(concat!("let list_", "presented =")),
+            "resize reveal must gate on the list being presented"
         );
     }
 

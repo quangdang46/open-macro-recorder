@@ -2559,10 +2559,15 @@ impl AppState {
     fn clear_list_view_state(&mut self) {
         // The whole list is rebuilt — a live search prefix indexes
         // rows that no longer exist, and recorded removal
-        // positions / reorder origin index the old document.
+        // positions / reorder origin / a queued `EnsureVisible`
+        // index the old document. (Reveal candidates now defer
+        // across hidden/minimised ticks, so a stale queued index
+        // must not survive into the rebuilt list; callers that
+        // reveal a row of the new list queue it after this.)
         self.reset_type_ahead();
         self.pending_removal_positions = None;
         self.pending_reorder_origin = None;
+        self.pending_ensure_visible = None;
         self.selection.clear();
         self.selection_anchor = None;
         self.current = None;
@@ -6592,10 +6597,15 @@ mod tests {
         );
 
         // A rebuilt list (New/open) drops the recorded order —
-        // it indexes the old document.
+        // it indexes the old document. A queued `EnsureVisible`
+        // deferred across a minimise is dropped the same way,
+        // so it cannot scroll the new list to a stale index on
+        // restore.
         assert!(state.undo());
+        state.request_ensure_visible(9);
         state.new_macro();
         assert_eq!(state.take_pending_reorder_candidates(), None);
+        assert_eq!(state.take_ensure_visible(), None);
 
         // Move up/down records the same way, and a move undone
         // before the tick composes back to the starting row.

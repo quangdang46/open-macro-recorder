@@ -1910,8 +1910,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // Last command-list rows-viewport height seen while
         // presented — the baseline a shrink is measured against
         // (see the tick's resize reveal below). `None` until the
-        // first presented tick, and reset while hidden/minimised
-        // so a restore is never mistaken for a shrink.
+        // first presented tick. Kept (not reset) while hidden/
+        // minimised, and only compared on a presented tick, so a
+        // restore at a smaller size (display change while away)
+        // still reveals a row the shrink clipped instead of the
+        // baseline being consumed by the hidden ticks.
         let mut last_list_viewport_h: Option<f32> = None;
         // `Screen.PrimaryScreen.Bounds` — primary display only;
         // `screen_width` is the all-monitor union edge (engine clamps).
@@ -2754,15 +2757,19 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // height is stale. Before the `EnsureVisible`
                 // forwarding below, so an explicit queued reveal
                 // (nav / Find / playback) wins the same tick.
+                // The baseline is only compared/updated on a
+                // presented tick and kept across hidden/minimised
+                // ticks, so restoring at a smaller size is still
+                // measured against the pre-hide height.
                 let list_visible = recorder.main_window_visible()
                     && win.window().is_visible()
                     && !win.window().is_minimized()
                     && !ui::strips::native_window_minimized(win.window());
+                let viewport_h = win.get_command_list_viewport_h();
+                let presented =
+                    ui::command_list::reveal_tick_presented(list_visible, viewport_h);
                 let mut scroll_reveal_queued = false;
-                if !list_visible {
-                    last_list_viewport_h = None;
-                } else {
-                    let viewport_h = win.get_command_list_viewport_h();
+                if presented {
                     match last_list_viewport_h {
                         None => last_list_viewport_h = Some(viewport_h),
                         Some(old_h) if viewport_h >= old_h => {
@@ -2795,11 +2802,22 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // order lets the tick reveal only a row the
                 // reorder itself hid, judged against the live
                 // scroll offset so a row the user scrolled away
-                // from is left alone. Consumed every tick so it
-                // never goes stale against a later document; the
-                // explicit `EnsureVisible` forwarding below still
-                // wins.
-                let reorder_candidates = state.borrow_mut().take_pending_reorder_candidates();
+                // from is left alone. Consumed only on a presented
+                // tick: minimising/hiding inside the tick window
+                // (or the transport hiding the window) must not
+                // discard the candidates, or the restore would
+                // leave the selection outside the viewport with
+                // no reveal left. While deferred they stay
+                // identity-based (a rebuilt list drops them), and
+                // the reveal is still judged against the live
+                // scroll offset on the first presented tick, so
+                // it cannot fight a manual scroll. The explicit
+                // `EnsureVisible` forwarding below still wins.
+                let reorder_candidates = if presented {
+                    state.borrow_mut().take_pending_reorder_candidates()
+                } else {
+                    None
+                };
                 // Removal reveal + stranded clamp: a removal-only
                 // undo/redo shifts a surviving selection up under
                 // a fixed scroll offset and can slide it above
@@ -2815,13 +2833,19 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // the clamp never fights the user, and running it
                 // every visible tick also catches a load that
                 // landed while the window was hidden. Recorded
-                // positions are consumed every tick so they never
-                // go stale against a later document; the explicit
-                // `EnsureVisible` forwarding below still wins.
-                let removal_positions = state.borrow_mut().take_pending_removal_positions();
-                if list_visible {
+                // positions are likewise consumed only on a
+                // presented tick (deferred across minimise/hide,
+                // dropped by a rebuilt list), judged against the
+                // live scroll offset when they finally run; the
+                // explicit `EnsureVisible` forwarding below still
+                // wins.
+                let removal_positions = if presented {
+                    state.borrow_mut().take_pending_removal_positions()
+                } else {
+                    None
+                };
+                if presented {
                     let st = state.borrow();
-                    let viewport_h = win.get_command_list_viewport_h();
                     let scroll_y = win.get_command_list_scroll_y();
                     // A reorder recorded since the last tick
                     // judges the final selection against the
@@ -2879,8 +2903,16 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // the desktop UI `EnsureVisible`: navigation / Find / post-playback /
                 // bulk-insert queue a row index on the state; scroll it into
                 // view now that `refresh_window` has republished the rows.
-                if let Some(idx) = state.borrow_mut().take_ensure_visible() {
-                    win.set_command_scroll_request(idx as i32);
+                // Deferred like the candidates above while hidden/
+                // minimised: forwarding it then would let the list
+                // consume the request against stale/unlaid-out
+                // geometry, and the restore would show the row
+                // clipped with nothing queued. A rebuilt list
+                // drops a stale queued index instead.
+                if presented {
+                    if let Some(idx) = state.borrow_mut().take_ensure_visible() {
+                        win.set_command_scroll_request(idx as i32);
+                    }
                 }
             });
         });
