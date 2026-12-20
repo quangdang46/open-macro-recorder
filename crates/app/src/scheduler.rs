@@ -32,7 +32,12 @@
 //!   boundary is more than a day past, `apply_all` heals the dead
 //!   registration away (plist/block/task removed without running,
 //!   logged, tombstoned in the applied-spec marker) instead of
-//!   leaving it installed forever.
+//!   leaving it installed forever. That heal is not startup-only:
+//!   a removal the OS would not confirm, and a OneTime that only
+//!   expires while a long-lived GUI/launcher process stays open,
+//!   are retried in-process by a bounded background sweep
+//!   ([`ScheduledMacros::start_onetime_heal_retry`]) instead of
+//!   waiting for the next launch.
 //! - **Windows**: `schtasks /create /tn "<file> - Macro" /tr ... /f
 //!   /rl HIGHEST /it` — the cross-platform design argument strings (lowercase `/sc`,
 //!   `/sd yyyy/MM/dd`) plus `/rl HIGHEST` and `/it`, matching the
@@ -506,6 +511,37 @@ pub struct ScheduledMacros {
     store_path: PathBuf,
 }
 
+/// Serialises every scheduler mutation in this process
+/// (`register`, `apply`, `apply_all`, `remove`, and the periodic
+/// OneTime heal sweep). The sweep runs on a background thread
+/// against a freshly loaded store, so without this it could load
+/// an expired entry, lose the race with the schedule dialog
+/// re-registering that same macro, and then delete the fresh OS
+/// registration (and tombstone its marker). Cross-process races
+/// (a scheduled firing vs. the GUI) predate the sweep and are
+/// unchanged. OS calls under the lock are already bounded by the
+/// runner's 10s timeout.
+static SCHEDULER_MUTATION_LOCK: Mutex<()> = Mutex::new(());
+
+fn scheduler_mutation_lock() -> std::sync::MutexGuard<'static, ()> {
+    SCHEDULER_MUTATION_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Outcome of one expired-OneTime heal attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HealOutcome {
+    /// Not expired (or not trusted enough for a periodic sweep):
+    /// the registration may still legitimately fire.
+    NotExpired,
+    /// Expired and confirmed gone (now, or tombstoned earlier).
+    Healed,
+    /// Expired but the OS removal could not be confirmed: no
+    /// tombstone was recorded, so a later sweep/startup retries.
+    RemovalUnconfirmed,
+}
+
 impl ScheduledMacros {
     /// Platform store: `<config>/OpenMacroRecorder/scheduled.json`.
     /// `None` when the platform has no config dir (`StorePath` would
@@ -613,6 +649,7 @@ impl ScheduledMacros {
     /// Returns the apply outcome and whether
     /// the store save landed ([`RegisterOutcome`]).
     pub fn register(&mut self, entry: &ScheduledMacro, env: &SchedulerEnv) -> RegisterOutcome {
+        let _mutation = scheduler_mutation_lock();
         // ONE bounded identity/presence probe for the new entry plus
         // every stored spelling (see [`sched_file_keys`]): a stored
         // entry on a dead network share must not hang the dialog OK
@@ -743,7 +780,115 @@ impl ScheduledMacros {
         store.load();
         let env = SchedulerEnv::platform_default();
         store.apply_all(&env);
+        // Startup is not the only heal opportunity any more: keep
+        // retrying unconfirmed expired-OneTime removals (and
+        // OneTimes that expire while this process stays open) on
+        // a background sweep, so a GUI left open for days cannot
+        // leave a leftover registration to fire late.
+        Self::start_onetime_heal_retry();
         Some(store)
+    }
+
+    /// Start the in-process expired-OneTime heal sweep, once per
+    /// process. The recorder starts it from
+    /// [`load_and_apply_all`](Self::load_and_apply_all); the
+    /// launcher — which never runs `apply_all` and can stay open
+    /// for days — starts it directly. Each sweep reloads the
+    /// store and runs only the heal
+    /// ([`heal_expired_onetime_entries`](Self::heal_expired_onetime_entries)):
+    /// it never registers, re-arms, or runs a macro, and a
+    /// confirmed removal tombstones exactly as at startup, after
+    /// which sweeps make no OS calls for that entry. While a
+    /// removal stays unconfirmed the retry backs off
+    /// ([`onetime_heal_retry_delay`]); otherwise the sweep wakes
+    /// every 15 minutes so a OneTime expiring mid-process is
+    /// still cleaned up. The thread is detached and dies with
+    /// the process.
+    pub fn start_onetime_heal_retry() {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if STARTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(exe) = heal_retry_exe() else {
+            // Launcher without its sibling recorder binary: the
+            // recorded spec fingerprints name the recorder exe,
+            // so sweeping as the launcher could misjudge a
+            // pending rolled-forward OneTime. Stay startup-only
+            // rather than guess.
+            STARTED.store(false, Ordering::SeqCst);
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("onetime-heal-retry".to_string())
+            .spawn(move || {
+                // First retry soon after startup: the usual
+                // unconfirmed removal is a transient backend
+                // failure (cron/schtasks service still coming up).
+                std::thread::sleep(StdDuration::from_secs(60));
+                let mut pending_streak = 0u32;
+                loop {
+                    let pending = Self::platform_default().map_or(0, |mut store| {
+                        store.load();
+                        let mut env = SchedulerEnv::platform_default();
+                        env.exe = exe.clone();
+                        store.heal_expired_onetime_entries(&env)
+                    });
+                    pending_streak = if pending > 0 {
+                        pending_streak.saturating_add(1)
+                    } else {
+                        0
+                    };
+                    std::thread::sleep(onetime_heal_retry_delay(pending_streak));
+                }
+            });
+        if let Err(e) = spawned {
+            STARTED.store(false, Ordering::SeqCst);
+            openrecorder_engine::err_line!(
+                "openrecorder: could not start the scheduled-macro heal retry thread: {e}; \
+                 expired one-time tasks will be retried at the next startup"
+            );
+        }
+    }
+
+    /// Heal-only sweep over the store: remove every expired
+    /// OneTime registration (without running or re-arming it),
+    /// exactly as `apply_all`'s heal step does, but registering
+    /// nothing. Returns how many expired entries still have an
+    /// unconfirmed removal, so the caller can back off.
+    ///
+    /// Superseded duplicates are skipped with the same rule as
+    /// `apply_all` (only the last entry for a task slot / file
+    /// owns the OS registration), so an expired duplicate can
+    /// never delete a later entry's live registration. Unlike
+    /// the startup heal, the sweep only acts on a trusted marker
+    /// (see [`heal_expired_onetime`](Self::heal_expired_onetime)):
+    /// it runs unattended for the process lifetime, so a marker
+    /// recorded for a different entry/exe is left for the next
+    /// startup `apply_all` to judge instead of falling back to
+    /// the picked candidate here.
+    pub fn heal_expired_onetime_entries(&self, env: &SchedulerEnv) -> usize {
+        if !self.all.iter().any(|m| m.frequency == Frequency::OneTime) {
+            return 0;
+        }
+        let _mutation = scheduler_mutation_lock();
+        let spellings: Vec<&str> = self.all.iter().map(|e| e.file.as_str()).collect();
+        let keys = sched_file_keys_for_store(&spellings, &self.store_path);
+        let mut pending = 0;
+        for (i, m) in self.all.iter().enumerate() {
+            if m.frequency != Frequency::OneTime {
+                continue;
+            }
+            if self.all[i + 1..].iter().any(|later| {
+                task_names_same_slot(&task_name(later), &task_name(m))
+                    || same_sched_file_with_keys(&keys, &later.file, &m.file)
+            }) {
+                continue;
+            }
+            if self.heal_expired_onetime(m, env, true) == HealOutcome::RemovalUnconfirmed {
+                pending += 1;
+            }
+        }
+        pending
     }
 
     /// Startup-heal warning for one [`apply_all`](Self::apply_all)
@@ -851,6 +996,7 @@ impl ScheduledMacros {
     /// boundary is more than the run window in the past — without
     /// running the macro — and logs that it did so.
     pub fn apply_all(&mut self, env: &SchedulerEnv) {
+        let _mutation = scheduler_mutation_lock();
         // ONE bounded probe batch for every stored spelling, shared
         // by the dedup, presence and superseded checks below: the
         // pairwise `same_scheduled_file` this replaces canonicalised
@@ -889,7 +1035,9 @@ impl ScheduledMacros {
             // deliberately skips unchanged specs (and, on macOS,
             // missing plists), which is exactly the state a missed
             // OneTime registration sits in.
-            if m.frequency == Frequency::OneTime && self.heal_expired_onetime(m, env) {
+            if m.frequency == Frequency::OneTime
+                && self.heal_expired_onetime(m, env, false) != HealOutcome::NotExpired
+            {
                 continue;
             }
             if !self.apply_all_gate(m, env) {
@@ -1129,10 +1277,11 @@ impl ScheduledMacros {
 
     /// Remove `m`'s OS registration when its OneTime boundary is
     /// already missed beyond the run window
-    /// ([`ONETIME_RUN_WINDOW_DAYS`]). Returns `true` when the entry
-    /// is fully handled here (healed now, or healed on an earlier
-    /// start) and `apply_all` must not apply it; `false` when the
-    /// registration may still legitimately fire (future pick, a
+    /// ([`ONETIME_RUN_WINDOW_DAYS`]). [`HealOutcome::Healed`] /
+    /// [`HealOutcome::RemovalUnconfirmed`] mean the entry is fully
+    /// handled here and `apply_all` must not apply it;
+    /// [`HealOutcome::NotExpired`] means the registration may
+    /// still legitimately fire (future pick, a
     /// rolled-forward "run ASAP" boundary still pending, or a late
     /// fire still inside the window) and the normal path decides.
     ///
@@ -1158,27 +1307,45 @@ impl ScheduledMacros {
     /// unconfirmed removal leaves the marker untouched, so the
     /// next startup retries instead of the store considering the
     /// entry done while a leftover OS registration can still
-    /// fire the macro late. Until a retry succeeds that leftover
-    /// registration is outside this process's control and may
-    /// still fire; the entry is nevertheless reported handled
-    /// (`true`) for this startup, because falling through to
+    /// fire the macro late. Retries happen at the next startup
+    /// and, in a long-lived process, on the periodic heal sweep
+    /// ([`Self::heal_expired_onetime_entries`]). Until a retry
+    /// succeeds that leftover registration is outside this
+    /// process's control and may still fire; the entry is
+    /// nevertheless reported handled for this startup, because
+    /// falling through to
     /// `apply` would re-register it rolled forward and run the
     /// overdue macro about a minute later. The outcome is logged
     /// either way so a missed macro is never silently dropped.
     /// The store entry is kept; re-scheduling overwrites it.
-    fn heal_expired_onetime(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
+    ///
+    /// With `trusted_marker_only` (the periodic sweep), a marker
+    /// whose spec does not match this entry+exe is not judged at
+    /// all: the recorded boundary cannot be trusted, and the
+    /// picked-candidate fallback could cancel a pending
+    /// rolled-forward registration recorded by another exe/copy.
+    /// The startup heal (`false`) keeps the legacy fallback.
+    fn heal_expired_onetime(
+        &self,
+        m: &ScheduledMacro,
+        env: &SchedulerEnv,
+        trusted_marker_only: bool,
+    ) -> HealOutcome {
         let Some(spec) = self.platform_spec_key(m, env) else {
-            return false; // no backend on this platform, nothing installed
+            return HealOutcome::NotExpired; // no backend, nothing installed
         };
         let marker = self.applied_marker(&task_name(m));
         if let Some(marker) = &marker {
+            if trusted_marker_only && marker_spec_part(marker) != spec {
+                return HealOutcome::NotExpired;
+            }
             // Already healed on an earlier start: stay handled (and
             // silent) until the entry/exe changes, which changes the
             // spec and re-opens the decision below.
             if marker_spec_part(marker) == spec
                 && marker_onetime_stamp(marker, ONETIME_EXPIRED_SEP).is_some()
             {
-                return true;
+                return HealOutcome::Healed;
             }
         }
         let (hh, mm) = parse_time(&m.time);
@@ -1200,7 +1367,7 @@ impl ScheduledMacros {
             })
             .unwrap_or_else(|| onetime_candidate(m, hh, mm));
         if boundary + Duration::days(ONETIME_RUN_WINDOW_DAYS) >= Local::now().naive_local() {
-            return false;
+            return HealOutcome::NotExpired;
         }
         // Expired: remove the OS registration WITHOUT running the
         // macro, mirroring what the cron guard does at its next
@@ -1222,15 +1389,20 @@ impl ScheduledMacros {
                 "removed its scheduled task without running it".to_string()
             } else {
                 "could not confirm removal of its scheduled task; \
-                 will retry at the next startup"
+                 will keep retrying while the app runs and at the next startup"
                     .to_string()
             }
         );
-        true
+        if removed {
+            HealOutcome::Healed
+        } else {
+            HealOutcome::RemovalUnconfirmed
+        }
     }
 
     /// `Apply(m)`: skip missing files, then dispatch per-OS.
     pub fn apply(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> ApplyOutcome {
+        let _mutation = scheduler_mutation_lock();
         let keys = sched_file_keys(&[m.file.as_str()]);
         self.apply_with_presence(m, env, sched_presence(&keys, &m.file))
     }
@@ -1357,6 +1529,7 @@ impl ScheduledMacros {
     /// idempotent: removing an absent registration still
     /// confirms).
     pub fn remove(&mut self, m: &ScheduledMacro, env: &SchedulerEnv) -> io::Result<()> {
+        let _mutation = scheduler_mutation_lock();
         if !self.remove_os_registration(m, env) {
             return Err(io::Error::other(format!(
                 "could not confirm removal of the scheduled task for {}; \
@@ -1763,6 +1936,49 @@ impl ScheduledMacros {
             None
         }
     }
+}
+
+/// Delay before the next periodic heal sweep, given how many
+/// consecutive sweeps still had an unconfirmed removal: a
+/// transient backend failure is retried within a minute, a
+/// persistently refused removal backs off to the idle cadence
+/// instead of spamming OS calls (and the log) forever. With
+/// nothing pending the sweep still wakes every 15 minutes so a
+/// OneTime expiring while the process stays open is healed
+/// without waiting for a restart.
+fn onetime_heal_retry_delay(pending_streak: u32) -> StdDuration {
+    match pending_streak {
+        0 => StdDuration::from_secs(15 * 60),
+        1 => StdDuration::from_secs(60),
+        2 => StdDuration::from_secs(2 * 60),
+        3 => StdDuration::from_secs(4 * 60),
+        4 => StdDuration::from_secs(8 * 60),
+        _ => StdDuration::from_secs(15 * 60),
+    }
+}
+
+/// The exe whose spec fingerprints the heal sweep must judge
+/// against: schedules are registered by (and recorded against)
+/// the recorder binary, so the launcher sweeps as its sibling
+/// `openrecorder` binary — and does not sweep at all when that
+/// sibling is absent, rather than misjudging markers recorded
+/// for a different exe. Any other binary (the recorder itself)
+/// sweeps as itself.
+fn heal_retry_exe() -> Option<String> {
+    let current = std::env::current_exe().ok()?;
+    heal_retry_exe_for(&current, |p| p.is_file())
+}
+
+fn heal_retry_exe_for(current: &Path, exists: impl Fn(&Path) -> bool) -> Option<String> {
+    let stem = current.file_stem()?.to_string_lossy();
+    if stem != "openrecorder-launcher" {
+        return Some(current.to_string_lossy().into_owned());
+    }
+    let mut sibling = current.with_file_name("openrecorder");
+    if let Some(ext) = current.extension() {
+        sibling.set_extension(ext);
+    }
+    exists(&sibling).then(|| sibling.to_string_lossy().into_owned())
 }
 
 /// Stable fingerprint of everything `schtasks_create_argv` derives from
@@ -8970,6 +9186,193 @@ mod tests {
         store.apply_all(&env);
         assert_eq!(rec.calls().len(), 1, "heal must happen once");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// In-process retry (Linux): a long-lived process must not
+    /// wait for the next startup to finish an expired-OneTime
+    /// heal. The periodic sweep retries an unconfirmed removal
+    /// (pending count drives its backoff), tombstones only once
+    /// removal is confirmed, then goes quiet — and never touches
+    /// a future OneTime or a recurring entry, registers nothing,
+    /// and runs nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn heal_sweep_linux_retries_unconfirmed_removal_in_process() {
+        let dir = tmpdir("onetime_heal_sweep_linux");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str| {
+            let path = dir.join(name);
+            fs::write(&path, "DELAY : 1\n").unwrap();
+            path.to_string_lossy().into_owned()
+        };
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        let mut missed = entry(Frequency::OneTime);
+        missed.file = make("missed.mcr");
+        missed.first_run = "2020-01-01T00:00:00".into();
+        store.record_cron_marker(&missed, &env, None);
+        let marker_before = store.applied_marker(&task_name(&missed)).unwrap();
+
+        let mut future = entry(Frequency::OneTime);
+        future.file = make("future.mcr");
+        let future_boundary = NaiveDate::from_ymd_opt(2099, 6, 10)
+            .unwrap()
+            .and_hms_opt(14, 30, 0)
+            .unwrap();
+        store.record_cron_marker(&future, &env, Some(future_boundary));
+
+        let mut daily = entry(Frequency::Daily);
+        daily.file = make("daily.mcr");
+        daily.first_run = "2020-01-01T00:00:00".into();
+        store.record_cron_marker(&daily, &env, None);
+
+        store.all = vec![missed.clone(), future.clone(), daily.clone()];
+
+        // Backend down: sweep reports the entry pending, attempts
+        // only the removal, and records no tombstone.
+        let failing = StatusRec {
+            rec: Rec::default(),
+            status: Some(false),
+        };
+        let failing_env = test_env(failing.clone(), dir.join("LaunchAgents"));
+        assert_eq!(store.heal_expired_onetime_entries(&failing_env), 1);
+        assert_eq!(store.heal_expired_onetime_entries(&failing_env), 1);
+        let calls = failing.calls();
+        assert_eq!(calls.len(), 2, "one removal attempt per sweep: {calls:?}");
+        assert!(
+            calls.iter().all(|(_, a)| a == &cron_remove_script(&missed)),
+            "sweep must only remove, never register/run: {calls:?}"
+        );
+        assert_eq!(
+            store.applied_marker(&task_name(&missed)).as_deref(),
+            Some(marker_before.as_str()),
+            "no tombstone for an unconfirmed removal"
+        );
+
+        // Backend back: the same process completes the heal.
+        assert_eq!(store.heal_expired_onetime_entries(&env), 0);
+        assert_eq!(rec.calls().len(), 1, "{:?}", rec.calls());
+        assert_eq!(rec.calls()[0].1, cron_remove_script(&missed));
+        assert!(
+            store
+                .applied_marker(&task_name(&missed))
+                .is_some_and(|marker| marker.contains("onetime-expired:202001011430")),
+            "tombstone after confirmed removal"
+        );
+        assert!(
+            store
+                .applied_marker(&task_name(&future))
+                .is_some_and(|marker| marker.contains("onetime-boundary:209906101430")),
+            "future OneTime marker untouched"
+        );
+        assert!(
+            store
+                .applied_marker(&task_name(&daily))
+                .is_some_and(|marker| !marker.contains("onetime-")),
+            "recurring marker untouched"
+        );
+
+        // Tombstoned: later sweeps make no OS calls at all.
+        assert_eq!(store.heal_expired_onetime_entries(&env), 0);
+        assert_eq!(rec.calls().len(), 1, "heal must happen once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The sweep must not delete a live registration it does not
+    /// own: an expired OneTime superseded by a later entry for
+    /// the same slot/file is skipped (the later entry owns the
+    /// OS task), and a marker recorded for a different exe is
+    /// left for startup `apply_all` instead of falling back to
+    /// the picked candidate unattended — that fallback could
+    /// cancel a pending rolled-forward registration.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn heal_sweep_linux_skips_superseded_and_untrusted_marker() {
+        let dir = tmpdir("onetime_heal_sweep_skip_linux");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut missed = entry(Frequency::OneTime);
+        missed.file = mcr.to_string_lossy().into_owned();
+        missed.first_run = "2020-01-01T00:00:00".into();
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.record_cron_marker(&missed, &env, None);
+
+        // Later Daily entry for the same file owns the slot.
+        let mut daily = missed.clone();
+        daily.frequency = Frequency::Daily;
+        store.all = vec![missed.clone(), daily];
+        assert_eq!(store.heal_expired_onetime_entries(&env), 0);
+        assert!(rec.calls().is_empty(), "superseded: {:?}", rec.calls());
+
+        // Marker recorded for another exe: not judged by sweep.
+        store.all = vec![missed.clone()];
+        let mut other_env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        other_env.exe = "/opt/other/openrecorder".into();
+        assert_eq!(store.heal_expired_onetime_entries(&other_env), 0);
+        assert!(
+            rec.calls().is_empty(),
+            "untrusted marker: {:?}",
+            rec.calls()
+        );
+
+        // The recording exe heals it.
+        assert_eq!(store.heal_expired_onetime_entries(&env), 0);
+        assert_eq!(rec.calls().len(), 1, "{:?}", rec.calls());
+        assert_eq!(rec.calls()[0].1, cron_remove_script(&missed));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Retry cadence: transient failure retries within a minute,
+    /// a persistently refused removal backs off to the idle
+    /// 15-minute cadence (no OS-call/log spam), and the idle
+    /// sweep still wakes so a OneTime expiring mid-process heals.
+    #[test]
+    fn onetime_heal_retry_delay_backs_off_to_idle_cadence() {
+        let secs = |streak| onetime_heal_retry_delay(streak).as_secs();
+        assert_eq!(secs(0), 15 * 60);
+        assert_eq!(secs(1), 60);
+        assert_eq!(secs(2), 2 * 60);
+        assert_eq!(secs(3), 4 * 60);
+        assert_eq!(secs(4), 8 * 60);
+        assert_eq!(secs(5), 15 * 60);
+        assert_eq!(secs(u32::MAX), 15 * 60);
+    }
+
+    /// The launcher sweeps as its sibling recorder binary (the
+    /// exe schedules were recorded against), or not at all when
+    /// the sibling is absent; the recorder sweeps as itself.
+    #[test]
+    fn heal_retry_exe_uses_sibling_recorder_for_launcher() {
+        let launcher = Path::new("/opt/app/openrecorder-launcher");
+        assert_eq!(
+            heal_retry_exe_for(launcher, |_| true).as_deref(),
+            Some("/opt/app/openrecorder")
+        );
+        assert_eq!(heal_retry_exe_for(launcher, |_| false), None);
+        #[cfg(windows)]
+        let launcher_exe = Path::new(r"C:\app\openrecorder-launcher.exe");
+        #[cfg(windows)]
+        assert_eq!(
+            heal_retry_exe_for(launcher_exe, |p| p
+                .to_string_lossy()
+                .ends_with("openrecorder.exe"))
+            .as_deref(),
+            Some(r"C:\app\openrecorder.exe")
+        );
+        let recorder = Path::new("/opt/app/openrecorder");
+        assert_eq!(
+            heal_retry_exe_for(recorder, |_| false).as_deref(),
+            Some("/opt/app/openrecorder")
+        );
     }
 
     /// The heal must NOT cancel a rolled-forward OneTime that is

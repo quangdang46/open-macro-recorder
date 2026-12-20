@@ -393,6 +393,14 @@ fn main_inner() -> ExitCode {
     // Held for the process lifetime — dropping releases the lock.
     let _guard = guard;
 
+    // The launcher can stay open for days and never runs the
+    // recorder's startup schedule heal: retry expired one-time
+    // schedule removal in-process so a leftover OS registration
+    // cannot fire late just because only the launcher is running.
+    // Heal-only (never registers or runs a macro); no-ops when
+    // the sibling recorder binary is absent.
+    openrecorder_app::scheduler::ScheduledMacros::start_onetime_heal_retry();
+
     // GUI setup for the instance that will run the UI, deferred
     // past the forward decision above but still before any window
     // exists.
