@@ -6,6 +6,26 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-21 (targeted tests green
+  on merged head 74dc9c2: ui dialogs_edit1/licensing/context_menu
+  72/0 under Xvfb, `-j1`): batch-1 edit dialogs (Mouse/Keyboard/
+  Delay/WaitForWindow/WaitForUser/WaitProcess) are single-shot —
+  a queued OK after Cancel/X no longer commits a cancelled edit,
+  a second OK cannot re-commit a stale draft, and queued capture/
+  F3-hide/help/refresh no longer run on a closed dialog;
+  licence registration rescues paste artefacts in the username
+  like the serial (exact form first, cleaned retry persisted),
+  format-only/whitespace-only credentials classify correctly,
+  extreme pastes are capped before verify, the registered name
+  renders as one bounded line, and an Ok/Expired serial no
+  longer touches the trial marker via the Register dialog;
+  context-menu leaf/separator rows carry submenu height 0 per
+  the Slint contract (was border-only 2), with tree invariants
+  pinned. Residuals: batch-3/4 edit-dialog close paths still
+  unaudited; About dialog bypasses the display-name sanitiser
+  (dialog_shell/dialogs_misc); stale licensed state after a
+  refused exit; real Windows/macOS/desktop behaviour remains
+  DOC-20.
 - Three more audit slices merged 2026-12-21 (merged head 37070fd;
   ui lib file_drop + strips + type_ahead 77/0 under Xvfb, `-j1`;
   bin type_ahead 6/1 — the one failure is environmental, the VM
