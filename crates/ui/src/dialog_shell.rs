@@ -3774,6 +3774,15 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
     modal_dialog_open(ctx);
 }
 
+/// Refresh the startup licensed snapshot (`AppState::is_licensed` +
+/// `license_title_suffix`, seeded once in `run_ui`) from a fresh
+/// license read. Split out so the snapshot transition is unit-testable
+/// without minting a real serial.
+fn sync_licensed_snapshot(state: &mut AppState, is_licensed: bool, title_suffix: String) {
+    state.is_licensed = is_licensed;
+    state.license_title_suffix = title_suffix;
+}
+
 /// `Register()` result -> the specified side effects: `OK` shows the
 /// thank-you box then `Application.Exit`; `Wrong` shows "This serial
 /// number is invalid"; `Expired` shows nothing inside `Register` —
@@ -3791,6 +3800,23 @@ fn apply_register_result(
     use crate::licensing;
     match result {
         dialogs_misc::LicenseVerify::Ok => {
+            // `register` already persisted the credentials before this
+            // verdict, so the app IS licensed from here on — but the
+            // exit below can be refused (dirty-prompt Cancel, a
+            // pending dialog, a failed save) or panic, leaving the
+            // app running. Sync the startup snapshot first or the
+            // surviving session stays stale-unlicensed: Register menu
+            // still visible and the title still "(UNLICENSED)" until
+            // restart, even though fresh-load paths (About, compile
+            // cap) already see the license. Harmless when the exit
+            // succeeds — the process is going away anyway.
+            let license = licensing::LicenseState::load();
+            sync_licensed_snapshot(
+                &mut ctx.state.borrow_mut(),
+                license.is_licensed(),
+                license.title_suffix(),
+            );
+            ctx.refresh.set(true);
             message_dialog()
                 .set_description(licensing::REGISTER_THANKS_MESSAGE)
                 .show();
@@ -7974,6 +8000,46 @@ mod tests {
         }));
         assert!(result.is_err());
         assert_eq!(opens.get(), 1);
+    }
+
+    /// A successful Register whose exit is refused (dirty-prompt
+    /// Cancel) leaves the app running with the credentials already
+    /// persisted — the startup licensed snapshot must follow, or the
+    /// Register menu stays visible and the title keeps
+    /// "(UNLICENSED)" until restart. `apply_register_result` syncs
+    /// the snapshot in its `Ok` arm before attempting the exit; pin
+    /// both the transition and that wiring.
+    #[test]
+    fn register_ok_syncs_licensed_snapshot_before_exit_attempt() {
+        let mut state = AppState::new();
+        assert!(!state.menu_state().is_licensed);
+        assert_eq!(state.menu_state().title_suffix, " (UNLICENSED)");
+        sync_licensed_snapshot(&mut state, true, " (licensed to Jane)".to_string());
+        assert!(state.menu_state().is_licensed);
+        assert_eq!(state.menu_state().title_suffix, " (licensed to Jane)");
+        // The sync is a plain overwrite from the fresh read, never a
+        // latch: a later unlicensed read restores the unlicensed UI.
+        sync_licensed_snapshot(&mut state, false, " (UNLICENSED)".to_string());
+        assert!(!state.menu_state().is_licensed);
+        assert_eq!(state.menu_state().title_suffix, " (UNLICENSED)");
+
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dialog_shell.rs"),
+        )
+        .unwrap();
+        let arm = src
+            .split("fn apply_register_result")
+            .nth(1)
+            .unwrap()
+            .split("dialogs_misc::LicenseVerify::Invalid")
+            .next()
+            .unwrap();
+        let sync_at = arm.find("sync_licensed_snapshot(").unwrap();
+        let exit_at = arm.find("exit_app(ctx)").unwrap();
+        assert!(
+            sync_at < exit_at,
+            "licensed snapshot must sync before the (refusable) exit attempt"
+        );
     }
 
     /// The wedge guard's happy path: `show()`'s answer is forwarded on the
