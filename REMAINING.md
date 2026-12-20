@@ -2488,6 +2488,26 @@ evidence from the named platform before it is marked done.
   a spec-correct entry with backslashes tokenizes doubled there;
   real Windows/macOS/desktop behaviour remains DOC-20.
 
+- Three more audit slices merged 2026-12-20 (targeted tests green on
+  the merged head 8ef08e8: engine linux_desktop+command 36/0, ui
+  menu_nav 34/0 Xvfb, `-j1`): the desktop-entry Exec reader now
+  undoes both escape layers in spec order (keyfile, then Exec
+  quoting; invalid escapes/unterminated quotes decline to xdg-open,
+  `%%` no longer reads as a file field code, Name/Icon unescape
+  once); wildcard `like()` title/process matching is a single-pass
+  NFA instead of quadratic retry-per-start (a long title with a
+  small non-matching star pattern no longer stalls polling); and
+  menu keyboard navigation recovers from stale highlight/title/
+  submenu indices after a rebuild (no invisible-menu activation,
+  PageUp/Down land on the edge), all-disabled popups open from the
+  keyboard, and type-ahead normalises case/Unicode. Residuals: UI
+  autostart Exec writer/reader in launcher_dialogs still uses the
+  old single-layer escaping (backslash paths round-trip wrong);
+  main.rs type-ahead buffer only accepts ASCII graphic and does not
+  reset on arrow/Esc within an open menu; field codes inside quoted
+  Exec arguments still expand; real Windows/macOS/desktop behaviour
+  remains DOC-20.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
