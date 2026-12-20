@@ -57,6 +57,13 @@ impl MacroCommand for MessageBoxCommand {
         // Information icon, and on Windows calls `MessageBoxW` with
         // `MB_DEFAULT_DESKTOP_ONLY` directly (rfd cannot express that
         // flag) — see `dialog_shell::message_box_command_dialog`.
+        // Entry stop check like the other side-effecting misc
+        // commands: a stop landing after the worker's boundary
+        // check must not pop a blocking modal the user then has
+        // to dismiss before the abort takes effect.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         ctx.playback.show_message_blocking(&self.message_text);
         None
     }
@@ -559,6 +566,11 @@ pub struct CloseWindowCommand {
 
 impl MacroCommand for CloseWindowCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Entry stop check: no window operation (or warning
+        // for one) after the user aborted playback.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         if self.treat_as_regex {
             crate::commands_if::warn_unsupported_window_regex(ctx.host, &self.window_caption);
         }
@@ -607,6 +619,11 @@ pub struct SwitchToWindowCommand {
 
 impl MacroCommand for SwitchToWindowCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Entry stop check: no window operation (or warning
+        // for one) after the user aborted playback.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         if self.treat_as_regex {
             crate::commands_if::warn_unsupported_window_regex(ctx.host, &self.window_caption);
         }
@@ -709,6 +726,11 @@ fn clamp_move_window_rect(rect: Rect) -> Rect {
 
 impl MacroCommand for MoveWindowCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Entry stop check: no window operation (or warning
+        // for one) after the user aborted playback.
+        if ctx.playback.is_stopped() {
+            return None;
+        }
         // Specified: ShowWindow(state) always; the rect is applied
         // (ResizeWindowByCaption) only when State == Normal (0).
         let rect = if self.state == 0 {
@@ -1866,6 +1888,54 @@ mod tests {
         assert!(host.shutdown_codes.lock().unwrap().is_empty());
         assert!(!host.locked.load(Ordering::SeqCst));
         assert!(host.vpn.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn message_box_and_window_ops_do_not_fire_after_stop() {
+        // Same boundary race as OPEN URL/SHUTDOWN: a stop landing
+        // just before these commands must not pop a blocking modal
+        // the user has to dismiss, close/switch/move a window
+        // after the abort, or queue the unsupported-regex warning
+        // for an operation that never ran.
+        let host = MockHost::new(10, 10);
+        let mut pb = playback();
+        pb.stopped.store(true, Ordering::SeqCst);
+        run(
+            &mut MessageBoxCommand {
+                message_text: "hi".into(),
+            },
+            &host,
+            &mut pb,
+        );
+        run(
+            &mut CloseWindowCommand {
+                window_caption: "(?(a|b)c|d)Notepad".into(),
+                treat_as_regex: true,
+            },
+            &host,
+            &mut pb,
+        );
+        run(
+            &mut SwitchToWindowCommand {
+                window_caption: "Notepad".into(),
+                treat_as_regex: false,
+            },
+            &host,
+            &mut pb,
+        );
+        run(
+            &mut MoveWindowCommand {
+                window_caption: "Notepad".into(),
+                treat_as_regex: false,
+                state: 0,
+                rect: Rect::new(0, 0, 10, 10),
+            },
+            &host,
+            &mut pb,
+        );
+        assert!(pb.messages.lock().unwrap().is_empty());
+        assert!(host.window_ops.lock().unwrap().is_empty());
+        assert!(host.backend_warnings.lock().unwrap().is_empty());
     }
 
     #[test]
