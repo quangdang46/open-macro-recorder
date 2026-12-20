@@ -38,9 +38,15 @@ pub const MCR_EXTENSION: &str = ".mcr";
 /// `std::env::current_exe()` on Windows can return a verbatim `\\?\`
 /// path (long-path installs); `Assembly.GetExecutingAssembly().
 /// Location` never does, so the prefix is stripped before the path is
-/// formatted into registry values.
+/// formatted into registry values. The verbatim UNC form
+/// `\\?\UNC\server\share` maps back to `\\server\share` — stripping
+/// only `\\?\` would leave `UNC\server\share`, which Explorer cannot
+/// open.
 fn registry_exe_path(exe: &Path) -> String {
     let s = exe.display().to_string();
+    if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
+        return format!("\\\\{rest}");
+    }
     s.strip_prefix("\\\\?\\").map(str::to_string).unwrap_or(s)
 }
 
@@ -117,11 +123,14 @@ pub const MCR_MIME_PACKAGE_FILE: &str = "open-macro-recorder.xml";
 /// spec, verified against GLib's keyfile + shell-arg parsers):
 /// `%` doubles to `%%` (field-code layer); an argument containing a
 /// reserved character is double-quoted, and inside the quotes
-/// `"`/`$`/backtick/backslash are written `\\"`/`\\$`/`\\``/`\\` in
-/// the file — the keyfile layer unescapes `\\` to `\`, leaving the
-/// `\"`-style escape the Exec layer expects. A bare `\"` in the file
-/// is an invalid keyfile escape and makes GLib reject the whole
-/// entry; newline/tab use the keyfile `\n`/`\t` escapes.
+/// `"`/`$`/backtick are written `\\"`/`\\$`/`\\`` in the file — the
+/// keyfile layer unescapes `\\` to `\`, leaving the `\"`-style escape
+/// the Exec layer expects. A bare `\"` in the file is an invalid
+/// keyfile escape and makes GLib reject the whole entry. A literal
+/// backslash needs FOUR backslashes in the file (the spec's string
+/// escape rule applies before the Exec quoting rule): writing two
+/// collapsed `\\` in a directory name to `\` and left `\"`
+/// unparseable. Newline/tab use the keyfile `\n`/`\t` escapes.
 #[cfg(target_os = "linux")]
 pub fn desktop_exec_quote(arg: &str) -> String {
     let s = arg.replace('%', "%%");
@@ -138,7 +147,7 @@ pub fn desktop_exec_quote(arg: &str) -> String {
             '"' => out.push_str("\\\\\""),
             '$' => out.push_str("\\\\$"),
             '`' => out.push_str("\\\\`"),
-            '\\' => out.push_str("\\\\"),
+            '\\' => out.push_str("\\\\\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -173,10 +182,39 @@ pub const EMBEDDED_APP_ICON_PNG: &[u8] =
 #[cfg(target_os = "linux")]
 pub const MCR_ICON_REL_PATH: &str = "icons/hicolor/256x256/apps/open-macro-recorder.png";
 
+/// Escape a plain desktop-entry string value (keyfile layer only):
+/// backslash doubles, newline/tab/CR use `\n`/`\t`/`\r`, and
+/// leading/trailing spaces use `\s` so they survive value trimming.
+/// Without this a backslash in the value is an invalid keyfile
+/// escape (GLib rejects it) and a newline splits the entry,
+/// injecting extra keys.
+#[cfg(target_os = "linux")]
+fn desktop_string_escape(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::with_capacity(value.len());
+    for (i, c) in chars.iter().enumerate() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ' ' if chars[..i].iter().all(|p| *p == ' ')
+                || chars[i + 1..].iter().all(|p| *p == ' ') =>
+            {
+                out.push_str("\\s")
+            }
+            _ => out.push(*c),
+        }
+    }
+    out
+}
+
 /// Full text of the `.desktop` entry. `Icon` points at the installed
 /// embedded icon when registration wrote one; `None` (the icon write
 /// failed) omits the key and the desktop falls back to a generic
-/// icon rather than a dangling path.
+/// icon rather than a dangling path. A non-UTF-8 icon path is
+/// likewise omitted — the entry is UTF-8 and a lossy path would
+/// point nowhere.
 #[cfg(target_os = "linux")]
 pub fn desktop_entry_text(exe: &Path, icon: Option<&Path>) -> String {
     let mut text = String::from(
@@ -186,8 +224,8 @@ pub fn desktop_entry_text(exe: &Path, icon: Option<&Path>) -> String {
          Comment=Play OpenMacroRecorder macros (.mcr)\n",
     );
     text.push_str(&format!("Exec={}\n", desktop_exec_value(exe)));
-    if let Some(icon) = icon {
-        text.push_str(&format!("Icon={}\n", icon.display()));
+    if let Some(icon) = icon.and_then(|p| p.to_str()) {
+        text.push_str(&format!("Icon={}\n", desktop_string_escape(icon)));
     }
     text.push_str(&format!("MimeType={MCR_MIME_TYPE};\n"));
     text.push_str("Categories=Utility;\nTerminal=false\nStartupNotify=false\n");
@@ -358,6 +396,16 @@ pub fn register_linux_association(
     data_home: &Path,
     config_home: &Path,
 ) -> io::Result<()> {
+    // The desktop entry is UTF-8, so a non-UTF-8 exe path cannot be
+    // represented in `Exec`. Fail before writing anything (the
+    // caller logs it) instead of registering a lossy U+FFFD path
+    // that silently launches nothing on double-click.
+    if exe.to_str().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("executable path is not valid UTF-8: {}", exe.display()),
+        ));
+    }
     // Read the shared mimeapps.list BEFORE writing anything: a read
     // failure other than "not there yet" (permissions, I/O error)
     // must abort registration, not merge from an empty string and
@@ -459,10 +507,10 @@ mod tests {
     /// `std::env::current_exe()` on Windows can return a verbatim `\\?\`
     /// path; `Assembly.GetExecutingAssembly().Location` never does, so
     /// this implementation strips the prefix before writing registry values
-    /// (internal notes AC17). NOTE: `\\?\UNC\server\share` also starts with
-    /// the prefix and strips to `UNC\server\share` (not the canonical
-    /// `\\server\share`) — acceptable because `current_exe` does not
-    /// produce verbatim UNC paths for normal installs.
+    /// (internal notes AC17). A verbatim UNC path `\\?\UNC\server\share`
+    /// must become the canonical `\\server\share`, not `UNC\server\share`
+    /// (a relative-looking path Explorer cannot open) — running the exe
+    /// from a network share with a long path produces exactly that form.
     #[test]
     fn registry_values_strip_verbatim_prefix() {
         let exe = Path::new("\\\\?\\C:\\Program Files\\OpenRecorder\\openrecorder.exe");
@@ -473,6 +521,15 @@ mod tests {
         assert_eq!(
             open_command_value(exe),
             "\"C:\\Program Files\\OpenRecorder\\openrecorder.exe\" \"%1\""
+        );
+        let unc = Path::new("\\\\?\\UNC\\server\\share\\OpenRecorder\\openrecorder.exe");
+        assert_eq!(
+            icon_value(unc),
+            "\"\\\\server\\share\\OpenRecorder\\openrecorder.exe\",0"
+        );
+        assert_eq!(
+            open_command_value(unc),
+            "\"\\\\server\\share\\OpenRecorder\\openrecorder.exe\" \"%1\""
         );
         // A path that merely CONTAINS `\\?\` is not stripped — only the
         // leading prefix is.
@@ -523,12 +580,24 @@ mod tests {
                 desktop_exec_value(Path::new("/opt/100%/openrecorder")),
                 "/opt/100%%/openrecorder %f"
             );
-            // Reserved chars force quoting; `"`/`$`/backtick/backslash
-            // take the double-escape GLib's two layers expect (a bare
-            // `\"` in the file is an invalid keyfile escape).
+            // Reserved chars force quoting; `"`/`$`/backtick take the
+            // double-escape GLib's two layers expect (a bare `\"` in
+            // the file is an invalid keyfile escape), and a literal
+            // backslash needs FOUR backslashes in the file (spec:
+            // the string escape rule applies before the Exec quoting
+            // rule). Two used to collapse `\\` in a directory name to
+            // `\` and made `\"` unparseable by GLib.
             assert_eq!(
                 desktop_exec_value(Path::new("/opt/a\"b$c`d\\e f/openrecorder")),
-                "\"/opt/a\\\\\"b\\\\$c\\\\`d\\\\e f/openrecorder\" %f"
+                "\"/opt/a\\\\\"b\\\\$c\\\\`d\\\\\\\\e f/openrecorder\" %f"
+            );
+            assert_eq!(
+                desktop_exec_value(Path::new("/opt/a\\\\b f/openrecorder")),
+                format!("\"/opt/a{}b f/openrecorder\" %f", "\\".repeat(8))
+            );
+            assert_eq!(
+                desktop_exec_value(Path::new("/opt/a\\\"b f/openrecorder")),
+                format!("\"/opt/a{}\"b f/openrecorder\" %f", "\\".repeat(6))
             );
             assert_eq!(
                 desktop_exec_value(Path::new("/opt/a;b&c/openrecorder")),
@@ -555,6 +624,44 @@ mod tests {
             );
             let text = desktop_entry_text(Path::new("/usr/bin/openrecorder"), Some(icon));
             assert!(text.contains(&format!("Icon={}\n", icon.display())));
+        }
+
+        #[test]
+        fn desktop_entry_escapes_icon_path() {
+            // `Icon` is a plain keyfile string: a raw backslash is an
+            // invalid escape (GLib rejects the value) and a raw
+            // newline would split the entry and inject extra keys.
+            // A home/data dir containing either must still register.
+            let icon = Path::new("/home/a\\b\nc/icon.png");
+            let text = desktop_entry_text(Path::new("/usr/bin/openrecorder"), Some(icon));
+            assert!(text.contains("Icon=/home/a\\\\b\\nc/icon.png\n"), "{text}");
+            // A non-UTF-8 icon path cannot be represented in the
+            // UTF-8 entry; omit the key (generic icon) instead of
+            // writing a lossy path that points nowhere.
+            use std::os::unix::ffi::OsStrExt;
+            let icon = Path::new(std::ffi::OsStr::from_bytes(b"/home/\xff/icon.png"));
+            let text = desktop_entry_text(Path::new("/usr/bin/openrecorder"), Some(icon));
+            assert!(!text.contains("Icon="), "{text}");
+        }
+
+        #[test]
+        fn linux_register_rejects_non_utf8_exe() {
+            // The desktop entry is UTF-8: a non-UTF-8 exe path used
+            // to be written lossy (U+FFFD), silently registering an
+            // association that launches a nonexistent program.
+            // Registration must fail before writing anything so the
+            // caller can log it.
+            use std::os::unix::ffi::OsStrExt;
+            let (dir, _guard) = tmp_dir("register-nonutf8-exe");
+            let data_home = dir.join("data");
+            let config_home = dir.join("config");
+            let exe = dir.join(std::ffi::OsStr::from_bytes(b"openrecorder-\xff"));
+            assert!(register_linux_association(&exe, &data_home, &config_home).is_err());
+            assert!(!data_home
+                .join("applications")
+                .join(MCR_DESKTOP_FILE)
+                .exists());
+            assert!(!config_home.join("mimeapps.list").exists());
         }
 
         #[test]
