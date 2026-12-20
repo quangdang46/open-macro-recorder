@@ -6,6 +6,28 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-21 (merged head 37070fd;
+  ui lib file_drop + strips + type_ahead 77/0 under Xvfb, `-j1`;
+  bin type_ahead 6/1 — the one failure is environmental, the VM
+  lost `libxkbcommon-x11.so` and apt was wedged, so that bin test
+  is still owed a rerun once the library is back; it passed 7/7
+  in the slice run): context-menu and popup type-ahead now share
+  the main-menu buffer semantics (printable Unicode incl.
+  Vietnamese, same-letter case cycling, synchronous reset on nav
+  keys and submenu/popup identity change, 256-char cap) instead
+  of ASCII-only filtering with a stale prefix surviving nav keys;
+  dropped-path text is a bounded escaped line from creation on
+  every plan branch, and the file-drop load-error/not-found/log
+  path renders through the same helper instead of verbatim (a
+  newline in a name can no longer forge a line there); and the
+  Recent popup is sized for its real row chrome (58px, was 50)
+  and wide glyphs (CJK/emoji/m/w), so the longest recent path is
+  no longer always elided. Residuals: similar verbatim
+  `Cannot load {path}` text in dialog_shell.rs (open/recent/
+  import) and the ShowMe path in main.rs; close+reopen of a menu
+  within one 50ms shell tick can keep a stale type-ahead prefix;
+  wide-glyph width is a class heuristic, not the system fallback
+  face measured; real desktop behaviour remains DOC-20.
 - Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head 52bd9ae: ui icons/record_tap 14/0 under
   Xvfb, `-j1`; chrome_monitor is macOS-cfg-gated so it was
