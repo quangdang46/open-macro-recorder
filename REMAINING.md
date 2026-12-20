@@ -7,6 +7,35 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head 6e4b851: engine recording/single_instance
+  87/0, ui file_watch 30/0, `-j1`; slice cross-checks for
+  x86_64-pc-windows-gnu and aarch64-apple-darwin pass): an
+  external revert landing during a successful save (disk back to
+  the pre-write bytes, or a first Save-As target deleted in the
+  window) now prompts instead of reading as a failed save and
+  being silently overwritten by the next save, with the recheck
+  bounded by the larger of the before/written snapshots;
+  recording no longer anchors offsets-mode deltas at the strip
+  Pause click that gets trimmed (the next click re-bases
+  absolute), pre-ready captured events keep their real gap
+  instead of inflating to the ready stamp, and pause/resume
+  outside a session can no longer resurrect a finished
+  recording or latch paused past stop; and single-instance
+  auxiliary state can no longer defeat exclusion or forwarding
+  — the anti-rmdir marker is best-effort and non-blocking, a
+  read-only lock file still flocks on Unix, non-UTF-8 config
+  dirs scope to distinct ports losslessly, a file literally
+  named like the v2 magic forwards instead of dropping, a
+  silent peer squatting the port stalls a forward ~500ms per
+  address instead of ~10s, a shutdown error after a full write
+  no longer double-dispatches, and on Windows a squatted TCP
+  port degrades to the broadcast listener instead of losing
+  it. Residuals: an external write landing before our rename
+  is still overwritten undetected, the Windows broadcast-only
+  path is cross-checked only, per-connection threads are
+  uncapped against a local connection flood, and real
+  Windows/macOS/desktop behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head 53c96ff: engine settings_store/recent/
   clipboard 196/0+2 ignored, app scheduler 123/0, ui launcher bin
   check pass, `-j1`; slice cross-checks for x86_64-pc-windows-gnu
