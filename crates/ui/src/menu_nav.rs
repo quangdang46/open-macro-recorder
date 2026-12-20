@@ -208,14 +208,22 @@ fn edge_sel(rows: &[NavRow], first: bool) -> i32 {
 /// PageUp/PageDown: advance the highlight up to `PAGE_ROWS` selectable
 /// rows in `dir`, stopping at the level's end. From "no highlight"
 /// (-1) PageDown lands on the first selectable row and PageUp on the
-/// last (same rule as `step`). Returns `from` when nothing moved.
+/// last (same rule as `step`). A stale `from` past the shrunken row
+/// set recovers the same way — the recovery landing is the whole
+/// move, not page step 1 of a further page. Returns `from` when
+/// nothing moved, and -1 when the level has no selectable row at all
+/// (so a stale highlight on a disabled row clears instead of
+/// pinning).
 fn page_step(rows: &[NavRow], from: i32, dir: i32) -> i32 {
-    if from < 0 {
+    if from < 0 || from >= rows.len() as i32 {
         return if dir > 0 {
             first_sel(rows)
         } else {
             last_sel(rows)
         };
+    }
+    if first_sel(rows) < 0 {
+        return -1;
     }
     let mut cur = from;
     for _ in 0..PAGE_ROWS {
@@ -225,7 +233,13 @@ fn page_step(rows: &[NavRow], from: i32, dir: i32) -> i32 {
         }
         cur = next;
     }
-    cur
+    // No move from a stale (non-selectable) highlight clears it, same
+    // as `vertical_step`; a selectable row at the level's end stays.
+    if cur == from && !sel_valid(rows, from) {
+        -1
+    } else {
+        cur
+    }
 }
 
 fn get(rows: &[NavRow], i: i32) -> Option<&NavRow> {
@@ -233,6 +247,30 @@ fn get(rows: &[NavRow], i: i32) -> Option<&NavRow> {
         rows.get(i as usize)
     } else {
         None
+    }
+}
+
+/// Whether `i` currently highlights a selectable row of `rows`. A
+/// selection can go stale when the row set rebuilds under an open
+/// menu (the highlighted row is removed, disabled or turned into a
+/// separator); such a highlight names nothing Enter could activate.
+fn sel_valid(rows: &[NavRow], i: i32) -> bool {
+    get(rows, i).map(|r| r.selectable).unwrap_or(false)
+}
+
+/// Up/Down target: the next selectable row, the current row when the
+/// level simply ends there (no vertical wrap), or -1 when the
+/// current highlight is stale and there is nowhere to step to — the
+/// stale index clears so the next press starts from an edge instead
+/// of pinning on a disabled/separator row forever.
+fn vertical_step(rows: &[NavRow], from: i32, dir: i32) -> i32 {
+    let next = step(rows, from, dir);
+    if next >= 0 {
+        next
+    } else if sel_valid(rows, from) {
+        from
+    } else {
+        -1
     }
 }
 
@@ -262,6 +300,48 @@ fn drop_rows_at<'a>(ctx: &'a NavCtx, idx: i32) -> &'a [NavRow] {
     ctx.menus.get(i).map(Vec::as_slice).unwrap_or(&[])
 }
 
+/// Drop state indices that no longer name anything on screen, so a
+/// key press acts on the level the user can actually see. The row
+/// sets rebuild under an open menu (recent files, enablement), and
+/// the mirrored `.slint` indices can outlive what they pointed at:
+/// a title/open index past the last menu would otherwise act on the
+/// clamped row set of a dropdown that is not rendered, and a
+/// sub1/sub2 past its parent rows (or on a row that no longer opens
+/// a popup) would step an empty level or cycle the whole menu bar.
+/// Selection indices inside a level are left alone here — the
+/// vertical/page/type-ahead scans recover those.
+fn sanitize(s: &mut MenuNavState, ctx: &NavCtx) {
+    if s.sel_top < -1 || s.sel_top >= TITLES as i32 {
+        s.sel_top = -1;
+    }
+    if s.open_index < -1 || s.open_index >= TITLES as i32 {
+        s.open_index = -1;
+    }
+    if s.open_index < 0 {
+        s.sel_drop = -1;
+        s.sel_mid = -1;
+        s.sel_leaf = -1;
+        s.sub1 = -1;
+        s.sub2 = -1;
+        return;
+    }
+    if s.sub1 >= 0 && !matches!(get(drop_rows_at(ctx, s.open_index), s.sub1), Some(r) if r.popup) {
+        s.sub1 = -1;
+    }
+    if s.sub1 < 0 {
+        s.sel_mid = -1;
+        s.sel_leaf = -1;
+        s.sub2 = -1;
+        return;
+    }
+    if s.sub2 >= 0 && !matches!(get(ctx.mid, s.sub2), Some(r) if r.popup) {
+        s.sub2 = -1;
+    }
+    if s.sub2 < 0 {
+        s.sel_leaf = -1;
+    }
+}
+
 /// Open the dropdown for top-level menu `idx` with the first row
 /// highlighted (the desktop UI selects the first item on keyboard open).
 fn open_dropdown(s: &mut MenuNavState, ctx: &NavCtx, idx: i32) {
@@ -289,7 +369,9 @@ fn open_sub1(s: &mut MenuNavState, ctx: &NavCtx) {
         return;
     };
     // the desktop UI: a disabled ToolStripMenuItem never expands its dropdown.
-    if !row.selectable || !row.popup || row.sub_first < 0 {
+    // A popup whose children are all disabled/invisible still opens
+    // (sub_first == -1, no highlight inside) like it does on hover.
+    if !row.selectable || !row.popup {
         return;
     }
     s.sub1 = s.sel_drop;
@@ -303,7 +385,7 @@ fn open_sub2(s: &mut MenuNavState, ctx: &NavCtx) {
     let Some(row) = get(ctx.mid, s.sel_mid) else {
         return;
     };
-    if !row.selectable || !row.popup || row.sub_first < 0 {
+    if !row.selectable || !row.popup {
         return;
     }
     s.sub2 = s.sel_mid;
@@ -322,7 +404,7 @@ fn enter_row(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) -> Option<(String, 
         Level::Drop => {
             let row = get(drop_rows_at(ctx, s.open_index), s.sel_drop);
             match row {
-                Some(r) if r.selectable && r.popup && r.sub_first >= 0 => {
+                Some(r) if r.selectable && r.popup => {
                     open_sub1(s, ctx);
                     None
                 }
@@ -337,7 +419,7 @@ fn enter_row(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) -> Option<(String, 
         Level::Sub1 => {
             let row = get(ctx.mid, s.sel_mid);
             match row {
-                Some(r) if r.selectable && r.popup && r.sub_first >= 0 => {
+                Some(r) if r.selectable && r.popup => {
                     open_sub2(s, ctx);
                     None
                 }
@@ -460,7 +542,7 @@ fn right_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) {
         Level::Drop => {
             let row = get(drop_rows_at(ctx, s.open_index), s.sel_drop);
             match row {
-                Some(r) if r.selectable && r.popup && r.sub_first >= 0 => open_sub1(s, ctx),
+                Some(r) if r.selectable && r.popup => open_sub1(s, ctx),
                 Some(r) if r.popup => {}
                 _ => cycle_menu(s, ctx, 1),
             }
@@ -468,7 +550,7 @@ fn right_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) {
         Level::Sub1 => {
             let row = get(ctx.mid, s.sel_mid);
             match row {
-                Some(r) if r.selectable && r.popup && r.sub_first >= 0 => open_sub2(s, ctx),
+                Some(r) if r.selectable && r.popup => open_sub2(s, ctx),
                 Some(r) if r.popup => {}
                 _ => cycle_menu(s, ctx, 1),
             }
@@ -492,24 +574,15 @@ fn vertical_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level, dir: i32) {
         }
         Level::Drop => {
             let rows = drop_rows_at(ctx, s.open_index);
-            let next = step(rows, s.sel_drop, dir);
-            if next >= 0 {
-                s.sel_drop = next;
-            }
+            s.sel_drop = vertical_step(rows, s.sel_drop, dir);
             s.menu_kb = true;
         }
         Level::Sub1 => {
-            let next = step(ctx.mid, s.sel_mid, dir);
-            if next >= 0 {
-                s.sel_mid = next;
-            }
+            s.sel_mid = vertical_step(ctx.mid, s.sel_mid, dir);
             s.menu_kb = true;
         }
         Level::Leaf => {
-            let next = step(ctx.leaf, s.sel_leaf, dir);
-            if next >= 0 {
-                s.sel_leaf = next;
-            }
+            s.sel_leaf = vertical_step(ctx.leaf, s.sel_leaf, dir);
             s.menu_kb = true;
         }
     }
@@ -527,24 +600,15 @@ fn edge_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level, first: bool) {
         }
         Level::Drop => {
             let rows = drop_rows_at(ctx, s.open_index);
-            let next = edge_sel(rows, first);
-            if next >= 0 {
-                s.sel_drop = next;
-            }
+            s.sel_drop = edge_sel(rows, first);
             s.menu_kb = true;
         }
         Level::Sub1 => {
-            let next = edge_sel(ctx.mid, first);
-            if next >= 0 {
-                s.sel_mid = next;
-            }
+            s.sel_mid = edge_sel(ctx.mid, first);
             s.menu_kb = true;
         }
         Level::Leaf => {
-            let next = edge_sel(ctx.leaf, first);
-            if next >= 0 {
-                s.sel_leaf = next;
-            }
+            s.sel_leaf = edge_sel(ctx.leaf, first);
             s.menu_kb = true;
         }
     }
@@ -557,24 +621,15 @@ fn page_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level, dir: i32) {
         Level::Title => {}
         Level::Drop => {
             let rows = drop_rows_at(ctx, s.open_index);
-            let next = page_step(rows, s.sel_drop, dir);
-            if next >= 0 {
-                s.sel_drop = next;
-            }
+            s.sel_drop = page_step(rows, s.sel_drop, dir);
             s.menu_kb = true;
         }
         Level::Sub1 => {
-            let next = page_step(ctx.mid, s.sel_mid, dir);
-            if next >= 0 {
-                s.sel_mid = next;
-            }
+            s.sel_mid = page_step(ctx.mid, s.sel_mid, dir);
             s.menu_kb = true;
         }
         Level::Leaf => {
-            let next = page_step(ctx.leaf, s.sel_leaf, dir);
-            if next >= 0 {
-                s.sel_leaf = next;
-            }
+            s.sel_leaf = page_step(ctx.leaf, s.sel_leaf, dir);
             s.menu_kb = true;
         }
     }
@@ -584,6 +639,8 @@ fn page_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level, dir: i32) {
 ///
 pub fn nav_key(st: &MenuNavState, key: NavKey, ctx: &NavCtx) -> NavResult {
     let mut s = st.clone();
+    sanitize(&mut s, ctx);
+    let lvl = level(&s);
     let mut activate = None;
 
     match key {
@@ -610,7 +667,7 @@ pub fn nav_key(st: &MenuNavState, key: NavKey, ctx: &NavCtx) -> NavResult {
         }
         NavKey::Esc => {
             if s.open_index >= 0 || s.menu_kb {
-                match level(st) {
+                match lvl {
                     // the desktop UI MenuStrip Esc pops ONE level: an open
                     // dropdown (no submenu) returns to the menu bar with
                     // its title still highlighted and menu mode kept —
@@ -626,12 +683,12 @@ pub fn nav_key(st: &MenuNavState, key: NavKey, ctx: &NavCtx) -> NavResult {
         NavKey::Enter | NavKey::Space => {
             // the desktop UI menus treat Space like Enter on the selected item.
             if s.open_index >= 0 || s.menu_kb {
-                activate = enter_row(&mut s, ctx, level(st));
+                activate = enter_row(&mut s, ctx, lvl);
             }
         }
         NavKey::Home | NavKey::End => {
             if s.open_index >= 0 || s.menu_kb {
-                edge_key(&mut s, ctx, level(st), key == NavKey::Home);
+                edge_key(&mut s, ctx, lvl, key == NavKey::Home);
             }
         }
         NavKey::PageUp | NavKey::PageDown => {
@@ -639,29 +696,29 @@ pub fn nav_key(st: &MenuNavState, key: NavKey, ctx: &NavCtx) -> NavResult {
                 page_key(
                     &mut s,
                     ctx,
-                    level(st),
+                    lvl,
                     if key == NavKey::PageDown { 1 } else { -1 },
                 );
             }
         }
         NavKey::Up => {
             if s.open_index >= 0 || s.menu_kb {
-                vertical_key(&mut s, ctx, level(st), -1);
+                vertical_key(&mut s, ctx, lvl, -1);
             }
         }
         NavKey::Down => {
             if s.open_index >= 0 || s.menu_kb {
-                vertical_key(&mut s, ctx, level(st), 1);
+                vertical_key(&mut s, ctx, lvl, 1);
             }
         }
         NavKey::Left => {
             if s.open_index >= 0 || s.menu_kb {
-                left_key(&mut s, ctx, level(st));
+                left_key(&mut s, ctx, lvl);
             }
         }
         NavKey::Right => {
             if s.open_index >= 0 || s.menu_kb {
-                right_key(&mut s, ctx, level(st));
+                right_key(&mut s, ctx, lvl);
             }
         }
     }
@@ -670,10 +727,13 @@ pub fn nav_key(st: &MenuNavState, key: NavKey, ctx: &NavCtx) -> NavResult {
 }
 
 /// Index of the next selectable row whose `text` starts with `needle`
-/// (both already lowercase), searching AFTER `from` and wrapping (an extended
-/// multi-char needle stays on `from` while it still matches) —
-/// the desktop UI menu/dropdown incremental search cycles. -1 when none.
-fn type_match(rows: &[NavRow], needle: &str, from: i32) -> i32 {
+/// (already lowercase), searching AFTER `from` and wrapping. When
+/// `extend` is set (the caller typed more than one character) the
+/// search stays on `from` while it still matches; a single typed
+/// character cycles — even one whose lowercase form expands to two
+/// code points, which is why `extend` is decided before lowering.
+/// -1 when none.
+fn type_match(rows: &[NavRow], needle: &str, from: i32, extend: bool) -> i32 {
     let n = rows.len() as i32;
     if n == 0 {
         return -1;
@@ -688,7 +748,7 @@ fn type_match(rows: &[NavRow], needle: &str, from: i32) -> i32 {
     // same-prefix rows (Save / Save as...) and never settles. A
     // fresh or same-char-restarted buffer (one char) still cycles
     // to the next match. Same rule as the command list type-ahead.
-    if needle.chars().count() > 1 && from >= 0 {
+    if extend && from >= 0 {
         let r = &rows[from as usize];
         if r.selectable && r.text.to_lowercase().starts_with(needle) {
             return from;
@@ -705,7 +765,8 @@ fn type_match(rows: &[NavRow], needle: &str, from: i32) -> i32 {
 }
 
 /// Menu/dropdown incremental search (the desktop UI `ToolStrip`/`MenuStrip`
-/// type-ahead). `needle` is the caller's accumulated lowercase buffer.
+/// type-ahead). `needle` is the caller's accumulated buffer; matching
+/// is case-insensitive (lowered here, so callers need not pre-lower).
 /// Only moves the highlight — a matched row with a popup does NOT
 /// auto-open its submenu (same as arrow-key navigation, which requires
 /// Right/Enter to descend).
@@ -714,13 +775,16 @@ pub fn type_ahead(st: &MenuNavState, needle: &str, ctx: &NavCtx) -> MenuNavState
     if needle.is_empty() || !(s.open_index >= 0 || s.menu_kb) {
         return s;
     }
-    match level(st) {
+    sanitize(&mut s, ctx);
+    let extend = needle.chars().count() > 1;
+    let needle = &needle.to_lowercase();
+    match level(&s) {
         Level::Title => {
             // Menu bar: pick the next title whose label starts with the
             // needle and open its dropdown (the desktop UI opens the menu).
             let n = TITLES_TEXT.len() as i32;
             // Same extend-prefix stay rule as `type_match`.
-            if needle.chars().count() > 1
+            if extend
                 && s.sel_top >= 0
                 && s.sel_top < n
                 && TITLES_TEXT[s.sel_top as usize]
@@ -741,27 +805,35 @@ pub fn type_ahead(st: &MenuNavState, needle: &str, ctx: &NavCtx) -> MenuNavState
         }
         Level::Drop => {
             let rows = drop_rows_at(ctx, s.open_index);
-            let hit = type_match(rows, needle, s.sel_drop);
+            let hit = type_match(rows, needle, s.sel_drop, extend);
             if hit >= 0 {
                 s.sel_drop = hit;
                 s.sel_mid = -1;
                 s.sel_leaf = -1;
                 s.sub1 = -1;
                 s.sub2 = -1;
+            } else if !sel_valid(rows, s.sel_drop) {
+                // No match keeps a valid highlight, but a stale one
+                // (row removed/disabled under the open menu) clears.
+                s.sel_drop = -1;
             }
         }
         Level::Sub1 => {
-            let hit = type_match(ctx.mid, needle, s.sel_mid);
+            let hit = type_match(ctx.mid, needle, s.sel_mid, extend);
             if hit >= 0 {
                 s.sel_mid = hit;
                 s.sel_leaf = -1;
                 s.sub2 = -1;
+            } else if !sel_valid(ctx.mid, s.sel_mid) {
+                s.sel_mid = -1;
             }
         }
         Level::Leaf => {
-            let hit = type_match(ctx.leaf, needle, s.sel_leaf);
+            let hit = type_match(ctx.leaf, needle, s.sel_leaf, extend);
             if hit >= 0 {
                 s.sel_leaf = hit;
+            } else if !sel_valid(ctx.leaf, s.sel_leaf) {
+                s.sel_leaf = -1;
             }
         }
     }
@@ -1675,5 +1747,340 @@ mod tests {
         let l = vec![];
         let ns = type_ahead(&st, "f", &ctx(&menus, &m, &l));
         assert_eq!(ns, st);
+    }
+
+    #[test]
+    fn page_keys_recover_from_stale_selection_and_clamp() {
+        // 15 selectable rows: a page is PAGE_ROWS steps, clamped at the
+        // ends (no wrap). A stale selection past the shrunken row set
+        // must recover like `step` does — PageDown lands on the FIRST
+        // selectable row, PageUp on the LAST — instead of counting the
+        // recovery landing as page step 1 and paging on from there.
+        let mut menus = seven_menus();
+        menus[0] = (0..15)
+            .map(|i| row(true, false, -1, &format!("a{i}")))
+            .collect();
+        let m = vec![];
+        let l = vec![];
+        let c = ctx(&menus, &m, &l);
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: 99, // stale: only 15 rows now
+            ..Default::default()
+        };
+        let res = nav_key(&st, NavKey::PageDown, &c);
+        assert_eq!(res.state.sel_drop, 0);
+        let res = nav_key(&st, NavKey::PageUp, &c);
+        assert_eq!(res.state.sel_drop, 14);
+        // Normal paging: 10 steps down, clamp at the last row, back up.
+        let st0 = MenuNavState {
+            open_index: 0,
+            sel_drop: 0,
+            ..Default::default()
+        };
+        let res = nav_key(&st0, NavKey::PageDown, &c);
+        assert_eq!(res.state.sel_drop, 10);
+        let res = nav_key(&res.state, NavKey::PageDown, &c);
+        assert_eq!(res.state.sel_drop, 14);
+        let res = nav_key(&res.state, NavKey::PageDown, &c);
+        assert_eq!(res.state.sel_drop, 14);
+        let res = nav_key(&res.state, NavKey::PageUp, &c);
+        assert_eq!(res.state.sel_drop, 4);
+        let res = nav_key(&res.state, NavKey::PageUp, &c);
+        assert_eq!(res.state.sel_drop, 0);
+    }
+
+    #[test]
+    fn empty_single_and_all_disabled_levels_clear_stale_selection() {
+        let m = vec![];
+        let l = vec![];
+        // All-disabled level with a stale highlight on a disabled row:
+        // arrows/Home/End/Page must clear it to "none" instead of
+        // pinning the highlight on a row Enter can never activate;
+        // the next Down then starts from the first selectable row
+        // once one exists again.
+        let mut menus = seven_menus();
+        menus[0] = vec![
+            row(false, false, -1, ""),
+            row(false, false, -1, "x"),
+            row(false, false, -1, ""),
+        ];
+        let c = ctx(&menus, &m, &l);
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: 1,
+            ..Default::default()
+        };
+        for key in [
+            NavKey::Down,
+            NavKey::Up,
+            NavKey::Home,
+            NavKey::End,
+            NavKey::PageDown,
+            NavKey::PageUp,
+        ] {
+            let res = nav_key(&st, key, &c);
+            assert_eq!(res.state.sel_drop, -1, "{key:?} must clear stale sel");
+            assert!(res.activate.is_none());
+        }
+        // Empty level: stale selection clears the same way, Enter and
+        // type-ahead stay inert, Esc still collapses to the title.
+        menus[0] = vec![];
+        let c = ctx(&menus, &m, &l);
+        let st = MenuNavState {
+            menu_kb: true,
+            open_index: 0,
+            sel_drop: 3,
+            ..Default::default()
+        };
+        let res = nav_key(&st, NavKey::Down, &c);
+        assert_eq!(res.state.sel_drop, -1);
+        let res = nav_key(&st, NavKey::Enter, &c);
+        assert!(res.activate.is_none());
+        let ns = type_ahead(&st, "a", &c);
+        assert_eq!(ns.sel_drop, -1);
+        let res = nav_key(&st, NavKey::Esc, &c);
+        assert_eq!(res.state.open_index, -1);
+        assert_eq!(res.state.sel_top, 0);
+        // Single selectable row: every vertical/page/edge key stays on
+        // it, and Enter fires its exact action and kind.
+        menus[0] = vec![NavRow {
+            kind: 1,
+            ..row(true, false, -1, "only")
+        }];
+        let c = ctx(&menus, &m, &l);
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: 0,
+            ..Default::default()
+        };
+        for key in [
+            NavKey::Down,
+            NavKey::Up,
+            NavKey::Home,
+            NavKey::End,
+            NavKey::PageDown,
+            NavKey::PageUp,
+        ] {
+            let res = nav_key(&st, key, &c);
+            assert_eq!(res.state.sel_drop, 0, "{key:?} must stay on the row");
+        }
+        let res = nav_key(&st, NavKey::Enter, &c);
+        assert_eq!(res.activate, Some(("only".to_string(), 1)));
+    }
+
+    #[test]
+    fn stale_title_and_open_index_never_activate_invisible_menu() {
+        // `sel_top`/`open_index` past the last title name no rendered
+        // menu: acting on the clamped row set would fire an item from
+        // a dropdown nobody can see. The state must first recover to
+        // a real title/dropdown (and never overflow on extreme values).
+        let menus = seven_menus();
+        let m = vec![];
+        let l = vec![];
+        let c = ctx(&menus, &m, &l);
+        // Enter on a stale title opens the first dropdown instead of
+        // opening (and later activating from) a phantom index.
+        let st = MenuNavState {
+            menu_kb: true,
+            sel_top: 99,
+            ..Default::default()
+        };
+        let res = nav_key(&st, NavKey::Enter, &c);
+        assert_eq!(res.state.open_index, 0);
+        assert_eq!(res.state.sel_top, 0);
+        assert!(res.activate.is_none());
+        // Right from an extreme stale title: no overflow, recovers to
+        // the no-selection rule (first title).
+        let st = MenuNavState {
+            menu_kb: true,
+            sel_top: i32::MAX,
+            ..Default::default()
+        };
+        let res = nav_key(&st, NavKey::Right, &c);
+        assert_eq!(res.state.open_index, 0);
+        // Enter with a stale open index must not fire the clamped
+        // menu's highlighted row; it recovers to the title level and
+        // opens that title's dropdown.
+        let st = MenuNavState {
+            menu_kb: true,
+            open_index: 99,
+            sel_top: 2,
+            sel_drop: 0,
+            ..Default::default()
+        };
+        let res = nav_key(&st, NavKey::Enter, &c);
+        assert!(res.activate.is_none());
+        assert_eq!(res.state.open_index, 2);
+        assert_eq!(res.state.sel_drop, 0);
+        // Down with a stale open index likewise opens a real dropdown
+        // instead of moving a highlight inside an invisible one.
+        let res = nav_key(&st, NavKey::Down, &c);
+        assert_eq!(res.state.open_index, 2);
+        assert_eq!(res.state.sel_drop, 0);
+    }
+
+    #[test]
+    fn stale_submenu_indices_collapse_to_parent_level() {
+        // sub1/sub2 past the parent row set (or pointing at a row that
+        // no longer opens a popup) describe a popup that is not on
+        // screen: keys must act on the parent level again instead of
+        // stepping an empty row set or cycling the whole menu bar.
+        let menus = seven_menus();
+        let mv = mid();
+        let lv = leaf();
+        let c = ctx(&menus, &mv, &lv);
+        // sub1 stale: Down moves the drop highlight (1 -> 3, skipping
+        // the separator), it does not step the phantom mid level.
+        let st = MenuNavState {
+            menu_kb: true,
+            open_index: 0,
+            sel_drop: 1,
+            sub1: 99,
+            sel_mid: 0,
+            ..Default::default()
+        };
+        let res = nav_key(&st, NavKey::Down, &c);
+        assert_eq!(res.state.sub1, -1);
+        assert_eq!(res.state.sel_drop, 3);
+        // sub1 pointing at a leaf row: same collapse.
+        let st = MenuNavState {
+            sub1: 0, // drop()[0] is a leaf, not a popup
+            ..st
+        };
+        let res = nav_key(&st, NavKey::Down, &c);
+        assert_eq!(res.state.sub1, -1);
+        assert_eq!(res.state.sel_drop, 3);
+        // sub2 stale: Down moves the mid highlight, sub1 stays open.
+        let st = MenuNavState {
+            menu_kb: true,
+            open_index: 0,
+            sel_drop: 3,
+            sub1: 3,
+            sel_mid: 0,
+            sub2: 99,
+            sel_leaf: 0,
+            ..Default::default()
+        };
+        let res = nav_key(&st, NavKey::Down, &c);
+        assert_eq!(res.state.sub2, -1);
+        assert_eq!(res.state.sub1, 3);
+        assert_eq!(res.state.sel_mid, 2); // skips the separator at 1
+    }
+
+    #[test]
+    fn popup_with_no_selectable_child_opens_and_escapes() {
+        // A popup whose children are all disabled/invisible has
+        // sub_first == -1, but the row itself is selectable: Right /
+        // Enter / Space must still open it (mouse hover does), with
+        // no highlight inside, and Esc/Left must pop back out — the
+        // keyboard user is not silently refused the submenu.
+        let mut menus = seven_menus();
+        menus[0] = vec![
+            row(true, false, -1, "a"),
+            row(true, true, -1, ""), // popup, no selectable child
+        ];
+        // Children of the drop popup: nothing selectable at all.
+        let mv = vec![row(false, false, -1, "x"), row(false, true, -1, "")];
+        let lv = vec![row(false, false, -1, "y")];
+        let c = ctx(&menus, &mv, &lv);
+        let st = MenuNavState {
+            menu_kb: true,
+            open_index: 0,
+            sel_drop: 1,
+            ..Default::default()
+        };
+        let res = nav_key(&st, NavKey::Right, &c);
+        assert_eq!(res.state.sub1, 1);
+        assert_eq!(res.state.sel_mid, -1);
+        // Down inside the all-disabled popup keeps "none"; Enter is
+        // inert; Esc pops back to the drop level.
+        let res2 = nav_key(&res.state, NavKey::Down, &c);
+        assert_eq!(res2.state.sel_mid, -1);
+        assert_eq!(res2.state.sub1, 1);
+        let res2 = nav_key(&res.state, NavKey::Enter, &c);
+        assert!(res2.activate.is_none());
+        assert_eq!(res2.state.sub1, 1);
+        let res2 = nav_key(&res.state, NavKey::Esc, &c);
+        assert_eq!(res2.state.sub1, -1);
+        assert_eq!(res2.state.open_index, 0);
+        // Space descends like Enter, one level further down too
+        // (here the mid level's nested popup row is selectable, its
+        // own children are not).
+        let res = nav_key(&st, NavKey::Space, &c);
+        assert_eq!(res.state.sub1, 1);
+        let mv = vec![
+            row(false, false, -1, "x"),
+            row(true, true, -1, ""), // nested popup, no selectable child
+        ];
+        let c = ctx(&menus, &mv, &lv);
+        let st_mid = MenuNavState {
+            menu_kb: true,
+            open_index: 0,
+            sel_drop: 1,
+            sub1: 1,
+            sel_mid: 1,
+            ..Default::default()
+        };
+        let res = nav_key(&st_mid, NavKey::Enter, &c);
+        assert_eq!(res.state.sub2, 1);
+        assert_eq!(res.state.sel_leaf, -1);
+        let res = nav_key(&res.state, NavKey::Left, &c);
+        assert_eq!(res.state.sub2, -1);
+        assert_eq!(res.state.sub1, 1);
+    }
+
+    #[test]
+    fn type_ahead_normalizes_case_and_unicode() {
+        // The needle is matched case-insensitively by this module
+        // itself, not only by caller convention: an uppercase or
+        // non-ASCII needle finds the same row a lowercase one does,
+        // and a single typed character whose lowercase form expands
+        // to two code points still cycles like any single character
+        // instead of being mistaken for an extended prefix.
+        let mut menus = seven_menus();
+        menus[0] = vec![
+            NavRow {
+                text: "Save".into(),
+                ..row(true, false, -1, "a")
+            },
+            NavRow {
+                text: "Éclair".into(),
+                ..row(true, false, -1, "b")
+            },
+            NavRow {
+                text: "İstanbul".into(),
+                ..row(true, false, -1, "c")
+            },
+            NavRow {
+                text: "İzmir".into(),
+                ..row(true, false, -1, "d")
+            },
+        ];
+        let m = vec![];
+        let l = vec![];
+        let c = ctx(&menus, &m, &l);
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: -1,
+            ..Default::default()
+        };
+        assert_eq!(type_ahead(&st, "SA", &c).sel_drop, 0);
+        assert_eq!(type_ahead(&st, "É", &c).sel_drop, 1);
+        assert_eq!(type_ahead(&st, "é", &c).sel_drop, 1);
+        // Repeated single-char needle cycles between the İ rows.
+        let ns = type_ahead(&st, "İ", &c);
+        assert_eq!(ns.sel_drop, 2);
+        let ns = type_ahead(&ns, "İ", &c);
+        assert_eq!(ns.sel_drop, 3);
+        let ns = type_ahead(&ns, "İ", &c);
+        assert_eq!(ns.sel_drop, 2);
+        // Title level is case-insensitive too.
+        let st_top = MenuNavState {
+            menu_kb: true,
+            sel_top: 0,
+            ..Default::default()
+        };
+        assert_eq!(type_ahead(&st_top, "H", &c).open_index, 6);
     }
 }
