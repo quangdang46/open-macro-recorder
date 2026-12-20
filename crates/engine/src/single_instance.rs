@@ -307,12 +307,24 @@ impl SingleInstanceGuard {
                 Ok(guard) => {
                     if locked_file_is_current(&guard, &lock_dir) {
                         // Marker: makes the directory non-empty so
-                        // `rmdir` under a live holder fails.
-                        OpenOptions::new()
-                            .write(true)
-                            .create(true)
-                            .truncate(false)
-                            .open(lock_dir.join("held"))?;
+                        // `rmdir` under a live holder fails. Best-effort
+                        // only — the flock above is the exclusion, so a
+                        // squatted marker path (stray directory, FIFO,
+                        // read-only dir) must not fail or hang the
+                        // acquire and send the caller unguarded. Skip
+                        // anything already there, and open non-blocking
+                        // so a FIFO swapped in after the check cannot
+                        // park the launch forever.
+                        let marker = lock_dir.join("held");
+                        if std::fs::symlink_metadata(&marker).is_err() {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            let _ = OpenOptions::new()
+                                .write(true)
+                                .create(true)
+                                .truncate(false)
+                                .custom_flags(libc::O_NONBLOCK)
+                                .open(&marker);
+                        }
                         return Ok(Some(guard));
                     }
                     drop(guard);
@@ -364,12 +376,7 @@ impl SingleInstanceGuard {
         // Bounded: a path being replaced in a tight loop is a broken
         // config dir, not a race to chase forever.
         for _ in 0..10 {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path)?;
+            let file = open_lock_file(path)?;
             if !file.metadata()?.is_file() {
                 return Err(AcquireError::Io(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -409,6 +416,35 @@ impl SingleInstanceGuard {
     /// Path of the lock file this guard holds.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+/// Open (creating) the lock file. On Unix, fall back to a read-only
+/// open when the read/write open fails: `flock(LOCK_EX)` works on a
+/// read-only fd, and a lock file left read-only (restored backup, an
+/// earlier privileged launch, a read-only config mount) must still
+/// exclude — reporting `Io` instead sends every launch down the
+/// caller's forward-first/unguarded path. The caller's regular-file
+/// and current-inode checks still apply to the fallback fd, and a
+/// missing file in an unwritable dir still surfaces the original
+/// error. Windows keeps the read/write open only: its file lock is
+/// a legacy-build detector behind the named mutex.
+fn open_lock_file(path: &Path) -> io::Result<std::fs::File> {
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+    {
+        Ok(file) => Ok(file),
+        Err(e) => {
+            #[cfg(unix)]
+            if let Ok(file) = OpenOptions::new().read(true).open(path) {
+                return Ok(file);
+            }
+            Err(e)
+        }
     }
 }
 
@@ -540,10 +576,16 @@ impl ShowMeRequest {
         }
         let flags = flags.join(",");
         // v2 whenever the legacy line layout cannot carry the path
-        // verbatim: embedded newline/CR, or non-UTF-8 bytes (legal
+        // verbatim: embedded newline/CR, non-UTF-8 bytes (legal
         // on Unix) that a lossy decode would mangle with U+FFFD
-        // into a different file name.
-        if path_bytes.contains(&b'\n') || path_bytes.contains(&b'\r') || path.to_str().is_none() {
+        // into a different file name, or a path that IS the v2
+        // magic — its legacy first line would be read back as a
+        // v2 frame header and the request dropped as malformed.
+        if path_bytes.contains(&b'\n')
+            || path_bytes.contains(&b'\r')
+            || path.to_str().is_none()
+            || path_bytes == b"openrecorder-instance-v2"
+        {
             let mut out = Vec::with_capacity(3 + flags.len() + 1 + 20 + 1 + path_bytes.len());
             out.extend_from_slice(b"openrecorder-instance-v2\n");
             out.extend_from_slice(flags.as_bytes());
@@ -701,7 +743,26 @@ fn port_scope() -> String {
 /// spelling they resolved.
 fn port_scope_for(dir: &Path) -> String {
     let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    format!("cfg:{}", resolved.display())
+    scope_for_path(&resolved)
+}
+
+/// Lossless scope string for one config-dir path. UTF-8 paths keep
+/// the historical `cfg:<path>` spelling (and thus the historical
+/// port); a non-UTF-8 path is hex-encoded instead of going through
+/// lossy `display()`, whose replacement chars made two dirs
+/// differing only in invalid bytes hash to the same port — one
+/// context's forwards then landed in the other's server.
+fn scope_for_path(path: &Path) -> String {
+    match path.to_str() {
+        Some(s) => format!("cfg:{s}"),
+        None => {
+            let mut out = String::from("cfg-bytes:");
+            for b in path.as_os_str().as_encoded_bytes() {
+                out.push_str(&format!("{b:02x}"));
+            }
+            out
+        }
+    }
 }
 
 /// Pre-canonicalisation scope, when it differs: builds before the
@@ -710,7 +771,7 @@ fn port_scope_for(dir: &Path) -> String {
 /// [`legacy_instance_addr`]).
 fn raw_port_scope() -> Option<String> {
     let dir = config_dir()?;
-    let raw = format!("cfg:{}", dir.display());
+    let raw = scope_for_path(&dir);
     (raw != port_scope_for(&dir)).then_some(raw)
 }
 
@@ -793,6 +854,23 @@ fn legacy_instance_addr(kind: InstanceKind) -> SocketAddr {
 /// `.mcr` argument anyway). The caller sees `InvalidData` and can
 /// report it instead of exiting as if the forward succeeded.
 pub fn send_request(addr: SocketAddr, request: &ShowMeRequest) -> io::Result<()> {
+    send_request_with_greeting_timeout(addr, request, TOTAL_IO_TIMEOUT)
+}
+
+/// [`send_request`] with a caller-chosen greeting budget.
+/// `forward_to_instance` passes a short one: a real instance server
+/// greets on accept (its handler thread never waits on the UI), so
+/// a peer silent for longer is a foreign service squatting the
+/// deterministic port — waiting out the full total deadline on
+/// each candidate address would stall the second launch (and, on
+/// Windows, the broadcast fallback) for ~10s per address and let a
+/// silent fallback port eat the whole startup-retry window before
+/// the scoped port is tried again.
+fn send_request_with_greeting_timeout(
+    addr: SocketAddr,
+    request: &ShowMeRequest,
+    greeting_timeout: Duration,
+) -> io::Result<()> {
     let encoded = request.encode();
     if encoded.len() as u64 > MAX_REQUEST_BYTES {
         return Err(io::Error::new(
@@ -810,7 +888,7 @@ pub fn send_request(addr: SocketAddr, request: &ShowMeRequest) -> io::Result<()>
     // read under the per-read IO_TIMEOUT, so a dribbling peer could
     // stretch the 31-byte greeting to ~2xIO_TIMEOUT — enforce the same
     // total deadline the server's request read uses.
-    let deadline = Instant::now() + TOTAL_IO_TIMEOUT;
+    let deadline = Instant::now() + greeting_timeout;
     let mut greeting = vec![0u8; INSTANCE_GREETING.len()];
     let mut filled = 0;
     while filled < greeting.len() {
@@ -845,7 +923,12 @@ pub fn send_request(addr: SocketAddr, request: &ShowMeRequest) -> io::Result<()>
         ));
     }
     stream.write_all(&encoded)?;
-    stream.shutdown(std::net::Shutdown::Both)?;
+    // The request bytes are handed off; the server dispatches on
+    // the EOF that the drop below delivers either way. A shutdown
+    // error here must not turn this into a failed attempt —
+    // `forward_to_instance` would try the next address (or the
+    // Windows broadcast) and the file would open twice.
+    let _ = stream.shutdown(std::net::Shutdown::Both);
     Ok(())
 }
 
@@ -901,7 +984,8 @@ pub fn forward_to_instance(kind: InstanceKind, request: &ShowMeRequest) -> io::R
         let mut scoped = None;
         let mut refused = false;
         for addr in &addrs {
-            let attempt = send_request(*addr, request);
+            let attempt =
+                send_request_with_greeting_timeout(*addr, request, FORWARD_GREETING_TIMEOUT);
             if attempt.is_ok() {
                 return attempt;
             }
@@ -935,6 +1019,11 @@ const FORWARD_RETRY_DEADLINE: Duration = Duration::from_secs(3);
 /// Poll interval between forward retries — loopback refusal is
 /// immediate, so this is the effective retry cadence.
 const FORWARD_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+/// Per-attempt greeting budget while forwarding — see
+/// [`send_request_with_greeting_timeout`]. A greeting slower than
+/// this is retried while another address refuses (the startup
+/// race), so a merely loaded first instance still gets the file.
+const FORWARD_GREETING_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// First-instance side: accepts [`ShowMeRequest`]s from second
 /// instances on a background thread.
@@ -990,25 +1079,54 @@ impl InstanceServer {
         on_request: impl Fn(ShowMeRequest) + Send + 'static,
     ) -> io::Result<Self> {
         let handler = boxed_handler(on_request);
-        // `mut` only matters on Windows (the broadcast listener slot).
-        #[allow(unused_mut)]
-        let mut server = Self::bind_handler(instance_addr(kind), handler.clone())?;
         #[cfg(windows)]
         {
             // `Program.Main:41` — the first instance clears
             // `LastOpenFile` at startup so a stale hand-off from a dead
             // second instance can't replay on the next WM_SHOWME.
+            // Before either listener starts, and regardless of the
+            // TCP bind below: a stale value must not survive just
+            // because the deterministic port was squatted.
             if kind == InstanceKind::Recorder {
                 win32::write_last_open_file(Path::new(""));
             }
+            // A squatted TCP port must not take the broadcast
+            // listener down with it — `forward_to_instance`'s
+            // broadcast fallback exists exactly for a first instance
+            // whose TCP server failed to bind. Degrade to
+            // broadcast-only; only when both transports fail is the
+            // bind an error.
+            let (mut server, tcp_err) =
+                match Self::bind_handler(instance_addr(kind), handler.clone()) {
+                    Ok(server) => (server, None),
+                    Err(e) => {
+                        crate::err_line!(
+                            "openrecorder: instance TCP server unavailable ({e}); broadcast only"
+                        );
+                        (
+                            InstanceServer {
+                                addr: instance_addr(kind),
+                                shutdown: Arc::new(AtomicBool::new(false)),
+                                thread: None,
+                                broadcast: None,
+                            },
+                            Some(e),
+                        )
+                    }
+                };
             match win32::BroadcastListener::start(kind, handler) {
                 Ok(listener) => server.broadcast = Some(listener),
                 Err(e) => {
                     crate::err_line!("openrecorder: instance broadcast listener unavailable: {e}");
+                    if let Some(tcp_err) = tcp_err {
+                        return Err(tcp_err);
+                    }
                 }
             }
+            return Ok(server);
         }
-        Ok(server)
+        #[cfg(not(windows))]
+        Self::bind_handler(instance_addr(kind), handler)
     }
 
     /// Bind an explicit address — used by tests to get an ephemeral port.
@@ -1062,8 +1180,12 @@ impl InstanceServer {
     fn stop_accept(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         // Nudge the loop: connect and immediately close so a blocking-free
-        // poll cycle observes the flag promptly even mid-accept.
-        let _ = TcpStream::connect(self.addr);
+        // poll cycle observes the flag promptly even mid-accept. Only
+        // when a TCP accept thread exists — a broadcast-only server's
+        // `addr` names whatever squatted the port, not us.
+        if self.thread.is_some() {
+            let _ = TcpStream::connect(self.addr);
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -2540,5 +2662,124 @@ mod tests {
         assert_eq!(reg_sz_bytes_from_wide_units([]), vec![0, 0]);
         assert!(wide_units_from_reg_sz_bytes(&[0, 0]).is_empty());
         assert!(wide_units_from_reg_sz_bytes(&[]).is_empty());
+    }
+
+    /// The `held` marker inside the lock directory is only an
+    /// anti-`rmdir` nicety; the flock on the directory is the actual
+    /// exclusion. A stray directory (sync conflict, manual cleanup)
+    /// squatting the marker path must not turn acquisition into an
+    /// `Io` failure that sends the caller down the unguarded path,
+    /// and a FIFO there must not block the write-open forever.
+    #[cfg(unix)]
+    #[test]
+    fn guard_survives_squatted_held_marker() {
+        let dir = temp_dir("held-marker");
+        let lock_dir = dir.join("recorder.instance.lock.d");
+        std::fs::create_dir_all(lock_dir.join("held")).unwrap();
+        let _g1 = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir)
+            .expect("squatted marker must not defeat the lock");
+        match SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir) {
+            Err(AcquireError::AlreadyRunning) => {}
+            other => panic!("expected AlreadyRunning, got {:?}", other.map(|_| ())),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A lock file left read-only (restored backup, an earlier
+    /// privileged launch) still flocks fine from a read-only fd on
+    /// Unix. Refusing it as `Io` sends every launch down the
+    /// forward-first/unguarded path, so two instances can run.
+    #[cfg(unix)]
+    #[test]
+    fn guard_acquires_readonly_lock_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("readonly-lock");
+        let path = dir.join("recorder.instance.lock");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let g1 = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir)
+            .expect("read-only lock file must still exclude");
+        match SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir) {
+            Err(AcquireError::AlreadyRunning) => {}
+            other => panic!("expected AlreadyRunning, got {:?}", other.map(|_| ())),
+        }
+        drop(g1);
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two config dirs differing only in non-UTF-8 bytes are
+    /// different lock contexts; a lossy `display()` scope maps both
+    /// to the same replacement-char string and thus the same port,
+    /// so one context's second instance forwards into the other's
+    /// server (and the other's server fails to bind).
+    #[cfg(unix)]
+    #[test]
+    fn port_scope_distinguishes_non_utf8_config_dirs() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = temp_dir("scope-nonutf8");
+        let a = dir.join(std::ffi::OsString::from_vec(b"cfg-\xff".to_vec()));
+        let b = dir.join(std::ffi::OsString::from_vec(b"cfg-\xfe".to_vec()));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        assert_ne!(port_scope_for(&a), port_scope_for(&b));
+        // The same dir still scopes to itself.
+        assert_eq!(port_scope_for(&a), port_scope_for(&a));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Forwarding must not wait out the full greeting deadline on a
+    /// silent foreign service squatting a candidate port: each
+    /// attempt gets a short greeting budget, errors as `TimedOut`,
+    /// and still writes no request bytes.
+    #[test]
+    fn forward_greeting_budget_bounds_silent_peer() {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let received = read_all_peer(&mut stream);
+            tx.send(received).unwrap();
+        });
+        let start = std::time::Instant::now();
+        let err = send_request_with_greeting_timeout(
+            addr,
+            &ShowMeRequest::default(),
+            StdDuration::from_millis(300),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < StdDuration::from_secs(2),
+            "silent peer held the attempt for {:?}",
+            start.elapsed()
+        );
+        let received = rx.recv_timeout(StdDuration::from_secs(5)).unwrap();
+        assert!(received.is_empty(), "client wrote {received:?}");
+        server.join().unwrap();
+    }
+
+    /// A macro file literally named like the v2 magic header: the
+    /// legacy layout would put the magic on the first line, where
+    /// the decoder reads it as a v2 frame and drops the request as
+    /// malformed instead of opening the file.
+    #[test]
+    fn magic_named_path_roundtrips_and_dispatches() {
+        let req = ShowMeRequest {
+            path: Some(PathBuf::from("openrecorder-instance-v2")),
+            autoplay: true,
+            ..ShowMeRequest::default()
+        };
+        assert_eq!(ShowMeRequest::decode(&req.encode()), req);
+        let (tx, rx) = mpsc::channel();
+        let server = InstanceServer::bind_at(SocketAddr::from(([127, 0, 0, 1], 0)), move |r| {
+            tx.send(r).unwrap();
+        })
+        .unwrap();
+        send_request(server.addr(), &req).unwrap();
+        let got = rx.recv_timeout(StdDuration::from_secs(2)).unwrap();
+        assert_eq!(got, req);
+        server.shutdown();
     }
 }
