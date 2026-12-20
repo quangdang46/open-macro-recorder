@@ -282,7 +282,15 @@ struct PasteChordGuard<'a> {
 }
 
 impl PasteChordGuard<'_> {
-    fn press(&mut self, vk: i32) {
+    /// Press one chord key through the checked path. `false` =
+    /// the backend knows the KeyDown did not land (injection
+    /// blocked/failed): the down flag and registry entry are
+    /// cleared again, and the caller must abort the chord —
+    /// pressing 'V' after a failed modifier would type a literal
+    /// "v" into the target, and a failed 'V' pasted nothing while
+    /// the macro carried on believing it had. A panic keeps the
+    /// flag set, so the drop path still retries the release.
+    fn press(&mut self, vk: i32) -> bool {
         self.playback
             .note_injected_key(vk, KeyboardEventType::KeyDown);
         if vk == 0x56 {
@@ -290,7 +298,19 @@ impl PasteChordGuard<'_> {
         } else {
             self.mod_down = true;
         }
-        self.host.send_keybd_event(vk, KeyboardEventType::KeyDown);
+        if !self
+            .host
+            .send_keybd_event_checked(vk, KeyboardEventType::KeyDown)
+        {
+            if vk == 0x56 {
+                self.v_down = false;
+            } else {
+                self.mod_down = false;
+            }
+            self.playback
+                .note_injected_key(vk, KeyboardEventType::KeyUp);
+            return false;
+        }
         // Re-note after the injection: a stop landing between the
         // first note and the injection drains the registry and
         // releases before the key physically goes down, so without
@@ -298,6 +318,7 @@ impl PasteChordGuard<'_> {
         // registry dedups, so the repeat is free normally).
         self.playback
             .note_injected_key(vk, KeyboardEventType::KeyDown);
+        true
     }
     fn release(&mut self, vk: i32) {
         // The down flag clears only after the KeyUp lands: if the
@@ -329,19 +350,24 @@ impl PasteChordGuard<'_> {
     /// path that pressed them, and remembered for
     /// [`restore_suspended`](Self::restore_suspended) so the
     /// macro's chord state survives the paste.
-    fn suspend(&mut self, keys: &[i32]) {
+    /// `false` = an interfering key could not be released, so it
+    /// is still physically held and the chord would not mean
+    /// plain paste (Ctrl+Shift+V / Ctrl+Alt+V, or the chord's
+    /// own KeyUp releasing a held 'V'): the caller must abort
+    /// the chord instead of firing it altered. Keys already
+    /// suspended stay in `suspended` for the caller to restore;
+    /// the failed key keeps its registry entry (it never went
+    /// up, so there is nothing to re-press).
+    fn suspend(&mut self, keys: &[i32]) -> bool {
         for &vk in keys.iter().rev() {
-            // A checked failure leaves the key physically held:
-            // keep its registry entry and do not mark it
-            // suspended (there is nothing to re-press — it never
-            // went up), so the macro's chord state and the stop
-            // cleanup still see it held.
-            if self.host.send_key_checked(vk, KeyboardEventType::KeyUp) {
-                self.playback
-                    .note_injected_key(vk, KeyboardEventType::KeyUp);
-                self.suspended.insert(0, vk);
+            if !self.host.send_key_checked(vk, KeyboardEventType::KeyUp) {
+                return false;
             }
+            self.playback
+                .note_injected_key(vk, KeyboardEventType::KeyUp);
+            self.suspended.insert(0, vk);
         }
+        true
     }
     /// Re-press the suspended keys in press order. A panic leaves
     /// the not-yet-restored tail in `suspended` for the drop path.
@@ -349,7 +375,22 @@ impl PasteChordGuard<'_> {
         while let Some(&vk) = self.suspended.first() {
             self.playback
                 .note_injected_key(vk, KeyboardEventType::KeyDown);
-            self.host.send_key(vk, KeyboardEventType::KeyDown);
+            if !self.host.send_key_checked(vk, KeyboardEventType::KeyDown) {
+                // The re-press did not land: the macro's chord
+                // state is lost. Drop the registry entry instead
+                // of believing the key is held for the following
+                // commands, and surface it once.
+                self.playback
+                    .note_injected_key(vk, KeyboardEventType::KeyUp);
+                self.suspended.remove(0);
+                self.host.queue_backend_warning(
+                    "paste-chord-held-key-restore-failed",
+                    "PASTE/TYPE TEXT could not re-press a key the macro \
+                     was holding, so it is no longer held"
+                        .to_string(),
+                );
+                continue;
+            }
             // Re-note after the injection, like `press`: a stop
             // draining the registry between the first note and the
             // injection would otherwise leave the restored key
@@ -388,6 +429,16 @@ impl Drop for PasteChordGuard<'_> {
                     // the entry: the note is never reached.
                     if host.send_keybd_event_checked(vk, KeyboardEventType::KeyUp) {
                         playback.note_injected_key(vk, KeyboardEventType::KeyUp);
+                    } else {
+                        // Last attempt failed too: the entry stays
+                        // for the stop cleanup, and the possibly
+                        // stuck key must not stay silent.
+                        host.queue_backend_warning(
+                            "paste-chord-release-failed",
+                            "PASTE/TYPE TEXT could not release the paste \
+                             shortcut key, so it may still be held"
+                                .to_string(),
+                        );
                     }
                 }));
             }
@@ -403,10 +454,19 @@ impl Drop for PasteChordGuard<'_> {
                 let playback = &mut *self.playback;
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     playback.note_injected_key(vk, KeyboardEventType::KeyDown);
-                    host.send_key(vk, KeyboardEventType::KeyDown);
-                    // Re-note after the injection (stop-race, as
-                    // in `press`/`restore_suspended`).
-                    playback.note_injected_key(vk, KeyboardEventType::KeyDown);
+                    if host.send_key_checked(vk, KeyboardEventType::KeyDown) {
+                        // Re-note after the injection (stop-race, as
+                        // in `press`/`restore_suspended`).
+                        playback.note_injected_key(vk, KeyboardEventType::KeyDown);
+                    } else {
+                        playback.note_injected_key(vk, KeyboardEventType::KeyUp);
+                        host.queue_backend_warning(
+                            "paste-chord-held-key-restore-failed",
+                            "PASTE/TYPE TEXT could not re-press a key the macro \
+                             was holding, so it is no longer held"
+                                .to_string(),
+                        );
+                    }
                 }));
             }
         }
@@ -451,7 +511,29 @@ fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
         v_down: false,
         suspended: Vec::new(),
     };
-    chord.suspend(&suspended_keys);
+    // A chord step the backend reports as not landed (suspend,
+    // modifier or 'V' press) aborts the chord with a one-time
+    // warning: firing on would type a literal "v", paste-special,
+    // or paste nothing while the macro continued as if the text
+    // had been pasted. Suspended keys are restored (or abandoned
+    // when stopped) exactly like the normal tail.
+    let chord_failed = |chord: &mut PasteChordGuard<'_>| {
+        if chord.playback.is_stopped() {
+            chord.abandon_suspended();
+        } else {
+            chord.host.queue_backend_warning(
+                "paste-chord-failed",
+                "PASTE/TYPE TEXT could not send the paste shortcut, so \
+                 nothing was pasted"
+                    .to_string(),
+            );
+            chord.restore_suspended();
+        }
+    };
+    if !chord.suspend(&suspended_keys) {
+        chord_failed(&mut chord);
+        return;
+    }
     // Track both keys in the held-input registry like the KEYBOARD
     // command does: an abort/interrupt landing in the 100ms gaps
     // below runs the stop cleanup concurrently (or exits the
@@ -459,8 +541,9 @@ fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
     // releases cover LCONTROL/RSHIFT/LMENU only — the macOS
     // Command modifier (VK_LWIN) and the 'V' itself would stay
     // physically stuck system-wide.
-    if !mod_held {
-        chord.press(mod_vk);
+    if !mod_held && !chord.press(mod_vk) {
+        chord_failed(&mut chord);
+        return;
     }
     // The 100 ms gaps keep their full length while playback runs,
     // but observe the stop flag: an abort in the first gap releases
@@ -475,7 +558,15 @@ fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
         chord.abandon_suspended();
         return;
     }
-    chord.press(0x56); // 'V'
+    if !chord.press(0x56) {
+        // 'V' never landed: release the modifier (unless it is
+        // the macro's own held key) and surface the lost paste.
+        if !mod_held {
+            chord.release(mod_vk);
+        }
+        chord_failed(&mut chord);
+        return;
+    }
     pause_execution(100, 0, Some(&*chord.playback));
     chord.release(0x56);
     pause_execution(100, 0, Some(&*chord.playback));
@@ -807,6 +898,12 @@ mod tests {
         /// VKs whose upcoming checked keybd KeyUps report failure
         /// without landing, one failure per queued entry.
         fail_keybd_up_checked: Mutex<Vec<i32>>,
+        /// VKs whose upcoming checked keybd KeyDowns report failure
+        /// without landing, one failure per queued entry.
+        fail_keybd_down_checked: Mutex<Vec<i32>>,
+        /// `(vk, event)` pairs whose upcoming checked `send_key`
+        /// calls report failure without landing, one per entry.
+        fail_send_key_checked: Mutex<Vec<(i32, KeyboardEventType)>>,
         /// When set, `clipboard_try_clear` fails and leaves the
         /// contents in place (the clipboard would not open).
         clear_fails: AtomicBool,
@@ -839,6 +936,8 @@ mod tests {
                 stop_on_modifier_down: Mutex::new(None),
                 panic_on_v_down: AtomicBool::new(false),
                 fail_keybd_up_checked: Mutex::new(Vec::new()),
+                fail_keybd_down_checked: Mutex::new(Vec::new()),
+                fail_send_key_checked: Mutex::new(Vec::new()),
                 clear_fails: AtomicBool::new(false),
                 restore_fails: AtomicBool::new(false),
                 formats_too_large: AtomicBool::new(false),
@@ -880,6 +979,14 @@ mod tests {
         }
         fn fail_keybd_up_checked(self, vk: i32) -> Self {
             self.fail_keybd_up_checked.lock().unwrap().push(vk);
+            self
+        }
+        fn fail_keybd_down_checked(self, vk: i32) -> Self {
+            self.fail_keybd_down_checked.lock().unwrap().push(vk);
+            self
+        }
+        fn fail_send_key_checked(self, vk: i32, event: KeyboardEventType) -> Self {
+            self.fail_send_key_checked.lock().unwrap().push((vk, event));
             self
         }
         fn panic_on_v_down(self) -> Self {
@@ -1029,7 +1136,25 @@ mod tests {
                 panic!("backend fault on V down");
             }
         }
+        fn send_key_checked(&self, vk: i32, event: KeyboardEventType) -> bool {
+            {
+                let mut slot = self.fail_send_key_checked.lock().unwrap();
+                if let Some(pos) = slot.iter().position(|&v| v == (vk, event)) {
+                    slot.remove(pos);
+                    return false;
+                }
+            }
+            self.send_key(vk, event);
+            true
+        }
         fn send_keybd_event_checked(&self, vk: i32, event: KeyboardEventType) -> bool {
+            if event == KeyboardEventType::KeyDown {
+                let mut slot = self.fail_keybd_down_checked.lock().unwrap();
+                if let Some(pos) = slot.iter().position(|&v| v == vk) {
+                    slot.remove(pos);
+                    return false;
+                }
+            }
             if event == KeyboardEventType::KeyUp {
                 let mut slot = self.fail_keybd_up_checked.lock().unwrap();
                 if let Some(pos) = slot.iter().position(|&v| v == vk) {
@@ -1453,6 +1578,82 @@ mod tests {
             ]
         );
         assert_eq!(playback.held_injected_keys(), vec![162]);
+    }
+
+    #[test]
+    fn paste_modifier_press_failure_does_not_type_v_and_warns() {
+        // The modifier KeyDown reports not landed (e.g. the
+        // injection was blocked): pressing 'V' anyway would type a
+        // literal "v" into the target instead of pasting, and
+        // carrying on silently would leave the macro believing the
+        // text was pasted. The chord must abort before 'V', warn
+        // once, and leave the registry balanced.
+        let host = MockHost::new(false).fail_keybd_down_checked(162);
+        let mut playback = MockPlayback::running();
+        paste(&host, &mut playback);
+        assert!(host.entries().is_empty(), "entries {:?}", host.entries());
+        assert!(playback.held_injected_keys().is_empty());
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "paste-chord-failed");
+    }
+
+    #[test]
+    fn paste_v_press_failure_releases_modifier_and_warns() {
+        // 'V' KeyDown reports not landed: nothing was pasted, so
+        // the modifier must still be released and the failure
+        // surfaced once instead of the macro continuing as if the
+        // paste had happened.
+        let host = MockHost::new(false).fail_keybd_down_checked(86);
+        let mut playback = MockPlayback::running();
+        paste(&host, &mut playback);
+        assert_eq!(
+            host.entries(),
+            vec![
+                "keybd_event(162,KeyDown)".to_string(),
+                "keybd_event(162,KeyUp)".to_string(),
+            ]
+        );
+        assert!(playback.held_injected_keys().is_empty());
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "paste-chord-failed");
+    }
+
+    #[test]
+    fn paste_suspend_failure_aborts_chord_and_warns() {
+        // A macro-held Shift that cannot be released for the chord
+        // would turn Ctrl+V into Ctrl+Shift+V (paste-special or
+        // nothing): abort before the chord, warn once, and keep
+        // Shift registered as held (it never went up).
+        let host = MockHost::new(false).fail_send_key_checked(161, KeyboardEventType::KeyUp);
+        let mut playback = MockPlayback::running();
+        playback.note_injected_key(161, KeyboardEventType::KeyDown);
+        paste(&host, &mut playback);
+        assert!(host.entries().is_empty(), "entries {:?}", host.entries());
+        assert_eq!(playback.held_injected_keys(), vec![161]);
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "paste-chord-failed");
+    }
+
+    #[test]
+    fn paste_restore_suspended_failure_warns_and_unregisters() {
+        // Re-pressing the suspended Shift after the chord reports
+        // not landed: the macro's chord state is lost, so warn
+        // once and drop the registry entry instead of believing
+        // Shift is still held for the following commands.
+        let host = MockHost::new(false).fail_send_key_checked(161, KeyboardEventType::KeyDown);
+        let mut playback = MockPlayback::running();
+        playback.note_injected_key(161, KeyboardEventType::KeyDown);
+        paste(&host, &mut playback);
+        let mut expected = vec!["key(161,KeyUp)".to_string()];
+        expected.extend(ctrl_v_keys());
+        assert_eq!(host.entries(), expected);
+        assert!(playback.held_injected_keys().is_empty());
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "paste-chord-held-key-restore-failed");
     }
 
     #[test]
