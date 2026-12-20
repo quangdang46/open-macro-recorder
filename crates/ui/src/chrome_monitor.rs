@@ -10,9 +10,11 @@
 //!   resize with the specified `MinimumSize` floor; the caption bar itself is
 //!   handled Slint-side via `caption-drag-begin`.
 //! - **Registered dialog windows** (`DIALOG_CHROME_WINDOWS`): the top
-//!   32pt is the custom caption — rightmost 46pt closes (when
-//!   `has_close`), the rest arms `performWindowDragWithEvent`. Sizable
-//!   dialogs (`sizable`) additionally get the same edge/corner resize,
+//!   32pt is the custom caption — rightmost 46pt is the close button
+//!   (when `has_close`; fires on release inside the button, like the
+//!   native X and the Slint min/max buttons, so dragging off cancels),
+//!   the rest arms `performWindowDragWithEvent`. Sizable dialogs
+//!   (`sizable`) additionally get the same edge/corner resize,
 //!   floored at the size captured at registration.
 //!
 //! Events the monitor consumes are swallowed (return null); everything
@@ -77,6 +79,66 @@ fn edge_dir(dt: f64, db: f64, dl: f64, dr: f64) -> i32 {
     dir
 }
 
+/// Close-button hit test: inside the caption strip and within the
+/// rightmost `CLOSE_W`. Both distances need a lower bound — a release
+/// above the window (`dt < 0`) or past its right edge (`dr < 0`) is a
+/// drag-off cancel, not a close.
+fn close_hit(dt: f64, dr: f64, caption_h: f64) -> bool {
+    (0.0..=caption_h).contains(&dt) && (0.0..=CLOSE_W).contains(&dr)
+}
+
+/// Caption button cluster width — min|max|close at 46pt each,
+/// right-aligned.
+fn caption_btn_w(has_close: bool, has_min: bool, has_max: bool) -> f64 {
+    CLOSE_W * (has_close as u32 + has_min as u32 + has_max as u32) as f64
+}
+
+/// Frame (top-left points) for an in-progress edge/corner resize:
+/// `dir` bits pick the moving edges, the opposite edge stays anchored
+/// even when the minimum-size floor clamps the moving one.
+#[allow(clippy::too_many_arguments)]
+fn resized_frame(
+    dir: i32,
+    sfx: f64,
+    sfy: f64,
+    sfw: f64,
+    sfh: f64,
+    dx: f64,
+    dy: f64,
+    mw: f64,
+    mh: f64,
+) -> (f64, f64, f64, f64) {
+    let mut fx = sfx;
+    let mut fy = sfy;
+    let mut fw = sfw;
+    let mut fh = sfh;
+    if dir & 8 != 0 {
+        fw += dx;
+    }
+    if dir & 4 != 0 {
+        let right = sfx + sfw;
+        fw = right - (sfx + dx);
+        fx = right - fw;
+    }
+    if dir & 2 != 0 {
+        fh += dy;
+    }
+    if dir & 1 != 0 {
+        let bottom = sfy + sfh;
+        fh = bottom - (sfy + dy);
+        fy = bottom - fh;
+    }
+    fw = fw.max(mw.max(1.0));
+    fh = fh.max(mh.max(1.0));
+    if dir & 4 != 0 {
+        fx = sfx + sfw - fw;
+    }
+    if dir & 1 != 0 {
+        fy = sfy + sfh - fh;
+    }
+    (fx, fy, fw, fh)
+}
+
 /// `(win_ptr, dir, start frame, start size, start mouse, min size)` —
 /// the shared drag/resize state tuple.
 type DragState = (usize, i32, f64, f64, f64, f64, f64, f64, f64, f64);
@@ -87,6 +149,7 @@ type DragState = (usize, i32, f64, f64, f64, f64, f64, f64, f64, f64);
 fn chrome_monitor_event(
     cap: &Rc<RefCell<Option<usize>>>,
     dst: &Rc<RefCell<Option<DragState>>>,
+    close_arm: &Rc<RefCell<Option<(usize, f64)>>>,
     our_addr_ev: &Rc<RefCell<usize>>,
     main_window_ptr: Option<usize>,
     event: NonNull<NSEvent>,
@@ -99,6 +162,23 @@ fn chrome_monitor_event(
         && et != NSEventType::LeftMouseUp
     {
         return pass();
+    }
+    // A release ends every armed press, and a fresh press supersedes
+    // any state a missed release left behind — clear unconditionally,
+    // before the early returns below: a release over another window
+    // (or no window) must not leave a caption drag / resize / close
+    // latched for the next unrelated drag that crosses the window.
+    // The close arm is carried out so the release position can still
+    // decide fire-vs-cancel once distances are known.
+    let mut released_close = None;
+    if et == NSEventType::LeftMouseUp {
+        released_close = close_arm.borrow_mut().take();
+        cap.borrow_mut().take();
+        dst.borrow_mut().take();
+    } else if et == NSEventType::LeftMouseDown {
+        close_arm.borrow_mut().take();
+        cap.borrow_mut().take();
+        dst.borrow_mut().take();
     }
     let Some(mtm) = MainThreadMarker::new() else {
         return pass();
@@ -128,42 +208,27 @@ fn chrome_monitor_event(
     let db = fy + fh - my;
 
     if et == NSEventType::LeftMouseDragged {
+        // A press that started on a close button owns the drag until
+        // release (fire-or-cancel is decided on mouse-up) — swallow
+        // it so neither caption drag nor Slint sees a stray drag.
+        if close_arm.borrow().is_some() {
+            return std::ptr::null_mut();
+        }
         if cap.borrow().as_ref() == Some(&win_ptr) {
+            // Take before calling: `performWindowDragWithEvent` runs
+            // AppKit's tracking loop until release, so the matching
+            // mouse-up may never reach this monitor — leaving `cap`
+            // armed would hijack the next drag that merely crosses
+            // the caption. Taking first also stops a re-entrant
+            // monitor call from the tracking loop re-arming the drag.
+            cap.borrow_mut().take();
             win_obj.performWindowDragWithEvent(ev);
             return std::ptr::null_mut();
         }
         if let Some((dwin, dir, sfx, sfy, sfw, sfh, smx, smy, mw, mh)) = *dst.borrow() {
             if dwin == win_ptr {
-                let dx = mx - smx;
-                let dy = my - smy;
-                let mut fx = sfx;
-                let mut fy = sfy;
-                let mut fw = sfw;
-                let mut fh = sfh;
-                if dir & 8 != 0 {
-                    fw += dx;
-                }
-                if dir & 4 != 0 {
-                    let right = sfx + sfw;
-                    fw = right - (sfx + dx);
-                    fx = right - fw;
-                }
-                if dir & 2 != 0 {
-                    fh += dy;
-                }
-                if dir & 1 != 0 {
-                    let bottom = sfy + sfh;
-                    fh = bottom - (sfy + dy);
-                    fy = bottom - fh;
-                }
-                fw = fw.max(mw.max(1.0));
-                fh = fh.max(mh.max(1.0));
-                if dir & 4 != 0 {
-                    fx = sfx + sfw - fw;
-                }
-                if dir & 1 != 0 {
-                    fy = sfy + sfh - fh;
-                }
+                let (fx, fy, fw, fh) =
+                    resized_frame(dir, sfx, sfy, sfw, sfh, mx - smx, my - smy, mw, mh);
                 // Back to bottom-left-origin NSRect points.
                 let rect = NSRect::new(NSPoint::new(fx, screen_h - (fy + fh)), NSSize::new(fw, fh));
                 win_obj.setFrame_display(rect, false);
@@ -173,10 +238,18 @@ fn chrome_monitor_event(
         return pass();
     }
     if et == NSEventType::LeftMouseUp {
-        if cap.borrow().as_ref() == Some(&win_ptr) {
-            cap.borrow_mut().take();
+        // Close fires only when the release lands back inside the
+        // button on the same window; anywhere else cancels. The
+        // press was swallowed, so passing a cancelled release
+        // through cannot click the Slint button underneath.
+        if let Some((cwin, caption_h)) = released_close {
+            if cwin == win_ptr && close_hit(dt, dr, caption_h) {
+                // Same path as the native X: winit CloseRequested ->
+                // on_close_requested.
+                win_obj.performClose(None);
+                return std::ptr::null_mut();
+            }
         }
-        dst.borrow_mut().take();
         return pass();
     }
 
@@ -201,10 +274,6 @@ fn chrome_monitor_event(
             }
         }
     }
-    // A fresh press re-arms drag/resize — drop any stale state a
-    // missed LeftMouseUp (release outside the app) could leave.
-    dst.borrow_mut().take();
-    cap.borrow_mut().take();
     if win_ptr == *our_addr_ev.borrow() {
         // Main window: edge/corner resize only. The caption
         // bar (drag + buttons) is Slint-side; presses there
@@ -268,11 +337,12 @@ fn chrome_monitor_event(
 
     // Close button wins over everything (Windows gives the
     // caption buttons their own hit rect). `caption_h` is 23pt
-    // for tool-window forms, 32pt otherwise.
-    if chrome.has_close && dt <= chrome.caption_h && dr <= CLOSE_W {
-        // Same path as the native X: winit CloseRequested ->
-        // on_close_requested.
-        win_obj.performClose(None);
+    // for tool-window forms, 32pt otherwise. The press only arms:
+    // firing on mouse-down (as this once did) made an accidental
+    // press on the X un-cancellable, unlike the native X and the
+    // Slint min/max buttons beside it, which act on release.
+    if chrome.has_close && close_hit(dt, dr, chrome.caption_h) {
+        *close_arm.borrow_mut() = Some((win_ptr, chrome.caption_h));
         return std::ptr::null_mut();
     }
     // Caption button cluster width — min|max|close at 46pt each,
@@ -281,8 +351,7 @@ fn chrome_monitor_event(
     // MAIN_CAPTION_W band at ~210): without this a press on the
     // min/max buttons' top sliver arms a top-edge resize and the
     // click never reaches the Slint CaptionButtons.
-    let btn_w =
-        CLOSE_W * (chrome.has_close as u32 + chrome.has_min as u32 + chrome.has_max as u32) as f64;
+    let btn_w = caption_btn_w(chrome.has_close, chrome.has_min, chrome.has_max);
     if chrome.sizable && !win_obj.isZoomed() {
         // Presses inside the caption-button cluster are button
         // clicks, never resizes — skip edge_dir entirely there.
@@ -336,6 +405,8 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
     // points). Shared by the main window and sizable dialogs — the
     // resize itself is plain `NSWindow.setFrame` in both cases.
     let dst = Rc::new(RefCell::new(None::<DragState>));
+    // Close-button press awaiting its release: (win_ptr, caption_h).
+    let close_arm = Rc::new(RefCell::new(None::<(usize, f64)>));
     let block: RcBlock<dyn Fn(NonNull<NSEvent>) -> *mut NSEvent> =
         RcBlock::new(move |event: NonNull<NSEvent>| {
             // The block runs inside AppKit event dispatch — a panic
@@ -343,7 +414,7 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
             // process. Pass the event through on any panic.
             let fallback = event.as_ptr();
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                chrome_monitor_event(&cap, &dst, &our_addr_ev, main_window_ptr, event)
+                chrome_monitor_event(&cap, &dst, &close_arm, &our_addr_ev, main_window_ptr, event)
             }))
             .unwrap_or(fallback)
         });
@@ -358,4 +429,123 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
         );
     }
     std::mem::forget(block);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_dir_corners_edges_and_dead_band() {
+        // Corners win within the 16pt squares.
+        assert_eq!(edge_dir(0.0, 400.0, 0.0, 600.0), 1 | 4);
+        assert_eq!(edge_dir(16.0, 400.0, 600.0, 16.0), 1 | 8);
+        assert_eq!(edge_dir(400.0, 16.0, 16.0, 600.0), 2 | 4);
+        assert_eq!(edge_dir(400.0, 0.0, 600.0, 0.0), 2 | 8);
+        // Plain edges within 8pt, away from both corners.
+        assert_eq!(edge_dir(8.0, 400.0, 300.0, 300.0), 1);
+        assert_eq!(edge_dir(400.0, 8.0, 300.0, 300.0), 2);
+        assert_eq!(edge_dir(200.0, 200.0, 8.0, 600.0), 4);
+        assert_eq!(edge_dir(200.0, 200.0, 600.0, 8.0), 8);
+        // Interior and the documented dead band (EDGE < d <= CORNER
+        // from one edge, far from both corners) do not resize.
+        assert_eq!(edge_dir(200.0, 200.0, 300.0, 300.0), 0);
+        assert_eq!(edge_dir(12.0, 400.0, 300.0, 300.0), 0);
+        assert_eq!(edge_dir(200.0, 200.0, 12.0, 600.0), 0);
+        // Degenerate input never arms a resize.
+        assert_eq!(edge_dir(f64::NAN, f64::NAN, f64::NAN, f64::NAN), 0);
+        assert_eq!(edge_dir(f64::INFINITY, 400.0, 300.0, 300.0), 0);
+    }
+
+    #[test]
+    fn close_hit_requires_release_inside_the_button() {
+        // Inside, including both boundaries, for both caption heights.
+        assert!(close_hit(0.0, 0.0, 32.0));
+        assert!(close_hit(32.0, 46.0, 32.0));
+        assert!(close_hit(23.0, 20.0, 23.0));
+        // Below the caption, or left of the button: no close.
+        assert!(!close_hit(32.5, 20.0, 32.0));
+        assert!(!close_hit(23.5, 20.0, 23.0));
+        assert!(!close_hit(16.0, 46.5, 32.0));
+        // Drag-off cancels: above the window or past its right edge
+        // is outside the button even though the raw distances are
+        // under the caption/button sizes.
+        assert!(!close_hit(-1.0, 20.0, 32.0));
+        assert!(!close_hit(16.0, -1.0, 32.0));
+        assert!(!close_hit(f64::NAN, 20.0, 32.0));
+        assert!(!close_hit(16.0, f64::NAN, 32.0));
+    }
+
+    #[test]
+    fn caption_btn_w_counts_present_buttons() {
+        assert_eq!(caption_btn_w(true, true, true), 138.0);
+        assert_eq!(caption_btn_w(true, false, false), 46.0);
+        assert_eq!(caption_btn_w(true, false, true), 92.0);
+        assert_eq!(caption_btn_w(false, false, false), 0.0);
+    }
+
+    #[test]
+    fn resized_frame_moves_only_the_dragged_edges() {
+        // Right/bottom grow with the pointer; origin anchored.
+        assert_eq!(
+            resized_frame(8 | 2, 100.0, 50.0, 800.0, 600.0, 40.0, 30.0, 743.0, 544.0),
+            (100.0, 50.0, 840.0, 630.0)
+        );
+        // Left/top move the origin; opposite edge anchored.
+        assert_eq!(
+            resized_frame(4 | 1, 100.0, 50.0, 800.0, 600.0, -40.0, -30.0, 743.0, 544.0),
+            (60.0, 20.0, 840.0, 630.0)
+        );
+        // No movement is the identity, even below the floor's reach
+        // on the axis that is not being dragged.
+        assert_eq!(
+            resized_frame(8, 100.0, 50.0, 800.0, 600.0, 0.0, 99.0, 743.0, 544.0),
+            (100.0, 50.0, 800.0, 600.0)
+        );
+    }
+
+    #[test]
+    fn resized_frame_min_floor_keeps_opposite_edge_anchored() {
+        // Dragging the left edge far right clamps at the floor with
+        // the right edge (900) unmoved.
+        assert_eq!(
+            resized_frame(4, 100.0, 50.0, 800.0, 600.0, 500.0, 0.0, 743.0, 544.0),
+            (157.0, 50.0, 743.0, 600.0)
+        );
+        // Same for the top edge against the bottom (650).
+        assert_eq!(
+            resized_frame(1, 100.0, 50.0, 800.0, 600.0, 0.0, 500.0, 743.0, 544.0),
+            (100.0, 106.0, 800.0, 544.0)
+        );
+        // Right/bottom clamp at the floor without moving the origin.
+        assert_eq!(
+            resized_frame(
+                8 | 2,
+                100.0,
+                50.0,
+                800.0,
+                600.0,
+                -500.0,
+                -500.0,
+                743.0,
+                544.0
+            ),
+            (100.0, 50.0, 743.0, 544.0)
+        );
+        // A zero/negative floor still yields a positive size.
+        assert_eq!(
+            resized_frame(
+                8 | 2,
+                100.0,
+                50.0,
+                800.0,
+                600.0,
+                -5000.0,
+                -5000.0,
+                0.0,
+                -5.0
+            ),
+            (100.0, 50.0, 1.0, 1.0)
+        );
+    }
 }
