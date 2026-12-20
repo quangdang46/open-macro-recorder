@@ -2448,6 +2448,28 @@ evidence from the named platform before it is marked done.
   injected position, and real Wayland/Windows/macOS desktop
   behaviour remains DOC-20.
 
+- Three more audit slices merged 2026-12-20 (targeted tests green on
+  the merged head: engine macro_path+misc 53/0, app runner_prompt
+  10/0): macro-path literal-wins now applies after unquoting (a real
+  file whose name contains a backslash, or literally named like an
+  environment reference, is no longer redirected to a different
+  file when quoted/padded), translated dangling symlinks resolve to
+  the named entry, and URL detection no longer mistakes
+  drive-relative paths for schemes or expands variables inside
+  opaque-URL queries; MESSAGE BOX and the window commands
+  (close/switch/move) now honour a stop that lands before they
+  start, like the other side-effecting misc commands; and the
+  runner message-dialog height scan is capped at the lines that
+  can affect the capped height, so huge macro-controlled text can
+  neither overflow the height arithmetic nor stall the UI thread
+  scanning it. Residuals: opaque URLs with a slash before the
+  query are still treated as paths, Windows-case-variant spellings
+  still miss on Linux, empty HOME/TMPDIR aliases are unguarded, a
+  stop during an already-running window operation or modal still
+  waits for it to finish, long runner prompt labels can still clip
+  in the prompt dialog, and real Windows/macOS/desktop behaviour
+  remains DOC-20.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
