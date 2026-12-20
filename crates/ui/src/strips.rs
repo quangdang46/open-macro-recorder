@@ -1115,19 +1115,39 @@ pub fn iteration_count_text(iteration: usize, total_playbacks: i32) -> String {
 /// Tahoma, so measuring Tahoma skews strip/popup widths). Falls back
 /// to Arial metrics, then a per-class heuristic.
 fn est_text_width(text: &str) -> f32 {
-    font_text_width(text).unwrap_or_else(|| {
-        text.chars()
-            .map(|c| {
-                if c.is_ascii_uppercase() || c.is_ascii_digit() {
-                    8.0
-                } else if c == ' ' {
-                    4.0
-                } else {
-                    6.0
-                }
-            })
-            .sum()
-    })
+    font_text_width(text).unwrap_or_else(|| text.chars().map(char_width_heuristic).sum())
+}
+
+/// Per-char width estimate at the 11px menu font, for hosts without
+/// a measuring face and for chars that face has no glyph for (the
+/// renderer falls back to a system face for those, so pricing them
+/// at the measuring face's `.notdef` advance under-sizes the popup
+/// and the row elides). Wide scripts/emoji render a full em;
+/// combining marks add nothing.
+fn char_width_heuristic(c: char) -> f32 {
+    let cp = c as u32;
+    if (0x0300..=0x036f).contains(&cp) || (0x20d0..=0x20f0).contains(&cp) {
+        0.0 // combining mark — rides on the previous glyph
+    } else if (0x1100..=0x115f).contains(&cp) // Hangul Jamo
+        || (0x2e80..=0xa4cf).contains(&cp) // CJK radicals/ideographs, kana
+        || (0xac00..=0xd7a3).contains(&cp) // Hangul syllables
+        || (0xf900..=0xfaff).contains(&cp) // CJK compatibility ideographs
+        || (0xfe30..=0xfe6f).contains(&cp) // CJK compatibility forms
+        || (0xff00..=0xff60).contains(&cp) // fullwidth forms
+        || (0xffe0..=0xffe6).contains(&cp)
+        || (0x1f300..=0x1faff).contains(&cp) // emoji
+        || (0x20000..=0x3fffd).contains(&cp)
+    {
+        11.0
+    } else if c == ' ' {
+        4.0
+    } else if matches!(c, 'm' | 'w' | 'M' | 'W') {
+        10.0
+    } else if c.is_ascii_uppercase() || c.is_ascii_digit() {
+        8.0
+    } else {
+        6.0
+    }
 }
 
 fn ui_font() -> Option<&'static ab_glyph::FontVec> {
@@ -1172,7 +1192,16 @@ fn font_text_width(text: &str) -> Option<f32> {
     let scaled = font.as_scaled(font.pt_to_px_scale(8.25)?);
     let mut w = 0.0f32;
     for c in text.chars() {
-        w += scaled.h_advance(font.glyph_id(c));
+        let glyph = font.glyph_id(c);
+        // Glyph 0 is `.notdef`: the measuring face has no glyph for
+        // this char (CJK/emoji in a Latin face), but the renderer
+        // falls back to a system face that does — price the char
+        // by the heuristic instead of the narrow `.notdef` advance.
+        w += if glyph.0 == 0 && c != '\0' {
+            scaled.h_advance(glyph).max(char_width_heuristic(c))
+        } else {
+            scaled.h_advance(glyph)
+        };
     }
     Some(w)
 }
@@ -1180,8 +1209,12 @@ fn font_text_width(text: &str) -> Option<f32> {
 /// File > Recent popup width — `RecentFiles.LoadMenu` items are plain
 /// auto-sized `ToolStripMenuItem`s, so the `ToolStripDropDownMenu`
 /// auto-sizes to the longest path (or "Clear recent items"). Row chrome
-/// is 34px text offset + ~14px right pad + 2px border; 240px is the
-/// fallback for an empty list (the row is disabled then anyway).
+/// is the 43px text offset + 14px right pad the panel lays out
+/// (`MenuRecentPanel` in menu_strip.slint, whose rows elide overflow)
+/// plus 1px of rounding slack; 240px is the fallback for an empty
+/// list (the row is disabled then anyway). The panel clamps the
+/// result to the viewport, so a very long path elides there instead
+/// of pushing the popup off-screen.
 pub fn recent_popup_width(files: &[String]) -> f32 {
     let mut widest = est_text_width("Clear recent items");
     for f in files {
@@ -1190,7 +1223,7 @@ pub fn recent_popup_width(files: &[String]) -> f32 {
     if files.is_empty() {
         240.0
     } else {
-        widest + 50.0
+        widest + 58.0
     }
 }
 
@@ -3200,6 +3233,33 @@ mod tests {
         // IterationChanged.iteration is already count+1.
         assert_eq!(iteration_count_text(1, 1), "1");
         assert_eq!(iteration_count_text(2, 5), "2 of 5");
+    }
+
+    // ---- recent popup width ----
+
+    #[test]
+    fn recent_popup_width_covers_row_chrome_and_wide_chars() {
+        // MenuRecentPanel places the path text at x=43px with a 14px
+        // right pad and elides overflow, so the popup must be at
+        // least the widest path plus 57px of chrome or the longest
+        // recent path always loses its tail.
+        let path = "/home/user/macros/a-very-long-macro-file-name.mcr".to_string();
+        let width = recent_popup_width(std::slice::from_ref(&path));
+        assert!(
+            width >= est_text_width(&path) + 57.0,
+            "popup {width} clips longest path (text {})",
+            est_text_width(&path)
+        );
+        // Wide (CJK) glyphs render a full 11px em at the 11px menu
+        // font; the estimate must not price them as narrow Latin
+        // (or as the measuring face's .notdef advance), or a CJK
+        // filename's popup comes up far too narrow and elides.
+        let cjk = "マクロファイル名テスト";
+        assert!(
+            est_text_width(cjk) >= 11.0 * cjk.chars().count() as f32,
+            "CJK estimate {} too narrow",
+            est_text_width(cjk)
+        );
     }
 
     // ---- placement ----
