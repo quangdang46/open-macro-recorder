@@ -2223,12 +2223,15 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // the owner or transport is live — with a notice, so
                 // the gesture is never silently swallowed.
                 ui::file_drop::try_install_file_drop(win.window(), &drop_queue);
-                for paths in if blocking_dialog {
+                for drop in if blocking_dialog {
                     Vec::new()
                 } else {
                     ui::file_drop::drain_drops(&drop_queue)
                 } {
-                    handle_file_drop(paths, Vec::new(), &ctx);
+                    let extra = ui::file_drop::overflow_notice(drop.overflow)
+                        .into_iter()
+                        .collect();
+                    handle_file_drop(drop.paths, extra, &ctx);
                 }
 
                 // macOS Finder open-documents (double-clicked `.mcr`
