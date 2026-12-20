@@ -7,6 +7,35 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head 9e51179: engine clipboard/pasteboard/recent
+  84/0+2 ignored, app scheduler 119/0, ui lib check pass, `-j1`;
+  engine aarch64-apple-darwin and app x86_64-pc-windows-gnu
+  cross-checks pass): capped clipboard reads on Linux/X11 now go
+  through a direct bounded reader that peeks the property size
+  before draining, refuses oversize plain and INCR transfers from
+  the declared size, aborts INCR mid-stream past the cap and
+  drains in-cap payloads in chunks, keeping the previous format
+  order and empty-on-failure semantics, while macOS checks the
+  pasteboard data length before building a String so an oversize
+  paste no longer makes a second full copy; expired OneTime
+  scheduler heal now only tombstones once the OS registration is
+  confirmed gone (Windows `schtasks /query` probe, Linux cron
+  exit status, macOS plist absence, one shared confirm helper),
+  otherwise the entry and marker stay and the next startup
+  retries instead of a leftover registration running the macro
+  late beside a store that calls it done; and recording a Recent
+  file shares one 500ms canonicalisation deadline across
+  load/add/save (including the save-side lossy probe), so dead
+  entries first entering the skip registry can no longer stack a
+  second budget and block the UI for ~1s, with phases past the
+  deadline keying lexically and probing nothing. Residuals:
+  macOS still materialises one pasteboard data object before its
+  length is known (no size-query API), a leftover OneTime
+  registration can still fire late until a retry removes it, a
+  Recent save past its deadline can miss an alias-duplicate
+  preserve trigger, and real Windows/macOS/desktop behaviour
+  remains DOC-20.
+- Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head 8963415: engine block_/warning_gate/
   step_limit/recent 42/0+1 ignored, app scheduler 118/0, `-j1`;
   slice cross-checks for x86_64-pc-windows-gnu and
