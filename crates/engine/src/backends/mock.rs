@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::host::{
-    InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24, WarningClaim,
-    WarningGate,
+    ClipboardFormatsSnapshot, InputWatch, PlatformHost, PlaybackHost, ScreenCapture,
+    ScreenCaptureRgb24, WarningClaim, WarningGate,
 };
 use crate::primitives::{
     canonical_hotkey_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect,
@@ -579,6 +579,21 @@ impl PlatformHost for MockHost {
                 text: self.clipboard_text.lock().unwrap().clone(),
             }) as Box<dyn Any + Send>
         })
+    }
+    fn clipboard_snapshot_formats_capped(&self, max_bytes: usize) -> ClipboardFormatsSnapshot {
+        self.record(
+            "clipboard_snapshot_formats_capped",
+            format!("({max_bytes})"),
+        );
+        if !self.clipboard_formats_supported {
+            return ClipboardFormatsSnapshot::Unsupported;
+        }
+        // The mock's only format payload is its text channel.
+        let text = self.clipboard_text.lock().unwrap().clone();
+        if text.as_deref().is_some_and(|t| t.len() > max_bytes) {
+            return ClipboardFormatsSnapshot::TooLarge;
+        }
+        ClipboardFormatsSnapshot::Snapshot(Box::new(MockClipboardSnapshot { text }))
     }
 
     fn clipboard_restore_formats(&self, snapshot: Box<dyn Any + Send>) {

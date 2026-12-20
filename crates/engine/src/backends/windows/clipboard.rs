@@ -22,7 +22,7 @@ use crate::backends::windows_pure::{
     clipboard_locale_payload, utf16_lossy_utf8_len_capped, CF_LOCALE, CF_OEMTEXT, CF_TEXT,
     CF_UNICODETEXT, CLIPBOARD_TEXT_FORMATS,
 };
-use crate::host::ClipboardTextRead;
+use crate::host::{ClipboardFormatsSnapshot, ClipboardTextRead};
 
 /// `GMEM_MOVEABLE | GMEM_DDESHARE` — 0x2002, the flags the specified
 /// `GlobalAlloc(8194)` used for clipboard payloads (not ZEROINIT).
@@ -326,10 +326,44 @@ pub type ClipboardSnapshot = Vec<(u32, Vec<u8>)>;
 /// GDI-handle formats, and copy each HGLOBAL payload. Returns an empty vec
 /// when the clipboard can't be opened (C# returned an empty list, not null).
 pub fn clipboard_snapshot_formats() -> ClipboardSnapshot {
-    let mut list = ClipboardSnapshot::new();
-    if !open_clipboard() {
-        return list;
+    match clipboard_snapshot_formats_capped(usize::MAX) {
+        ClipboardFormatsSnapshot::Snapshot(snapshot) => snapshot
+            .downcast::<ClipboardSnapshot>()
+            .map(|list| *list)
+            .unwrap_or_default(),
+        // Open failure keeps the historical empty list here; the
+        // capped entry point below is what the snapshot dance
+        // uses, and it reports the failure instead of letting an
+        // empty snapshot masquerade as an empty clipboard whose
+        // "restore" would clear the real contents.
+        ClipboardFormatsSnapshot::Unsupported | ClipboardFormatsSnapshot::TooLarge => {
+            ClipboardSnapshot::new()
+        }
     }
+}
+
+/// [`clipboard_snapshot_formats`] bounded to `max_bytes` of
+/// total payload. Each format's HGLOBAL size is checked against
+/// the remaining budget before its bytes are copied, so a
+/// clipboard holding several hundred MB (a large image, the
+/// same text duplicated across formats) is refused from the
+/// sizes alone instead of being duplicated into this process
+/// and re-published by the restore. A single format past the
+/// budget — including past `int.MaxValue`, which the uncapped
+/// snapshot silently skipped before its restore then cleared
+/// that format away — makes the whole snapshot
+/// [`ClipboardFormatsSnapshot::TooLarge`]; the partial copy is
+/// dropped. A clipboard that cannot be opened is
+/// [`ClipboardFormatsSnapshot::Unsupported`], so the caller
+/// falls back to the text channel rather than restoring an
+/// empty format list over the real contents.
+pub fn clipboard_snapshot_formats_capped(max_bytes: usize) -> ClipboardFormatsSnapshot {
+    if !open_clipboard() {
+        return ClipboardFormatsSnapshot::Unsupported;
+    }
+    let mut list = ClipboardSnapshot::new();
+    let mut used = 0usize;
+    let mut too_large = false;
     // SAFETY: clipboard is open for the duration of the enumeration.
     unsafe {
         let mut format = 0u32;
@@ -351,16 +385,28 @@ pub fn clipboard_snapshot_formats() -> ClipboardSnapshot {
                 continue;
             }
             let size = GlobalSize(hglobal);
-            // `ClipboardSnapshotAll` skips `size > int.MaxValue`.
-            if size <= i32::MAX as usize {
-                let bytes = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
-                list.push((format, bytes));
+            match crate::backends::windows_pure::clipboard_snapshot_budget_add(
+                used, size, max_bytes,
+            ) {
+                Some(total) => {
+                    used = total;
+                    let bytes = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
+                    list.push((format, bytes));
+                }
+                None => too_large = true,
             }
             let _ = GlobalUnlock(hglobal);
+            if too_large {
+                break;
+            }
         }
     }
     close_clipboard();
-    list
+    if too_large {
+        ClipboardFormatsSnapshot::TooLarge
+    } else {
+        ClipboardFormatsSnapshot::Snapshot(Box::new(list))
+    }
 }
 
 /// `ClipboardRestoreAll` — EmptyClipboard then re-set every snapshotted

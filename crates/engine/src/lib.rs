@@ -39,6 +39,7 @@ pub use backends::{
 pub use clipboard::{
     clipboard_matches, clipboard_text, empty_clipboard, increment_clipboard, paste, restore,
     set_clipboard_value, snapshot_all, type_text_via_clipboard, ClipboardSnapshot,
+    MAX_CLIPBOARD_SNAPSHOT_BYTES,
 };
 pub use collection::{
     FileMacroParser, MacroCommandsCollection, MacroFileParser, DUP_LABEL_WARNING,
@@ -50,7 +51,8 @@ pub use command::{
     MacroCommand, RepeatState, SharedCommand, StructureIndex,
 };
 pub use host::{
-    ClipboardTextRead, InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24,
+    ClipboardFormatsSnapshot, ClipboardTextRead, InputWatch, PlatformHost, PlaybackHost,
+    ScreenCapture, ScreenCaptureRgb24,
 };
 pub use license::{
     serial_expiration_date, trial_days_left, verify_credentials, VerifyResult, PUBLIC_KEY_XML,

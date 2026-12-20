@@ -544,6 +544,15 @@ impl PlatformHost for WindowsHost {
     fn clipboard_snapshot_formats(&self) -> Option<Box<dyn std::any::Any + Send>> {
         Some(Box::new(clipboard::clipboard_snapshot_formats()))
     }
+    /// Bounded by total HGLOBAL payload, checked from each
+    /// format's size before copying it — the TYPE TEXT dance
+    /// never duplicates an oversize clipboard.
+    fn clipboard_snapshot_formats_capped(
+        &self,
+        max_bytes: usize,
+    ) -> crate::host::ClipboardFormatsSnapshot {
+        clipboard::clipboard_snapshot_formats_capped(max_bytes)
+    }
     fn clipboard_restore_formats(&self, snapshot: Box<dyn std::any::Any + Send>) {
         let _ = self.clipboard_try_restore_formats(snapshot);
     }
