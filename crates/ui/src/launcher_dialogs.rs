@@ -1082,10 +1082,17 @@ const AUTOSTART_DESKTOP_FILE: &str = "openmacrorecorder-hotkey-launcher.desktop"
 /// quoted per the desktop-entry spec (same rule as the APP-1 `.mcr`
 /// association entry in `crates/app/src/file_assoc.rs`, verified
 /// against GLib): `%` doubles to `%%`; reserved characters force
-/// double quotes, inside which `"`/`$`/backtick/backslash are
-/// written `\\"`/`\\$`/`\\``/`\\` in the file (keyfile layer
-/// unescapes `\\`, leaving the Exec-layer escape; a bare `\"` is an
-/// invalid keyfile escape), newline/tab use `\n`/`\t`.
+/// double quotes, inside which `"`/`$`/backtick are written
+/// `\\"`/`\\$`/`\\`` in the file (keyfile layer unescapes `\\`,
+/// leaving the Exec-layer escape; a bare `\"` is an invalid
+/// keyfile escape). A literal backslash needs FOUR backslashes
+/// in the file (the string escape rule applies before the Exec
+/// quoting rule): writing two collapsed `\\` in a directory
+/// name to `\` and left `\"` unparseable. Newline/tab/CR use
+/// the keyfile `\n`/`\t`/`\r` escapes. Callers refuse a
+/// non-UTF-8 exe path before writing (see
+/// `apply_auto_start_linux_in`); `display()` here would
+/// otherwise register a lossy replacement-character path.
 #[cfg(target_os = "linux")]
 fn autostart_exec_value(exe: &Path) -> String {
     let s = exe.display().to_string().replace('%', "%%");
@@ -1102,7 +1109,7 @@ fn autostart_exec_value(exe: &Path) -> String {
             '"' => out.push_str("\\\\\""),
             '$' => out.push_str("\\\\$"),
             '`' => out.push_str("\\\\`"),
-            '\\' => out.push_str("\\\\"),
+            '\\' => out.push_str("\\\\\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -1132,17 +1139,24 @@ const AUTOSTART_ICON_REL_PATH: &str = "icons/hicolor/128x128/apps/open-macro-rec
 /// `$XDG_DATA_HOME` is user-controlled) otherwise breaks out of
 /// the `Icon=` line and injects arbitrary keys — e.g. a spliced
 /// `Hidden=true` silently disabling the autostart just written.
-/// GLib unescapes `\\`/`\n`/`\t`/`\r` back to the real path.
+/// GLib unescapes `\\`/`\n`/`\t`/`\r` back to the real path, and
+/// `\s` keeps leading/trailing spaces from value trimming.
 #[cfg(target_os = "linux")]
-fn desktop_string_value(path: &Path) -> String {
-    let mut out = String::new();
-    for c in path.display().to_string().chars() {
+fn desktop_string_value(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::with_capacity(value.len());
+    for (i, c) in chars.iter().enumerate() {
         match c {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
-            _ => out.push(c),
+            ' ' if chars[..i].iter().all(|p| *p == ' ')
+                || chars[i + 1..].iter().all(|p| *p == ' ') =>
+            {
+                out.push_str("\\s")
+            }
+            _ => out.push(*c),
         }
     }
     out
@@ -1150,7 +1164,8 @@ fn desktop_string_value(path: &Path) -> String {
 
 /// Full text of the XDG autostart `.desktop` entry. `Icon` is
 /// omitted when no installed icon is available (generic fallback,
-/// never a dangling path).
+/// never a dangling path), and likewise for a non-UTF-8 icon
+/// path — the entry is UTF-8 and a lossy path points nowhere.
 #[cfg(target_os = "linux")]
 fn autostart_desktop_entry_text(exe: &Path, icon: Option<&Path>) -> String {
     let mut text = format!(
@@ -1161,7 +1176,7 @@ fn autostart_desktop_entry_text(exe: &Path, icon: Option<&Path>) -> String {
          Exec={}\n",
         autostart_exec_value(exe)
     );
-    if let Some(icon) = icon {
+    if let Some(icon) = icon.and_then(|p| p.to_str()) {
         text.push_str(&format!("Icon={}\n", desktop_string_value(icon)));
     }
     text.push_str("Terminal=false\nX-GNOME-Autostart-enabled=true\n");
@@ -1190,6 +1205,17 @@ fn apply_auto_start_linux_in(
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
         };
+    }
+    // The desktop entry is UTF-8, so a non-UTF-8 exe path cannot
+    // be represented in `Exec`. Fail before writing anything
+    // (the caller logs it) instead of registering a lossy
+    // replacement-character path that silently launches nothing
+    // at login. Disabling above stays possible either way.
+    if exe.to_str().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("executable path is not valid UTF-8: {}", exe.display()),
+        ));
     }
     let icon = icon_path.as_deref().filter(|icon| {
         icon.parent()
@@ -1468,57 +1494,74 @@ fn autostart_entry_exec_value(text: &str) -> Option<String> {
     exec
 }
 
-/// Executable an XDG `Exec` value launches: the first token, with
-/// the keyfile layer (`\\`, `\n`, …) and then the Exec quoting
-/// layer (`\"`, `\$`, …) undone, and `%%` collapsed back to `%`.
-/// Only the first token matters — field codes/args after it are
-/// not part of the target.
+/// Executable an XDG `Exec` value launches: the first token,
+/// undoing both escape layers in order — first the keyfile
+/// string escapes (`\\`, `\n`, `\t`, `\r`, `\s`; any other
+/// escape is invalid in the file and makes the desktop reject
+/// the entry, so it yields `None` rather than a guessed
+/// target), then the Exec quoting rule: whitespace separates
+/// arguments, double quotes group (quoted and unquoted parts
+/// of one argument join), and inside quotes a backslash
+/// escapes only `"`, backtick, `$` and `\` — before any other
+/// character both stay literal, which is why a literal
+/// backslash in a quoted argument is four backslashes in the
+/// file. Outside quotes a backslash stays literal too.
+/// `%%` collapses back to `%`. Only the first token matters —
+/// field codes/args after it are not part of the target.
 #[cfg(any(target_os = "linux", test))]
 fn autostart_exec_target(value: &str) -> Option<PathBuf> {
-    // Keyfile unescape.
-    let mut unescaped = String::new();
+    // Keyfile unescape (strict, like the desktop's parser).
+    let mut unescaped = String::with_capacity(value.len());
     let mut chars = value.chars();
     while let Some(c) = chars.next() {
         if c != '\\' {
             unescaped.push(c);
             continue;
         }
-        match chars.next() {
-            Some('\\') => unescaped.push('\\'),
-            Some('n') => unescaped.push('\n'),
-            Some('t') => unescaped.push('\t'),
-            Some('r') => unescaped.push('\r'),
-            Some('s') => unescaped.push(' '),
-            // Not a keyfile escape: keep both characters for the
-            // Exec layer (`\"` written by hand, say).
-            Some(other) => {
-                unescaped.push('\\');
-                unescaped.push(other);
-            }
-            None => unescaped.push('\\'),
+        match chars.next()? {
+            '\\' => unescaped.push('\\'),
+            'n' => unescaped.push('\n'),
+            't' => unescaped.push('\t'),
+            'r' => unescaped.push('\r'),
+            's' => unescaped.push(' '),
+            _ => return None,
         }
     }
-    let value = unescaped.trim();
+    // First Exec token.
     let mut target = String::new();
-    if let Some(rest) = value.strip_prefix('"') {
-        let mut chars = rest.chars();
-        loop {
-            match chars.next() {
-                None => return None, // unterminated quote: don't guess
-                Some('"') => break,
-                Some('\\') => match chars.next() {
-                    Some(other) => target.push(other),
+    let mut in_quotes = false;
+    let mut started = false;
+    let mut chars = unescaped.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                started = true;
+            }
+            '\\' if in_quotes => {
+                started = true;
+                match chars.next() {
+                    Some(next @ ('"' | '`' | '$' | '\\')) => target.push(next),
+                    Some(next) => {
+                        target.push('\\');
+                        target.push(next);
+                    }
                     None => return None,
-                },
-                Some(c) => target.push(c),
+                }
+            }
+            ' ' | '\t' | '\n' | '\r' if !in_quotes => {
+                if started {
+                    break;
+                }
+            }
+            c => {
+                started = true;
+                target.push(c);
             }
         }
-    } else {
-        target = value
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_string();
+    }
+    if in_quotes {
+        return None; // unterminated quote: don't guess
     }
     let target = target.replace("%%", "%");
     (!target.is_empty()).then(|| PathBuf::from(target))
@@ -2642,6 +2685,69 @@ mod tests {
         );
     }
 
+    /// A literal backslash in the exe path needs FOUR backslashes
+    /// in the file: the keyfile layer halves them to the `\\` the
+    /// Exec quoting layer then reads as one backslash. Writing two
+    /// collapsed `\\` in a directory name to `\`, and left `\"`
+    /// (backslash before a quote) an invalid keyfile escape that
+    /// makes the desktop reject the whole entry. Every exotic
+    /// path the writer emits must read back as itself through
+    /// the entry reader, and a non-UTF-8 exe path must be refused
+    /// before anything is written rather than registered lossy.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_autostart_exec_backslash_roundtrip_and_non_utf8() {
+        assert_eq!(
+            autostart_exec_value(Path::new(r"/opt/a\b/launcher")),
+            r#""/opt/a\\\\b/launcher""#
+        );
+        assert_eq!(
+            autostart_exec_value(Path::new(r"/opt/a\\b/launcher")),
+            r#""/opt/a\\\\\\\\b/launcher""#
+        );
+        assert_eq!(
+            autostart_exec_value(Path::new(r"/opt/a\")),
+            r#""/opt/a\\\\""#
+        );
+        for exe in [
+            r"/opt/a\b/launcher",
+            r"/opt/a\\b/launcher",
+            "/opt/a\"b$c`d/launcher",
+            "/opt/100% sure/launcher",
+            "/opt/a\nb\tc\rd/launcher",
+            "/opt/My Apps/launcher",
+        ] {
+            let text = autostart_desktop_entry_text(Path::new(exe), None);
+            let target =
+                autostart_entry_exec_value(&text).and_then(|value| autostart_exec_target(&value));
+            assert_eq!(target.as_deref(), Some(Path::new(exe)), "{exe:?}");
+        }
+
+        // Non-UTF-8 exe: refuse before writing entry or icon; a
+        // lossy U+FFFD path would silently launch nothing.
+        use std::os::unix::ffi::OsStrExt;
+        let dir = temp_dir("autostart-nonutf8");
+        let data_dir = dir.join("data");
+        let exe = Path::new(std::ffi::OsStr::from_bytes(b"/opt/bad-\xff/launcher"));
+        assert!(apply_auto_start_linux_in(&dir, Some(&data_dir), exe, true).is_err());
+        assert!(!dir.join(AUTOSTART_DESKTOP_FILE).exists());
+        assert!(!data_dir.join(AUTOSTART_ICON_REL_PATH).exists());
+        // Disabling still works whatever the exe path looks like.
+        apply_auto_start_linux_in(&dir, Some(&data_dir), exe, false).unwrap();
+
+        // A non-UTF-8 icon path is omitted, never written lossy;
+        // leading/trailing spaces survive via the `\s` escape.
+        let icon = Path::new(std::ffi::OsStr::from_bytes(b"/home/\xff/icon.png"));
+        let text = autostart_desktop_entry_text(Path::new("/usr/bin/launcher"), Some(icon));
+        assert!(!text.contains("Icon="), "{text}");
+        let text = autostart_desktop_entry_text(
+            Path::new("/usr/bin/launcher"),
+            Some(Path::new(" /home/u/icon.png ")),
+        );
+        assert!(text.contains("Icon=\\s/home/u/icon.png\\s\n"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Turning the entry off in Task Manager's Startup tab leaves
     /// the Run value and writes a StartupApproved record whose
     /// first byte is odd (0x03 + disable time); even (0x02) is
@@ -2886,6 +2992,34 @@ mod tests {
         );
         assert_eq!(autostart_exec_target(r#""/unterminated"#), None);
         assert_eq!(autostart_exec_target(""), None);
+        // Spec-correct backslash: four in the file read back as
+        // one; two in the file (keyfile layer only, as older or
+        // simpler writers emit) still name the same path — inside
+        // quotes a backslash before an ordinary character stays
+        // literal, it does not eat the character.
+        assert_eq!(
+            autostart_exec_target(r#""/opt/a\\\\b/launcher""#),
+            Some(PathBuf::from(r"/opt/a\b/launcher"))
+        );
+        assert_eq!(
+            autostart_exec_target(r#""/opt/a\\b/launcher""#),
+            Some(PathBuf::from(r"/opt/a\b/launcher"))
+        );
+        assert_eq!(
+            autostart_exec_target(r"/opt/a\\b/launcher"),
+            Some(PathBuf::from(r"/opt/a\b/launcher"))
+        );
+        // An invalid keyfile escape (`\"`, `\$`) makes the
+        // desktop reject the entry: don't guess a target from it.
+        assert_eq!(autostart_exec_target(r#""/opt/a\"b/launcher""#), None);
+        assert_eq!(autostart_exec_target(r"/opt/a\$b/launcher"), None);
+        assert_eq!(autostart_exec_target(r"/opt/launcher\"), None);
+        // Quoted and unquoted parts of one argument join, like
+        // the desktop's own Exec parser.
+        assert_eq!(
+            autostart_exec_target(r#""/opt/My Apps/launcher"extra"#),
+            Some(PathBuf::from("/opt/My Apps/launcherextra"))
+        );
         let entry = "[Desktop Entry]\nExec=/old/launcher\nExec=/new/launcher\n\
                      [Desktop Action x]\nExec=/action/launcher\n";
         assert_eq!(
