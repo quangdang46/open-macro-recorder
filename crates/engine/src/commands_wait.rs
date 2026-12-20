@@ -624,7 +624,11 @@ fn wait_loop(
         if playback.is_stopped() {
             return;
         }
-        if timeout != 0 && host.tick_count() - start >= timeout {
+        // A negative timeout exits at once, before the freeze and
+        // before any poll (the specified `elapsed < timeout` test
+        // fails on entry); it is the only expiry that outranks the
+        // pause freeze below.
+        if timeout < 0 {
             return;
         }
         if playback.is_paused() {
@@ -638,12 +642,27 @@ fn wait_loop(
             // a live worker just clears the flag, so the wait picks
             // up where it froze. Stop still breaks the freeze via
             // the check above / `pause_execution`'s stop slices.
+            // The freeze outranks expiry: the final sleep chunk ends
+            // exactly at the deadline, so a pause landing inside it
+            // is only noticed here, already past the deadline —
+            // expiring first would end the wait behind the "Paused"
+            // status instead of freezing it.
             let pause_start = host.tick_count();
             pause_execution(50, 0, Some(playback));
             start = start.saturating_add(host.tick_count() - pause_start);
             continue;
         }
+        // Poll before expiry, so the deadline itself gets a final
+        // check: with the slice capped at the remaining timeout, a
+        // timeout under the 500 ms poll interval otherwise polled
+        // only at entry and slept the rest, never observing a
+        // condition that turned true during the sleep (including
+        // one that turned true during a pause ending past the
+        // deadline, above).
         if check(host) == target {
+            return;
+        }
+        if timeout != 0 && host.tick_count() - start >= timeout {
             return;
         }
         // Cap the poll slice at the remaining timeout so a short
@@ -945,6 +964,10 @@ mod tests {
         clipboard: Mutex<Option<String>>,
         window_exists_result: bool,
         window_exists_calls: AtomicUsize,
+        /// Report the window as existing once the poll count passes
+        /// this — models a window appearing between two polls.
+        /// `usize::MAX` (the default) never flips.
+        window_exists_after_calls: AtomicUsize,
         last_window_regex: AtomicBool,
         process_exists_result: bool,
         last_process_name: Mutex<String>,
@@ -982,6 +1005,7 @@ mod tests {
                 clipboard: Mutex::new(None),
                 window_exists_result: false,
                 window_exists_calls: AtomicUsize::new(0),
+                window_exists_after_calls: AtomicUsize::new(usize::MAX),
                 last_window_regex: AtomicBool::new(false),
                 process_exists_result: false,
                 last_process_name: Mutex::new(String::new()),
@@ -1052,10 +1076,11 @@ mod tests {
         }
 
         fn window_exists(&self, _title: &str, treat_as_regex: bool) -> bool {
-            self.window_exists_calls.fetch_add(1, Ordering::SeqCst);
+            let calls = self.window_exists_calls.fetch_add(1, Ordering::SeqCst) + 1;
             self.last_window_regex
                 .store(treat_as_regex, Ordering::SeqCst);
             self.window_exists_result
+                || calls > self.window_exists_after_calls.load(Ordering::SeqCst)
         }
 
         fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
@@ -2428,6 +2453,65 @@ mod tests {
         let elapsed = start.elapsed();
         flipper.join().unwrap();
         assert!(elapsed < Duration::from_millis(1000), "elapsed {elapsed:?}");
+    }
+
+    #[test]
+    fn wait_pause_in_final_chunk_does_not_expire_while_paused() {
+        // The poll slice is capped at the remaining timeout, so the
+        // final <=50 ms chunk ends exactly at the deadline. A pause
+        // landing inside that chunk was only noticed after it — by
+        // which time the loop-top timeout check (which ran BEFORE
+        // the pause freeze) expired the wait behind the "Paused"
+        // status, and resume proceeded immediately instead of with
+        // the remaining time. The freeze must win over expiry: the
+        // wait ends only after resume, with one last poll.
+        let mut f = Fixture::new();
+        f.host.window_exists_result = false; // never appears
+        let paused = Arc::clone(&f.playback.paused);
+        let flipper = std::thread::spawn(move || {
+            // Polls at ~0 and ~500 ms; the 600 ms deadline's final
+            // chunk runs ~550-600 ms. Pause inside it, resume well
+            // after the deadline.
+            std::thread::sleep(Duration::from_millis(560));
+            paused.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(700));
+            paused.store(false, Ordering::SeqCst);
+        });
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "Ghost".to_string();
+        cmd.pause_in_milliseconds = 600;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        flipper.join().unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(1100),
+            "wait expired while paused: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_millis(2500), "elapsed {elapsed:?}");
+        // Entry poll, ~500 ms poll, and the post-resume final poll.
+        assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn wait_polls_once_more_at_the_deadline_before_timing_out() {
+        // A timeout shorter than the 500 ms poll interval used to
+        // poll exactly once (at entry) and then sleep the whole
+        // timeout: a window appearing during that sleep was never
+        // observed, and the wait always burned the full timeout.
+        // Expiry must be preceded by a final poll at the deadline.
+        let mut f = Fixture::new();
+        // Absent at the entry poll, present from the next poll on.
+        f.host.window_exists_after_calls.store(1, Ordering::SeqCst);
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "Late".to_string();
+        cmd.pause_in_milliseconds = 300;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 2);
+        assert!(elapsed >= Duration::from_millis(250), "elapsed {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(900), "elapsed {elapsed:?}");
     }
 
     #[test]
