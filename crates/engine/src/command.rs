@@ -982,9 +982,82 @@ pub fn fold_case_simple(s: &str) -> String {
 pub fn like(text: &str, pattern: &str) -> bool {
     let text: Vec<u16> = fold_case_simple(text).encode_utf16().collect();
     let pattern: Vec<u16> = fold_case_simple(pattern).encode_utf16().collect();
-    // Unanchored IsMatch == the pattern matches some substring of text,
-    // i.e. some prefix of text[i..] for some start i.
-    (0..=text.len()).any(|start| glob_matches_prefix(&pattern, &text[start..]))
+    // Unanchored IsMatch == the pattern matches some substring of
+    // text, i.e. some prefix of text[i..] for some start i. That
+    // is simulated as one NFA pass over the text instead of
+    // retrying a glob scan at every start position: the retry
+    // form rescans the whole tail per start, so a long title
+    // checked against a tiny no-match star pattern (`*b` over
+    // 50k units) took seconds of quadratic rescanning in what
+    // is a polling predicate (WAIT FOR WINDOW / IF WINDOW ...).
+    // States are pattern positions 0..=len; state 0 is
+    // re-injected at every text position (a fresh start), `*`
+    // has an epsilon edge to the next state plus a self-loop on
+    // non-newline units, `?` consumes one non-newline unit, and
+    // every other unit (a literal newline included) matches
+    // only itself — `*` is tested before literal equality, so a
+    // literal `*` in the text can't consume the pattern's
+    // wildcard (the specified `*` always becomes `.*`). Reaching
+    // the final state at any point is a match: trailing text is
+    // allowed. Work per text unit is bounded by the number of
+    // live states, never by the remaining text length.
+    const STAR: u16 = '*' as u16;
+    const QUESTION: u16 = '?' as u16;
+    const NEWLINE: u16 = '\n' as u16;
+    // Activate `state` and everything reachable from it through
+    // `*` epsilon edges, recording each newly live state once.
+    fn activate(pattern: &[u16], live: &mut [bool], states: &mut Vec<usize>, mut state: usize) {
+        while !live[state] {
+            live[state] = true;
+            states.push(state);
+            if state < pattern.len() && pattern[state] == STAR {
+                state += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    let mut live = vec![false; pattern.len() + 1];
+    let mut states: Vec<usize> = Vec::new();
+    let mut next_live = vec![false; pattern.len() + 1];
+    let mut next_states: Vec<usize> = Vec::new();
+    activate(&pattern, &mut live, &mut states, 0);
+    if live[pattern.len()] {
+        return true;
+    }
+    for &unit in &text {
+        // A match may also start at the next position.
+        activate(&pattern, &mut next_live, &mut next_states, 0);
+        for &state in &states {
+            if state == pattern.len() {
+                continue;
+            }
+            match pattern[state] {
+                STAR if unit != NEWLINE => {
+                    activate(&pattern, &mut next_live, &mut next_states, state);
+                }
+                QUESTION if unit != NEWLINE => {
+                    activate(&pattern, &mut next_live, &mut next_states, state + 1);
+                }
+                want if want == unit => {
+                    activate(&pattern, &mut next_live, &mut next_states, state + 1);
+                }
+                _ => {}
+            }
+        }
+        if next_live[pattern.len()] {
+            return true;
+        }
+        // Recycle the old live set as the next step's empty set:
+        // clear exactly the states that were live in it.
+        for &state in &states {
+            live[state] = false;
+        }
+        states.clear();
+        std::mem::swap(&mut live, &mut next_live);
+        std::mem::swap(&mut states, &mut next_states);
+    }
+    false
 }
 
 /// Compiled regex arm of `WinApi.WindowExists` (IF WINDOW EXISTS /
@@ -1116,45 +1189,6 @@ pub fn window_exists_in_titles_warned<'a>(
     titles
         .into_iter()
         .any(|item| window_exists_item_match_warned(item, title, regex.as_ref(), warn))
-}
-
-/// Whether `pattern` matches a prefix of `text` (pattern fully consumed;
-/// trailing text allowed). Iterative wildcard match with star backtracking
-/// over UTF-16 units: `*` (`.*`) and `?` (`.{1}`) are `.`-based, so neither
-/// crosses `\n` — `*` stops at a newline and `?` refuses it. `*` is tested
-/// BEFORE literal equality so a literal `*` in the text can't consume the
-/// pattern's wildcard (the specified `*` always becomes `.*`).
-fn glob_matches_prefix(pattern: &[u16], text: &[u16]) -> bool {
-    const STAR: u16 = '*' as u16;
-    const QUESTION: u16 = '?' as u16;
-    const NEWLINE: u16 = '\n' as u16;
-    let (mut p, mut t) = (0usize, 0usize);
-    let mut star_p = usize::MAX;
-    let mut star_t = 0usize;
-    while t < text.len() {
-        if p == pattern.len() {
-            return true;
-        }
-        if pattern[p] == STAR {
-            star_p = p;
-            star_t = t;
-            p += 1;
-        } else if (pattern[p] == QUESTION && text[t] != NEWLINE) || pattern[p] == text[t] {
-            p += 1;
-            t += 1;
-        } else if star_p != usize::MAX && text[star_t] != NEWLINE {
-            // `*` extends by one more unit — only non-newline units.
-            p = star_p + 1;
-            star_t += 1;
-            t = star_t;
-        } else {
-            return false;
-        }
-    }
-    while p < pattern.len() && pattern[p] == STAR {
-        p += 1;
-    }
-    p == pattern.len()
 }
 
 /// Port of `Ext.IsInteger` — .NET `int.TryParse` (`NumberStyles.Integer`):
@@ -2376,8 +2410,146 @@ mod tests {
     }
 
     #[test]
+    fn like_long_text_no_match_is_not_quadratic() {
+        // A long window title / process name checked against a
+        // star pattern with no match: retrying the glob scan at
+        // every start position rescans the whole tail each time
+        // (O(n^2) — 50k units is ~1.25e9 steps, seconds of frozen
+        // playback polling), even though the pattern is tiny.
+        let text = "a".repeat(50_000);
+        let start = Instant::now();
+        assert!(!like(&text, "*b"));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "like() on 50k units took {:?}",
+            start.elapsed()
+        );
+        // The matching and newline-restricted shapes still agree
+        // with the unanchored definition: a match may start after
+        // a newline, but `*`/`?` themselves never cross one —
+        // only a literal newline in the pattern does.
+        assert!(like(&format!("{text}b"), "*b"));
+        assert!(like("\na", "*a"));
+        assert!(like("a\nb", "*b"));
+        assert!(!like("ab\ncd", "a*d"));
+        assert!(like("ab\ncd", "a*\ncd"));
+        assert!(!like("ab\ncd", "a?cd"));
+    }
+
+    #[test]
+    fn like_matches_brute_force_definition() {
+        // Reference definition: some start position where the
+        // pattern matches a prefix, `*` = any run of non-newline
+        // units, `?` = one non-newline unit, else literal.
+        fn matches_prefix(pattern: &[char], text: &[char]) -> bool {
+            match pattern.split_first() {
+                None => true,
+                Some(('*', rest)) => {
+                    matches_prefix(rest, text)
+                        || text
+                            .split_first()
+                            .is_some_and(|(&c, tail)| c != '\n' && matches_prefix(pattern, tail))
+                }
+                Some(('?', rest)) => text
+                    .split_first()
+                    .is_some_and(|(&c, tail)| c != '\n' && matches_prefix(rest, tail)),
+                Some((&want, rest)) => text
+                    .split_first()
+                    .is_some_and(|(&c, tail)| c == want && matches_prefix(rest, tail)),
+            }
+        }
+        fn brute(text: &str, pattern: &str) -> bool {
+            let text: Vec<char> = text.chars().collect();
+            let pattern: Vec<char> = pattern.chars().collect();
+            (0..=text.len()).any(|start| matches_prefix(&pattern, &text[start..]))
+        }
+        // Deterministic pseudo-random small cases over the
+        // alphabet that exercises stars, `?` and newlines.
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for case in 0..2_000 {
+            let text: String = (0..next() % 11)
+                .map(|_| ['a', 'b', '\n', '*'][(next() % 4) as usize])
+                .collect();
+            let pattern: String = (0..next() % 8)
+                .map(|_| ['a', 'b', '\n', '*', '?'][(next() % 5) as usize])
+                .collect();
+            assert_eq!(
+                like(&text, &pattern),
+                brute(&text, &pattern),
+                "case {case}: text {text:?} pattern {pattern:?}"
+            );
+        }
+    }
+
+    #[test]
     fn escape_unescape_roundtrip() {
         assert_eq!(escape_text("a\nb\r\nc : d"), "a{#crlf#}b{#crlf#}c :: d");
         assert_eq!(unescape_text("a{#crlf#}b :: c"), "a\r\nb : c");
+        // Serialize -> parse -> serialize is a fixed point after
+        // the first cycle for every shape, including the
+        // overlapping-separator and literal-escape spellings the
+        // dialogs refuse up front: a reloaded command re-saves
+        // byte-identically instead of drifting on every save.
+        for text in [
+            "",
+            "plain",
+            "a : b",
+            "a :: b",
+            "a : : b",
+            "a{#crlf#}b",
+            "line1\r\nline2\nline3",
+            " : ",
+            " :: ",
+            "trailing :",
+            "http://example.test:8080/a : b",
+            "12:30:45",
+            "emoji 😀 : text",
+        ] {
+            let once = escape_text(&unescape_text(&escape_text(text)));
+            let twice = escape_text(&unescape_text(&once));
+            assert_eq!(once, twice, "text {text:?}");
+        }
+    }
+
+    #[test]
+    fn parse_integer_i32_boundaries_and_junk() {
+        // Exact i32 bounds parse; one past either end is a range
+        // failure, never a wrap or a panic.
+        assert_eq!(parse_integer("2147483647"), Some(i64::from(i32::MAX)));
+        assert_eq!(parse_integer("-2147483648"), Some(i64::from(i32::MIN)));
+        assert_eq!(parse_integer("2147483648"), None);
+        assert_eq!(parse_integer("-2147483649"), None);
+        assert_eq!(parse_integer("+2147483647"), Some(i64::from(i32::MAX)));
+        // Empty / whitespace-only / sign-only / interior junk,
+        // interior NUL and non-ASCII digits or signs are junk;
+        // only trailing NULs are tolerated (pinned above).
+        for bad in [
+            "",
+            " ",
+            "\t\r\n",
+            "+",
+            "-",
+            "+ 5",
+            "- 5",
+            "5 5",
+            "5\0x",
+            "5\0 5",
+            "\0",
+            "５",
+            "\u{2212}5",
+            "0x10",
+            "1_000",
+            "5.0",
+            "5,000",
+        ] {
+            assert_eq!(parse_integer(bad), None, "input {bad:?}");
+            assert!(!is_integer(bad), "input {bad:?}");
+        }
     }
 }
