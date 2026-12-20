@@ -1362,3 +1362,183 @@ Keyboard : B : KeyDown
     assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65)]));
     assert!(f.rig.messages().is_empty());
 }
+
+// ---------- audit pins: multiple ELSE, pause/stop in nested loops,
+// prompt counts, skipped-branch side effects ----------
+
+/// Two ELSEs for one IF (hand-edited / malformed structure): the IF's
+/// false skip lands on the FIRST ELSE, so only the first else body
+/// runs — the second ELSE is then executed as a command and skips to
+/// the ENDIF, so its body never runs. On the true path the first
+/// ELSE skips straight to the ENDIF and neither else body runs.
+#[test]
+fn multiple_else_only_first_else_body_runs() {
+    let text = "\
+IF PROCESS EXISTS : some_process
+Keyboard : A : KeyDown
+ELSE
+Keyboard : B : KeyDown
+ELSE
+Keyboard : C : KeyDown
+ENDIF
+Keyboard : D : KeyDown
+";
+    let f = fixture(text);
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(66), key(68)]));
+    assert!(f.rig.messages().is_empty());
+
+    let f = fixture(text);
+    f.rig.process_exists_result.store(true, Ordering::SeqCst);
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(68)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// PAUSE PLAYBACK inside nested REPEATs: each pause parks at the
+/// next command boundary with both repeater counters intact, and
+/// resume continues the same iteration — no body command is lost
+/// or replayed across the four pauses.
+#[test]
+fn pause_resume_inside_nested_repeat_preserves_counters() {
+    let f = fixture(
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+PAUSE PLAYBACK
+ENDREPEAT
+Keyboard : B : KeyDown
+ENDREPEAT
+Keyboard : C : KeyDown
+",
+    );
+    let downs = |f: &Fixture, vk: i32| f.rig.send_keys().iter().filter(|k| **k == key(vk)).count();
+    f.engine.start();
+    for expected_a in 1..=4 {
+        assert!(
+            wait_for(|| downs(&f, 65) == expected_a && f.engine.is_paused(), 5000),
+            "pause {expected_a} did not park inside the nested loop"
+        );
+        // Parked: the outer body (B) has only run for completed
+        // inner loops, and playback has not finished.
+        assert_eq!(downs(&f, 66), (expected_a - 1) / 2);
+        assert_eq!(finished_count(&f.events), 0);
+        f.engine.resume();
+    }
+    assert!(
+        wait_for(|| finished_count(&f.events) == 1, 5000),
+        "playback did not finish after the last resume"
+    );
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![
+            key(65),
+            key(65),
+            key(66),
+            key(65),
+            key(65),
+            key(66),
+            key(67)
+        ])
+    );
+    assert!(f.rig.messages().is_empty());
+}
+
+/// BREAKPOINT inside a nested REPEAT stops playback at that
+/// boundary (the rest of both bodies never runs), and starting the
+/// same engine again runs from the top with a fresh repeater stack
+/// instead of resuming the aborted iteration.
+#[test]
+fn breakpoint_inside_nested_repeat_stops_and_restart_is_fresh() {
+    let f = fixture(
+        "\
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+BREAKPOINT
+Keyboard : B : KeyDown
+ENDREPEAT
+Keyboard : C : KeyDown
+ENDREPEAT
+Keyboard : D : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65)]));
+    assert!(f.rig.messages().is_empty());
+
+    // Restart: A runs once more and the breakpoint stops it again —
+    // B/C/D still never run, so no stale repeater state leaked.
+    f.engine.start();
+    assert!(
+        wait_for(|| finished_count(&f.events) == 2, 5000),
+        "restarted playback did not finish"
+    );
+    let a_downs = f.rig.send_keys().iter().filter(|k| **k == key(65)).count();
+    assert_eq!(a_downs, 2);
+    for vk in [66, 67, 68] {
+        assert!(
+            !f.rig.send_keys().contains(&key(vk)),
+            "key {vk} ran despite the breakpoint"
+        );
+    }
+    assert!(f.rig.messages().is_empty());
+}
+
+/// Prompt-sourced REPEAT counts of 0 and negative values behave
+/// like the fixed-count quirk: the body runs exactly once, then
+/// playback continues after ENDREPEAT. The prompt is asked once
+/// per REPEAT execution (here: once, not per body pass).
+#[test]
+fn repeat_prompt_zero_and_negative_run_body_once() {
+    for answer in [0, -3] {
+        let f = fixture(
+            "\
+REPEAT : 0 : 1 : 0 : How many : 0 : 0
+Keyboard : A : KeyDown
+ENDREPEAT
+Keyboard : B : KeyDown
+",
+        );
+        *f.rig.prompt_int.lock().unwrap() = Some(answer);
+        start_and_wait(&f);
+        assert_eq!(
+            f.rig.send_keys(),
+            with_stop_cleanup(vec![key(65), key(66)]),
+            "prompt answer {answer}"
+        );
+        assert_eq!(f.rig.call_count("prompt_int"), 1);
+        assert!(f.rig.messages().is_empty());
+    }
+}
+
+/// A false IF branch is skipped with no side effects: a BREAKPOINT,
+/// PAUSE PLAYBACK and REPEAT inside it never execute, so playback
+/// neither stops nor parks, no repeater is left on the stack for
+/// the IF ITERATION after the ENDIF, and the else body runs.
+#[test]
+fn if_false_skipped_branch_has_no_side_effects() {
+    let f = fixture(
+        "\
+IF PROCESS EXISTS : no_such_process_xyz
+BREAKPOINT
+PAUSE PLAYBACK
+REPEAT : 5 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+ENDREPEAT
+ELSE
+Keyboard : B : KeyDown
+ENDIF
+IF ITERATION EQUALS : 1 : 0
+Keyboard : C : KeyDown
+ELSE
+Keyboard : D : KeyDown
+ENDIF
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(66), key(68)]));
+    assert!(!f.engine.is_paused());
+    assert!(f.rig.messages().is_empty());
+}
