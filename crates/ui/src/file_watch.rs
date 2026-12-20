@@ -25,7 +25,16 @@
 //!   still holds precisely those bytes. An external write landing
 //!   between our write and its echo changes the content, so its event
 //!   always fires; timestamp collisions cannot suppress it.
-//! - Queued prompts coalesce per path (one external save routinely
+//! - The `writing` window's edges are ordered so dropped events
+//!   are always covered: the pre-write snapshot is taken before
+//!   the window opens (an external write during canonicalisation
+//!   or the snapshot read queues its event or differs from the
+//!   snapshot, never absorbed into it), and the window closes
+//!   before the end-of-write recheck (a write landing after that
+//!   recheck read the disk queues its event normally instead of
+//!   being dropped with the recheck already passed).
+//! - Queued prompts coalesce per file, across the spellings the
+//!   different notices carry (one external save routinely
 //!   raises several `Changed` events; prompting once per event repeats
 //!   the identical modal, including after a Yes reload), and a
 //!   successful load/save of the watched file clears queued prompts
@@ -1231,9 +1240,40 @@ fn is_self_write_echo(
 /// once the queue has drained.
 fn queue_pending(pending: &Mutex<Vec<PathBuf>>, path: PathBuf) {
     let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-    if !pending.contains(&path) {
-        pending.push(path);
+    if pending.contains(&path) {
+        return;
     }
+    // The notices for one change do not all carry the same
+    // spelling: a `Changed` event queues the parent-canonicalised
+    // candidate (final component unresolved), a rescan the
+    // watched spelling, and the end-of-write recheck the
+    // canonical key — through a symlinked final component those
+    // differ, and exact-match coalescing showed the identical
+    // prompt twice. Compare canonical identities on an exact
+    // miss with a prompt already queued; `canon` is bounded and
+    // cached, and this path is only reached for a duplicate
+    // notice, never per sibling event.
+    if !pending.is_empty() {
+        let key = canon(&path);
+        let duplicate = pending.iter().any(|queued| {
+            let queued_key = canon(queued);
+            queued_key == key || {
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    queued_key.to_string_lossy().to_lowercase()
+                        == key.to_string_lossy().to_lowercase()
+                }
+                #[cfg(not(any(windows, target_os = "macos")))]
+                {
+                    false
+                }
+            }
+        });
+        if duplicate {
+            return;
+        }
+    }
+    pending.push(path);
 }
 
 /// notify watcher body — extracted so `watch` can wrap it in
@@ -1567,21 +1607,41 @@ impl FileWatch {
     /// pre-rename recheck (the same snapshot the end-of-write
     /// recheck uses, so the two checks describe one before-state).
     pub(crate) fn begin_self_write(&self, path: &Path, content: &[u8]) -> DiskSnapshot {
-        // `writing` first: a notify event landing between the two stores
-        // must see the drop flag, not a self_writes entry whose bytes
-        // don't match the not-yet-written file (spurious reload prompt).
-        self.writing.store(true, Ordering::SeqCst);
-        // Pre-write snapshot (see `write_snapshot`): taken here,
-        // before the caller writes. Canonicalise ONCE and store
-        // under the lexical spelling too, so the echo check hits
-        // whichever spelling the backend reports even when
-        // `canon` fell back lexically on a slow share.
+        self.begin_self_write_with_hook(path, content, &mut || {})
+    }
+
+    /// [`FileWatch::begin_self_write`] with a seam invoked
+    /// immediately after the `writing` window opens, so tests can
+    /// land an external write inside that window deterministically.
+    fn begin_self_write_with_hook(
+        &self,
+        path: &Path,
+        content: &[u8],
+        hook: &mut dyn FnMut(),
+    ) -> DiskSnapshot {
+        // Snapshot BEFORE the `writing` window opens: events
+        // inside the window are dropped, so an external write
+        // landing while this canonicalises (up to the canon
+        // budget on a slow share) or snapshot-reads must either
+        // queue its event (window not open yet) or differ from
+        // the snapshot the guarded writer rechecks against
+        // (window open). Opening the window first absorbed such
+        // a write into the snapshot — event dropped, before-state
+        // matching, rename over a change nobody saw. The caller's
+        // write cannot echo before the entry below is stored:
+        // it only starts once this returns.
+        // Canonicalise ONCE and store under the lexical spelling
+        // too, so the echo check hits whichever spelling the
+        // backend reports even when `canon` fell back lexically
+        // on a slow share.
         let key = canon(path);
         let snapshot = capture_disk_snapshot(path);
         *self
             .write_snapshot
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some((key.clone(), snapshot.clone()));
+        self.writing.store(true, Ordering::SeqCst);
+        hook();
         let mut writes = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
         writes.insert(lexical(path), (content.to_vec(), now));
@@ -1595,6 +1655,14 @@ impl FileWatch {
     /// failed save (disk still holds the pre-write bytes) from an
     /// external revert to those same bytes after a landed save.
     pub fn end_self_write(&self, write_succeeded: bool) {
+        self.end_self_write_with_hook(write_succeeded, &mut || {})
+    }
+
+    /// [`FileWatch::end_self_write`] with a seam invoked after the
+    /// end-of-write recheck, so tests can land an external write
+    /// (and deliver its event) in the tail of the `writing`
+    /// window deterministically.
+    fn end_self_write_with_hook(&self, write_succeeded: bool, hook: &mut dyn FnMut()) {
         // The suppression TTL runs from the END of the write, not
         // its start: echoes arrive after the write returns, so a
         // slow save (large macro with embedded images, network
@@ -1613,6 +1681,16 @@ impl FileWatch {
         {
             *at = now;
         }
+        // Close the window BEFORE the recheck below, not after:
+        // an external write landing after the recheck read the
+        // disk but before the window closed had its event dropped
+        // with the recheck already passed, so no prompt queued
+        // and the next save's snapshot absorbed it. With the
+        // window closed first, such a write queues its event
+        // normally (coalescing with the recheck's own queueing),
+        // while our write's echo is still recognised by the
+        // refreshed content entry above.
+        self.writing.store(false, Ordering::SeqCst);
         // End-of-write recheck: an external overwrite landing after
         // our rename but before this call had its notify event
         // dropped by the `writing` window, so no prompt would ever
@@ -1665,7 +1743,7 @@ impl FileWatch {
                 queue_pending(&self.pending, key);
             }
         }
-        self.writing.store(false, Ordering::SeqCst);
+        hook();
     }
 
     /// Note content the user has already incorporated (reload) or
@@ -3100,7 +3178,12 @@ mod tests {
         assert_eq!(names, ["macro.mcr"], "abort left tmp litter: {names:?}");
 
         // Saving again (the deliberate overwrite) now succeeds:
-        // the snapshot describes the external bytes.
+        // the snapshot describes the external bytes. Answering
+        // the queued prompt first notes those bytes as declined,
+        // as the shell does, so a late duplicate event for them
+        // delivered while the next save prepares is suppressed
+        // rather than re-prompting after the re-save.
+        w.note_known_content(&file, b"DELAY : 9\n");
         let before = w.begin_self_write(&file, b"DELAY : 2\n");
         let written = write_file_guarded(&file, b"DELAY : 2\n", &before);
         w.end_self_write(written.is_ok());
@@ -3309,7 +3392,11 @@ mod tests {
 
         // Saving again (the deliberate overwrite) now succeeds
         // in place with no prompt: the snapshot describes the
-        // current disk content.
+        // current disk content, noted as declined when the
+        // queued prompt was answered (as the shell does) so a
+        // late duplicate event during the next save's
+        // preparation does not re-prompt.
+        w.note_known_content(&file, &disk);
         let before = w.begin_self_write(&file, &vec![b'2'; 4096]);
         let written = write_file_guarded(&file, &vec![b'2'; 4096], &before);
         w.end_self_write(written.is_ok());
@@ -3441,6 +3528,122 @@ mod tests {
         });
         assert!(written.is_err(), "oversize external change was overwritten");
         assert_eq!(std::fs::metadata(&file).unwrap().len(), oversize + 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `writing` window drops notify events, so everything
+    /// inside it must be covered by the pre-write snapshot or the
+    /// end-of-write recheck. An external write landing just after
+    /// the window opens — while `begin_self_write` is still
+    /// canonicalising (bounded, but up to the canon budget on a
+    /// slow share) and snapshot-reading — must not be absorbed
+    /// into that snapshot: its event is dropped, the guarded
+    /// writer then sees a matching before-state and renames over
+    /// a change nobody saw, and no prompt ever queues.
+    #[test]
+    fn external_write_as_self_write_window_opens_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("orw-window-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("macro.mcr");
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+        let w = FileWatch::watch(&file).expect("watcher");
+        let _ = w.take_pending();
+
+        let before = w.begin_self_write_with_hook(&file, b"DELAY : 2\n", &mut || {
+            std::fs::write(&file, "DELAY : 9\n").unwrap();
+        });
+        let written = write_file_guarded(&file, b"DELAY : 2\n", &before);
+        w.end_self_write(written.is_ok());
+        assert!(
+            written.is_err(),
+            "save over an external write absorbed into the snapshot succeeded"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"DELAY : 9\n");
+        assert_eq!(w.pending_len(), 1, "aborted save queued no reload prompt");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mirror image at the tail of the window: an external write
+    /// landing after the end-of-write recheck has read the disk
+    /// but before the window closes has its event dropped, and
+    /// the recheck already passed — no prompt queues and the
+    /// next save's snapshot absorbs the external bytes. The hook
+    /// lands the write and delivers its event synchronously in
+    /// that tail; the queue length is captured inside the hook
+    /// so a late real watcher event cannot mask the drop.
+    #[test]
+    fn external_write_as_self_write_window_closes_still_prompts() {
+        let dir = std::env::temp_dir().join(format!("orw-window-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("macro.mcr");
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+        let w = FileWatch::watch(&file).expect("watcher");
+        let _ = w.take_pending();
+
+        w.begin_self_write(&file, b"DELAY : 2\n");
+        std::fs::write(&file, "DELAY : 2\n").unwrap();
+        let queued_in_window = std::cell::Cell::new(usize::MAX);
+        w.end_self_write_with_hook(true, &mut || {
+            std::fs::write(&file, "DELAY : 9\n").unwrap();
+            let ev = notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(canon(&file));
+            notify_cb(
+                Ok(ev),
+                w.watched_path(),
+                &w.pending,
+                &w.self_writes,
+                &w.writing,
+                &w.dead,
+            );
+            queued_in_window.set(w.pending_len());
+        });
+        assert_eq!(
+            queued_in_window.get(),
+            1,
+            "external write in the tail of the self-write window was dropped"
+        );
+        assert_eq!(w.pending_len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One queued prompt per watched file, whatever spelling each
+    /// notice carried: the end-of-write recheck queues the
+    /// canonical key, a rescan queues the watched spelling, and a
+    /// `Changed` event queues the parent-canonicalised candidate
+    /// (final component unresolved) — through a symlinked final
+    /// component those spellings differ, and exact-match
+    /// coalescing showed the identical prompt twice.
+    #[cfg(unix)]
+    #[test]
+    fn queue_pending_coalesces_spellings_of_same_file() {
+        let dir = std::env::temp_dir().join(format!("orw-queue-spelling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.mcr");
+        std::fs::write(&target, "DELAY : 1\n").unwrap();
+        let link = dir.join("link.mcr");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let other = dir.join("other.mcr");
+        std::fs::write(&other, "DELAY : 1\n").unwrap();
+
+        let pending: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        queue_pending(&pending, canon(&link));
+        queue_pending(&pending, link.clone());
+        assert_eq!(
+            pending.lock().unwrap().len(),
+            1,
+            "same file under canonical and link spellings queued twice"
+        );
+        queue_pending(&pending, canon(&other));
+        assert_eq!(
+            pending.lock().unwrap().len(),
+            2,
+            "a different file was coalesced away"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
