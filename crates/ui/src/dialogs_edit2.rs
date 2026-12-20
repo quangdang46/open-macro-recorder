@@ -642,12 +642,31 @@ impl IfFileExistsDraft {
         self.apply(&mut *guard)
     }
 
+    /// Queued-`btnTest`-after-close guard around
+    /// [`Self::test_while_open`]: Test saves the draft onto the live
+    /// command before evaluating, so a Test event queued behind
+    /// Cancel/X must not commit an edit the user just cancelled.
+    /// `None` (nothing saved, nothing evaluated) once the dialog
+    /// has closed; see [`dialog_is_open`].
+    pub fn test<F: FocusField + ComponentHandle>(
+        &self,
+        cmd: &SharedCommand,
+        host: &dyn PlatformHost,
+        hooks: &Edit2DialogHooks,
+        form: &F,
+    ) -> Option<bool> {
+        if !dialog_is_open(form) {
+            return None;
+        }
+        self.test_while_open(cmd, host, hooks, form)
+    }
+
     /// `btnTest_Click`: `SaveCommand()` (validation failures are
     /// reported via `hooks.notify` and leave the command unchanged) then
     /// `EvaluateCondition()` on the effective fields. `None` when the
     /// command isn't an IF FILE EXISTS. `form` receives the specified
     /// `Control.Focus()` of a rejected save.
-    pub fn test(
+    fn test_while_open(
         &self,
         cmd: &SharedCommand,
         host: &dyn PlatformHost,
@@ -749,11 +768,26 @@ impl WindowTitleDraft {
         self.apply(&mut *guard)
     }
 
+    /// Queued-`btnTest`-after-close guard around
+    /// [`Self::test_if_window_exists_while_open`] — see [`IfFileExistsDraft::test`].
+    pub fn test_if_window_exists<F: FocusField + ComponentHandle>(
+        &self,
+        cmd: &SharedCommand,
+        host: &dyn PlatformHost,
+        hooks: &Edit2DialogHooks,
+        form: &F,
+    ) -> Option<bool> {
+        if !dialog_is_open(form) {
+            return None;
+        }
+        self.test_if_window_exists_while_open(cmd, host, hooks, form)
+    }
+
     /// `btnTest_Click` for `EditIfWindowExistsForm` — `SaveCommand()`
     /// then `EvaluateCondition()` on the effective fields (see
     /// [`IfFileExistsDraft::test`]). `None` for non-caption commands.
     /// `form` receives the specified `Control.Focus()` of a rejected save.
-    pub fn test_if_window_exists(
+    fn test_if_window_exists_while_open(
         &self,
         cmd: &SharedCommand,
         host: &dyn PlatformHost,
@@ -781,8 +815,23 @@ impl WindowTitleDraft {
         .eval_condition_checked(host)
     }
 
+    /// Queued-`btnTest`-after-close guard around
+    /// [`Self::test_if_wnd_in_focus_while_open`] — see [`IfFileExistsDraft::test`].
+    pub fn test_if_wnd_in_focus<F: FocusField + ComponentHandle>(
+        &self,
+        cmd: &SharedCommand,
+        host: &dyn PlatformHost,
+        hooks: &Edit2DialogHooks,
+        form: &F,
+    ) -> Option<bool> {
+        if !dialog_is_open(form) {
+            return None;
+        }
+        self.test_if_wnd_in_focus_while_open(cmd, host, hooks, form)
+    }
+
     /// `btnTest_Click` for `EditIfWndInFocusForm`.
-    pub fn test_if_wnd_in_focus(
+    fn test_if_wnd_in_focus_while_open(
         &self,
         cmd: &SharedCommand,
         host: &dyn PlatformHost,
@@ -1090,8 +1139,27 @@ impl IfProcessDraft {
         self.apply(&mut *guard)
     }
 
+    /// Queued-`btnTest`-after-close guard around
+    /// [`Self::test_while_open`]: Test saves the draft onto the live
+    /// command before evaluating, so a Test event queued behind
+    /// Cancel/X must not commit an edit the user just cancelled.
+    /// `None` (nothing saved, nothing evaluated) once the dialog
+    /// has closed; see [`dialog_is_open`].
+    pub fn test<F: FocusField + ComponentHandle>(
+        &self,
+        cmd: &SharedCommand,
+        host: &dyn PlatformHost,
+        hooks: &Edit2DialogHooks,
+        form: &F,
+    ) -> Option<bool> {
+        if !dialog_is_open(form) {
+            return None;
+        }
+        self.test_while_open(cmd, host, hooks, form)
+    }
+
     /// `btnTest_Click` — see [`IfFileExistsDraft::test`].
-    pub fn test(
+    fn test_while_open(
         &self,
         cmd: &SharedCommand,
         host: &dyn PlatformHost,
@@ -1535,9 +1603,27 @@ impl Edit2DialogHooks {
     }
 }
 
+/// Whether a batch-2 dialog is still open. The shell owns the
+/// OK/Cancel/native-X once-guard (`attach_ok_cancel`), so the
+/// auxiliary callbacks wired here have no session flag to check —
+/// but every close path hides the window before a queued event can
+/// run (OK/Cancel call `hide()`, native X answers `HideWindow`),
+/// while a validation-rejected OK and a close cancelled by the
+/// armed prevent-close latch keep the dialog shown. Visibility is
+/// therefore the open/closed signal: a queued browse/Test-launch/
+/// refresh/get-size event arriving after the close must not open a
+/// picker, launch a file, or act on the hidden form, and retries
+/// after a rejected OK stay live.
+fn dialog_is_open<C: ComponentHandle + ?Sized>(form: &C) -> bool {
+    form.window().is_visible()
+}
+
 /// Run the `pick_file` hook for `target` and, on `Some(path)`, write it
 /// into the matching form field. A `None` pick (dialog cancelled) or a
-/// missing hook leaves the field untouched.
+/// missing hook leaves the field untouched. A browse event queued
+/// behind the dialog's close opens no picker, and a close processed
+/// while the picker was up drops the write-back instead of filling
+/// the hidden form.
 fn apply_browse<C, F>(
     form_weak: &slint::Weak<C>,
     hooks: &Edit2DialogHooks,
@@ -1547,14 +1633,20 @@ fn apply_browse<C, F>(
     C: slint::ComponentHandle,
     F: FnOnce(&C, &str),
 {
+    let Some(form) = form_weak.upgrade() else {
+        return;
+    };
+    if !dialog_is_open(&form) {
+        return;
+    }
     let Some(pick) = &hooks.pick_file else {
         return;
     };
     let Some(path) = pick(target) else {
         return;
     };
-    if let Some(f) = form_weak.upgrade() {
-        set_text(&f, &path);
+    if dialog_is_open(&form) {
+        set_text(&form, &path);
     }
 }
 
@@ -1593,6 +1685,12 @@ pub fn open_edit_file_open(
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
+                // Queued behind Cancel/X: Test launch saves the
+                // draft onto the live command and launches it, so it
+                // must not run once the dialog has closed.
+                if !dialog_is_open(&f) {
+                    return;
+                }
                 FileOpenDraft::from_form(&f).test_launch(&cmd, &*host, &hooks2, &f);
             })
         });
@@ -1736,6 +1834,9 @@ pub fn open_edit_close_window(
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
+                    if !dialog_is_open(&f) {
+                        return;
+                    }
                     let titles = window_titles_for_dialog(&*host);
                     let idx = combo_index_for_text(&titles, &f.get_window_title_text());
                     f.set_window_titles(string_model(titles));
@@ -1780,6 +1881,9 @@ pub fn open_edit_switch_to_window(
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
+                    if !dialog_is_open(&f) {
+                        return;
+                    }
                     let titles = window_titles_for_dialog(&*host);
                     let idx = combo_index_for_text(&titles, &f.get_window_title_text());
                     f.set_window_titles(string_model(titles));
@@ -1823,6 +1927,9 @@ pub fn open_edit_if_window_exists(
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
+                    if !dialog_is_open(&f) {
+                        return;
+                    }
                     let titles = window_titles_for_dialog(&*host);
                     let idx = combo_index_for_text(&titles, &f.get_window_title_text());
                     f.set_window_titles(string_model(titles));
@@ -1866,6 +1973,9 @@ pub fn open_edit_if_wnd_in_focus(
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
+                    if !dialog_is_open(&f) {
+                        return;
+                    }
                     let titles = window_titles_for_dialog(&*host);
                     let idx = combo_index_for_text(&titles, &f.get_window_title_text());
                     f.set_window_titles(string_model(titles));
@@ -1928,6 +2038,9 @@ pub fn open_edit_move_wnd(
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
+                    if !dialog_is_open(&f) {
+                        return;
+                    }
                     let titles = window_titles_for_dialog(&*host);
                     let idx = combo_index_for_text(&titles, &f.get_window_title_text());
                     f.set_window_titles(string_model(titles));
@@ -1943,6 +2056,9 @@ pub fn open_edit_move_wnd(
         form.on_title_picked(move |title| {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
+                    if !dialog_is_open(&f) {
+                        return;
+                    }
                     f.set_get_size_text(move_wnd_get_size_text(title.as_str()).as_str().into());
                 }
             })
@@ -1956,6 +2072,9 @@ pub fn open_edit_move_wnd(
                 let (Some(f), Some(probe)) = (weak.upgrade(), probe.as_ref()) else {
                     return;
                 };
+                if !dialog_is_open(&f) {
+                    return;
+                }
                 let title = f.get_window_title_text().to_string();
                 let Some(p) = probe(&title) else {
                     return;
@@ -2000,6 +2119,9 @@ pub fn open_edit_if_process(
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
+                    if !dialog_is_open(&f) {
+                        return;
+                    }
                     let names = process_names_for_dialog(&*host);
                     let idx = combo_index_for_text(&names, &f.get_process_name_text());
                     f.set_process_names(string_model(names));
@@ -2651,7 +2773,7 @@ mod tests {
         d.path_text = path.clone();
         let host = MockHost::new();
         let hooks = Edit2DialogHooks::default();
-        assert_eq!(d.test(&cmd, &host, &hooks, &NoFocus), Some(true));
+        assert_eq!(d.test_while_open(&cmd, &host, &hooks, &NoFocus), Some(true));
         // SaveCommand ran: command now holds the new path.
         assert!(matches!(
             fields(&cmd),
@@ -2678,7 +2800,10 @@ mod tests {
         };
         let host = MockHost::new();
         let hooks = Edit2DialogHooks::default();
-        assert_eq!(draft.test(&cmd, &host, &hooks, &NoFocus), Some(true));
+        assert_eq!(
+            draft.test_while_open(&cmd, &host, &hooks, &NoFocus),
+            Some(true)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2958,12 +3083,12 @@ mod tests {
         let hooks = Edit2DialogHooks::default();
         let d = WindowTitleDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
         assert_eq!(
-            d.test_if_window_exists(&cmd, &host, &hooks, &NoFocus),
+            d.test_if_window_exists_while_open(&cmd, &host, &hooks, &NoFocus),
             Some(true)
         );
         host.window_exists_result = false;
         assert_eq!(
-            d.test_if_window_exists(&cmd, &host, &hooks, &NoFocus),
+            d.test_if_window_exists_while_open(&cmd, &host, &hooks, &NoFocus),
             Some(false)
         );
     }
@@ -2981,19 +3106,19 @@ mod tests {
         // `Ext.Like` is UNANCHORED: "Focused" substring-matches
         // "Focused - Editor" -> true even without wildcards.
         assert_eq!(
-            d.test_if_wnd_in_focus(&cmd, &host, &hooks, &NoFocus),
+            d.test_if_wnd_in_focus_while_open(&cmd, &host, &hooks, &NoFocus),
             Some(true)
         );
         // A non-matching caption -> false; "*" still works as wildcard.
         let mut d2 = d.clone();
         d2.window_title_text = "NoSuchWindow".into();
         assert_eq!(
-            d2.test_if_wnd_in_focus(&cmd, &host, &hooks, &NoFocus),
+            d2.test_if_wnd_in_focus_while_open(&cmd, &host, &hooks, &NoFocus),
             Some(false)
         );
         d2.window_title_text = "Focused*".into();
         assert_eq!(
-            d2.test_if_wnd_in_focus(&cmd, &host, &hooks, &NoFocus),
+            d2.test_if_wnd_in_focus_while_open(&cmd, &host, &hooks, &NoFocus),
             Some(true)
         );
     }
@@ -3289,7 +3414,10 @@ mod tests {
         let mut host = MockHost::new();
         host.process_exists_result = true;
         let hooks = Edit2DialogHooks::default();
-        assert_eq!(d2.test(&cmd, &host, &hooks, &NoFocus), Some(true));
+        assert_eq!(
+            d2.test_while_open(&cmd, &host, &hooks, &NoFocus),
+            Some(true)
+        );
     }
 
     // -- SET CLIPBOARD -----------------------------------------------------------
@@ -3886,6 +4014,98 @@ mod tests {
                 fields(&cmd),
                 EditDialogFields::IncrementClipboard(ref f) if f.value == stored
             ));
+        }
+    }
+
+    #[test]
+    fn closed_dialog_blocks_queued_test_and_browse() {
+        crate::ui_test_harness::run_on_ui_thread(closed_dialog_blocks_queued_test_and_browse_body);
+    }
+
+    fn closed_dialog_blocks_queued_test_and_browse_body() {
+        // A form that was never shown is in the same state as one
+        // the close paths hid: `dialog_is_open` is false. A queued
+        // IF Test must not save its draft onto the live command
+        // (that would commit an edit the user just cancelled), and
+        // a queued browse must not open the picker.
+        let form = EditIfFileExistsForm::new().unwrap();
+        assert!(!dialog_is_open(&form));
+        let cmd = shared(IfFileExistsCommand {
+            filename: "stored.xyz".into(),
+        });
+        let draft = IfFileExistsDraft {
+            path_text: "cancelled-edit.xyz".into(),
+        };
+        let host = MockHost::new();
+        let hooks = Edit2DialogHooks::default();
+        assert_eq!(draft.test(&cmd, &host, &hooks, &form), None);
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::FilePath(ref f) if f.filename == "stored.xyz"
+        ));
+
+        let picked = Rc::new(Cell::new(false));
+        let picked2 = picked.clone();
+        let browse_hooks = Edit2DialogHooks {
+            pick_file: Some(Rc::new(move |_| {
+                picked2.set(true);
+                Some("picked.xyz".to_string())
+            })),
+            ..Default::default()
+        };
+        apply_browse(
+            &form.as_weak(),
+            &browse_hooks,
+            BrowseTarget::IfFileExistsPath,
+            |f, path| f.set_path_text(path.into()),
+        );
+        assert!(!picked.get(), "browse on a closed dialog opened the picker");
+        assert_ne!(form.get_path_text().as_str(), "picked.xyz");
+    }
+
+    /// Source pin (the callbacks need a live window): every batch-2
+    /// auxiliary callback wired in this file checks `dialog_is_open`
+    /// before acting, and the four IF Test helpers guard before
+    /// saving the draft. OK/Cancel/native-X are guarded by the
+    /// shell's once-claim in `attach_ok_cancel`; a validation-
+    /// rejected OK keeps the dialog shown, so retries stay live.
+    #[test]
+    fn batch2_close_paths_are_single_shot() {
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dialogs_edit2.rs"),
+        )
+        .unwrap();
+        // Production code only (the tests above call the guard too).
+        let src = src.split("#[cfg(test)]").next().unwrap();
+        // 4 IF Test + browse open/write-back (2) + Test launch +
+        // 6 refresh + title-picked + get-size = 15 guarded sites.
+        assert_eq!(
+            src.matches("dialog_is_open(").count(),
+            15,
+            "every batch-2 aux callback must guard on dialog_is_open"
+        );
+        // Each aux callback chunk carries its guard before its effect.
+        for (cb, effect) in [
+            ("form.on_test_launch", "test_launch(&cmd"),
+            ("form.on_title_picked", "set_get_size_text"),
+            ("form.on_get_size", "probe(&title)"),
+        ] {
+            let chunk = src.split(cb).nth(1).expect("callback present");
+            let guard = chunk.find("dialog_is_open").expect("aux guard");
+            let effect_at = chunk.find(effect).expect("aux effect");
+            assert!(guard < effect_at, "{cb} guard must run before {effect}");
+        }
+        assert_eq!(
+            src.split("form.on_refresh_list").count() - 1,
+            6,
+            "six refresh callbacks"
+        );
+        for chunk in src.split("form.on_refresh_list").skip(1) {
+            let guard = chunk.find("dialog_is_open").expect("refresh guard");
+            let effect = chunk
+                .find("_for_dialog(&*host)")
+                .expect("refresh enumeration");
+            assert!(guard < effect, "refresh guard must run before enumerating");
         }
     }
 }
