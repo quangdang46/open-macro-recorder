@@ -7,6 +7,36 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head 53c96ff: engine settings_store/recent/
+  clipboard 196/0+2 ignored, app scheduler 123/0, ui launcher bin
+  check pass, `-j1`; slice cross-checks for x86_64-pc-windows-gnu
+  and aarch64-apple-darwin pass): a Recent save past its shared
+  canonicalisation deadline now still triggers the alias-duplicate
+  preserve from a bounded cache of spellings resolved earlier in
+  the process (lossy check only, never load/add dedupe, fresh
+  missing wins), and the writer's own lossy re-check shares the
+  record deadline instead of probing a further dead spelling on a
+  fresh budget; expired OneTime heal now retries inside long-lived
+  processes — a heal-only background sweep in recorder and launcher
+  (60s first retry, backoff to 15 minutes while a removal stays
+  unconfirmed, idle wake every 15 minutes) reloads the store and
+  only heals, never registers or runs a macro, skips superseded
+  duplicates and untrusted markers, and serialises against
+  register/apply/remove; and clipboard snapshot/restore outside
+  paste is bounded — the TYPE TEXT dance caps its snapshot at
+  32 MiB (Windows all-formats checked by size before copying,
+  open failure no longer masquerades as an empty snapshot,
+  oversize falls back to the text channel or skips restore with a
+  warn-once), IF CLIPBOARD reads are bounded by compare type, and
+  integer-from-clipboard reads cap at 64 KiB. Residuals: an alias
+  pair never resolved in this process and sitting behind a dead
+  spelling still misses the preserve past the deadline (only the
+  redundant spelling's `.bak` trace is lost), a leftover OneTime
+  registration can still fire inside one sweep interval or while
+  the OS keeps refusing removal, macOS still materialises one
+  pasteboard data object before its length is known, and real
+  Windows/macOS/desktop behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head 9e51179: engine clipboard/pasteboard/recent
   84/0+2 ignored, app scheduler 119/0, ui lib check pass, `-j1`;
   engine aarch64-apple-darwin and app x86_64-pc-windows-gnu
