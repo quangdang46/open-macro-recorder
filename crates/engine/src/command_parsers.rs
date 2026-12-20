@@ -149,11 +149,15 @@ impl CommandParser for FlowParser {
                 _ => return Err(format!("no parser for prefix `{keyword}`")),
             },
             MatchedLine::Fields { keyword, fields } => match keyword {
+                // Single raw text field (LABEL keeps its full
+                // payload too): re-join the tail so a label or
+                // macro filename containing `" : "` is not
+                // truncated at `fields[1]` on reload.
                 "GOTO" => mcr::shared_command(GotoCommand {
-                    label_name: field(&fields, 1)?.to_string(),
+                    label_name: joined_tail(&fields)?,
                 }),
                 "PLAY MACRO" => mcr::shared_command(PlayMacroCommand {
-                    filename: field(&fields, 1)?.to_string(),
+                    filename: joined_tail(&fields)?,
                 }),
                 _ => return Err(format!("no parser for `{keyword}`")),
             },
@@ -161,8 +165,10 @@ impl CommandParser for FlowParser {
     }
 
     fn play_macro_filename(&self, fields: &[&str]) -> Option<String> {
-        if fields.first() == Some(&"PLAY MACRO") {
-            fields.get(1).map(|s| s.to_string())
+        if fields.first() == Some(&"PLAY MACRO") && fields.len() > 1 {
+            // Same tail re-join as the PLAY MACRO build above, so
+            // inlining names the same file the command carries.
+            Some(fields[1..].join(" : "))
         } else {
             None
         }
@@ -384,15 +390,28 @@ impl CommandParser for WaitParser {
                     if let Some(f) = fields.get(3) {
                         c.set_clipboard_number_repeats(*f == "1");
                     }
-                    if let Some(t) = fields.get(4) {
+                    // Prompt text is emitted raw, so a separator
+                    // inside it yields extra fields: past the
+                    // canonical 7, anchor the random flag/upper
+                    // limit to the LAST two fields and re-join the
+                    // prompt between them, instead of shifting
+                    // both into the wrong fields.
+                    if fields.len() > 7 {
+                        c.prompt_text = fields[4..fields.len() - 2].join(" : ");
+                    } else if let Some(t) = fields.get(4) {
                         c.prompt_text = t.to_string();
                     }
                     // `array.Length > 6` guards BOTH random fields — a
                     // 6-field `REPEAT : 5 : 0 : 0 : p : 1` leaves
                     // RandomNumberRepeats=false.
                     if fields.len() > 6 {
-                        c.set_random_number_repeats(field(&fields, 5)? == "1");
-                        c.random_repeats_upper_limit = parse_int(field(&fields, 6)?)? as i64;
+                        let (flag, upper) = if fields.len() > 7 {
+                            (fields.len() - 2, fields.len() - 1)
+                        } else {
+                            (5, 6)
+                        };
+                        c.set_random_number_repeats(field(&fields, flag)? == "1");
+                        c.random_repeats_upper_limit = parse_int(field(&fields, upper)?)? as i64;
                     }
                     mcr::shared_command(c)
                 }
@@ -529,8 +548,11 @@ impl CommandParser for IfParser {
             "IF MESSAGE" => mcr::shared_command(IfMessageCommand {
                 message_text: crate::unescape_text(&joined_tail(&fields)?),
             }),
+            // Single raw text field: re-join the tail so a
+            // filename containing `" : "` is checked in full
+            // instead of truncating at `fields[1]`.
             "IF FILE EXISTS" => mcr::shared_command(IfFileExistsCommand {
-                filename: field(&fields, 1)?.to_string(),
+                filename: joined_tail(&fields)?,
             }),
             // `IF CLIPBOARD EQUALS : <text> : <notEquals> : <compareType>` —
             // CompareType is the int discriminant; `contains` is derived
@@ -865,5 +887,50 @@ mod tests {
         ] {
             assert_eq!(round_trip(line), line, "`{line}`");
         }
+    }
+
+    #[test]
+    fn raw_single_field_and_repeat_prompt_separator_text_not_truncated() {
+        // GOTO / PLAY MACRO / IF FILE EXISTS emit their only text
+        // field raw, and LABEL keeps the full payload after its
+        // prefix — so a label, macro filename or checked filename
+        // containing the raw `" : "` separator must survive
+        // save/reload instead of truncating at `fields[1]` (a GOTO
+        // then jumped nowhere, PLAY MACRO / IF FILE EXISTS named a
+        // different file). REPEAT likewise emits its prompt text
+        // raw between fixed fields, so a separator inside the
+        // prompt shifted the random flag/upper limit into the
+        // wrong fields. Plain and short forms parse as before.
+        let round_trip = |line: &str| -> String {
+            let cmds =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        };
+        for line in [
+            "GOTO : step : one",
+            "GOTO : plain",
+            "PLAY MACRO : my : macro.mcr",
+            "PLAY MACRO : plain.mcr",
+            "IF FILE EXISTS : report : final.txt",
+            "IF FILE EXISTS : plain.txt",
+            // Prompt separator: random flag/upper stay the last
+            // two fields, prompt re-joins in the middle. (Count
+            // is 0 with random on: the mode setter zeroes it, so
+            // that is the writer's canonical form.)
+            "REPEAT : 0 : 0 : 0 : How many : please : 1 : 9",
+            "REPEAT : 4 : 0 : 0 : a : b : c : 0 : 0",
+            // Canonical 7-field form unchanged.
+            "REPEAT : 0 : 0 : 0 : How many : 1 : 9",
+        ] {
+            assert_eq!(round_trip(line), line, "`{line}`");
+        }
+        // Guarded 6-field form: random stays off (both random
+        // fields are read only past 6 fields), writer emits all 7.
+        assert_eq!(
+            round_trip("REPEAT : 5 : 0 : 0 : p : 1"),
+            "REPEAT : 5 : 0 : 0 : p : 0 : 0"
+        );
     }
 }
