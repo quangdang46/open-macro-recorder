@@ -94,17 +94,24 @@ use crate::{
 /// edit form while a capture picker owns the screen. `show()`/`hide()`
 /// are generated per-component inherent methods, so this stays a macro.
 macro_rules! dialog_hide_setter {
-    ($f:expr) => {{
+    ($f:expr, $session:expr) => {{
         // Generated component handles are not `Clone`; a second
         // weak upgrade is the strong handle the setter retains.
         // Unreachable-None while `$f` itself is alive.
-        $f.as_weak().upgrade().map(|form| {
+        let session = $session.clone();
+        $f.as_weak().upgrade().map(move |form| {
             retained_hide_setter(
                 form,
                 |f| {
                     let _ = f.hide();
                 },
-                |f| {
+                move |f| {
+                    // A queued OK/Cancel/X can close the dialog while
+                    // the picker/overlay is up; restoring must not
+                    // resurrect a dialog whose close already fired.
+                    if session_finished(&session) {
+                        return;
+                    }
                     let _ = f.show();
                     // The main window's restore is flag+tick (50 ms
                     // shell tick), so it re-shows AFTER this dialog and
@@ -1537,6 +1544,24 @@ struct DialogSession {
     prevent_form_close: Rc<Cell<bool>>,
 }
 
+/// Whether this dialog already closed (OK/Cancel/native X). Every
+/// callback that mutates app state must check this first: the forms
+/// are modeless, so a queued second event can arrive after the first
+/// close hid the window — `finish_dialog` alone only single-shots
+/// the `on_closed` bookkeeping, which runs AFTER an OK handler has
+/// already marked dirty (a queued OK after Cancel would dirty the
+/// document for an edit the user just cancelled), after a Test
+/// handler has written its draft onto the live command, and after a
+/// capture handler has hidden the main window and opened a picker
+/// for a dialog that no longer exists. The picker/overlay write-back
+/// closures check it too, so a close queued while they are up cannot
+/// capture or write back into the closed dialog. A
+/// validation-rejected OK never finishes the session, so retries
+/// stay live.
+fn session_finished(session: &Rc<RefCell<DialogSession>>) -> bool {
+    session.borrow().finished
+}
+
 /// Hide the window and report the outcome exactly once. Local copy of
 /// the `dialogs_edit1`/`dialogs_edit4` helper, private to those modules.
 /// Returns `false` when the specified `PreventFormClose` latch cancelled this
@@ -1834,8 +1859,12 @@ fn open_color_picker(
         // minimize; maximize toggles zoom and feeds
         // `caption-maximized` for the restore glyph.
         let weak = picker.as_weak();
+        let finished = finished.clone();
         picker.on_minimize(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if finished.get() {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     f.window().set_minimized(true);
                 }
@@ -1844,8 +1873,12 @@ fn open_color_picker(
     }
     {
         let weak = picker.as_weak();
+        let finished = finished.clone();
         picker.on_maximize_toggle(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if finished.get() {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     let maximized =
                         crate::strips::toggle_window_maximize(f.window(), f.get_window_maximized());
@@ -2164,8 +2197,12 @@ fn open_region_overlay(
         let host = host.clone();
         let last = last_cursor.clone();
         let running = drag_poll_running.clone();
+        let finished = finished.clone();
         overlay.on_drag_begin(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if finished.get() {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     // `MouseDown` latches the GLOBAL `MousePosition`
                     // as `_clickPoint`; seed the poll's last-sample with
@@ -2285,6 +2322,9 @@ pub fn open_edit_find_pixel(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2319,18 +2359,26 @@ pub fn open_edit_find_pixel(
         let weak = form.as_weak();
         let host = host.clone();
         let set_main_hidden = hooks.set_main_hidden.clone();
+        let session = session.clone();
         form.on_pick_color(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
                 let weak2 = f.as_weak();
+                let session2 = session.clone();
                 let host2 = host.clone();
                 if let Err(e) = open_color_picker(
                     &host2,
                     set_main_hidden.clone(),
-                    dialog_hide_setter!(&f),
+                    dialog_hide_setter!(&f, &session),
                     move |pick| {
+                        if session_finished(&session2) {
+                            return;
+                        }
                         if let Some(f) = weak2.upgrade() {
                             let mut d = PixelSearchDraft::from_find_pixel_form(&f);
                             d.apply_f2_pick(pick);
@@ -2359,8 +2407,12 @@ pub fn open_edit_find_pixel(
         // cursor into the RGB field + swatch (colour only, no X/Y).
         let weak = form.as_weak();
         let host = host.clone();
+        let session = session.clone();
         form.on_f2_pick(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2377,18 +2429,26 @@ pub fn open_edit_find_pixel(
         let weak = form.as_weak();
         let host = host.clone();
         let set_main_hidden = hooks.set_main_hidden.clone();
+        let session = session.clone();
         form.on_capture_rect(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
                 let weak2 = f.as_weak();
+                let session2 = session.clone();
                 let host2 = host.clone();
                 if let Err(e) = open_region_overlay(
                     &host2,
                     set_main_hidden.clone(),
-                    dialog_hide_setter!(&f),
+                    dialog_hide_setter!(&f, &session),
                     move |rect| {
+                        if session_finished(&session2) {
+                            return;
+                        }
                         if let Some(f) = weak2.upgrade() {
                             let mut d = PixelSearchDraft::default();
                             d.apply_rect_capture(rect);
@@ -2452,6 +2512,9 @@ pub fn open_edit_if_pixel_found(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2488,8 +2551,12 @@ pub fn open_edit_if_pixel_found(
         let host = host.clone();
         let hooks = hooks.clone();
         let cmd = cmd.clone();
+        let session = session.clone();
         form.on_test_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2511,8 +2578,12 @@ pub fn open_edit_if_pixel_found(
     {
         let weak = form.as_weak();
         let hooks = hooks.clone();
+        let session = session.clone();
         form.on_help_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 if weak.upgrade().is_some() {
                     notify_request(
                         &hooks,
@@ -2526,18 +2597,26 @@ pub fn open_edit_if_pixel_found(
         let weak = form.as_weak();
         let host = host.clone();
         let set_main_hidden = hooks.set_main_hidden.clone();
+        let session = session.clone();
         form.on_pick_color(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
                 let weak2 = f.as_weak();
+                let session2 = session.clone();
                 let host2 = host.clone();
                 if let Err(e) = open_color_picker(
                     &host2,
                     set_main_hidden.clone(),
-                    dialog_hide_setter!(&f),
+                    dialog_hide_setter!(&f, &session),
                     move |pick| {
+                        if session_finished(&session2) {
+                            return;
+                        }
                         if let Some(f) = weak2.upgrade() {
                             let mut d = PixelSearchDraft::from_if_pixel_found_form(&f);
                             d.apply_f2_pick(pick);
@@ -2565,8 +2644,12 @@ pub fn open_edit_if_pixel_found(
         // `EditIfPixelFoundForm_KeyUp` VK113: colour only (no X/Y fields).
         let weak = form.as_weak();
         let host = host.clone();
+        let session = session.clone();
         form.on_f2_pick(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2583,18 +2666,26 @@ pub fn open_edit_if_pixel_found(
         let weak = form.as_weak();
         let host = host.clone();
         let set_main_hidden = hooks.set_main_hidden.clone();
+        let session = session.clone();
         form.on_capture_rect(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
                 let weak2 = f.as_weak();
+                let session2 = session.clone();
                 let host2 = host.clone();
                 if let Err(e) = open_region_overlay(
                     &host2,
                     set_main_hidden.clone(),
-                    dialog_hide_setter!(&f),
+                    dialog_hide_setter!(&f, &session),
                     move |rect| {
+                        if session_finished(&session2) {
+                            return;
+                        }
                         if let Some(f) = weak2.upgrade() {
                             let mut d = PixelSearchDraft::default();
                             d.apply_rect_capture(rect);
@@ -2663,6 +2754,9 @@ pub fn open_edit_if_pixel(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2702,8 +2796,12 @@ pub fn open_edit_if_pixel(
         let host = host.clone();
         let hooks = hooks.clone();
         let cmd = cmd.clone();
+        let session = session.clone();
         form.on_test_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2722,8 +2820,12 @@ pub fn open_edit_if_pixel(
     {
         let weak = form.as_weak();
         let hooks = hooks.clone();
+        let session = session.clone();
         form.on_help_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 if weak.upgrade().is_some() {
                     notify_request(
                         &hooks,
@@ -2737,18 +2839,26 @@ pub fn open_edit_if_pixel(
         let weak = form.as_weak();
         let host = host.clone();
         let set_main_hidden = hooks.set_main_hidden.clone();
+        let session = session.clone();
         form.on_pick_color(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
                 let weak2 = f.as_weak();
+                let session2 = session.clone();
                 let host2 = host.clone();
                 if let Err(e) = open_color_picker(
                     &host2,
                     set_main_hidden.clone(),
-                    dialog_hide_setter!(&f),
+                    dialog_hide_setter!(&f, &session),
                     move |pick| {
+                        if session_finished(&session2) {
+                            return;
+                        }
                         if let Some(f) = weak2.upgrade() {
                             let mut d = IfPixelColorDraft::from_form(&f);
                             d.apply_color_pick(pick);
@@ -2775,8 +2885,12 @@ pub fn open_edit_if_pixel(
         // `EditIfPixelForm_KeyUp` VK113: writes X, Y AND the colour.
         let weak = form.as_weak();
         let host = host.clone();
+        let session = session.clone();
         form.on_f2_pick(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2843,6 +2957,9 @@ pub fn open_edit_find_image(
         let image_bytes = Rc::clone(&image_bytes);
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2883,20 +3000,28 @@ pub fn open_edit_find_image(
         let host = host.clone();
         let image_bytes = Rc::clone(&image_bytes);
         let set_main_hidden = hooks.set_main_hidden.clone();
+        let session = session.clone();
         form.on_capture_image(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
                 let weak2 = f.as_weak();
+                let session2 = session.clone();
                 let image_bytes2 = Rc::clone(&image_bytes);
                 let host2 = host.clone();
                 let host3 = host.clone();
                 if let Err(e) = open_region_overlay(
                     &host2,
                     set_main_hidden.clone(),
-                    dialog_hide_setter!(&f),
+                    dialog_hide_setter!(&f, &session),
                     move |rect| {
+                        if session_finished(&session2) {
+                            return;
+                        }
                         // `SelectorUtils.CaptureImage`: overlay rect -> capture ->
                         // BMP bytes; an empty/cancelled rect yields `None` (the
                         // C# null bitmap -> "No image specified" on OK).
@@ -2916,18 +3041,26 @@ pub fn open_edit_find_image(
         let weak = form.as_weak();
         let host = host.clone();
         let set_main_hidden = hooks.set_main_hidden.clone();
+        let session = session.clone();
         form.on_capture_rect(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
                 let weak2 = f.as_weak();
+                let session2 = session.clone();
                 let host2 = host.clone();
                 if let Err(e) = open_region_overlay(
                     &host2,
                     set_main_hidden.clone(),
-                    dialog_hide_setter!(&f),
+                    dialog_hide_setter!(&f, &session),
                     move |rect| {
+                        if session_finished(&session2) {
+                            return;
+                        }
                         if let Some(f) = weak2.upgrade() {
                             let mut region = ImageRegionFields::default();
                             region.apply_capture(rect);
@@ -2993,6 +3126,9 @@ pub fn open_edit_if_image(
         let image_bytes = Rc::clone(&image_bytes);
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -3035,8 +3171,12 @@ pub fn open_edit_if_image(
         let hooks = hooks.clone();
         let image_bytes = Rc::clone(&image_bytes);
         let cmd = cmd.clone();
+        let session = session.clone();
         form.on_test_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -3059,8 +3199,12 @@ pub fn open_edit_if_image(
     {
         let weak = form.as_weak();
         let hooks = hooks.clone();
+        let session = session.clone();
         form.on_help_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 if weak.upgrade().is_some() {
                     notify_request(
                         &hooks,
@@ -3075,20 +3219,28 @@ pub fn open_edit_if_image(
         let host = host.clone();
         let image_bytes = Rc::clone(&image_bytes);
         let set_main_hidden = hooks.set_main_hidden.clone();
+        let session = session.clone();
         form.on_capture_image(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
                 let weak2 = f.as_weak();
+                let session2 = session.clone();
                 let image_bytes2 = Rc::clone(&image_bytes);
                 let host2 = host.clone();
                 let host3 = host.clone();
                 if let Err(e) = open_region_overlay(
                     &host2,
                     set_main_hidden.clone(),
-                    dialog_hide_setter!(&f),
+                    dialog_hide_setter!(&f, &session),
                     move |rect| {
+                        if session_finished(&session2) {
+                            return;
+                        }
                         let bytes = capture_image_bytes(&*host3, rect);
                         *image_bytes2.borrow_mut() = bytes.clone();
                         if let Some(f) = weak2.upgrade() {
@@ -3105,18 +3257,26 @@ pub fn open_edit_if_image(
         let weak = form.as_weak();
         let host = host.clone();
         let set_main_hidden = hooks.set_main_hidden.clone();
+        let session = session.clone();
         form.on_capture_rect(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
                 let weak2 = f.as_weak();
+                let session2 = session.clone();
                 let host2 = host.clone();
                 if let Err(e) = open_region_overlay(
                     &host2,
                     set_main_hidden.clone(),
-                    dialog_hide_setter!(&f),
+                    dialog_hide_setter!(&f, &session),
                     move |rect| {
+                        if session_finished(&session2) {
+                            return;
+                        }
                         if let Some(f) = weak2.upgrade() {
                             let mut region = ImageRegionFields::default();
                             region.apply_capture(rect);
@@ -4259,5 +4419,70 @@ mod tests {
             include_str!("dialogs_edit3.rs").contains("bind_chrome_dark!(overlay)"),
             "overlay must bind the live chrome theme"
         );
+    }
+
+    #[test]
+    fn finished_session_blocks_queued_callbacks_but_reject_stays_live() {
+        // The guard every OK/aux callback checks first: live until
+        // the first close claims the session, finished ever after —
+        // so a queued OK after Cancel cannot mark dirty, a queued
+        // Test cannot write its draft onto the live command, and a
+        // queued capture cannot hide the main window for a dialog
+        // that no longer exists. A validation reject never claims
+        // the session (the OK handler only calls `finish_dialog` on
+        // `Ok`), so retrying stays possible.
+        let session = Rc::new(RefCell::new(DialogSession {
+            finished: false,
+            on_closed: Some(Box::new(|_, _| {})),
+            prevent_form_close: Rc::new(Cell::new(false)),
+        }));
+        assert!(!session_finished(&session));
+        // Simulated rejected OK: no finish, still live for retry.
+        assert!(!session_finished(&session));
+        session.borrow_mut().finished = true;
+        assert!(session_finished(&session));
+        assert!(session_finished(&session));
+    }
+
+    /// Source pin (the callbacks need a live window): all five OK
+    /// handlers check the finished flag before `mark_dirty`, the
+    /// Test handlers before evaluating (which writes the draft onto
+    /// the live command), and every auxiliary callback with effects
+    /// outside the form (help, colour pick, F2 sample, rect/image
+    /// capture) checks it too, as do the picker/overlay write-back
+    /// closures and the capture restore that re-shows the dialog.
+    /// Cancel/native-X need no extra guard — their only effect is
+    /// `finish_dialog`, which is already single-shot. The RGB
+    /// text-changed sync only touches the form's own swatch.
+    #[test]
+    fn batch3_close_paths_are_single_shot() {
+        let src = include_str!("dialogs_edit3.rs");
+        // Needles are concatenated so this test does not count itself.
+        let entry_guard = concat!("if session_finished(&", "session) {");
+        let writeback_guard = concat!("if session_finished(&", "session2) {");
+        // 5 OK + 3 test + 3 help + 3 pick + 3 F2 + 4 capture-rect
+        // + 2 capture-image entry guards, plus the restore guard in
+        // the hide-setter macro.
+        assert_eq!(src.matches(entry_guard).count(), 24);
+        // 3 colour-pick + 4 rect + 2 image write-back closures.
+        assert_eq!(src.matches(writeback_guard).count(), 9);
+        let hide_setter = concat!("dialog_hide_setter!(&f, &", "session)");
+        assert_eq!(src.matches(hide_setter).count(), 9);
+        // Picker minimize/maximize and overlay drag-begin also stop
+        // once their window's first exit claimed it.
+        let aux_guard = concat!("if finished.", "get() {");
+        assert_eq!(src.matches(aux_guard).count(), 3);
+        // Each OK guard precedes its mark_dirty call.
+        for chunk in src.split("form.on_ok_pressed").skip(1).take(5) {
+            let guard = chunk.find("session_finished").expect("OK guard");
+            let dirty = chunk.find("mark_dirty").expect("OK mark_dirty");
+            assert!(guard < dirty, "OK guard must run before mark_dirty");
+        }
+        // Each Test guard precedes the draft evaluation.
+        for chunk in src.split("form.on_test_pressed").skip(1).take(3) {
+            let guard = chunk.find("session_finished").expect("Test guard");
+            let eval = chunk.find("notify_test_eval").expect("Test eval");
+            assert!(guard < eval, "Test guard must run before evaluation");
+        }
     }
 }
