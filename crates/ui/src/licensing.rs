@@ -24,7 +24,8 @@
 //! restart the application." and exits the app (inside `Register`
 //! itself), `Wrong` shows "This serial number is invalid", `Expired`
 //! shows the "Serial expired" upgrade Yes/No prompt (Yes -> upgrade
-//! URL). See [`RegisterFeedback`] / [`trial_register_feedback`].
+//! URL). The shell applies those steps in `apply_register_result`
+//! (`dialog_shell.rs`).
 //!
 //! Updater: `is_new_version_available` stays `false` — the specified
 //! plaintext-HTTP `getversion.ashx` channel is dead and was already
@@ -93,7 +94,12 @@ impl LicenseState {
     /// "Registered to:" line.
     pub fn registered_user(&self) -> Option<&str> {
         if self.is_licensed() {
-            Some(self.email.as_str())
+            // Verification accepts a stored record with surrounding
+            // whitespace (hand-edited file, imported value); the
+            // display form must not carry it into the window title
+            // or the About line (a trailing newline would forge an
+            // extra line there).
+            Some(self.email.trim())
         } else {
             None
         }
@@ -135,7 +141,10 @@ impl LicenseState {
     /// `AboutForm` ctor `lblDescription` — `"Registered to: \n{user}"` or
     /// `"UNREGISTERED"` (delegates to the `dialogs_misc` port).
     pub fn about_description(&self) -> String {
-        about_description_text(self.registered_user())
+        match self.registered_user() {
+            Some(user) => about_description_text(Some(&display_registered_user(user))),
+            None => about_description_text(None),
+        }
     }
 
     /// `LicenseChecker.VerifySerialNumber()` mapped onto the UI enum:
@@ -143,7 +152,10 @@ impl LicenseState {
     /// "nothing stored"), signature/format failure -> `Invalid`, expiry
     /// -> `Expired`, success -> `Ok`.
     pub fn verify_serial(&self) -> LicenseVerify {
-        if self.email.is_empty() || self.code.is_empty() {
+        // Whitespace-only counts as empty, matching the engine's
+        // empty-credential rule: a stored record of blanks is
+        // "nothing stored", not a failed signature.
+        if self.email.trim().is_empty() || self.code.trim().is_empty() {
             return LicenseVerify::NotRegistered;
         }
         match eng::verify_credentials(&self.email, &self.code) {
@@ -156,7 +168,7 @@ impl LicenseState {
     /// `LicenseChecker.Register(user, serial)`: trims the inputs,
     /// verifies, and on `OK` persists `Email`/`Code` (the specified then shows
     /// the thank-you MessageBox and exits — the caller performs those
-    /// UI steps via [`RegisterFeedback`]).
+    /// UI steps from the returned verdict).
     ///
     /// Returns `Err` when the credential write fails — the specified
     /// `regKey.SetValue`/`File.WriteAllText` throw propagates out of the
@@ -166,18 +178,52 @@ impl LicenseState {
     pub fn register(&self, username: &str, serial: &str) -> std::io::Result<LicenseVerify> {
         let username = username.trim();
         let serial = serial.trim();
-        // `VerifySerialNumber(user, serial)` rejects empty credentials
-        // before the bypass regex can match the serial alone.
+        // A pasted field orders of magnitude past any real username
+        // or serial (a serial is well under a hundred characters)
+        // is rejected up front instead of feeding megabytes through
+        // verification on the UI thread on every retry click.
+        if username.chars().count() > MAX_REGISTER_FIELD_CHARS
+            || serial.chars().count() > MAX_REGISTER_FIELD_CHARS
+        {
+            return Ok(LicenseVerify::Invalid);
+        }
+        // Empty credentials are rejected before the serial pattern
+        // can match on its own. A username of nothing but paste
+        // artefacts (zero-width / BOM / control characters) is
+        // empty in every sense that matters, even though `trim`
+        // leaves it non-empty.
+        let cleaned = cleaned_register_username(username);
+        if cleaned.is_empty() || serial.is_empty() {
+            return Ok(LicenseVerify::Invalid);
+        }
+        let persist = |name: &str| -> std::io::Result<LicenseVerify> {
+            let record = LicenseRecord {
+                email: name.to_string(),
+                code: serial.to_string(),
+            };
+            settings_store::save_license(&record)?;
+            Ok(LicenseVerify::Ok)
+        };
         match eng::verify_credentials(username, serial) {
-            eng::VerifyResult::Ok => {
-                let record = LicenseRecord {
-                    email: username.to_string(),
-                    code: serial.to_string(),
-                };
-                settings_store::save_license(&record)?;
-                Ok(LicenseVerify::Ok)
-            }
+            eng::VerifyResult::Ok => persist(username),
             eng::VerifyResult::Expired => Ok(LicenseVerify::Expired),
+            eng::VerifyResult::Wrong if cleaned != username => {
+                // The serial side already drops paste artefacts
+                // (whitespace, control and format characters from a
+                // PDF / web page / rich-text email); the username
+                // side did not, so a line-wrapped or zero-width-
+                // carrying paste failed as "invalid serial" with no
+                // hint. Retry with the artefacts removed and persist
+                // the form that actually verifies — a strict
+                // superset: the exact form above wins whenever it
+                // verifies, so a username that legitimately contains
+                // spaces is unaffected.
+                match eng::verify_credentials(&cleaned, serial) {
+                    eng::VerifyResult::Ok => persist(&cleaned),
+                    eng::VerifyResult::Expired => Ok(LicenseVerify::Expired),
+                    eng::VerifyResult::Wrong => Ok(LicenseVerify::Invalid),
+                }
+            }
             eng::VerifyResult::Wrong => Ok(LicenseVerify::Invalid),
         }
     }
@@ -226,13 +272,23 @@ impl LicenseState {
     /// run. `days_left` is unused on that branch, so a placeholder 0
     /// is passed without calling [`Self::trial_days_left`].
     pub fn trial_view(&self) -> TrialView {
-        let serial_expired = self.verify_serial() == LicenseVerify::Expired;
-        let days_left = if serial_expired {
-            0
-        } else {
-            self.trial_days_left()
-        };
-        trial_view(days_left, serial_expired)
+        // Only a launch that can actually use the trial may start
+        // its clock (see `starts_trial_clock_on_launch`): an
+        // `Expired` serial gets the serial-expired caption, and a
+        // licensed (`Ok`) record reaching this view — the Register
+        // dialog stays reachable when the startup menu snapshot is
+        // stale — must not create the marker and burn trial days
+        // the user is not using. The day count is unused on the
+        // expired branch and only feeds the caption on the licensed
+        // one, so placeholders are passed without touching the
+        // marker.
+        match self.verify_serial() {
+            LicenseVerify::Expired => trial_view(0, true),
+            LicenseVerify::Ok => trial_view(TRIAL_LENGTH_DAYS, false),
+            LicenseVerify::NotRegistered | LicenseVerify::Invalid => {
+                trial_view(self.trial_days_left(), false)
+            }
+        }
     }
 
     /// Help > Register... path: `new TrialForm()` + `DisableEvaluateBtn()`
@@ -250,8 +306,73 @@ impl LicenseState {
 /// `" (UNLICENSED)"`.
 pub fn title_suffix_for(registered_user: Option<&str>) -> String {
     match registered_user {
-        Some(user) => format!(" (licensed to {user})"),
+        Some(user) => format!(" (licensed to {})", display_registered_user(user)),
         None => " (UNLICENSED)".to_string(),
+    }
+}
+
+/// Upper bound for one Register field. Real serials are well under a
+/// hundred characters and usernames are names or email addresses, so
+/// this only ever rejects paste accidents.
+const MAX_REGISTER_FIELD_CHARS: usize = 4096;
+
+/// Username with paste artefacts removed: whitespace (including
+/// non-breaking and other Unicode spaces a line wrap introduces),
+/// control characters, and invisible format characters (zero-width
+/// space/joiners, BOM, bidi controls). Used only as a retry form in
+/// [`LicenseState::register`] after the exact form fails.
+fn cleaned_register_username(username: &str) -> String {
+    username
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !c.is_control()
+                && !matches!(
+                    *c,
+                    '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
+        .collect()
+}
+
+/// Registered-user name as it may appear in the window title and the
+/// About line: one line (whitespace/control runs collapse to a single
+/// space, so a stored newline cannot forge an extra line), no bidi
+/// or zero-width format characters, and length-bounded so an extreme
+/// stored name cannot blow up the title.
+fn display_registered_user(user: &str) -> String {
+    const MAX_DISPLAY_CHARS: usize = 256;
+    let mut out = String::new();
+    let mut pending_space = false;
+    for c in user.chars() {
+        if c.is_whitespace() || c.is_control() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if matches!(
+            c,
+            '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        ) {
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(c);
+    }
+    if out.chars().count() > MAX_DISPLAY_CHARS {
+        let mut bounded: String = out.chars().take(MAX_DISPLAY_CHARS - 1).collect();
+        bounded.push('\u{2026}');
+        bounded
+    } else {
+        out
     }
 }
 
@@ -383,7 +504,7 @@ pub fn apply_update_prompt(choice: UpdatePromptChoice, settings: &mut Settings) 
 /// `LicenseChecker.Register(user, serial)` and **discards the return
 /// value**, but `Register`'s own side effects still run: `OK` persists +
 /// thank-you box + `Application.Exit`, `Wrong` shows the invalid box.
-/// The shell applies [`trial_register_feedback`] for those.
+/// The shell applies the same result handling for those.
 pub fn update_fail_serial_attempt(
     username: &str,
     serial: &str,
@@ -493,6 +614,118 @@ mod tests {
             LicenseVerify::Expired
         );
         assert_eq!(lic.verify_serial(), LicenseVerify::NotRegistered);
+    }
+
+    #[test]
+    fn whitespace_only_stored_credentials_are_not_registered() {
+        // Blanks in the stored record are "nothing stored", not a
+        // failed signature — same empty rule the engine applies.
+        for (email, code) in [("  ", "AAAA-BBBB-CCCC-DDDD"), ("jane", " \t\n"), (" ", " ")] {
+            let lic = LicenseState::new(email, code);
+            assert_eq!(lic.verify_serial(), LicenseVerify::NotRegistered);
+            assert!(!lic.is_licensed());
+            assert!(lic.starts_trial_clock_on_launch());
+        }
+    }
+
+    #[test]
+    fn register_format_only_username_is_invalid_not_expired() {
+        let lic = LicenseState::new("", "");
+        // Zero-width / BOM / bidi-only usernames survive `trim`, so
+        // they used to reach verification and surface the Expired
+        // upgrade prompt for an effectively empty field.
+        for name in ["\u{200b}", " \u{feff}\u{200d} ", "\u{202e}"] {
+            assert_eq!(
+                lic.register(name, "AAAA-BBBB-CCCC-DDDD").unwrap(),
+                LicenseVerify::Invalid,
+                "username {name:?}"
+            );
+        }
+        assert_eq!(lic.verify_serial(), LicenseVerify::NotRegistered);
+    }
+
+    #[test]
+    fn register_extreme_paste_is_rejected_without_verifying() {
+        let lic = LicenseState::new("", "");
+        // Past the cap the verdict is Invalid even when the paste
+        // contains a serial-shaped substring that would otherwise
+        // classify Expired — no megabyte verification on retry.
+        let huge_name = "a".repeat(MAX_REGISTER_FIELD_CHARS + 1);
+        assert_eq!(
+            lic.register(&huge_name, "AAAA-BBBB-CCCC-DDDD").unwrap(),
+            LicenseVerify::Invalid
+        );
+        let huge_serial = format!(
+            "{}AAAA-BBBB-CCCC-DDDD",
+            "x".repeat(MAX_REGISTER_FIELD_CHARS)
+        );
+        assert_eq!(
+            lic.register("jane", &huge_serial).unwrap(),
+            LicenseVerify::Invalid
+        );
+        // At the cap the field still verifies normally.
+        let at_cap_name = "a".repeat(MAX_REGISTER_FIELD_CHARS);
+        assert_eq!(
+            lic.register(&at_cap_name, "AAAA-BBBB-CCCC-DDDD").unwrap(),
+            LicenseVerify::Expired
+        );
+        assert_eq!(lic.verify_serial(), LicenseVerify::NotRegistered);
+    }
+
+    #[test]
+    fn cleaned_username_drops_paste_artefacts_only() {
+        // Line-wrap space, NBSP, tab/newline, zero-width, BOM and
+        // bidi controls go; real name characters (including
+        // non-ASCII letters) stay.
+        assert_eq!(
+            cleaned_register_username(" jane@exa mple.com\u{200b} "),
+            "jane@example.com"
+        );
+        assert_eq!(cleaned_register_username("Jane\u{00a0}Smith"), "JaneSmith");
+        assert_eq!(
+            cleaned_register_username("Nguy\u{1ec5}n\tV\u{0103}n"),
+            "Nguy\u{1ec5}nV\u{0103}n"
+        );
+        assert_eq!(cleaned_register_username("\u{feff}\u{202e}"), "");
+        // A bogus serial stays Invalid on both the exact and the
+        // cleaned retry form, and nothing persists.
+        let lic = LicenseState::new("", "");
+        assert_eq!(
+            lic.register("jane @example.com", "bogus").unwrap(),
+            LicenseVerify::Invalid
+        );
+        assert_eq!(lic.verify_serial(), LicenseVerify::NotRegistered);
+    }
+
+    #[test]
+    fn display_name_is_single_line_and_bounded() {
+        // A stored newline/control run cannot forge an extra line
+        // in the title or About text; bidi/zero-width chars drop.
+        assert_eq!(
+            title_suffix_for(Some("  Jane\nSmith\r\t ")),
+            " (licensed to Jane Smith)"
+        );
+        assert_eq!(
+            display_registered_user("Jane\u{202e} \u{200b}Smith"),
+            "Jane Smith"
+        );
+        let long = "a".repeat(300);
+        let shown = display_registered_user(&long);
+        assert_eq!(shown.chars().count(), 256);
+        assert!(shown.ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn expired_serial_trial_view_needs_no_marker() {
+        // The serial-expired branch must not touch the trial marker
+        // (safe to call here): caption shown, Evaluate disabled.
+        let lic = LicenseState::new("jane", "AAAA-BBBB-CCCC-DDDD");
+        let view = lic.trial_view();
+        assert!(view.show_serial_expired);
+        assert!(!view.evaluate_enabled);
+        let register = lic.register_view();
+        assert!(register.show_serial_expired);
+        assert!(!register.evaluate_enabled);
     }
 
     #[test]
