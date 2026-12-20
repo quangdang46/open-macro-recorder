@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Four more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head 3d1a9e4: engine interrupt 8/0, ui
+  palette/insert_spec 12/0, launcher bin click filters 6/0
+  under Xvfb, `-j1`; interrupt cross-check for
+  x86_64-pc-windows-gnu and aarch64-apple-darwin pass):
+  interrupt cleanup is serialized and deduped, picks up
+  cleanups registered mid-pass, guards re-entrancy, a second
+  signal/console event during cleanup force-exits instead of
+  queueing behind a wedge, the signal pipe write end is
+  non-blocking, a broken pipe restores the default handler,
+  and a failed install no longer latches the process without
+  handlers for life; launcher Ctrl+Shift+click unions the
+  anchor range into the existing selection like the command
+  list (stale anchor re-anchors, stale selected ids drop,
+  ghost rows in view survive); palette entries without an
+  icon fall back to the documented default instead of a blank
+  rail button (separators stay blank); and insert-spec
+  coverage/entry-shape invariants are pinned with no
+  behaviour change. Residuals: a second signal arriving
+  before the first is read still queues (bounded by the 2s
+  watchdog), a narrow late-registration race and partial
+  sigaction success remain, GUI-quit cleanup has no watchdog,
+  the palette fallback icon renders 16px (no 24px asset),
+  launcher click routing is unit-verified only, and real
+  Windows/macOS/desktop behaviour remains DOC-20.
+- Four more audit slices merged 2026-12-20 (targeted tests green
   on the merged head e3aa708: engine recording 52/0, ui
   command_list/type_ahead/tray/context_nav/popup_nav 85/0,
   `-j1`): recording saturates extreme mouse coordinates instead
