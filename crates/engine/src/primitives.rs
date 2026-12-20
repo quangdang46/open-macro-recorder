@@ -861,39 +861,21 @@ pub(crate) fn is_collation_ignorable(c: char) -> bool {
     )
 }
 
-/// Per-char comparison under en-US linguistic rules: ordinal equality
-/// plus the probed U+212A KELVIN SIGN == 'K' equivalence (symmetric).
+/// Canonical form for the per-char comparison under en-US
+/// linguistic rules: ordinal, plus the probed U+212A KELVIN SIGN
+/// == 'K' equivalence (symmetric). Comparison is equality of
+/// canonical forms, so search algorithms may canonicalize both
+/// sides up front.
+fn culture_canon(c: char) -> char {
+    if c == '\u{212A}' {
+        'K'
+    } else {
+        c
+    }
+}
+
 fn culture_char_eq(hay: char, needle: char) -> bool {
-    fn canon(c: char) -> char {
-        if c == '\u{212A}' {
-            'K'
-        } else {
-            c
-        }
-    }
-    canon(hay) == canon(needle)
-}
-
-/// Non-ignorable chars of `s` paired with their UTF-16 unit offset.
-fn significant_units(s: &str) -> Vec<(usize, char)> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    for c in s.chars() {
-        if !is_collation_ignorable(c) {
-            out.push((pos, c));
-        }
-        pos += c.len_utf16();
-    }
-    out
-}
-
-/// `needle`'s significant chars (ignorable chars skipped — matching
-/// .NET, which ignores them on BOTH sides of the comparison).
-fn needle_units(needle: &str) -> Vec<char> {
-    needle
-        .chars()
-        .filter(|&c| !is_collation_ignorable(c))
-        .collect()
+    culture_canon(hay) == culture_canon(needle)
 }
 
 /// Port of `String.IndexOf(string)` (CurrentCulture): returns the
@@ -901,22 +883,65 @@ fn needle_units(needle: &str) -> Vec<char> {
 /// matched char (leading ignorables are not part of the match).
 /// `None` when no match. An effectively-empty needle matches at 0,
 /// like .NET `IndexOf("")`.
+///
+/// Knuth-Morris-Pratt over the significant (non-ignorable) chars,
+/// streamed: the haystack can be a full clipboard snapshot (tens
+/// of MiB) searched for long user text, so neither the O(n*m)
+/// rescans of a naive search nor a per-char haystack allocation
+/// are acceptable — a repetitive haystack with a near-matching
+/// needle hung playback for minutes. Extra memory is O(needle):
+/// the failure table plus a ring of the last `needle.len()`
+/// significant chars' UTF-16 offsets, which is all a completed
+/// match needs to report its start.
 pub fn culture_index_of(haystack: &str, needle: &str) -> Option<usize> {
-    let needle = needle_units(needle);
+    let needle: Vec<char> = needle
+        .chars()
+        .filter(|&c| !is_collation_ignorable(c))
+        .map(culture_canon)
+        .collect();
     if needle.is_empty() {
         return Some(0);
     }
-    let hay = significant_units(haystack);
-    if hay.len() < needle.len() {
-        return None;
+    let n = needle.len();
+    // KMP failure table: lps[i] = length of the longest proper
+    // prefix of needle[..=i] that is also a suffix of it.
+    let mut lps = vec![0usize; n];
+    let mut len = 0usize;
+    for i in 1..n {
+        while len > 0 && needle[i] != needle[len] {
+            len = lps[len - 1];
+        }
+        if needle[i] == needle[len] {
+            len += 1;
+        }
+        lps[i] = len;
     }
-    'outer: for i in 0..=(hay.len() - needle.len()) {
-        for (j, &nc) in needle.iter().enumerate() {
-            if !culture_char_eq(hay[i + j].1, nc) {
-                continue 'outer;
+    let mut offsets = vec![0usize; n];
+    let mut matched = 0usize; // significant chars matched so far
+    let mut sig_idx = 0usize; // significant chars seen so far
+    let mut pos = 0usize; // UTF-16 unit offset of the current char
+    for c in haystack.chars() {
+        let cur_pos = pos;
+        pos += c.len_utf16();
+        if is_collation_ignorable(c) {
+            continue;
+        }
+        offsets[sig_idx % n] = cur_pos;
+        sig_idx += 1;
+        let cc = culture_canon(c);
+        while matched > 0 && cc != needle[matched] {
+            matched = lps[matched - 1];
+        }
+        if cc == needle[matched] {
+            matched += 1;
+            if matched == n {
+                // Match covers significant chars
+                // [sig_idx - n, sig_idx); its first char's offset
+                // is still in the ring (the next write to that
+                // slot would be significant char sig_idx itself).
+                return Some(offsets[(sig_idx - n) % n]);
             }
         }
-        return Some(hay[i].0);
     }
     None
 }
@@ -930,37 +955,32 @@ pub fn culture_contains(haystack: &str, needle: &str) -> bool {
 /// `String.StartsWith(string)` (CurrentCulture): the first
 /// non-ignorable chars of `haystack` must match `needle` in order
 /// (collation-ignorables on either side skipped; Kelvin == 'K').
+/// Streamed from the front — callers run this against every macro
+/// line (which can carry megabytes of typed text) once per known
+/// prefix, so it must stop after `needle` chars instead of
+/// materializing the whole haystack.
 pub fn culture_starts_with(haystack: &str, needle: &str) -> bool {
-    let needle = needle_units(needle);
-    if needle.is_empty() {
-        return true;
-    }
-    let hay = significant_units(haystack);
-    if hay.len() < needle.len() {
-        return false;
-    }
+    let mut hay = haystack.chars().filter(|&c| !is_collation_ignorable(c));
     needle
-        .iter()
-        .enumerate()
-        .all(|(j, &nc)| culture_char_eq(hay[j].1, nc))
+        .chars()
+        .filter(|&c| !is_collation_ignorable(c))
+        .all(|nc| hay.next().is_some_and(|hc| culture_char_eq(hc, nc)))
 }
 
 /// `String.EndsWith(string)` (CurrentCulture): the last
 /// non-ignorable chars of `haystack` must match `needle` in order.
+/// Streamed from the back for the same reason as
+/// [`culture_starts_with`].
 pub fn culture_ends_with(haystack: &str, needle: &str) -> bool {
-    let needle = needle_units(needle);
-    if needle.is_empty() {
-        return true;
-    }
-    let hay = significant_units(haystack);
-    if hay.len() < needle.len() {
-        return false;
-    }
-    let off = hay.len() - needle.len();
+    let mut hay = haystack
+        .chars()
+        .rev()
+        .filter(|&c| !is_collation_ignorable(c));
     needle
-        .iter()
-        .enumerate()
-        .all(|(j, &nc)| culture_char_eq(hay[off + j].1, nc))
+        .chars()
+        .rev()
+        .filter(|&c| !is_collation_ignorable(c))
+        .all(|nc| hay.next().is_some_and(|hc| culture_char_eq(hc, nc)))
 }
 
 /// Byte offset of UTF-16 unit `unit` in `s` — the inverse of
@@ -1161,6 +1181,54 @@ mod tests {
         assert!(!r.contains(31, 20));
         assert!(!r.contains(10, 41));
         assert!(!r.contains(9, 20));
+    }
+
+    #[test]
+    fn culture_search_semantics_ignorable_kelvin_overlap() {
+        // Pins the exact match semantics any search implementation
+        // must keep: ignorables skipped on both sides, U+212A == 'K',
+        // UTF-16 offset of the first significant matched char, and
+        // overlapping/partial-prefix matches found at the earliest
+        // position.
+        assert_eq!(culture_index_of("\u{AD}ab\u{AD}c", "abc"), Some(1));
+        assert_eq!(culture_index_of("abc", "a\u{AD}bc"), Some(0));
+        assert_eq!(culture_index_of("x\u{212A}ey", "Key"), Some(1));
+        assert_eq!(culture_index_of("xKey", "\u{212A}ey"), Some(1));
+        assert_eq!(culture_index_of("aaaa", "aaa"), Some(0));
+        assert_eq!(culture_index_of("aaab", "aab"), Some(1));
+        assert_eq!(culture_index_of("ababababc", "ababc"), Some(4));
+        assert_eq!(culture_index_of("abc", ""), Some(0));
+        assert_eq!(culture_index_of("abc", "\u{AD}"), Some(0));
+        assert_eq!(culture_index_of("", "a"), None);
+        assert_eq!(culture_index_of("ab", "abc"), None);
+        assert!(culture_starts_with("\u{AD}Key", "\u{212A}ey"));
+        assert!(!culture_starts_with("Key", "Keys"));
+        assert!(culture_starts_with("anything", ""));
+        assert!(culture_ends_with("file.mcr\u{AD}", ".mcr"));
+        assert!(!culture_ends_with("file.mcr", "x.mcr"));
+        assert!(culture_ends_with("anything", ""));
+    }
+
+    #[test]
+    fn culture_index_of_repetitive_haystack_is_not_quadratic() {
+        // IF CLIPBOARD Contains searches clipboard text (capped at
+        // 32 MiB) for user text: a repetitive haystack with a long
+        // near-matching needle must not degrade to O(n*m) — at this
+        // size the naive scan needs billions of comparisons and the
+        // playback thread hangs for seconds to minutes.
+        let haystack = "a".repeat(2_000_000);
+        let needle = format!("{}b", "a".repeat(2_000));
+        let start = std::time::Instant::now();
+        assert_eq!(culture_index_of(&haystack, &needle), None);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "culture_index_of took {:?} on a repetitive haystack",
+            start.elapsed()
+        );
+        // A match at the very end is still found at its exact offset.
+        let haystack = format!("{}b", "a".repeat(100_000));
+        let needle = format!("{}b", "a".repeat(2_000));
+        assert_eq!(culture_index_of(&haystack, &needle), Some(98_000));
     }
 
     #[test]
