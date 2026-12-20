@@ -2619,6 +2619,23 @@ evidence from the named platform before it is marked done.
   as registered (heal leaves it); real Windows/macOS/desktop
   behaviour remains DOC-20.
 
+- Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head 1eff221: app ui_scale 8/0, ui dock_reopen +
+  file_drop 22/0 Xvfb, `-j1`): absurd `SLINT_SCALE_FACTOR` values
+  outside 0.1..=10.0 (e.g. a percent typed as `150`) now fall back
+  to the saved setting/native DPI instead of opening an unusable
+  giant/tiny window; the macOS Dock reopen handler returns YES so
+  AppKit default handling (deminiaturise/raise) runs instead of
+  being suppressed, with the queue still restoring hidden-to-tray;
+  and file-drop notices account for every dropped item (overflow
+  weights past the 8-notice cap), render one bounded escaped line
+  each (no forged notice lines from crafted names), and dedup
+  launcher entries by path component (`.`/`//`/Windows case and
+  separator variants). Residuals: load-error text in
+  `handle_file_drop` still inserts the path verbatim (a newline in
+  a name can forge a line there); real Dock behaviour and other
+  Windows/macOS/desktop behaviour remain DOC-20.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
