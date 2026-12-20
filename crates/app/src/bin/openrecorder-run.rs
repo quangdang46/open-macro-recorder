@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result};
 use openrecorder_app as app;
 
-const USAGE: &str = "usage: openrecorder-run [file.mcrpack|file.exe|file.mcr]";
+const USAGE: &str = "usage: openrecorder-run [--] [file.mcrpack|file.exe|file.mcr]";
 
 /// Whether `arg` looks like an option (leading `-` byte). Byte-wise
 /// so a non-UTF-8 name is classified without lossy conversion: the
@@ -69,6 +69,24 @@ fn unknown_flags<'a>(argv: &'a [OsString]) -> Vec<&'a OsString> {
         .collect()
 }
 
+/// Hint for an unknown dash-arg that is really a dash-leading file
+/// name (or a bare `-`): point at the `--` spelling instead of
+/// leaving the user to guess why their file is an "option". A
+/// typo'd flag (`--bogus`) gets no hint.
+fn unknown_flag_hint(flag: &OsStr) -> Option<String> {
+    let text = flag.to_str()?;
+    let lower = text.to_ascii_lowercase();
+    if text == "-"
+        || lower.ends_with(".mcr")
+        || lower.ends_with(".mcrpack")
+        || lower.ends_with(".exe")
+    {
+        Some(format!("for a dash-leading file path use `-- {text}`"))
+    } else {
+        None
+    }
+}
+
 fn payload_arg(argv: &[OsString]) -> Result<Option<(String, app::PayloadSource)>> {
     // `--` ends option scanning so dash-leading filenames work
     // (`openrecorder-run -- -odd.mcr`); the specified behaviour runner ignores
@@ -77,8 +95,16 @@ fn payload_arg(argv: &[OsString]) -> Result<Option<(String, app::PayloadSource)>
     let Some(path) = positional.first() else {
         return Ok(None);
     };
+    if positional.iter().any(|p| p.is_empty()) {
+        // An empty positional (a shell variable that expanded
+        // away) is a usage error, not a read of the empty path.
+        anyhow::bail!("empty argument\n{USAGE}");
+    }
     if positional.len() > 1 {
-        anyhow::bail!("{USAGE}");
+        anyhow::bail!(
+            "unexpected extra argument `{}`\n{USAGE}",
+            positional[1].to_string_lossy()
+        );
     }
     app::read_payload_file(&PathBuf::from(path)).map(Some)
 }
@@ -259,6 +285,9 @@ fn main() -> ExitCode {
                 "openrecorder-run: unknown option {}",
                 flag.to_string_lossy()
             );
+            if let Some(hint) = unknown_flag_hint(flag) {
+                openrecorder_engine::err_line!("openrecorder-run: {hint}");
+            }
             openrecorder_engine::err_line!("{USAGE}");
             return ExitCode::FAILURE;
         }
@@ -385,5 +414,39 @@ mod tests {
         let flag = vec![OsString::from_vec(b"-\xff".to_vec())];
         assert_eq!(unknown_flags(&flag).len(), 1);
         assert!(positional_args(&flag).is_empty());
+    }
+
+    #[test]
+    fn empty_and_extra_positionals_are_named() {
+        // An empty positional (a shell variable that expanded away)
+        // is a usage error, not a read of the empty path.
+        for parts in [vec![""], vec!["--", ""]] {
+            let err = payload_arg(&argv(&parts)).unwrap_err();
+            assert!(format!("{err:#}").contains("empty"), "{parts:?}: {err:#}");
+        }
+        // Extra positionals are named, including dash names after
+        // `--`, so the user can see which argument to drop.
+        let err = payload_arg(&argv(&["a.mcr", "b.mcr"])).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected extra argument `b.mcr`"),
+            "{err:#}"
+        );
+        let err = payload_arg(&argv(&["--", "-a.mcr", "-b.mcr"])).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected extra argument `-b.mcr`"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn unknown_dash_file_points_at_double_dash() {
+        let hint = unknown_flag_hint(OsStr::new("-in.mcr")).expect("dash file hint");
+        assert!(hint.contains("-- -in.mcr"), "{hint}");
+        let hint = unknown_flag_hint(OsStr::new("-")).expect("bare dash hint");
+        assert!(hint.contains("-- -"), "{hint}");
+        assert!(unknown_flag_hint(OsStr::new("-pack.mcrpack")).is_some());
+        assert!(unknown_flag_hint(OsStr::new("-macro.exe")).is_some());
+        // A typo'd flag gets no dash-path hint.
+        assert_eq!(unknown_flag_hint(OsStr::new("--bogus")), None);
     }
 }

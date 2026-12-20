@@ -58,7 +58,8 @@ const USAGE: &str = "usage: openrecorder-compile <input.mcr> -o <output.exe> \
      [--pausekey <vk|name>] [--pausekeymod <n>] \
      [--hideplaybox[=true|false]] [--blockinput[=true|false]] \
      [--licensed[=true|false]] [--force]\n\
-     (long options also accept --name=value; VK codes must be within -65535..=255)";
+     (long options also accept --name=value; use -- before a dash-leading \
+     input path; VK codes must be within -65535..=255)";
 
 fn parse_key(value: &str) -> Result<i32> {
     // `.NET int.TryParse` accepts surrounding whitespace — trim so
@@ -240,12 +241,12 @@ fn strip_ascii_prefix_os(value: &OsStr, prefix: &str) -> Option<OsString> {
 }
 
 fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
-    // `--` ends option scanning (dash-leading input paths).
-    let (argv, tail_positional) = match argv.iter().position(|a| a == "--") {
-        Some(i) => (argv[..i].to_vec(), argv[i + 1..].to_vec()),
-        None => (argv.to_vec(), Vec::new()),
-    };
     let mut positional: Vec<OsString> = Vec::new();
+    // Whether a `--flag[=true|false]` option appeared: a stray
+    // `true`/`false` positional then almost certainly came from
+    // the space form (`--hideplaybox false`), which the extra-
+    // positional error points at the `=false` spelling for.
+    let mut saw_bool_flag = false;
     let mut i = 0;
     // Option values must not swallow a following flag (`-o --runner x`
     // used to treat `--runner` as the output path). `inline_val`
@@ -255,16 +256,33 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
     // `--abortkey -1` works while `--abortkey --runner` still errors
     // instead of eating the flag. Empty values are rejected for every
     // value-taking option — `--output=`/`-o ""` would otherwise compile
-    // to a hidden `.exe` in the cwd.
+    // to a hidden `.exe` in the cwd. When the next arg is present but
+    // dash-leading the error names it and the `--name=value` spelling
+    // that accepts it (`-o -x.exe` is not a missing value).
     macro_rules! opt_value {
         ($inline:expr, $flag:expr, numeric) => {{
             let v = match $inline {
                 Some(v) => v.to_string(),
                 None => {
                     i += 1;
-                    match argv.get(i).and_then(|v| v.to_str()) {
-                        Some(v) if !v.starts_with('-') || v.parse::<i32>().is_ok() => v.to_string(),
-                        _ => bail!("{} requires a value\n{USAGE}", $flag),
+                    match argv.get(i) {
+                        None => bail!("{} requires a value\n{USAGE}", $flag),
+                        Some(v) => match v.to_str() {
+                            Some(v) if !v.starts_with('-') || v.parse::<i32>().is_ok() => {
+                                v.to_string()
+                            }
+                            Some(v) => bail!(
+                                "{} requires a value; `{v}` looks like an option \
+                                 (use {}=<value> for a dash-leading value)\n{USAGE}",
+                                $flag,
+                                $flag
+                            ),
+                            None => bail!(
+                                "{} requires a value; `{}` is not valid UTF-8\n{USAGE}",
+                                $flag,
+                                v.to_string_lossy()
+                            ),
+                        },
                     }
                 }
             };
@@ -277,20 +295,39 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
     // Path-valued options (`-o`, `--runner`): the next arg is taken
     // verbatim as an OS string (non-UTF-8 paths survive); the
     // `--name=value` forms are handled before the UTF-8 match below.
+    // `$inline` is the long spelling for the dash-leading hint
+    // (`-o` itself has no `=` form).
     macro_rules! opt_path_value {
-        ($flag:expr) => {{
+        ($flag:expr, $inline:expr) => {{
             i += 1;
             let v = match argv.get(i) {
-                Some(v) if v.as_encoded_bytes().first() != Some(&b'-') => v.clone(),
-                _ => bail!("{} requires a value\n{USAGE}", $flag),
+                None => bail!("{} requires a value\n{USAGE}", $flag),
+                Some(v) if v.is_empty() => {
+                    bail!("{} requires a non-empty value\n{USAGE}", $flag)
+                }
+                Some(v) if v.as_encoded_bytes().first() == Some(&b'-') => bail!(
+                    "{} requires a value; `{}` looks like an option \
+                     (use {}={} for a dash-leading path)\n{USAGE}",
+                    $flag,
+                    v.to_string_lossy(),
+                    $inline,
+                    v.to_string_lossy()
+                ),
+                Some(v) => v.clone(),
             };
-            if v.is_empty() {
-                bail!("{} requires a non-empty value\n{USAGE}", $flag);
-            }
             PathBuf::from(v)
         }};
     }
     while i < argv.len() {
+        // `--` ends option scanning (dash-leading input paths):
+        // everything after the FIRST `--` is positional, including
+        // a second `--`. Handled in-loop, not by pre-splitting, so
+        // `-o -- -x.exe` reports the dash-leading value problem
+        // instead of a plain missing value.
+        if argv[i] == "--" {
+            positional.extend(argv[i + 1..].iter().cloned());
+            break;
+        }
         // `--output=<path>` / `--runner=<path>` first, byte-wise, so
         // a non-UTF-8 value is not rejected (or mangled) by `to_str`.
         let mut handled_path_inline = false;
@@ -328,10 +365,10 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
         };
         match name {
             "-o" | "--output" => {
-                args.output = Some(opt_path_value!(name));
+                args.output = Some(opt_path_value!(name, "--output"));
             }
             "--runner" => {
-                args.runner = Some(opt_path_value!(name));
+                args.runner = Some(opt_path_value!(name, "--runner"));
             }
             "--abortkey" => {
                 args.settings.abort_play_key = parse_key(&opt_value!(inline_val, name, numeric))?;
@@ -348,6 +385,7 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                     eng::HotkeyModifiers(parse_mod(&opt_value!(inline_val, name, numeric))?);
             }
             "--hideplaybox" => {
+                saw_bool_flag = true;
                 // Bare flag sets; `=false` unsets a value seeded from
                 // settings.json (a bare flag could never unset it).
                 args.settings.hide_play_wnd = match inline_val {
@@ -356,12 +394,14 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                 };
             }
             "--blockinput" => {
+                saw_bool_flag = true;
                 args.settings.block_input_on_playback = match inline_val {
                     Some(v) => parse_bool_flag(v, name)?,
                     None => true,
                 };
             }
             "--licensed" => {
+                saw_bool_flag = true;
                 // Bare flag forces licensed; `=false` forces the trial
                 // cap even when the store holds a valid licence.
                 args.licensed_override = Some(match inline_val {
@@ -381,14 +421,45 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                 bail!("unknown option `{arg}`\n{USAGE}");
             }
             "-V" | "--version" => return Ok(Parsed::Version),
-            _ if name.starts_with('-') => bail!("unknown option `{arg}`\n{USAGE}"),
+            _ if name.starts_with('-') => {
+                // A dash-leading `.mcr` name (or a bare `-`) is a
+                // path the user forgot to separate, not a typo'd
+                // flag: point at the `--` spelling (options first).
+                if arg == "-" || arg.to_ascii_lowercase().ends_with(".mcr") {
+                    bail!(
+                        "unknown option `{arg}` (for a dash-leading input path \
+                         use `-- {arg}`, with options before the `--`)\n{USAGE}"
+                    );
+                }
+                bail!("unknown option `{arg}`\n{USAGE}")
+            }
             _ => positional.push(OsString::from(arg)),
         }
         i += 1;
     }
-    positional.extend(tail_positional);
-    if positional.len() != 1 {
-        bail!("{USAGE}");
+    if positional.iter().any(|p| p.is_empty()) {
+        // An empty input (a shell variable that expanded away)
+        // otherwise fails later as `cannot read : ...`.
+        bail!("input path must not be empty\n{USAGE}");
+    }
+    match positional.len() {
+        0 => bail!("missing <input.mcr>\n{USAGE}"),
+        1 => {}
+        _ => {
+            let extra = positional[1].to_string_lossy();
+            // `--hideplaybox false` leaves `false` positional: the
+            // boolean options only take the `=true`/`=false` form.
+            let bool_hint = if saw_bool_flag
+                && positional
+                    .iter()
+                    .any(|p| matches!(p.to_str(), Some("true" | "false")))
+            {
+                " (boolean options take =true/=false, not a separate value)"
+            } else {
+                ""
+            };
+            bail!("unexpected extra argument `{extra}`{bool_hint}\n{USAGE}");
+        }
     }
     args.input = PathBuf::from(positional[0].clone());
     let output = args
@@ -667,6 +738,9 @@ mod tests {
 
     #[test]
     fn short_output_rejects_inline_value() {
+        // Neither `-o=x` nor the attached `-ox` form is accepted;
+        // both are loud unknown options, never a silent output.
+        assert!(parse(&["in.mcr", "-oout.exe"]).is_err());
         let err = parse(&["in.mcr", "-o=x"]).unwrap_err();
         assert!(format!("{err:#}").contains("unknown option"), "{err:#}");
     }
@@ -905,6 +979,11 @@ mod tests {
         assert!(matches!(parse(&["--version"]), Ok(Parsed::Version)));
         assert!(matches!(parse(&["-V"]), Ok(Parsed::Version)));
         assert!(parse(&["--version=x"]).is_err());
+        // Help wins over an incomplete invocation, but an unknown
+        // option BEFORE it still errors (options are scanned in
+        // order, so a typo is not masked by a later `--help`).
+        assert!(matches!(parse(&["in.mcr", "--help"]), Ok(Parsed::Help)));
+        assert!(parse(&["--bogus", "--help"]).is_err());
     }
 
     #[test]
@@ -1054,5 +1133,129 @@ mod tests {
         );
         assert_eq!(seeded.get(), 1);
         assert!(!a.settings.hide_play_wnd);
+    }
+
+    #[test]
+    fn dash_leading_path_value_error_points_at_equals_form() {
+        // `-o -x.exe`: a value IS present, it just looks like an
+        // option. Saying only "requires a value" sends the user
+        // looking for a missing argument; the error must name the
+        // dash-leading value and the spelling that accepts it.
+        for (parts, want) in [
+            (vec!["in.mcr", "-o", "-x.exe"], "--output=-x.exe"),
+            (vec!["in.mcr", "--output", "-x.exe"], "--output=-x.exe"),
+            (
+                vec!["in.mcr", "-o", "out.exe", "--runner", "-run"],
+                "--runner=-run",
+            ),
+            // A following known flag is not swallowed as the value,
+            // and the hint still covers a file literally named so.
+            (vec!["in.mcr", "-o", "--force"], "--output=--force"),
+            // `--` is the separator, not an output value: `-o -- -x`
+            // must not report a plain missing value either.
+            (vec!["in.mcr", "-o", "--", "-x.exe"], "--output="),
+        ] {
+            let err = parse(&parts).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("requires a value"), "{parts:?}: {msg}");
+            assert!(msg.contains(want), "{parts:?}: {msg}");
+        }
+        // The `=` forms accept dash-leading paths verbatim, and a
+        // dash-leading input works after `--` (options before it).
+        let a = args_of(parse(&["in.mcr", "--output=-x.exe", "--runner=-run"]).unwrap());
+        assert_eq!(a.output, Some(PathBuf::from("-x.exe")));
+        assert_eq!(a.runner, Some(PathBuf::from("-run")));
+        let a = args_of(parse(&["-o", "out.exe", "--", "-in.mcr"]).unwrap());
+        assert_eq!(a.input, PathBuf::from("-in.mcr"));
+        let a = args_of(parse(&["in.mcr", "--output=--"]).unwrap());
+        assert_eq!(a.output, Some(PathBuf::from("--")));
+        // A second `--` is a positional input named `--`.
+        let a = args_of(parse(&["-o", "out.exe", "--", "--"]).unwrap());
+        assert_eq!(a.input, PathBuf::from("--"));
+    }
+
+    #[test]
+    fn numeric_dash_value_error_names_the_flag_it_looks_like() {
+        let err = parse(&["in.mcr", "-o", "out.exe", "--abortkey", "--runner"]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("--abortkey requires a value"), "{msg}");
+        assert!(msg.contains("--runner"), "{msg}");
+        assert!(msg.contains("--abortkey="), "{msg}");
+        // Genuinely missing at end of argv: plain missing value.
+        let err = parse(&["in.mcr", "-o", "out.exe", "--abortkey"]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--abortkey requires a value"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn empty_missing_and_extra_positionals_are_named() {
+        // An empty input (a shell variable that expanded away) used
+        // to parse fine and fail later as `cannot read : ...`.
+        for parts in [vec!["", "-o", "out.exe"], vec!["-o", "out.exe", "--", ""]] {
+            let err = parse(&parts).unwrap_err();
+            assert!(format!("{err:#}").contains("empty"), "{parts:?}: {err:#}");
+        }
+        // No input at all says so, not just the usage line.
+        for parts in [vec![], vec!["-o", "out.exe"]] {
+            let err = parse(&parts).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("missing <input.mcr>"),
+                "{parts:?}: {err:#}"
+            );
+        }
+        // Extra positionals are named so the user can see which
+        // argument to drop.
+        let err = parse(&["a.mcr", "b.mcr", "-o", "out.exe"]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected extra argument `b.mcr`"),
+            "{err:#}"
+        );
+        // `--hideplaybox false` (space form) leaves `false` as an
+        // extra positional: point at the `=false` spelling.
+        let err = parse(&["in.mcr", "--hideplaybox", "false", "-o", "out.exe"]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unexpected extra argument `false`"), "{msg}");
+        assert!(msg.contains("=false"), "{msg}");
+    }
+
+    #[test]
+    fn unknown_dash_input_points_at_double_dash() {
+        let err = parse(&["-in.mcr", "-o", "out.exe"]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unknown option `-in.mcr`"), "{msg}");
+        assert!(msg.contains("-- -in.mcr"), "{msg}");
+        // A typo'd long flag gets no dash-path hint.
+        let err = parse(&["in.mcr", "-o", "out.exe", "--bogus"]).unwrap_err();
+        assert!(!format!("{err:#}").contains("-- --bogus"), "{err:#}");
+    }
+
+    #[test]
+    fn duplicate_options_last_wins_and_unicode_paths_survive() {
+        // Repeated value/bool options: the last occurrence wins
+        // (script wrappers append overrides), options and the
+        // positional may be interspersed in any order.
+        let a = args_of(
+            parse(&[
+                "-o",
+                "first.exe",
+                "--abortkey",
+                "81",
+                "ünïcode-🎵.mcr",
+                "--output=second-🎵.exe",
+                "--abortkey=82",
+                "--hideplaybox",
+                "--hideplaybox=false",
+                "--force",
+                "--force",
+            ])
+            .unwrap(),
+        );
+        assert_eq!(a.input, PathBuf::from("ünïcode-🎵.mcr"));
+        assert_eq!(a.output, Some(PathBuf::from("second-🎵.exe")));
+        assert_eq!(a.settings.abort_play_key, 82);
+        assert!(!a.settings.hide_play_wnd);
+        assert!(a.force);
     }
 }
