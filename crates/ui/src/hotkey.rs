@@ -493,6 +493,7 @@ fn slint_key_char_vk(c: char) -> Option<i32> {
         '\u{f72f}' => 145,                            // ScrollLock
         '\u{f730}' => 19,                             // Pause
         '\u{f731}' => 44,                             // SysReq / PrintScreen
+        '\u{f734}' => 169,                            // Stop -> BrowserStop (XF86Stop)
         '\u{f735}' => 93,                             // Menu / Apps
         '\u{f748}' => 166,                            // BrowserBack
         _ => return None,
@@ -559,7 +560,11 @@ pub fn vk_for_text(t: &str) -> i32 {
         "ScrollLock" => 145,
         "Pause" => 19,
         "SysReq" => 44, // PrintScreen
-        "Menu" => 93,   // Apps / ContextMenu
+        // BrowserStop, not MediaStop (178): Slint's Stop key is the
+        // XF86Stop "stop current operation" keysym, which the Linux
+        // backend likewise maps to VK 0xA9; XF86AudioStop is separate.
+        "Stop" => 169,
+        "Menu" => 93, // Apps / ContextMenu
         "Back" => 166,  // BrowserBack
         _ => {
             // Production `event.text` delivers the key CHAR for special
@@ -835,6 +840,7 @@ mod tests {
         assert_eq!(vk_for_text("\u{f71b}"), 135); // F24
         assert_eq!(vk_for_text("\u{f72c}"), 33); // PageUp
         assert_eq!(vk_for_text("\u{f72d}"), 34); // PageDown
+        assert_eq!(vk_for_text("\u{f734}"), 169); // Stop -> BrowserStop
         assert_eq!(vk_for_text("\u{f729}"), 36); // Home
         assert_eq!(vk_for_text("\u{f72b}"), 35); // End
         assert_eq!(vk_for_text("\u{f727}"), 45); // Insert
@@ -1003,8 +1009,9 @@ mod tests {
             ("ScrollLock", 145),
             ("Pause", 19),
             ("SysReq", 44), // PrintScreen
+            ("Stop", 169),  // BrowserStop (XF86Stop), not MediaStop
             ("Menu", 93),   // Apps / ContextMenu
-            ("Back", 166),  // Slint's only browser/media-ish Key -> BrowserBack
+            ("Back", 166),  // BrowserBack
         ];
         for &(text, vk) in cases {
             assert_eq!(vk_for_text(text), vk, "vk_for_text({text:?})");
@@ -1013,6 +1020,9 @@ mod tests {
         for f in 1..=24 {
             assert_eq!(vk_for_text(&format!("F{f}")), 111 + f, "F{f}");
         }
+        // Stop round-trips through both renderers as BrowserStop.
+        assert_eq!(key_name(vk_for_text("Stop")), "BrowserStop");
+        assert_eq!(menu_label(vk_for_text("Stop"), 0), "BrowserStop");
     }
 
     /// Printable-key half of `vk_for_text`: US-layout VKs for letters,
@@ -1078,7 +1088,9 @@ mod tests {
             assert_eq!(vk_for_text(name), -1, "{name} must be undeliverable");
         }
         // Media / volume / browser / launch VKs 166-183. Only `Back`
-        // (166 BrowserBack) survives — every other name has no Key variant.
+        // (166 BrowserBack) and `Stop` (169 BrowserStop, pinned in the
+        // named table above) survive, under those Slint names — the
+        // .NET spellings below have no Key variant.
         for name in [
             "BrowserForward", "BrowserRefresh", "BrowserStop",
             "BrowserSearch", "BrowserFavorites", "BrowserHome",
@@ -1155,6 +1167,9 @@ mod tests {
         assert_eq!(slint_key_char_vk('\u{f72f}'), Some(145)); // ScrollLock
         assert_eq!(slint_key_char_vk('\u{f730}'), Some(19)); // Pause
         assert_eq!(slint_key_char_vk('\u{f731}'), Some(44)); // SysReq -> PrintScreen
+        // Stop is an ACTIVE key in key_codes.rs (XF86Stop), unlike the
+        // commented-out slots below: BrowserStop 169, not MediaStop.
+        assert_eq!(slint_key_char_vk('\u{f734}'), Some(169));
         assert_eq!(slint_key_char_vk('\u{f735}'), Some(93)); // Menu -> Apps
         assert_eq!(slint_key_char_vk('\u{f748}'), Some(166)); // Back -> BrowserBack
         // F-key PUA range boundaries: F1..F24 map 112..135.
@@ -1164,10 +1179,9 @@ mod tests {
         assert_eq!(slint_key_char_vk('\u{f71c}'), None); // F25: not in Slint table
         assert_eq!(slint_key_char_vk('\u{f6ff}'), None); // below F1
         // PUA slots commented out in key_codes.rs (Begin, PrintScreen
-        // direct, Stop, Select, Execute, Help, ...) deliver no event.
+        // direct, Select, Execute, Help, ...) deliver no event.
         assert_eq!(slint_key_char_vk('\u{f72a}'), None); // Begin
         assert_eq!(slint_key_char_vk('\u{f72e}'), None); // PrintScreen (use SysReq)
-        assert_eq!(slint_key_char_vk('\u{f734}'), None); // Stop
         assert_eq!(slint_key_char_vk('\u{f741}'), None); // Select
         assert_eq!(slint_key_char_vk('\u{f746}'), None); // Help
         // Printable chars return None here — the ASCII table in
