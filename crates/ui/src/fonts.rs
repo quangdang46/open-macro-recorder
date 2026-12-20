@@ -20,11 +20,44 @@
 //! Liberation Sans (Arial-metric, close to Microsoft Sans Serif) under
 //! the requested family name.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Directories that may contain Windows font files, in probe order.
 fn candidate_dirs() -> Vec<PathBuf> {
+    // Bundled Wine builds keep Windows fonts under share/wine/fonts
+    // inside the .app (e.g. MetaTrader's shared Wine ships segoeui.ttf).
+    let mut app_dirs = Vec::new();
+    if let Ok(apps) = std::fs::read_dir("/Applications") {
+        for app in apps.flatten() {
+            let path = app.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("app") {
+                continue;
+            }
+            app_dirs.push(path.join("Contents/SharedSupport/wine/share/wine/fonts"));
+            app_dirs.push(path.join("Contents/Resources/wine/share/wine/fonts"));
+        }
+    }
+    candidate_dirs_from(
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .as_deref(),
+        app_dirs,
+    )
+}
+
+/// Pure core of [`candidate_dirs`]. Only absolute `home`/`xdg` values
+/// are honoured: an empty or relative `HOME` (exported blank by some
+/// launchers) must not turn the probe into CWD-relative paths, and a
+/// relative `XDG_DATA_HOME` is invalid per the XDG spec. The result
+/// is deduplicated (e.g. `HOME=/` would otherwise repeat
+/// `/Library/Fonts`), preserving probe order.
+fn candidate_dirs_from(
+    home: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+    app_dirs: Vec<PathBuf>,
+) -> Vec<PathBuf> {
     let mut dirs = vec![
         PathBuf::from("/Library/Fonts"),
         PathBuf::from("/System/Library/Fonts"),
@@ -35,26 +68,25 @@ fn candidate_dirs() -> Vec<PathBuf> {
         PathBuf::from("/usr/share/fonts"),
         PathBuf::from("/usr/local/share/fonts"),
     ];
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    if let Some(home) = home.filter(|h| h.is_absolute()) {
         dirs.push(home.join("Library/Fonts"));
+        // fontconfig's per-user dirs: `$XDG_DATA_HOME/fonts` and
+        // the default `~/.local/share/fonts` (probe both; the
+        // dedup below collapses them when they coincide).
+        if let Some(xdg) = xdg_data_home.filter(|x| x.is_absolute()) {
+            dirs.push(xdg.join("fonts"));
+        }
         dirs.push(home.join(".local/share/fonts"));
         dirs.push(home.join(".fonts"));
         // Wine prefixes commonly carry the real Segoe UI files.
         dirs.push(home.join(".wine-mr/drive_c/windows/Fonts"));
         dirs.push(home.join(".wine/drive_c/windows/Fonts"));
+    } else if let Some(xdg) = xdg_data_home.filter(|x| x.is_absolute()) {
+        dirs.push(xdg.join("fonts"));
     }
-    // Bundled Wine builds keep Windows fonts under share/wine/fonts
-    // inside the .app (e.g. MetaTrader's shared Wine ships segoeui.ttf).
-    if let Ok(apps) = std::fs::read_dir("/Applications") {
-        for app in apps.flatten() {
-            let path = app.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("app") {
-                continue;
-            }
-            dirs.push(path.join("Contents/SharedSupport/wine/share/wine/fonts"));
-            dirs.push(path.join("Contents/Resources/wine/share/wine/fonts"));
-        }
-    }
+    dirs.extend(app_dirs);
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|d| d.is_absolute() && seen.insert(d.clone()));
     dirs
 }
 
@@ -93,10 +125,79 @@ fn font_files_matching(dirs: &[PathBuf], pred: impl Fn(&str) -> bool) -> Vec<Pat
     out
 }
 
+/// Font container extensions fontique can register. `.otf`/`.ttc`
+/// matter for user-installed faces (some distro/user packages ship
+/// Liberation/Arimo only as OpenType); matching `.ttf` alone would
+/// silently skip them and keep the wide system fallback.
+fn has_font_extension(lower_name: &str) -> bool {
+    [".ttf", ".otf", ".ttc"]
+        .iter()
+        .any(|ext| lower_name.ends_with(ext))
+}
+
+/// Whether a lowercase file name is a Segoe face (`segoeui.ttf`,
+/// `segoeuib.ttf`, `segoeui-vf.ttf`, ...).
+fn is_segoe_file(lower_name: &str) -> bool {
+    lower_name.starts_with("segoe") && has_font_extension(lower_name)
+}
+
+/// Whether a lowercase file name is a genuine Microsoft Sans Serif
+/// face (Windows `micross.ttf`, macOS Supplemental
+/// `Microsoft Sans Serif.ttf`).
+fn is_real_ms_sans_serif_file(lower_name: &str) -> bool {
+    const STEMS: &[&str] = &[
+        "microsoft sans serif",
+        "micross",
+        "microssbd",
+        "mssansserif",
+    ];
+    has_font_extension(lower_name)
+        && STEMS.iter().any(|stem| {
+            lower_name
+                .strip_prefix(stem)
+                .is_some_and(|rest| rest.starts_with('.'))
+        })
+}
+
+/// Substitute priority for a lowercase file name, lower is better:
+/// Tahoma, then Liberation Sans, then Arimo (see
+/// [`register_ms_sans_serif`]). The `name[` forms are variable-font
+/// downloads (`Arimo[wght].ttf`, `LiberationSans[wght].ttf`).
+fn substitute_priority(lower_name: &str) -> Option<usize> {
+    if !has_font_extension(lower_name) {
+        return None;
+    }
+    if lower_name.starts_with("tahoma") {
+        Some(0)
+    } else if lower_name.starts_with("liberationsans-") || lower_name.starts_with("liberationsans[")
+    {
+        Some(1)
+    } else if lower_name.starts_with("arimo-") || lower_name.starts_with("arimo[") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
 /// Register every file in `files` into the shared collection,
-/// optionally under an overridden family name. Returns how many were
-/// registered.
+/// optionally under an overridden family name. Returns how many
+/// files actually contributed a face: a corrupt/empty file that
+/// fontique rejects must not count, or it would block the fallback
+/// chain in [`register_ms_sans_serif`] (a broken `tahoma.ttf`
+/// preventing Liberation Sans from ever being tried).
 fn register_files(files: &[PathBuf], family_override: Option<&str>) -> usize {
+    let mut collection = slint::fontique_011::shared_collection();
+    register_files_into(&mut collection, files, family_override)
+}
+
+/// [`register_files`] against an explicit collection (split out so
+/// tests can use a private collection instead of initialising the
+/// platform backend via the shared one).
+fn register_files_into(
+    collection: &mut slint::fontique_011::fontique::Collection,
+    files: &[PathBuf],
+    family_override: Option<&str>,
+) -> usize {
     use slint::fontique_011::fontique::{self, FontInfoOverride};
     let mut registered = 0;
     for path in files {
@@ -108,9 +209,10 @@ fn register_files(files: &[PathBuf], family_override: Option<&str>) -> usize {
             family_name: Some(family_name),
             ..Default::default()
         });
-        let mut collection = slint::fontique_011::shared_collection();
-        collection.register_fonts(blob, override_info);
-        registered += 1;
+        let families = collection.register_fonts(blob, override_info);
+        if families.iter().any(|(_, fonts)| !fonts.is_empty()) {
+            registered += 1;
+        }
     }
     registered
 }
@@ -119,18 +221,8 @@ fn register_files(files: &[PathBuf], family_override: Option<&str>) -> usize {
 /// collection. Returns the number of font files registered; 0 means the
 /// family stays unresolved and Slint uses its normal fallback.
 pub fn register_segoe_ui() -> usize {
-    let files = font_files_matching(&candidate_dirs(), |name| {
-        name.starts_with("segoe") && name.ends_with(".ttf")
-    });
+    let files = font_files_matching(&candidate_dirs(), is_segoe_file);
     register_files(&files, None)
-}
-
-/// Whether a genuine `Microsoft Sans Serif`/`micross` face exists on
-/// disk — checked by filename in the system font dirs (fontique family
-/// queries can't run before registration completes).
-fn real_ms_sans_serif_present() -> bool {
-    const NAMES: &[&str] = &["microsoft sans serif.ttf", "micross.ttf", "microssbd.ttf"];
-    !font_files_matching(&candidate_dirs(), |name| NAMES.contains(&name)).is_empty()
 }
 
 /// Register a metric-compatible substitute under the family name
@@ -149,22 +241,40 @@ fn real_ms_sans_serif_present() -> bool {
 ///    the Noto/DejaVu default fallback.
 ///
 /// Skipped entirely when the REAL `Microsoft Sans Serif` face is
-/// present (macOS ships `MSSansSerif.ttf` under
+/// present (macOS ships `Microsoft Sans Serif.ttf` under
 /// `/System/Library/Fonts/Supplemental`; Windows resolves the family
 /// from its own system collection): registering a substitute under
 /// the same family name would give fontique two claimants and could
-/// silently re-break the round-24 font fix.
+/// silently re-break the round-24 font fix. Presence is checked by
+/// filename (fontique family queries can't run before registration
+/// completes). A substitute tier whose files all fail to register
+/// (corrupt/empty) falls through to the next tier instead of
+/// leaving the wide system fallback in place.
 /// Returns the number of font files registered.
 pub fn register_ms_sans_serif() -> usize {
-    if real_ms_sans_serif_present() {
-        return 0;
+    // One walk of the font tree, partitioned by tier, instead of a
+    // full recursive walk per tier at startup.
+    let files = font_files_matching(&candidate_dirs(), |name| {
+        is_real_ms_sans_serif_file(name) || substitute_priority(name).is_some()
+    });
+    let mut tiers: [Vec<PathBuf>; 3] = Default::default();
+    for file in files {
+        let Some(name) = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase())
+        else {
+            continue;
+        };
+        if is_real_ms_sans_serif_file(&name) {
+            return 0;
+        }
+        if let Some(priority) = substitute_priority(&name) {
+            tiers[priority].push(file);
+        }
     }
-    let dirs = candidate_dirs();
-    for prefix in ["tahoma", "liberationsans-", "arimo-"] {
-        let files = font_files_matching(&dirs, |name| {
-            name.starts_with(prefix) && name.ends_with(".ttf")
-        });
-        let registered = register_files(&files, Some("Microsoft Sans Serif"));
+    for tier in &tiers {
+        let registered = register_files(tier, Some("Microsoft Sans Serif"));
         if registered > 0 {
             return registered;
         }
@@ -185,6 +295,97 @@ mod tests {
         deduped.sort();
         deduped.dedup();
         assert_eq!(deduped.len(), dirs.len());
+    }
+
+    #[test]
+    fn candidate_dirs_reject_empty_or_relative_home_and_xdg() {
+        // A blank/relative HOME must not yield CWD-relative probe
+        // dirs; a relative XDG_DATA_HOME is invalid per spec.
+        for home in [None, Some(Path::new("")), Some(Path::new("relative"))] {
+            let dirs = candidate_dirs_from(home, Some(Path::new("also/relative")), vec![]);
+            assert!(dirs.iter().all(|d| d.is_absolute()), "home {home:?}");
+            assert!(
+                !dirs.iter().any(|d| d.ends_with(".local/share/fonts")),
+                "home {home:?}"
+            );
+        }
+        // HOME=/ would repeat /Library/Fonts without dedup.
+        let dirs = candidate_dirs_from(Some(Path::new("/")), None, vec![]);
+        let mut deduped = dirs.clone();
+        deduped.sort();
+        deduped.dedup();
+        assert_eq!(deduped.len(), dirs.len());
+        // Absolute XDG_DATA_HOME is probed even without a HOME.
+        let dirs = candidate_dirs_from(None, Some(Path::new("/xdg/data")), vec![]);
+        assert!(dirs.contains(&PathBuf::from("/xdg/data/fonts")));
+        let dirs = candidate_dirs_from(
+            Some(Path::new("/home/u")),
+            Some(Path::new("/xdg/data")),
+            vec![],
+        );
+        assert!(dirs.contains(&PathBuf::from("/xdg/data/fonts")));
+        assert!(dirs.contains(&PathBuf::from("/home/u/.local/share/fonts")));
+    }
+
+    #[test]
+    fn font_name_matchers_cover_containers_and_variable_fonts() {
+        assert!(is_segoe_file("segoeui.ttf"));
+        assert!(is_segoe_file("segoeuib.otf"));
+        assert!(!is_segoe_file("segoeui.txt"));
+        assert!(is_real_ms_sans_serif_file("microsoft sans serif.ttf"));
+        assert!(is_real_ms_sans_serif_file("micross.ttf"));
+        assert!(is_real_ms_sans_serif_file("mssansserif.ttc"));
+        assert!(!is_real_ms_sans_serif_file("micross2.ttf"));
+        assert_eq!(substitute_priority("tahoma.ttf"), Some(0));
+        assert_eq!(substitute_priority("tahomabd.ttf"), Some(0));
+        assert_eq!(substitute_priority("liberationsans-regular.otf"), Some(1));
+        assert_eq!(substitute_priority("liberationsans[wght].ttf"), Some(1));
+        assert_eq!(substitute_priority("arimo-regular.ttf"), Some(2));
+        assert_eq!(substitute_priority("arimo[wght].ttf"), Some(2));
+        // Wider defaults and unrelated faces stay unregistered.
+        assert_eq!(substitute_priority("dejavusans.ttf"), None);
+        assert_eq!(substitute_priority("notosans-regular.ttf"), None);
+        assert_eq!(substitute_priority("liberationserif-regular.ttf"), None);
+        assert_eq!(substitute_priority("arimo-regular.txt"), None);
+    }
+
+    #[test]
+    fn register_files_does_not_count_garbage() {
+        // A corrupt/empty substitute file must report 0 so the
+        // fallback chain moves on to the next tier. Uses a private
+        // collection: the shared one initialises the platform
+        // backend and needs a display.
+        use slint::fontique_011::fontique::{Collection, CollectionOptions};
+        let mut collection = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        });
+        let root =
+            std::env::temp_dir().join(format!("openrecorder-fonts-garbage-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let garbage = root.join("tahoma.ttf");
+        std::fs::write(&garbage, b"not a font").unwrap();
+        let empty = root.join("tahomabd.ttf");
+        std::fs::write(&empty, b"").unwrap();
+        let registered = register_files_into(
+            &mut collection,
+            &[garbage, empty],
+            Some("Microsoft Sans Serif"),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(registered, 0);
+        // Positive control where a real face is on disk.
+        let real = Path::new("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf");
+        if real.exists() {
+            assert_eq!(
+                register_files_into(
+                    &mut collection,
+                    &[real.to_path_buf()],
+                    Some("Microsoft Sans Serif")
+                ),
+                1
+            );
+        }
     }
 
     #[test]
