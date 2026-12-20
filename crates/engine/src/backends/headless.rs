@@ -979,14 +979,20 @@ fn find_desktop_file_in(
 }
 
 /// Build the launch argv from a desktop entry's `Exec=` line:
-/// field codes expand to `target` (`%f`/`%F` path, `%u`/`%U`
-/// URI, `%i` icon, `%c` name, `%k` entry location, `%%` a
-/// literal percent; deprecated codes vanish), a target with no
-/// file/URI code to land in is appended so the document still
-/// opens, and the macro's extra arguments follow verbatim.
-/// `None` for an entry that cannot be launched this way (no
-/// `Exec=`, `Terminal=true`, `Hidden=true`, a field code where
-/// the program belongs) — the caller falls back to `xdg-open`.
+/// unquoted field codes expand to `target` (`%f`/`%F` path,
+/// `%u`/`%U` URI, `%i` icon, `%c` name, `%k` entry location;
+/// deprecated codes vanish), while a code inside a quoted
+/// argument stays literal and places nothing — the spec says
+/// field codes must not be used there, and expanding one would
+/// hand the program the document where it asked for the literal
+/// text. `%%` alone collapses to a literal percent either way,
+/// which is how a quoted path containing `%f` is written. A
+/// target with no unquoted file/URI code to land in is appended
+/// so the document still opens, and the macro's extra arguments
+/// follow verbatim. `None` for an entry that cannot be launched
+/// this way (no `Exec=`, `Terminal=true`, `Hidden=true`, an
+/// unquoted field code where the program belongs) — the caller
+/// falls back to `xdg-open`.
 #[cfg(target_os = "linux")]
 fn desktop_entry_argv(
     desktop_path: &std::path::Path,
@@ -1033,26 +1039,29 @@ fn desktop_entry_argv(
     let mut argv: Vec<OsString> = Vec::new();
     let mut target_placed = false;
     for token in &tokens {
-        match token.as_str() {
-            "%f" | "%F" => {
+        // Whole-token codes count only unquoted: `"%f"` is the
+        // literal text, `"%i"` no `--icon` pair, `"%d"` not a
+        // deprecated code to remove.
+        match token.unquoted_text().as_deref() {
+            Some("%f" | "%F") => {
                 target_placed = true;
                 if let Some(target) = target {
                     argv.push(target.file.clone());
                 }
             }
-            "%u" | "%U" => {
+            Some("%u" | "%U") => {
                 target_placed = true;
                 if let Some(target) = target {
                     argv.push(OsString::from(target.uri.as_str()));
                 }
             }
-            "%i" => {
+            Some("%i") => {
                 if let Some(icon) = &icon {
                     argv.push(OsString::from("--icon"));
                     argv.push(OsString::from(icon.as_str()));
                 }
             }
-            "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {}
+            Some("%d" | "%D" | "%n" | "%N" | "%v" | "%m") => {}
             _ => {
                 let (expanded, placed) = expand_desktop_token(
                     token,
@@ -1062,7 +1071,7 @@ fn desktop_entry_argv(
                     desktop_path,
                 );
                 target_placed |= placed;
-                if !expanded.is_empty() || !token.starts_with('%') {
+                if !expanded.is_empty() || !token.starts_with_percent() {
                     argv.push(OsString::from(expanded));
                 }
             }
@@ -1080,12 +1089,15 @@ fn desktop_entry_argv(
     Some(argv)
 }
 
-/// Expand field codes embedded in one `Exec=` token
-/// (`--file=%f`); returns the token and whether a file/URI code
-/// was present. Unknown codes stay verbatim.
+/// Expand the unquoted field codes embedded in one `Exec=`
+/// token (`--file=%f`); returns the token and whether an
+/// unquoted file/URI code was present. A code counts only when
+/// both its characters are unquoted — a quoted code, or one
+/// split across the quote boundary, stays literal, as do
+/// unknown codes. `%%` collapses to one percent quoted or not.
 #[cfg(target_os = "linux")]
 fn expand_desktop_token(
-    token: &str,
+    token: &DesktopExecToken,
     target: Option<&AssociatedTarget>,
     name: Option<&str>,
     icon: Option<&str>,
@@ -1093,35 +1105,49 @@ fn expand_desktop_token(
 ) -> (String, bool) {
     let mut out = String::new();
     let mut placed = false;
-    let mut chars = token.chars();
-    while let Some(c) = chars.next() {
+    let mut index = 0;
+    while index < token.chars.len() {
+        let (c, quoted) = token.chars[index];
         if c != '%' {
             out.push(c);
+            index += 1;
             continue;
         }
-        match chars.next() {
-            Some('f' | 'F') => {
+        let Some(&(code, code_quoted)) = token.chars.get(index + 1) else {
+            out.push('%');
+            break;
+        };
+        index += 2;
+        if code == '%' {
+            out.push('%');
+            continue;
+        }
+        if quoted || code_quoted {
+            out.push('%');
+            out.push(code);
+            continue;
+        }
+        match code {
+            'f' | 'F' => {
                 placed = true;
                 if let Some(target) = target {
                     out.push_str(&target.file.to_string_lossy());
                 }
             }
-            Some('u' | 'U') => {
+            'u' | 'U' => {
                 placed = true;
                 if let Some(target) = target {
                     out.push_str(&target.uri);
                 }
             }
-            Some('i') => out.push_str(icon.unwrap_or_default()),
-            Some('c') => out.push_str(name.unwrap_or_default()),
-            Some('k') => out.push_str(&desktop_path.to_string_lossy()),
-            Some('%') => out.push('%'),
-            Some('d' | 'D' | 'n' | 'N' | 'v' | 'm') => {}
-            Some(other) => {
+            'i' => out.push_str(icon.unwrap_or_default()),
+            'c' => out.push_str(name.unwrap_or_default()),
+            'k' => out.push_str(&desktop_path.to_string_lossy()),
+            'd' | 'D' | 'n' | 'N' | 'v' | 'm' => {}
+            other => {
                 out.push('%');
                 out.push(other);
             }
-            None => out.push('%'),
         }
     }
     (out, placed)
@@ -1154,22 +1180,61 @@ fn desktop_string_unescape(value: &str) -> Option<String> {
     Some(out)
 }
 
-/// Whether one `Exec=` token carries a file/URI field code
-/// (`%f`/`%F`/`%u`/`%U`). `%%` is a literal percent, so a
-/// program path containing `%f` — written `%%f` — is not a
-/// field code and must not decline the entry.
+/// Whether one `Exec=` token carries an unquoted file/URI
+/// field code (`%f`/`%F`/`%u`/`%U`). A quoted code is literal
+/// text, and `%%` is a literal percent, so a program path
+/// containing `%f` — written `%%f` or quoted — is not a field
+/// code and must not decline the entry.
 #[cfg(target_os = "linux")]
-fn has_file_field_code(token: &str) -> bool {
-    let mut chars = token.chars();
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            match chars.next() {
-                Some('f' | 'F' | 'u' | 'U') => return true,
-                _ => {}
-            }
+fn has_file_field_code(token: &DesktopExecToken) -> bool {
+    let mut index = 0;
+    while index < token.chars.len() {
+        let (c, quoted) = token.chars[index];
+        if c != '%' {
+            index += 1;
+            continue;
+        }
+        let Some(&(code, code_quoted)) = token.chars.get(index + 1) else {
+            break;
+        };
+        index += 2;
+        if !quoted && !code_quoted && matches!(code, 'f' | 'F' | 'u' | 'U') {
+            return true;
         }
     }
     false
+}
+
+/// One `Exec=` argument with the quotedness of each character
+/// kept: field-code expansion needs it, since a code inside a
+/// quoted argument (or split across the quote boundary) stays
+/// literal while an unquoted one expands.
+#[cfg(target_os = "linux")]
+struct DesktopExecToken {
+    /// `(character, was inside double quotes)` per character,
+    /// quote delimiters and escape backslashes already undone.
+    chars: Vec<(char, bool)>,
+}
+
+#[cfg(target_os = "linux")]
+impl DesktopExecToken {
+    fn text(&self) -> String {
+        self.chars.iter().map(|&(c, _)| c).collect()
+    }
+
+    /// The token text when no character was quoted, else
+    /// `None`: whole-token field codes (`%f`, `%i`, the
+    /// deprecated set) count only in that form.
+    fn unquoted_text(&self) -> Option<String> {
+        self.chars
+            .iter()
+            .all(|&(_, quoted)| !quoted)
+            .then(|| self.text())
+    }
+
+    fn starts_with_percent(&self) -> bool {
+        self.chars.first().is_some_and(|&(c, _)| c == '%')
+    }
 }
 
 /// Split a desktop entry `Exec=` value into argv tokens per the
@@ -1185,14 +1250,16 @@ fn has_file_field_code(token: &str) -> bool {
 /// quotes the spec defines no escaping (a backslash there is a
 /// reserved character that should have been quoted), so it
 /// stays literal rather than eating the next character the way
-/// a shell would; single quotes likewise group nothing.
-/// `None` for a value that cannot be read faithfully: an
-/// invalid keyfile escape or an unterminated quote.
+/// a shell would; single quotes likewise group nothing. Each
+/// character keeps whether it was quoted, for field-code
+/// expansion. `None` for a value that cannot be read
+/// faithfully: an invalid keyfile escape or an unterminated
+/// quote.
 #[cfg(target_os = "linux")]
-fn tokenize_desktop_exec(exec: &str) -> Option<Vec<String>> {
+fn tokenize_desktop_exec(exec: &str) -> Option<Vec<DesktopExecToken>> {
     let exec = desktop_string_unescape(exec)?;
     let mut tokens = Vec::new();
-    let mut current = String::new();
+    let mut current: Vec<(char, bool)> = Vec::new();
     let mut in_quotes = false;
     let mut started = false;
     let mut chars = exec.chars();
@@ -1205,23 +1272,25 @@ fn tokenize_desktop_exec(exec: &str) -> Option<Vec<String>> {
             '\\' if in_quotes => {
                 started = true;
                 match chars.next() {
-                    Some(next @ ('"' | '`' | '$' | '\\')) => current.push(next),
+                    Some(next @ ('"' | '`' | '$' | '\\')) => current.push((next, true)),
                     Some(next) => {
-                        current.push('\\');
-                        current.push(next);
+                        current.push(('\\', true));
+                        current.push((next, true));
                     }
                     None => return None,
                 }
             }
             c if matches!(c, ' ' | '\t' | '\n' | '\r') && !in_quotes => {
                 if started {
-                    tokens.push(std::mem::take(&mut current));
+                    tokens.push(DesktopExecToken {
+                        chars: std::mem::take(&mut current),
+                    });
                     started = false;
                 }
             }
             c => {
                 started = true;
-                current.push(c);
+                current.push((c, in_quotes));
             }
         }
     }
@@ -1229,7 +1298,7 @@ fn tokenize_desktop_exec(exec: &str) -> Option<Vec<String>> {
         return None;
     }
     if started {
-        tokens.push(current);
+        tokens.push(DesktopExecToken { chars: current });
     }
     Some(tokens)
 }
@@ -2628,13 +2697,152 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Field codes expand only outside quotes: a quoted code
+    /// (`"%f"`, `"--file=%f"`, the quoted half of a mixed token)
+    /// stays literal and does not place the document, so the
+    /// document is appended before the extra arguments instead.
+    /// `%%` is the exception — it collapses to one literal
+    /// percent inside quotes too, which is how a quoted program
+    /// path containing `%f` is written (`%%f`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_entry_argv_quoted_field_codes_stay_literal() {
+        use std::ffi::OsString;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-desktop-quoted-field-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("quoted.desktop");
+        let target = AssociatedTarget {
+            file: OsString::from("/home/u/notes.txt"),
+            uri: file_uri(std::path::Path::new("/home/u/notes.txt")),
+        };
+        let extra = vec!["--line".to_string(), "42".to_string()];
+        // Rewrite the one entry per case; `%k` therefore always
+        // expands to this same path. Expected argv is given
+        // without the trailing extra arguments.
+        let argv = |exec: &str| {
+            std::fs::write(
+                &entry,
+                format!("[Desktop Entry]\nName=Editor\nIcon=editor-icon\nExec={exec}\n"),
+            )
+            .unwrap();
+            desktop_entry_argv(&entry, Some(&target), &extra)
+        };
+        let expect = |items: &[&str]| {
+            let mut argv: Vec<OsString> = items.iter().map(|item| OsString::from(*item)).collect();
+            argv.push(OsString::from("--line"));
+            argv.push(OsString::from("42"));
+            Some(argv)
+        };
+        let file = "/home/u/notes.txt";
+        let uri = "file:///home/u/notes.txt";
+
+        // Every recognised code quoted whole stays literal —
+        // including `%i` (no `--icon` pair) and the deprecated
+        // codes (not removed) — and none of them places the
+        // document, which is appended instead.
+        assert_eq!(
+            argv(r#"app "%f" "%F" "%u" "%U" "%i" "%c" "%k" "%d" "%D" "%n" "%N" "%v" "%m""#),
+            expect(&[
+                "app", "%f", "%F", "%u", "%U", "%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v",
+                "%m", file,
+            ])
+        );
+        // Embedded codes: unquoted expands and places, quoted
+        // stays literal; a mixed token expands only its
+        // unquoted half, in either order.
+        assert_eq!(
+            argv("app --file=%f"),
+            expect(&["app", "--file=/home/u/notes.txt"])
+        );
+        assert_eq!(
+            argv(r#"app --file="%f""#),
+            expect(&["app", "--file=%f", file])
+        );
+        assert_eq!(
+            argv(r#"app "--file="%f"#),
+            expect(&["app", "--file=/home/u/notes.txt"])
+        );
+        assert_eq!(argv(r#"app "%f"%u"#), expect(&["app", &format!("%f{uri}")]));
+        assert_eq!(
+            argv(r#"app %f"%u""#),
+            expect(&["app", &format!("{file}%u")])
+        );
+        // A code split across the quote boundary expands in
+        // neither direction: both characters must be unquoted.
+        assert_eq!(argv(r#"app %"f" "%"f"#), expect(&["app", "%f", "%f", file]));
+        // `%%` collapses inside and outside quotes and never
+        // places the document; `%%%f` is `%%` plus a following
+        // code, literal when quoted, expanded when not.
+        assert_eq!(
+            argv(r#"app "100%%" 100%% "%%f" %%f"#),
+            expect(&["app", "100%", "100%", "%f", "%f", file])
+        );
+        assert_eq!(
+            argv(r#"app "%%%f" %%%f"#),
+            expect(&["app", "%%f", &format!("%{file}")])
+        );
+        // Unquoted deprecated codes still vanish, whole and
+        // embedded; quoted embedded ones stay.
+        assert_eq!(
+            argv("app %d %D %n %N %v %m x%dy"),
+            expect(&["app", "xy", file])
+        );
+        assert_eq!(argv(r#"app "x%dy""#), expect(&["app", "x%dy", file]));
+        // Unquoted `%i`/`%c`/`%k` still expand; unknown codes
+        // and a lone percent stay literal either way.
+        assert_eq!(
+            argv("app %i x%iy %c %k"),
+            expect(&[
+                "app",
+                "--icon",
+                "editor-icon",
+                "xeditor-icony",
+                "Editor",
+                entry.to_string_lossy().as_ref(),
+                file,
+            ])
+        );
+        assert_eq!(
+            argv(r#"app "%x" %x "%" %"#),
+            expect(&["app", "%x", "%x", "%", "%", file])
+        );
+        // Program position: a quoted code is a literal program
+        // name and does not decline the entry (resolving that
+        // name is the caller's check), while an unquoted code
+        // there still declines to the `xdg-open` fallback.
+        assert_eq!(argv(r#""%f" --flag"#), expect(&["%f", "--flag", file]));
+        assert_eq!(argv(r#""/opt/%f/app" %u"#), expect(&["/opt/%f/app", uri]));
+        assert_eq!(argv("%%f"), expect(&["%f", file]));
+        assert_eq!(argv(r#""%%f""#), expect(&["%f", file]));
+        for exec in ["app%f --flag", r#""app"%f"#, r#"%f"app""#] {
+            assert_eq!(argv(exec), None, "{exec} must decline");
+        }
+        // No document to substitute: the unquoted code vanishes
+        // as before, the quoted one still reaches the program.
+        std::fs::write(&entry, "[Desktop Entry]\nExec=app \"%f\" %u\n").unwrap();
+        assert_eq!(
+            desktop_entry_argv(&entry, None, &extra),
+            expect(&["app", "%f"])
+        );
+        // An unterminated quote around a code still declines.
+        assert_eq!(argv(r#"app "%f"#), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Tokenizer edges around the two escape layers. The raw
     /// strings are the exact bytes of the `Exec=` value in the
     /// file, as a conforming writer emits them.
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_desktop_exec_tokenizer_edges() {
-        let tokens = |exec: &str| tokenize_desktop_exec(exec);
+        let tokens = |exec: &str| {
+            tokenize_desktop_exec(exec)
+                .map(|tokens| tokens.iter().map(|token| token.text()).collect::<Vec<_>>())
+        };
         let some = |items: &[&str]| {
             Some(
                 items
