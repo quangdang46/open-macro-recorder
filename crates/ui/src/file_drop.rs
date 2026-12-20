@@ -95,7 +95,7 @@
 //!   no event reaches this module to notice. Pure local-file drops
 //!   (the file-manager case) are unaffected.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Batches of dropped paths waiting for the shell tick. One batch per
@@ -356,38 +356,145 @@ fn plan_launcher_drop_with(
 /// `c:\macros\a.MCR` there; elsewhere the comparison is exact. This is
 /// deliberately spelling-only (no canonicalisation): a symlinked alias
 /// of an existing entry is a distinct entry the user asked for. The
-/// comparison is on the verbatim `OsStr` spelling, so two names that
+/// comparison is on verbatim `OsStr` components, so two names that
 /// differ only in non-UTF-8 bytes (identical lossy display) are NOT
 /// duplicates of each other; the Windows case fold applies only when
 /// both spellings are UTF-8 (a lossy fold could merge distinct
 /// unpaired-surrogate names).
 fn same_path_spelling(a: &Path, b: &Path) -> bool {
-    if a.as_os_str() == b.as_os_str() {
-        return true;
-    }
-    if cfg!(windows) {
-        if let (Some(a), Some(b)) = (a.to_str(), b.to_str()) {
-            return a.eq_ignore_ascii_case(b);
+    path_components_match(a, b, cfg!(windows))
+}
+
+/// Component-wise spelling equality. Not raw-spelling equality:
+/// `dir//a.mcr`, `dir/./a.mcr`, `./a.mcr` and `dir/a.mcr`/`a.mcr`
+/// are one file (the drop queue already de-duplicates the first
+/// forms that way), so an existing entry stored under one spelling
+/// must duplicate a drop under another. `..` components are kept —
+/// they can cross a symlink, so they are not spelling noise. The
+/// Windows case fold is per component, so a separator-style
+/// difference cannot defeat it (`C:/Macros/A.mcr` duplicates
+/// `c:\macros\a.MCR` there). Components otherwise compare verbatim
+/// `OsStr` bytes, so the non-UTF-8 twins in the module docs stay
+/// distinct, and the fold applies only when both components are
+/// UTF-8 (a lossy fold could merge distinct unpaired-surrogate
+/// names).
+fn path_components_match(a: &Path, b: &Path, fold_ascii_case: bool) -> bool {
+    let mut a = a.components().filter(|c| !matches!(c, Component::CurDir));
+    let mut b = b.components().filter(|c| !matches!(c, Component::CurDir));
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) => {
+                let (x, y) = (x.as_os_str(), y.as_os_str());
+                if x == y {
+                    continue;
+                }
+                let folded = fold_ascii_case
+                    && matches!(
+                        (x.to_str(), y.to_str()),
+                        (Some(x), Some(y)) if x.eq_ignore_ascii_case(y)
+                    );
+                if !folded {
+                    return false;
+                }
+            }
+            _ => return false,
         }
     }
-    false
+}
+
+/// How many dropped items one notice stands for. Callers append a
+/// counted summary ([`overflow_notice`], or the open-documents
+/// summary that arrives through the same notice list) after the
+/// per-path notices; that one line stands for every item it counted,
+/// not one. The match is on the exact summary wording, so a dropped
+/// path whose name merely starts like a summary (its notice still
+/// ends with the per-path reason) keeps its weight of one.
+fn notice_item_count(notice: &str) -> usize {
+    const SUMMARIES: [(&str, &str); 2] = [
+        (
+            "\u{2026}and ",
+            " more dropped item(s) were not acted on because too many \
+             files were dropped at once.",
+        ),
+        ("\u{2026}and ", " more document(s) were not opened."),
+    ];
+    for (prefix, suffix) in SUMMARIES {
+        if let Some(count) = notice
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .and_then(|digits| digits.parse::<usize>().ok())
+        {
+            return count;
+        }
+    }
+    1
+}
+
+/// Render one notice as a single bounded line. A file name may
+/// legally contain a newline, other controls, or bidi overrides
+/// (Unix/macOS), and a path may be tens of thousands of characters
+/// (long-path Windows): verbatim, one dropped name could forge extra
+/// notice lines, visually reorder its own notice, or hand the
+/// message box an unbounded body despite the list cap. Controls and
+/// bidi/line-separator format chars are shown escaped, and an
+/// over-long line is elided in the middle — head and tail (where the
+/// file name sits) survive, marked with an ellipsis.
+fn notice_line(notice: &str) -> String {
+    const MAX_NOTICE_CHARS: usize = 384;
+    let mut escaped = String::with_capacity(notice.len());
+    for c in notice.chars() {
+        match c {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{061c}'
+                        | '\u{feff}'
+                ) =>
+            {
+                escaped.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => escaped.push(c),
+        }
+    }
+    let chars = escaped.chars().count();
+    if chars <= MAX_NOTICE_CHARS {
+        return escaped;
+    }
+    let head: String = escaped.chars().take(255).collect();
+    let tail: String = escaped.chars().skip(chars - 128).collect();
+    format!("{head}\u{2026}{tail}")
 }
 
 /// Join notices into one message-box body, capping the list so a
 /// 200-file drop cannot produce an unbounded dialog. The count of
-/// omitted notices is stated, not swallowed.
+/// omitted items is stated, not swallowed — including every item a
+/// counted summary past the cap stood for, so the stated total still
+/// accounts for the whole drop.
 pub fn notices_text(notices: &[String]) -> String {
     const MAX_SHOWN: usize = 8;
     let mut text = notices
         .iter()
         .take(MAX_SHOWN)
-        .cloned()
+        .map(|notice| notice_line(notice))
         .collect::<Vec<_>>()
         .join("\n");
     if notices.len() > MAX_SHOWN {
+        let omitted: usize = notices[MAX_SHOWN..]
+            .iter()
+            .map(|notice| notice_item_count(notice))
+            .fold(0usize, usize::saturating_add);
         text.push_str(&format!(
-            "\n…and {} more dropped item(s) were not acted on.",
-            notices.len() - MAX_SHOWN
+            "\n\u{2026}and {omitted} more dropped item(s) were not acted on."
         ));
     }
     text
@@ -878,6 +985,116 @@ mod tests {
         assert!(!text.contains("n8\n"));
         assert!(text.contains("3 more"), "{text}");
         assert_eq!(notices_text(&[]), "");
+    }
+
+    #[test]
+    fn notices_text_counts_a_summary_past_the_cap_at_its_full_weight() {
+        // Callers append the counted overflow summary after the
+        // per-path notices. Past the shown cap it used to fold into
+        // the omitted count as ONE item, so a 300-file drop (256
+        // queued + 44 overflow) accounted for only 257 items in the
+        // notice whose whole job is accounting for the drop.
+        let mut notices: Vec<String> = (0..10).map(|i| format!("n{i}")).collect();
+        notices.push(overflow_notice(44).unwrap());
+        let text = notices_text(&notices);
+        assert!(text.contains("46 more"), "{text}");
+        // The open-documents summary reaches the same list through
+        // the main window and folds the same way.
+        let mut notices: Vec<String> = (0..9).map(|i| format!("n{i}")).collect();
+        notices.push("\u{2026}and 7 more document(s) were not opened.".to_string());
+        let text = notices_text(&notices);
+        assert!(text.contains("8 more"), "{text}");
+        // A summary inside the shown cap is shown verbatim, and a
+        // per-path notice that merely starts like a summary (it ends
+        // with the per-path reason) still weighs one item.
+        let summary = overflow_notice(5).unwrap();
+        assert_eq!(notices_text(std::slice::from_ref(&summary)), summary);
+        let mut notices: Vec<String> = (0..8).map(|i| format!("n{i}")).collect();
+        notices.push(format!(
+            "{summary} is not a .mcr macro file and was not opened."
+        ));
+        let text = notices_text(&notices);
+        assert!(text.contains("1 more"), "{text}");
+        // Absurd summary counts saturate instead of overflowing.
+        let mut notices: Vec<String> = (0..8).map(|i| format!("n{i}")).collect();
+        notices.push(overflow_notice(usize::MAX).unwrap());
+        notices.push(overflow_notice(usize::MAX).unwrap());
+        let text = notices_text(&notices);
+        assert!(text.contains(&format!("{} more", usize::MAX)), "{text}");
+    }
+
+    #[test]
+    fn notices_text_escapes_controls_and_bounds_each_line() {
+        // A name with a newline/CR/ESC/bidi override must not forge
+        // extra notice lines or reorder its own notice.
+        let text = notices_text(&["a\nb\rc\u{1b}d\u{202e}e.txt was not opened.".to_string()]);
+        assert!(!text.contains('\n'), "{text:?}");
+        assert!(text.contains("a\\nb\\rc\\u{1b}d\\u{202e}e.txt"), "{text:?}");
+        // One very long path is elided in the middle (marked, tail
+        // with the file name kept), not handed to the dialog whole.
+        let long = format!("{}tail.mcr was not opened.", "a".repeat(1000));
+        let text = notices_text(&[long]);
+        assert!(text.chars().count() <= 384, "{}", text.chars().count());
+        assert!(text.contains('\u{2026}'), "{text}");
+        assert!(text.ends_with("tail.mcr was not opened."), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropped_name_with_newline_cannot_forge_a_notice_line() {
+        let dir = temp_dir("newline-name");
+        let evil = dir.join("evil\nfake.mcr was opened.txt");
+        fs::write(&evil, "hi").unwrap();
+        let plan = plan_main_drop(&[evil]);
+        assert_eq!(plan.open, None);
+        let text = notices_text(&plan.notices);
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        assert!(text.contains("evil\\nfake"), "{text:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_duplicate_matches_separator_and_dot_spellings() {
+        // The same file under a `//` or `/./` spelling is already in
+        // the launcher, not a second entry (the drop queue already
+        // de-duplicates those spellings within one gesture).
+        let dir = temp_dir("launcher-spelling");
+        let a = dir.join("a.mcr");
+        fs::write(&a, "COMMENT : x\n").unwrap();
+        let existing = vec![a];
+        let variants = vec![
+            PathBuf::from(format!("{}//a.mcr", dir.display())),
+            PathBuf::from(format!("{}/./a.mcr", dir.display())),
+        ];
+        let plan = plan_launcher_drop(&variants, &existing);
+        assert!(plan.add.is_empty(), "{:?}", plan.add);
+        assert_eq!(plan.notices.len(), 2, "{:?}", plan.notices);
+        assert!(
+            plan.notices
+                .iter()
+                .all(|n| n.contains("already in the launcher")),
+            "{:?}",
+            plan.notices
+        );
+        let _ = fs::remove_dir_all(&dir);
+        // A leading `./` is spelling noise too, `..` is not (it can
+        // cross a symlink), and the Windows case fold is per
+        // component so separator style cannot defeat it.
+        assert!(same_path_spelling(Path::new("./a.mcr"), Path::new("a.mcr")));
+        assert!(!same_path_spelling(
+            Path::new("dir/../a.mcr"),
+            Path::new("a.mcr")
+        ));
+        assert!(path_components_match(
+            Path::new("Macros/./A.mcr"),
+            Path::new("macros/a.MCR"),
+            true
+        ));
+        assert!(!path_components_match(
+            Path::new("Macros/A.mcr"),
+            Path::new("macros/a.MCR"),
+            false
+        ));
     }
 
     #[test]
