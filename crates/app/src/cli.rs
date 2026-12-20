@@ -205,16 +205,21 @@ impl CliArgs {
 /// for the file would break every Finder launch). A `-psn_…` name
 /// ending in `.mcr` is a real file, not the injected argument.
 fn file_arg_index(raw: &[OsString]) -> usize {
+    // Each prefix is skipped at most once, in LaunchServices order:
+    // a second `--` is a positional file named `--` (and a second
+    // `-psn_…` is not the injected argument), so it must reach
+    // `unknown_arg` instead of being silently swallowed.
+    // Byte-wise prefix/suffix checks: a non-UTF-8 file name must
+    // be classified without lossy conversion.
     let mut i = 0;
-    while let Some(a) = raw.get(i) {
-        // Byte-wise prefix/suffix checks: a non-UTF-8 file name must
-        // be classified without lossy conversion.
+    if let Some(a) = raw.get(i) {
         let bytes = a.as_encoded_bytes();
-        if a == "--" || (bytes.starts_with(b"-psn_") && !bytes.ends_with(b".mcr")) {
+        if bytes.starts_with(b"-psn_") && !bytes.ends_with(b".mcr") {
             i += 1;
-        } else {
-            break;
         }
+    }
+    if raw.get(i).is_some_and(|a| a == "--") {
+        i += 1;
     }
     i
 }
@@ -1021,6 +1026,44 @@ mod tests {
         );
         let a = parse_cli_args(["--", "sub/rel.mcr"]);
         assert!(a.forwarded_file_arg().unwrap().ends_with("rel.mcr"));
+    }
+
+    #[test]
+    fn separator_and_psn_are_skipped_at_most_once() {
+        // Only ONE leading `--` is the separator and only one
+        // leading `-psn_…` is the LaunchServices argument: a second
+        // one is a positional the launch does not understand, not
+        // something to silently swallow on the way to the file.
+        assert_eq!(
+            parse_cli_args(["--", "--"]).unknown_arg(),
+            Some(OsStr::new("--"))
+        );
+        assert_eq!(
+            parse_cli_args(["--", "--", "x.mcr"]).unknown_arg(),
+            Some(OsStr::new("--"))
+        );
+        assert_eq!(
+            parse_cli_args(["--", "-psn_0_12345"]).unknown_arg(),
+            Some(OsStr::new("-psn_0_12345"))
+        );
+        assert_eq!(
+            parse_cli_args(["-psn_0_1", "-psn_0_2", "x.mcr"]).unknown_arg(),
+            Some(OsStr::new("-psn_0_2"))
+        );
+        // The single-skip forms still find the file, and repeated
+        // known switches stay accepted (idempotent) — but after a
+        // `--` separator only the file itself is allowed, so a
+        // switch after it is still an unknown argument.
+        let a = parse_cli_args(["-psn_0_12345", "--", "-odd.mcr"]);
+        assert_eq!(a.file.as_deref(), Some(OsStr::new("-odd.mcr")));
+        assert_eq!(a.unknown_arg(), None);
+        let a = parse_cli_args(["x.mcr", "/a", "/a"]);
+        assert!(a.autoplay_flag);
+        assert_eq!(a.unknown_arg(), None);
+        // `--play` takes its file verbatim, dash-leading included.
+        let a = parse_cli_args(["--play", "-odd.mcr"]);
+        assert_eq!(a.headless_play.as_deref(), Some(OsStr::new("-odd.mcr")));
+        assert!(!a.headless_play_extra_args());
     }
 
     // ---------- gating matrix ----------
