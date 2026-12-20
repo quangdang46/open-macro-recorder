@@ -659,7 +659,8 @@ impl ScheduledMacros {
         let mut spellings: Vec<&str> = self.all.iter().map(|e| e.file.as_str()).collect();
         spellings.push(entry.file.as_str());
         let keys = sched_file_keys_for_store(&spellings, &self.store_path);
-        let outcome = self.apply_with_presence(entry, env, sched_presence(&keys, &entry.file));
+        let presence = sched_presence(&keys, &entry.file);
+        let outcome = self.apply_with_presence(entry, env, presence);
         // `btnOK_Click` -> `Apply(m)` THROWS on a plist write failure,
         // so the upsert+`Save` below never runs and the entry is NOT
         // persisted. `SkippedMissingFile` is not an exception — the
@@ -697,6 +698,27 @@ impl ScheduledMacros {
             .filter(|e| replaces(e) && !task_names_same_slot(&task_name(e), &new_task_name))
             .cloned()
             .collect();
+        // Whether this registration replaces a same-slot entry:
+        // when the new file is proven missing, `apply` installed
+        // nothing, so that slot's old registration is still the
+        // replaced macro's (handled below).
+        let replaced_same_slot = self
+            .all
+            .iter()
+            .any(|e| task_names_same_slot(&task_name(e), &new_task_name));
+        // Slots still owned by entries this registration keeps: a
+        // displaced entry sharing one of those slots (same
+        // basename, different file) does not own that slot's
+        // registration — the kept entry does, exactly the guard
+        // the `apply_all` superseded sweep applies. Removing it
+        // here silently unscheduled the kept macro (and dropped
+        // its marker) until a later startup healed it.
+        let kept_slots: Vec<String> = self
+            .all
+            .iter()
+            .filter(|e| !replaces(e))
+            .map(task_name)
+            .collect();
         match self.all.iter().position(|e| replaces(e)) {
             Some(i) => {
                 self.all[i] = entry.clone();
@@ -729,7 +751,26 @@ impl ScheduledMacros {
         // the next `apply_all` retries the removal through the
         // superseded sweep (and tombstones it once done).
         let mut unremoved: Vec<ScheduledMacro> = Vec::new();
+        let mut removed_slots: Vec<String> = Vec::new();
         for old in displaced {
+            let old_slot = task_name(&old);
+            if kept_slots
+                .iter()
+                .any(|slot| task_names_same_slot(slot, &old_slot))
+            {
+                // The slot registration belongs to a kept entry;
+                // if it still carries the displaced spec, that
+                // entry's marker mismatch makes the next
+                // `apply_all` overwrite it with the kept schedule.
+                continue;
+            }
+            if removed_slots
+                .iter()
+                .any(|slot| task_names_same_slot(slot, &old_slot))
+            {
+                continue;
+            }
+            removed_slots.push(old_slot);
             if !self.remove_os_registration(&old, env) {
                 openrecorder_engine::err_line!(
                     "openrecorder: could not remove the previous scheduled \
@@ -742,6 +783,31 @@ impl ScheduledMacros {
         }
         for (i, old) in unremoved.into_iter().enumerate() {
             self.all.insert(i, old);
+        }
+        // Proven-missing new file replacing a same-slot schedule:
+        // `apply` installed nothing, so without this the replaced
+        // macro's registration kept firing at its old schedule
+        // while the dialog reported no task was created. Remove
+        // the slot registration (and marker, so the saved entry
+        // heals at the next startup once the file appears) on the
+        // marker-gated backends. macOS keeps the plist: its
+        // `apply_all` gate is plist existence, so removing it
+        // would also remove the only heal path — the stale plist
+        // firing until re-scheduled is the accepted residual
+        // there. An unverifiable file (`presence == None`) never
+        // deletes on a guess.
+        if cfg!(any(windows, target_os = "linux"))
+            && outcome == ApplyOutcome::SkippedMissingFile
+            && presence == Some(false)
+            && replaced_same_slot
+            && !self.remove_os_registration(entry, env)
+        {
+            openrecorder_engine::err_line!(
+                "openrecorder: could not remove the replaced scheduled \
+                 task for {}; the previous schedule may keep running \
+                 until the removal succeeds at a later startup",
+                entry.file
+            );
         }
         // A save failure here must NOT collapse into plain success:
         // for `Applied` the OS task already exists and will fire, but
@@ -1015,6 +1081,16 @@ impl ScheduledMacros {
         // another entry's registration.
         let spellings: Vec<&str> = self.all.iter().map(|e| e.file.as_str()).collect();
         let keys = sched_file_keys_for_store(&spellings, &self.store_path);
+        // Entries whose OS slot is settled after this startup —
+        // applied now, gate-skipped as already current, an expired
+        // OneTime handled by the heal, or a passed OneTime left
+        // pending/fired. The superseded sweep below may only
+        // prune a same-slot duplicate behind a settled winner:
+        // behind an unsettled one (macro file missing, backend
+        // failed) the slot still holds the duplicate's own
+        // registration, and pruning it orphaned that registration
+        // firing a schedule nothing lists.
+        let mut settled = vec![false; self.all.len()];
         for (i, m) in self.all.iter().enumerate() {
             // Duplicate entries already on disk (hand-edited store,
             // one predating the task-name upsert key, or the same
@@ -1038,6 +1114,7 @@ impl ScheduledMacros {
             if m.frequency == Frequency::OneTime
                 && self.heal_expired_onetime(m, env, false) != HealOutcome::NotExpired
             {
+                settled[i] = true;
                 continue;
             }
             if !self.apply_all_gate(m, env) {
@@ -1053,9 +1130,11 @@ impl ScheduledMacros {
                 {
                     openrecorder_engine::err_line!("{warning}");
                 }
+                settled[i] = true;
                 continue;
             }
             if m.frequency == Frequency::OneTime && onetime_pick_passed(m) {
+                settled[i] = true;
                 continue;
             }
             // Never discard the outcome: a failed heal is the
@@ -1074,6 +1153,7 @@ impl ScheduledMacros {
             if let Some(warning) = warning {
                 openrecorder_engine::err_line!("{warning}");
             }
+            settled[i] = outcome == ApplyOutcome::Applied;
         }
         // A superseded entry whose task name DIFFERS from the
         // winner's (the same file under a symlink/other spelling,
@@ -1104,18 +1184,32 @@ impl ScheduledMacros {
         // unremoved displaced entries. Identity-unknown pairs are
         // never displaced (see `same_sched_file_with_keys`), so
         // nothing is removed or pruned on a guess.
+        //
+        // The sweep runs back-to-front so a chain resolves in one
+        // pass: an entry pruned here settles its slot for earlier
+        // duplicates sharing it. A same-slot duplicate is pruned
+        // only behind a SETTLED later entry (see `settled` above)
+        // — behind an unsettled winner the slot registration is
+        // still this entry's, so it is kept (superseded, never
+        // applied) until a startup where the winner settles, and
+        // its slot is likewise never removed out from under the
+        // unsettled entry sharing it.
         let mut prune = vec![false; self.all.len()];
-        for (i, m) in self.all.iter().enumerate() {
+        for i in (0..self.all.len()).rev() {
+            let m = &self.all[i];
             let later = &self.all[i + 1..];
             let slot_taken = later
                 .iter()
                 .any(|e| task_names_same_slot(&task_name(e), &task_name(m)));
+            let slot_settled = later.iter().enumerate().any(|(j, e)| {
+                settled[i + 1 + j] && task_names_same_slot(&task_name(e), &task_name(m))
+            });
             let same_file = later
                 .iter()
                 .any(|e| same_sched_file_with_keys(&keys, &e.file, &m.file));
-            if slot_taken {
-                // The later entry owns the OS slot; this entry has
-                // no registration of its own to remove.
+            if slot_settled {
+                // A settled later entry owns the OS slot; this
+                // entry has no registration of its own to remove.
                 openrecorder_engine::err_line!(
                     "openrecorder: scheduled macro {} is superseded by a later \
                      entry for the same scheduled task; removing the duplicate \
@@ -1123,6 +1217,15 @@ impl ScheduledMacros {
                     m.file
                 );
                 prune[i] = true;
+                settled[i] = true;
+            } else if slot_taken {
+                openrecorder_engine::err_line!(
+                    "openrecorder: scheduled macro {} is superseded by a later \
+                     entry for the same scheduled task, but that entry could \
+                     not be registered yet; keeping the duplicate entry so \
+                     its scheduled task is not orphaned",
+                    m.file
+                );
             } else if same_file {
                 openrecorder_engine::err_line!(
                     "openrecorder: scheduled macro {} is superseded by a later \
@@ -1131,6 +1234,7 @@ impl ScheduledMacros {
                     m.file
                 );
                 prune[i] = self.remove_superseded_registration(m, env);
+                settled[i] = prune[i];
             }
         }
         if prune.iter().any(|&p| p) {
@@ -1530,17 +1634,75 @@ impl ScheduledMacros {
     /// confirms).
     pub fn remove(&mut self, m: &ScheduledMacro, env: &SchedulerEnv) -> io::Result<()> {
         let _mutation = scheduler_mutation_lock();
-        if !self.remove_os_registration(m, env) {
-            return Err(io::Error::other(format!(
+        // Every registration of this macro goes with it: entries
+        // sharing `m`'s slot AND same-file aliases under another
+        // basename (hand-edited store, or one predating same-file
+        // identity), each with its own OS task. Removing only the
+        // slot left the alias task firing the macro after removal.
+        // Identity comes from the same bounded probe batch as
+        // `register`/`apply_all`; an unverifiable spelling is
+        // conservatively not the same file and is kept.
+        let mut spellings: Vec<&str> = self.all.iter().map(|e| e.file.as_str()).collect();
+        spellings.push(m.file.as_str());
+        let keys = sched_file_keys_for_store(&spellings, &self.store_path);
+        let name = task_name(m);
+        let is_target = |e: &ScheduledMacro| {
+            task_names_same_slot(&task_name(e), &name)
+                || same_sched_file_with_keys(&keys, &e.file, &m.file)
+        };
+        // One removal per distinct slot among the targets (plus
+        // `m`'s own slot, which may have a registration even when
+        // no store entry matches). A slot a kept entry also
+        // shares is that entry's registration, not a target's —
+        // the same guard as the superseded sweep — so it is
+        // settled without deleting anything.
+        let kept_slots: Vec<String> = self
+            .all
+            .iter()
+            .filter(|e| !is_target(e))
+            .map(task_name)
+            .collect();
+        let mut representatives: Vec<ScheduledMacro> = vec![m.clone()];
+        for e in self.all.iter().filter(|e| is_target(e)) {
+            if !representatives
+                .iter()
+                .any(|r| task_names_same_slot(&task_name(r), &task_name(e)))
+            {
+                representatives.push(e.clone());
+            }
+        }
+        let mut unconfirmed_slots: Vec<String> = Vec::new();
+        for rep in &representatives {
+            let slot = task_name(rep);
+            if kept_slots
+                .iter()
+                .any(|kept| task_names_same_slot(kept, &slot))
+            {
+                continue;
+            }
+            if !self.remove_os_registration(rep, env) {
+                unconfirmed_slots.push(slot);
+            }
+        }
+        // Drop every target whose slot removal confirmed; a target
+        // on an unconfirmed slot stays (with its marker) so the
+        // removal can be retried, and the failure surfaces.
+        self.all.retain(|e| {
+            !is_target(e)
+                || unconfirmed_slots
+                    .iter()
+                    .any(|slot| task_names_same_slot(slot, &task_name(e)))
+        });
+        self.save()?;
+        if unconfirmed_slots.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
                 "could not confirm removal of the scheduled task for {}; \
                  entry kept so removal can be retried",
                 m.file
-            )));
+            )))
         }
-        let name = task_name(m);
-        self.all
-            .retain(|e| !task_names_same_slot(&task_name(e), &name));
-        self.save()
     }
 
     /// Remove only `m`'s OS registration (task/plist/cron block and
@@ -1622,21 +1784,50 @@ impl ScheduledMacros {
         // unconditional reload reset the Hourly cadence each time
         // (W3-M8/F4). The `TimeTrigger.Repetition` is anchored to
         // `StartBoundary` and unaffected by app restarts.
-        if fs::read(&path)
-            .map(|existing| existing == plist.as_bytes())
-            .unwrap_or(false)
+        let existing = fs::read(&path).ok();
+        if existing
+            .as_deref()
+            .is_some_and(|bytes| bytes == plist.as_bytes())
         {
             return Ok(());
+        }
+        let p = sh_single_quote(&path.to_string_lossy());
+        // launchd identity is the plist `Label`, and `unload`
+        // resolves it from the file at unload time. When the
+        // label changes — a case-variant re-registration
+        // (`X.mcr` -> `x.mcr`) is one plist file on a
+        // case-insensitive volume — unloading only after the
+        // replace unloads the NEW label and leaves the old-label
+        // agent loaded, firing the old schedule alongside the new
+        // one until logout. Unload the old plist first in that
+        // case (an unparseable label counts as changed), and
+        // reload it if the write then fails so a failed edit does
+        // not leave the previous agent unloaded.
+        let label_changed = existing.as_deref().is_some_and(|bytes| {
+            launchd_plist_label(&String::from_utf8_lossy(bytes))
+                != Some(xml_escape(&task_name(m)).as_str())
+        });
+        if label_changed {
+            env.runner
+                .run("launchctl", &format!("unload {p} 2>/dev/null"));
         }
         // Atomic replace: a torn plist (crash/full disk mid-write)
         // would silently break the scheduled job until the next
         // apply; rename keeps either the old or the new plist whole.
-        eng::write_file_atomic(&path, plist.as_bytes())?;
-        let p = sh_single_quote(&path.to_string_lossy());
-        env.runner.run(
-            "launchctl",
-            &format!("unload {p} 2>/dev/null; launchctl load {p}"),
-        );
+        if let Err(e) = eng::write_file_atomic(&path, plist.as_bytes()) {
+            if label_changed {
+                env.runner.run("launchctl", &format!("load {p}"));
+            }
+            return Err(e);
+        }
+        if label_changed {
+            env.runner.run("launchctl", &format!("load {p}"));
+        } else {
+            env.runner.run(
+                "launchctl",
+                &format!("unload {p} 2>/dev/null; launchctl load {p}"),
+            );
+        }
         Ok(())
     }
 
@@ -2107,6 +2298,18 @@ fn marker_onetime_stamp(marker: &str, sep: &str) -> Option<NaiveDateTime> {
 /// the plist itself is the boundary record. `None` when any key is
 /// missing/unparseable (a recurring plist, or a hand-edited one) —
 /// the caller then falls back to the picked candidate.
+/// The `Label` string of a launchd plist as written (XML-escaped
+/// form), or `None` when absent/unparseable. Compared against
+/// the escaped task name by [`ScheduledMacros::write_launchd`]
+/// to tell a label change from a same-label rewrite.
+fn launchd_plist_label(plist: &str) -> Option<&str> {
+    let needle = "<key>Label</key><string>";
+    let start = plist.find(needle)? + needle.len();
+    let rest = &plist[start..];
+    let end = rest.find("</string>")?;
+    Some(&rest[..end])
+}
+
 fn plist_onetime_boundary(plist: &str) -> Option<NaiveDateTime> {
     let value = |key: &str| -> Option<u32> {
         let needle = format!("<key>{key}</key><integer>");
@@ -8924,6 +9127,311 @@ mod tests {
         assert_eq!(store.all[0].file, fresh.file);
         store.apply_all(&env);
         assert_eq!(rec.calls().len(), before + 1, "quiet afterwards");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Slot-taken prune must wait until the winner's registration
+    /// is actually in place: when the later same-slot entry cannot
+    /// apply yet (its macro file is missing), the OS slot still
+    /// holds the earlier entry's registration, so pruning the
+    /// earlier entry orphaned that registration firing a schedule
+    /// nothing lists. Keep it (superseded, never applied) until a
+    /// startup where the winner applies, then prune as usual.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_keeps_slot_duplicate_until_winner_applies() {
+        let dir = tmpdir("apply_all_slot_winner_missing");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+        let fa = dir.join("a").join("test.mcr");
+        let fb = dir.join("b").join("test.mcr");
+        fs::write(&fa, "DELAY : 1\n").unwrap();
+        // Winner file deliberately absent for the first startup.
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let mut stale = file_entry(&fa.to_string_lossy(), Frequency::Daily);
+        stale.time = "08:00".into();
+        let mut fresh = file_entry(&fb.to_string_lossy(), Frequency::Daily);
+        fresh.time = "09:30".into();
+        // The slot registration on record is the stale entry's.
+        assert_eq!(store.apply(&stale, &env), ApplyOutcome::Applied);
+        store.all = vec![stale.clone(), fresh.clone()];
+        let before = rec.calls().len();
+
+        store.apply_all(&env);
+        assert_eq!(
+            rec.calls().len(),
+            before,
+            "winner missing: nothing applied or removed: {:?}",
+            &rec.calls()[before..]
+        );
+        assert_eq!(
+            store.all.len(),
+            2,
+            "stale entry kept while its registration may still fire: {:?}",
+            store.all
+        );
+
+        // Once the winner file appears it applies over the slot and
+        // the stale duplicate is pruned.
+        fs::write(&fb, "DELAY : 1\n").unwrap();
+        store.apply_all(&env);
+        assert_eq!(store.all.len(), 1, "duplicate pruned: {:?}", store.all);
+        assert_eq!(store.all[0].file, fresh.file);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `register`'s displaced-entry removal needs the same slot
+    /// guard as the `apply_all` sweep: when a kept entry shares
+    /// the displaced entry's task slot (same basename, different
+    /// file), that slot registration is the kept entry's — deleting
+    /// it (and its marker) silently unscheduled the kept macro
+    /// until a later startup happened to heal it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn register_displaced_removal_skips_slot_owned_by_kept_entry() {
+        let dir = tmpdir("reg_displaced_slot_kept");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("other")).unwrap();
+        let real = dir.join("real.mcr");
+        fs::write(&real, "DELAY : 1\n").unwrap();
+        let alias = dir.join("alias.mcr");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let other_alias = dir.join("other").join("alias.mcr");
+        fs::write(&other_alias, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        // Displaced: same file as the fresh entry, same slot as
+        // the kept entry. The kept entry applied last, so the
+        // slot registration + marker are its.
+        let old = file_entry(&alias.to_string_lossy(), Frequency::Daily);
+        let kept = file_entry(&other_alias.to_string_lossy(), Frequency::Weekly);
+        assert_eq!(store.apply(&old, &env), ApplyOutcome::Applied);
+        assert_eq!(store.apply(&kept, &env), ApplyOutcome::Applied);
+        store.all = vec![old.clone(), kept.clone()];
+        let before = rec.calls().len();
+
+        let fresh = file_entry(&real.to_string_lossy(), Frequency::Monthly);
+        let outcome = store.register(&fresh, &env);
+        assert_eq!(outcome.apply, ApplyOutcome::Applied);
+        assert!(
+            !rec.calls()[before..]
+                .iter()
+                .any(|(_, args)| *args == cron_remove_script(&old)),
+            "kept entry's slot registration must not be removed: {:?}",
+            &rec.calls()[before..]
+        );
+        assert_eq!(store.all.len(), 2, "kept + fresh: {:?}", store.all);
+        assert!(store.all.iter().any(|e| e.file == kept.file));
+        assert!(store.all.iter().any(|e| e.file == fresh.file));
+        let marker = store.applied_marker(&task_name(&kept)).unwrap();
+        assert_eq!(
+            marker_spec_part(&marker),
+            cron_spec_key(&kept, &env.exe),
+            "kept entry's marker untouched"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `remove` must take every registration of the macro with
+    /// it: a same-file alias entry (different basename, its own OS
+    /// task) left behind kept firing the macro after removal.
+    /// An alias whose removal cannot be confirmed stays in the
+    /// store and the failure surfaces, like the main entry.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remove_also_removes_same_file_alias_registration() {
+        let dir = tmpdir("remove_alias");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.mcr");
+        fs::write(&real, "DELAY : 1\n").unwrap();
+        let alias = dir.join("alias.mcr");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let main = file_entry(&real.to_string_lossy(), Frequency::Daily);
+        let alias_entry = file_entry(&alias.to_string_lossy(), Frequency::Weekly);
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        assert_eq!(store.apply(&main, &env), ApplyOutcome::Applied);
+        assert_eq!(store.apply(&alias_entry, &env), ApplyOutcome::Applied);
+        store.all = vec![main.clone(), alias_entry.clone()];
+        store.save().unwrap();
+        let before = rec.calls().len();
+
+        store.remove(&main, &env).unwrap();
+        assert!(store.all.is_empty(), "both entries gone: {:?}", store.all);
+        let calls = rec.calls();
+        assert!(
+            calls[before..]
+                .iter()
+                .any(|(_, args)| *args == cron_remove_script(&main)),
+            "main block removed: {:?}",
+            &calls[before..]
+        );
+        assert!(
+            calls[before..]
+                .iter()
+                .any(|(_, args)| *args == cron_remove_script(&alias_entry)),
+            "alias block removed: {:?}",
+            &calls[before..]
+        );
+        assert!(store.applied_marker(&task_name(&main)).is_none());
+        assert!(store.applied_marker(&task_name(&alias_entry)).is_none());
+
+        // Unconfirmed alias removal: entry + marker kept, error.
+        assert_eq!(store.apply(&main, &env), ApplyOutcome::Applied);
+        assert_eq!(store.apply(&alias_entry, &env), ApplyOutcome::Applied);
+        store.all = vec![main.clone(), alias_entry.clone()];
+        store.save().unwrap();
+        let failing = FailScriptRec {
+            rec: Rec::default(),
+            fail_script: cron_remove_script(&alias_entry),
+        };
+        let failing_env = test_env(failing, dir.join("LaunchAgents"));
+        assert!(store.remove(&main, &failing_env).is_err());
+        assert_eq!(
+            store.all.len(),
+            1,
+            "only the unconfirmed alias stays: {:?}",
+            store.all
+        );
+        assert_eq!(store.all[0].file, alias_entry.file);
+        assert!(store.applied_marker(&task_name(&alias_entry)).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Registering a proven-missing file over a same-slot schedule
+    /// (confirmed replace in the dialog) must not leave the old
+    /// registration firing the replaced macro while the dialog
+    /// reports no task was created. The slot registration is
+    /// removed with its marker, so the saved entry heals at the
+    /// next startup once the file appears. (Windows/Linux: the
+    /// marker gate re-registers; macOS plist-existence gate would
+    /// not, so the plist is left there — see `register`.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn register_missing_file_replacing_same_slot_removes_stale_registration() {
+        let dir = tmpdir("reg_missing_same_slot");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+        let fa = dir.join("a").join("test.mcr");
+        let fb = dir.join("b").join("test.mcr");
+        fs::write(&fa, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let old = file_entry(&fa.to_string_lossy(), Frequency::Daily);
+        assert_eq!(store.register(&old, &env).apply, ApplyOutcome::Applied);
+        let before = rec.calls().len();
+
+        let fresh = file_entry(&fb.to_string_lossy(), Frequency::Weekly);
+        let outcome = store.register(&fresh, &env);
+        assert_eq!(outcome.apply, ApplyOutcome::SkippedMissingFile);
+        assert_eq!(store.all.len(), 1);
+        assert_eq!(store.all[0].file, fresh.file);
+        assert!(
+            rec.calls()[before..]
+                .iter()
+                .any(|(_, args)| *args == cron_remove_script(&fresh)),
+            "stale slot block removed: {:?}",
+            &rec.calls()[before..]
+        );
+        assert!(
+            store.applied_marker(&task_name(&fresh)).is_none(),
+            "marker dropped so the entry can heal"
+        );
+
+        // File appears: startup heal installs the saved schedule.
+        fs::write(&fb, "DELAY : 1\n").unwrap();
+        store.apply_all(&env);
+        assert!(store.applied_marker(&task_name(&fresh)).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// launchd identity is the plist `Label`, not just the file:
+    /// a case-variant re-registration (`X.mcr` -> `x.mcr`, one
+    /// plist file on a case-insensitive volume) that unloads only
+    /// AFTER replacing the plist unloads the NEW label, leaving
+    /// the old-label agent loaded and firing the old schedule
+    /// alongside the new one until logout. The old plist must be
+    /// unloaded while it still carries the old label.
+    #[test]
+    fn write_launchd_unloads_old_label_before_replacing_plist() {
+        #[derive(Clone)]
+        struct SnapshotRec {
+            calls: Rc<RefCell<Vec<(String, String)>>>,
+            plist: PathBuf,
+        }
+        impl CommandRunner for SnapshotRec {
+            fn run(&self, program: &str, args: &str) {
+                let content = fs::read_to_string(&self.plist).unwrap_or_default();
+                self.calls
+                    .borrow_mut()
+                    .push((format!("{program} {args}"), content));
+            }
+        }
+
+        let dir = tmpdir("launchd_label_change");
+        let _ = fs::remove_dir_all(&dir);
+        let launchd = dir.join("LaunchAgents");
+        fs::create_dir_all(&launchd).unwrap();
+        let mut fresh = entry(Frequency::Weekly);
+        fresh.file = "/tmp/macros/x.mcr".into();
+        let plist_path = launchd.join("x.mcr - Macro.plist");
+        // Existing plist at the same path carrying the old-case
+        // label, as a case-insensitive volume presents it.
+        let mut old = entry(Frequency::Daily);
+        old.file = "/tmp/macros/X.mcr".into();
+        fs::write(
+            &plist_path,
+            launchd_plist(&old, "/usr/local/bin/openrecorder", 14, 30),
+        )
+        .unwrap();
+
+        let rec = SnapshotRec {
+            calls: Rc::new(RefCell::new(Vec::new())),
+            plist: plist_path.clone(),
+        };
+        let env = test_env(rec.clone(), launchd.clone());
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.write_launchd(&fresh, 14, 30, &env, None).unwrap();
+
+        let calls = rec.calls.borrow().clone();
+        assert_eq!(calls.len(), 2, "unload old, then load new: {calls:?}");
+        let p = plist_path.to_string_lossy();
+        assert_eq!(calls[0].0, format!("launchctl unload '{p}' 2>/dev/null"));
+        assert!(
+            calls[0].1.contains("<string>X.mcr - Macro</string>"),
+            "unload ran while the plist still carried the old label: {}",
+            calls[0].1
+        );
+        assert_eq!(calls[1].0, format!("launchctl load '{p}'"));
+        assert!(
+            calls[1].1.contains("<string>x.mcr - Macro</string>"),
+            "load ran on the new plist: {}",
+            calls[1].1
+        );
+
+        // Same-label rewrite keeps the single compound reload.
+        rec.calls.borrow_mut().clear();
+        let mut edited = fresh.clone();
+        edited.time = "08:00".into();
+        store.write_launchd(&edited, 8, 0, &env, None).unwrap();
+        let calls = rec.calls.borrow().clone();
+        assert_eq!(calls.len(), 1, "same label: compound reload: {calls:?}");
+        assert_eq!(
+            calls[0].0,
+            format!("launchctl unload '{p}' 2>/dev/null; launchctl load '{p}'")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
