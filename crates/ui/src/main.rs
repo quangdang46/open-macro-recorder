@@ -3373,8 +3373,9 @@ fn handle_file_drop(
         return;
     };
     // A non-UTF-8 name opens verbatim (`open_file` takes `&Path`);
-    // only this error/notice rendering of it is lossy.
-    let path_display = path.display().to_string();
+    // only this error/notice rendering of it is lossy, bounded and
+    // escaped so a crafted name cannot forge notice/log lines.
+    let path_display = ui::file_drop::path_notice_line(&path);
     let proceed = !ctx.state.borrow().dirty() || dialog_shell::confirm_discard_open();
     if !proceed {
         // The user kept their unsaved document; the other paths in
