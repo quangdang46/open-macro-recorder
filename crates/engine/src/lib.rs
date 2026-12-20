@@ -49,7 +49,9 @@ pub use command::{
     parse_unsigned_integer, pause_execution, unescape_text, CommandContext, CommandKind, ItemColor,
     MacroCommand, RepeatState, SharedCommand, StructureIndex,
 };
-pub use host::{InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24};
+pub use host::{
+    ClipboardTextRead, InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24,
+};
 pub use license::{
     serial_expiration_date, trial_days_left, verify_credentials, VerifyResult, PUBLIC_KEY_XML,
 };

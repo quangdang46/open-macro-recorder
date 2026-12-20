@@ -191,6 +191,48 @@ pub fn clipboard_format_is_snapshotable(format: u32) -> bool {
     !CLIPBOARD_SKIPPED_FORMATS.contains(&format)
 }
 
+/// UTF-8 byte length of `units` under lossy conversion (the
+/// `String::from_utf16_lossy` the clipboard read applies: a lone
+/// surrogate becomes U+FFFD, 3 bytes), or `None` as soon as the
+/// running length passes `max_bytes`. Lets the Windows clipboard
+/// read reject an oversize CF_UNICODETEXT payload by scanning the
+/// already-resident HGLOBAL instead of allocating a String many
+/// times the caller's cap first.
+pub fn utf16_lossy_utf8_len_capped(units: &[u16], max_bytes: usize) -> Option<usize> {
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while i < units.len() {
+        let unit = units[i];
+        let bytes = if (0xD800..0xDC00).contains(&unit) {
+            // High surrogate: a following low surrogate makes one
+            // 4-byte scalar; alone it is a 3-byte replacement.
+            if units
+                .get(i + 1)
+                .is_some_and(|next| (0xDC00..0xE000).contains(next))
+            {
+                i += 1;
+                4
+            } else {
+                3
+            }
+        } else if (0xDC00..0xE000).contains(&unit) {
+            3 // lone low surrogate -> U+FFFD
+        } else if unit < 0x80 {
+            1
+        } else if unit < 0x800 {
+            2
+        } else {
+            3
+        };
+        total = total.checked_add(bytes)?;
+        if total > max_bytes {
+            return None;
+        }
+        i += 1;
+    }
+    Some(total)
+}
+
 // ---- window state mapping (window.rs) ----
 
 /// `WinApi.GetWindowState` reads `GetWindowPlacement.showCmd` and maps it
@@ -864,6 +906,30 @@ mod tests {
         assert_eq!(CF_TEXT, 1);
         assert_eq!(CF_OEMTEXT, 7);
         assert_eq!(CF_LOCALE, 16);
+    }
+
+    #[test]
+    fn utf16_lossy_utf8_len_capped_bounds_before_alloc() {
+        // ASCII, 2-byte and 3-byte BMP, a surrogate pair (4 bytes),
+        // and lone surrogates (U+FFFD, 3 bytes each) — the exact
+        // lengths `String::from_utf16_lossy` would produce.
+        let units: Vec<u16> = "a\u{e9}\u{20ac}\u{1f600}".encode_utf16().collect();
+        assert_eq!(utf16_lossy_utf8_len_capped(&units, usize::MAX), Some(10));
+        assert_eq!(
+            String::from_utf16_lossy(&units).len(),
+            utf16_lossy_utf8_len_capped(&units, usize::MAX).unwrap()
+        );
+        assert_eq!(utf16_lossy_utf8_len_capped(&[0xD800], 3), Some(3));
+        assert_eq!(utf16_lossy_utf8_len_capped(&[0xDC00], 3), Some(3));
+        assert_eq!(
+            utf16_lossy_utf8_len_capped(&[0xD800, b'a' as u16], 4),
+            Some(4)
+        );
+        // Exactly at the cap passes; one byte past it is refused
+        // without the caller allocating the text.
+        assert_eq!(utf16_lossy_utf8_len_capped(&units, 10), Some(10));
+        assert_eq!(utf16_lossy_utf8_len_capped(&units, 9), None);
+        assert_eq!(utf16_lossy_utf8_len_capped(&[], 0), Some(0));
     }
 
     #[test]

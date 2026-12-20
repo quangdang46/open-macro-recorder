@@ -54,6 +54,7 @@ use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath, OwnedValue, Value};
 use zbus::MatchRule;
 
 use super::linux_wayland::{err, PortalResult, PORTAL_DEST, PORTAL_PATH};
+use crate::host::ClipboardTextRead;
 
 pub(crate) const CLIPBOARD_IFACE: &str = "org.freedesktop.portal.Clipboard";
 
@@ -73,9 +74,11 @@ const READABLE_TEXT_MIME_TYPES: [&str; 5] = [
     "TEXT",
 ];
 
-/// Cap on a clipboard read: a macro comparing clipboard text
-/// never needs more, and an unbounded drain is a memory DoS from
-/// whichever app owns the selection.
+/// Cap on an uncapped clipboard read: a macro comparing clipboard
+/// text never needs more, and an unbounded drain is a memory DoS
+/// from whichever app owns the selection. A caller with its own
+/// bound (editor paste) passes it to
+/// [`PortalClipboard::get_text_capped`] instead.
 const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
 /// Deadline for draining a `SelectionRead` fd.
 const READ_DEADLINE: Duration = Duration::from_secs(5);
@@ -178,13 +181,31 @@ impl PortalClipboard {
     /// caller to log once; they never imply the injection session
     /// is dead, so the caller must not drop it over these.
     pub fn get_text(&self) -> PortalResult<Option<String>> {
+        match self.get_text_capped(MAX_CLIPBOARD_BYTES)? {
+            ClipboardTextRead::Text(text) => Ok(text),
+            ClipboardTextRead::TooLarge => Err(format!(
+                "portal clipboard text exceeds {MAX_CLIPBOARD_BYTES} bytes"
+            )),
+        }
+    }
+
+    /// [`Self::get_text`] bounded to `max_bytes`: the selection fd
+    /// is drained only up to the cap (plus one chunk), so an
+    /// oversize clipboard reports
+    /// [`ClipboardTextRead::TooLarge`] without being materialized
+    /// — and without collapsing into the empty/unreadable case a
+    /// caller would silently no-op on.
+    pub fn get_text_capped(&self, max_bytes: usize) -> PortalResult<ClipboardTextRead> {
         let mime_types = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.session_is_owner {
                 // Reading ourselves back through the portal is not
                 // the model (SelectionRead is for another owner's
                 // data); our advertised copy is authoritative.
-                return Ok(state.own_text.clone());
+                return Ok(match &state.own_text {
+                    Some(text) if text.len() > max_bytes => ClipboardTextRead::TooLarge,
+                    other => ClipboardTextRead::Text(other.clone()),
+                });
             }
             state.owner_mime_types.clone()
         };
@@ -196,13 +217,16 @@ impl PortalClipboard {
         };
         if candidates.is_empty() {
             // Another owner, but it offers no text format.
-            return Ok(None);
+            return Ok(ClipboardTextRead::Text(None));
         }
         let owner_known = mime_types.is_some();
         let mut last_err = None;
         for mime in candidates {
-            match self.selection_read(mime) {
-                Ok(text) => return Ok(Some(text)),
+            match self.selection_read(mime, max_bytes) {
+                // TooLarge is definitive for every MIME spelling of
+                // the same selection; do not drain it again.
+                Ok(read @ ClipboardTextRead::TooLarge) => return Ok(read),
+                Ok(read) => return Ok(read),
                 Err(e) => last_err = Some(e),
             }
         }
@@ -213,7 +237,7 @@ impl PortalClipboard {
             // Report "no text" so the caller reads `Some("")` like
             // the other backends instead of warning that the
             // clipboard is unavailable on first use.
-            return Ok(None);
+            return Ok(ClipboardTextRead::Text(None));
         }
         // A known text owner whose read failed: owner vanished
         // mid-read or the session lost clipboard access. Report
@@ -222,7 +246,7 @@ impl PortalClipboard {
         Err(last_err.unwrap_or_else(|| "portal SelectionRead failed".to_owned()))
     }
 
-    fn selection_read(&self, mime: &str) -> PortalResult<String> {
+    fn selection_read(&self, mime: &str, max_bytes: usize) -> PortalResult<ClipboardTextRead> {
         let reply = self
             .conn
             .call_method(
@@ -237,8 +261,18 @@ impl PortalClipboard {
             .body()
             .deserialize()
             .map_err(|e| err("portal SelectionRead reply", e))?;
-        let bytes = read_fd_with_deadline(OwnedFd::from(fd), READ_DEADLINE)?;
-        Ok(decode_clipboard_text(&bytes))
+        let bytes = match read_fd_with_deadline(OwnedFd::from(fd), READ_DEADLINE, max_bytes) {
+            Ok(bytes) => bytes,
+            Err(ReadFdError::TooLarge) => return Ok(ClipboardTextRead::TooLarge),
+            Err(ReadFdError::Failed(e)) => return Err(e),
+        };
+        let text = decode_clipboard_text(&bytes);
+        // Lossy decoding can expand invalid bytes past the raw
+        // cap; the decoded text is what the caller's cap bounds.
+        if text.len() > max_bytes {
+            return Ok(ClipboardTextRead::TooLarge);
+        }
+        Ok(ClipboardTextRead::Text(Some(text)))
     }
 
     /// Advertise `text` as the clipboard selection. The bytes are
@@ -309,10 +343,23 @@ fn decode_clipboard_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Why draining a selection fd stopped short of EOF.
+#[derive(Debug)]
+enum ReadFdError {
+    /// More than the caller's cap arrived; the buffer was dropped
+    /// instead of growing to the selection's full size.
+    TooLarge,
+    Failed(String),
+}
+
 /// Drain `fd` to EOF with a deadline and a size cap. The fd is a
 /// pipe to the selection owner; a stalled owner must not wedge
 /// playback, so reads are non-blocking polls.
-fn read_fd_with_deadline(fd: OwnedFd, deadline: Duration) -> PortalResult<Vec<u8>> {
+fn read_fd_with_deadline(
+    fd: OwnedFd,
+    deadline: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ReadFdError> {
     // SAFETY: fd is a valid owned descriptor; fcntl only toggles
     // O_NONBLOCK on it.
     unsafe {
@@ -330,21 +377,21 @@ fn read_fd_with_deadline(fd: OwnedFd, deadline: Duration) -> PortalResult<Vec<u8
         match file.read(&mut buf) {
             Ok(0) => return Ok(out),
             Ok(n) => {
-                out.extend_from_slice(&buf[..n]);
-                if out.len() > MAX_CLIPBOARD_BYTES {
-                    return Err(format!(
-                        "portal clipboard text exceeds {MAX_CLIPBOARD_BYTES} bytes"
-                    ));
+                if out.len() + n > max_bytes {
+                    return Err(ReadFdError::TooLarge);
                 }
+                out.extend_from_slice(&buf[..n]);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if start.elapsed() >= deadline {
-                    return Err("portal SelectionRead timed out".to_owned());
+                    return Err(ReadFdError::Failed(
+                        "portal SelectionRead timed out".to_owned(),
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(err("portal SelectionRead fd read", e)),
+            Err(e) => return Err(ReadFdError::Failed(err("portal SelectionRead fd read", e))),
         }
     }
 }
@@ -560,14 +607,28 @@ mod tests {
         let (mut writer, reader) = UnixStream::pair().unwrap();
         writer.write_all(b"clip text").unwrap();
         drop(writer);
-        let bytes = read_fd_with_deadline(OwnedFd::from(reader), Duration::from_secs(2)).unwrap();
+        let bytes =
+            read_fd_with_deadline(OwnedFd::from(reader), Duration::from_secs(2), usize::MAX)
+                .unwrap();
         assert_eq!(bytes, b"clip text");
 
         // Writer held open, nothing sent: deadline, not a hang.
         let (_writer, reader) = UnixStream::pair().unwrap();
+        let err = read_fd_with_deadline(OwnedFd::from(reader), Duration::from_millis(100), 1024)
+            .unwrap_err();
+        assert!(
+            matches!(&err, ReadFdError::Failed(e) if e.contains("timed out")),
+            "{err:?}"
+        );
+
+        // Past the cap the drain stops as TooLarge instead of
+        // buffering the whole selection.
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        writer.write_all(b"0123456789").unwrap();
+        drop(writer);
         let err =
-            read_fd_with_deadline(OwnedFd::from(reader), Duration::from_millis(100)).unwrap_err();
-        assert!(err.contains("timed out"), "{err}");
+            read_fd_with_deadline(OwnedFd::from(reader), Duration::from_secs(2), 4).unwrap_err();
+        assert!(matches!(err, ReadFdError::TooLarge), "{err:?}");
     }
 
     #[test]

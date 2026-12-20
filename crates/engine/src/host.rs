@@ -69,6 +69,18 @@ impl<T: Send> InputWatch for T {}
 /// locks): implementations keep mutable state behind interior mutability so
 /// the engine can share one `Arc<dyn PlatformHost>` between the playback
 /// worker and the mouse-poll thread without a mutex serialising them.
+/// Outcome of a size-bounded clipboard read
+/// ([`PlatformHost::clipboard_get_text_capped`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardTextRead {
+    /// The clipboard text (`None` = no clipboard backend, exactly
+    /// as [`PlatformHost::clipboard_get_text`]), within the cap.
+    Text(Option<String>),
+    /// The clipboard holds text past the cap; it was not returned
+    /// (and, on backends that can tell up front, never allocated).
+    TooLarge,
+}
+
 pub trait PlatformHost: Send + Sync {
     // ---- cursor / mouse ----
     fn set_cursor_pos(&self, _x: i32, _y: i32) {}
@@ -194,6 +206,22 @@ pub trait PlatformHost: Send + Sync {
     // ---- clipboard (text) ----
     fn clipboard_get_text(&self) -> Option<String> {
         None
+    }
+    /// [`Self::clipboard_get_text`] bounded to `max_bytes` of UTF-8:
+    /// a clipboard past the cap reports
+    /// [`ClipboardTextRead::TooLarge`] instead of its text, so a
+    /// caller with a size limit (editor paste) can tell the user
+    /// rather than treating an oversize clipboard as empty.
+    /// Backends that know the size before allocating (Windows
+    /// HGLOBAL, Wayland portal drain) override this and never
+    /// materialize the oversize text; the default reads first and
+    /// checks after, which still bounds what the caller retains
+    /// but not the transient allocation.
+    fn clipboard_get_text_capped(&self, max_bytes: usize) -> ClipboardTextRead {
+        match self.clipboard_get_text() {
+            Some(text) if text.len() > max_bytes => ClipboardTextRead::TooLarge,
+            other => ClipboardTextRead::Text(other),
+        }
     }
     fn clipboard_set_text(&self, _text: &str) {}
     fn clipboard_clear(&self) {}
