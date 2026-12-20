@@ -15,8 +15,10 @@
 //! created, and takes effect on the next launch. A usable
 //! `SLINT_SCALE_FACTOR` in the environment always wins over the
 //! persisted setting; an unusable one (empty, non-numeric, zero,
-//! negative, NaN/inf — e.g. exported blank by a launcher script)
-//! must not silently veto the setting, so it is replaced/removed.
+//! negative, NaN/inf, or an absurd extreme — e.g. exported blank
+//! by a launcher script, or a percent like `150` typed where a
+//! factor was meant) must not silently veto the setting, so it is
+//! replaced/removed.
 //!
 //! Lives in `crates/app`, not `crates/ui`, because the compiled
 //! runner's strip/prompt windows are created here and cannot depend
@@ -41,17 +43,32 @@ pub enum UiScaleOutcome {
     Applied,
 }
 
+/// Widest env override honoured as an operator's deliberate choice.
+/// A decade either way already exceeds every real display scale
+/// (native DPI tops out near 5x; the Settings spin allows 0.5..=3)
+/// while keeping the largest window's physical size allocatable.
+/// Beyond it the value is garbage in effect, however finite: the
+/// backend only filters `> 0`, so `150` (a percent typed as a
+/// factor) or `1e30` would request a window tens of thousands of
+/// pixels across — surface allocation failure or an unusable
+/// off-screen window — and `0.001` collapses every window to a
+/// few pixels. Neither can be recovered from inside the app, so
+/// both are treated like any other unusable value.
+const ENV_SCALE_MIN: f32 = 0.1;
+const ENV_SCALE_MAX: f32 = 10.0;
+
 /// Whether an inherited env value is a scale factor the backend can
-/// actually use: a finite, positive number. Surrounding whitespace
-/// is tolerated (shell exports often carry it) — but only because
-/// [`apply_ui_scale`] rewrites the value trimmed: the backend's own
-/// bare `parse::<f32>()` rejects padding, so leaving a padded value
-/// in place would veto the persisted setting and still open at
+/// actually use: a finite number inside [`ENV_SCALE_MIN`]..=
+/// [`ENV_SCALE_MAX`]. Surrounding whitespace is tolerated (shell
+/// exports often carry it) — but only because [`apply_ui_scale`]
+/// rewrites the value trimmed: the backend's own bare
+/// `parse::<f32>()` rejects padding, so leaving a padded value in
+/// place would veto the persisted setting and still open at
 /// native DPI.
 fn env_override_usable(raw: &str) -> bool {
     raw.trim()
         .parse::<f32>()
-        .is_ok_and(|v| v.is_finite() && v > 0.0)
+        .is_ok_and(|v| (ENV_SCALE_MIN..=ENV_SCALE_MAX).contains(&v))
 }
 
 /// The factor safe to export, or `None` for one the backend cannot
@@ -139,12 +156,62 @@ mod tests {
             ui_scale_outcome(1.5, Some(" 1.25 ")),
             UiScaleOutcome::EnvOverride
         );
-        // An explicit extreme override still wins: it is the
-        // operator's deliberate choice, not garbage.
+        // An explicit extreme override still wins up to the sanity
+        // bound: it is the operator's deliberate choice, not
+        // garbage. The bound itself is inclusive both ways.
         assert_eq!(
             ui_scale_outcome(1.5, Some("10")),
             UiScaleOutcome::EnvOverride
         );
+        assert_eq!(
+            ui_scale_outcome(1.5, Some("0.1")),
+            UiScaleOutcome::EnvOverride
+        );
+    }
+
+    #[test]
+    fn absurd_env_extremes_do_not_veto_setting() {
+        // Finite but unusable: the backend only filters `> 0`, so
+        // honouring these would open a window tens of thousands of
+        // pixels across (`150` is a percent typed as a factor) or
+        // a few pixels wide, with no way to recover from inside
+        // the app. They fall back to the setting / native DPI
+        // like any other unusable value.
+        for raw in ["10.1", "150", "1e30", "0.099", "0.001", "1e-30"] {
+            assert_eq!(
+                ui_scale_outcome(1.5, Some(raw)),
+                UiScaleOutcome::Applied,
+                "env {raw:?}"
+            );
+            assert_eq!(
+                ui_scale_outcome(1.0, Some(raw)),
+                UiScaleOutcome::Native,
+                "env {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_parse_forms_match_backend() {
+        // The backend parses with a bare `parse::<f32>()`, so the
+        // forms it accepts must win here too (after the trim
+        // rewrite), and the forms it rejects must not veto.
+        for raw in ["+1.5", ".5", "5.", "15e-1"] {
+            assert_eq!(
+                ui_scale_outcome(1.0, Some(raw)),
+                UiScaleOutcome::EnvOverride,
+                "env {raw:?}"
+            );
+        }
+        // `infinity`/`1e999` parse to inf and `1e-999` underflows
+        // to zero; comma decimals, underscores and hex never parse.
+        for raw in ["infinity", "+inf", "1e999", "1e-999", "1,5", "1_5", "0x10"] {
+            assert_eq!(
+                ui_scale_outcome(1.5, Some(raw)),
+                UiScaleOutcome::Applied,
+                "env {raw:?}"
+            );
+        }
     }
 
     #[test]
@@ -192,6 +259,11 @@ mod tests {
         assert_eq!(normalized_factor(0.1), Some(0.5));
         assert_eq!(normalized_factor(10.0), Some(3.0));
         assert_eq!(normalized_factor(1.5), Some(1.5));
+        // Clamp bounds are inclusive and in-range values pass
+        // through unrounded, so the exported string round-trips.
+        assert_eq!(normalized_factor(0.5), Some(0.5));
+        assert_eq!(normalized_factor(3.0), Some(3.0));
+        assert_eq!(normalized_factor(2.99), Some(2.99));
         assert_eq!(ui_scale_outcome(10.0, None), UiScaleOutcome::Applied);
     }
 
@@ -213,6 +285,38 @@ mod tests {
         std::env::remove_var(SCALE_ENV);
         assert_eq!(outcome, UiScaleOutcome::EnvOverride);
         assert_eq!(after.as_deref(), Some("1.25"));
+
+        // An absurd extreme is replaced by the persisted factor,
+        // not left for the backend to open an unusable window.
+        std::env::set_var(SCALE_ENV, "150");
+        let outcome = apply_ui_scale(&settings);
+        let after = std::env::var(SCALE_ENV).ok();
+        std::env::remove_var(SCALE_ENV);
+        assert_eq!(outcome, UiScaleOutcome::Applied);
+        assert_eq!(after.as_deref(), Some("1.5"));
+
+        // At the 100% default an absurd extreme is removed
+        // outright so the backend uses native DPI.
+        let native = openrecorder_engine::Settings::default();
+        std::env::set_var(SCALE_ENV, "0.001");
+        let outcome = apply_ui_scale(&native);
+        let after = std::env::var_os(SCALE_ENV);
+        std::env::remove_var(SCALE_ENV);
+        assert_eq!(outcome, UiScaleOutcome::Native);
+        assert_eq!(after, None);
+
+        // A non-UTF-8 value is present-but-unusable garbage, not
+        // "unset": it is replaced like any other bad value.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            std::env::set_var(SCALE_ENV, std::ffi::OsStr::from_bytes(&[0xff, b'2']));
+            let outcome = apply_ui_scale(&settings);
+            let after = std::env::var(SCALE_ENV).ok();
+            std::env::remove_var(SCALE_ENV);
+            assert_eq!(outcome, UiScaleOutcome::Applied);
+            assert_eq!(after.as_deref(), Some("1.5"));
+        }
     }
 
     #[test]
