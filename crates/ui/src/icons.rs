@@ -419,15 +419,22 @@ fn decode_png(bytes: &[u8]) -> slint::Image {
 /// image (the specified `ImgIndex == -1` / missing-resource path)
 /// instead of touching the filesystem or panicking.
 pub fn icon_image(name: &str) -> slint::Image {
+    // Only bundled names enter the cache. Caching misses too would
+    // retain a copy of every distinct unknown name for the life of
+    // the thread, so repeated lookups of arbitrary (e.g. mistyped or
+    // oversized) names grew memory without bound; a miss is cheap
+    // to recompute and yields the same empty image either way.
+    let Some(bytes) = embedded_icon_bytes(name) else {
+        return slint::Image::default();
+    };
     ICON_CACHE.with(|cache| {
-        cache
-            .borrow_mut()
-            .entry(name.to_string())
-            .or_insert_with(|| match embedded_icon_bytes(name) {
-                Some(bytes) => decode_png(bytes),
-                None => slint::Image::default(),
-            })
-            .clone()
+        let mut cache = cache.borrow_mut();
+        if let Some(img) = cache.get(name) {
+            return img.clone();
+        }
+        let img = decode_png(bytes);
+        cache.insert(name.to_string(), img.clone());
+        img
     })
 }
 
@@ -492,5 +499,38 @@ mod tests {
         let img = icon_image("no_such_icon");
         assert_eq!(img.size().width, 0);
         assert!(img.path().is_none());
+    }
+
+    #[test]
+    fn unknown_icons_are_not_cached() {
+        // Misses must not be retained: the cache is keyed by caller
+        // supplied names, so caching them would keep a copy of every
+        // distinct unknown name (however long) for the thread's life.
+        let cached = || ICON_CACHE.with(|c| c.borrow().len());
+        let before = cached();
+        for name in ["no_such_icon", "icon36", "icon00.png", "ICON00", ""] {
+            assert_eq!(icon_image(name).size().width, 0, "{name:?}");
+            assert_eq!(rail_icon_image(name).size().width, 0, "rail {name:?}");
+        }
+        let huge = "x".repeat(1 << 20);
+        assert_eq!(icon_image(&huge).size().width, 0);
+        assert_eq!(cached(), before, "unknown names polluted the cache");
+
+        // A bundled icon still decodes once and is then served from
+        // the cache without growing it further.
+        assert_eq!(icon_image("icon00").size().width, 16);
+        assert_eq!(cached(), before + 1);
+        assert_eq!(icon_image("icon00").size().width, 16);
+        assert_eq!(cached(), before + 1);
+    }
+
+    #[test]
+    fn embedded_names_are_unique() {
+        // Lookup returns the first match, so a duplicated name would
+        // silently shadow the later asset.
+        let mut names: Vec<&str> = EMBEDDED.iter().map(|(n, _)| *n).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), EMBEDDED.len());
     }
 }
