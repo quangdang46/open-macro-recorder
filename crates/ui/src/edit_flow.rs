@@ -4595,11 +4595,15 @@ impl AppState {
         let Some(path) = path.to_str() else {
             return;
         };
-        settings_store::add_recent_file(&mut self.recent_files, path);
         if self.persist_recent {
-            if let Err(e) = settings_store::save_recent_files(&self.recent_files) {
+            // One shared canonicalisation budget for add+save: two
+            // dead-share entries must not block the UI for a fresh
+            // budget per phase.
+            if let Err(e) = settings_store::add_and_save_recent_file(&mut self.recent_files, path) {
                 openrecorder_engine::err_line!("openrecorder: cannot persist recent files: {e}");
             }
+        } else {
+            settings_store::add_recent_file(&mut self.recent_files, path);
         }
     }
 
