@@ -112,6 +112,13 @@ fn resolve(path: &str, for_write: bool) -> Cow<'_, str> {
     // Quoted/padded paste spelling: the intended path is the
     // unquoted one (the literal spelling named nothing above).
     let candidate = unquote_pasted_path(path);
+    // The unquoted literal spelling still wins over the `\` -> `/`
+    // translation below when it names a real entry: a quoted
+    // `"sub\file.txt"` naming a literal backslash-named file must
+    // not read (or, for a write target, overwrite) `sub/file.txt`.
+    if literal_entry_exists(&candidate) {
+        return candidate;
+    }
     #[cfg(windows)]
     {
         let _ = for_write;
@@ -151,7 +158,10 @@ fn resolve(path: &str, for_write: bool) -> Cow<'_, str> {
                 Cow::Owned(translated)
             };
         }
-        if Path::new(&translated).exists() {
+        // `symlink_metadata`, not `exists`: a dangling symlink in
+        // the translated spelling is still the named entry, like
+        // the literal spelling above.
+        if literal_entry_exists(&translated) {
             Cow::Owned(translated)
         } else {
             candidate
@@ -183,6 +193,12 @@ pub(crate) fn expand_open_file_path(path: &str) -> Cow<'_, str> {
     // `"https://…"`, `"notepad"`) unwraps before the scheme check
     // and expansion below; the literal spelling named nothing.
     let candidate = unquote_pasted_path(path);
+    // The unquoted literal spelling still wins over expansion when
+    // it names a real entry (a quoted `"$HOME"` file), like the
+    // raw spelling above.
+    if literal_entry_exists(&candidate) {
+        return candidate;
+    }
     let path: &str = &candidate;
     // A URL target (`https://…?a=$HOME`, `mailto:…?subject=%HOME%`)
     // is data for the scheme handler, not a path spelling: the
@@ -201,25 +217,34 @@ pub(crate) fn expand_open_file_path(path: &str) -> Cow<'_, str> {
 
 /// The scheme of a URL-shaped launch target, or `None` for a path.
 /// Two shapes count: hierarchical (`https://…`, `file:///…`) and
-/// opaque (`mailto:…`, `tel:…` — no path separator at all, so a
-/// Windows drive spelling `C:\tools\app.exe` and a relative path
-/// with a colon in a later component (`docs/a:b`) stay paths).
+/// opaque (`mailto:…`, `tel:…` — no path separator before any
+/// query/fragment, so a slash inside `?subject=a/b` is data while
+/// a Windows drive spelling `C:\tools\app.exe`, a drive-relative
+/// `C:notes.txt` (a one-letter "scheme" is a drive) and a relative
+/// path with a colon in a later component (`docs/a:b`) stay
+/// paths).
 /// Compiled everywhere so it is unit-testable off Unix; the
 /// Linux/macOS launchers use it to hand the target to the scheme
 /// handler verbatim instead of absolutising it against the cwd.
 #[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn url_scheme(target: &str) -> Option<&str> {
     let (scheme, rest) = target.split_once(':')?;
-    let valid_scheme = scheme
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic())
+    let valid_scheme = scheme.len() >= 2
+        && scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
         && scheme
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
     let url_shaped = match rest.strip_prefix("//") {
         Some(after) => !after.is_empty(),
-        None => !rest.is_empty() && !rest.contains('/') && !rest.contains('\\'),
+        None => {
+            // Opaque form: a `/` before any `?`/`#` reads as a path
+            // separator; inside the query/fragment it is data.
+            let head = rest.split(['?', '#']).next().unwrap_or(rest);
+            !rest.is_empty() && !head.contains('/') && !rest.contains('\\')
+        }
     };
     (valid_scheme && url_shaped).then_some(scheme)
 }
@@ -256,7 +281,10 @@ pub(crate) fn expand_open_url(url: &str) -> Cow<'_, str> {
     } else {
         unquote_pasted_path(url)
     };
-    if candidate.contains("://") {
+    // Same scheme test as `OPEN FILE`: a local path merely
+    // containing `://` in a later component (`/srv/a://b/$HOME`)
+    // is still a local path whose spellings expand.
+    if url_scheme(&candidate).is_some() {
         return candidate;
     }
     match expand_open_file_path(&candidate) {
@@ -533,6 +561,40 @@ mod tests {
     }
 
     #[test]
+    fn quoted_literal_backslash_file_wins_over_translation() {
+        // Regression: the literal-wins check ran only on the raw
+        // spelling, so a quoted/padded path whose unquoted literal
+        // spelling names a real backslash-named file was translated
+        // to the `/` spelling anyway — reading (or, for a COPY FILE
+        // destination, overwriting) a different file than the one
+        // named.
+        let dir = fixture("quoted-literal-backslash");
+        let literal = dir.join("sub\\file.txt");
+        std::fs::write(&literal, b"literal").unwrap();
+        let literal = literal.to_str().unwrap();
+        assert_eq!(resolve_existing(&format!("\"{literal}\"")), literal);
+        assert_eq!(resolve_existing(&format!("  {literal}  ")), literal);
+        assert_eq!(resolve_for_write(&format!("\"{literal}\"")), literal);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn translated_dangling_symlink_is_the_named_entry() {
+        // A dangling symlink is a real entry (see
+        // `literal_entry_exists`): the translated spelling naming
+        // one must win over the verbatim spelling naming nothing,
+        // like the literal spelling does.
+        let dir = fixture("translated-dangling");
+        std::os::unix::fs::symlink(dir.join("gone.txt"), dir.join("sub").join("dangling")).unwrap();
+        let authored = format!("{}\\sub\\dangling", dir.display());
+        assert_eq!(
+            resolve_existing(&authored),
+            format!("{}/sub/dangling", dir.display())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn write_target_uses_translated_parent() {
         let dir = fixture("write");
         let target = format!("{}\\sub\\new.txt", dir.display());
@@ -736,6 +798,40 @@ mod expand_tests {
         assert_eq!(url_scheme("C:/tools/app.exe"), None);
         assert_eq!(url_scheme("docs/a:b"), None);
         assert_eq!(url_scheme("/srv/a://b"), None);
+        // A drive-relative spelling (`C:notes.txt`) is a path, not
+        // a one-letter scheme.
+        assert_eq!(url_scheme("C:notes.txt"), None);
+        // A slash inside the query/fragment of an opaque URL is
+        // data, not a path separator: the target stays verbatim.
+        let mailto = "mailto:someone@example.com?subject=a/b $HOME";
+        assert_eq!(url_scheme(mailto), Some("mailto"));
+        assert_eq!(expand_open_file_path(mailto), mailto);
+        assert_eq!(expand_open_url(mailto), mailto);
+        // A local path that merely contains `://` in a later
+        // component is still a local path for `OPEN WEBSITE`, so
+        // its environment spellings expand like `OPEN FILE`'s.
+        assert_eq!(
+            expand_open_url("/srv/a://b/$HOME"),
+            expand_open_file_path("/srv/a://b/$HOME")
+        );
+    }
+
+    #[test]
+    fn quoted_literal_env_spelling_file_wins_over_expansion() {
+        // Regression: the literal-wins check ran only on the raw
+        // spelling, so a quoted path naming a real file whose name
+        // contains `$HOME` was expanded to a different path.
+        let dir = std::env::temp_dir().join(format!(
+            "or-macro-path-quoted-literal-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let literal = dir.join("$HOME");
+        std::fs::write(&literal, b"x").unwrap();
+        let literal = literal.to_str().unwrap();
+        assert_eq!(expand_open_file_path(&format!("\"{literal}\"")), literal);
+        assert_eq!(expand_open_file_path(&format!("  {literal}  ")), literal);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
