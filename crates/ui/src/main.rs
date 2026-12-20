@@ -62,7 +62,7 @@ const SHELL_TICK: Duration = Duration::from_millis(50);
 /// `RestoreBounds` a `StartMaximized` window un-maximizes to (W3-M7).
 const DESIGNER_WINDOW_LOGICAL: (f32, f32) = (984.0, 781.0);
 
-/// Whether one char of `menu-nav-char` text feeds the type-ahead
+/// Whether one char of `*-nav-char` text feeds a type-ahead
 /// buffer. Printable text in any script does (accented/Vietnamese
 /// letters, IME-committed syllables, combining marks); named keys
 /// arrive as PUA/control text and must fall through, Space is the
@@ -83,19 +83,28 @@ fn is_type_ahead_char(c: char) -> bool {
         )
 }
 
-/// Incremental-search buffer for the main menu strip
-/// (`menu-nav-char`): the typed prefix, when the last accepted
-/// keystroke landed, and which dropdown it belongs to
-/// (`menu-open-index`, `menu-sub1`, `menu-sub2`).
-struct MenuTypeAhead {
+/// Incremental-search buffer shared by the three type-ahead
+/// surfaces (main menu strip, context menu, toolbar popups): the
+/// typed prefix, when the last accepted keystroke landed, and
+/// which dropdown it belongs to. The identity tuple is per
+/// surface — menu (`menu-open-index`, `menu-sub1`, `menu-sub2`),
+/// context (`context-nav-sub1`, `context-nav-sub2`), popup
+/// (`open-menu`, `palette-open-index`, `palette-overflow-open`) —
+/// so switching dropdowns starts a fresh search instead of
+/// extending the previous dropdown's prefix.
+struct TypeAheadBuffer<I> {
     text: String,
     last: std::time::Instant,
-    identity: Option<(i32, i32, i32)>,
+    identity: Option<I>,
 }
 
-impl MenuTypeAhead {
+type MenuTypeAhead = TypeAheadBuffer<(i32, i32, i32)>;
+type ContextTypeAhead = TypeAheadBuffer<(i32, i32)>;
+type PopupTypeAhead = TypeAheadBuffer<(i32, i32, bool)>;
+
+impl<I: PartialEq> TypeAheadBuffer<I> {
     fn new() -> Self {
-        MenuTypeAhead {
+        TypeAheadBuffer {
             text: String::new(),
             last: std::time::Instant::now(),
             identity: None,
@@ -106,15 +115,10 @@ impl MenuTypeAhead {
         self.text.clear();
     }
 
-    /// Feed one `menu-nav-char` event; `Some(needle)` when the event
+    /// Feed one `*-nav-char` event; `Some(needle)` when the event
     /// carried type-ahead text (the key is consumed), `None` when it
     /// must fall through to other handlers.
-    fn push(
-        &mut self,
-        text: &str,
-        identity: (i32, i32, i32),
-        now: std::time::Instant,
-    ) -> Option<String> {
+    fn push(&mut self, text: &str, identity: I, now: std::time::Instant) -> Option<String> {
         let chars: Vec<char> = text.chars().filter(|c| is_type_ahead_char(*c)).collect();
         if chars.is_empty() {
             return None;
@@ -123,7 +127,7 @@ impl MenuTypeAhead {
         // entering/leaving a submenu starts a fresh search at once,
         // not on the next shell tick. Within one dropdown the
         // prefix expires after a 1s pause.
-        if self.identity != Some(identity) {
+        if self.identity.as_ref() != Some(&identity) {
             self.text.clear();
             self.identity = Some(identity);
         } else if now.duration_since(self.last) > Duration::from_millis(1000) {
@@ -1321,8 +1325,8 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // properties Slint-side with no Rust callback — the tick watches
     // the open->closed edges and clears the matching buffer.
     let menu_type_buf = Rc::new(RefCell::new(MenuTypeAhead::new()));
-    let context_type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
-    let popup_type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
+    let context_type_buf = Rc::new(RefCell::new(ContextTypeAhead::new()));
+    let popup_type_buf = Rc::new(RefCell::new(PopupTypeAhead::new()));
 
     // MenuStrip keyboard navigation: Alt/F10
     // toggles menu mode, arrows move the highlight skipping
@@ -1416,12 +1420,18 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // activation/dismissal.
     {
         let weak = window.as_weak();
+        let type_buf = Rc::clone(&context_type_buf);
         window.on_context_nav_key(move |code| {
             guard_ui_action(|| {
                 let Some(win) = weak.upgrade() else { return };
                 let Some(key) = ui::menu_nav::NavKey::from_code(code) else {
                     return;
                 };
+                // Any navigation key ends the current incremental
+                // search, like the main menu: the next typed letter
+                // starts a fresh prefix from wherever the highlight
+                // now sits instead of extending the pre-move prefix.
+                type_buf.borrow_mut().reset();
                 let (st, top, sub, leaf) = gather_context_nav_ctx(&win);
                 let ctx = ui::context_nav::ContextNavCtx {
                     top: &top,
@@ -1460,38 +1470,28 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     }
     {
         let weak = window.as_weak();
-        // Incremental-search buffer: (text, last-keystroke). Resets after
-        // a 1s pause; a repeated final char restarts the buffer so
-        // "sss" cycles S-items like the desktop UI. Menu-close reset happens
-        // in the shell tick (see `context_type_buf` above).
+        // Incremental-search buffer, shared semantics with the main
+        // menu (`TypeAheadBuffer`): printable Unicode text, resets
+        // after a 1s pause, on any nav key, and when the open
+        // submenu changes; a repeated final char restarts it so
+        // "sss" cycles S-items like the desktop UI. Menu-close reset
+        // also happens in the shell tick (see `context_type_buf`
+        // above).
         let type_buf = Rc::clone(&context_type_buf);
         window.on_context_nav_char(move |text| {
             guard_ui_callback(|| {
                 let Some(win) = weak.upgrade() else {
                     return false;
                 };
-                // ASCII graphic only — named keys arrive as PUA/control
-                // text and must fall through to other handlers.
-                let chars: Vec<char> = text.chars().filter(|c| c.is_ascii_graphic()).collect();
-                if chars.is_empty() {
-                    return false;
-                }
-                let needle = {
-                    let mut b = type_buf.borrow_mut();
-                    if b.1.elapsed() > Duration::from_millis(1000) {
-                        b.0.clear();
-                    }
-                    b.1 = std::time::Instant::now();
-                    for c in chars {
-                        let lc = c.to_ascii_lowercase();
-                        if b.0.chars().all(|b| b == lc) {
-                            b.0.clear();
-                        }
-                        b.0.push(lc);
-                    }
-                    b.0.clone()
-                };
                 let (st, top, sub, leaf) = gather_context_nav_ctx(&win);
+                let identity = (st.sub1, st.sub2);
+                let Some(needle) =
+                    type_buf
+                        .borrow_mut()
+                        .push(&text, identity, std::time::Instant::now())
+                else {
+                    return false;
+                };
                 let ctx = ui::context_nav::ContextNavCtx {
                     top: &top,
                     sub: &sub,
@@ -1517,12 +1517,18 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // properties and fires activation.
     {
         let weak = window.as_weak();
+        let type_buf = Rc::clone(&popup_type_buf);
         window.on_popup_nav_key(move |code| {
             guard_ui_action(|| {
                 let Some(win) = weak.upgrade() else { return };
                 let Some(key) = ui::menu_nav::NavKey::from_code(code) else {
                     return;
                 };
+                // Any navigation key ends the current incremental
+                // search, like the main menu: the next typed letter
+                // starts a fresh prefix from wherever the highlight
+                // now sits instead of extending the pre-move prefix.
+                type_buf.borrow_mut().reset();
                 let Some((surface, rows, hl, from_overflow)) = gather_popup_nav(&win) else {
                     return;
                 };
@@ -1609,38 +1615,33 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     }
     {
         let weak = window.as_weak();
-        // Incremental-search buffer: (text, last-keystroke). Resets after
-        // a 1s pause; a repeated final char restarts the buffer so
-        // "sss" cycles S-items like the desktop UI. Popup-close reset happens
-        // in the shell tick (see `popup_type_buf` above).
+        // Incremental-search buffer, shared semantics with the main
+        // menu (`TypeAheadBuffer`): printable Unicode text, resets
+        // after a 1s pause, on any nav key, and when the open popup
+        // changes; a repeated final char restarts it so "sss"
+        // cycles S-items like the desktop UI. Popup-close reset also
+        // happens in the shell tick (see `popup_type_buf` above).
         let type_buf = Rc::clone(&popup_type_buf);
         window.on_popup_nav_char(move |text| {
             guard_ui_callback(|| {
                 let Some(win) = weak.upgrade() else {
                     return false;
                 };
-                // ASCII graphic only — named keys arrive as PUA/control
-                // text and must fall through to other handlers.
-                let chars: Vec<char> = text.chars().filter(|c| c.is_ascii_graphic()).collect();
-                if chars.is_empty() {
-                    return false;
-                }
-                let needle = {
-                    let mut b = type_buf.borrow_mut();
-                    if b.1.elapsed() > Duration::from_millis(1000) {
-                        b.0.clear();
-                    }
-                    b.1 = std::time::Instant::now();
-                    for c in chars {
-                        let lc = c.to_ascii_lowercase();
-                        if b.0.chars().all(|b| b == lc) {
-                            b.0.clear();
-                        }
-                        b.0.push(lc);
-                    }
-                    b.0.clone()
-                };
+                // Gather first: with no popup open the key falls
+                // through and must not pollute the buffer.
                 let Some((surface, rows, hl, from_overflow)) = gather_popup_nav(&win) else {
+                    return false;
+                };
+                let identity = (
+                    win.get_open_menu(),
+                    win.get_palette_open_index(),
+                    win.get_palette_overflow_open(),
+                );
+                let Some(needle) =
+                    type_buf
+                        .borrow_mut()
+                        .push(&text, identity, std::time::Instant::now())
+                else {
                     return false;
                 };
                 let nav = ui::popup_nav::PopupNav {
@@ -1955,15 +1956,6 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let mut menu_open_was = false;
         let mut context_open_was = false;
         let mut popup_open_was = false;
-        // Previous-tick dropdown identities for the type-ahead buffer
-        // resets — the desktop UI keeps an incremental-search buffer PER
-        // dropdown, so the shared per-surface buffer must also reset
-        // when the dropdown identity changes while still open (menu
-        // title cycling, menu-sub*/context-nav-sub* switches, caret/
-        // palette/overflow transitions), not only on close.
-        let mut menu_nav_id: Option<(i32, i32, i32)> = None;
-        let mut context_nav_id: Option<(i32, i32)> = None;
-        let mut popup_nav_id: Option<(i32, i32, bool)> = None;
         let mut strip_shown = false;
         let mut strip_paused: Option<bool> = None;
         let mut playback_strip_shown = false;
@@ -2053,48 +2045,24 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 menu_open_was = menu_open;
                 let context_open = win.get_context_menu_visible();
                 if context_open_was && !context_open {
-                    context_type_buf.borrow_mut().0.clear();
+                    context_type_buf.borrow_mut().reset();
                 }
                 context_open_was = context_open;
                 let popup_open = win.get_open_menu() >= 0
                     || win.get_palette_open_index() >= 0
                     || win.get_palette_overflow_open();
                 if popup_open_was && !popup_open {
-                    popup_type_buf.borrow_mut().0.clear();
+                    popup_type_buf.borrow_mut().reset();
                 }
                 popup_open_was = popup_open;
-                // Type-ahead identity resets: the desktop UI keeps the
-                // incremental-search buffer per dropdown — switching the
-                // open dropdown or submenu (menu title cycle via
-                // Left/Right/type-ahead, menu-sub1/sub2 popup switches,
-                // context submenu switches, caret 0<->1, palette entry
-                // changes, overflow<->PalettePopup transitions) starts a
-                // fresh search even though nothing closed. Typing within
-                // the SAME dropdown keeps accumulating — the identity
-                // tuple only moves on level/dropdown changes.
-                let menu_id = (
-                    win.get_menu_open_index(),
-                    win.get_menu_sub1(),
-                    win.get_menu_sub2(),
-                );
-                if menu_nav_id != Some(menu_id) {
-                    menu_nav_id = Some(menu_id);
-                    menu_type_buf.borrow_mut().reset();
-                }
-                let context_id = (win.get_context_nav_sub1(), win.get_context_nav_sub2());
-                if context_nav_id != Some(context_id) {
-                    context_nav_id = Some(context_id);
-                    context_type_buf.borrow_mut().0.clear();
-                }
-                let popup_id = (
-                    win.get_open_menu(),
-                    win.get_palette_open_index(),
-                    win.get_palette_overflow_open(),
-                );
-                if popup_nav_id != Some(popup_id) {
-                    popup_nav_id = Some(popup_id);
-                    popup_type_buf.borrow_mut().0.clear();
-                }
+                // Dropdown-identity resets (switching title/submenu/
+                // popup while still open) happen synchronously in
+                // `TypeAheadBuffer::push`, which keys the prefix to
+                // the identity tuple — a tick-side identity reset
+                // would only wipe a prefix typed between the switch
+                // and the next tick. The close edges above stay:
+                // click-away closes fire no Rust callback, and a
+                // reopened dropdown can carry the same identity.
                 // `item-avail` is a float px length; the rail hides a row
                 // when `bottom > item-avail`, so floor the cutoff — for
                 // integer row bottoms `bottom > floor(x)` is exactly
@@ -2117,7 +2085,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     // shifted rows.
                     if win.get_palette_overflow_open() {
                         win.set_overflow_hl(-1);
-                        popup_type_buf.borrow_mut().0.clear();
+                        popup_type_buf.borrow_mut().reset();
                     }
                     win.set_palette_overflow_entries(slint::ModelRc::new(slint::VecModel::from(
                         entries,
@@ -4170,5 +4138,77 @@ mod tests {
         let needle = b.push(&long, id, t0).unwrap();
         assert_eq!(needle.chars().count(), 256);
         assert!(long.starts_with(&needle));
+    }
+
+    // ---- context-menu / popup type-ahead buffers ---------------------
+    // Same shared buffer as the main menu; these pin the per-surface
+    // identity tuples the handlers pass in.
+
+    #[test]
+    fn context_type_ahead_unicode_identity_and_nav_reset() {
+        let t0 = std::time::Instant::now();
+        let top = (-1, -1);
+        let mut b = ContextTypeAhead::new();
+        // Non-ASCII letters feed the buffer (they used to be
+        // filtered out, so the key fell through and nothing
+        // jumped); the needle keeps the typed case.
+        assert_eq!(b.push("Đ", top, t0).as_deref(), Some("Đ"));
+        assert_eq!(
+            b.push("i", top, t0 + Duration::from_millis(100)).as_deref(),
+            Some("Đi")
+        );
+        // Entering a submenu starts a fresh search at once.
+        assert_eq!(
+            b.push("x", (2, -1), t0 + Duration::from_millis(200))
+                .as_deref(),
+            Some("x")
+        );
+        // Nav-key reset drops the prefix inside the same submenu,
+        // and repeating a letter in the other case cycles.
+        b.reset();
+        assert_eq!(
+            b.push("é", (2, -1), t0 + Duration::from_millis(300))
+                .as_deref(),
+            Some("é")
+        );
+        assert_eq!(
+            b.push("É", (2, -1), t0 + Duration::from_millis(400))
+                .as_deref(),
+            Some("É")
+        );
+        // Space / named keys still fall through.
+        assert_eq!(b.push(" ", (2, -1), t0 + Duration::from_millis(500)), None);
+        assert_eq!(
+            b.push("\u{f700}", (2, -1), t0 + Duration::from_millis(500)),
+            None
+        );
+    }
+
+    #[test]
+    fn popup_type_ahead_unicode_identity_and_bound() {
+        let t0 = std::time::Instant::now();
+        let caret = (0, -1, false);
+        let mut b = PopupTypeAhead::new();
+        assert_eq!(b.push("ấ", caret, t0).as_deref(), Some("ấ"));
+        // Switching surface (caret -> palette entry, palette ->
+        // overflow) starts a fresh search at once.
+        assert_eq!(
+            b.push("b", (-1, 3, false), t0 + Duration::from_millis(100))
+                .as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            b.push("c", (-1, -1, true), t0 + Duration::from_millis(200))
+                .as_deref(),
+            Some("c")
+        );
+        // The prefix is bounded like the main menu's.
+        let long: String = (0..600)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        let needle = b
+            .push(&long, (-1, -1, true), t0 + Duration::from_millis(300))
+            .unwrap();
+        assert_eq!(needle.chars().count(), 256);
     }
 }
