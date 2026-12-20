@@ -687,4 +687,149 @@ mod tests {
         }
         walk(view_insert_spec());
     }
+
+    fn collect_action_ids(entries: &[PaletteEntry], out: &mut Vec<&'static str>) {
+        for e in entries {
+            if let Some(id) = e.action_id {
+                out.push(id);
+            }
+            collect_action_ids(e.children, out);
+        }
+    }
+
+    #[test]
+    fn insert_action_id_coverage_and_duplicates() {
+        // 57 insert buttons reach 49 distinct dispatch ids: the 48
+        // insertable commands plus `ImportMacro` (a file picker, not a
+        // command). Exactly eight ids are reachable from two groups
+        // each (the topical group and the IF/Delay cross-listing);
+        // every other id appears once, so no command is silently
+        // dropped from — or duplicated into — the palette.
+        let mut ids = Vec::new();
+        collect_action_ids(view_insert_spec(), &mut ids);
+        assert_eq!(ids.len(), 57);
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 49);
+        let mut duplicated: Vec<&str> = sorted
+            .iter()
+            .copied()
+            .filter(|id| ids.iter().filter(|other| **other == *id).count() == 2)
+            .collect();
+        duplicated.sort_unstable();
+        assert_eq!(
+            duplicated,
+            vec![
+                "IfClipboardCommand",
+                "IfFileExistsCommand",
+                "IfImageCommand",
+                "IfPixelColorCommand",
+                "IfPixelFoundCommand",
+                "IfWindowExistsCommand",
+                "IfWindowInFocusCommand",
+                "WaitForWindowCommand",
+            ]
+        );
+        // Dispatch routing treats any id containing '.' as an Edit-menu
+        // action, so an insert id must never contain one; ids are also
+        // never empty or padded (they are matched verbatim downstream).
+        for id in &ids {
+            assert!(!id.is_empty() && !id.contains('.'), "bad action id {id:?}");
+            assert_eq!(id.trim(), *id, "padded action id {id:?}");
+        }
+    }
+
+    #[test]
+    fn entry_shape_invariants() {
+        // Every entry kind carries exactly the fields its consumers
+        // read: buttons dispatch and show an icon, submenus open a
+        // non-empty popup of recorded width, separators are inert.
+        // No level starts/ends with a separator or doubles one up —
+        // that would render as a stray gap in the rail and menus.
+        fn check_level(entries: &[PaletteEntry]) {
+            assert!(!entries.is_empty());
+            assert_ne!(entries.first().unwrap().kind, EntryKind::Separator);
+            assert_ne!(entries.last().unwrap().kind, EntryKind::Separator);
+            for pair in entries.windows(2) {
+                assert!(
+                    !(pair[0].kind == EntryKind::Separator && pair[1].kind == EntryKind::Separator),
+                    "doubled separator"
+                );
+            }
+            for e in entries {
+                match e.kind {
+                    EntryKind::Separator => {
+                        assert!(e.label.is_none() && e.icon.is_none() && e.tip.is_none());
+                        assert!(e.action_id.is_none() && e.children.is_empty());
+                        assert_eq!(e.popup_w, 0);
+                        assert!(e.rail_text.is_none());
+                    }
+                    EntryKind::Button => {
+                        let label = e.label.expect("button label");
+                        assert!(!label.is_empty() && label.trim() == label);
+                        let icon = e.icon.expect("button icon");
+                        assert!(!icon.is_empty() && !icon.ends_with(".png"));
+                        assert!(!icon.contains('/') && !icon.contains('\\'));
+                        assert!(e.action_id.is_some() && e.children.is_empty());
+                        assert_eq!(e.popup_w, 0);
+                    }
+                    EntryKind::Submenu => {
+                        let label = e.label.expect("submenu label");
+                        assert!(!label.is_empty() && label.trim() == label);
+                        assert!(e.icon.is_some() && e.tip.is_some());
+                        assert!(e.action_id.is_none() && !e.children.is_empty());
+                        assert!(e.popup_w > 0, "submenu {label:?} popup width");
+                        check_level(e.children);
+                    }
+                }
+            }
+        }
+        check_level(view_insert_spec());
+        check_level(&clone_insert_spec());
+        // Recorded dropdown widths, in top-level order — a silent edit
+        // here clips (or pads) every group popup in rail and menus.
+        let widths: Vec<i32> = view_insert_spec()
+            .iter()
+            .filter(|e| e.kind == EntryKind::Submenu)
+            .map(|e| e.popup_w)
+            .collect();
+        assert_eq!(
+            widths,
+            vec![442, 358, 376, 414, 417, 367, 408, 529, 324, 200]
+        );
+        // Top-level entries all carry a rail tooltip; only Pause/Break
+        // overrides the overflow-popup text.
+        for e in view_insert_spec() {
+            if e.kind != EntryKind::Separator {
+                assert!(e.tip.is_some(), "missing tip for {:?}", e.label);
+            }
+            if e.label != Some("Pause/Break") {
+                assert!(e.rail_text.is_none(), "stray rail_text on {:?}", e.label);
+            }
+        }
+    }
+
+    #[test]
+    fn clone_spec_action_coverage() {
+        // The clone drops five buttons (both Image commands, Run C#
+        // code, BREAKPOINT, PAUSE) but only four distinct ids:
+        // IF Image stays reachable through the IF group.
+        let mut ids = Vec::new();
+        collect_action_ids(&clone_insert_spec(), &mut ids);
+        assert_eq!(ids.len(), 52);
+        for gone in [
+            "FindImageCommand",
+            "RunCSharpCommand",
+            "BREAKPOINT",
+            "PAUSE PLAYBACK",
+        ] {
+            assert!(!ids.contains(&gone), "clone still offers {gone}");
+        }
+        assert!(ids.contains(&"IfImageCommand"));
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 45);
+    }
 }
