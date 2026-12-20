@@ -22,6 +22,10 @@ mod linux_wayland_clipboard;
 mod linux_wayland_hotkeys;
 #[cfg(target_os = "linux")]
 mod linux_wayland_input_capture;
+/// Bounded X11 clipboard read for capped callers (the uncapped
+/// path stays on `arboard` in `linux.rs`).
+#[cfg(target_os = "linux")]
+mod linux_x11_clipboard;
 #[cfg(target_os = "macos")]
 pub mod macos;
 /// Pure mouse-state tracking for the macOS backend — compiled on

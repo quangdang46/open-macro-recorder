@@ -64,6 +64,13 @@ core-foundation = "0.10"
 libc = "0.2"
 xcap = "0.8"
 arboard = "3.7"
+# Capped clipboard read (backends/macos): NSPasteboard data length
+# is checked before converting to String, which arboard's
+# stringForType read cannot do. Same objc2 generation the ui/app
+# crates use; already in the lockfile via arboard/ui.
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSPasteboard", "NSPasteboardItem"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSString"] }
 
 # Linux backend (backends/linux.rs, ENG-10): X11 input injection via
 # enigo's pure-Rust x11rb transport (no libxdo), X11 clipboard via
