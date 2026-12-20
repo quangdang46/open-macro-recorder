@@ -36,7 +36,8 @@ pub struct PaletteEntryRow {
     pub kind: i32,
     /// Empty for separators.
     pub label: String,
-    /// `main_*` icon asset base name (no `.png`); empty => `icon00` default.
+    /// `main_*` icon asset base name (no `.png`); empty only for
+    /// separators — buttons/submenus without an icon get `icon00`.
     pub icon_name: String,
     /// Verbatim tooltip text; empty => no tooltip.
     pub tip: String,
@@ -129,7 +130,14 @@ fn entry_row(e: &PaletteEntry) -> PaletteEntryRow {
     PaletteEntryRow {
         kind: entry_kind(e),
         label: e.label.unwrap_or_default().to_string(),
-        icon_name: e.icon.unwrap_or_default().to_string(),
+        // `icon: None` is the documented `icon00` default for
+        // buttons/submenus; only separators carry no icon (an empty
+        // name would render a blank rail button in `row_to_slint`).
+        icon_name: match e.icon {
+            Some(icon) => icon.to_string(),
+            None if e.kind == EntryKind::Separator => String::new(),
+            None => "icon00".to_string(),
+        },
         tip: e.tip.unwrap_or_default().to_string(),
         action: e.action_id.unwrap_or_default().to_string(),
         menu_height: menu_height(e.children),
@@ -320,16 +328,153 @@ mod tests {
         assert_eq!(rows.len(), 27);
         assert_eq!(rows.iter().filter(|r| r.kind != KIND_SEPARATOR).count(), 22);
         // Every dropdown carries a positive popup height.
-        assert!(
-            rows.iter()
-                .filter(|r| r.kind == KIND_SUBMENU)
-                .all(|r| r.menu_height > 0)
-        );
+        assert!(rows
+            .iter()
+            .filter(|r| r.kind == KIND_SUBMENU)
+            .all(|r| r.menu_height > 0));
         // rail_content_height: 22*31 + 5*6 = 712px (separators are 6px —
         // ToolStripSeparator.Size = (57, 6) in toolStrip2).
         assert_eq!(rail_content_height(&rows), 712);
         // Clone drops Image group + following sep, Run C# code, Pause/Break.
         assert_eq!(clone_rows().len(), 23);
+    }
+
+    #[test]
+    fn palette_missing_icon_falls_back_to_icon00_except_separators() {
+        // Documented contract (insert_spec + PaletteEntryRow): a
+        // button/submenu without an icon name uses the `icon00`
+        // default; only separators carry no icon.
+        let button = PaletteEntry {
+            kind: EntryKind::Button,
+            label: Some("Example..."),
+            icon: None,
+            tip: Some("Example"),
+            action_id: Some("ExampleCommand"),
+            children: &[],
+            popup_w: 0,
+            rail_text: None,
+        };
+        assert_eq!(entry_row(&button).icon_name, "icon00");
+        assert!(crate::icons::embedded_icon_bytes("icon00").is_some());
+        // The fallback must reach the rail as a real image, not the
+        // blank image an empty name produces in `row_to_slint`
+        // (`icon00` has no `_rail24` variant, so the 16px base is used).
+        assert_eq!(row_to_slint(&entry_row(&button)).icon.size().width, 16);
+
+        let separator = PaletteEntry {
+            kind: EntryKind::Separator,
+            label: None,
+            icon: None,
+            tip: None,
+            action_id: None,
+            children: &[],
+            popup_w: 0,
+            rail_text: None,
+        };
+        assert_eq!(entry_row(&separator).icon_name, "");
+    }
+
+    #[test]
+    fn palette_rows_carry_dispatchable_entries_and_rail_icons() {
+        let rows = palette_rows();
+        let mut actions = std::collections::HashSet::new();
+        let mut y = 0;
+        for (i, r) in rows.iter().enumerate() {
+            assert_eq!(r.spec_index, i as i32);
+            assert_eq!(r.top_offset, y);
+            y += row_height(r.kind);
+            if r.kind == KIND_SEPARATOR {
+                assert!(r.label.is_empty() && r.action.is_empty());
+                assert!(r.icon_name.is_empty() && r.children.is_empty());
+                continue;
+            }
+            assert!(!r.label.is_empty() && !r.tip.is_empty(), "row {i}");
+            assert!(
+                crate::icons::embedded_icon_bytes(&format!("{}_rail24", r.icon_name)).is_some(),
+                "row {i} icon {} has no rail asset",
+                r.icon_name
+            );
+            if r.kind == KIND_BUTTON {
+                assert!(!r.action.is_empty(), "row {i} button has no action");
+                assert!(actions.insert(r.action.clone()), "duplicate {}", r.action);
+                assert!(r.children.is_empty());
+            } else {
+                assert_eq!(r.kind, KIND_SUBMENU);
+                assert!(r.action.is_empty() && !r.children.is_empty());
+                // Popup size is the recorded designer width plus the
+                // child-row metrics with the 2px border.
+                assert!((120..=560).contains(&r.menu_width), "row {i} width");
+                let expect_h: i32 = r
+                    .children
+                    .iter()
+                    .map(|c| {
+                        if c.kind == KIND_SEPARATOR {
+                            MENU_SEPARATOR_HEIGHT
+                        } else {
+                            assert_eq!(c.kind, KIND_BUTTON);
+                            assert!(!c.label.is_empty() && !c.action.is_empty());
+                            MENU_ITEM_HEIGHT
+                        }
+                    })
+                    .sum::<i32>()
+                    + 2;
+                assert_eq!(r.menu_height, expect_h, "row {i} height");
+            }
+        }
+        assert_eq!(y, rail_content_height(&rows));
+
+        // Slint model: separators get the empty image, every other
+        // row a decoded 24px rail icon.
+        for (r, e) in rows.iter().zip(palette_slint_entries()) {
+            if r.kind == KIND_SEPARATOR {
+                assert_eq!(e.icon.size().width, 0);
+            } else {
+                assert_eq!(e.icon.size().width, 24, "row {}", r.spec_index);
+                assert_eq!(e.icon.size().height, 24, "row {}", r.spec_index);
+            }
+        }
+    }
+
+    #[test]
+    fn palette_overflow_partitions_rail_at_every_cutoff() {
+        let rows = palette_rows();
+        for cutoff in -10..=720 {
+            let overflow = palette_overflow_rows(cutoff);
+            let visible = rows.iter().filter(|r| row_bottom_px(r) <= cutoff).count();
+            // Overflow is exactly the hidden suffix: no row is both
+            // shown and listed, and none vanishes.
+            assert_eq!(visible + overflow.len(), rows.len(), "cutoff {cutoff}");
+            for (j, r) in overflow.iter().enumerate() {
+                assert_eq!(r.spec_index, (visible + j) as i32, "cutoff {cutoff}");
+                assert!(row_bottom_px(r) > cutoff, "cutoff {cutoff}");
+            }
+            let expect_h: i32 = overflow
+                .iter()
+                .map(|r| {
+                    if r.kind == KIND_SEPARATOR {
+                        MENU_SEPARATOR_HEIGHT
+                    } else {
+                        MENU_ITEM_HEIGHT
+                    }
+                })
+                .sum::<i32>()
+                + 2;
+            assert_eq!(palette_overflow_height(cutoff), expect_h, "cutoff {cutoff}");
+            assert!(
+                (120..=560).contains(&palette_overflow_width(cutoff)),
+                "cutoff {cutoff} width"
+            );
+        }
+        // Overflow Slint rows keep spec_index (submenu re-open) and
+        // render the rail label, not the menu label.
+        let entries = palette_overflow_slint_entries(0);
+        assert_eq!(entries.len(), rows.len());
+        for (r, e) in rows.iter().zip(&entries) {
+            assert_eq!(e.spec_index, r.spec_index);
+            if r.kind != KIND_SEPARATOR {
+                assert_eq!(e.label.as_str(), rail_display_label(r));
+            }
+        }
     }
 
     #[test]
