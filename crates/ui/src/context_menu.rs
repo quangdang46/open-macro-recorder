@@ -257,7 +257,14 @@ pub fn menu_height_px(items: &[ContextMenuItem]) -> i32 {
 }
 
 fn node_height_px(children: &[ContextMenuItem]) -> i32 {
-    menu_height_px(children)
+    // No children = no popup: `submenu-height` is 0 for leaves and
+    // separators (the contract `context_menu.slint` documents), not
+    // the 2px border-only height `menu_height_px(&[])` would give.
+    if children.is_empty() {
+        0
+    } else {
+        menu_height_px(children)
+    }
 }
 
 fn icon_image(icon_name: Option<&'static str>) -> Image {
@@ -603,6 +610,78 @@ mod tests {
             .filter_map(|e| e.action_id)
             .collect();
         assert!(spec_ids.iter().all(|id| !id.contains('.')));
+    }
+
+    #[test]
+    fn tree_invariants_no_dead_or_malformed_rows() {
+        // Guards the conversion's silent fallbacks: a spec entry with
+        // no label/action would become a blank or dead (enabled but
+        // unactivatable) row, a submenu deeper than the 3-level Slint
+        // model would drop its children in release builds, and a
+        // zero-width submenu popup would open invisible. Pin the
+        // whole tree so a spec edit breaks here, not in the menu.
+        fn walk(items: &[ContextMenuItem], depth: usize, path: &str) {
+            assert!(!items.is_empty(), "empty level at {path}");
+            assert!(!items.first().unwrap().separator, "leading sep {path}");
+            assert!(!items.last().unwrap().separator, "trailing sep {path}");
+            for w in items.windows(2) {
+                assert!(!(w[0].separator && w[1].separator), "double sep {path}");
+            }
+            for i in items {
+                let p = format!("{path}/{}", i.label);
+                if i.separator {
+                    assert!(i.children.is_empty() && i.action_id.is_empty(), "{p}");
+                    continue;
+                }
+                assert!(!i.label.is_empty(), "blank label {p}");
+                assert_eq!(i.label, i.label.trim(), "padded label {p:?}");
+                assert!(
+                    !i.label.chars().any(|c| c.is_control()),
+                    "control char in label {p:?}"
+                );
+                assert!(i.enabled, "disabled row {p}");
+                if i.children.is_empty() {
+                    assert!(!i.action_id.is_empty(), "dead leaf {p}");
+                    assert_eq!(i.popup_w, 0, "leaf popup_w {p}");
+                } else {
+                    assert!(depth < 2, "submenu deeper than 3 levels at {p}");
+                    assert!(i.action_id.is_empty(), "submenu action {p}");
+                    assert!(i.popup_w > 0, "submenu popup_w {} at {p}", i.popup_w);
+                    walk(&i.children, depth + 1, &p);
+                }
+            }
+        }
+        let items = build_context_menu();
+        walk(&items, 0, "");
+
+        // Conversion keeps every row (no depth drop) and childless
+        // rows carry the documented 0 submenu dims, never a 2px
+        // border-only popup height.
+        let slint_items = to_slint_items(&items);
+        assert_eq!(slint_items.len(), items.len());
+        for (m, s) in items.iter().zip(&slint_items) {
+            assert_eq!(s.children.row_count(), m.children.len(), "{}", m.label);
+            if m.children.is_empty() {
+                assert_eq!((s.submenu_height, s.submenu_width), (0, 0), "{}", m.label);
+            }
+            for (mc, sc) in m.children.iter().zip(s.children.iter()) {
+                assert_eq!(sc.children.row_count(), mc.children.len(), "{}", mc.label);
+                if mc.children.is_empty() {
+                    assert_eq!(
+                        (sc.submenu_height, sc.submenu_width),
+                        (0, 0),
+                        "{}",
+                        mc.label
+                    );
+                } else {
+                    assert!(
+                        sc.submenu_height > 0 && sc.submenu_width > 0,
+                        "{}",
+                        mc.label
+                    );
+                }
+            }
+        }
     }
 
     #[test]
