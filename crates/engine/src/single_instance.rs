@@ -58,7 +58,7 @@ use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -672,6 +672,17 @@ impl ShowMeRequest {
 /// the server allocate unboundedly. Real requests are a few hundred bytes.
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 
+/// Hard cap on concurrently served instance-server connections. Each
+/// connection gets its own handler thread that can park for up to
+/// `TOTAL_IO_TIMEOUT` on a silent or slow-dribbling peer, so without a
+/// cap any local process could flood the loopback port and force
+/// unbounded thread/memory growth. Real second instances are a
+/// handful at most; connections past the cap are closed on accept,
+/// before the greeting, and a legitimate launch can simply retry
+/// once a slot frees (handlers always self-terminate at the I/O
+/// deadlines).
+const MAX_CONCURRENT_CLIENTS: usize = 16;
+
 /// Connect timeout for the second-instance client. The server is on
 /// loopback so this only guards against a hung accept backlog.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -1162,7 +1173,8 @@ impl InstanceServer {
     }
 
     /// Stop the accept loop and join it. Per-connection handler threads
-    /// are detached and bounded by the I/O deadlines, so this returns
+    /// are detached, capped at [`MAX_CONCURRENT_CLIENTS`], and bounded
+    /// by the I/O deadlines, so this returns
     /// promptly even with stalled clients still in flight. Idempotent;
     /// also runs on drop, though [`InstanceServer::shutdown`] is
     /// preferred so join errors surface during tests.
@@ -1198,19 +1210,55 @@ impl Drop for InstanceServer {
     }
 }
 
+/// RAII slot in the [`MAX_CONCURRENT_CLIENTS`] budget. Moved into the
+/// handler thread; `Drop` releases the slot on every exit path —
+/// normal completion, I/O error, spawn failure (the closure is
+/// dropped), and panic unwinding — so the budget can never leak.
+struct ClientSlot(Arc<AtomicUsize>);
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Claim one handler slot, or `None` when the budget is exhausted.
+fn try_acquire_client_slot(active: &Arc<AtomicUsize>) -> Option<ClientSlot> {
+    active
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            (n < MAX_CONCURRENT_CLIENTS).then_some(n + 1)
+        })
+        .ok()
+        .map(|_| ClientSlot(Arc::clone(active)))
+}
+
 fn accept_loop(listener: TcpListener, shutdown: Arc<AtomicBool>, on_request: RequestHandler) {
+    let active_clients = Arc::new(AtomicUsize::new(0));
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _peer)) => {
+                // Flood bound: past MAX_CONCURRENT_CLIENTS concurrent
+                // handlers, close immediately (before the greeting)
+                // instead of spawning another thread a silent peer
+                // could park for TOTAL_IO_TIMEOUT. Legitimate
+                // forwards are unaffected below the cap, and the
+                // shutdown nudge in `stop_accept` still works at the
+                // cap — this loop polls the flag every iteration
+                // regardless of whether the nudge was served.
+                let Some(slot) = try_acquire_client_slot(&active_clients) else {
+                    drop(stream);
+                    continue;
+                };
                 // BSD/macOS accept() inherits O_NONBLOCK from the
                 // listener — a nonblocking read would WouldBlock before
                 // the client's bytes arrive, the handler would drop the
                 // socket (RST), and the sender's shutdown would fail
                 // with ENOTCONN. Clear it so read_to_end blocks.
                 let _ = stream.set_nonblocking(false);
-                // One thread per connection: `handle_client` can park
-                // for up to TOTAL_IO_TIMEOUT on a client that connects
-                // and never writes, and this implementation is a deterministic
+                // One thread per connection, bounded by the slot
+                // claimed above: `handle_client` can park for up to
+                // TOTAL_IO_TIMEOUT on a client that connects and
+                // never writes, and this implementation is a deterministic
                 // function of the public mutex name — any local process
                 // could otherwise starve the accept loop and make real
                 // second instances miss their greeting deadline. The
@@ -1221,6 +1269,10 @@ fn accept_loop(listener: TcpListener, shutdown: Arc<AtomicBool>, on_request: Req
                 if std::thread::Builder::new()
                     .name("instance-client".into())
                     .spawn(move || {
+                        // Hold the slot for the handler's whole life;
+                        // dropping it (including on panic unwind)
+                        // frees budget for the next connection.
+                        let _slot = slot;
                         let dispatch = |req: ShowMeRequest| {
                             let guard = on_request.lock().unwrap_or_else(|e| e.into_inner());
                             (*guard)(req);
@@ -2456,6 +2508,75 @@ mod tests {
         );
 
         drop(stalled);
+        server.shutdown();
+    }
+
+    /// Connection-flood bound: silent connections each park a handler
+    /// thread for up to `TOTAL_IO_TIMEOUT`, so the accept loop must
+    /// cap how many it serves at once. Connections past
+    /// `MAX_CONCURRENT_CLIENTS` are closed before the greeting
+    /// instead of spawning another handler, and once the flood
+    /// drains a legitimate forward goes through again.
+    #[test]
+    fn connection_flood_is_capped_and_recovers() {
+        let (tx, rx) = mpsc::channel();
+        let server = InstanceServer::bind_at(SocketAddr::from(([127, 0, 0, 1], 0)), move |req| {
+            let _ = tx.send(req);
+        })
+        .unwrap();
+
+        // Fill every handler slot with a silent connection. Reading
+        // the greeting proves each handler thread is actually running
+        // (and holding its slot) before the excess connections arrive.
+        let mut flood = Vec::new();
+        for _ in 0..MAX_CONCURRENT_CLIENTS {
+            let mut conn = TcpStream::connect(server.addr()).unwrap();
+            conn.set_read_timeout(Some(StdDuration::from_secs(5)))
+                .unwrap();
+            let mut greeting = vec![0u8; INSTANCE_GREETING.len()];
+            conn.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, INSTANCE_GREETING);
+            flood.push(conn);
+        }
+
+        // Excess connections must be rejected promptly: closed with
+        // no greeting, not parked in a fresh handler thread.
+        for _ in 0..8 {
+            let mut excess = TcpStream::connect(server.addr()).unwrap();
+            excess
+                .set_read_timeout(Some(StdDuration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0u8; 64];
+            let n = excess.read(&mut buf).unwrap();
+            assert_eq!(n, 0, "excess connection was greeted instead of rejected");
+        }
+
+        // The flood itself dispatched nothing.
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        // Once the flood drains, slots free up and a legitimate
+        // forward succeeds (retrying briefly while handler threads
+        // observe EOF and release their slots).
+        drop(flood);
+        let req = ShowMeRequest {
+            path: Some(PathBuf::from("/tmp/after-flood.mcr")),
+            ..ShowMeRequest::default()
+        };
+        let deadline = std::time::Instant::now() + StdDuration::from_secs(5);
+        loop {
+            match send_request(server.addr(), &req) {
+                Ok(()) => break,
+                Err(e) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "forward still failing after flood drained: {e}"
+                    );
+                    std::thread::sleep(StdDuration::from_millis(50));
+                }
+            }
+        }
+        let got = rx.recv_timeout(StdDuration::from_secs(2)).unwrap();
+        assert_eq!(got.path.as_deref(), Some(Path::new("/tmp/after-flood.mcr")));
         server.shutdown();
     }
 
