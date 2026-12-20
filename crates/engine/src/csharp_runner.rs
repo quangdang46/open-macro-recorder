@@ -1946,32 +1946,99 @@ fn lossy_build_output(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Drain a piped child stream on a thread, keeping only the first
-/// `cap` bytes and discarding the excess so the child never blocks
-/// on a full pipe. The kept head arrives on the returned channel
-/// at pipe EOF. Used for the probe lists and the build output —
-/// both are only ever read for their first diagnostics, so a
+/// Drain a piped child stream on a thread, keeping at most `cap`
+/// bytes and discarding the excess so the child never blocks on a
+/// full pipe. The kept bytes arrive on the returned channel at
+/// pipe EOF. Used for the probe lists and the build output, so a
 /// spewing child must not grow memory (or, as the build output
 /// once did via an uncapped log file, the temp filesystem)
 /// without bound.
+///
+/// Overflow keeps the head and the tail, half the cap each, not
+/// the head alone: the probe lists sit at the start of their
+/// output, but build diagnostics sit at the end (the inline
+/// diagnostic after any warning spew, and its failure-summary
+/// repeat last of all) — a head-only cap discarded both once a
+/// script made the build print more than the cap before failing,
+/// and the user got a bare "build failed" with no line or
+/// message. The two halves are joined at a line boundary (the
+/// tail's first partial line is dropped) so the splice cannot
+/// fabricate a merged line. Output within the cap is returned
+/// byte-for-byte.
 fn spawn_capped_drain<R: std::io::Read + Send + 'static>(
     mut reader: R,
     cap: usize,
 ) -> std::sync::mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = Vec::new();
+        let (head_cap, tail_cap) = if cap < 2 {
+            (cap, 0)
+        } else {
+            (cap / 2, cap - cap / 2)
+        };
+        let mut head: Vec<u8> = Vec::new();
+        // Tail as a chunk deque: trimming a flat buffer's front on
+        // every read would memmove megabytes per chunk once the
+        // tail is full.
+        let mut tail: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+        let mut tail_len = 0usize;
+        let mut total = 0usize;
         let mut chunk = [0u8; 8192];
         loop {
             match reader.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if buf.len() < cap {
-                        let keep = (cap - buf.len()).min(n);
-                        buf.extend_from_slice(&chunk[..keep]);
+                    total += n;
+                    if head.len() < head_cap {
+                        let keep = (head_cap - head.len()).min(n);
+                        head.extend_from_slice(&chunk[..keep]);
+                    }
+                    if tail_cap > 0 {
+                        if n >= tail_cap {
+                            tail.clear();
+                            tail.push_back(chunk[n - tail_cap..n].to_vec());
+                            tail_len = tail_cap;
+                        } else {
+                            tail.push_back(chunk[..n].to_vec());
+                            tail_len += n;
+                            while tail_len > tail_cap {
+                                let excess = tail_len - tail_cap;
+                                let front = tail.front_mut().expect("tail_len > 0");
+                                if front.len() <= excess {
+                                    tail_len -= front.len();
+                                    tail.pop_front();
+                                } else {
+                                    front.drain(..excess);
+                                    tail_len -= excess;
+                                }
+                            }
+                        }
                     }
                 }
+            }
+        }
+        let mut buf = head;
+        if total > buf.len() {
+            // Bytes past the head live in the tail ring. Within
+            // the cap they are exactly the remainder; past it the
+            // tail is the last `tail_cap` bytes, joined after a
+            // separator newline (one tail byte is dropped to pay
+            // for it, keeping the result within `cap`).
+            let tail_bytes: Vec<u8> = tail.into_iter().flatten().collect();
+            if total <= cap {
+                let remainder = total - buf.len();
+                buf.extend_from_slice(&tail_bytes[tail_bytes.len() - remainder..]);
+            } else if !tail_bytes.is_empty() {
+                buf.push(b'\n');
+                let tail_bytes = &tail_bytes[1..];
+                // Start the tail at a line boundary when it has
+                // one: its first line is the truncated remainder
+                // of a line whose start was discarded.
+                let tail_bytes = match tail_bytes.iter().position(|&b| b == b'\n') {
+                    Some(nl) => &tail_bytes[nl + 1..],
+                    None => tail_bytes,
+                };
+                buf.extend_from_slice(tail_bytes);
             }
         }
         let _ = tx.send(buf);
@@ -2431,8 +2498,8 @@ pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome
     // (drained concurrently, so a chatty build cannot deadlock on
     // a full pipe buffer while we poll; capped, so a spewing
     // build cannot fill the temp filesystem the way the previous
-    // uncapped log file let it — only the first diagnostics are
-    // ever read back).
+    // uncapped log file let it — only the head and tail, where
+    // the diagnostics sit, are ever read back).
     let mut build = dotnet_base("build");
     // No build servers: MSBuild node-reuse workers and the shared
     // compiler server are daemons that outlive `dotnet build` by
@@ -2963,6 +3030,28 @@ mod tests {
         assert!(parse_compile_errors(&output)[0].starts_with("Line 3:"));
     }
 
+    #[test]
+    fn capped_drain_keeps_head_and_tail_within_cap() {
+        // Within the cap the bytes come back exact; past it the
+        // head and the tail survive (probe lists at the start,
+        // build diagnostics at the end) and the result never
+        // exceeds the cap.
+        let small = spawn_capped_drain(std::io::Cursor::new(b"abc\ndef\n".to_vec()), 64)
+            .recv()
+            .unwrap();
+        assert_eq!(small, b"abc\ndef\n");
+        let mut big = b"HEAD-LINE\n".to_vec();
+        big.extend(std::iter::repeat_n(b'x', 4096));
+        big.extend_from_slice(b"\nTAIL-LINE\n");
+        let kept = spawn_capped_drain(std::io::Cursor::new(big), 256)
+            .recv()
+            .unwrap();
+        assert!(kept.len() <= 256, "kept {} bytes over cap", kept.len());
+        let text = String::from_utf8_lossy(&kept);
+        assert!(text.starts_with("HEAD-LINE\n"), "head lost: {text:?}");
+        assert!(text.ends_with("TAIL-LINE\n"), "tail lost: {text:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn fresh_temp_dir_is_private_to_the_user() {
@@ -3030,6 +3119,8 @@ mod tests {
     /// - `build-spew`: build prints one diagnostic, spews 16 MiB,
     ///   records the size of any `build.log` in its cwd in
     ///   `$STUB_MARKER.build`, exits 1.
+    /// - `build-spew-before-error`: build spews 5 MiB, then prints
+    ///   one diagnostic, exits 1.
     /// - `stdin-check`: probe, build and run each try to read one
     ///   stdin line and record what they got.
     /// - `signal`: running a DLL kills itself with SIGTERM.
@@ -3116,6 +3207,12 @@ case "$1" in
         echo
         size=$(wc -c < build.log 2>/dev/null || echo 0)
         echo "buildlog=$size" >> "$STUB_MARKER.build"
+        exit 1
+        ;;
+      build-spew-before-error)
+        head -c 5242880 /dev/zero | tr '\0' 'x'
+        echo
+        echo "Program.cs(3,5): error CS1002: ; expected [$PWD/run.csproj]"
         exit 1
         ;;
       stdin-check)
@@ -4428,7 +4525,7 @@ esac
             // file in the temp project: a spewing build (broken
             // SDK, chatty source generator) could fill the temp
             // filesystem for the whole 5-minute build bound, even
-            // though only the first diagnostics are ever read back.
+            // though only the head and tail are ever read back.
             // The output must be drained with a cap instead, and
             // the diagnostic must still be reported.
             let stub = StubDotnet::new("build-spew");
@@ -4446,6 +4543,23 @@ esac
             assert!(
                 size < 1024 * 1024,
                 "spewing build wrote {size} bytes into the temp dir: {build}"
+            );
+        }
+
+        #[test]
+        fn stub_dotnet_build_spew_before_error_still_reports_line() {
+            // A script can make the build spew megabytes before the
+            // diagnostic that matters (a `#warning` per line, a
+            // chatty source generator): the inline diagnostic and
+            // its failure-summary repeat both sit past the captured
+            // output cap. Keeping only the head of the build output
+            // discarded both, and the user got a bare "build failed
+            // (exit 1)" with no line or message for their code.
+            let _stub = StubDotnet::new("build-spew-before-error");
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            assert_eq!(
+                out,
+                RunCSharpOutcome::CompileError("Line 3: ; expected".to_string())
             );
         }
 
