@@ -2673,6 +2673,23 @@ evidence from the named platform before it is marked done.
   a name can forge a line there); real Dock behaviour and other
   Windows/macOS/desktop behaviour remain DOC-20.
 
+- Audit slices merged 2026-12-21 (targeted tests green on merged
+  heads: ui fonts/tray/hotkey 59/0 on 030af59, ui dialog_shell
+  66/0 on 5350446, `-j1` Xvfb): dialog close paths are now
+  single-shot — a queued second OK/Cancel/X event after a modeless
+  dialog hides can no longer re-apply its action (double bulk
+  coordinate shift, double Play-X-times/scheduled-task/Welcome/
+  Trial-gate resolution, edit-dialog re-commit) or double-decrement
+  the modal count into another dialog's slot; validation errors
+  still keep the dialog alive for retry; welcome/X11 modality and
+  centering retries stop once the dialog has closed; owner-disable
+  depth saturates instead of overflowing. insert_spec audited
+  clean (57 buttons/49 ids resolve, clone spec and menu copies in
+  sync, 8/0 tests, no commit). Residuals: edit-dialog batch-1/3/4
+  close paths live in other files (bookkeeping stale-id guarded,
+  re-commit there unaudited); real Windows/macOS/desktop behaviour
+  remains DOC-20.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
