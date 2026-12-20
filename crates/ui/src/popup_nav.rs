@@ -195,8 +195,11 @@ fn page(rows: &[PopupRow], from: i32, dir: i32) -> i32 {
 /// (already lowercase), searching AFTER `from` and wrapping (an extended
 /// multi-char needle stays on `from` while it still matches) — the desktop UI
 /// dropdown incremental search cycles. `from` may be -1 (searches from
-/// the top). -1 when none.
-fn type_match(rows: &[PopupRow], needle: &str, from: i32) -> i32 {
+/// the top). -1 when none. `extend` is whether the needle as typed had
+/// more than one char — judged before lowercasing, since lowering can
+/// expand a single char (İ -> i + combining dot) without making it an
+/// extended prefix.
+fn type_match(rows: &[PopupRow], needle: &str, from: i32, extend: bool) -> i32 {
     let n = rows.len() as i32;
     if n == 0 {
         return -1;
@@ -211,7 +214,7 @@ fn type_match(rows: &[PopupRow], needle: &str, from: i32) -> i32 {
     // same-prefix rows (Save / Save as...) and never settles. A
     // fresh or same-char-restarted buffer (one char) still cycles
     // to the next match. Same rule as the command list type-ahead.
-    if needle.chars().count() > 1 && from >= 0 {
+    if extend && from >= 0 {
         let r = &rows[from as usize];
         if r.selectable && r.text.to_lowercase().starts_with(needle) {
             return from;
@@ -307,7 +310,9 @@ pub fn nav_key(nav: &PopupNav, key: NavKey) -> PopupResult {
 }
 
 /// Popup/dropdown incremental search (the desktop UI `ToolStripDropDown`
-/// type-ahead). `needle` is the caller's accumulated lowercase buffer.
+/// type-ahead). `needle` is the caller's accumulated buffer; matching
+/// is case-insensitive (lowered here, so callers need not pre-lower —
+/// the shared buffer keeps the typed case).
 /// Returns the new highlight — unchanged when nothing matches. A match
 /// only moves the highlight; a submenu row does NOT auto-open (same as
 /// arrow-key navigation — Right/Enter descends).
@@ -315,7 +320,8 @@ pub fn type_ahead(nav: &PopupNav, needle: &str) -> i32 {
     if needle.is_empty() {
         return nav.highlight;
     }
-    let hit = type_match(nav.rows, needle, nav.highlight);
+    let extend = needle.chars().count() > 1;
+    let hit = type_match(nav.rows, &needle.to_lowercase(), nav.highlight, extend);
     if hit >= 0 {
         hit
     } else {
@@ -538,6 +544,39 @@ mod tests {
         assert_eq!(hl, 0);
         assert_eq!(type_ahead(&nav(Surface::Caret, &rows, hl, false), "sa"), 0);
         assert_eq!(type_ahead(&nav(Surface::Caret, &rows, hl, false), "s"), 1);
+    }
+
+    #[test]
+    fn type_ahead_unicode_uppercase_needle_matches_and_cycles() {
+        // The shared buffer keeps the typed case (Shift+letter,
+        // IME-committed syllables), so matching must fold case here
+        // like `menu_nav` — an uppercase/accented needle is not a
+        // dead search.
+        let rows = vec![
+            row(true, false, -1, "a", "Đóng"),
+            row(true, false, -1, "b", "Đổi tên"),
+            row(true, false, -1, "c", "İstanbul"),
+            row(true, false, -1, "d", "İzmir"),
+            row(true, false, -1, "e", "Istanbul"),
+        ];
+        let hl = type_ahead(&nav(Surface::Caret, &rows, -1, false), "Đ");
+        assert_eq!(hl, 0);
+        // Extended prefix stays on the match.
+        assert_eq!(type_ahead(&nav(Surface::Caret, &rows, hl, false), "ĐỔ"), 1);
+        // A single char whose lowercase expands (İ -> i + combining
+        // dot) still counts as a fresh search, so repeating it
+        // cycles instead of sticking on the first match.
+        let hl = type_ahead(&nav(Surface::Caret, &rows, -1, false), "İ");
+        assert_eq!(hl, 2);
+        assert_eq!(type_ahead(&nav(Surface::Caret, &rows, hl, false), "İ"), 3);
+        // Plain "I" folds to "i", which also prefixes the lowered
+        // İ rows (i + combining dot) — same as `menu_nav` — so it
+        // lands on the first of them and cycles through to Istanbul.
+        let hl = type_ahead(&nav(Surface::Caret, &rows, -1, false), "I");
+        assert_eq!(hl, 2);
+        let hl = type_ahead(&nav(Surface::Caret, &rows, hl, false), "I");
+        assert_eq!(hl, 3);
+        assert_eq!(type_ahead(&nav(Surface::Caret, &rows, hl, false), "I"), 4);
     }
 
     #[test]
