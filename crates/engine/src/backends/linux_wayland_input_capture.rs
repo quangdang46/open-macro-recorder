@@ -328,11 +328,17 @@ impl Manager {
                         continue;
                     }
                     self.activation_id = activation_id;
-                    if let Some((x, y)) = cursor_position {
-                        self.mapper
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .seed_cursor(x, y);
+                    {
+                        let mut mapper = self.mapper.lock().unwrap_or_else(|e| e.into_inner());
+                        match cursor_position {
+                            Some((x, y)) => mapper.seed_cursor(x, y),
+                            // No seed: the previous activation's
+                            // last point is stale (the desktop
+                            // cursor moved freely meanwhile) —
+                            // mouse input drops until absolute
+                            // motion or a seeded re-activation.
+                            None => mapper.clear_cursor(),
+                        }
                     }
                     self.set_state(PortalCaptureState::Active);
                 }
@@ -341,12 +347,20 @@ impl Manager {
                         && self.status().state == PortalCaptureState::Active
                     {
                         self.activation_id = None;
+                        self.mapper
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear_cursor();
                         self.set_state(PortalCaptureState::Enabled);
                     }
                 }
                 Msg::Disabled { session } => {
                     if self.is_session(&session) {
                         self.activation_id = None;
+                        self.mapper
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear_cursor();
                         self.set_state(PortalCaptureState::Disabled);
                         super::linux::warn_pending_once(
                             "portal-input-capture-disabled",
@@ -1108,6 +1122,11 @@ struct EiMapper {
     /// command, so they accumulate until a whole notch is reached.
     discrete_acc_x: i64,
     discrete_acc_y: i64,
+    /// The unknown-cursor warning has fired for the current
+    /// seedless episode; reset when a position is established so
+    /// a later episode warns again (the pending-warning stash
+    /// alone would re-log after every GUI drain).
+    warned_unknown_cursor: bool,
 }
 
 impl EiMapper {
@@ -1117,6 +1136,35 @@ impl EiMapper {
 
     fn seed_cursor(&mut self, x: f64, y: f64) {
         self.cursor = Some(self.clamp(x as f32, y as f32));
+        self.warned_unknown_cursor = false;
+    }
+
+    /// Forget the synthetic position: deactivation, or a
+    /// re-activation whose `Activated` carried no
+    /// `cursor_position`. The desktop cursor moves freely while
+    /// capture is inactive, so the previous activation's last
+    /// point is not an anchor for the next one.
+    fn clear_cursor(&mut self) {
+        self.cursor = None;
+    }
+
+    /// Mouse input arrived with no known position (no `Activated`
+    /// seed yet, and no absolute motion since): there are no
+    /// honest coordinates to record, so the event is dropped —
+    /// anchoring at the first zone's origin or (0, 0) recorded
+    /// corner clicks playback then reproduced. Warn once per
+    /// episode through the GUI warning queue (stderr in headless
+    /// runs), like the other portal degradations.
+    fn warn_unknown_cursor(&mut self) {
+        if !self.warned_unknown_cursor {
+            self.warned_unknown_cursor = true;
+            super::linux::warn_pending_once(
+                "portal-input-capture-cursor-unknown",
+                "openrecorder: warning: Wayland input capture did not report \
+                 the cursor position — mouse moves, clicks and scroll are \
+                 not being recorded until it does",
+            );
+        }
     }
 
     fn cursor(&self) -> Option<(f64, f64)> {
@@ -1152,17 +1200,9 @@ impl EiMapper {
         }
     }
 
-    fn cursor_i32(&mut self) -> (i32, i32) {
-        let (x, y) = *self.cursor.get_or_insert_with(|| {
-            // No Activated seed yet (keyboard-first capture):
-            // start from the first zone's origin rather than
-            // inventing a position elsewhere.
-            self.zones
-                .first()
-                .map(|z| (z.x as f32, z.y as f32))
-                .unwrap_or((0.0, 0.0))
-        });
-        (x.round() as i32, y.round() as i32)
+    fn cursor_i32(&self) -> Option<(i32, i32)> {
+        self.cursor
+            .map(|(x, y)| (x.round() as i32, y.round() as i32))
     }
 
     fn map(&mut self, input: EiInput) -> Vec<LinuxRecordedEvent> {
@@ -1175,14 +1215,11 @@ impl EiMapper {
                 // rounded one: sub-pixel deltas (slow drags) would
                 // otherwise round away every event and the recorded
                 // cursor would never move (or move 1px per event
-                // for 0.6px deltas). `cursor_i32` still seeds the
-                // position when no Activated seed arrived.
-                let (x, y) = match self.cursor {
-                    Some(pos) => pos,
-                    None => {
-                        let (sx, sy) = self.cursor_i32();
-                        (sx as f32, sy as f32)
-                    }
+                // for 0.6px deltas). With no seed the delta has no
+                // anchor — drop it rather than inventing one.
+                let Some((x, y)) = self.cursor else {
+                    self.warn_unknown_cursor();
+                    return Vec::new();
                 };
                 let next = self.clamp(x + dx, y + dy);
                 self.cursor = Some(next);
@@ -1194,24 +1231,34 @@ impl EiMapper {
             EiInput::AbsMotion { x, y } => {
                 let next = self.clamp(x, y);
                 self.cursor = Some(next);
+                self.warned_unknown_cursor = false;
                 vec![LinuxRecordedEvent::MouseMove {
                     x: next.0.round() as i32,
                     y: next.1.round() as i32,
                 }]
             }
             EiInput::Button { button, down } => {
-                let (x, y) = self.cursor_i32();
+                let Some((x, y)) = self.cursor_i32() else {
+                    self.warn_unknown_cursor();
+                    return Vec::new();
+                };
                 evdev_button_event(button, down, x, y).into_iter().collect()
             }
             EiInput::ScrollDiscrete { dx, dy } => {
-                let (x, y) = self.cursor_i32();
                 // Accumulate fractions of 120 and emit only whole
                 // notches (see `discrete_acc_*`); the remainder —
                 // including a direction reversal unwinding it —
                 // carries into the next step. Whole notches from
-                // one step stay in a single event, as before.
+                // one step stay in a single event, as before. With
+                // no known position the total stays accumulated
+                // and emits once a seed lands, instead of
+                // recording scroll at an invented point.
                 self.discrete_acc_y += i64::from(dy);
                 self.discrete_acc_x += i64::from(dx);
+                let Some((x, y)) = self.cursor_i32() else {
+                    self.warn_unknown_cursor();
+                    return Vec::new();
+                };
                 let notches_y = self.discrete_acc_y / 120;
                 self.discrete_acc_y -= notches_y * 120;
                 let notches_x = self.discrete_acc_x / 120;
@@ -1238,9 +1285,14 @@ impl EiMapper {
                 out
             }
             EiInput::ScrollDelta { dx, dy } => {
-                let (x, y) = self.cursor_i32();
+                // Same unknown-position rule as discrete scroll:
+                // keep accumulating, emit at the seeded point.
                 self.scroll_acc_x += dx;
                 self.scroll_acc_y += dy;
+                let Some((x, y)) = self.cursor_i32() else {
+                    self.warn_unknown_cursor();
+                    return Vec::new();
+                };
                 let mut out = Vec::new();
                 while self.scroll_acc_y.abs() >= SCROLL_DELTA_PER_NOTCH {
                     let notch = self.scroll_acc_y.signum();
@@ -1629,6 +1681,99 @@ mod tests {
                 y: 96
             }]
         );
+    }
+
+    #[test]
+    fn mapper_unknown_cursor_drops_mouse_events_instead_of_anchoring_at_origin() {
+        // No `Activated` cursor seed (the portal may omit
+        // `cursor_position`): the absolute position is unknown, so
+        // relative motion, buttons and scroll have no honest
+        // coordinates to record. Anchoring them at the first
+        // zone's origin (or (0, 0) with no zones) recorded clicks
+        // in the screen corner that playback then reproduced.
+        // Drop them — like the X11 recorder when its pointer query
+        // fails — until a seed or absolute motion establishes the
+        // position; scroll totals accumulated meanwhile are not
+        // lost, they emit once the position is known.
+        let mut mapper = EiMapper::default();
+        mapper.set_zones(vec![Zone {
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }]);
+        assert!(mapper
+            .map(EiInput::RelMotion { dx: 50.0, dy: 50.0 })
+            .is_empty());
+        assert!(mapper
+            .map(EiInput::Button {
+                button: 0x110,
+                down: true
+            })
+            .is_empty());
+        assert!(mapper
+            .map(EiInput::Button {
+                button: 0x110,
+                down: false
+            })
+            .is_empty());
+        assert!(mapper
+            .map(EiInput::ScrollDiscrete { dx: 0, dy: 120 })
+            .is_empty());
+        assert!(mapper
+            .map(EiInput::ScrollDelta { dx: 0.0, dy: 30.0 })
+            .is_empty());
+        assert_eq!(mapper.cursor(), None, "no fabricated anchor");
+
+        // A seed establishes the position; the accumulated scroll
+        // (one discrete notch + two smooth notches, all down)
+        // emits at the seeded point on the next scroll step.
+        mapper.seed_cursor(2000.0, 100.0);
+        assert_eq!(
+            mapper.map(EiInput::RelMotion {
+                dx: 10.0,
+                dy: -10.0
+            }),
+            vec![LinuxRecordedEvent::MouseMove { x: 2010, y: 90 }]
+        );
+        assert_eq!(
+            mapper.map(EiInput::ScrollDiscrete { dx: 0, dy: 0 }),
+            vec![LinuxRecordedEvent::Scroll {
+                delta: -120,
+                horizontal: false,
+                x: 2010,
+                y: 90
+            }]
+        );
+        assert_eq!(
+            mapper.map(EiInput::ScrollDelta { dx: 0.0, dy: 0.0 }),
+            vec![
+                LinuxRecordedEvent::Scroll {
+                    delta: -120,
+                    horizontal: false,
+                    x: 2010,
+                    y: 90
+                },
+                LinuxRecordedEvent::Scroll {
+                    delta: -120,
+                    horizontal: false,
+                    x: 2010,
+                    y: 90
+                },
+            ]
+        );
+
+        // Clearing (deactivation / a seedless re-activation) drops
+        // the stale anchor instead of reusing the previous
+        // activation's last point.
+        mapper.clear_cursor();
+        assert_eq!(mapper.cursor(), None);
+        assert!(mapper
+            .map(EiInput::Button {
+                button: 0x110,
+                down: true
+            })
+            .is_empty());
     }
 
     #[test]
