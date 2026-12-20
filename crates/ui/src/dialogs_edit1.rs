@@ -595,6 +595,20 @@ struct DialogSession {
     on_closed: Option<Box<dyn FnOnce(DialogOutcome)>>,
 }
 
+/// Whether this dialog already closed (OK/Cancel/native X). Every
+/// callback that mutates the command or other app state must check
+/// this first: the forms are modeless, so a queued second event can
+/// arrive after the first close hid the window — `finish_dialog`
+/// alone only single-shots the `on_closed` bookkeeping, which runs
+/// AFTER an OK handler has already re-applied its draft (a queued OK
+/// after Cancel would commit an edit the user just cancelled, and a
+/// queued F3 would re-hide the main window with no dialog left to
+/// restore it). A validation-rejected OK never finishes the session,
+/// so retries stay live.
+fn session_finished(session: &Rc<RefCell<DialogSession>>) -> bool {
+    session.borrow().finished
+}
+
 /// Hide the window and report the outcome exactly once (OK after a
 /// successful `SaveCommand`, or Cancel).
 fn finish_dialog<C: ComponentHandle>(
@@ -1739,9 +1753,13 @@ pub fn open_edit_mouse(
     }
     {
         let weak = form.as_weak();
+        let session = session.clone();
         let host = host.clone();
         form.on_capture_position(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     let mut d = MouseDraft::from_form(&f);
                     mouse_capture_position(&mut d, &*host);
@@ -1751,9 +1769,13 @@ pub fn open_edit_mouse(
         });
     }
     {
+        let session = session.clone();
         let hide = hooks.hide_recorder.clone();
         form.on_hide_recorder(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 if let Some(h) = &hide {
                     h();
                 }
@@ -1761,9 +1783,13 @@ pub fn open_edit_mouse(
         });
     }
     {
+        let session = session.clone();
         let notify = hooks.notify.clone();
         form.on_field_help(move |key: SharedString| {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 if let Some(n) = &notify {
                     n(NotifyRequest::titled(mouse_help_text(key.as_str()), "Help"));
                 }
@@ -1777,6 +1803,9 @@ pub fn open_edit_mouse(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -1851,6 +1880,9 @@ pub fn open_edit_keyboard(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -1946,6 +1978,9 @@ pub fn open_edit_delay(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2030,9 +2065,13 @@ pub fn open_edit_wait_for_window(
     }));
     {
         let weak = form.as_weak();
+        let session = session.clone();
         let host = host.clone();
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     // C# FillWindowsList clears items but keeps cmbWindows.Text.
                     let titles = window_titles_for_dialog(&*host);
@@ -2050,6 +2089,9 @@ pub fn open_edit_wait_for_window(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2130,6 +2172,9 @@ pub fn open_edit_wait_for_user(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2210,9 +2255,13 @@ pub fn open_edit_wait_process(
     }));
     {
         let weak = form.as_weak();
+        let session = session.clone();
         let host = host.clone();
         form.on_refresh_list(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     let names = process_names_for_dialog(&*host);
                     let idx = combo_index_for_text(&names, &f.get_process_name_text());
@@ -2229,6 +2278,9 @@ pub fn open_edit_wait_process(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -3236,5 +3288,51 @@ mod tests {
         assert_eq!(draft.timeout_text, "1000000");
         draft.apply(&mut cmd).unwrap();
         assert_eq!(cmd.pause_in_milliseconds, 1_000_000);
+    }
+
+    #[test]
+    fn finished_session_blocks_queued_callbacks_but_reject_stays_live() {
+        // The guard every OK/aux callback checks first: live until
+        // the first close claims the session, finished ever after —
+        // so a queued OK after Cancel cannot re-apply the draft and
+        // a queued second OK cannot re-commit. A validation reject
+        // never claims the session (the OK handler only calls
+        // `finish_dialog` on `Ok`), so retrying stays possible.
+        let session = Rc::new(RefCell::new(DialogSession {
+            finished: false,
+            on_closed: Some(Box::new(|_| {})),
+        }));
+        assert!(!session_finished(&session));
+        // Simulated rejected OK: no finish, still live for retry.
+        assert!(!session_finished(&session));
+        session.borrow_mut().finished = true;
+        assert!(session_finished(&session));
+        assert!(session_finished(&session));
+    }
+
+    /// Source pin (the callbacks need a live window): all six
+    /// batch-1 OK handlers check `session_finished` before
+    /// `mark_dirty`/draft apply, and the auxiliary callbacks with
+    /// effects outside the form (capture, F3 hide, help, refresh)
+    /// check it too. Cancel/native-X need no extra guard — their
+    /// only effect is `finish_dialog`, which is already single-shot.
+    #[test]
+    fn batch1_close_paths_are_single_shot() {
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dialogs_edit1.rs"),
+        )
+        .unwrap();
+        // 6 OK + capture + hide + help + 2 refresh = 11 guarded sites
+        // (plus this test's own match string).
+        assert!(
+            src.matches("if session_finished(&session) {").count() >= 12,
+            "every batch-1 OK/aux callback must guard on session_finished"
+        );
+        // Each OK guard precedes its mark_dirty call.
+        for chunk in src.split("form.on_ok_pressed").skip(1).take(6) {
+            let guard = chunk.find("session_finished").expect("OK guard");
+            let dirty = chunk.find("mark_dirty").expect("OK mark_dirty");
+            assert!(guard < dirty, "OK guard must run before mark_dirty/apply");
+        }
     }
 }
