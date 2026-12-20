@@ -1697,7 +1697,7 @@ fn recent_document_is_lossy(text: &str) -> bool {
     recent_document_is_lossy_within(
         text,
         recent_canonicalize_deadline(),
-        &RECENT_CANONICALIZE_TIMED_OUT,
+        &RECENT_CANONICALIZE_REGISTRY,
         &recent_fs_canonicalizer(),
     )
 }
@@ -1706,11 +1706,19 @@ fn recent_document_is_lossy(text: &str) -> bool {
 /// canonicalisation deadline (see [`add_and_save_recent_file`]):
 /// the save that follows an add must not start a second budget
 /// probing the next dead spelling behind the one the add just
-/// registered as timed out.
+/// registered as timed out. Past the deadline the check still
+/// catches blank/lexical-duplicate/over-cap damage lexically,
+/// and an alias-duplicate pair an earlier phase resolved via
+/// the canonical cache (see [`RecentCanonicalizeState`]); only
+/// an alias pair never resolved in this process and sitting
+/// behind a dead spelling can still slip past — and then the
+/// spelling the save drops is a redundant alias of the
+/// retained entry, so no distinct file is lost, only the
+/// duplicate spelling's `.bak` trace.
 fn recent_document_is_lossy_within(
     text: &str,
     deadline: Instant,
-    timed_out: &RecentCanonicalizeRegistry,
+    registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
 ) -> bool {
     let Ok(serde_json::Value::Array(raw)) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -1723,7 +1731,7 @@ fn recent_document_is_lossy_within(
         };
         entries.push(entry.to_string());
     }
-    clean_recent_files_within(entries.clone(), deadline, timed_out, canonicalize) != entries
+    clean_recent_files_within(entries.clone(), deadline, registry, canonicalize, true) != entries
 }
 
 /// Whether a STRICT-parsed launcher-settings document would
@@ -3282,6 +3290,22 @@ fn payload_store_shape(json: &str) -> Option<StoreShape> {
     }
 }
 
+/// A Recent save's shared canonicalisation deadline, threaded
+/// into the writer so its preserve re-check judges the recent
+/// store under the SAME deadline as the caller's preserve step
+/// instead of opening a fresh budget — a fresh one re-probes
+/// the next dead spelling behind the one the record just
+/// registered as timed out, spending a second 500ms on one
+/// file open (the shared-deadline record exists to cap exactly
+/// that). A direct `write_json_atomic` to `recent.json` with no
+/// context keeps the fresh budget: it is a standalone save, and
+/// one budget is its bound.
+struct RecentLossyContext<'a> {
+    deadline: Instant,
+    registry: &'a RecentCanonicalizeRegistry,
+    canonicalize: &'a RecentCanonicalizer,
+}
+
 /// Whether the valid-shaped document `text` is lossy for a
 /// store whose lossy predicate lives in this module,
 /// identified by its canonical file name (the addressed path
@@ -3321,7 +3345,13 @@ fn payload_store_shape(json: &str) -> Option<StoreShape> {
 /// [`save_recent_files_to`]'s preserve step, and a generic or
 /// opaque payload implies no store at all (see
 /// [`payload_store_shape`]).
-fn known_store_document_is_lossy(path: &Path, effective: &Path, payload: &str, text: &str) -> bool {
+fn known_store_document_is_lossy(
+    path: &Path,
+    effective: &Path,
+    payload: &str,
+    text: &str,
+    recent: Option<&RecentLossyContext<'_>>,
+) -> bool {
     for candidate in [path, effective] {
         let Some(name) = candidate.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -3333,7 +3363,15 @@ fn known_store_document_is_lossy(path: &Path, effective: &Path, payload: &str, t
             return settings_document_is_lossy(text);
         }
         if name.eq_ignore_ascii_case(RECENT_FILE) {
-            return recent_document_is_lossy(text);
+            return match recent {
+                Some(ctx) => recent_document_is_lossy_within(
+                    text,
+                    ctx.deadline,
+                    ctx.registry,
+                    ctx.canonicalize,
+                ),
+                None => recent_document_is_lossy(text),
+            };
         }
         if name.eq_ignore_ascii_case(LICENSE_FILE) {
             return license_document_is_lossy(text);
@@ -3476,6 +3514,7 @@ fn preserve_existing_store_before_overwrite(
     path: &Path,
     effective: &Path,
     json: &str,
+    recent: Option<&RecentLossyContext<'_>>,
 ) -> io::Result<()> {
     let Some(shape) = payload_store_shape(json) else {
         return Ok(());
@@ -3494,7 +3533,7 @@ fn preserve_existing_store_before_overwrite(
     );
     let reason = if !loadable {
         "is corrupt and could not be loaded"
-    } else if known_store_document_is_lossy(path, effective, json, &text) {
+    } else if known_store_document_is_lossy(path, effective, json, &text, recent) {
         "contains entries that could not be loaded"
     } else if store_text_has_duplicate_keys(&text) {
         "contains duplicate keys that could not all be loaded"
@@ -3583,9 +3622,20 @@ fn preserve_existing_store_before_overwrite(
 /// backup slot and saving again is the recovery; the retry
 /// then preserves the original and the save proceeds.
 pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
+    write_json_atomic_within(path, json, None)
+}
+
+/// [`write_json_atomic`] with a Recent save's shared
+/// canonicalisation deadline for the preserve re-check (see
+/// [`RecentLossyContext`]).
+fn write_json_atomic_within(
+    path: &Path,
+    json: &str,
+    recent: Option<&RecentLossyContext<'_>>,
+) -> io::Result<()> {
     let effective = resolve_symlink_target(path)?;
     refuse_unpreserved_overwrite(path, &effective)?;
-    preserve_existing_store_before_overwrite(path, &effective, json)?;
+    preserve_existing_store_before_overwrite(path, &effective, json, recent)?;
     if let Ok(md) = fs::metadata(&effective) {
         if !md.is_file() {
             return Err(io::Error::new(
@@ -5025,14 +5075,14 @@ fn apply_pause_play_key_migration(settings: &mut Settings) {
 pub fn load_recent_files() -> Vec<String> {
     load_recent_files_within(
         recent_canonicalize_deadline(),
-        &RECENT_CANONICALIZE_TIMED_OUT,
+        &RECENT_CANONICALIZE_REGISTRY,
         &recent_fs_canonicalizer(),
     )
 }
 
 fn load_recent_files_within(
     deadline: Instant,
-    timed_out: &RecentCanonicalizeRegistry,
+    registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
 ) -> Vec<String> {
     sweep_config_dir_orphans_once();
@@ -5059,21 +5109,22 @@ fn load_recent_files_within(
                 let files = clean_recent_files_within(
                     import_windows_registry_recent_files(),
                     deadline,
-                    timed_out,
+                    registry,
                     canonicalize,
+                    false,
                 );
                 if !files.is_empty() {
                     let _ = save_recent_files_to_within(
                         &path,
                         &files,
                         deadline,
-                        timed_out,
+                        registry,
                         canonicalize,
                     );
                     return files;
                 }
             }
-            load_recent_files_from_within(&path, deadline, timed_out, canonicalize)
+            load_recent_files_from_within(&path, deadline, registry, canonicalize)
         }
         None => Vec::new(),
     }
@@ -5083,7 +5134,7 @@ pub fn load_recent_files_from(path: &Path) -> Vec<String> {
     load_recent_files_from_within(
         path,
         recent_canonicalize_deadline(),
-        &RECENT_CANONICALIZE_TIMED_OUT,
+        &RECENT_CANONICALIZE_REGISTRY,
         &recent_fs_canonicalizer(),
     )
 }
@@ -5091,7 +5142,7 @@ pub fn load_recent_files_from(path: &Path) -> Vec<String> {
 fn load_recent_files_from_within(
     path: &Path,
     deadline: Instant,
-    timed_out: &RecentCanonicalizeRegistry,
+    registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
 ) -> Vec<String> {
     let Ok(text) = read_store_text(path) else {
@@ -5110,18 +5161,22 @@ fn load_recent_files_from_within(
                 .collect()
         })
         .unwrap_or_default();
-    clean_recent_files_within(files, deadline, timed_out, canonicalize)
+    clean_recent_files_within(files, deadline, registry, canonicalize, false)
 }
 
 /// Drop blank entries, dedupe (equivalent spellings count as
 /// repeats), cap at [`MAX_RECENT_FILES`] — shared by the JSON load
 /// and the Windows registry import so neither store can surface
-/// phantom/duplicate menu rows.
+/// phantom/duplicate menu rows. `cached_fallback` is the
+/// preserve/lossy check's alone (see
+/// [`RecentCanonicalizeState`]): load dedupe must never drop an
+/// entry on a cached identity.
 fn clean_recent_files_within(
     mut files: Vec<String>,
     deadline: Instant,
-    timed_out: &RecentCanonicalizeRegistry,
+    registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
+    cached_fallback: bool,
 ) -> Vec<String> {
     // `RecentFiles()` skips `IsNullOrEmpty` entries — a hand-edited
     // `[""]` must not produce a phantom menu row. Whitespace-only
@@ -5146,7 +5201,8 @@ fn clean_recent_files_within(
     // and entries past a full cap are never probed at all. When
     // the budget runs out mid-list (pathological duplicate-heavy
     // store, or a share that ate it), the remaining entries key
-    // lexically instead of probing the filesystem further.
+    // lexically instead of probing the filesystem further (or,
+    // for the lossy check, by their cached canonical path).
     let mut deduped: Vec<String> = Vec::with_capacity(MAX_RECENT_FILES);
     let mut deduped_keys: Vec<RecentPathKey> = Vec::with_capacity(MAX_RECENT_FILES);
     for chunk in files.chunks(MAX_RECENT_FILES) {
@@ -5154,7 +5210,13 @@ fn clean_recent_files_within(
             break;
         }
         let budget = deadline.saturating_duration_since(Instant::now());
-        let keys = recent_path_keys_bounded(chunk, budget, timed_out, Arc::clone(canonicalize));
+        let keys = recent_path_keys_bounded(
+            chunk,
+            budget,
+            registry,
+            Arc::clone(canonicalize),
+            cached_fallback,
+        );
         for (f, key) in chunk.iter().zip(keys) {
             if deduped.len() >= MAX_RECENT_FILES {
                 break;
@@ -5172,7 +5234,7 @@ pub fn save_recent_files(files: &[String]) -> io::Result<()> {
     save_recent_files_within(
         files,
         recent_canonicalize_deadline(),
-        &RECENT_CANONICALIZE_TIMED_OUT,
+        &RECENT_CANONICALIZE_REGISTRY,
         &recent_fs_canonicalizer(),
     )
 }
@@ -5180,7 +5242,7 @@ pub fn save_recent_files(files: &[String]) -> io::Result<()> {
 fn save_recent_files_within(
     files: &[String],
     deadline: Instant,
-    timed_out: &RecentCanonicalizeRegistry,
+    registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
 ) -> io::Result<()> {
     // `RecentFiles.SaveToRegistry` runs on EVERY Add/Clear in C# — the
@@ -5189,7 +5251,7 @@ fn save_recent_files_within(
     // are peers, not layers).
     export_windows_recent_files(files);
     match recent_path() {
-        Some(path) => save_recent_files_to_within(&path, files, deadline, timed_out, canonicalize),
+        Some(path) => save_recent_files_to_within(&path, files, deadline, registry, canonicalize),
         None => Err(io::Error::new(
             io::ErrorKind::NotFound,
             "no platform config directory",
@@ -5202,7 +5264,7 @@ pub fn save_recent_files_to(path: &Path, files: &[String]) -> io::Result<()> {
         path,
         files,
         recent_canonicalize_deadline(),
-        &RECENT_CANONICALIZE_TIMED_OUT,
+        &RECENT_CANONICALIZE_REGISTRY,
         &recent_fs_canonicalizer(),
     )
 }
@@ -5211,7 +5273,7 @@ fn save_recent_files_to_within(
     path: &Path,
     files: &[String],
     deadline: Instant,
-    timed_out: &RecentCanonicalizeRegistry,
+    registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
 ) -> io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -5220,9 +5282,13 @@ fn save_recent_files_to_within(
     // Same preserve step as `preserve_store_before_save`, but the
     // lossy check shares the caller's canonicalisation deadline
     // instead of opening a second budget (see
-    // `recent_document_is_lossy_within`).
+    // `recent_document_is_lossy_within`) — and so does the
+    // writer's own preserve re-check, which otherwise re-probes
+    // the next dead spelling under a fresh budget whenever the
+    // store carries its canonical `recent.json` name (see
+    // `RecentLossyContext`).
     let lossy_on_disk = read_store_text(path).ok().is_some_and(|text| {
-        recent_document_is_lossy_within(&text, deadline, timed_out, canonicalize)
+        recent_document_is_lossy_within(&text, deadline, registry, canonicalize)
     });
     if lossy_on_disk {
         preserve_store_backup(path);
@@ -5231,7 +5297,15 @@ fn save_recent_files_to_within(
     }
     let json =
         serde_json::to_string(files).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    write_json_atomic(path, &json)
+    write_json_atomic_within(
+        path,
+        &json,
+        Some(&RecentLossyContext {
+            deadline,
+            registry,
+            canonicalize,
+        }),
+    )
 }
 
 /// Identity key for a Recent spelling. An existing file keys by its
@@ -5305,11 +5379,54 @@ struct RecentCanonicalizeSkip {
     worker_done: Arc<AtomicBool>,
 }
 
-/// Spellings whose canonicalisation timed out, mapped to their
-/// skip state. Process-wide: the load at startup and the record
-/// on each file open share it.
-type RecentCanonicalizeRegistry = Mutex<Option<HashMap<String, RecentCanonicalizeSkip>>>;
-static RECENT_CANONICALIZE_TIMED_OUT: RecentCanonicalizeRegistry = Mutex::new(None);
+/// Bound on the canonical-result cache below. The working set is
+/// tiny (at most [`MAX_RECENT_FILES`] stored spellings plus the
+/// one being recorded), so this is generous; hitting it clears
+/// the cache rather than evicting entry by entry, and the next
+/// resolutions simply repopulate it.
+const RECENT_CANONICAL_CACHE_MAX: usize = 64;
+
+/// Process-wide canonicalisation state shared by the load at
+/// startup and the record on each file open: which spellings
+/// timed out (skip state), and the canonical path each spelling
+/// last resolved to within budget.
+///
+/// The cache exists for the save's preserve/lossy check. That
+/// check shares the record's deadline, so when an earlier phase
+/// spent the budget on a dead spelling it keys the stored
+/// spellings lexically — and an alias-duplicate pair (the same
+/// file under a symlinked/`..`/case-variant spelling) then
+/// looks like two distinct entries, so the `.bak` preserve that
+/// should precede overwriting the duplicate spelling is
+/// missed. The alias pair was, however, necessarily resolved
+/// by whichever earlier load/add dropped the duplicate from
+/// the in-memory list; reusing that paid-for result lets the
+/// lossy check still recognise the pair past the deadline
+/// without probing anything (no second budget, no extra
+/// worker parked on a dead share). The cache is consulted
+/// ONLY by the lossy check, never by load/add dedupe: a stale
+/// entry (a symlink retargeted since it resolved) can then at
+/// worst preserve a `.bak` that was not strictly needed, never
+/// drop a now-distinct entry from the menu. Only successful
+/// resolutions are cached — a missing file keys lexically, and
+/// caching that would blind the check to a file created since.
+#[derive(Default)]
+struct RecentCanonicalizeState {
+    timed_out: HashMap<String, RecentCanonicalizeSkip>,
+    canonical: HashMap<String, PathBuf>,
+}
+
+type RecentCanonicalizeRegistry = Mutex<Option<RecentCanonicalizeState>>;
+static RECENT_CANONICALIZE_REGISTRY: RecentCanonicalizeRegistry = Mutex::new(None);
+
+/// Lock the registry, recovering from poisoning like the other
+/// store registries: a panicked holder must not wedge every
+/// later Recent operation.
+fn recent_canonicalize_state(
+    registry: &RecentCanonicalizeRegistry,
+) -> std::sync::MutexGuard<'_, Option<RecentCanonicalizeState>> {
+    registry.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 enum RecentCanonicalizeMsg {
     Started(usize),
@@ -5336,15 +5453,16 @@ fn recent_canonicalize_deadline() -> Instant {
 }
 
 /// Identity keys for `spellings`, canonicalising within
-/// `budget`, with the canonicaliser and the
-/// timed-out registry injected, so the slow-filesystem behaviour
-/// is testable without a real dead share.
+/// `budget`, with the canonicaliser and the registry injected,
+/// so the slow-filesystem behaviour is testable without a real
+/// dead share.
 ///
 /// Canonicalisation runs on ONE worker thread for the whole batch
 /// (never one thread per spelling) and results stream back as
 /// they land: spellings resolved before the budget expires keep
-/// their canonical key, the spelling still in flight at expiry
-/// and any not yet attempted fall back to their lexical key. Only
+/// their canonical key (and refresh the registry's canonical
+/// cache), the spelling still in flight at expiry and any not
+/// yet attempted fall back to their lexical key. Only
 /// the in-flight spelling is recorded as timed out — the ones
 /// behind it were never probed and must not be poisoned; the next
 /// load/record probes them with the dead one skipped. The worker
@@ -5353,15 +5471,30 @@ fn recent_canonicalize_deadline() -> Instant {
 /// cancellation flag (or the closed channel) and exits, so a hung
 /// share parks at most one thread per distinct dead spelling
 /// instead of hanging startup. A zero budget (or a failed thread
-/// spawn) keys everything lexically without probing.
+/// spawn) probes nothing.
+///
+/// With `cached_fallback` (the save's preserve/lossy check
+/// only — see [`RecentCanonicalizeState`]), a spelling this
+/// batch could not resolve (past the deadline, inside its skip
+/// window, or behind the spelling that ate the budget) keys by
+/// its cached canonical path when one exists, so an
+/// alias-duplicate pair resolved by an earlier phase is still
+/// recognised without probing. A spelling the batch DID resolve
+/// — including to "missing" — never falls back: the fresh
+/// answer wins over the cache.
 fn recent_path_keys_bounded(
     spellings: &[String],
     budget: Duration,
-    timed_out: &RecentCanonicalizeRegistry,
+    registry: &RecentCanonicalizeRegistry,
     canonicalize: RecentCanonicalizer,
+    cached_fallback: bool,
 ) -> Vec<RecentPathKey> {
     let mut keys: Vec<RecentPathKey> = spellings.iter().map(|p| lexical_recent_key(p)).collect();
+    // Indices the batch actually resolved (canonical or missing);
+    // only the rest may take the cached fallback.
+    let mut resolved = vec![false; spellings.len()];
     if budget.is_zero() {
+        apply_recent_canonical_cache(spellings, &resolved, registry, cached_fallback, &mut keys);
         return keys;
     }
     // Distinct spellings worth probing, each with every index it
@@ -5371,15 +5504,17 @@ fn recent_path_keys_bounded(
     let mut work: Vec<(String, Vec<usize>, Arc<AtomicBool>)> = Vec::new();
     let mut work_pos: HashMap<&str, usize> = HashMap::new();
     {
-        let mut registry = timed_out.lock().unwrap_or_else(|e| e.into_inner());
-        let registry = registry.get_or_insert_with(HashMap::new);
+        let mut state = recent_canonicalize_state(registry);
+        let state = state.get_or_insert_with(RecentCanonicalizeState::default);
         // A skip lifts only when the TTL has expired AND the
         // worker that timed out has returned; expiring on the TTL
         // alone would park another worker on a spelling whose
         // first call is still stuck in the filesystem.
-        registry.retain(|_, skip| skip.retry_at > now || !skip.worker_done.load(Ordering::Relaxed));
+        state
+            .timed_out
+            .retain(|_, skip| skip.retry_at > now || !skip.worker_done.load(Ordering::Relaxed));
         for (idx, spelling) in spellings.iter().enumerate() {
-            if registry.contains_key(spelling.as_str()) {
+            if state.timed_out.contains_key(spelling.as_str()) {
                 continue;
             }
             match work_pos.get(spelling.as_str()) {
@@ -5396,6 +5531,7 @@ fn recent_path_keys_bounded(
         }
     }
     if work.is_empty() {
+        apply_recent_canonical_cache(spellings, &resolved, registry, cached_fallback, &mut keys);
         return keys;
     }
     let work = Arc::new(work);
@@ -5421,12 +5557,16 @@ fn recent_path_keys_bounded(
             }
         });
     if spawned.is_err() {
+        apply_recent_canonical_cache(spellings, &resolved, registry, cached_fallback, &mut keys);
         return keys;
     }
     let deadline = Instant::now() + budget;
     let mut in_flight: Option<usize> = None;
     let mut done = 0usize;
     let mut budget_expired = false;
+    // Successful resolutions, written to the canonical cache
+    // once the batch settles (one lock, not one per spelling).
+    let mut newly_canonical: Vec<(String, PathBuf)> = Vec::new();
     while done < work.len() {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             budget_expired = true;
@@ -5434,13 +5574,17 @@ fn recent_path_keys_bounded(
         };
         match rx.recv_timeout(remaining) {
             Ok(RecentCanonicalizeMsg::Started(pos)) => in_flight = Some(pos),
-            Ok(RecentCanonicalizeMsg::Done(pos, resolved)) => {
+            Ok(RecentCanonicalizeMsg::Done(pos, canonical)) => {
                 in_flight = None;
                 done += 1;
-                if let Some(canonical) = resolved {
+                for &idx in &work[pos].1 {
+                    resolved[idx] = true;
+                }
+                if let Some(canonical) = canonical {
                     for &idx in &work[pos].1 {
                         keys[idx] = RecentPathKey::Canonical(canonical.clone());
                     }
+                    newly_canonical.push((work[pos].0.clone(), canonical));
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -5452,24 +5596,68 @@ fn recent_path_keys_bounded(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    if budget_expired {
-        // Only the spelling actually inside the filesystem call
-        // is known-slow; record just that one. (Also covers the
-        // Started-arrived-just-as-the-budget-ran-out edge, where
-        // no recv ever times out.)
-        if let Some(pos) = in_flight {
-            let mut registry = timed_out.lock().unwrap_or_else(|e| e.into_inner());
-            registry.get_or_insert_with(HashMap::new).insert(
-                work[pos].0.clone(),
-                RecentCanonicalizeSkip {
-                    retry_at: Instant::now() + RECENT_CANONICALIZE_SKIP_TTL,
-                    worker_done: Arc::clone(&work[pos].2),
-                },
-            );
+    if budget_expired || !newly_canonical.is_empty() {
+        let mut state = recent_canonicalize_state(registry);
+        let state = state.get_or_insert_with(RecentCanonicalizeState::default);
+        for (spelling, canonical) in newly_canonical {
+            if state.canonical.len() >= RECENT_CANONICAL_CACHE_MAX
+                && !state.canonical.contains_key(&spelling)
+            {
+                state.canonical.clear();
+            }
+            state.canonical.insert(spelling, canonical);
+        }
+        if budget_expired {
+            // Only the spelling actually inside the filesystem call
+            // is known-slow; record just that one. (Also covers the
+            // Started-arrived-just-as-the-budget-ran-out edge, where
+            // no recv ever times out.)
+            if let Some(pos) = in_flight {
+                state.timed_out.insert(
+                    work[pos].0.clone(),
+                    RecentCanonicalizeSkip {
+                        retry_at: Instant::now() + RECENT_CANONICALIZE_SKIP_TTL,
+                        worker_done: Arc::clone(&work[pos].2),
+                    },
+                );
+            }
         }
     }
     cancelled.store(true, Ordering::Relaxed);
+    apply_recent_canonical_cache(spellings, &resolved, registry, cached_fallback, &mut keys);
     keys
+}
+
+/// Key every spelling the batch did not resolve by its cached
+/// canonical path, when the caller asked for the fallback (the
+/// preserve/lossy check; see [`RecentCanonicalizeState`]).
+/// Probes nothing, so it is safe past the deadline and inside a
+/// skip window.
+fn apply_recent_canonical_cache(
+    spellings: &[String],
+    resolved: &[bool],
+    registry: &RecentCanonicalizeRegistry,
+    cached_fallback: bool,
+    keys: &mut [RecentPathKey],
+) {
+    if !cached_fallback {
+        return;
+    }
+    let state = recent_canonicalize_state(registry);
+    let Some(state) = state.as_ref() else {
+        return;
+    };
+    if state.canonical.is_empty() {
+        return;
+    }
+    for (idx, spelling) in spellings.iter().enumerate() {
+        if resolved.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        if let Some(canonical) = state.canonical.get(spelling.as_str()) {
+            keys[idx] = RecentPathKey::Canonical(canonical.clone());
+        }
+    }
 }
 
 /// Port of `MainForm.AddRecent`'s `MoveToTop` quirk — NOT a true MRU:
@@ -5482,7 +5670,7 @@ pub fn add_recent_file(files: &mut Vec<String>, path: &str) {
         files,
         path,
         recent_canonicalize_deadline(),
-        &RECENT_CANONICALIZE_TIMED_OUT,
+        &RECENT_CANONICALIZE_REGISTRY,
         &recent_fs_canonicalizer(),
     )
 }
@@ -5491,7 +5679,7 @@ fn add_recent_file_within(
     files: &mut Vec<String>,
     path: &str,
     deadline: Instant,
-    timed_out: &RecentCanonicalizeRegistry,
+    registry: &RecentCanonicalizeRegistry,
     canonicalize: &RecentCanonicalizer,
 ) {
     // A blank path is never a real macro file; recording one would
@@ -5508,7 +5696,13 @@ fn add_recent_file_within(
     spellings.push(path.to_string());
     spellings.extend(files.iter().cloned());
     let budget = deadline.saturating_duration_since(Instant::now());
-    let keys = recent_path_keys_bounded(&spellings, budget, timed_out, Arc::clone(canonicalize));
+    let keys = recent_path_keys_bounded(
+        &spellings,
+        budget,
+        registry,
+        Arc::clone(canonicalize),
+        false,
+    );
     let (key, existing_keys) = keys.split_first().expect("new spelling keyed first");
     match existing_keys.iter().position(|k| k == key) {
         Some(0) => {}
@@ -5538,10 +5732,11 @@ fn add_recent_file_within(
 /// a single file open. Sharing the deadline caps the whole
 /// record at one budget; phases past it key lexically (the
 /// lossy check still catches blank/lexical-duplicate/over-cap
-/// damage, only alias-duplicate preservation degrades, exactly
-/// as a timed-out load's dedupe already does). A blank `path`
-/// records nothing but still saves, matching the previous
-/// add-then-save sequence.
+/// damage, and an alias-duplicate pair an earlier phase
+/// resolved via the canonical cache — see
+/// [`recent_document_is_lossy_within`] for the residual). A
+/// blank `path` records nothing but still saves, matching the
+/// previous add-then-save sequence.
 pub fn add_and_save_recent_file(files: &mut Vec<String>, path: &str) -> io::Result<()> {
     let deadline = recent_canonicalize_deadline();
     let canonicalize = recent_fs_canonicalizer();
@@ -5549,13 +5744,13 @@ pub fn add_and_save_recent_file(files: &mut Vec<String>, path: &str) -> io::Resu
         files,
         path,
         deadline,
-        &RECENT_CANONICALIZE_TIMED_OUT,
+        &RECENT_CANONICALIZE_REGISTRY,
         &canonicalize,
     );
     save_recent_files_within(
         files,
         deadline,
-        &RECENT_CANONICALIZE_TIMED_OUT,
+        &RECENT_CANONICALIZE_REGISTRY,
         &canonicalize,
     )
 }
@@ -5568,18 +5763,18 @@ pub fn record_recent_file(path: &str) {
     let deadline = recent_canonicalize_deadline();
     let canonicalize = recent_fs_canonicalizer();
     let mut files =
-        load_recent_files_within(deadline, &RECENT_CANONICALIZE_TIMED_OUT, &canonicalize);
+        load_recent_files_within(deadline, &RECENT_CANONICALIZE_REGISTRY, &canonicalize);
     add_recent_file_within(
         &mut files,
         path,
         deadline,
-        &RECENT_CANONICALIZE_TIMED_OUT,
+        &RECENT_CANONICALIZE_REGISTRY,
         &canonicalize,
     );
     let _ = save_recent_files_within(
         &files,
         deadline,
-        &RECENT_CANONICALIZE_TIMED_OUT,
+        &RECENT_CANONICALIZE_REGISTRY,
         &canonicalize,
     );
 }
@@ -6903,7 +7098,7 @@ mod tests {
         // lexically, and remember ONLY the stuck spelling so the
         // next call neither pays the budget again nor parks
         // another worker thread in the dead filesystem.
-        let timed_out: RecentCanonicalizeRegistry = Mutex::new(None);
+        let registry: RecentCanonicalizeRegistry = Mutex::new(None);
         let spellings: Vec<String> = ["fast-a", "slow", "fast-b"]
             .iter()
             .map(|s| s.to_string())
@@ -6912,13 +7107,14 @@ mod tests {
         let keys = recent_path_keys_bounded(
             &spellings,
             Duration::from_millis(250),
-            &timed_out,
+            &registry,
             Arc::new(|p| {
                 if p == "slow" {
                     std::thread::sleep(Duration::from_secs(3));
                 }
                 Some(PathBuf::from(format!("/canonical/{p}")))
             }),
+            false,
         );
         assert!(
             started.elapsed() < Duration::from_millis(1500),
@@ -6934,11 +7130,11 @@ mod tests {
         // now — but not poisoned in the registry.
         assert_eq!(keys[2], lexical_recent_key("fast-b"));
         {
-            let registry = timed_out.lock().unwrap();
+            let registry = registry.lock().unwrap();
             let registry = registry.as_ref().unwrap();
-            assert!(registry.contains_key("slow"));
-            assert!(!registry.contains_key("fast-b"));
-            assert!(!registry.contains_key("fast-a"));
+            assert!(registry.timed_out.contains_key("slow"));
+            assert!(!registry.timed_out.contains_key("fast-b"));
+            assert!(!registry.timed_out.contains_key("fast-a"));
         }
 
         // Next call: the stuck spelling is skipped without probing
@@ -6949,11 +7145,12 @@ mod tests {
         let keys = recent_path_keys_bounded(
             &spellings,
             Duration::from_secs(5),
-            &timed_out,
+            &registry,
             Arc::new(move |p| {
                 probed_in_worker.lock().unwrap().push(p.to_string());
                 Some(PathBuf::from(format!("/canonical/{p}")))
             }),
+            false,
         );
         assert_eq!(
             *probed.lock().unwrap(),
@@ -6972,13 +7169,16 @@ mod tests {
         // back), a missing file (canonicalise fails) keys lexically
         // exactly as before, identical spellings probe once, and a
         // zero budget probes nothing at all.
-        let timed_out: RecentCanonicalizeRegistry = Mutex::new(Some(HashMap::from([(
-            "back".to_string(),
-            RecentCanonicalizeSkip {
-                retry_at: Instant::now() - Duration::from_secs(1),
-                worker_done: Arc::new(AtomicBool::new(true)),
-            },
-        )])));
+        let registry: RecentCanonicalizeRegistry = Mutex::new(Some(RecentCanonicalizeState {
+            timed_out: HashMap::from([(
+                "back".to_string(),
+                RecentCanonicalizeSkip {
+                    retry_at: Instant::now() - Duration::from_secs(1),
+                    worker_done: Arc::new(AtomicBool::new(true)),
+                },
+            )]),
+            canonical: HashMap::new(),
+        }));
         let spellings: Vec<String> = ["back", "missing", "missing", "/macros/./missing"]
             .iter()
             .map(|s| s.to_string())
@@ -6988,11 +7188,12 @@ mod tests {
         let keys = recent_path_keys_bounded(
             &spellings,
             Duration::from_secs(5),
-            &timed_out,
+            &registry,
             Arc::new(move |p| {
                 probed_in_worker.lock().unwrap().push(p.to_string());
                 (p == "back").then(|| PathBuf::from("/canonical/back"))
             }),
+            false,
         );
         assert_eq!(
             *probed.lock().unwrap(),
@@ -7012,8 +7213,9 @@ mod tests {
         let keys = recent_path_keys_bounded(
             &spellings,
             Duration::ZERO,
-            &timed_out,
+            &registry,
             Arc::new(|_| panic!("zero budget must not probe")),
+            false,
         );
         assert!(keys.iter().all(|k| matches!(k, RecentPathKey::Lexical(_))));
     }
@@ -7029,7 +7231,7 @@ mod tests {
         // parked call finally returns.
         use std::sync::Condvar;
         let gate: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
-        let timed_out: RecentCanonicalizeRegistry = Mutex::new(None);
+        let registry: RecentCanonicalizeRegistry = Mutex::new(None);
         let spellings: Vec<String> = vec!["slow".to_string()];
 
         // First probe parks on the gate and times out.
@@ -7037,7 +7239,7 @@ mod tests {
         let keys = recent_path_keys_bounded(
             &spellings,
             Duration::from_millis(200),
-            &timed_out,
+            &registry,
             Arc::new(move |p| {
                 let (lock, cvar) = &*gate_in_worker;
                 let mut released = lock.lock().unwrap();
@@ -7046,15 +7248,17 @@ mod tests {
                 }
                 Some(PathBuf::from(format!("/canonical/{p}")))
             }),
+            false,
         );
         assert_eq!(keys[0], lexical_recent_key("slow"));
 
         // Expire the skip TTL while the worker is still parked.
         let worker_done = {
-            let mut registry = timed_out.lock().unwrap();
+            let mut registry = registry.lock().unwrap();
             let skip = registry
                 .as_mut()
                 .unwrap()
+                .timed_out
                 .get_mut("slow")
                 .expect("timed-out spelling recorded");
             skip.retry_at = Instant::now() - Duration::from_secs(1);
@@ -7071,11 +7275,12 @@ mod tests {
         let keys = recent_path_keys_bounded(
             &spellings,
             Duration::from_secs(5),
-            &timed_out,
+            &registry,
             Arc::new(move |p| {
                 probed_in_worker.lock().unwrap().push(p.to_string());
                 Some(PathBuf::from(format!("/canonical/{p}")))
             }),
+            false,
         );
         assert_eq!(*probed.lock().unwrap(), ["fast".to_string()]);
         assert_eq!(keys[0], lexical_recent_key("slow"));
@@ -7099,8 +7304,9 @@ mod tests {
         let keys = recent_path_keys_bounded(
             &spellings,
             Duration::from_secs(5),
-            &timed_out,
+            &registry,
             Arc::new(|p| Some(PathBuf::from(format!("/canonical/{p}")))),
+            false,
         );
         assert_eq!(
             keys[0],
@@ -7120,7 +7326,7 @@ mod tests {
         // one budget: the second dead spelling is not probed at
         // all (no extra parked worker), and the record still
         // lands lexically.
-        let timed_out: RecentCanonicalizeRegistry = Mutex::new(None);
+        let registry: RecentCanonicalizeRegistry = Mutex::new(None);
         let probed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let probed_in_worker = Arc::clone(&probed);
         let canonicalize: RecentCanonicalizer = Arc::new(move |p: &str| {
@@ -7137,8 +7343,8 @@ mod tests {
         let mut files: Vec<String> = vec!["dead-a".to_string(), "dead-b".to_string()];
         let deadline = Instant::now() + Duration::from_millis(300);
         let started = Instant::now();
-        add_recent_file_within(&mut files, "new", deadline, &timed_out, &canonicalize);
-        save_recent_files_to_within(&store, &files, deadline, &timed_out, &canonicalize).unwrap();
+        add_recent_file_within(&mut files, "new", deadline, &registry, &canonicalize);
+        save_recent_files_to_within(&store, &files, deadline, &registry, &canonicalize).unwrap();
         assert!(
             started.elapsed() < Duration::from_millis(900),
             "add+save must share one budget, not spend one each: {:?}",
@@ -7151,10 +7357,10 @@ mod tests {
             ["new".to_string(), "dead-a".to_string()]
         );
         {
-            let registry = timed_out.lock().unwrap();
+            let registry = registry.lock().unwrap();
             let registry = registry.as_ref().unwrap();
-            assert!(registry.contains_key("dead-a"));
-            assert!(!registry.contains_key("dead-b"));
+            assert!(registry.timed_out.contains_key("dead-a"));
+            assert!(!registry.timed_out.contains_key("dead-b"));
         }
         // Persist semantics unchanged: new entry recorded, both
         // dead entries kept, store round-trips.
@@ -7169,8 +7375,8 @@ mod tests {
         let probed_before = probed.lock().unwrap().len();
         let deadline = Instant::now() + Duration::from_millis(300);
         let started = Instant::now();
-        let mut files = load_recent_files_from_within(&store, deadline, &timed_out, &canonicalize);
-        add_recent_file_within(&mut files, "newer", deadline, &timed_out, &canonicalize);
+        let mut files = load_recent_files_from_within(&store, deadline, &registry, &canonicalize);
+        add_recent_file_within(&mut files, "newer", deadline, &registry, &canonicalize);
         assert!(
             started.elapsed() < Duration::from_millis(900),
             "load+add must share one budget: {:?}",
@@ -7183,6 +7389,201 @@ mod tests {
             ["dead-b".to_string()]
         );
         assert_eq!(files, ["dead-a", "dead-b", "new", "newer"]);
+    }
+
+    #[test]
+    fn recent_save_past_deadline_preserves_alias_duplicate_from_canonical_cache() {
+        // The on-disk store holds an alias-duplicate pair (two
+        // spellings of one file). An earlier load resolved both
+        // spellings and dropped the duplicate from the in-memory
+        // list; a later record then spends its whole shared
+        // budget on a newly dead spelling, so the save's
+        // preserve/lossy check runs past the deadline. Keying
+        // lexically there misses the alias pair and overwrites
+        // the duplicate spelling with no `.bak` trace. The check
+        // must instead reuse the canonical results the load
+        // already paid for — recognising the pair and preserving
+        // the original, without probing anything past the
+        // deadline (no second budget, no extra parked worker).
+        let registry: RecentCanonicalizeRegistry = Mutex::new(None);
+        let probed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let probed_in_worker = Arc::clone(&probed);
+        let canonicalize: RecentCanonicalizer = Arc::new(move |p: &str| {
+            probed_in_worker.lock().unwrap().push(p.to_string());
+            if p.starts_with("dead") {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            if p.starts_with("alias") {
+                Some(PathBuf::from("/canonical/same"))
+            } else {
+                Some(PathBuf::from(format!("/canonical/{p}")))
+            }
+        });
+        let store = temp_file("recent-alias-preserve");
+        let original = r#"["alias-a","alias-b"]"#;
+        fs::write(&store, original).unwrap();
+
+        // Earlier load: resolves the pair, keeps one spelling.
+        let mut files = load_recent_files_from_within(
+            &store,
+            Instant::now() + Duration::from_secs(5),
+            &registry,
+            &canonicalize,
+        );
+        assert_eq!(files, ["alias-a"]);
+
+        // Record a spelling on a share that has just died: the
+        // add eats the shared budget, the save runs past it.
+        probed.lock().unwrap().clear();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let started = Instant::now();
+        add_recent_file_within(&mut files, "dead-new", deadline, &registry, &canonicalize);
+        save_recent_files_to_within(&store, &files, deadline, &registry, &canonicalize).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "record must stay within one budget: {:?}",
+            started.elapsed()
+        );
+        // The save probed nothing past the deadline...
+        assert_eq!(*probed.lock().unwrap(), ["dead-new".to_string()]);
+        // ...yet the alias-duplicate original was preserved
+        // before being overwritten.
+        let bak = PathBuf::from(format!("{}.bak", store.display()));
+        assert_eq!(fs::read_to_string(&bak).unwrap(), original);
+        assert_eq!(files, ["alias-a", "dead-new"]);
+        assert_eq!(
+            fs::read_to_string(&store).unwrap(),
+            r#"["alias-a","dead-new"]"#
+        );
+    }
+
+    #[test]
+    fn recent_writer_recheck_shares_deadline_on_canonical_store_name() {
+        // The writer's own preserve re-check judges a store
+        // carrying its canonical `recent.json` name. It must run
+        // under the record's shared deadline like the caller's
+        // preserve step: with a fresh budget it re-probes the
+        // next dead spelling behind the one the add just
+        // registered, spending a second budget on one file open.
+        let registry: RecentCanonicalizeRegistry = Mutex::new(None);
+        let probed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let probed_in_worker = Arc::clone(&probed);
+        let canonicalize: RecentCanonicalizer = Arc::new(move |p: &str| {
+            probed_in_worker.lock().unwrap().push(p.to_string());
+            if p.starts_with("dead") {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            Some(PathBuf::from(format!("/canonical/{p}")))
+        });
+        let store = temp_file("recent-writer-budget")
+            .parent()
+            .unwrap()
+            .join(RECENT_FILE);
+        fs::write(&store, r#"["dead-a","dead-b"]"#).unwrap();
+
+        let mut files: Vec<String> = vec!["dead-a".to_string(), "dead-b".to_string()];
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let started = Instant::now();
+        add_recent_file_within(&mut files, "new", deadline, &registry, &canonicalize);
+        save_recent_files_to_within(&store, &files, deadline, &registry, &canonicalize).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "add+save+writer re-check must share one budget: {:?}",
+            started.elapsed()
+        );
+        // dead-b was never probed: neither the save's preserve
+        // step nor the writer's re-check opened a second budget.
+        assert_eq!(
+            *probed.lock().unwrap(),
+            ["new".to_string(), "dead-a".to_string()]
+        );
+        {
+            let state = registry.lock().unwrap();
+            let state = state.as_ref().unwrap();
+            assert!(state.timed_out.contains_key("dead-a"));
+            assert!(!state.timed_out.contains_key("dead-b"));
+        }
+        assert_eq!(
+            fs::read_to_string(&store).unwrap(),
+            r#"["dead-a","dead-b","new"]"#
+        );
+    }
+
+    #[test]
+    fn recent_alias_cache_scope_and_unresolved_residual() {
+        // Pin the cache's scope and the remaining residual:
+        // - an alias pair NEVER resolved in this process is
+        //   still missed past the deadline (nothing paid for its
+        //   identity yet, and probing it is exactly the hang the
+        //   budget exists to avoid);
+        // - once resolved, the lossy check recognises the pair
+        //   past the deadline from the cache;
+        // - load dedupe never uses the cache, so a stale entry
+        //   cannot drop a now-distinct menu entry;
+        // - a fresh "missing" answer beats the cache in the
+        //   lossy check.
+        let registry: RecentCanonicalizeRegistry = Mutex::new(None);
+        let probed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let probed_in_worker = Arc::clone(&probed);
+        let alias_b_gone = Arc::new(AtomicBool::new(false));
+        let alias_b_gone_in_worker = Arc::clone(&alias_b_gone);
+        let canonicalize: RecentCanonicalizer = Arc::new(move |p: &str| {
+            probed_in_worker.lock().unwrap().push(p.to_string());
+            if p == "alias-b" && alias_b_gone_in_worker.load(Ordering::Relaxed) {
+                return None;
+            }
+            if p.starts_with("alias") {
+                Some(PathBuf::from("/canonical/same"))
+            } else {
+                Some(PathBuf::from(format!("/canonical/{p}")))
+            }
+        });
+        let text = r#"["alias-a","alias-b"]"#;
+        let past_deadline = Instant::now() - Duration::from_secs(1);
+
+        // Never resolved: missed past the deadline, nothing probed.
+        assert!(!recent_document_is_lossy_within(
+            text,
+            past_deadline,
+            &registry,
+            &canonicalize
+        ));
+        assert!(probed.lock().unwrap().is_empty());
+
+        // Within budget the pair is recognised (and cached)...
+        assert!(recent_document_is_lossy_within(
+            text,
+            Instant::now() + Duration::from_secs(5),
+            &registry,
+            &canonicalize
+        ));
+        // ...so past the deadline it is recognised from cache,
+        // still probing nothing.
+        probed.lock().unwrap().clear();
+        assert!(recent_document_is_lossy_within(
+            text,
+            past_deadline,
+            &registry,
+            &canonicalize
+        ));
+        assert!(probed.lock().unwrap().is_empty());
+
+        // Load dedupe past the deadline stays lexical: both
+        // spellings survive, cache notwithstanding.
+        let store = temp_file("recent-alias-cache-scope");
+        fs::write(&store, text).unwrap();
+        let files = load_recent_files_from_within(&store, past_deadline, &registry, &canonicalize);
+        assert_eq!(files, ["alias-a", "alias-b"]);
+
+        // A fresh resolution wins over the cache: alias-b now
+        // missing means no alias pair, however the cache reads.
+        alias_b_gone.store(true, Ordering::Relaxed);
+        assert!(!recent_document_is_lossy_within(
+            text,
+            Instant::now() + Duration::from_secs(5),
+            &registry,
+            &canonicalize
+        ));
     }
 
     #[test]
