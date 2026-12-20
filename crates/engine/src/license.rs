@@ -169,7 +169,19 @@ fn classify(serial: &str) -> SerialKind {
     }
     // `Convert.FromBase64String` ignores every char <= 0x20 — that
     // includes VT (0x0B), which Rust's `is_ascii_whitespace` misses.
-    let compact: String = serial.chars().filter(|c| *c as u32 > 0x20).collect();
+    // A serial pasted out of a PDF / web page / rich-text email can
+    // also carry non-ASCII whitespace (NBSP, ideographic space, ...)
+    // and invisible format chars (BOM, zero-width space/joiner);
+    // those are paste artifacts, never part of a serial, so they are
+    // dropped too instead of failing the decode as `Wrong`.
+    let compact: String = serial
+        .chars()
+        .filter(|c| {
+            *c as u32 > 0x20
+                && !c.is_whitespace()
+                && !matches!(*c, '\u{200b}'..='\u{200d}' | '\u{feff}')
+        })
+        .collect();
     // `.NET Convert.FromBase64String` also tolerates non-zero pad bits
     // (crafted-serial edge, documented L20e/L44); `STANDARD` rejects
     // them — accepted divergence.
@@ -267,12 +279,21 @@ pub fn verify_key(username: &str, serial: &str) -> VerifyResult {
 }
 
 /// `LicenseChecker.VerifySerialNumber`: empty credentials are `Wrong`
-/// before any crypto runs.
+/// before any crypto runs. Registration trims before persisting, but
+/// a stored/imported record can still carry surrounding whitespace
+/// (hand-edited license file, imported registry value) while the
+/// signature is over the bare username — so a trimmed retry keeps
+/// that user from being locked out. The exact form is tried first,
+/// making this a strict superset of the untrimmed check.
 pub fn verify_credentials(email: &str, code: &str) -> VerifyResult {
-    if email.is_empty() || code.is_empty() {
+    let trimmed = email.trim();
+    if trimmed.is_empty() || code.trim().is_empty() {
         return VerifyResult::Wrong;
     }
-    verify_key(email, code)
+    match verify_key(email, code) {
+        VerifyResult::Wrong if trimmed != email => verify_key(trimmed, code),
+        result => result,
+    }
 }
 
 /// `LicenseChecker.GetSerialExpirationDate()` — `None` mirrors C#
@@ -281,7 +302,8 @@ pub fn verify_credentials(email: &str, code: &str) -> VerifyResult {
 /// `now + 1 month` (the "1 year of free upgrades" window is one month
 /// per call in the specified behaviour — implemented as-is).
 pub fn serial_expiration_date(email: &str, code: &str) -> Option<NaiveDateTime> {
-    if email.is_empty() || code.is_empty() {
+    // Whitespace-only counts as empty, matching `verify_credentials`.
+    if email.trim().is_empty() || code.trim().is_empty() {
         return None;
     }
     let info = verify_key_info(code);
@@ -676,7 +698,11 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
     if today_midnight < guard_base - Duration::days(1) {
         return 0;
     }
-    let end = start + Duration::days(i64::from(trial_days));
+    // `trial_days` is caller-supplied; saturate instead of overflowing
+    // `NaiveDateTime` addition on extreme values.
+    let Some(end) = start.checked_add_signed(Duration::days(i64::from(trial_days))) else {
+        return if trial_days >= 0 { i32::MAX } else { i32::MIN };
+    };
     end.signed_duration_since(now)
         .num_days()
         .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
@@ -1047,22 +1073,13 @@ mod tests {
         let dir_ct = creation_local(&dir).unwrap();
         let start = file_ct.min(dir_ct);
         assert_eq!(trial_days_left_in(&dir, 40, start), 40);
-        assert_eq!(
-            trial_days_left_in(&dir, 40, start + Duration::days(39)),
-            1
-        );
+        assert_eq!(trial_days_left_in(&dir, 40, start + Duration::days(39)), 1);
         assert_eq!(
             trial_days_left_in(&dir, 40, start + Duration::days(39) + Duration::seconds(1)),
             0
         );
-        assert_eq!(
-            trial_days_left_in(&dir, 40, start + Duration::days(40)),
-            0
-        );
-        assert_eq!(
-            trial_days_left_in(&dir, 40, start + Duration::days(41)),
-            -1
-        );
+        assert_eq!(trial_days_left_in(&dir, 40, start + Duration::days(40)), 0);
+        assert_eq!(trial_days_left_in(&dir, 40, start + Duration::days(41)), -1);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1120,6 +1137,76 @@ mod tests {
             ),
             VerifyResult::Ok
         );
+    }
+
+    #[test]
+    fn unicode_whitespace_and_invisible_chars_in_serial_still_verify() {
+        // A serial copied out of a PDF / web page / rich-text email can
+        // pick up non-ASCII whitespace (NBSP, ideographic space, narrow
+        // NBSP) and invisible format chars (BOM, zero-width space).
+        // Those are paste artifacts, not part of the serial: they must
+        // not turn a valid serial into `Wrong`.
+        let serial = mint_serial("paste@example.com", 2400, false);
+        let mut pasted = String::from("\u{feff}");
+        for (i, chunk) in serial.as_bytes().chunks(8).enumerate() {
+            if i > 0 {
+                pasted.push_str(["\u{a0}", "\u{3000}", "\u{200b}", "\u{202f}"][i % 4]);
+            }
+            pasted.push_str(std::str::from_utf8(chunk).unwrap());
+        }
+        pasted.push('\u{a0}');
+        assert_eq!(
+            verify_key_at("paste@example.com", &pasted, dt(2020, 6, 1), dt(2020, 6, 1)),
+            VerifyResult::Ok
+        );
+        assert_eq!(
+            verify_key_info(&pasted).expiration,
+            verify_key_info(&serial).expiration
+        );
+    }
+
+    #[test]
+    fn stored_credentials_with_surrounding_whitespace_still_verify() {
+        // Registration trims before persisting, but a stored/imported
+        // record can still carry surrounding whitespace (hand-edited
+        // license file, imported registry value). The signature is over
+        // the bare username, so the padded form must not lock the user
+        // out — while whitespace-only credentials stay `Wrong`/`None`
+        // consistently across both query functions.
+        let serial = mint_serial("stored@example.com", 2400, false);
+        assert_eq!(
+            verify_credentials("  stored@example.com\t", &serial),
+            VerifyResult::Ok
+        );
+        assert_eq!(verify_credentials(" \u{a0}", &serial), VerifyResult::Wrong);
+        assert_eq!(
+            verify_credentials("stored@example.com", "  "),
+            VerifyResult::Wrong
+        );
+        assert_eq!(serial_expiration_date(" ", &serial), None);
+        assert_eq!(
+            serial_expiration_date("stored@example.com", " \u{a0}"),
+            None
+        );
+    }
+
+    #[test]
+    fn trial_days_extreme_values_saturate_instead_of_panicking() {
+        // `trial_days` is a caller-supplied i32; extreme values must
+        // saturate the day count, not overflow `NaiveDateTime` addition.
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-license-extreme-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let now = Local::now().naive_local();
+        assert_eq!(trial_days_left_in(&dir, i32::MAX, now), i32::MAX);
+        assert_eq!(trial_days_left_in(&dir, i32::MIN, now), i32::MIN);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
