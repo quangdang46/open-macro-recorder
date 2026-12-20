@@ -130,8 +130,11 @@ struct HelperRequest {
 }
 
 // ---------------------------------------------------------------------------
-// Wire protocol: `key=escaped-value` lines. Escaping covers `\`, LF
-// and CR so arbitrary prompt text / paths survive one line each.
+// Wire protocol: `key=escaped-value` lines. Escaping covers `\`, LF,
+// CR and every other control character (`\u{...}`) so arbitrary
+// prompt text / paths survive one line each and no raw control
+// (NUL, ESC, …) reaches the wire or the failure log, which shares
+// this escaping (the helper unescapes back to the original text).
 // ---------------------------------------------------------------------------
 
 fn escape(value: &str) -> String {
@@ -141,6 +144,9 @@ fn escape(value: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
+            c if c.is_control() => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
             _ => out.push(c),
         }
     }
@@ -156,6 +162,37 @@ fn unescape(value: &str) -> String {
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
                 Some('\\') => out.push('\\'),
+                Some('u') => {
+                    // `\u{hex}` written by `escape` for controls.
+                    // Anything malformed stays literal, like every
+                    // other unknown escape below.
+                    let mut probe = chars.clone();
+                    let parsed = (|| {
+                        if probe.next() != Some('{') {
+                            return None;
+                        }
+                        let mut code = 0u32;
+                        let mut digits = 0;
+                        loop {
+                            match probe.next() {
+                                Some('}') if digits > 0 => break,
+                                Some(d) if digits < 6 => {
+                                    code = code.checked_mul(16)?.checked_add(d.to_digit(16)?)?;
+                                    digits += 1;
+                                }
+                                _ => return None,
+                            }
+                        }
+                        char::from_u32(code)
+                    })();
+                    match parsed {
+                        Some(decoded) => {
+                            chars = probe;
+                            out.push(decoded);
+                        }
+                        None => out.push_str("\\u"),
+                    }
+                }
                 Some(other) => {
                     out.push('\\');
                     out.push(other);
@@ -167,6 +204,62 @@ fn unescape(value: &str) -> String {
         }
     }
     out
+}
+
+/// Display caps for the helper request. Prompt text comes from the
+/// macro (MESSAGE BOX / IF MESSAGE bodies are unbounded in the
+/// file) or from formatted error details; the helper form is a
+/// fixed-size wrapped `Text`, so handing it megabytes only stalls
+/// layout in the helper — and if the helper dies under the load the
+/// prompt silently resolves as Cancel/No, flipping an IF MESSAGE
+/// branch. Cap generously past what the form can show, mark the
+/// truncation with an ellipsis instead of clipping silently, and
+/// keep the prefix (the question/error head). The initial path is
+/// deliberately NOT capped: a silently shortened path could open
+/// or save the wrong file.
+const MAX_TITLE_CHARS: usize = 256;
+const MAX_BODY_CHARS: usize = 4096;
+
+fn bound_display_text(value: &str, max_chars: usize) -> String {
+    debug_assert!(max_chars > 0);
+    if value.char_indices().nth(max_chars).is_none() {
+        return value.to_string();
+    }
+    let end = value
+        .char_indices()
+        .nth(max_chars - 1)
+        .map(|(idx, _)| idx)
+        .unwrap_or(value.len());
+    format!("{}…", &value[..end])
+}
+
+fn message_request(
+    title: &str,
+    text: &str,
+    buttons: FallbackButtons,
+    default_no: bool,
+) -> HelperRequest {
+    HelperRequest {
+        mode: match buttons {
+            FallbackButtons::Ok => 0,
+            FallbackButtons::YesNo => 1,
+            FallbackButtons::YesNoCancel => 2,
+        },
+        title: bound_display_text(title, MAX_TITLE_CHARS),
+        text: bound_display_text(text, MAX_BODY_CHARS),
+        initial_path: String::new(),
+        default_no,
+    }
+}
+
+fn file_request(title: &str, hint: &str, initial_path: &str) -> HelperRequest {
+    HelperRequest {
+        mode: 3,
+        title: bound_display_text(title, MAX_TITLE_CHARS),
+        text: bound_display_text(hint, MAX_BODY_CHARS),
+        initial_path: initial_path.to_string(),
+        default_no: false,
+    }
 }
 
 fn encode_request(req: &HelperRequest) -> String {
@@ -520,18 +613,7 @@ pub fn show_fallback_message(
     buttons: FallbackButtons,
     default_no: bool,
 ) -> Option<FallbackResult> {
-    let mode = match buttons {
-        FallbackButtons::Ok => 0,
-        FallbackButtons::YesNo => 1,
-        FallbackButtons::YesNoCancel => 2,
-    };
-    let req = HelperRequest {
-        mode,
-        title: title.to_string(),
-        text: text.to_string(),
-        initial_path: String::new(),
-        default_no,
-    };
+    let req = message_request(title, text, buttons, default_no);
     let out = run_helper(&req)?;
     let parsed = out
         .trim()
@@ -568,13 +650,7 @@ fn expand_tilde(path: &str, home: Option<&OsStr>) -> PathBuf {
 }
 
 pub fn show_fallback_file(title: &str, hint: &str, initial_path: &str) -> Option<Option<PathBuf>> {
-    let req = HelperRequest {
-        mode: 3,
-        title: title.to_string(),
-        text: hint.to_string(),
-        initial_path: initial_path.to_string(),
-        default_no: false,
-    };
+    let req = file_request(title, hint, initial_path);
     let out = run_helper(&req)?;
     let mut lines = out.lines();
     let Some(tag) = lines.next().and_then(|l| l.strip_prefix("result=")) else {
@@ -626,6 +702,18 @@ pub fn run_helper_if_requested() -> Option<i32> {
     Some(run_helper_prompt(&req))
 }
 
+/// Record the prompt's answer, first one wins. `quit_event_loop`
+/// is not instantaneous: a queued window-close (or second click)
+/// can still be dispatched after a button answered, and it must
+/// not overwrite the decision the user already made — a Yes
+/// flipping to the close mapping (No/Cancel) would discard work
+/// the user just confirmed keeping.
+fn record_answer(answer: &std::cell::Cell<Option<i32>>, code: i32) {
+    if answer.get().is_none() {
+        answer.set(Some(code));
+    }
+}
+
 fn run_helper_prompt(req: &HelperRequest) -> i32 {
     // The helper is a fresh process: the parent's chrome-dark
     // snapshot does not cross the spawn, and both binaries return
@@ -651,7 +739,7 @@ fn run_helper_prompt(req: &HelperRequest) -> i32 {
     {
         let answer = answer.clone();
         form.on_answered(move |code| {
-            answer.set(Some(code));
+            record_answer(&answer, code);
             let _ = slint::quit_event_loop();
         });
     }
@@ -661,11 +749,14 @@ fn run_helper_prompt(req: &HelperRequest) -> i32 {
         let answer = answer.clone();
         let mode = req.mode;
         form.window().on_close_requested(move || {
-            answer.set(Some(match mode {
-                0 => 0,
-                1 => 2,
-                _ => 3,
-            }));
+            record_answer(
+                &answer,
+                match mode {
+                    0 => 0,
+                    1 => 2,
+                    _ => 3,
+                },
+            );
             let _ = slint::quit_event_loop();
             slint::CloseRequestResponse::HideWindow
         });
@@ -894,5 +985,87 @@ mod tests {
         for s in ["", "plain", "a\\nb", "line1\nline2\r\n", "trailing\\"] {
             assert_eq!(unescape(&escape(s)), s);
         }
+        // Other control characters (NUL, ESC, TAB, DEL, C1) must not
+        // travel raw: the same escaping feeds the failure log, where
+        // a raw ESC would inject terminal sequences when the log is
+        // viewed, and the helper window title/body.
+        let controls = "a\u{0}\u{1b}[31m\t\u{7f}\u{85}b";
+        let escaped = escape(controls);
+        assert!(
+            !escaped.chars().any(|c| c.is_control()),
+            "escaped form must contain no raw controls: {escaped:?}"
+        );
+        assert_eq!(unescape(&escaped), controls);
+        // A literal `\u{...}` in the original text stays literal.
+        assert_eq!(unescape(&escape(r"\u{1b}")), r"\u{1b}");
+    }
+
+    #[test]
+    fn message_request_bounds_huge_title_and_body() {
+        // Macro-supplied MESSAGE BOX / IF MESSAGE text is unbounded
+        // in the .mcr; handing megabytes to the helper's fixed-size
+        // wrapped Text stalls layout (and can OOM the helper, which
+        // resolves the prompt as Cancel/No). The request must cap
+        // display strings, mark the truncation, and keep the prefix.
+        let req = message_request(
+            &"t".repeat(10_000),
+            &"é".repeat(100_000),
+            FallbackButtons::YesNo,
+            false,
+        );
+        assert_eq!(req.title.chars().count(), MAX_TITLE_CHARS);
+        assert!(req.title.ends_with('…'), "{}", &req.title[..32]);
+        assert_eq!(req.text.chars().count(), MAX_BODY_CHARS);
+        assert!(req.text.ends_with('…'));
+        assert!(req.text.starts_with('é'));
+        // At/under the cap nothing changes (no spurious ellipsis).
+        let exact = "x".repeat(MAX_BODY_CHARS);
+        let req = message_request("Title", &exact, FallbackButtons::Ok, false);
+        assert_eq!(req.title, "Title");
+        assert_eq!(req.text, exact);
+    }
+
+    #[test]
+    fn file_request_bounds_display_but_not_initial_path() {
+        // Title/hint are display-only and capped like message text;
+        // the initial path is never truncated — a silently shortened
+        // path could save/open the wrong file.
+        let initial = format!("/{}/macro.mcr", "d".repeat(10_000));
+        let req = file_request(&"t".repeat(10_000), &"h".repeat(10_000), &initial);
+        assert_eq!(req.title.chars().count(), MAX_TITLE_CHARS);
+        assert_eq!(req.text.chars().count(), MAX_BODY_CHARS);
+        assert_eq!(req.initial_path, initial);
+    }
+
+    #[test]
+    fn failure_log_line_has_no_raw_controls() {
+        let req = HelperRequest {
+            mode: 1,
+            title: "Confirm\u{1b}[31m\nSave".to_string(),
+            text: String::new(),
+            initial_path: String::new(),
+            default_no: false,
+        };
+        let line = format_failure_log(123, &req, "died\u{0}\u{1b}[0m");
+        assert!(
+            !line.chars().any(|c| c.is_control()),
+            "log line must contain no raw controls: {line:?}"
+        );
+    }
+
+    #[test]
+    fn first_answer_wins_over_late_close() {
+        // A button answer already given must not be overwritten by a
+        // queued window-close (or second click) processed before the
+        // event loop actually quits: Yes must stay Yes, not flip to
+        // the close mapping (No/Cancel).
+        let answer = std::cell::Cell::new(None::<i32>);
+        record_answer(&answer, 1);
+        record_answer(&answer, 2);
+        assert_eq!(answer.get(), Some(1));
+        let answer = std::cell::Cell::new(None::<i32>);
+        record_answer(&answer, 3);
+        record_answer(&answer, 1);
+        assert_eq!(answer.get(), Some(3));
     }
 }
