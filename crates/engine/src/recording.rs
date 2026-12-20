@@ -328,7 +328,10 @@ pub struct Recorder {
     /// at event time, which can precede the `input_source_ready`
     /// re-stamp (the proc ran before the tap reported ready). Without
     /// a floor, such an event rewinds `last_event_ms` and the NEXT
-    /// event's DELAY absorbs the whole pre-ready gap. `i64::MIN`
+    /// event's DELAY absorbs the whole pre-ready gap. The floor
+    /// binds only once the baseline reaches it (see `add_delay`):
+    /// while the baseline is still a pre-ready event, a late-delivered
+    /// pre-ready event keeps its real inter-event gap. `i64::MIN`
     /// until the first ready stamp.
     ready_floor_ms: i64,
     /// Epoch floor for hook-channel feeds: tick at the current
@@ -340,8 +343,11 @@ pub struct Recorder {
     /// still passes (stamp >= segment start), preserving the
     /// drain-before-trim ordering.
     hook_epoch_floor_ms: i64,
-    /// `stop()` has finalized the command list: late hook
-    /// deliveries must not append to it. Cleared by `start`.
+    /// No live session is accepting hook deliveries: true before the
+    /// first `start` and after `stop()` finalizes the command list,
+    /// so late (or never-started) hook deliveries cannot append to
+    /// it. Cleared by `start`; `mark_stopped` deliberately leaves it
+    /// clear so the pre-stop drain still reaches the trim.
     hook_finalized: bool,
     commands_changed: Option<Box<dyn FnMut() + Send>>,
     /// Hook-time mirror of [`Recorder::accepts_events`] — `true` iff
@@ -373,7 +379,7 @@ impl Recorder {
             last_event_ms: 0,
             ready_floor_ms: i64::MIN,
             hook_epoch_floor_ms: i64::MIN,
-            hook_finalized: false,
+            hook_finalized: true,
             commands_changed: None,
             accepting: Arc::new(AtomicBool::new(false)),
         }
@@ -435,9 +441,17 @@ impl Recorder {
     /// and above `ready_floor_ms` even if a backend's clock reads
     /// backwards.
     fn add_delay(&mut self, host: &dyn PlatformHost, event_ms: Option<i64>) {
+        // The ready floor only binds once the baseline has reached
+        // it (empty list at ready: baseline == ready stamp). While
+        // the baseline is still a pre-ready event, an event captured
+        // before ready but delivered after it must keep its real
+        // gap to that baseline — flooring it to the ready stamp
+        // would inflate the DELAY by the remaining install latency.
+        // The `.max(last_event_ms)` baseline below still prevents
+        // any rewind.
         let now = event_ms
             .unwrap_or_else(|| host.tick_count())
-            .max(self.ready_floor_ms);
+            .max(self.ready_floor_ms.min(self.last_event_ms));
         // Saturating: a broken/mixed clock domain must not overflow-panic
         // (debug) or wrap to a small/negative delta (release).
         let delta = now.saturating_sub(self.last_event_ms);
@@ -968,13 +982,25 @@ impl InputRecorder for Recorder {
     }
 
     fn pause(&mut self) {
+        // Outside a live session there is nothing to pause — latching
+        // `paused` on a stopped/never-started recorder only makes
+        // `is_paused` lie until the next `start` clears it.
+        if !self.recording {
+            return;
+        }
         self.paused = true;
         self.sync_accepting();
     }
 
     /// `Resume`: unpauses, arms the keyup suppression and resets the clock
     /// so the resume gap doesn't become a giant recorded delay.
+    /// No-op outside a live session: a stray resume after `stop`
+    /// must not re-arm the epoch floor / keyup suppression on the
+    /// finished list.
     fn resume(&mut self, host: &dyn PlatformHost) {
+        if !self.recording {
+            return;
+        }
         self.paused = false;
         self.just_resumed = true;
         self.last_event_ms = host.tick_count();
@@ -1003,11 +1029,22 @@ impl InputRecorder for Recorder {
         // swap — with invert alone the trigger click is stored as Right*
         // and a host-only check would leave it in the macro while eating
         // an earlier genuine click stored as Left*.
-        remove_last_mouse_clicks(
+        let removed = remove_last_mouse_clicks(
             &mut self.commands,
             host.mouse_buttons_swapped() || settings.invert_mouse_buttons,
             settings.enable_mouse_recording,
         );
+        if removed > 0 {
+            // The trimmed click (typically the strip Pause button)
+            // already moved the offsets anchor to its point, but it
+            // is no longer in the recorded chain — playback's cursor
+            // never goes there. Reset the anchor like `clear()` so
+            // the next mouse event re-bases absolute/relative instead
+            // of recording a delta from the trimmed point. At stop
+            // this is inert (the session is over); at pause it is
+            // what keeps the post-resume chain landing correctly.
+            self.mouse.clear();
+        }
     }
 
     /// `Stop` / `RemoveLastDelays`: trims trailing DELAY commands and
@@ -1016,6 +1053,8 @@ impl InputRecorder for Recorder {
     /// removed — a recording can legitimately end as a lone `DELAY`.
     fn stop(&mut self) -> Vec<SharedCommand> {
         self.recording = false;
+        // A stop-while-paused session is over, not paused.
+        self.paused = false;
         self.hook_finalized = true;
         self.sync_accepting();
         while self.commands.len() > 1
@@ -1247,30 +1286,12 @@ mod tests {
         };
         let mut rec = Recorder::new();
         assert!(rec.start(&host));
-        rec.on_mouse_button(
-            100,
-            100,
-            MouseEventCodes::LeftButtonDown,
-            &host,
-            &settings,
-        );
+        rec.on_mouse_button(100, 100, MouseEventCodes::LeftButtonDown, &host, &settings);
         rec.pause();
         // Not recorded while paused; must not move the anchor either.
-        rec.on_mouse_button(
-            999,
-            999,
-            MouseEventCodes::LeftButtonDown,
-            &host,
-            &settings,
-        );
+        rec.on_mouse_button(999, 999, MouseEventCodes::LeftButtonDown, &host, &settings);
         rec.resume(&host);
-        rec.on_mouse_button(
-            160,
-            130,
-            MouseEventCodes::LeftButtonDown,
-            &host,
-            &settings,
-        );
+        rec.on_mouse_button(160, 130, MouseEventCodes::LeftButtonDown, &host, &settings);
         let lines: Vec<String> = rec
             .commands()
             .iter()
@@ -1295,31 +1316,52 @@ mod tests {
         };
         let mut rec = Recorder::new();
         assert!(rec.start(&host));
-        rec.on_mouse_button(
-            100,
-            100,
-            MouseEventCodes::LeftButtonDown,
-            &host,
-            &settings,
-        );
-        rec.on_mouse_button(
-            130,
-            90,
-            MouseEventCodes::LeftButtonDown,
-            &host,
-            &settings,
-        );
+        rec.on_mouse_button(100, 100, MouseEventCodes::LeftButtonDown, &host, &settings);
+        rec.on_mouse_button(130, 90, MouseEventCodes::LeftButtonDown, &host, &settings);
         rec.clear();
         assert_eq!(rec.command_count(), 0);
-        rec.on_mouse_button(
-            500,
-            500,
-            MouseEventCodes::LeftButtonDown,
-            &host,
-            &settings,
-        );
+        rec.on_mouse_button(500, 500, MouseEventCodes::LeftButtonDown, &host, &settings);
         let line = rec.commands()[0].lock().unwrap().to_line();
         assert!(line.starts_with("Mouse : 500 : 500 :"), "{line}");
+    }
+
+    /// Pause via the strip button: the strip click is recorded before
+    /// the pause mark, then trimmed — but the offsets anchor still
+    /// points at the strip. The first click after resume must not be
+    /// a delta from that trimmed point (playback's cursor never went
+    /// there, so the delta lands nowhere near the recorded spot);
+    /// trimming a recorded click resets the anchor like `clear()`,
+    /// so the next event re-bases absolute.
+    #[test]
+    fn pause_click_trim_resets_offsets_anchor() {
+        let (mut rec, mut host, settings) = started_recorder(0);
+        let settings = Settings {
+            record_mouse_offsets: true,
+            ..settings
+        };
+        host.tick_ms = 10;
+        rec.on_mouse_button(100, 100, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 20;
+        rec.on_mouse_button(100, 100, MouseEventCodes::LeftButtonUp, &host, &settings);
+        // Strip Pause click: recorded, then pause + trim removes it.
+        host.tick_ms = 30;
+        rec.on_mouse_button(500, 500, MouseEventCodes::LeftButtonDown, &host, &settings);
+        host.tick_ms = 40;
+        rec.on_mouse_button(500, 500, MouseEventCodes::LeftButtonUp, &host, &settings);
+        rec.pause();
+        rec.trim_last_mouse_clicks(&host, &settings);
+        host.tick_ms = 100;
+        rec.resume(&host);
+        host.tick_ms = 110;
+        rec.on_mouse_button(160, 130, MouseEventCodes::LeftButtonDown, &host, &settings);
+        let line = rec.commands().last().unwrap().lock().unwrap().to_line();
+        assert!(line.starts_with("Mouse : 160 : 130 :"), "{line}");
+        // The chain re-bases from there: the next event is a delta
+        // from (160, 130) again.
+        host.tick_ms = 120;
+        rec.on_mouse_button(170, 140, MouseEventCodes::LeftButtonUp, &host, &settings);
+        let line = rec.commands().last().unwrap().lock().unwrap().to_line();
+        assert!(line.starts_with("Mouse : C10 : C10 :"), "{line}");
     }
 
     #[test]
@@ -2270,6 +2312,64 @@ mod tests {
         settings.enable_mouse_recording = false;
         rec.on_mouse_button_at(1, 2, MouseEventCodes::LeftButtonDown, 100, &host, &settings);
         assert_eq!(rec.command_count(), 0);
+    }
+
+    /// An event captured before the input source reported ready but
+    /// delivered after it (async capture queue) keeps its real gap
+    /// to the previous event: the ready floor exists to stop the
+    /// baseline rewinding below the ready stamp when the list was
+    /// empty, not to inflate a pre-ready inter-event gap up to the
+    /// ready stamp.
+    #[test]
+    fn pre_ready_event_delivered_after_ready_keeps_real_gap() {
+        let (mut rec, mut host, settings) = started_recorder(0);
+        rec.on_key_event_at(0x41, KeyboardEventType::KeyDown, 5000, &host, &settings);
+        host.tick_ms = 5100;
+        rec.input_source_ready(&host);
+        // Captured at 5050, delivered only now: real gap is 50 ms.
+        rec.on_key_event_at(0x42, KeyboardEventType::KeyDown, 5050, &host, &settings);
+        assert_eq!(delay_values(&rec), vec![50]);
+        // And the baseline did not rewind: the next gap measures
+        // from 5050, not from the ready stamp.
+        rec.on_key_event_at(0x43, KeyboardEventType::KeyDown, 5200, &host, &settings);
+        assert_eq!(delay_values(&rec), vec![50, 150]);
+    }
+
+    /// `resume`/`pause` outside a live session must not resurrect
+    /// one: a stray resume after stop (or before any start) used to
+    /// re-arm `just_resumed`/the epoch floor on a dead recorder, and
+    /// a hook-feed event stamped after it recorded into the finished
+    /// (or never-started) list. Stop also clears `paused` so a
+    /// stop-while-paused recorder does not report paused forever.
+    #[test]
+    fn resume_and_pause_outside_session_do_not_resurrect_it() {
+        let mut host = MockHost::new();
+        let settings = Settings::default();
+
+        // Never started.
+        let mut rec = Recorder::new();
+        host.tick_ms = 100;
+        rec.resume(&host);
+        rec.pause();
+        assert!(!rec.is_recording());
+        assert!(!rec.is_paused());
+        rec.on_key_event_at(0x41, KeyboardEventType::KeyDown, 200, &host, &settings);
+        assert_eq!(rec.command_count(), 0);
+
+        // Stopped while paused, then a stray resume.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        rec.pause();
+        let out = rec.stop();
+        assert_eq!(out.len(), 2);
+        assert!(!rec.is_paused(), "stop-while-paused still reports paused");
+        host.tick_ms = 100;
+        rec.resume(&host);
+        rec.pause();
+        assert!(!rec.is_paused());
+        rec.on_key_event_at(0x42, KeyboardEventType::KeyDown, 200, &host, &settings);
+        assert_eq!(rec.command_count(), 2, "post-stop resume reopened the feed");
     }
 
     // ---- macOS bookkeeping paths ----
