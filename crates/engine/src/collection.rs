@@ -505,7 +505,12 @@ impl MacroCommandsCollection {
     /// go negative inside an inlined PLAY MACRO region; consumers clamp
     /// (`startIdx + lastCmdPlayed - 1`). Matches the engine's isize path.
     pub fn last_cmd_played(&self, curr_index: usize) -> isize {
-        curr_index as isize - self.imported_commands_counter as isize
+        // Clamp before the cast: an extreme index (usize::MAX from a
+        // stale caller, like the other index APIs here tolerate)
+        // would otherwise wrap to a negative count.
+        let curr = curr_index.min(isize::MAX as usize) as isize;
+        let imported = self.imported_commands_counter.min(isize::MAX as usize) as isize;
+        curr.saturating_sub(imported)
     }
 
     // ---------- play-special slices (MainForm ReplaySelection/FromCursor/ToCursor) ----------
@@ -592,6 +597,12 @@ mod tests {
     fn label(name: &str) -> SharedCommand {
         Arc::new(Mutex::new(LabelCommand {
             label_name: name.to_string(),
+        }))
+    }
+
+    fn comment(text: &str) -> SharedCommand {
+        Arc::new(Mutex::new(CommentCommand {
+            text: text.to_string(),
         }))
     }
 
@@ -1148,6 +1159,196 @@ mod tests {
         assert_eq!(c.skip(usize::MAX).len(), 0);
         assert_eq!(c.at_cursor(usize::MAX).len(), 0);
         assert_eq!(c.select(&[usize::MAX]).len(), 0);
+        // Extreme insert indices clamp to the end like 99 does.
+        c.insert_at(usize::MAX, comment("tail"));
+        c.insert_range_at(usize::MAX, [comment("tail2")]);
+        assert_eq!(c.len(), 5);
+        assert_eq!(to_line_of(&c, 3), "COMMENT : tail");
+        assert_eq!(to_line_of(&c, 4), "COMMENT : tail2");
+        assert_eq!(c.label_index("a"), Some(0));
+        // The signed reporting math saturates instead of wrapping a
+        // huge index to a negative count.
+        assert_eq!(c.last_cmd_played(usize::MAX), isize::MAX);
+    }
+
+    /// Boundary shapes the stale-index test does not cover: inserts
+    /// exactly at `len`, repeated inserts at one position, and
+    /// empty / reversed / over-long removal ranges.
+    #[test]
+    fn boundary_inserts_and_removal_ranges_keep_order() {
+        let mut c = MacroCommandsCollection::new();
+        c.set_inline_play_macro(false);
+        // Empty collection: every removal shape is a no-op.
+        c.remove_range(0, 0);
+        c.remove_range(5, 2); // reversed
+        c.remove_range(usize::MAX, usize::MAX);
+        c.remove_indices(&[0, usize::MAX]);
+        assert!(c.is_empty());
+
+        c.add(comment("a"));
+        c.add(label("mid"));
+        // Insert exactly at len appends; a run past the end keeps
+        // its internal order.
+        c.insert_at(2, comment("b"));
+        c.insert_range_at(99, [comment("c"), comment("d")]);
+        assert_eq!(
+            c.to_lines(),
+            "COMMENT : a\nLABEL : mid\nCOMMENT : b\nCOMMENT : c\nCOMMENT : d\n"
+        );
+        assert_eq!(c.label_index("mid"), Some(1));
+        // Repeated single inserts at one position stack in reverse
+        // (each new row lands before the previous one) — callers
+        // that need run order use insert_range_at.
+        c.insert_at(1, comment("x"));
+        c.insert_at(1, comment("y"));
+        assert_eq!(to_line_of(&c, 1), "COMMENT : y");
+        assert_eq!(to_line_of(&c, 2), "COMMENT : x");
+        assert_eq!(c.label_index("mid"), Some(3));
+        // Empty and reversed ranges remove nothing; an over-long
+        // end clamps to len.
+        c.remove_range(2, 2);
+        c.remove_range(4, 1);
+        assert_eq!(c.len(), 7);
+        c.remove_range(5, usize::MAX);
+        assert_eq!(c.len(), 5);
+        assert_eq!(c.label_index("mid"), Some(3));
+        // A range starting at len removes nothing even with a
+        // huge end.
+        c.remove_range(5, usize::MAX);
+        assert_eq!(c.len(), 5);
+        // Slice boundaries: take(0) is the first row only,
+        // skip(len) / at_cursor(len) are empty.
+        assert_eq!(c.take(0).len(), 1);
+        assert_eq!(c.skip(0).len(), 5);
+        assert_eq!(c.skip(5).len(), 0);
+        assert_eq!(c.at_cursor(5).len(), 0);
+    }
+
+    /// Property-style invariant over a deterministic mixed sequence
+    /// (add / insert / insert-range / remove-at / remove-range /
+    /// remove-indices / clear, with boundary and stale indices):
+    /// the row order always matches a plain Vec model, and every
+    /// LABEL name resolves to its FIRST row still present (added
+    /// labels only — inserted labels stay unregistered by design),
+    /// including after the registered row is removed and a shadow
+    /// duplicate is promoted.
+    #[test]
+    fn mixed_operations_match_model_and_label_invariant() {
+        // Small deterministic PRNG (xorshift64) — no extra deps.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let label_names = ["a", "b", "c"];
+        let mut c = MacroCommandsCollection::new();
+        c.set_inline_play_macro(false);
+        let mut model: Vec<String> = Vec::new();
+        let mut serial = 0usize;
+        // Index generator biased to the boundaries: 0, len-1, len,
+        // len+2 and usize::MAX all occur.
+        let pick_index = |next: &mut dyn FnMut() -> u64, len: usize| match next() % 6 {
+            0 => 0,
+            1 => len.saturating_sub(1),
+            2 => len,
+            3 => len + 2,
+            4 => usize::MAX,
+            _ => (next() as usize) % (len + 1),
+        };
+        for step in 0..600 {
+            let len = model.len();
+            // Keep the model small so removals/clears stay frequent.
+            let op = if len > 40 { 4 + next() % 4 } else { next() % 8 };
+            match op {
+                0 => {
+                    let name = label_names[(next() % 3) as usize];
+                    c.add(label(name));
+                    model.push(format!("LABEL : {name}"));
+                }
+                1 => {
+                    serial += 1;
+                    let text = format!("n{serial}");
+                    c.add(comment(&text));
+                    model.push(format!("COMMENT : {text}"));
+                }
+                2 => {
+                    serial += 1;
+                    let text = format!("n{serial}");
+                    let at = pick_index(&mut next, len);
+                    c.insert_at(at, comment(&text));
+                    model.insert(at.min(len), format!("COMMENT : {text}"));
+                }
+                3 => {
+                    let at = pick_index(&mut next, len);
+                    let mut run = Vec::new();
+                    let mut lines = Vec::new();
+                    for _ in 0..next() % 4 {
+                        serial += 1;
+                        let text = format!("n{serial}");
+                        run.push(comment(&text));
+                        lines.push(format!("COMMENT : {text}"));
+                    }
+                    c.insert_range_at(at, run);
+                    let at = at.min(len);
+                    for (i, line) in lines.into_iter().enumerate() {
+                        model.insert(at + i, line);
+                    }
+                }
+                4 => {
+                    let at = pick_index(&mut next, len);
+                    c.remove_at(at);
+                    if at < len {
+                        model.remove(at);
+                    }
+                }
+                5 => {
+                    let start = pick_index(&mut next, len);
+                    let end = pick_index(&mut next, len);
+                    c.remove_range(start, end);
+                    let end = end.min(len);
+                    if start < end {
+                        model.drain(start..end);
+                    }
+                }
+                6 => {
+                    let indices: Vec<usize> = (0..next() % 5)
+                        .map(|_| pick_index(&mut next, len))
+                        .collect();
+                    c.remove_indices(&indices);
+                    let mut pos = 0usize;
+                    model.retain(|_| {
+                        let keep = !indices.contains(&pos);
+                        pos += 1;
+                        keep
+                    });
+                }
+                _ => {
+                    c.clear();
+                    model.clear();
+                }
+            }
+            assert_eq!(c.len(), model.len(), "step {step} op {op}");
+            let expected: String = model.iter().map(|l| format!("{l}\n")).collect();
+            assert_eq!(c.to_lines(), expected, "step {step} op {op}");
+            for name in label_names {
+                let first = model.iter().position(|l| l == &format!("LABEL : {name}"));
+                assert_eq!(
+                    c.label_index(name),
+                    first,
+                    "step {step} op {op} label {name}"
+                );
+            }
+            assert_eq!(
+                c.label_commands().len(),
+                label_names
+                    .iter()
+                    .filter(|name| model.iter().any(|l| l == &format!("LABEL : {name}")))
+                    .count(),
+                "step {step} op {op}"
+            );
+        }
     }
 
     #[test]
