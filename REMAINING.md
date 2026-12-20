@@ -6,6 +6,37 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head 7a255cb: engine wait/if/open-file filters
+  61/0, ui launcher bin focus/sort/type-ahead 11/0 under Xvfb,
+  `-j1`; slice cross-check for aarch64-apple-darwin pass): WAIT
+  FOR WINDOW/PROCESS no longer expires behind a pause landing in
+  the final sleep chunk (freeze wins over expiry, negative
+  timeout still exits unpolled) and polls once more at the
+  deadline, so a condition turning true during a sub-500ms
+  timeout or a pause spanning the deadline is seen instead of
+  slept through; OPEN FILE/URL launches on Linux are now truly
+  detached (setsid plus stdio to /dev/null for the direct,
+  associated, elevated, shell-fallback and xdg-open arms), so
+  Ctrl-C/SIGHUP aimed at a `--play` run no longer kills the
+  launched program, it cannot steal playback-prompt stdin, and
+  a piped `--play` sees EOF without waiting for it, while the
+  macOS launcher/elevated helper now actually pipes the stdio
+  it claimed to drain so elevated-launch stderr detail can
+  surface; and launcher keyboard focus fallback (arrow nav,
+  type-ahead, Space) when the anchor row is gone now starts at
+  the first selected row in view order instead of the smallest
+  entry id, matching Play/Edit/sort-reveal under sort, with
+  sort semantics pinned (lexicographic digits, deterministic
+  case-only duplicates, unicode names, missing-file rows sort
+  by path text, stable hotkey ties). Residuals: WAIT condition
+  detection latency stays up to the 500ms poll interval and a
+  backend check is not interrupted mid-call by stop; launched
+  program output on Linux is discarded by design, macOS
+  relative arguments resolve in the opened app's cwd and bare
+  program names do not search PATH; launcher sort state is not
+  persisted and has no sort-arrow indicator; and real
+  Windows/macOS/desktop behaviour remains DOC-20.
 - Five more audit slices merged 2026-12-20 (targeted tests green
   on the merged head 1195960: engine recent/lossy/preserve/
   single_instance 82/0, app scheduler 128/0, ui file_watch 35/0
