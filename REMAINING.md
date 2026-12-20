@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Three more audit slices merged 2026-12-20 (targeted tests green
+  on the merged head 5082263: engine license/collection 55/0,
+  app cli 33/0, compile bin 21/0, run bin 8/0, `-j1`): CLI parse
+  errors now name the problem instead of a bare usage dump —
+  `-o -x.exe` and friends point at the `--output=-x.exe`
+  spelling, an empty input path is a parse-time usage error,
+  extra/missing positionals are named, dash-leading inputs hint
+  at `--`, and the GUI no longer silently swallows a repeated
+  `--`/`-psn_` prefix; stored/imported licence credentials
+  tolerate paste artifacts (NBSP/BOM/zero-width in a pasted
+  serial, whitespace around a stored username) instead of
+  locking a valid licence out as `Wrong`, and extreme
+  `trial_days` values saturate instead of panicking; and the
+  command collection's `last_cmd_played` saturates at extreme
+  indices like every other collection API, with boundary and
+  600-operation mixed-sequence invariants pinned against a Vec
+  model. Residuals: `-o=x`/`-ox` stay rejected, licence expiry
+  at midnight on the expiry date and case-sensitive usernames
+  are pinned spec (changing either is a maintainer policy
+  call), an inserted LABEL is not registered in the document
+  label map (no current consumer; playback rebuilds fresh),
+  and real Windows/macOS/desktop behaviour remains DOC-20.
+- Three more audit slices merged 2026-12-20 (targeted tests green
   on the merged head c269364: engine flow_edges 46/0, engine
   date/text/environment/keyboard 42/0, app compile/licensed
   32/0, `-j1`): TYPE DATE (and the compiled runner's TYPE
