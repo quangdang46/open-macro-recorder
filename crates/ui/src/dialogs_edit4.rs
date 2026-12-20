@@ -200,6 +200,22 @@ struct DialogSession {
     prevent_form_close: Rc<Cell<bool>>,
 }
 
+/// Whether this dialog already closed (OK/Cancel/native X). Every
+/// callback that mutates the command or other app state must check
+/// this first: the forms are modeless, so a queued second event can
+/// arrive after the first close hid the window — `finish_dialog`
+/// alone only single-shots the `on_closed` bookkeeping, which runs
+/// AFTER an OK handler has already marked dirty and re-applied its
+/// draft (a queued OK after Cancel would commit an edit the user
+/// just cancelled; a queued IF Test would do the same, since Test
+/// saves the draft before evaluating; a queued URL Test would launch
+/// the browser from a closed dialog). A validation-rejected OK and
+/// a close cancelled by the `PreventFormClose` latch never finish
+/// the session, so retries stay live.
+fn session_finished(session: &Rc<RefCell<DialogSession>>) -> bool {
+    session.borrow().finished
+}
+
 /// Hide the window and report the outcome exactly once (OK after a
 /// successful `SaveCommand`, or Cancel). Local copy of the
 /// `dialogs_edit1` helper, which is private to that module.
@@ -1684,6 +1700,9 @@ pub fn open_edit_comment(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -1914,6 +1933,9 @@ pub fn open_edit_csharp(
         let hooks = hooks.clone();
         form.on_ok(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -1936,6 +1958,9 @@ pub fn open_edit_csharp(
         let session = session.clone();
         form.on_cancel(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     persist_csharp_form_size(&f);
                     finish_dialog(&weak, &session, DialogOutcome::Cancelled);
@@ -1951,6 +1976,9 @@ pub fn open_edit_csharp(
         let session = session.clone();
         form.window().on_close_requested(move || {
             crate::dialog_shell::guard_dialog_action_close(|| {
+                if session_finished(&session) {
+                    return slint::CloseRequestResponse::HideWindow;
+                }
                 if let Some(f) = weak.upgrade() {
                     persist_csharp_form_size(&f);
                     finish_dialog(&weak, &session, DialogOutcome::Cancelled);
@@ -1964,8 +1992,12 @@ pub fn open_edit_csharp(
         // minimize -> winit minimize; maximize toggles zoom and feeds
         // `caption-maximized` for the restore glyph.
         let weak = form.as_weak();
+        let session = session.clone();
         form.on_minimize(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     f.window().set_minimized(true);
                 }
@@ -1974,8 +2006,12 @@ pub fn open_edit_csharp(
     }
     {
         let weak = form.as_weak();
+        let session = session.clone();
         form.on_maximize_toggle(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 if let Some(f) = weak.upgrade() {
                     let maximized =
                         crate::strips::toggle_window_maximize(f.window(), f.get_window_maximized());
@@ -2022,6 +2058,9 @@ pub fn open_edit_goto(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2097,6 +2136,9 @@ pub fn open_edit_if_clip(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2134,8 +2176,12 @@ pub fn open_edit_if_clip(
         let cmd = cmd.clone();
         let host = host.clone();
         let hooks = hooks.clone();
+        let session = session.clone();
         form.on_test_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2152,8 +2198,12 @@ pub fn open_edit_if_clip(
     }
     {
         let notify = hooks.notify.clone();
+        let session = session.clone();
         form.on_help_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 if let Some(n) = &notify {
                     n(NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"));
                 }
@@ -2212,6 +2262,9 @@ pub fn open_edit_if_cur_iter(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2248,8 +2301,12 @@ pub fn open_edit_if_cur_iter(
         let weak = form.as_weak();
         let cmd = cmd.clone();
         let hooks = hooks.clone();
+        let session = session.clone();
         form.on_test_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2266,8 +2323,12 @@ pub fn open_edit_if_cur_iter(
     }
     {
         let notify = hooks.notify.clone();
+        let session = session.clone();
         form.on_help_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 if let Some(n) = &notify {
                     n(NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"));
                 }
@@ -2328,6 +2389,9 @@ pub fn open_edit_if_message(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2365,8 +2429,12 @@ pub fn open_edit_if_message(
         let cmd = cmd.clone();
         let playback = playback.clone();
         let hooks = hooks.clone();
+        let session = session.clone();
         form.on_test_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2383,8 +2451,12 @@ pub fn open_edit_if_message(
     }
     {
         let notify = hooks.notify.clone();
+        let session = session.clone();
         form.on_help_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 if let Some(n) = &notify {
                     n(NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"));
                 }
@@ -2442,6 +2514,9 @@ pub fn open_edit_label(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2514,6 +2589,9 @@ pub fn open_edit_message_box(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2591,6 +2669,9 @@ pub fn open_edit_play_macro(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2621,8 +2702,12 @@ pub fn open_edit_play_macro(
     {
         let weak = form.as_weak();
         let browse = browse.clone();
+        let session = session.clone();
         form.on_browse(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let (Some(f), Some(b)) = (weak.upgrade(), &browse) else {
                     return;
                 };
@@ -2688,6 +2773,9 @@ pub fn open_edit_ras(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2760,6 +2848,9 @@ pub fn open_edit_repeat(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2832,6 +2923,9 @@ pub fn open_edit_shutdown(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2906,6 +3000,9 @@ pub fn open_edit_url(
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2938,8 +3035,12 @@ pub fn open_edit_url(
         let cmd = cmd.clone();
         let host = host.clone();
         let hooks = hooks.clone();
+        let session = session.clone();
         form.on_test_launch(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if session_finished(&session) {
+                    return;
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -4702,5 +4803,74 @@ mod tests {
         // machine -> empty (locations may exist on dev boxes; only
         // assert the function doesn't panic and returns strings).
         let _ = ras_phonebook_connections();
+    }
+
+    #[test]
+    fn finished_session_blocks_queued_callbacks_but_retries_stay_live() {
+        crate::ui_test_harness::run_on_ui_thread(
+            finished_session_blocks_queued_callbacks_but_retries_stay_live_body,
+        );
+    }
+
+    fn finished_session_blocks_queued_callbacks_but_retries_stay_live_body() {
+        // The guard every OK/aux callback checks first: live until
+        // the first close claims the session, finished ever after —
+        // so a queued OK (or IF Test, which also saves the draft)
+        // after Cancel cannot re-apply the draft and a queued
+        // second OK cannot re-commit.
+        let form = EditCommentForm::new().unwrap();
+        let weak = form.as_weak();
+        let closed = Rc::new(Cell::new(0));
+        let closed2 = closed.clone();
+        let session = new_session(move |_| closed2.set(closed2.get() + 1));
+        assert!(!session_finished(&session));
+        // A validation-rejected OK never calls `finish_dialog`, and
+        // a close cancelled by the armed prevent-close latch does
+        // not finish the session either: both stay live for retry.
+        session.borrow().prevent_form_close.set(true);
+        assert!(!finish_dialog(&weak, &session, DialogOutcome::Cancelled));
+        assert!(!session_finished(&session));
+        assert_eq!(closed.get(), 0);
+        // The retry closes for real, exactly once.
+        assert!(finish_dialog(&weak, &session, DialogOutcome::Cancelled));
+        assert!(session_finished(&session));
+        assert_eq!(closed.get(), 1);
+        assert!(finish_dialog(&weak, &session, DialogOutcome::Confirmed));
+        assert_eq!(closed.get(), 1);
+    }
+
+    /// Source pin (the callbacks need a live window): all thirteen
+    /// batch-4 OK handlers check `session_finished` before
+    /// `mark_dirty`/draft commit, and the auxiliary callbacks with
+    /// effects outside the form (IF Test/Help, browse, URL Test,
+    /// caption min/max) check it too. The code editor's Cancel/X
+    /// also persist the form size before `finish_dialog`, so they
+    /// are guarded as well; the other Cancel/X paths only call
+    /// `finish_dialog`, which is already single-shot.
+    #[test]
+    fn batch4_close_paths_are_single_shot() {
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dialogs_edit4.rs"),
+        )
+        .unwrap();
+        // Production code only (the tests register dummy callbacks).
+        let src = src.split("#[cfg(test)]").next().unwrap();
+        // 13 OK + 3 Test + 3 Help + browse + URL Test + min + max
+        // + code-editor Cancel + X = 25 guarded sites.
+        assert_eq!(
+            src.matches("if session_finished(&session) {").count(),
+            25,
+            "every batch-4 OK/aux callback must guard on session_finished"
+        );
+        // Each OK guard precedes its mark_dirty call. The code
+        // editor registers `on_ok`, the other twelve `on_ok_pressed`.
+        let mut ok_chunks: Vec<&str> = src.split("form.on_ok_pressed").skip(1).collect();
+        ok_chunks.extend(src.split("form.on_ok(").skip(1));
+        assert_eq!(ok_chunks.len(), 13, "thirteen batch-4 OK handlers");
+        for chunk in ok_chunks {
+            let guard = chunk.find("session_finished").expect("OK guard");
+            let dirty = chunk.find("mark_dirty").expect("OK mark_dirty");
+            assert!(guard < dirty, "OK guard must run before mark_dirty/commit");
+        }
     }
 }
